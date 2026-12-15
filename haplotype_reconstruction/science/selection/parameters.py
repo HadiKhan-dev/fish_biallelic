@@ -26,6 +26,7 @@ __all__ = [
     "SelectionParameters",
     "FLIP_TIE",
     "EXACT_FIRST_UPDATE_MAX_K",
+    "FREQ_TAIL_COUNTS_GAIN",
     "DESCRIPTION_TIE",
     "DESCRIPTION_MEMO_ENTRIES",
     "MERGE_EXACT_CODES_PER_ROUND",
@@ -38,6 +39,10 @@ __all__ = [
     "CHUNK_WAVES",
     "CHUNK_FLOOR",
     "CHUNK_TASKS_PER_CPU",
+    "L2_CHUNK_BLOCKS",
+    "L2_MIN_CHUNK_BLOCKS",
+    "L2_TASKS_PER_CPU",
+    "REFIT_BATCH_MAX",
     "SHARE_REREAD_SECONDS",
     "SMALL_COHORT_TASKS_PER_CPU",
     "SMALL_COHORT_CHUNK_BLOCKS",
@@ -372,6 +377,7 @@ CHAIN_LOW = 2.0**-300
 CHAIN_HIGH = 2.0**300
 FLIP_TIE = 2.0**-20 * NOISE_SCALE
 EXACT_FIRST_UPDATE_MAX_K = 16
+FREQ_TAIL_COUNTS_GAIN = 1e-5
 DESCRIPTION_TIE = 1e-9
 DESCRIPTION_MEMO_ENTRIES = 4096
 MERGE_EXACT_CODES_PER_ROUND = 128
@@ -384,7 +390,11 @@ LANE_MIN_WIDTH = 16
 CHUNK_BLOCKS = 8
 CHUNK_WAVES = 2
 CHUNK_FLOOR = 8
-CHUNK_TASKS_PER_CPU = 8
+CHUNK_TASKS_PER_CPU = 3
+L2_CHUNK_BLOCKS = 16
+L2_MIN_CHUNK_BLOCKS = 4
+L2_TASKS_PER_CPU = 2
+REFIT_BATCH_MAX = 8
 SHARE_REREAD_SECONDS = 0.1
 # Small-cohort chunks amortise repeated evidence metadata and coordinator turnaround.
 SMALL_COHORT_TASKS_PER_CPU = 2
@@ -400,7 +410,7 @@ BACKGROUND_COUNT_BAND = 2.0**-15
 HALF_CENSUS_WINDOW = 1e-3
 FAVOURABLE_CENSUS_WINDOW = 1e-3
 UNKNOWN_CENSUS_WINDOW = 1e-3
-TASK_WORKSPACE_BASE_BYTES = 2048 << 20
+TASK_WORKSPACE_BASE_BYTES = 128 << 20
 SEARCH_GROWTH = 8
 
 # Candidate-bank neighbour rounds use short fits to admit a bounded family of starts.
@@ -424,12 +434,18 @@ PARAMETER_PROVENANCE = {
     "RACE_MIN_STARTS": (
         "In neighbour rounds (not the exactly scored source rounds), race starts only above 24 novel starts; otherwise fit every start."
     ),
-    "RACE_PROBE_ITERATIONS": "Probe each raced start for 3 fixed-K iterations before ranking its BIC endpoint.",
+    "RACE_PROBE_ITERATIONS": (
+        "Probe each raced start for 3 fixed-K iterations before ranking its marginal-likelihood selection score."
+    ),
     "RACE_KEEP": "Retain the top 16 short-fit starts and every tie at the cut for full fitting.",
     "FLIP_TIE": "Relative flip-gain band scaled to 1e-6 relative genotype-likelihood noise.",
     "EXACT_FIRST_UPDATE_MAX_K": (
         "Founder-count threshold 16 for eagerly computing exact conditional statistics on the "
         "first frequency update; controls work only."
+    ),
+    "FREQ_TAIL_COUNTS_GAIN": (
+        "Execution-only threshold 1e-5 nats for using COUNTS instead of EXACT during stationary "
+        "frequency-only EM tails before re-checking EXACT near convergence."
     ),
     "DESCRIPTION_TIE": "Relative shortest-description preference slack 1e-9, scaled by max(1, absolute code in nats).",
     "DESCRIPTION_MEMO_ENTRIES": (
@@ -458,8 +474,21 @@ PARAMETER_PROVENANCE = {
         "bounding scheduling overhead as a round drains."
     ),
     "CHUNK_TASKS_PER_CPU": (
-        "Execution-only minimum 8 chunks per declared CPU for larger cohorts; extra ready chunks "
-        "limit straggler tails when refit block costs are poorly predicted."
+        "Execution-only minimum 3 chunks per contig-lane CPU for initial/l1 rounds; balances "
+        "straggler tails against checkpoint publish lock contention."
+    ),
+    "L2_CHUNK_BLOCKS": (
+        "Execution-only target/maximum 16 blocks per publish chunk in context-reuse rounds (l2), "
+        "where reused blocks complete in milliseconds and need batched publishes."
+    ),
+    "L2_MIN_CHUNK_BLOCKS": (
+        "Execution-only minimum 4 blocks per non-tail publish chunk in context-reuse rounds (l2)."
+    ),
+    "L2_TASKS_PER_CPU": (
+        "Execution-only minimum 2 chunks per contig-lane CPU in context-reuse rounds (l2)."
+    ),
+    "REFIT_BATCH_MAX": (
+        "Execution-only maximum 8 small context-refit components published together in one batch."
     ),
     "SHARE_REREAD_SECONDS": (
         "Execution interval 0.1 seconds between live CPU-share reads; amortises boundary calls "
@@ -484,6 +513,6 @@ PARAMETER_PROVENANCE = {
     "HALF_CENSUS_WINDOW": "Diagnostic carrier-probability window 1e-3 around one half.",
     "FAVOURABLE_CENSUS_WINDOW": "Diagnostic favourable-evidence window 1e-3 nats around zero.",
     "UNKNOWN_CENSUS_WINDOW": "Diagnostic relative posterior-gap window 1e-3 for unknown-copy counts.",
-    "TASK_WORKSPACE_BASE_BYTES": "Resource-only base workspace allowance 2048 MiB per block task.",
+    "TASK_WORKSPACE_BASE_BYTES": "Resource-only base workspace allowance 128 MiB per block task.",
     "SEARCH_GROWTH": "Resource-only founder growth allowance of 8 rows when estimating search storage.",
 }

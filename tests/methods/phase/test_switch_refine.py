@@ -57,9 +57,7 @@ from haplotype_reconstruction.science.phase.switch_refine import (
     _EMPTY_I32_RO,
     _boundary_step_log_dense,
     _extract_zone_child_factors,
-    _site_zone_fb_dense,
     _site_zone_fb_gauge_onthefly,
-    _site_zone_fb_onthefly,
     _unlinked_parent_bin_marginals,
     _zone_gauge_boundaries,
     component_site_morgans,
@@ -78,6 +76,29 @@ from haplotype_reconstruction.stages.phase.records import PhaseMemo
 from haplotype_reconstruction.stages.phase.tasks import _CalibrationReferenceLoader
 from haplotype_reconstruction.store.container import CheckpointFile
 from tests.methods.phase import _fp_builders as fb
+
+
+def _fb_g1_flat(W, S, init_log, end_log, r_site, d_site, kind0, kind1, fail_rate, fail_len, ldest, rho_site=None):
+    """Single-gauge flat-site helper wrapping live _site_zone_fb_gauge_onthefly."""
+    r_w = np.require(r_site, dtype=np.float64, requirements=("C", "W"))
+    rho_w = r_w if rho_site is None else np.require(rho_site, dtype=np.float64, requirements=("C", "W"))
+    p_h = np.full((W, S), 1.0 / S, dtype=np.float64)
+    p0 = (p_h, p_h) if kind0 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+    p1 = (p_h, p_h) if kind1 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+    post_g, lz = _site_zone_fb_gauge_onthefly(
+        kind0, kind1, p0[0], p0[1], p1[0], p1[1],
+        np.zeros((S, W), dtype=np.int8), np.zeros((S, W), dtype=np.float64),
+        np.full((2, W), -1, dtype=np.int64), np.zeros((2, W), dtype=np.float64),
+        np.ones((W, 3), dtype=np.float32), np.full((W, 3), 1.0 / 3.0, dtype=np.float64), np.ones(W, dtype=np.float64),
+        0.0, 0.0,
+        np.require(init_log[:, :, None], dtype=np.float64, requirements=("C", "W")),
+        np.require(end_log[:, :, None], dtype=np.float64, requirements=("C", "W")),
+        r_w, rho_w, np.require(d_site, dtype=np.float64, requirements=("C", "W")),
+        fail_rate, fail_len, ldest,
+        _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
+        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+    )
+    return np.ascontiguousarray(post_g[:, :, :, 0], dtype=np.float64), lz
 
 
 def _swap_component_inputs(inputs):
@@ -942,9 +963,9 @@ def test_major2_per_slot_destination_counts_in_boundary_and_zone_fb():
     assert_allclose(bwd_u[0, 1], bwd_u[0, 4], rtol=1e-9, atol=1e-10)
     assert abs((fwd_u[0, 1] - fwd_u[0, 4]) - (bwd_u[0, 1] - bwd_u[0, 4])) > 2.0
 
-    # Same ratio inside _site_zone_fb_dense across a 2-site flat chain starting deterministically at (0, 0)!
-    post_u, _ = _site_zone_fb_dense(
-        np.zeros((2, S, S), dtype=np.float64), raw_u, np.zeros((S, S), dtype=np.float64),
+    # Same ratio inside _site_zone_fb_gauge_onthefly across a 2-site flat chain starting deterministically at (0, 0)!
+    post_u, _ = _fb_g1_flat(
+        2, S, raw_u, np.zeros((S, S), dtype=np.float64),
         np.array([r], dtype=np.float64), np.array([d_e], dtype=np.float64),
         0, 0, fail_rate, fail_len, ldest,
     )
@@ -958,8 +979,8 @@ def test_major2_per_slot_destination_counts_in_boundary_and_zone_fb():
     exp_ratio = (1.0 - r * (1.0 - dest[0])) / ((1.0 - r) * dest[4])
     assert_allclose(np.exp(step_hl[1, 0] - step_hl[0, 4]), exp_ratio, rtol=1e-9, atol=1e-10)
 
-    post_hl, _ = _site_zone_fb_dense(
-        np.zeros((2, S + 2, S), dtype=np.float64), raw_hl, np.zeros((S + 2, S), dtype=np.float64),
+    post_hl, _ = _fb_g1_flat(
+        2, S, raw_hl, np.zeros((S + 2, S), dtype=np.float64),
         np.array([r], dtype=np.float64), np.array([d_e], dtype=np.float64),
         1, 0, fail_rate, fail_len, ldest,
     )
@@ -973,20 +994,27 @@ def test_minor_cycle_noncontiguous_protected_mirror_loader_window_and_wave2_resu
     with pytest.raises(InvariantError, match="directed cycle"):
         topological_waves(np.array([[1, -1], [0, -1]], dtype=np.int64))
 
-    # 2. Exact mirror-pair symmetry in cap-free dense unlinked site-zone FB (never splits (u, v) and (v, u)!)
+    # 2. Exact mirror-pair symmetry in cap-free unlinked site-zone FB (never splits (u, v) and (v, u)!)
     S_m = 8
     rng_m = np.random.default_rng(55)
-    raw_sym = rng_m.normal(0.0, 1.5, size=(4, S_m, S_m))
-    em_sym = np.ascontiguousarray(0.5 * (raw_sym + raw_sym.transpose(0, 2, 1)), dtype=np.float64)
     il_sym = rng_m.normal(0.0, 1.0, size=(S_m, S_m))
     il_sym = np.ascontiguousarray(0.5 * (il_sym + il_sym.T), dtype=np.float64)
     el_sym = rng_m.normal(0.0, 1.0, size=(S_m, S_m))
     el_sym = np.ascontiguousarray(0.5 * (el_sym + el_sym.T), dtype=np.float64)
     ld_sym = np.ascontiguousarray(np.log(rng_m.dirichlet(np.ones(S_m))), dtype=np.float64)
-    post_sym, _ = _site_zone_fb_dense(
-        em_sym, il_sym, el_sym, np.full(3, 0.02, dtype=np.float64), np.full(3, 0.02, dtype=np.float64),
-        0, 0, 0.2, 0.0025, ld_sym,
+    al_sym = np.ascontiguousarray(rng_m.integers(0, 2, size=(S_m, 4), dtype=np.int8))
+    gl_sym = np.ascontiguousarray(rng_m.uniform(0.05, 1.0, size=(4, 3)).astype(np.float32))
+    post_sym_g, _ = _site_zone_fb_gauge_onthefly(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_sym, np.zeros((S_m, 4), dtype=np.float64), np.full((2, 4), -1, dtype=np.int64), np.zeros((2, 4)),
+        gl_sym, np.full((4, 3), 1.0 / 3.0), np.ones(4), 0.01, 0.0,
+        np.require(il_sym[:, :, None], dtype=np.float64, requirements=("C", "W")),
+        np.require(el_sym[:, :, None], dtype=np.float64, requirements=("C", "W")),
+        np.full(3, 0.02, dtype=np.float64), np.full(3, 0.02, dtype=np.float64), np.full(3, 0.02, dtype=np.float64),
+        0.2, 0.0025, ld_sym, _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
+        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
     )
+    post_sym = post_sym_g[:, :, :, 0]
     assert_allclose(post_sym, post_sym.transpose(0, 2, 1), rtol=1e-9, atol=1e-10)
 
     # 3. _CalibrationReferenceLoader bounded lifetime (single-use never caches; multi-use clears on max_uses & clear)
@@ -1136,29 +1164,44 @@ def test_cap_free_tied_tier_and_founder_permutation_invariance():
     init_p /= init_p.sum()
     init_log = np.ascontiguousarray(np.log(init_p), dtype=np.float64)
     end_log = np.zeros((S, S), dtype=np.float64)
-    em = np.ascontiguousarray(rng.normal(0.0, 0.5, size=(W, S, S)), dtype=np.float64)
+    al_b = np.ascontiguousarray(rng.integers(0, 2, size=(S, W), dtype=np.int8))
+    fl_b = np.zeros((S, W), dtype=np.float64)
+    os_b = np.full((2, W), -1, dtype=np.int64)
+    of_b = np.zeros((2, W), dtype=np.float64)
+    gl_b = np.ascontiguousarray(rng.uniform(0.05, 1.0, size=(W, 3)).astype(np.float32))
+    coh_b = np.full((W, 3), 1.0 / 3.0, dtype=np.float64)
+    tmp_b = np.ones(W, dtype=np.float64)
     d_site = np.full(W - 1, 0.004, dtype=np.float64)
     r_site = np.clip(0.5 * (-np.expm1(-2.0 * d_site)), 1e-12, 0.5)
     dest = rng.dirichlet(np.ones(S))
     ldest = np.ascontiguousarray(np.log(dest), dtype=np.float64)
 
-    post_base, _ = _site_zone_fb_dense(em, init_log, end_log, r_site, d_site, 0, 0, 0.2, 0.0025, ldest)
+    def _run_u(al_in, il_in, ld_in):
+        pg, _ = _site_zone_fb_gauge_onthefly(
+            0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+            al_in, fl_b, os_b, of_b, gl_b, coh_b, tmp_b, 0.01, 0.0,
+            np.require(il_in[:, :, None], dtype=np.float64, requirements=("C", "W")),
+            np.require(end_log[:, :, None], dtype=np.float64, requirements=("C", "W")),
+            r_site, r_site, d_site, 0.2, 0.0025, ld_in, _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
+            _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+        )
+        return pg[:, :, :, 0]
+
+    post_base = _run_u(al_b, init_log, ldest)
     assert_allclose(post_base.sum(axis=(1, 2)), np.ones(W), rtol=1e-9, atol=1e-10)
     # 3-ULP perturbation on a tied state changes posterior by ~1e-12, never drops/flips a tier!
     pert_p = init_p.copy()
     pert_p[0, 15] *= 1.0 + 4.5e-13
     pert_p /= pert_p.sum()
-    post_pert, _ = _site_zone_fb_dense(
-        em, np.ascontiguousarray(np.log(pert_p), dtype=np.float64), end_log, r_site, d_site, 0, 0, 0.2, 0.0025, ldest
-    )
+    post_pert = _run_u(al_b, np.ascontiguousarray(np.log(pert_p), dtype=np.float64), ldest)
     assert_allclose(post_pert, post_base, rtol=1e-9, atol=1e-10)
 
     # Exact founder-permutation equivariance across all 22 x 22 states
     perm = rng.permutation(S)
-    em_p = np.ascontiguousarray(em[:, perm, :][:, :, perm], dtype=np.float64)
+    al_p = np.ascontiguousarray(al_b[perm])
     init_p_log = np.ascontiguousarray(init_log[np.ix_(perm, perm)], dtype=np.float64)
     ldest_p = np.ascontiguousarray(ldest[perm], dtype=np.float64)
-    post_perm, _ = _site_zone_fb_dense(em_p, init_p_log, end_log, r_site, d_site, 0, 0, 0.2, 0.0025, ldest_p)
+    post_perm = _run_u(al_p, init_p_log, ldest_p)
     inv_perm = np.argsort(perm)
     assert_allclose(post_perm[:, inv_perm, :][:, :, inv_perm], post_base, rtol=1e-9, atol=1e-10)
 
@@ -1432,7 +1475,6 @@ def test_linked_noncopy_transition_law_stochasticity_consistency_and_mirror_symm
     )
     post_bin_w = rkernels.posterior_bins(alpha_w, beta_w)
 
-    n_st_w = S_w + 2
     site_pos_w = (np.arange(B_wide, dtype=np.int64) + 1) * 100_000
     site_cum_w = np.arange(B_wide, dtype=np.float64) * d_step
     refine_w = SwitchRefineContext(
@@ -1455,8 +1497,8 @@ def test_linked_noncopy_transition_law_stochasticity_consistency_and_mirror_symm
         tables_w.emissions, tables_w.gauge_transition, None, None, 1, 1, S_w, refine_w,
         fail_rate, fail_len, ldest_w,
     )
-    post_all, _ = _site_zone_fb_dense(
-        np.zeros((B_wide - 2, n_st_w, n_st_w), dtype=np.float64),
+    post_all, _ = _fb_g1_flat(
+        B_wide - 2, S_w,
         np.ascontiguousarray(init_all[:, :, 0]),
         np.ascontiguousarray(end_all[:, :, 0]),
         r_site_w, d_site_w, 1, 1, fail_rate, fail_len, ldest_w, r_site_w,
@@ -1477,6 +1519,17 @@ def test_linked_noncopy_transition_law_stochasticity_consistency_and_mirror_symm
     d_bnd_l, d_bnd_r = 0.004, 0.009
     r_bnd_l = float(0.5 * (-np.expm1(-2.0 * d_bnd_l)))
     r_bnd_r = float(0.5 * (-np.expm1(-2.0 * d_bnd_r)))
+    al_m = np.ascontiguousarray(rng_m.integers(0, 2, size=(S, W_m), dtype=np.int8))
+    fl_m = np.ascontiguousarray(rng_m.uniform(0.0, 0.05, size=(S, W_m)), dtype=np.float64)
+    os_m = np.full((2, W_m), -1, dtype=np.int64)
+    of_m = np.zeros((2, W_m), dtype=np.float64)
+    gl_m = np.ascontiguousarray(rng_m.uniform(0.05, 1.0, size=(W_m, 3)).astype(np.float32))
+    coh_m = np.ascontiguousarray(rng_m.dirichlet(np.ones(3), size=W_m), dtype=np.float64)
+    tmp_m = np.ascontiguousarray(rng_m.uniform(1.0, 2.5, size=W_m), dtype=np.float64)
+    p0h0_m = np.ascontiguousarray(rng_m.dirichlet(np.ones(S), size=W_m), dtype=np.float64)
+    p0h1_m = np.ascontiguousarray(rng_m.dirichlet(np.ones(S), size=W_m), dtype=np.float64)
+    p1h0_m = np.ascontiguousarray(rng_m.dirichlet(np.ones(S), size=W_m), dtype=np.float64)
+    p1h1_m = np.ascontiguousarray(rng_m.dirichlet(np.ones(S), size=W_m), dtype=np.float64)
     for k0, k1 in ((0, 0), (1, 0), (0, 1), (1, 1)):
         n0 = S + 2 if k0 == 1 else S
         n1 = S + 2 if k1 == 1 else S
@@ -1485,23 +1538,42 @@ def test_linked_noncopy_transition_law_stochasticity_consistency_and_mirror_symm
             i0 = slot_init(k0, s0, init_copy, init_bottom, ld_m)
             for s1 in range(n1):
                 stat_l[s0, s1] = i0 + slot_init(k1, s1, init_copy, init_bottom, ld_m)
-        em_m = np.ascontiguousarray(rng_m.normal(0.0, 1.0, size=(W_m, n0, n1)), dtype=np.float64)
         raw_l = np.ascontiguousarray(rng_m.normal(0.0, 1.5, size=(n0, n1)), dtype=np.float64)
         raw_r = np.ascontiguousarray(rng_m.normal(0.0, 1.5, size=(n0, n1)), dtype=np.float64)
         init_f = _boundary_step_log_dense(
             np.ascontiguousarray(stat_l + raw_l), k0, k1, r_bnd_l, d_bnd_l, fail_rate, fail_len, ld_m, False
         )
         end_f = _boundary_step_log_dense(raw_r, k0, k1, r_bnd_r, d_bnd_r, fail_rate, fail_len, ld_m, True)
-        post_f, _ = _site_zone_fb_dense(em_m, init_f, end_f, r_m, d_m, k0, k1, fail_rate, fail_len, ld_m)
+        pf_g, _ = _site_zone_fb_gauge_onthefly(
+            k0, k1,
+            p0h0_m if k0 == 1 else _EMPTY_F2_W, p0h1_m if k0 == 1 else _EMPTY_F2_W,
+            p1h0_m if k1 == 1 else _EMPTY_F2_W, p1h1_m if k1 == 1 else _EMPTY_F2_W,
+            al_m, fl_m, os_m, of_m, gl_m, coh_m, tmp_m, 0.01, 0.005,
+            np.require(init_f[:, :, None], dtype=np.float64, requirements=("C", "W")),
+            np.require(end_f[:, :, None], dtype=np.float64, requirements=("C", "W")),
+            r_m, r_m, d_m, fail_rate, fail_len, ld_m, _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
+            _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+        )
         init_r = _boundary_step_log_dense(
             np.ascontiguousarray(stat_l + raw_r), k0, k1, r_bnd_r, d_bnd_r, fail_rate, fail_len, ld_m, False
         )
         end_r = _boundary_step_log_dense(raw_l, k0, k1, r_bnd_l, d_bnd_l, fail_rate, fail_len, ld_m, True)
-        post_r, _ = _site_zone_fb_dense(
-            np.ascontiguousarray(em_m[::-1]), init_r, end_r,
-            np.ascontiguousarray(r_m[::-1]), np.ascontiguousarray(d_m[::-1]), k0, k1, fail_rate, fail_len, ld_m,
+        pr_g, _ = _site_zone_fb_gauge_onthefly(
+            k0, k1,
+            np.ascontiguousarray(p0h0_m[::-1]) if k0 == 1 else _EMPTY_F2_W,
+            np.ascontiguousarray(p0h1_m[::-1]) if k0 == 1 else _EMPTY_F2_W,
+            np.ascontiguousarray(p1h0_m[::-1]) if k1 == 1 else _EMPTY_F2_W,
+            np.ascontiguousarray(p1h1_m[::-1]) if k1 == 1 else _EMPTY_F2_W,
+            np.ascontiguousarray(al_m[:, ::-1]), np.ascontiguousarray(fl_m[:, ::-1]), os_m, of_m,
+            np.ascontiguousarray(gl_m[::-1]), np.ascontiguousarray(coh_m[::-1]), np.ascontiguousarray(tmp_m[::-1]),
+            0.01, 0.005,
+            np.require(init_r[:, :, None], dtype=np.float64, requirements=("C", "W")),
+            np.require(end_r[:, :, None], dtype=np.float64, requirements=("C", "W")),
+            np.ascontiguousarray(r_m[::-1]), np.ascontiguousarray(r_m[::-1]), np.ascontiguousarray(d_m[::-1]),
+            fail_rate, fail_len, ld_m, _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
+            _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
         )
-        assert_allclose(post_r[::-1], post_f, rtol=1e-9, atol=1e-10)
+        assert_allclose(pr_g[::-1, :, :, 0], pf_g[:, :, :, 0], rtol=1e-9, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------- 10. Numba kernel overload audit
@@ -1518,7 +1590,7 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
     ws = PhaseWorkspace(read_carry_bp=np.full(4, 120.0), calibration_reference=cal_ref)
     _ = phase_component(inputs, PhaseParameters(), ws)
 
-    # Directly exercise both linear and log-fallback paths of dense & gauge on-the-fly kernels + boundary steps!
+    # Directly exercise both linear and log-fallback paths of gauge on-the-fly kernels + boundary steps!
     S = 3
     ld_d = np.full(S, -np.log(float(S)), dtype=np.float64)
     raw_u = np.zeros((S, S), dtype=np.float64)
@@ -1529,29 +1601,23 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
     _boundary_step_log_dense(raw_l, 1, 1, 0.01, 0.01, 0.2, 0.0025, ld_d, False)
     _boundary_step_log_dense(raw_l, 1, 1, 0.01, 0.01, 0.2, 0.0025, ld_d, True, 0.02)
     _unlinked_parent_bin_marginals(np.zeros((2, S, S, 2), dtype=np.float64), np.zeros((2, S, S, 2), dtype=np.float64))
-    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_dense (with omitted & explicit rho_site)
-    _site_zone_fb_dense(
-        np.zeros((2, S, S), dtype=np.float64), raw_u, raw_u,
-        np.array([0.01], dtype=np.float64), np.array([0.01], dtype=np.float64), 0, 0, 0.2, 0.0025, ld_d,
-    )
-    _site_zone_fb_dense(
-        np.zeros((2, S + 2, S + 2), dtype=np.float64), raw_l, raw_l,
-        np.array([0.0], dtype=np.float64), np.array([0.0], dtype=np.float64), 1, 1, 0.2, 0.0025, ld_d,
-        np.array([0.01], dtype=np.float64),
-    )
-    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_onthefly and _site_zone_fb_gauge_onthefly
-    al_d = np.array([[0, 0], [1, 1], [0, 1]], dtype=np.int8)
-    fl_d = np.zeros((S, 2), dtype=np.float64)
-    os_d = np.full((2, 2), -1, dtype=np.int64)
-    of_d = np.zeros((2, 2), dtype=np.float64)
-    gl_d = np.array([[1.0, 0.1, 0.01], [0.01, 1.0, 0.01]], dtype=np.float32)
-    coh_d = np.full((2, 3), 1.0 / 3.0, dtype=np.float64)
-    tmp_d = np.ones(2, dtype=np.float64)
-    empty_i = np.empty((0, 0), dtype=np.int64)
+    # Linear path + log-fallback path (r_site == 0.0) for _site_zone_fb_gauge_onthefly (G==1 and G==2 + yield)
+    al_d = np.array([[0, 0, 1], [1, 1, 0], [0, 1, 1]], dtype=np.int8)
+    fl_d = np.zeros((S, 3), dtype=np.float64)
+    os_d = np.full((2, 3), -1, dtype=np.int64)
+    of_d = np.zeros((2, 3), dtype=np.float64)
+    gl_d = np.array([[1.0, 0.1, 0.01], [0.01, 1.0, 0.01], [0.01, 0.1, 1.0]], dtype=np.float32)
+    coh_d = np.full((3, 3), 1.0 / 3.0, dtype=np.float64)
+    tmp_d = np.ones(3, dtype=np.float64)
     for r_val in (0.01, 0.0):
-        _site_zone_fb_onthefly(
-            0, 0, empty_i, empty_i, al_d, fl_d, os_d, of_d, gl_d, coh_d, tmp_d, 0.001, 0.0,
-            raw_u, raw_u, np.array([r_val], dtype=np.float64), np.array([r_val], dtype=np.float64), 0.2, 0.0025, ld_d,
+        _site_zone_fb_gauge_onthefly(
+            0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+            al_d, fl_d, os_d, of_d, gl_d, coh_d, tmp_d, 0.001, 0.0,
+            np.zeros((S, S, 1), dtype=np.float64), np.zeros((S, S, 1), dtype=np.float64),
+            np.full(2, r_val, dtype=np.float64), np.full(2, r_val, dtype=np.float64),
+            np.full(2, r_val, dtype=np.float64), 0.2, 0.0025, ld_d,
+            _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
+            _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
         )
     # G==2 + child_em_site + tg_site + active FR10 yield on both linear and log-fallback paths
     init_2 = np.zeros((S, S, 2), dtype=np.float64)
@@ -1568,7 +1634,10 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
     for r_val in (0.01, 0.0):
         _site_zone_fb_gauge_onthefly(
             0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
-            al_d, fl_d, os_d, of_d, gl_d, coh_d, tmp_d, 0.001, 0.01,
+            np.ascontiguousarray(al_d[:, :2]), np.ascontiguousarray(fl_d[:, :2]),
+            np.ascontiguousarray(os_d[:, :2]), np.ascontiguousarray(of_d[:, :2]),
+            np.ascontiguousarray(gl_d[:2]), np.ascontiguousarray(coh_d[:2]), np.ascontiguousarray(tmp_d[:2]),
+            0.001, 0.01,
             init_2, end_2, np.array([r_val], dtype=np.float64), np.array([0.02], dtype=np.float64),
             np.array([0.01], dtype=np.float64), 0.2, 0.0025, ld_d,
             ce_2, sb_2, tg_2,

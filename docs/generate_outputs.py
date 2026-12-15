@@ -110,7 +110,7 @@ def render() -> str:
         if path.stem == "pedigree":
             stem = "cell_items" if constant == "CELL_ITEM_COLUMNS" else constant.removesuffix("_COLUMNS").lower()
             title = f"pedigree/{stem}.csv"
-            if constant in ("EXCLUSION_INTERVAL_COLUMNS", "COUNT_INTERVAL_COLUMNS", "PARENT_SLOT_COLUMNS"):
+            if constant == "PARENT_SLOT_COLUMNS":
                 title = constant.lower().replace("_", " ")
         else:
             title = FILES.get(key, key)
@@ -138,23 +138,6 @@ def render() -> str:
                 (
                     "`parent_slot_basis` is inserted immediately after `parent2` when the typed view carries slot "
                     "assignment: `unordered`, `single` or `none`. The slots do not imply sex."
-                ),
-            ]
-        if path.stem == "pedigree" and constant == "EXCLUSION_EVIDENCE_COLUMNS":
-            out += [
-                "",
-                (
-                    "Interval-bearing products append `log_e_lower`, `log_e_upper`, `log_e_exact`, in that order. "
-                    "`log_e` is empty when the interval is not exact."
-                ),
-            ]
-        if path.stem == "pedigree" and constant == "EXCLUSION_DIAGNOSTICS_COLUMNS":
-            out += [
-                "",
-                (
-                    "Interval-bearing products append `weakest_exclusion_log_e_lower`, "
-                    "`weakest_exclusion_log_e_upper`, "
-                    "`weakest_exclusion_log_e_exact`, in that order."
                 ),
             ]
         out.append("")

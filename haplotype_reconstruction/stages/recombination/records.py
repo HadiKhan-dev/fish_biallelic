@@ -17,12 +17,21 @@ from ...contracts.pedigree import ParentEdges
 from ...contracts.recombination import Recombination
 from ...contracts.roles import require_schema
 from ...core.digest import json_digest
-from ...core.errors import InvariantError
+from ...core.errors import InputError, InvariantError
 from ...science.recombination.parameters import RecombinationParameters
 from ...store.container import CheckpointFile
-from ...store.identity import CodeIdentity, code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, publish, resume
+from ...store.identity import CodeIdentity
+from ...store.protocol import Derivation, NumericalPolicy, publish, publish_many, resume
 from ...store.store import CheckpointStore
+from ..record_support import (
+    DataclassAdapter,
+    RecordReader,
+    dataclass_reader,
+    manifest_policy_and_ties,
+    record_progress,
+    stage_derivation,
+    validated_contig,
+)
 
 KEY = "recombination"
 BINDING_KEY = "identity/recombination"
@@ -31,17 +40,12 @@ ANALYSIS_KEYS = (KEY, BINDING_KEY, CONFIGURATION_KEY, "complete/" + KEY)
 CODE_ROOTS = ("haplotype_reconstruction.stages.recombination.tasks",)
 
 
-class RecombinationAdapter:
+@dataclass(frozen=True)
+class RecombinationAdapter(DataclassAdapter[Recombination]):
     """Store schema 2 as named plain fields, preserving every scientific dtype and axis."""
 
-    schema = 2
-
-    def encode(self, product: Recombination) -> dict[str, Any]:
-        return to_payload(product)
-
-    def decode(self, payload: Mapping[str, Any]) -> Recombination:
-        require_schema(payload, self.schema)
-        return from_payload(Recombination, payload)
+    record_type: type[Recombination] = Recombination
+    schema: int = 2
 
 
 def derivation(
@@ -81,28 +85,33 @@ def _bound_derivation(
     policy: NumericalPolicy | None = None,
 ) -> Derivation:
     """One recipe over independently checked phase, pedigree and map identities."""
-    return Derivation(
-        code_dependency_identity(CODE_ROOTS) if code is None else code,
+    return stage_derivation(
+        CODE_ROOTS,
         dict(contig=contig, sample_ids=sample_ids, recombination=parameters),
-        NumericalPolicy.current() if policy is None else policy,
         inputs,
-        tie_reverse=bool(reverse),
+        policy=policy,
+        reverse=reverse,
+        code=code,
     )
 
 
 def bind(file: CheckpointFile, expected: Derivation) -> str:
-    """Bind before reading completion; a previously bound different derivation refuses."""
+    """Atomically bind derivation and parameter configuration before reading completion; conflicts refuse."""
     identity = expected.identity
-    publish(file, BINDING_KEY, identity, dict(schema=1, stage=KEY, derivation=identity))
-    # Bind the derivation first: a changed choice must refuse before configuration publication.
     configuration = configuration_identity(
         expected.parameters["contig"], tuple(expected.parameters["sample_ids"]), expected.inputs
     )
-    publish(
+    # Check BINDING_KEY before publishing either key; a single flock+sync prevents torn binding/configuration state.
+    publish_many(
         file,
-        CONFIGURATION_KEY,
-        configuration,
-        dict(schema=1, parameters=to_payload(expected.parameters["recombination"])),
+        (
+            (BINDING_KEY, identity, dict(schema=1, stage=KEY, derivation=identity)),
+            (
+                CONFIGURATION_KEY,
+                configuration,
+                dict(schema=1, parameters=to_payload(expected.parameters["recombination"])),
+            ),
+        ),
     )
     return identity
 
@@ -121,33 +130,27 @@ def bound_parameters(file: CheckpointFile, expected_configuration: str) -> Recom
     return from_payload(RecombinationParameters, saved.payload["parameters"])
 
 
-def load(file: CheckpointFile, expected: Derivation) -> Recombination | None:
+def load(file: CheckpointFile, expected: Derivation, *, bound: bool = False) -> Recombination | None:
     """Validate the persistent binding and then resume the complete scientific record."""
-    identity = bind(file, expected)
+    identity = expected.identity if bound else bind(file, expected)
     record = resume(file, KEY, identity)
     return None if record is None else RecombinationAdapter().decode(record.payload)
 
 
-def write(file: CheckpointFile, expected: Derivation, product: Recombination) -> None:
+def write(file: CheckpointFile, expected: Derivation, product: Recombination, *, bound: bool = False) -> None:
     """Publish the complete record through the same immutable binding."""
     from ...contracts.roles import freeze_record_arrays
 
     freeze_record_arrays(product)
-    identity = bind(file, expected)
+    identity = expected.identity if bound else bind(file, expected)
     publish(file, KEY, identity, RecombinationAdapter().encode(product))
 
 
-@dataclass(frozen=True)
-class Reader:
+def Reader(
+    identity: str, key: str = KEY, schema: int = 2, items: tuple[str, ...] | None = None
+) -> RecordReader[Recombination]:
     """Concrete Results request with its expected identity rebuilt from manifest and checked phase."""
-
-    identity: str
-    key: str = KEY
-    schema: int = 2
-    items: tuple[str, ...] | None = None
-
-    def decode(self, payload: Mapping[str, Any]) -> Recombination:
-        return RecombinationAdapter().decode(payload)
+    return dataclass_reader(Recombination, identity, key, schema=schema, items=items)
 
 
 def expected(
@@ -164,13 +167,13 @@ def expected(
     reads the stage-owned binding, allowing an independent upstream-only root to
     choose RC settings without changing its original initialization manifest.
     """
-    from ...core.errors import InputError
     from ...store.protocol import read_items
     from ..phase import records as phase_records
     from ..relatedness.working_map import map_identity
 
-    if product != "recombination" or contig is None or contig not in manifest["contigs"]:
+    if product != "recombination":
         raise InputError("recombination reader requires a bound contig")
+    contig = validated_contig(manifest, contig, "recombination")
     file = store.contig(contig)
     phase = phase_records.result_reader(store, manifest, product="phase", contig=contig)
     if phase is None:
@@ -185,18 +188,25 @@ def expected(
     )
     if parameters is None:
         parameters = bound_parameters(file, configuration_identity(contig, tuple(manifest["sample_ids"]), inputs))
-    expected = _bound_derivation(
+    policy, ties = manifest_policy_and_ties(manifest)
+    return _bound_derivation(
         contig,
         tuple(manifest["sample_ids"]),
         parameters,
         inputs,
-        reverse=bool(manifest["ties"]["reverse"]),
-        policy=NumericalPolicy(**manifest["numerical_policy"]),
+        reverse=ties.reverse,
+        policy=policy,
     )
-    return expected
 
 
-def result_reader(store, manifest, *, product, contig=None, parameters=None):
+def result_reader(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    *,
+    product: str,
+    contig: str | None = None,
+    parameters: RecombinationParameters | None = None,
+) -> RecordReader[Recombination] | None:
     """Request the same expected derivation used by the production publisher."""
     if contig is None or not (store.contig(contig).has(KEY) or store.contig(contig).has(BINDING_KEY)):
         return None
@@ -206,7 +216,4 @@ def result_reader(store, manifest, *, product, contig=None, parameters=None):
 
 def progress(file: CheckpointFile) -> dict[str, Any]:
     """Return committed product status from container metadata without decoding arrays."""
-    info = file.info(KEY)
-    return dict(
-        stage=KEY, complete=info is not None, **({} if info is None else dict(decoded_bytes=info.decoded_bytes))
-    )
+    return record_progress(file, KEY)

@@ -55,13 +55,16 @@ def minimum_teams(costs: Sequence[float], widths: Sequence[int], cores: int) -> 
     teamed = 0.0
     for index in sorted(range(count), key=lambda i: (-values[i], i)):
         value = values[index]
-        critical = value * int(cores) >= total
-        if value < threshold or (not critical and teamed + value > allowance):
+        if value < threshold:
             break
         width = min(cap, int(widths[index]))
-        if width >= 2:
-            teams[index] = width
-            teamed += 0.0 if critical else value
+        if width < 2:
+            continue
+        critical = value * int(cores) >= total
+        if not critical and teamed + value > allowance:
+            break
+        teams[index] = width
+        teamed += 0.0 if critical else value
     return tuple(teams)
 
 
@@ -97,7 +100,6 @@ class LaneAuthority:
         self.groups = tuple(PoolCounters(context, 1, processes) for _ in range(lanes))
         for i, group in enumerate(self.groups):
             group.lease_state, group.lease_index = self.state, i
-            group.start_batch(processes, processes)
         self.owners: dict[str | None, int] = {}
         self.finished: set[str] = set()
 
@@ -139,6 +141,8 @@ class LaneAuthority:
         previous_floor: int | None = None
         if self.state.lock.acquire(False):
             try:
+                if self.state.claims[index] == 0 and self.state.lent[index] == 0:
+                    self.state.lent[index] = -1
                 current_floor = int(self.state.floors[index])
                 if minimum > current_floor:
                     other_floors = sum(
@@ -163,18 +167,18 @@ class LaneAuthority:
                     return None
                 try:
                     claim = int(self.state.claims[index])
-                    free = self.state.free()
+                    available = max(claim, int(self.state.held[index])) + self.state.free()
                     if claim < minimum:
-                        if free < minimum - claim:
+                        if available < minimum:
                             return None
                         self.state.claims[index] = minimum
                     self.state.lent[index] = 0
                     if minimum > int(self.state.floors[index]):
                         self.state.floors[index] = minimum
                     total = int(self.state.claims[index])
-                    raised = total > read_counter(group.total)
+                    old_total = read_counter(group.total)
                     group.total.get_obj().value = total
-                    if raised:
+                    if total > old_total or (total < old_total and group.reserved.value > total // 2):
                         group.admission.notify_all()
                     acquired = True
                 finally:
@@ -205,7 +209,8 @@ class LaneAuthority:
                 if not self.state.lock.acquire(False):
                     continue
                 try:
-                    shortfall = minimum - int(self.state.claims[target]) - self.state.free()
+                    available = max(int(self.state.claims[target]), int(self.state.held[target])) + self.state.free()
+                    shortfall = minimum - available
                     if shortfall <= 0:
                         return
                     other_claim = int(self.state.claims[other])
@@ -275,9 +280,9 @@ class LaneAuthority:
                     ):
                         continue
                     _, total = self.seats[index]._grow_locked(read_counter(group.claimed))
-                    raised = total > read_counter(group.total)
+                    old_total = read_counter(group.total)
                     group.total.get_obj().value = total
-                    if raised:
+                    if total > old_total or (total < old_total and group.reserved.value > total // 2):
                         group.admission.notify_all()  # tasks waiting in begin_task start on the new CPUs
                 finally:
                     self.state.lock.release()
@@ -342,13 +347,18 @@ class LaneAuthority:
                     not read_counter(group.claimed)
                     and not read_counter(group.active)
                     and not group.arriving()
-                    and self.state.claims[index] > 0
                 ):
-                    self.state.claims[index] = 1
-                    self.state.held[index] = 0
-                    self.state.floors[index] = 0
-                    self.state.lent[index] = 1
-                    group.total.get_obj().value = 1
+                    if self.state.claims[index] > 0:
+                        self.state.claims[index] = 1
+                        self.state.held[index] = 0
+                        self.state.floors[index] = 0
+                        self.state.lent[index] = 1
+                        group.total.get_obj().value = 1
+                    elif self.state.lent[index] == -1:
+                        self.state.held[index] = 0
+                        self.state.floors[index] = 0
+                        self.state.lent[index] = 0
+                        group.total.get_obj().value = 0
             finally:
                 self.state.lock.release()
         finally:
@@ -404,6 +414,9 @@ class LaneAuthority:
             unranked = len(ready_order)
             for candidate in ready_order:
                 if candidate in self.owners:
+                    index = self.owners[candidate]
+                    if self.state.claims[index] == 0 and self.state.lent[index] == 0 and self._lane_idle(index):
+                        self.state.lent[index] = -1
                     continue
                 if self._register(candidate):
                     continue

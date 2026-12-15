@@ -23,13 +23,13 @@ from ...core import ties
 from ...core.errors import InvariantError
 from ...engine.cpu import claim_threads, thread_budget
 from ...engine.memory import MEMORY_SOFT_FRACTION, current_governor, process_alive, process_start_ticks
-from ...engine.runtime import affinity_cpus, memory_pressure
+from ...engine.runtime import affinity_cpus, current_settings, memory_pressure
 from ...science.painting import emissions, fidelity
 from ...science.painting.emissions import ArraySource, EmissionBuilder
 from ...science.painting.label_continuity import relabel_component
 from ...science.painting.parameters import (
     EMISSION_CACHE_MAX_BYTES, LABEL_ERROR_CORRELATION, NOMINAL_WINDOW_SITES, PAIR_MASS_TOP,
-    READ_STATE_BATCH_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
+    READ_STATE_BATCH_BYTES, READ_STATE_CACHE_BYTES, READ_TABLE_CACHE_BYTES, PaintingParameters,
 )
 from ...science.painting.run import (ComponentDecoding, PaintingEvidence, _raw_batches,
                                       component_model, decoding_grid, decoding_model, decode_batch, release_component)
@@ -87,9 +87,9 @@ def _read_decoder_bytes(states: PaintingStates, n_bins: int) -> int:
 
 
 def _read_shared_bytes(states: PaintingStates, n_bins: int) -> int:
-    """Shared per-batch table bytes of the read-state chain (bidirectional edge transitions)."""
+    """Shared per-batch table bytes of the read-state chain (compact rank-1+diagonal edge transition vectors)."""
     n_track = states.n_states + int(np.sum(states.anchored))
-    return 16 * max(0, n_bins - 1) * n_track * n_track
+    return 32 * max(0, n_bins - 1) * n_track
 
 
 _HEADROOM_LOCK = threading.Lock()
@@ -237,11 +237,18 @@ def _compute_headroom(requested: int, pending: int, reserved_total: int, other_c
     governor = current_governor()
     budget = thread_budget()
     affinity = max(1, int(affinity_cpus()))
+    # A23-B2 / A36-10: inside a configured run, divide headroom by configured cores (not full host affinity).
+    settings = current_settings()
+    if settings is not None and getattr(settings, "cores", None):
+        affinity = min(affinity, max(1, int(settings.cores)))
     granted = requested if budget is None else budget.threads()
     my_cores = max(1, min(int(granted), affinity))
     if pressure is None:
         if governor is None:
-            return max(0, READ_STATE_BATCH_BYTES - reserved_total), my_cores
+            # A23-B2: reserve room for both the read-state/table caches and the active batch workspace
+            # so pressure-less environments never collapse headroom to 0 when parts >= READ_STATE_CACHE_BYTES.
+            fallback = READ_STATE_CACHE_BYTES + READ_STATE_BATCH_BYTES + READ_TABLE_CACHE_BYTES
+            return max(0, fallback - reserved_total), my_cores
         used, limit = governor.pressure_sample()
         available = limit - used
     else:
@@ -294,12 +301,13 @@ def _size_read_batches(builder, selected, states, bins, samples, requested, extr
     labels, count = states.n_states, bins.n_bins
     maximum = max(1, min(samples, requested))
     own = 2 * builder.minor + 3
-    # Fit and decode can tile the same sites differently, so at most two sets of parts can be added.
-    parts = 16 * samples * len(selected) * (own * own + 5 * own)
-    cache_growth = min(parts, max(0, builder.cache_bytes - builder.cache_statistics()["bytes"]))
-    cache_growth += READ_TABLE_CACHE_BYTES
+    stats = builder.cache_statistics()
+    cache_free = max(0, builder.cache_bytes - int(stats["bytes"]))
+    table_growth = max(0, READ_TABLE_CACHE_BYTES - int(stats.get("table_bytes", 0)))
+    # A23-B2: one tiling of label-independent parts (composed + laws + class_lik + cond_loss);
+    # a second tiling is only added if fit and decode use different batch sizes without reuse.
+    one_tiling = 8 * samples * len(selected) * (own * own + 5 * own + 1)
     shared_bytes = _read_shared_bytes(states, count)
-    headroom = max(0, raw_headroom - cache_growth - shared_bytes)
     fit_bytes = builder.fit_bytes(selected, labels, count)
     masks = 2 * len(selected)
     chain_bytes = _read_decoder_bytes(states, count)
@@ -309,28 +317,48 @@ def _size_read_batches(builder, selected, states, bins, samples, requested, extr
     retained = samples * (fit_bytes + masks)
     fit_work = max(build_bytes, fit_bytes + chain_bytes)
     decode_work = max(decode_bytes, (1 + extra_strengths) * fit_bytes + chain_bytes)
-    # At full width one build becomes the retained fit input directly. With chunks there can be an
-    # additional copy of the active build.
-    full = samples <= maximum and samples * fit_work <= headroom
-    fits = full or retained + fit_work <= headroom
-    work = headroom if full or not fits else headroom - retained
-    fit_batch = max(1, min(maximum, work // fit_work))
-    decode_batch = max(1, min(maximum, headroom // decode_work))
-    # Reserve a build even when the fitted actions survive, since a resume or relabel can miss them.
-    reuse = fits and (1 + extra_strengths) * retained + fit_batch * decode_work + budget <= headroom
-    if reuse:
-        decode_batch = fit_batch
-    # The fit coalesces its batches into one array within this workspace.
-    coalesce = max(0, work - retained)
-    fit_peak = samples * fit_work if full else ((retained if fits else 0) + fit_batch * fit_work)
-    decode_peak = ((1 + extra_strengths) * retained + budget if reuse else 0) + decode_batch * decode_work
-    planned = int(cache_growth + shared_bytes + max(fit_peak, decode_peak))
-    return fit_batch, decode_batch, fits, coalesce, reuse, planned
+    # A23-B1: charge the component's actual packed-emission bytes (0 if > budget), not the full 8 GiB contig budget.
+    packed_bytes = 8 * samples * (labels * (labels + 1) // 2) * count
+    packed_keep = packed_bytes if packed_bytes <= budget else 0
+
+    def _evaluate(parts_bytes: int):
+        cache_growth = min(parts_bytes, cache_free) + table_growth
+        usable = max(0, raw_headroom - shared_bytes)
+        headroom = max(0, usable - cache_growth)
+        # Prioritize retaining compact compiled fit emissions (fits=True) over reserving the full optional
+        # parts cache: dropping fits rebuilds the coherent read operator on every EM iteration (4-5x CPU).
+        full = samples <= maximum and samples * fit_work <= headroom
+        fits = full or retained + fit_work <= headroom
+        if not fits and retained + fit_work <= usable:
+            target_batch = min(maximum, max(1, (usable - retained) // fit_work))
+            cache_growth = min(cache_growth, max(0, usable - retained - target_batch * fit_work))
+            headroom = max(0, usable - cache_growth)
+            full = samples <= maximum and samples * fit_work <= headroom
+            fits = full or retained + fit_work <= headroom
+        work = headroom if full or not fits else headroom - retained
+        fit_batch = max(1, min(maximum, work // fit_work))
+        decode_batch = max(1, min(maximum, headroom // decode_work))
+        # Reserve a build even when the fitted actions survive, since a resume or relabel can miss them.
+        reuse = fits and (1 + extra_strengths) * retained + fit_batch * decode_work + packed_keep <= headroom
+        if reuse:
+            decode_batch = fit_batch
+        # The fit coalesces its batches into one array within this workspace.
+        coalesce = max(0, work - retained)
+        fit_peak = samples * fit_work if full else ((retained if fits else 0) + fit_batch * fit_work)
+        decode_peak = ((1 + extra_strengths) * retained + packed_keep if reuse else 0) + decode_batch * decode_work
+        planned = int(cache_growth + shared_bytes + max(fit_peak, decode_peak))
+        return fit_batch, decode_batch, fits, coalesce, reuse, planned
+
+    single = _evaluate(one_tiling)
+    if single[4] or single[0] == single[1] or samples <= maximum:
+        return single
+    return _evaluate(2 * one_tiling)
 
 
-def _read_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget, *,
-                  lease: _HeadroomLease | None = None):
-    """Atomically read headroom, size batches, and (when ``lease`` is provided) record the planned reservation."""
+def _read_batches_with_cores(
+    builder, selected, states, bins, samples, requested, extra_strengths, budget, *, lease: _HeadroomLease | None = None
+):
+    """Atomically read headroom, size batches, record lease, and return (..., granted_cores)."""
     with _locked_headroom_state() as (entries, commit):
         exclude = None if lease is None else lease.token
         live, pending, reserved_total, other_cores, pruned = _prune_and_summarize(entries, exclude_token=exclude)
@@ -351,7 +379,15 @@ def _read_batches(builder, selected, states, bins, samples, requested, extra_str
             lease.active = True
         elif pruned:
             commit(live)
-        return fit_batch, decode_batch, fits, coalesce, reuse
+        return fit_batch, decode_batch, fits, coalesce, reuse, my_cores
+
+
+def _read_batches(builder, selected, states, bins, samples, requested, extra_strengths, budget, *,
+                  lease: _HeadroomLease | None = None):
+    """Atomically read headroom, size batches, and (when ``lease`` is provided) record the planned reservation."""
+    return _read_batches_with_cores(
+        builder, selected, states, bins, samples, requested, extra_strengths, budget, lease=lease
+    )[:5]
 
 
 def decode_component(
@@ -412,6 +448,8 @@ def decode_component(
     if n_bins == 0:
         empty_grid = np.zeros((n_samples, 2, 0), dtype=np.int32)
         no_edges = np.zeros(0, dtype=np.float64)
+        # A23-B7: record the release (confidence) site_correlation on empty components, matching nonempty ones.
+        empty_corr = float(site_correlation if confidence_model is None else confidence_model.site_correlation)
         return ComponentDecoding(
             states=states,
             bins=bins,
@@ -419,7 +457,7 @@ def decode_component(
                 n_states,
                 no_edges,
                 destination_law(n_states, copy_mass),
-                site_correlation=float(site_correlation),
+                site_correlation=empty_corr,
             ),
             local_keys=np.zeros((0, n_states), dtype=np.int32),
             eligible=np.zeros(n_samples, dtype=np.bool_),
@@ -502,6 +540,8 @@ def decode_component(
             saved = progress.load(f"{progress_key}/decode/{block}")
             if saved is None:
                 continue
+            if label_error is not None and "label_error" not in saved:
+                continue
             end = min(block + PROGRESS_BLOCK_SAMPLES, n_samples)
             paths[block:end], masks[block:end] = saved["paths"], saved["masks"]
             switch_counts[block:end], qf[block:end], qaf[block:end] = saved["switches"], saved["qf"], saved["qaf"]
@@ -532,36 +572,64 @@ def decode_component(
         )()
     for raw, batch_eligible, start, stop, informative, batch_observed in batches:
         if from_fit and thread_budget() is not None:
-            claim_threads()
+            claim_threads(max_threads=stop - start)
         confident = None
         scalar = raw.raw if hasattr(raw, "path_only") else raw          # the label emissions (read state: the scalar part)
         if confidence_model is not None:
-            scaled = scalar * emissions.confidence_scale(
-                informative, bins.starts, site_correlation, confidence_model.site_correlation, bins.window_index
-            )[:, None, :]
             held = fit_emissions.get(float(confidence_model.site_correlation))
             if held:
-                held_batch = held.pop(start)[0] if held is not path_fit else raw
-                confident = held_batch.with_raw(scaled)
+                if held is not path_fit:
+                    # M-B17: held_batch was already built at confidence strength with exact D_eff; do not overwrite raw.
+                    confident = held.pop(start)[0]
+                elif hasattr(raw, "path_only") and raw.confidence_ratio is not None:
+                    confident = raw.with_raw(scalar * raw.confidence_ratio[:, None, :])
+                else:
+                    scaled = scalar * emissions.confidence_scale(
+                        informative, bins.starts, site_correlation, confidence_model.site_correlation, bins.window_index
+                    )[:, None, :]
+                    confident = raw.with_raw(scaled) if hasattr(raw, "path_only") else scaled
             else:
+                scaled = scalar * emissions.confidence_scale(
+                    informative, bins.starts, site_correlation, confidence_model.site_correlation, bins.window_index
+                )[:, None, :]
                 confident = raw.at_confidence(scaled) if hasattr(raw, "path_only") else scaled
         label = None
-        if label_pass and not label_scaled:
-            label = (model, raw)                    # the label-error strength is the path strength
-        elif label_scaled:
-            labelled = scalar * emissions.confidence_scale(
-                informative, bins.starts, site_correlation, LABEL_ERROR_CORRELATION, bins.window_index
-            )[:, None, :]
+        if label_scaled:
             if hasattr(raw, "path_only"):
                 held = fit_emissions.get(float(LABEL_ERROR_CORRELATION))
                 if held:
-                    held_batch = held.pop(start)[0] if held is not path_fit else raw
-                    labelled = held_batch.with_raw(labelled)
-                elif raw.label is None and raw.initial.shape[-1] > 1:
+                    if held is not path_fit:
+                        labelled = held.pop(start)[0]
+                    elif raw.label_ratio is not None:
+                        labelled = raw.with_raw(scalar * raw.label_ratio[:, None, :])
+                    else:
+                        labelled = raw.with_raw(
+                            scalar * emissions.confidence_scale(
+                                informative, bins.starts, site_correlation, LABEL_ERROR_CORRELATION, bins.window_index
+                            )[:, None, :]
+                        )
+                elif raw.label is None and n_states > 1 and raw.initial.shape[-1] > 1:
                     raise InvariantError("the emission builder carries no label-error strength (stage_builder)")
                 else:
-                    labelled = raw.at_label(labelled)
+                    scaled_l = scalar * emissions.confidence_scale(
+                        informative, bins.starts, site_correlation, LABEL_ERROR_CORRELATION, bins.window_index
+                    )[:, None, :]
+                    labelled = raw.at_label(scaled_l)
+            else:
+                labelled = scalar * emissions.confidence_scale(
+                    informative, bins.starts, site_correlation, LABEL_ERROR_CORRELATION, bins.window_index
+                )[:, None, :]
             label = (label_model, labelled)
+        if hasattr(raw, "path_only"):
+            # A36-01: release all deferred site_tape & prebuilt matrix references before decode_batch().
+            for deferred in (raw.confidence, raw.label):
+                if deferred is not None:
+                    for attr in ("tape", "initial", "weight", "shared", "matrices", "scales"):
+                        if hasattr(deferred, attr):
+                            setattr(deferred, attr, None)
+            raw = raw.path_only()
+        if label_pass and not label_scaled:
+            label = (model, raw)                    # the label-error strength is the path strength
         if packed is not None:
             # later stages (pedigree, family phase) read the emissions without read state (the scalar part)
             emissions.pack_emissions(scalar if confident is None else (confident.raw if hasattr(confident, "path_only")
@@ -748,38 +816,105 @@ def paint_chromosome(
         confidence = release_correlation != float(site_correlation)
         lease = _HeadroomLease()
         try:
-            def plan(fit_panel):
+            planned_cores = 1
+
+            def plan(fit_panel, *, requested: int | None = None):
+                nonlocal planned_cores
+                req = batch_samples if requested is None else max(batch_samples, int(requested))
                 states, bins = decoding_grid(fit_panel, config, genetic_map)
                 if not bins.n_bins:
                     lease.release()
-                    return batch_samples, batch_samples, None, READ_STATE_BATCH_BYTES, False
+                    planned_cores = max(1, req)
+                    return req, req, None, READ_STATE_BATCH_BYTES, False
                 selected = emissions.contig_columns(np.asarray(sites, dtype=np.int64)[states.site_indices], columns)
-                return _read_batches(
-                    read_state, selected, states, bins, component_likelihoods.shape[0], batch_samples,
+                f_b, d_b, fits_b, coal_b, reuse_b, my_cores = _read_batches_with_cores(
+                    read_state, selected, states, bins, component_likelihoods.shape[0], req,
                     int(confidence) + int(label_strength), budget, lease=lease,
                 )
+                planned_cores = my_cores
+                return f_b, d_b, fits_b, coal_b, reuse_b
+
+            def maybe_replan(cur_panel):
+                """A23-B2: when a task widens to more threads than planned, re-plan batch size before decode/fit."""
+                nonlocal fit_batch, component_batch, hold_fit, fit_workspace, reuse
+                if read_state is None or fit_emissions:
+                    return
+                cur_budget = thread_budget()
+                if cur_budget is None:
+                    return
+                live_cores = max(1, int(cur_budget.threads()))
+                target_batch = min(component_likelihoods.shape[0], live_cores)
+                if live_cores > planned_cores and (
+                    planned_cores == 1 or not hold_fit or not reuse or fit_batch < target_batch
+                ):
+                    fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(
+                        cur_panel, requested=live_cores,
+                    )
 
             if read_state is not None:
                 fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(panel)
 
             def fit(fit_panel, correlation):
+                corr = float(correlation)
+                # A23-P1: if confidence batches were already materialised from the path pass's shared site_tape,
+                # fit the confidence model directly without a second site-level pass.
+                existing_batches = fit_emissions.get(corr) if (reuse and corr == release_correlation and confidence) else None
+                if existing_batches:
+                    return component_model(
+                        fit_panel, component_likelihoods, component_observed, sites, config, genetic_map,
+                        robustness_epsilon=epsilon, site_correlation=corr, batch_samples=fit_batch,
+                        cache_emissions=True, emission_builder=builder, fit_workspace_bytes=fit_workspace,
+                        cached_batches=existing_batches, copy_mass=copy_mass,
+                    )
+                maybe_replan(fit_panel)
                 held = {}
 
                 def keep(batch):
                     held[batch[2]] = batch
 
+                conf_sink = None
+                conf_held = None
+                if (
+                    reuse
+                    and confidence
+                    and corr == float(site_correlation)
+                    and read_state is not None
+                    and read_state.confidence_correlation is not None
+                    and float(read_state.confidence_correlation) == release_correlation
+                ):
+                    _, fit_bins = decoding_grid(fit_panel, config, genetic_map)
+                    if fit_bins.n_bins:
+                        conf_held = {}
+
+                        def keep_conf(batch):
+                            raw_b, elig_b, start_b, stop_b, inf_b, flags_b = batch
+                            if raw_b.confidence is not None:
+                                scaled_c = raw_b.raw * emissions.confidence_scale(
+                                    inf_b, fit_bins.starts, site_correlation, release_correlation, fit_bins.window_index
+                                )[:, None, :]
+                                conf_held[start_b] = (
+                                    raw_b.at_confidence(scaled_c), elig_b, start_b, stop_b, inf_b, flags_b
+                                )
+
+                        conf_sink = keep_conf
+
                 if reuse:
-                    fit_emissions[float(correlation)] = held
-                return component_model(
+                    fit_emissions[corr] = held
+                fitted = component_model(
                     fit_panel, component_likelihoods, component_observed, sites, config, genetic_map,
-                    robustness_epsilon=epsilon, site_correlation=float(correlation), batch_samples=fit_batch,
+                    robustness_epsilon=epsilon, site_correlation=corr, batch_samples=fit_batch,
                     cache_emissions=(
                         _packed_bytes(fit_panel, component_likelihoods.shape[0], config, genetic_map) <= budget
                         if hold_fit is None else hold_fit
                     ),
-                    emission_builder=builder, fit_workspace_bytes=fit_workspace, emission_sink=keep if reuse else None,
+                    emission_builder=builder, fit_workspace_bytes=fit_workspace,
+                    emission_sink=keep if reuse else None,
+                    confidence_sink=conf_sink,
                     copy_mass=copy_mass,
                 )
+                if conf_held is not None and len(conf_held) == len(held) and len(conf_held) > 0:
+                    fit_emissions[release_correlation] = conf_held
+                return fitted
 
             # Progress records (resume after an interruption): the copying model, the label-continuity outcome, any
             # post-relabelling copying model, and each decoded sample batch, each published as soon as it is final and
@@ -791,32 +926,34 @@ def paint_chromosome(
                 model = fit(panel, site_correlation)
                 if progress is not None:
                     progress.save(f"c{component_index}/model", dict(model=None if model is None else to_payload(model)))
-            saved = None if progress is None else progress.load(f"c{component_index}/continuity")
             if label_continuity is not None:
                 painted = panel
-            elif saved is not None:
-                outcome = from_payload(LabelContinuity, saved["outcome"])
-                painted = relabel_rows(panel, outcome.row_maps) if outcome.accepted else panel
             else:
-                painted, outcome = relabel_component(
-                    panel,
-                    component_likelihoods,
-                    component_observed,
-                    sites,
-                    config,
-                    genetic_map,
-                    model=model,
-                    robustness_epsilon=epsilon, site_correlation=site_correlation,
-                    batch_samples=component_batch,
-                    reverse=reverse,
-                    census_sink=census_sink,
-                    emission_builder=builder,
-                    emission_cache_bytes=budget,
-                )
-                if progress is not None:
-                    progress.save(f"c{component_index}/continuity", dict(outcome=to_payload(outcome)))
+                saved = None if progress is None else progress.load(f"c{component_index}/continuity")
+                if saved is not None:
+                    outcome = from_payload(LabelContinuity, saved["outcome"])
+                    painted = relabel_rows(panel, outcome.row_maps) if outcome.accepted else panel
+                else:
+                    maybe_replan(panel)
+                    painted, outcome = relabel_component(
+                        panel,
+                        component_likelihoods,
+                        component_observed,
+                        sites,
+                        config,
+                        genetic_map,
+                        model=model,
+                        robustness_epsilon=epsilon, site_correlation=site_correlation,
+                        batch_samples=component_batch,
+                        reverse=reverse,
+                        census_sink=census_sink,
+                        emission_builder=builder,
+                        emission_cache_bytes=budget,
+                    )
+                    if progress is not None:
+                        progress.save(f"c{component_index}/continuity", dict(outcome=to_payload(outcome)))
             if label_continuity is None and outcome.accepted:
-                fit_emissions.pop(float(site_correlation), None)
+                fit_emissions.clear()
                 if read_state is not None:
                     fit_batch, component_batch, hold_fit, fit_workspace, reuse = plan(painted)
                 saved = None if progress is None else progress.load(f"c{component_index}/relabelled_model")
@@ -863,6 +1000,8 @@ def paint_chromosome(
                 # A restored model or coalesced fit buffer has no in-memory actions for the release decode.
                 fit_emissions.pop(float(site_correlation), None)
                 fit_emissions.pop(release_correlation, None)
+                fit_emissions.pop(float(LABEL_ERROR_CORRELATION), None)
+            maybe_replan(painted)
             decoding = decode_component(
                 painted,
                 component_likelihoods,
@@ -890,7 +1029,10 @@ def paint_chromosome(
             continuity.append(outcome)
             # Release-only paths, masks and posterior gates end here, before the next component, as does its resident
             # evidence copy.
-            del decoding, fit_emissions, component_likelihoods, component_observed
+            del decoding
+            fit_emissions.clear()
+            component_likelihoods = None
+            component_observed = None
         finally:
             lease.release()
     return Painting(

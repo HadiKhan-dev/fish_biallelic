@@ -51,11 +51,9 @@ from haplotype_reconstruction.contracts.painting import (
 )
 from haplotype_reconstruction.contracts.payload import _readonly, from_payload, to_payload
 from haplotype_reconstruction.contracts.pedigree import (
-    BirthOrderRecord,
-    DecisionTrace,
     EligibilityRecord,
-    ExclusionSummary,
     PreparedChromosome,
+    SummaryMapping,
 )
 from haplotype_reconstruction.contracts.refit import ComponentRefit, FounderRefit
 from haplotype_reconstruction.contracts.roles import freeze_record_arrays, record_field
@@ -820,60 +818,56 @@ def test_b246_bare_tuple_annotations_and_fit_summary_work_counters_roundtrip():
 
 def test_b247_summary_mapping_preserved_by_freeze_and_readonly():
     @dataclass(frozen=True)
+    class _OptionalSummary(SummaryMapping):
+        status: str = record_field("report", dtype="str")
+        details: list[dict[str, str]] | None = record_field("report", dtype="list[dict[str, str]] | None", default=None)
+
+    @dataclass(frozen=True)
+    class _ArraySummary(SummaryMapping):
+        values: np.ndarray = record_field("state", axes=("A",), dtype="float64")
+        count: int = record_field("state", dtype="int")
+
+    @dataclass(frozen=True)
     class _Wrapper:
-        exclusion: ExclusionSummary = record_field("state", dtype="ExclusionSummary")
+        optional: _OptionalSummary = record_field("state", dtype="_OptionalSummary")
         eligibility: EligibilityRecord = record_field("state", dtype="EligibilityRecord")
-        birth_order: BirthOrderRecord = record_field("state", dtype="BirthOrderRecord")
-        trace: DecisionTrace = record_field("state", dtype="DecisionTrace")
-        nested: dict[str, ExclusionSummary] = record_field("state", dtype="dict")
+        arr_summary: _ArraySummary = record_field("state", dtype="_ArraySummary")
+        nested: dict[str, _OptionalSummary] = record_field("state", dtype="dict")
 
         def __post_init__(self) -> None:
             freeze_record_arrays(self)
 
-    excl = ExclusionSummary(
-        model="m", alpha=0.05, unresolved_rate_samples=0, conditional_on_supported_edge_directions=True,
-        candidate_dyads=4, contigs=1, status="ok", released=2, chromosomes=None,
-    )
+    opt = _OptionalSummary(status="ok", details=None)
     elig = EligibilityRecord(
         policy="every_sequenced_sample", sample_count=4, eligible_child_count=2, candidate_parent_sample_count=4,
         minimum_parent_candidates_per_target=3, maximum_parent_candidates_per_target=3,
         minimum_parent_pairs_per_target=3, maximum_parent_pairs_per_target=3,
         individual_parentage_ground_truth=False, sample_metadata=False, parent_slot_basis="unordered",
     )
-    bo = BirthOrderRecord(10, 50, 20, 0, 0, 0, 0, 0)
-    raw_genetic = np.array([1.0, 2.0], dtype=np.float64)
-    trace = DecisionTrace(
-        genetic=raw_genetic,
-        structural_state=np.zeros(2, dtype=np.float64),
-        structural_identity=np.zeros(2, dtype=np.float64),
-        testable=np.ones(2, dtype=np.bool_),
-        direction=np.zeros(2, dtype=np.float64),
-        birth_order=np.zeros(2, dtype=np.float64),
-        orientation_log_odds=np.zeros((2, 2), dtype=np.float64),
-        birth_order_sweeps=5,
-    )
+    raw_values = np.array([1.0, 2.0], dtype=np.float64)
+    arr_sum = _ArraySummary(values=raw_values, count=5)
 
-    # SummaryMapping.__post_init__ freezes DecisionTrace arrays without mutating caller's buffer.
-    assert raw_genetic.flags.writeable is True
-    assert trace.genetic.flags.writeable is False
+    # SummaryMapping.__post_init__ freezes arrays without mutating caller's buffer.
+    assert raw_values.flags.writeable is True
+    assert arr_sum.values.flags.writeable is False
 
-    wrapped = _Wrapper(exclusion=excl, eligibility=elig, birth_order=bo, trace=trace, nested={"e": excl})
-    assert isinstance(wrapped.exclusion, ExclusionSummary)
-    assert wrapped.exclusion.chromosomes is None
-    assert "chromosomes" not in wrapped.exclusion  # SummaryMapping omits None from Mapping view
+    wrapped = _Wrapper(optional=opt, eligibility=elig, arr_summary=arr_sum, nested={"e": opt})
+    assert isinstance(wrapped.optional, _OptionalSummary)
+    assert wrapped.optional.details is None
+    assert "details" not in wrapped.optional  # SummaryMapping omits None from Mapping view
     assert isinstance(wrapped.eligibility, EligibilityRecord)
-    assert isinstance(wrapped.birth_order, BirthOrderRecord)
-    assert isinstance(wrapped.trace, DecisionTrace)
-    assert wrapped.trace.genetic.flags.writeable is False
-    assert isinstance(wrapped.nested["e"], ExclusionSummary)
-    assert wrapped.nested["e"].chromosomes is None
+    assert isinstance(wrapped.arr_summary, _ArraySummary)
+    assert wrapped.arr_summary.values.flags.writeable is False
+    assert isinstance(wrapped.nested["e"], _OptionalSummary)
+    assert wrapped.nested["e"].details is None
 
     # payload._readonly preserves SummaryMapping types & None fields too.
-    ro_excl = _readonly(excl)
-    assert isinstance(ro_excl, ExclusionSummary) and ro_excl.chromosomes is None
-    ro_trace = _readonly(trace)
-    assert isinstance(ro_trace, DecisionTrace) and ro_trace.genetic.flags.writeable is False
-    assert from_payload(ExclusionSummary, to_payload(wrapped.exclusion)) == excl
+    ro_opt = _readonly(opt)
+    assert isinstance(ro_opt, _OptionalSummary) and ro_opt.details is None
+    ro_arr = _readonly(arr_sum)
+    assert isinstance(ro_arr, _ArraySummary) and ro_arr.values.flags.writeable is False
+    assert from_payload(_OptionalSummary, to_payload(wrapped.optional)) == opt
+    assert from_payload(EligibilityRecord, to_payload(wrapped.eligibility)) == elig
 
 
 # ---------------------------------------------------------------------------

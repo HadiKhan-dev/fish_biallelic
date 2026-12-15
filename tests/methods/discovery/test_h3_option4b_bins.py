@@ -44,7 +44,8 @@ def _direct_option4b_cost(likelihoods, observed, haplotypes, cohort, intervals, 
     u_entry = B.unknown_entry(mass, k)
     n, n_s, n_bins = per_bin.shape
     unk = B.unknown_copies(k)
-    alpha = per_bin[:, :, 0] - (u_entry * unk)[None, :]
+    add_pen, drop_pen = max(float(u_entry), 0.0), max(-float(u_entry), 0.0)
+    alpha = per_bin[:, :, 0] - (add_pen * unk + drop_pen * (2.0 - unk))[None, :]
     for b in range(1, n_bins):
         trans = B._transition_cost_matrix(k, float(pen[b - 1]), u_entry)
         alpha = (alpha[:, :, None] - trans[None, :, :]).max(axis=1) + per_bin[:, :, b]

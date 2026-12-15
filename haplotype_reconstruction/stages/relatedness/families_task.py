@@ -13,11 +13,11 @@ import numpy as np
 from ...engine.cpu import thread_team
 from ...science.relatedness.parameters import FamilyParameters, RateParameters
 from ...science.relatedness.rate import decide, estimate_rate
-from ...science.relatedness.run import concatenate_terms, contig_terms, fit_families, with_sources
+from ...science.relatedness.run import ContigTerms, combine_with_sources, contig_terms, fit_families
 from ...store.protocol import claim
 from ...store.store import CheckpointStore
 from . import families_records as records
-from .evidence_pass import upstream_identities, bound_inputs, EvidenceInput, evidence_pass
+from .evidence_pass import EvidenceArrays, EvidenceInput, bound_inputs, evidence_pass, upstream_identities
 
 __all__ = ["run", "run_stage"]
 
@@ -45,18 +45,19 @@ def run(
     from ...store.protocol import NumericalPolicy
 
     store = CheckpointStore(root, nthreads=team)
+    run_manifest = store.manifest("run")
     manifest = dict(
         contigs=tuple(item.contig for item in inputs), sample_ids=sample_ids,
         parameters={
             "relatedness": to_payload(parameters),
             "rate": to_payload(rate),
         },
-        ties={"reverse": reverse}, numerical_policy=to_payload(NumericalPolicy.current()),
+        ties={"reverse": reverse},
+        numerical_policy=(run_manifest or {}).get("numerical_policy", to_payload(NumericalPolicy.current())),
     )
     # These inputs have already been checked by evidence_pass; the reader derives the same named map/evidence set.
     from ..observation import records as observation_records
 
-    run_manifest = store.manifest("run")
     observation_identity = observation_records.bound_identity(store, run_manifest)
     outlier_rate = observation_records.outlier_rate_blocks(_ManifestReader(run_manifest), store)
     allele_misread = observation_records.allele_misread()
@@ -64,31 +65,33 @@ def run(
         store, manifest, product="families",
         upstream=dict(upstream_identities(inputs), observation=observation_identity),
     ).identity
-    file = CheckpointStore(root, nthreads=team).run
+    file = store.run
     with claim(file, records.KEY, derivation) as compute:
         if not compute:
             return derivation
-        from ...engine.cpu import claim_threads, current_budget
+        from ...engine.cpu import claim_threads
 
-        def terms_of(item, evidence):
+        def terms_of(item: EvidenceInput, evidence: EvidenceArrays) -> ContigTerms:
             claim_threads()  # each contig's terms on the task's current share
-            return contig_terms(evidence, item.genetic_map, parameters, outlier_rate=outlier_rate, allele_misread=allele_misread)
+            return contig_terms(
+                evidence, item.genetic_map, parameters, outlier_rate=outlier_rate, allele_misread=allele_misread
+            )
 
         with thread_team(default=team):
-            terms = evidence_pass(root, inputs, sample_ids, terms_of, team=team)
+            terms: list[ContigTerms | None] = list(evidence_pass(root, inputs, sample_ids, terms_of, team=team))
             # B3's record per contig (ADVICE2 17.3): read-sharing status, the consumers' reach, the median spacing
             sharing_record = dict(
-                read_sharing_status=tuple(t.read_sharing_status for t in terms),
-                read_sharing_reach_bp=tuple(int(t.read_sharing_reach_bp) for t in terms),
+                read_sharing_status=tuple(t.read_sharing_status for t in terms if t is not None),
+                read_sharing_reach_bp=tuple(int(t.read_sharing_reach_bp) for t in terms if t is not None),
                 site_spacing_bp=tuple(
                     float(np.median(np.diff(t.positions))) if t.positions is not None and len(t.positions) > 1
-                    else float("nan") for t in terms
+                    else float("nan") for t in terms if t is not None
                 ),
             )
-            # rl21: with two source populations, the ancestry classes' laws on every contig's terms (else unchanged).
-            terms, sources = with_sources(terms, parameters)
-            combined = concatenate_terms(
-                sample_ids, tuple(item.contig for item in inputs), terms, parameters, sources
+            # rl21: stream per-contig terms into preallocated combined buffers (packed 55-entry symmetric
+            # ancestry_child when source_populations == 2), releasing each contig as it is copied.
+            combined, sources = combine_with_sources(
+                sample_ids, tuple(item.contig for item in inputs), terms, parameters, consume=True
             )
             del terms  # the concatenated copy alone is read from here on
             # The task starts beside discovery with the CPUs it was given (often one); every search step re-reads its

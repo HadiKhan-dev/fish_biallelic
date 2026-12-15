@@ -93,6 +93,14 @@ EMISSION_RESCALE_BELOW = 1e-150
 # reference window; confidence_divisor = 8 -> r = 7/99, 14.1 effective sites per reference window). Applied to each
 # variable-size Morgan/physical reference window via D = 1 + max(n_w - 1, 0) * r.
 NOMINAL_WINDOW_SITES = 100
+# Reference short-read carry length (bp) below which read_design_effect equals Kish's window_design_effect identically
+# (preserving bit-identity on short paired-end libraries, typically 125-150 bp) and above which long-read ESS plus the
+# parameter-free sqrt(1 + (NOMINAL_WINDOW_SITES - 1) * r) residual dispersion floor and read_model heterozygote
+# anchoring engage smoothly (alpha_lr = max(0, 1 - SHORT_READ_CARRY_REF_BP / carry_bp)).
+SHORT_READ_CARRY_REF_BP = 500.0
+# Prior mass assigned to the cohort-frequency (BACKGROUND) donor state in the coherent foreign read chain
+# (probability); the remaining 1 - FOREIGN_BACKGROUND_PRIOR is distributed uniformly across the K named panel founders.
+FOREIGN_BACKGROUND_PRIOR = 0.05
 
 # Site correlation (dimensionless; divisor 1 + r (NOMINAL_WINDOW_SITES - 1) = 1) of the opt-in diagnostic chain
 # from which the legacy label-error statistic h = (u, v_0, v_1) is read when explicitly requested
@@ -630,8 +638,8 @@ class PaintingParameters:
         fine painting bins inside a parent reference window (0.50 cM).
     reference_window_morgans: maximum genetic width (Morgans) of a reference window (0.20 cM: keeps 30 kb long reads
         inside windows and keeps pedigree class_transfer_cache well under 1 GiB at K = 30).
-    reference_window_max_bp: physical upper bound (bp) on dense reference windows (200 kb: protects map_scale under
-        5x-10x too-low fallback maps and subdivides Delta M = 0 coldspots).
+    reference_window_max_bp: physical upper bound (bp) on dense reference windows (200 kb: bounds window physical span
+        under 5x-10x too-low fallback maps and subdivides Delta M = 0 coldspots).
     reference_window_min_bp: physical lower bound (bp) on reference windows (25 kb: prevents 5x-high fallback maps
         from shrinking windows to 8-14 kb, except when reference_window_max_sites or reference_window_merge_max_morgans
         forces a split).
@@ -648,7 +656,7 @@ class PaintingParameters:
     minimum_release_posterior: tau of the release rule; a track pair is released when the posterior probability
         that both tracks copy its unordered class pair faithfully (no panel error) is >= tau, or (stage 2) that of
         its local allele-equivalence pair, if directly read-supported. The evidence level of the release the
-        pedigree's schedules and map-scale frames and the family phase's tie boundaries read (the other internal
+        pedigree's schedules and the family phase's tie boundaries read (the other internal
         readers read the label-pair posterior, 4.36); the published calls
         (ComponentPainting.published_status, published_view) apply the same rule at the shared release posterior
         1 - RELEASE_ERROR.
@@ -931,7 +939,7 @@ class PaintingParameters:
         default=200_000,
         metadata={
             "provenance": (
-                "Physical upper bound on dense reference windows (200 kb; Wave 0C H12): protects pedigree map_scale "
+                "Physical upper bound on dense reference windows (200 kb; Wave 0C H12): bounds window physical span "
                 "under 5x-10x too-low fallback maps and subdivides Delta M = 0 coldspots."
             ),
             "role": "state",
@@ -1085,7 +1093,7 @@ class PaintingParameters:
         default=0.9,
         metadata={
             "provenance": (
-                "Evidence level (probability) of the release read by the pedigree's schedules and map-scale frames and "
+                "Evidence level (probability) of the release read by the pedigree's schedules and "
                 "the family phase's tie boundaries, which absorb label errors in their own models (the contamination "
                 "screen, the founder refit and the pedigree's label errors read the label-pair posterior, 4.36); not "
                 "user-facing: the published calls use RELEASE_POSTERIOR (docs/methods/release.md). Moving the 4.35 "
@@ -1196,6 +1204,16 @@ class PaintingParameters:
             raise SettingsError("invalid joint observation calibration parameters")
         if self.estimation_iterations < 1:
             raise SettingsError("robustness estimation requires at least one EM update")
+        if not np.isfinite(self.initial_switch_rate) or self.initial_switch_rate <= 0.0:
+            raise SettingsError("initial_switch_rate must be finite and positive")
+        if not np.isfinite(self.estimate_grid) or self.estimate_grid <= 0.0:
+            raise SettingsError("estimate_grid must be finite and positive")
+        if not np.isfinite(self.emission_log_floor) or self.emission_log_floor > 0.0:
+            raise SettingsError("emission_log_floor must be finite and <= 0")
+        if not np.isfinite(self.viterbi_tie) or self.viterbi_tie < 0.0:
+            raise SettingsError("viterbi_tie must be finite and nonnegative")
+        if self.label_continuity_check_budget < 0:
+            raise SettingsError("label_continuity_check_budget must be >= 0")
         if not np.isfinite(self.max_bin_morgans) or self.max_bin_morgans <= 0.0:
             raise SettingsError("max_bin_morgans must be finite and positive")
         if self.max_bin_sites <= 0:

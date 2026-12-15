@@ -23,19 +23,17 @@ class RecombinationMap:
     called_rate_cM_per_Mb, covered_bp (union of observable sequence), effective_meioses, rate_cM_per_Mb,
     cM_on_covered_bp; cumulative_observed_cM float64 [B+1] (cumulative over covered sequence; gaps omitted)."""
 
-    edges_bp: NDArray[np.float64] = record_field("report", axes=("Bm+1",), units="bp", dtype="float64")
-    crossover_count: NDArray[np.float64] = record_field("report", axes=("Bm",), units="count", dtype="float64")
-    exposure_meiosis_bp: NDArray[np.float64] = record_field("report", axes=("Bm",), units="meiosis-bp", dtype="float64")
-    expected_crossovers: NDArray[np.float64] = record_field("report", axes=("Bm",), units="count", dtype="float64")
-    called_exposure_meiosis_bp: NDArray[np.float64] = record_field(
-        "report", axes=("Bm",), units="meiosis-bp", dtype="float64"
-    )
-    called_rate_cM_per_Mb: NDArray[np.float64] = record_field("report", axes=("Bm",), units="cM/Mb", dtype="float64")
-    covered_bp: NDArray[np.float64] = record_field("report", axes=("Bm",), units="bp", dtype="float64")
-    effective_meioses: NDArray[np.float64] = record_field("report", axes=("Bm",), units="count", dtype="float64")
-    rate_cM_per_Mb: NDArray[np.float64] = record_field("report", axes=("Bm",), units="cM/Mb", dtype="float64")
-    cM_on_covered_bp: NDArray[np.float64] = record_field("report", axes=("Bm",), units="cM", dtype="float64")
-    cumulative_observed_cM: NDArray[np.float64] = record_field("report", axes=("Bm+1",), units="cM", dtype="float64")
+    edges_bp: NDArray[np.float64] = record_field("report", units="bp")
+    crossover_count: NDArray[np.float64] = record_field("report", units="count")
+    exposure_meiosis_bp: NDArray[np.float64] = record_field("report", units="meiosis-bp")
+    expected_crossovers: NDArray[np.float64] = record_field("report", units="count")
+    called_exposure_meiosis_bp: NDArray[np.float64] = record_field("report", units="meiosis-bp")
+    called_rate_cM_per_Mb: NDArray[np.float64] = record_field("report", units="cM/Mb")
+    covered_bp: NDArray[np.float64] = record_field("report", units="bp")
+    effective_meioses: NDArray[np.float64] = record_field("report", units="count")
+    rate_cM_per_Mb: NDArray[np.float64] = record_field("report", units="cM/Mb")
+    cM_on_covered_bp: NDArray[np.float64] = record_field("report", units="cM")
+    cumulative_observed_cM: NDArray[np.float64] = record_field("report", units="cM")
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -45,36 +43,33 @@ class RecombinationMap:
 class JunctionLocus:
     """One row of the junction table (a locus of overlapping reported call intervals)."""
 
-    contig: str = record_field("report", axes=(), units="1", dtype="str")
-    locus: str = record_field("report", axes=(), units="1", dtype="str")
-    left_bp: int = record_field("report", axes=(), units="bp", dtype="int")
-    right_bp: int = record_field("report", axes=(), units="bp", dtype="int")
-    calls_left_bp: int = record_field("report", axes=(), units="bp", dtype="int")
-    calls_right_bp: int = record_field("report", axes=(), units="bp", dtype="int")
-    calls: int = record_field("report", axes=(), units="1", dtype="int")
-    parents_with_calls: int = record_field("report", axes=(), units="1", dtype="int")
-    odd_meioses: int = record_field("report", axes=(), units="1", dtype="int")
-    decidable_meioses: int = record_field("report", axes=(), units="1", dtype="int")
-    switch_fraction: float = record_field("report", axes=(), units="1", dtype="float")
-    flip_adjusted_switch_fraction: float = record_field("report", axes=(), units="1", dtype="float")
-    hotspot_ceiling: float = record_field("report", axes=(), units="1", dtype="float")
-    mixed_parents: int = record_field("report", axes=(), units="1", dtype="int")
-    all_or_none_parents: int = record_field("report", axes=(), units="1", dtype="int")
-    parents: str = record_field("report", axes=(), units="1", dtype="str")
-    children: str = record_field("report", axes=(), units="1", dtype="str")
-    mixing_log_lr: float = record_field("report", axes=(), units="nats", dtype="float")
-    paired_locus: str = record_field("call", axes=(), units="1", dtype="str")
-    paired_odd_meioses: int = record_field("report", axes=(), units="1", dtype="int")
-    pairing_log_lr: float = record_field("report", axes=(), units="nats", dtype="float")
-    pairing_tests: int = record_field("report", axes=(), units="1", dtype="int")
-    junction_log_lr: float = record_field("report", axes=(), units="nats", dtype="float")
-    flagged: bool = record_field("call", axes=(), units="1", dtype="bool")
-    interpretation: str = record_field("call", axes=(), units="1", dtype="str")
-    nearest_supplied_breakpoint: str = record_field("report", axes=(), units="1", dtype="str")
-    breakpoint_distance_bp: float = record_field("report", axes=(), units="bp", dtype="float")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    contig: str = record_field("report")
+    locus: str = record_field("report")
+    left_bp: int = record_field("report", units="bp")
+    right_bp: int = record_field("report", units="bp")
+    calls_left_bp: int = record_field("report", units="bp")
+    calls_right_bp: int = record_field("report", units="bp")
+    calls: int = record_field("report")
+    parents_with_calls: int = record_field("report")
+    odd_meioses: int = record_field("report")
+    decidable_meioses: int = record_field("report")
+    switch_fraction: float = record_field("report")
+    flip_adjusted_switch_fraction: float = record_field("report")
+    hotspot_ceiling: float = record_field("report")
+    mixed_parents: int = record_field("report")
+    all_or_none_parents: int = record_field("report")
+    parents: str = record_field("report")
+    children: str = record_field("report")
+    mixing_log_lr: float = record_field("report", units="nats")
+    paired_locus: str = record_field("call")
+    paired_odd_meioses: int = record_field("report")
+    pairing_log_lr: float = record_field("report", units="nats")
+    pairing_tests: int = record_field("report")
+    junction_log_lr: float = record_field("report", units="nats")
+    flagged: bool = record_field("call")
+    interpretation: str = record_field("call")
+    nearest_supplied_breakpoint: str = record_field("report")
+    breakpoint_distance_bp: float = record_field("report", units="bp")
 
 
 @dataclass(frozen=True)
@@ -82,11 +77,11 @@ class AppliedBreakpoints:
     """Supplied order breakpoints of the contig: breakpoints int64 (k, 2) and reversed segments int64 (j, 2)
     (1-based inclusive bp), their reasons, masked sites, and the assembly component of every decoded segment."""
 
-    breakpoints: NDArray[np.int64] = record_field("obs", axes=("Q", "2"), units="bp", dtype="int64")
-    reversed_segments: NDArray[np.int64] = record_field("obs", axes=("R", "2"), units="bp", dtype="int64")
-    reasons: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="str")
-    masked_sites: int = record_field("report", axes=(), units="site", dtype="int")
-    segment_components: NDArray[np.int32] = record_field("state", axes=("C",), units="1", dtype="int32")
+    breakpoints: NDArray[np.int64] = record_field("obs", units="bp")
+    reversed_segments: NDArray[np.int64] = record_field("obs", units="bp")
+    reasons: tuple[str, ...] = record_field("obs")
+    masked_sites: int = record_field("report", units="site")
+    segment_components: NDArray[np.int32] = record_field("state")
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -96,24 +91,21 @@ class AppliedBreakpoints:
 class RecombinationSummary:
     """One row of the recombination summary table."""
 
-    contig: str = record_field("report", axes=(), units="1", dtype="str")
-    meioses: int = record_field("report", axes=(), units="1", dtype="int")
-    observable_meioses: int = record_field("report", axes=(), units="1", dtype="int")
-    crossovers: int = record_field("report", axes=(), units="1", dtype="int")
-    expected_crossovers: float = record_field("report", axes=(), units="1", dtype="float")
-    unresolved_bins: int = record_field("report", axes=(), units="1", dtype="int")
-    exposure_meiosis_bp: float = record_field("report", axes=(), units="meiosis-bp", dtype="float")
-    covered_bp: float = record_field("report", axes=(), units="bp", dtype="float")
-    cumulative_observed_cM: float = record_field("report", axes=(), units="cM", dtype="float")
-    uncovered_bins: int = record_field("report", axes=(), units="1", dtype="int")
-    order_breakpoints: int = record_field("report", axes=(), units="1", dtype="int")
-    order_breakpoint_masked_sites: int = record_field("report", axes=(), units="1", dtype="int")
-    junction_loci: int = record_field("report", axes=(), units="1", dtype="int")
-    junction_loci_flagged: int = record_field("report", axes=(), units="1", dtype="int")
-    family_phase_converged: bool = record_field("state", axes=(), units="1", dtype="bool")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    contig: str = record_field("report")
+    meioses: int = record_field("report")
+    observable_meioses: int = record_field("report")
+    crossovers: int = record_field("report")
+    expected_crossovers: float = record_field("report")
+    unresolved_bins: int = record_field("report")
+    exposure_meiosis_bp: float = record_field("report", units="meiosis-bp")
+    covered_bp: float = record_field("report", units="bp")
+    cumulative_observed_cM: float = record_field("report", units="cM")
+    uncovered_bins: int = record_field("report")
+    order_breakpoints: int = record_field("report")
+    order_breakpoint_masked_sites: int = record_field("report")
+    junction_loci: int = record_field("report")
+    junction_loci_flagged: int = record_field("report")
+    family_phase_converged: bool = record_field("state")
 
 
 @dataclass(frozen=True)
@@ -132,28 +124,24 @@ class Recombination:
     """
 
     schema: int = schema_field(2)
-    contig: str = record_field("obs", axes=(), units="1", dtype="str")
-    sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
-    edge_parent: NDArray[np.int64] = record_field("call", axes=("E",), units="1", dtype="int64")
-    edge_child: NDArray[np.int64] = record_field("call", axes=("E",), units="1", dtype="int64")
-    edge_slot: NDArray[np.int64] = record_field("call", axes=("E",), units="1", dtype="int64")
-    crossover_offsets: NDArray[np.int64] = record_field("call", axes=("E+1",), units="1", dtype="int64")
-    crossovers: NDArray[np.float64] = record_field(
-        "call", axes=("Q", "5"), units="bp,bp,probability,probability,index", dtype="float64"
-    )
-    reported_intervals: NDArray[np.int64] = record_field("call", axes=("Q", "2"), units="bp", dtype="int64")
-    in_reversed_segment: NDArray[np.bool_] = record_field("call", axes=("Q",), units="1", dtype="bool")
-    callable_offsets: NDArray[np.int64] = record_field("call", axes=("E+1",), units="1", dtype="int64")
-    callable_spans: NDArray[np.float64] = record_field("call", axes=("R", "3"), units="bp,bp,index", dtype="float64")
-    marker_counts: NDArray[np.int64] = record_field("report", axes=("E", "3"), units="1", dtype="int64")
-    expected_crossovers: NDArray[np.float64] = record_field("report", axes=("E", "Bm"), units="1", dtype="float64")
-    exposure: NDArray[np.float64] = record_field("report", axes=("E", "Bm"), units="meiosis-bp", dtype="float64")
-    map: RecombinationMap = record_field("report", axes=(), units="1", dtype="RecombinationMap")
-    junctions: tuple[JunctionLocus, ...] = record_field("report", axes=(), units="1", dtype="JunctionLocus")
-    order_breakpoints: AppliedBreakpoints | None = record_field(
-        "state", axes=(), units="1", dtype="AppliedBreakpoints | None"
-    )
-    summary: RecombinationSummary = record_field("report", axes=(), units="1", dtype="RecombinationSummary")
+    contig: str = record_field("obs")
+    sample_ids: tuple[str, ...] = record_field("obs")
+    edge_parent: NDArray[np.int64] = record_field("call")
+    edge_child: NDArray[np.int64] = record_field("call")
+    edge_slot: NDArray[np.int64] = record_field("call")
+    crossover_offsets: NDArray[np.int64] = record_field("call")
+    crossovers: NDArray[np.float64] = record_field("call", units="bp,bp,probability,probability,index")
+    reported_intervals: NDArray[np.int64] = record_field("call", units="bp")
+    in_reversed_segment: NDArray[np.bool_] = record_field("call")
+    callable_offsets: NDArray[np.int64] = record_field("call")
+    callable_spans: NDArray[np.float64] = record_field("call", units="bp,bp,index")
+    marker_counts: NDArray[np.int64] = record_field("report")
+    expected_crossovers: NDArray[np.float64] = record_field("report")
+    exposure: NDArray[np.float64] = record_field("report", units="meiosis-bp")
+    map: RecombinationMap = record_field("report")
+    junctions: tuple[JunctionLocus, ...] = record_field("report")
+    order_breakpoints: AppliedBreakpoints | None = record_field("state")
+    summary: RecombinationSummary = record_field("report")
 
     def edge_crossovers(self, edge: int) -> NDArray[np.float64]:
         return self.crossovers[self.crossover_offsets[edge] : self.crossover_offsets[edge + 1]]

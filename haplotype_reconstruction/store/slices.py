@@ -88,10 +88,11 @@ class WindowArray:
         first, stop, step = samples.indices(self.shape[0])
         if step != 1:
             raise ValueError("window reads require a contiguous sample slice")
+        if first >= stop:
+            return
         row_bytes = self.shape[1] * self.dtype.itemsize * int(np.prod(self.shape[2:], dtype=np.int64))
         if not row_bytes:
-            if first < stop:
-                yield slice(first, stop)
+            yield slice(first, stop)
             return
         chunks, starts = self.reader.groups[self.group]
         while first < stop:
@@ -113,9 +114,21 @@ class WindowArray:
         if isinstance(columns, slice):
             columns = np.arange(*columns.indices(self.shape[1]), dtype=np.int64)
         else:
-            columns = np.asarray(columns, dtype=np.int64)
-        if columns.ndim != 1:
-            raise ValueError("window reads require a 1D column index array")
+            raw_columns = np.asarray(columns)
+            if raw_columns.ndim != 1:
+                raise ValueError("window reads require a 1D column index array")
+            if raw_columns.dtype == np.bool_:
+                if len(raw_columns) != self.shape[1]:
+                    raise IndexError(
+                        f"boolean column mask length {len(raw_columns)} does not match width {self.shape[1]}"
+                    )
+                columns = np.flatnonzero(raw_columns).astype(np.int64, copy=False)
+            elif raw_columns.size == 0 and not isinstance(columns, np.ndarray):
+                columns = np.empty(0, dtype=np.int64)
+            elif raw_columns.dtype.kind not in "iu":
+                raise TypeError(f"window column indices must be integers or a boolean mask, not {raw_columns.dtype}")
+            else:
+                columns = raw_columns.astype(np.int64, copy=False)
         n_rows = max(0, stop - start)
         n_cols = len(columns)
         width = self.shape[1]
@@ -174,12 +187,14 @@ class ArrayReader:
     gathering, without nested I/O teams.
     """
 
-    def __init__(self, handle, start, end, metadata_offset, expected_buffers, keys, nthreads, context, *, path=()):
+    def __init__(
+        self, handle, start, end, metadata_offset, expected_buffers, keys, nthreads, context, *, path=(), check=None
+    ):
         self.handle, self.context = handle, context
         self.closed = False
         self.groups, self.cache, self.cache_bytes = [], OrderedDict(), 0
         handle.seek(start)
-        buffers, locations = [], []
+        locations = []
         for descriptors, offsets, total, n_chunks in codec._buffer_group_headers(
             handle, metadata_offset, expected_buffers
         ):
@@ -190,35 +205,27 @@ class ArrayReader:
                 position += chunk[0]
             group = len(self.groups)
             self.groups.append((chunks, raw_starts))
-            for (size, _readonly), offset in zip(descriptors, offsets, strict=False):
-                buffers.append(np.empty(size, dtype=np.uint8))
+            for _descriptor, offset in zip(descriptors, offsets, strict=False):
                 locations.append((group, offset))
         with tempfile.SpooledTemporaryFile(max_size=codec._METADATA_SPOOL_BYTES, mode="w+b") as metadata:
             codec._spool_metadata(handle, end, nthreads, metadata)
-            payload = codec._select_path(codec._unpickle(metadata, buffers), path, context)
-        spans = sorted(
-            (buffer.ctypes.data, buffer.nbytes, index) for index, buffer in enumerate(buffers) if buffer.nbytes
-        )
-        starts = [address for address, _, _ in spans]
+            record = codec._unpickle(metadata, codec._PlaceholderBuffers(expected_buffers))
+            if check is not None:
+                check(record)
+            payload = codec._select_path(record, path, context)
         self.arrays = {}
         for key in keys:
             array = payload[key]
-            if (
-                not isinstance(array, np.ndarray)
-                or array.dtype.hasobject
-                or array.ndim < 2
-                or not array.flags.c_contiguous
-            ):
+            if isinstance(array, codec._BufRef):
+                is_c = array.order == "C" or array.nbytes == 0 or sum(1 for d in array.shape if d > 1) <= 1
+                if array.dtype.hasobject or array.ndim < 2 or not is_c:
+                    raise TypeError(
+                        f"{context}: window item {key!r} must be a C-contiguous numeric array with >=2 axes"
+                    )
+                group, offset = locations[array.index] if array.nbytes else (None, 0)
+                self.arrays[key] = WindowArray(self, array.shape, array.dtype, group, offset)
+            else:
                 raise TypeError(f"{context}: window item {key!r} must be a C-contiguous numeric array with >=2 axes")
-            group, offset = None, 0
-            if array.nbytes:
-                span = bisect.bisect_right(starts, array.ctypes.data) - 1
-                if span < 0 or array.ctypes.data + array.nbytes > spans[span][0] + spans[span][1]:
-                    raise ValueError(f"{context}: window item {key!r} has no array buffer")
-                address, _, index = spans[span]
-                group, offset = locations[index]
-                offset += array.ctypes.data - address
-            self.arrays[key] = WindowArray(self, array.shape, array.dtype, group, offset)
 
     def __getitem__(self, key):
         return self.arrays[key]

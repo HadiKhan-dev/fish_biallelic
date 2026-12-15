@@ -35,14 +35,11 @@ cache rely on it).
 from __future__ import annotations
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
 from .objective import (
-    _WIN_TUP3,
-    _WIN_TUP4,
-    _WIN_TUP5,
     backward_sites,
     backward_sites_lex,
     forward_sites,
@@ -58,23 +55,6 @@ from .overloads import overloads_for
 from .window import FOUNDERS, capacity, cover, samples_of, stretch, stretch_back
 from .window import boundary_costs as _boundary_costs
 
-_I16_2 = types.Array(types.int16, 2, "C", readonly=False)
-_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
-_I64_1_RO = types.Array(types.int64, 1, "C", readonly=True)
-_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
-_I64 = types.int64
-_FORWARD_LOCAL_OVERLOADS = (
-    (_I16_2, _I64, _WIN_TUP3, _I64_1, _F64_2, _I64, _I64),
-    (_I16_2, _I64, _WIN_TUP5, _I64_1_RO, _F64_2, _I64, _I64),
-    (_I16_2, _I64, _WIN_TUP5, _I64_1, _F64_2, _I64, _I64),
-    (_I16_2, _I64, _WIN_TUP4, _I64_1, _F64_2, _I64, _I64),
-)
-_BACKWARD_LOCAL_OVERLOADS = (
-    (_I16_2, _I64, _WIN_TUP3, _I64_1, _F64_2, _I64_1, _I64, _I64),
-    (_I16_2, _I64, _WIN_TUP5, _I64_1_RO, _F64_2, _I64_1, _I64, _I64),
-    (_I16_2, _I64, _WIN_TUP5, _I64_1, _F64_2, _I64_1, _I64, _I64),
-    (_I16_2, _I64, _WIN_TUP4, _I64_1, _F64_2, _I64_1, _I64, _I64),
-)
 
 # Largest pair-dosage table (sites x states int8) of one segment of a chromosome-wide message
 # kernel or of a candidate's blocks; a block larger than this forms its own segment.
@@ -328,51 +308,6 @@ def backward_chain_lex(haps, win, offsets, end, end_cnt, gperm, a, c):
     return out, out_cnt, scale
 
 
-@kernel(overloads=overloads_for(__name__, "max_lead"), inline="always", nogil=True)
-def max_lead(row):
-    """Maximum of row and the first state attaining it (four interleaved running maxima with
-    their first states, then combined: the pair a sequential scan finds)."""
-    n = len(row)
-    m0 = row[0]
-    i0 = 0
-    m1 = m0
-    i1 = 0
-    m2 = m0
-    i2 = 0
-    m3 = m0
-    i3 = 0
-    q = 1
-    while q + 4 <= n:
-        if row[q] > m0:
-            m0 = row[q]
-            i0 = q
-        if row[q + 1] > m1:
-            m1 = row[q + 1]
-            i1 = q + 1
-        if row[q + 2] > m2:
-            m2 = row[q + 2]
-            i2 = q + 2
-        if row[q + 3] > m3:
-            m3 = row[q + 3]
-            i3 = q + 3
-        q += 4
-    while q < n:
-        if row[q] > m0:
-            m0 = row[q]
-            i0 = q
-        q += 1
-    if m1 > m0 or (m1 == m0 and i1 < i0):
-        m0 = m1
-        i0 = i1
-    if m2 > m0 or (m2 == m0 and i2 < i0):
-        m0 = m2
-        i0 = i2
-    if m3 > m0 or (m3 == m0 and i3 < i0):
-        m0 = m3
-        i0 = i3
-    return m0, i0
-
-
 @kernel(overloads=overloads_for(__name__, "forward_boundaries_lex"), cache=True, parallel=True, nogil=True)
 def forward_boundaries_lex(haps, win, offsets, start, start_cnt, a, c):
     """Carried forward messages and lexicographic switch costs at boundaries a..c (index 0..c-a)."""
@@ -460,7 +395,22 @@ def clamp_reverse_lex(carried, carried_cnt, entering):
     return out, out_cnt
 
 
-@kernel(overloads=_FORWARD_LOCAL_OVERLOADS, cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        (
+            "i16[2], i64, "
+            "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+            "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b)"
+            "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b), "
+            "i64[1], f64[2], i64*2"
+        ),
+        (
+            "i16[2], i64, (f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
+            "i64[1]:ro, f64[2], i64*2"
+        ),
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def forward_boundaries_local(haps_local, site_base, win, offsets, start, a, c):
     """forward_boundaries() reading alleles from a window-sliced int16 (K, span) array anchored at site_base."""
     founders = len(haps_local)
@@ -487,7 +437,22 @@ def forward_boundaries_local(haps_local, site_base, win, offsets, start, a, c):
     return out
 
 
-@kernel(overloads=_BACKWARD_LOCAL_OVERLOADS, cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        (
+            "i16[2], i64, "
+            "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+            "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b)"
+            "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b), "
+            "i64[1], f64[2], i64[1], i64*2"
+        ),
+        (
+            "i16[2], i64, (f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
+            "i64[1]:ro, f64[2], i64[1], i64*2"
+        ),
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def backward_chain_local(haps_local, site_base, win, offsets, end, gperm, a, c):
     """backward_chain() reading alleles from a window-sliced int16 (K, span) array anchored at site_base."""
     founders = len(haps_local)
@@ -515,25 +480,6 @@ def backward_chain_local(haps_local, site_base, win, offsets, end, gperm, a, c):
                 out[b - a, s] = row
         b1 = b0
     return out, scale
-
-
-__all__ = [
-    "segments",
-    "messages",
-    "messages_lex",
-    "advance",
-    "advance_lex",
-    "forward_boundaries",
-    "forward_boundaries_local",
-    "forward_boundaries_lex",
-    "backward_chain",
-    "backward_chain_local",
-    "backward_chain_lex",
-    "max_lead",
-    "boundary_costs",
-    "clamp_reverse",
-    "clamp_reverse_lex",
-]
 
 
 @kernel(overloads=overloads_for(__name__, "update_messages"), cache=True, parallel=True, nogil=True)
@@ -664,3 +610,23 @@ def update_messages_lex(haps, win, offsets, changed, fwd, bwd, fcnt, bcnt, fscal
                     bwd[b, s, q] = row[q]
                     bcnt[b, s, q] = cnt[q]
                 dirty[s - s0] = not same
+
+
+__all__ = [
+    "segments",
+    "messages",
+    "messages_lex",
+    "advance",
+    "advance_lex",
+    "forward_boundaries",
+    "forward_boundaries_local",
+    "forward_boundaries_lex",
+    "backward_chain",
+    "backward_chain_local",
+    "backward_chain_lex",
+    "boundary_costs",
+    "clamp_reverse",
+    "clamp_reverse_lex",
+    "update_messages",
+    "update_messages_lex",
+]

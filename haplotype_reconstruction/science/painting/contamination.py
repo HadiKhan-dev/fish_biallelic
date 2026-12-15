@@ -47,7 +47,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...core.errors import InvariantError
 from ...core.kernels import kernel
@@ -60,7 +60,7 @@ from .parameters import (
     CONTAMINATION_ERROR_GRID as ERROR_GRID,
 )
 from .parameters import (
-    CONTAMINATION_GOLDEN_STEPS,
+    CONTAMINATION_GOLDEN_STEPS as CONTAMINATION_GOLDEN_STEPS,
 )
 from .parameters import (
     CONTAMINATION_NORMAL_MAD_SCALE as _NORMAL_MAD_SCALE,
@@ -111,16 +111,27 @@ def donor_probabilities(error: float) -> np.ndarray:
 
 def cohort_sums(alt: np.ndarray, depth: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per site: the sum of the libraries' ALT read fractions and the number of libraries with reads (int [N, L])."""
-    observed = depth > 0
-    fraction = np.divide(alt, depth, out=np.zeros(alt.shape, dtype=np.float64), where=observed)
-    return fraction.sum(axis=0), observed.sum(axis=0)
+    n_samples, n_sites = depth.shape
+    fraction_sum = np.zeros(n_sites, dtype=np.float64)
+    observed_count = np.zeros(n_sites, dtype=np.int64)
+    # Chunk samples to avoid allocating a full float64[N, L] fraction temporary (~800 MiB at N=300, L=330k).
+    chunk = 16
+    for lo in range(0, n_samples, chunk):
+        hi = min(n_samples, lo + chunk)
+        d = depth[lo:hi]
+        obs = d > 0
+        frac = np.divide(alt[lo:hi], d, out=np.zeros(d.shape, dtype=np.float64), where=obs)
+        fraction_sum += frac.sum(axis=0)
+        observed_count += obs.sum(axis=0)
+    return fraction_sum, observed_count
 
 
 def leave_one_out_frequency(alt_i, depth_i, fraction_sum, observed_count) -> np.ndarray:
     """q at every site for library i: the other libraries' mean ALT read fraction (nan where none has reads)."""
     own = np.divide(alt_i, depth_i, out=np.zeros(len(alt_i), dtype=np.float64), where=depth_i > 0)
     others = observed_count - (depth_i > 0)
-    return np.divide(fraction_sum - own, others, out=np.full(len(alt_i), np.nan), where=others > 0)
+    out = np.divide(fraction_sum - own, others, out=np.full(len(alt_i), np.nan), where=others > 0)
+    return np.clip(out, 0.0, 1.0, out=out)
 
 
 @dataclass(frozen=True)
@@ -151,12 +162,44 @@ class SoftSites:
         """The sites' distinct (q bin, ALT, depth) read cells: the bin, ALT and depth of each distinct cell [U] and
         each site's cell [M]. A site's binomial terms depend on it only through its read cell, so every evaluation
         computes them once per cell (U is far below M at low depth)."""
-        alt = self.alt.astype(np.int64)
-        depth = self.depth.astype(np.int64)
+        if not len(self.bins):
+            return (
+                np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.int64),
+            )
+        bins = np.asarray(self.bins, dtype=np.int64)
+        alt = np.asarray(self.alt, dtype=np.int64)
+        depth = np.asarray(self.depth, dtype=np.int64)
         span = int(depth.max()) + 1
-        cells, site = np.unique((self.bins * span + alt) * span + depth, return_inverse=True)
-        return (cells // (span * span), ((cells // span) % span).astype(np.float64), (cells % span).astype(np.float64),
-                site.ravel())
+        max_bin = int(bins.max())
+        # A39-09: guard signed int64 composite packing against overflow when depth >= ~1.9e8.
+        if (
+            span > 0
+            and int(bins.min()) >= 0
+            and int(alt.min()) >= 0
+            and int(depth.min()) >= 0
+            and (max_bin + 1) * span * span < (1 << 62)
+        ):
+            cells, site = np.unique((bins * span + alt) * span + depth, return_inverse=True)
+            return (
+                cells // (span * span),
+                ((cells // span) % span).astype(np.float64),
+                (cells % span).astype(np.float64),
+                site.ravel(),
+            )
+        keys = np.empty((len(bins), 3), dtype=np.int64)
+        keys[:, 0] = bins
+        keys[:, 1] = alt
+        keys[:, 2] = depth
+        uniq, site = np.unique(keys, axis=0, return_inverse=True)
+        return (
+            np.ascontiguousarray(uniq[:, 0], dtype=np.int64),
+            np.ascontiguousarray(uniq[:, 1], dtype=np.float64),
+            np.ascontiguousarray(uniq[:, 2], dtype=np.float64),
+            site.ravel(),
+        )
 
     @cached_property
     def _law(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
@@ -164,8 +207,10 @@ class SoftSites:
         law = np.ascontiguousarray(self.law.T, dtype=np.float64)
         weight = law[0] + law[1] + law[2]
         site = self._reads[3]
-        return law, weight, np.bincount(site, weights=weight, minlength=len(self._reads[0])), float(
-            np.dot(weight, np.log(weight)))
+        # A39-10: guard zero-weight rows against 0 * log(0) = NaN.
+        pos = weight > 0.0
+        wlw = float(np.dot(weight[pos], np.log(weight[pos]))) if np.any(pos) else 0.0
+        return law, weight, np.bincount(site, weights=weight, minlength=len(self._reads[0])), wlw
 
     def posterior(self, p: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
         """Under the ALT probability p [3, Q_BINS] of each painted genotype and q bin: the sites' marginal log
@@ -197,6 +242,16 @@ class SoftSites:
             return 0.0
         _, alt, depth, _ = self._reads
         return self._mixture([alt * np.log(theta[g]) + (depth - alt) * np.log1p(-theta[g]) for g in range(3)])[0]
+
+    def null_posterior(self, theta: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        """Marginal log likelihood and total (ALT, REF) [3] expected reads at alpha = 0 (common theta across q bins)."""
+        if not len(self.bins):
+            return 0.0, np.zeros(3), np.zeros(3)
+        _, alt, depth, _ = self._reads
+        ref = depth - alt
+        log_f = [alt * np.log(theta[g]) + ref * np.log1p(-theta[g]) for g in range(3)]
+        value, shares = self._mixture(log_f, shares=True)
+        return value, shares @ alt, shares @ ref
 
     def _mixture(self, log_f, *, shares: bool = False) -> tuple[float, np.ndarray | None]:
         """sum over sites of W log sum_g (law_g / W) f_g from log f_g [3][U] per read cell, and with ``shares`` the
@@ -242,44 +297,68 @@ def population_cells(alt_i, depth_i, law_i, q) -> tuple[np.ndarray, np.ndarray, 
 def _profile(alt_cells, ref_cells, heterozygote: float, foreign: np.ndarray) -> AlphaFit:
     """Joint profile over the own error grid and alpha of a cells log likelihood, sum over cells (g, x) of
     A log p + R log(1 - p) with p = (1 - alpha) theta_e(g) + alpha foreign(x) (foreign: the q-bin centres or the donor's
-    phi): for every error, the alpha grid, then a golden section in the best grid interval; the best error's fit and
-    the best alpha = 0 value. All errors at once (the golden sections run in lockstep); p as theta + alpha (foreign -
-    theta) and the sums over cells as products with the flattened cells (few array operations per golden step)."""
-    theta = np.stack((ERROR_GRID, np.full(len(ERROR_GRID), heterozygote), 1.0 - ERROR_GRID), axis=1)  # [E, 3]
-    shift = foreign - theta[:, None, :, None]  # [E, 1, 3, X]
+    phi). Strictly concave in alpha on [ALPHA_GRID[0], ALPHA_GRID[-1]] for every own error, solved across all errors in
+    lockstep on nonzero cells by safeguarded bracketed Newton."""
     alt_flat = np.ascontiguousarray(alt_cells, dtype=np.float64).ravel()
     ref_flat = np.ascontiguousarray(ref_cells, dtype=np.float64).ravel()
-    width = alt_flat.size
-
-    def values(alpha: np.ndarray) -> np.ndarray:  # alpha [E, k] -> log likelihoods [E, k]
-        p = alpha[:, :, None, None] * shift
-        p += theta[:, None, :, None]
-        np.clip(p, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR, out=p)
-        flat = p.reshape(-1, width)
-        # log(1 - p), not log1p(-p): numpy vectorises log only; 1 - p rounds by 1e-16, far below any scale here
-        return (np.log(flat) @ alt_flat + np.log(1.0 - flat) @ ref_flat).reshape(alpha.shape)
-
+    nz = (alt_flat > 0.0) | (ref_flat > 0.0)
+    alpha_lo = float(ALPHA_GRID[0])
+    alpha_hi = float(ALPHA_GRID[-1])
+    if not np.any(nz):
+        return AlphaFit(alpha=alpha_lo, error=float(ERROR_GRID[0]), log_likelihood=0.0, log_likelihood_null=0.0)
+    a_nz = alt_flat[nz]
+    r_nz = ref_flat[nz]
     n_errors = len(ERROR_GRID)
-    grid = values(np.broadcast_to(ALPHA_GRID, (n_errors, len(ALPHA_GRID))))
-    best = np.argmax(grid, axis=1)
-    lo = ALPHA_GRID[np.maximum(best - 1, 0)]
-    hi = ALPHA_GRID[np.minimum(best + 1, len(ALPHA_GRID) - 1)]
-    ratio = (np.sqrt(5.0) - 1.0) / 2.0
-    a, b = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
-    fa, fb = values(a[:, None])[:, 0], values(b[:, None])[:, 0]
-    for _ in range(CONTAMINATION_GOLDEN_STEPS):
-        left = fa >= fb  # keep [lo, b] (else [a, hi])
-        lo, hi = np.where(left, lo, a), np.where(left, b, hi)
-        x = np.where(left, hi - ratio * (hi - lo), lo + ratio * (hi - lo))
-        fx = values(x[:, None])[:, 0]
-        a, b, fa, fb = np.where(left, x, b), np.where(left, a, x), np.where(left, fx, fb), np.where(left, fa, fx)
-    alphas = np.stack((ALPHA_GRID[best], a, b), axis=1)
-    scores = np.stack((grid[np.arange(n_errors), best], fa, fb), axis=1)
+    theta = np.stack((ERROR_GRID, np.full(n_errors, heterozygote), 1.0 - ERROR_GRID), axis=1)  # [E, 3]
+    th_b = np.broadcast_to(theta[:, :, None], (n_errors, 3, len(foreign))).reshape(n_errors, -1)[:, nz]
+    sh_b = (foreign[None, None, :] - theta[:, :, None]).reshape(n_errors, -1)[:, nz]  # [E, M]
+
+    def eval_ll(alpha_1d: np.ndarray) -> np.ndarray:
+        p = np.clip(th_b + alpha_1d[:, None] * sh_b, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+        return np.log(p) @ a_nz + np.log(1.0 - p) @ r_nz
+
+    def derivs(alpha_1d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        raw = th_b + alpha_1d[:, None] * sh_b
+        p = np.clip(raw, _PROBABILITY_FLOOR, 1.0 - _PROBABILITY_FLOOR)
+        unclipped = (raw > _PROBABILITY_FLOOR) & (raw < 1.0 - _PROBABILITY_FLOOR)
+        s = np.where(unclipped, sh_b, 0.0)
+        inv_p = s / p
+        inv_q = s / (1.0 - p)
+        g = inv_p @ a_nz - inv_q @ r_nz
+        h = -(inv_p * inv_p) @ a_nz - (inv_q * inv_q) @ r_nz
+        return g, h
+
+    a0 = np.full(n_errors, alpha_lo)
+    a1 = np.full(n_errors, alpha_hi)
+    ll0 = eval_ll(a0)
+    ll1 = eval_ll(a1)
+    g0, _ = derivs(a0)
+    g1, _ = derivs(a1)
+    lo = a0.copy()
+    hi = a1.copy()
+    alpha = np.where(g0 <= 0.0, alpha_lo, np.where(g1 >= 0.0, alpha_hi, min(alpha_hi, max(alpha_lo, 0.05))))
+    active = (g0 > 0.0) & (g1 < 0.0)
+    for _ in range(24):
+        if not np.any(active):
+            break
+        g, h = derivs(alpha)
+        lo = np.where(active & (g > 0.0), alpha, lo)
+        hi = np.where(active & (g < 0.0), alpha, hi)
+        step = np.where(active & (h < 0.0), -g / np.minimum(h, -1e-300), 0.0)
+        cand = alpha + step
+        in_bracket = (cand > lo) & (cand < hi)
+        nxt = np.where(in_bracket, cand, 0.5 * (lo + hi))
+        done = (np.abs(nxt - alpha) <= 1e-12) | ((hi - lo) <= 1e-12)
+        alpha = np.where(active, nxt, alpha)
+        active = active & ~done
+    ll_mid = eval_ll(alpha)
+    alphas = np.stack((a0, alpha, a1), axis=1)
+    scores = np.stack((ll0, ll_mid, ll1), axis=1)
     top = scores.max(axis=1)
-    alpha = np.where(scores == top[:, None], alphas, np.inf).min(axis=1)  # ties: the smaller alpha
+    best_alpha = np.where(scores == top[:, None], alphas, np.inf).min(axis=1)  # ties: the smaller alpha
     e = int(np.argmax(top))  # ties: the first (smallest) error
-    return AlphaFit(alpha=float(alpha[e]), error=float(ERROR_GRID[e]), log_likelihood=float(top[e]),
-                    log_likelihood_null=float(grid[:, 0].max()))
+    return AlphaFit(alpha=float(best_alpha[e]), error=float(ERROR_GRID[e]), log_likelihood=float(top[e]),
+                    log_likelihood_null=float(ll0.max()))
 
 
 def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | None = None, *,
@@ -342,15 +421,15 @@ def fit_population(alt_cells, ref_cells, heterozygote: float, soft: SoftSites | 
     # from the responsibilities at the fit, and the reference is the marginal likelihood there.
     cells_alt, cells_ref = alt_cells.sum(axis=1), ref_cells.sum(axis=1)
 
-    def reference_at(soft_alt, soft_ref) -> tuple[float, np.ndarray, np.ndarray]:
-        alt = cells_alt + soft_alt.sum(axis=1)
-        depth = alt + cells_ref + soft_ref.sum(axis=1)
+    def reference_at(soft_alt_totals, soft_ref_totals) -> tuple[float, np.ndarray, np.ndarray]:
+        alt = cells_alt + soft_alt_totals
+        depth = alt + cells_ref + soft_ref_totals
         p = np.clip(np.divide(alt, depth, out=np.full(3, 0.5), where=depth > 0), _PROBABILITY_FLOOR,
                     1.0 - _PROBABILITY_FLOOR)
-        value, next_alt, next_ref = soft.posterior(np.repeat(p[:, None], Q_BINS, axis=1))
+        value, next_alt, next_ref = soft.null_posterior(p)
         return float((cells_alt * np.log(p) + cells_ref * np.log1p(-p)).sum()) + value, next_alt, next_ref
 
-    reference, soft_alt, soft_ref = reference_at(expected_alt, expected_ref)
+    reference, soft_alt, soft_ref = reference_at(expected_alt.sum(axis=1), expected_ref.sum(axis=1))
     for _ in range(len(ALPHA_GRID) if len(soft.bins) else 0):
         step_value, step_alt, step_ref = reference_at(soft_alt, soft_ref)
         if not step_value > reference:
@@ -455,7 +534,7 @@ def donor_frequency(law_d, donor_error: float, donor_likelihoods, leave_one_out,
     out = law_d @ phi
     unnamed = weight < 1.0
     if unnamed.any():
-        qq = np.nan_to_num(leave_one_out[unnamed], nan=0.5)
+        qq = np.clip(np.nan_to_num(leave_one_out[unnamed], nan=0.5), 0.0, 1.0)
         prior = np.stack(((1.0 - qq) ** 2, 2.0 * qq * (1.0 - qq), qq**2), axis=1)
         mixed = mix_likelihoods(donor_likelihoods[None, unnamed], background[None, unnamed], epsilon, allele_misread)[0]
         posterior = mixed * prior
@@ -496,6 +575,8 @@ def painted_genotype_laws(
     positions = np.asarray(positions, dtype=np.int64)
     selected = list(range(len(painting.sample_ids))) if rows is None else [int(r) for r in rows]
     out = np.zeros((len(selected), len(positions), 3), dtype=np.float32)
+    if len(positions) == 0 or len(selected) == 0:
+        return out
     for component in painting.components:
         bins, states = component.bins, component.states
         if bins.n_bins == 0:
@@ -519,13 +600,7 @@ def painted_genotype_laws(
     return out
 
 
-_I8_2 = types.Array(types.int8, 2, "C")
-_I64_1 = types.Array(types.int64, 1, "C")
-_U8_4 = types.Array(types.uint8, 4, "C")
-_F32_3 = types.Array(types.float32, 3, "C")
-
-
-@kernel(overloads=((_I8_2, _I64_1, _U8_4, _F32_3, _I64_1, _I64_1, _F32_3),), cache=True, parallel=True, nogil=True)
+@kernel(overloads="i8[2], i64[1], u8[4], f32[3], i64[1]*2, f32[3]", cache=True, parallel=True, nogil=True)
 def _genotype_law_kernel(state_alleles, site_bin, pair_states, pair_masses, rows, columns, out):
     """painted_genotype_laws for one component: out[slot, columns[s], g] = the float32 sum, in pair order, of the
     masses pair_masses[rows[slot], b, p] of the pairs of bin b = site_bin[s] whose two states have alleles called at
@@ -565,12 +640,10 @@ def _genotype_law_kernel(state_alleles, site_bin, pair_states, pair_masses, rows
             out[slot, column, 2] = law2 if weight + law2 != weight else np.float32(0.0)
 
 
-_F64_1 = types.Array(types.float64, 1, "C")
-_F64_2 = types.Array(types.float64, 2, "C")
 _TINY = float(np.finfo(np.float64).tiny)
 
 
-@kernel(overloads=((_F64_2, _F64_1, _F64_2, _I64_1, _F64_2, _F64_1, _F64_2, _F64_1),), cache=True, nogil=True)
+@kernel(overloads="f64[2], f64[1], f64[2], i64[1], f64[2], f64[1], f64[2], f64[1]", cache=True, nogil=True)
 def _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total):
     """SoftSites._mixture's site terms in one pass: total[s] = sum_g law[g, s] scaled[g, c], c = site[s] (scaled [3, U]
     = f_g over the read cell's largest f, top [U] its log). A site whose named terms all underflow (total below the
@@ -581,6 +654,10 @@ def _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total):
     accumulate = cells.shape[1] > 0
     shift = 0.0
     for s in range(site.shape[0]):
+        if weight[s] <= 0.0:
+            # A39-10: zero-weight row contributes 0 to value, shift, and cell shares (avoid 0/0 and 0*log(0)).
+            total[s] = 1.0
+            continue
         c = site[s]
         t0 = law[0, s] * scaled[0, c]
         t1 = law[1, s] * scaled[1, c]
@@ -597,7 +674,7 @@ def _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total):
             here = t0 + t1 + t2
             shift += weight[s] * (own - top[c])
         total[s] = here
-        if accumulate:
+        if accumulate and here > 0.0:
             scale = weight[s] / here
             cells[0, c] += t0 * scale
             cells[1, c] += t1 * scale

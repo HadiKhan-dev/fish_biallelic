@@ -1,1 +1,1 @@
-"""Adapt scored pedigree evidence to the fit-to-release science path."""
+"""Orchestrate pedigree preparation and calibrated budget release."""

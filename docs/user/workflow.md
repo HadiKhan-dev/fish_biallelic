@@ -17,10 +17,7 @@ initialised run.
 | Contamination decision | `haplotypes pedigree cross.toml --stage contamination` | Contamination statistics for every analysed contig |
 | Founder refit priors | `haplotypes pedigree cross.toml --stage refit-priors` | Site allele-loss profiles for every analysed contig (the step fits the run's site allele-loss rates, then creates every contig's refit histogram, then pools the priors) |
 | Pedigree preparation per contig | `haplotypes pedigree cross.toml --stage prepare --contig chr1` | The two run-wide products above and that contig's painting and evidence. Publishes refit, repaint and preparation. |
-| Map-scale inputs per contig | `haplotypes pedigree cross.toml --stage map-inputs --contig chr1` | Relatedness and that contig's repaint |
-| Map-scale pair guard | `haplotypes pedigree cross.toml --stage map-pairs` | All map-scale contig inputs |
-| Map-scale frames per contig | `haplotypes pedigree cross.toml --stage map-frames --contig chr1` | Pair guard and that contig's map-scale inputs |
-| Pedigree gather | `haplotypes pedigree cross.toml --stage gather` | All pedigree preparations and map-scale frames |
+| Pedigree gather | `haplotypes pedigree cross.toml --stage gather` | All pedigree preparations |
 | Phase per contig | `haplotypes phase cross.toml --contig chr1` | Pedigree and that contig's prerequisites; includes mapping and export |
 | Reports gather | `haplotypes report cross.toml` | Available final records; after phase in the complete workflow |
 
@@ -200,19 +197,9 @@ Then run these steps on the same checkpoint root.
 2. Submit `haplotypes pedigree cross.toml --stage prepare --contig chrN` for every
    analysed chromosome. Each job refits its founders, repaints them with the
    contamination decision, and publishes the chromosome's pedigree preparation.
-3. Submit `haplotypes pedigree cross.toml --stage map-inputs --contig chrN` for
-   every analysed chromosome, once its preparation job has finished.
-4. Run `haplotypes pedigree cross.toml --stage map-pairs` after all map inputs are
-   published. This freezes the initial set of families and targets for the map
-   scale estimate.
-5. Submit `haplotypes pedigree cross.toml --stage map-frames --contig chrN`
-   for every analysed chromosome. Each job builds the first round of frames
-   from the pair guard.
-6. Run `haplotypes pedigree cross.toml --stage gather` once. This checks and
-   gathers the published inputs and frames, computes the map-scale estimate,
-   and infers the genome-wide pedigree. If a target guard removes family
-   members, the gather schedules another round for those families.
-7. Submit `haplotypes phase cross.toml --contig chrN` for every analysed
+3. Run `haplotypes pedigree cross.toml --stage gather` once. This checks and
+   gathers the published preparations and infers the genome-wide pedigree.
+4. Submit `haplotypes phase cross.toml --contig chrN` for every analysed
    chromosome. After all phase jobs finish, run `haplotypes run cross.toml` on
    one allocated node to check the publications and finish the run-wide reports.
 

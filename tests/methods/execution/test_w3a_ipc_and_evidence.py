@@ -764,8 +764,6 @@ def test_b041_neutral_is_float32_aliases_scoring_when_uncorrected_and_matches_fo
     assert_allclose(view.neutral, expected_f64.astype(np.float32), rtol=1e-6, atol=1e-7)
     assert np.all(view.neutral[~used] == 1.0) and np.all(view.scoring[~used] == 1.0)
     assert_array_equal(view.observed, used)
-    assert view.cohort is None
-    assert view.depth_keys is None
 
     # Releasing neutral clears view.neutral without harming view.scoring.
     scoring_copy = view.scoring.copy()
@@ -794,9 +792,17 @@ def test_b041_linker_gl_is_bit_identical_between_float32_and_float64_plain():
     assert_array_equal(inp_f32.linker_gl(1, sites), inp_f64.linker_gl(1, sites))
 
 
-def test_b041_dead_cohort_and_depth_keys_not_computed_by_source_or_from_contig():
-    """AssemblyEvidenceSource.__call__ and AssemblyEvidence.from_contig omit dead cohort and depth_keys."""
+def test_b041_dead_cohort_and_depth_keys_retired_from_evidence():
+    """A14-S04: dead cohort, depth_keys, depth_row_keys and from_contig are retired from science.assembly.evidence."""
+    from dataclasses import fields
+
+    from haplotype_reconstruction.science.assembly import evidence as ev_mod
     from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence, AssemblyEvidenceSource
+
+    assert not hasattr(ev_mod, "depth_row_keys")
+    assert not hasattr(AssemblyEvidence, "from_contig")
+    assert {"depth_keys", "cohort"}.isdisjoint({f.name for f in fields(AssemblyEvidence)})
+    assert {"depth_keys", "cohort"}.isdisjoint({f.name for f in fields(AssemblyEvidenceSource)})
 
     rng = np.random.default_rng(43)
     n_samples, n_sites = 5, 30
@@ -804,58 +810,12 @@ def test_b041_dead_cohort_and_depth_keys_not_computed_by_source_or_from_contig()
     observed = np.ones((n_samples, n_sites), dtype=np.bool_)
     kept = np.ones(n_sites, dtype=np.bool_)
     loo = rng.dirichlet([2.0, 2.0, 2.0], size=(n_samples, n_sites))[:, :, [0, 2]].astype(np.float32)
-    cohort = rng.dirichlet([2.0, 2.0, 2.0], size=(n_sites,))
     positions = np.arange(n_sites, dtype=np.int64)
 
-    source = AssemblyEvidenceSource(
-        positions,
-        likelihoods,
-        observed,
-        kept,
-        "ev-id",
-        depth_keys=(b"dead-key",) * n_samples,
-        cohort=cohort,
-        loo=loo,
-        outlier_rate=0.01,
-    )
+    source = AssemblyEvidenceSource(positions, likelihoods, observed, kept, "ev-id", loo=loo, outlier_rate=0.01)
     view = source()
-    assert view.depth_keys is None
-    assert view.cohort is None
-
-    # from_contig must not access/hash evidence.counts when counts is not explicitly passed.
-    class TrapCounts:
-        def __getitem__(self, item):
-            raise AssertionError("from_contig should not read dead counts for depth_row_keys")
-
-    founder = SimpleNamespace(
-        positions=positions, likelihoods=likelihoods, observed=observed, discovery_sites=kept
-    )
-
-    class FakeContigEvidence:
-        counts = TrapCounts()
-        cohort_frequencies = cohort
-        loo_frequencies = loo
-
-        def founder_view(self):
-            return founder
-
-    # Dataclass replace isn't needed if counts=None, verify with real dataclass stub.
-    from dataclasses import dataclass
-
-    @dataclass(frozen=True)
-    class StubContigEvidence:
-        counts: Any
-        cohort_frequencies: np.ndarray
-        loo_frequencies: np.ndarray
-
-        def founder_view(self):
-            return founder
-
-    contig_ev = StubContigEvidence(counts=TrapCounts(), cohort_frequencies=cohort, loo_frequencies=loo)
-    view_c = AssemblyEvidence.from_contig(contig_ev, "ev-contig", outlier_rate=0.01)
-    assert view_c.depth_keys is None
-    assert view_c.cohort is None
-    assert view_c.neutral is not None and view_c.neutral.dtype == np.float32
+    assert view.neutral is not None and view.neutral.dtype == np.float32
+    assert view.nbytes == view.scoring.nbytes + view.observed.nbytes
 
 
 def test_b041_evidence_kernels_compile_only_declared_overloads():

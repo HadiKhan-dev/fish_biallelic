@@ -182,10 +182,16 @@ def _k_from_n_states(n_states: int) -> int:
 
 
 def _transition_cost_matrix(k: int, switch_penalty: float, unknown_entry_val: float) -> np.ndarray:
-    """Exact O(S^2) 1+2-homologue transition penalty matrix T[from, to] = d(u, v) * c1 + u * max(0, unk(v) - unk(u))."""
+    """Exact O(S^2) symmetric 1+2-homologue transition penalty matrix (A37-07).
+
+    ``add_pen = max(u, 0)``, ``drop_pen = max(-u, 0)``:
+    ``T[from, to] = d(u, v) * c1 + add_pen * max(0, unk(v) - unk(u)) + drop_pen * max(0, unk(u) - unk(v))``.
+    """
     every = states(k)
     n_s = len(every)
     unk = np.array([(a == k) + (b == k) for a, b in every], dtype=np.int64)
+    add_pen = max(float(unknown_entry_val), 0.0)
+    drop_pen = max(-float(unknown_entry_val), 0.0)
     cost = np.empty((n_s, n_s), dtype=np.float64)
     for u, (a0, a1) in enumerate(every):
         for v, (b0, b1) in enumerate(every):
@@ -196,21 +202,25 @@ def _transition_cost_matrix(k: int, switch_penalty: float, unknown_entry_val: fl
             else:
                 dist = 2
             add_unk = max(0, int(unk[v] - unk[u]))
-            cost[u, v] = dist * float(switch_penalty) + float(unknown_entry_val) * add_unk
+            drop_unk = max(0, int(unk[u] - unk[v]))
+            cost[u, v] = dist * float(switch_penalty) + add_pen * add_unk + drop_pen * drop_unk
     return cost
 
 
 def switching_viterbi_fb(binned_emissions, switch_penalty, unknown_entry_val=0.0):
     """Exact brute-force O(N * B * S^2) forward-backward max-marginal Viterbi for 1+2-homologue switches.
 
+    Uses the symmetric ``add_pen / drop_pen`` convention (A37-07) matching ``assign.py`` and ``calibration.py``.
     Returns ``(marginals float64[N, S, B], best_cost float64[N])``.
     """
     n, n_s, n_bins = binned_emissions.shape
     k = _k_from_n_states(n_s)
     unk = unknown_copies(k)
+    add_pen = max(float(unknown_entry_val), 0.0)
+    drop_pen = max(-float(unknown_entry_val), 0.0)
     trans = _transition_cost_matrix(k, switch_penalty, unknown_entry_val)
     alpha = np.empty((n, n_s, n_bins), dtype=np.float64)
-    alpha[:, :, 0] = binned_emissions[:, :, 0] - (float(unknown_entry_val) * unk)[None, :]
+    alpha[:, :, 0] = binned_emissions[:, :, 0] - (add_pen * unk + drop_pen * (2.0 - unk))[None, :]
     for b in range(1, n_bins):
         alpha[:, :, b] = (alpha[:, :, b - 1, None] - trans[None, :, :]).max(axis=1) + binned_emissions[:, :, b]
     beta = np.zeros((n, n_s, n_bins), dtype=np.float64)

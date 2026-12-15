@@ -20,13 +20,13 @@ from ...contracts.roles import require_schema
 from ...core.errors import InputError
 from ...engine.cpu import claim_threads, thread_team
 from ...science.pedigree import prepare as science
+from ...science.pedigree.parameters import PreparationParameters
 from ...science.pedigree.regimes import Layout
-from ...science.pedigree.scoring_parameters import PreparationParameters
 from ...store.container import CheckpointFile
-from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, read_items, resume
+from ...store.protocol import NumericalPolicy, claim, read_items, resume
 from ...store.store import CheckpointStore
 from ..framework import load_product, publish_product
+from ..record_support import stage_derivation
 from ..relatedness.working_map import map_identity
 
 if TYPE_CHECKING:
@@ -89,12 +89,12 @@ def derivation(
     """Bind painting, evidence and genetic-map identities in their configured order."""
     if set(upstream) != {"painting", "evidence", "genetic_map"}:
         raise InputError("prepared identity needs painting, evidence and genetic_map derivations")
-    return Derivation(
-        code_dependency_identity((__name__,)),
+    return stage_derivation(
+        (__name__,),
         dict(preparation=parameters),
-        numerical_policy or NumericalPolicy.current(),
-        dict(upstream),
-        reverse,
+        upstream,
+        policy=numerical_policy,
+        reverse=reverse,
     ).identity
 
 
@@ -107,12 +107,13 @@ def run(
     threads: int = 1,
     file: CheckpointFile | None = None,
     identity: str | None = None,
+    _check_existing: bool = True,
 ) -> PreparedChromosome:
     """Return the lean prepared contig, reusing only a matching published identity."""
     if (file is None) != (identity is None):
         raise InputError("publication requires both file and identity")
     adapter = PreparedAdapter()
-    if file is not None:
+    if file is not None and _check_existing:
         assert identity is not None
         previous = load_product(file, KEY, identity, adapter)
         if previous is not None:
@@ -161,7 +162,7 @@ def prepare_stored(
 ) -> PreparedReference:
     """Load checked contig inputs, publish lean schema-10 preparation and return only its small cause."""
     from ..evidence import records as evidence_records
-    from ..painting import repaint as painting_records  # the painting the pedigree reads (4.21 P)
+    from ..painting import repaint_records as painting_records  # the painting the pedigree reads (4.21 P)
 
     store = CheckpointStore(root, nthreads=threads)
     contig = chromosome_map.contig
@@ -184,31 +185,41 @@ def prepare_stored(
         if cached.payload["contig"] != contig:
             raise InputError("prepared contig differs from its configured axis")
         return PreparedReference(contig, identity, cached.payload["omitted_reason"])
-    painting = _read_request(file, painted)
-    evidence = _read_request(file, observed)
-    if painting.sample_ids != tuple(manifest["sample_ids"]) or evidence.sample_ids != painting.sample_ids:
-        raise InputError("pedigree preparation sample axes differ")
-    # 4.22 QC A: flagged libraries read on contamination-corrected likelihoods. The prepared identity already binds the
-    # run's contamination decision through the painting it reads (the repaint's identity includes it).
-    from ..painting import contamination as contamination_stage
+    with claim(file, KEY, identity) as needed:
+        if not needed:
+            cached = read_items(file, KEY, identity, ("schema", "contig", "omitted_reason"))
+            if cached is None:
+                raise InputError(f"missing prepared pedigree contig {contig}")
+            require_schema(cached.payload, PreparedAdapter.read_schemas)
+            if cached.payload["contig"] != contig:
+                raise InputError("prepared contig differs from its configured axis")
+            return PreparedReference(contig, identity, cached.payload["omitted_reason"])
+        painting = _read_request(file, painted)
+        evidence = _read_request(file, observed)
+        if painting.sample_ids != tuple(manifest["sample_ids"]) or evidence.sample_ids != painting.sample_ids:
+            raise InputError("pedigree preparation sample axes differ")
+        # 4.22 QC A: flagged libraries read on contamination-corrected likelihoods. The prepared identity already
+        # binds the run's contamination decision through the painting it reads (the repaint's identity includes it).
+        from ..painting import contamination as contamination_stage
 
-    evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
-        store, manifest, contig, evidence, evidence_identity=observed.identity
-    )
-    # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
-    from ..refit import records as refit_records
+        evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
+            store, manifest, contig, evidence, evidence_identity=observed.identity
+        )
+        # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
+        from ..refit import records as refit_records
 
-    evidence = refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected_rows)
-    product = run(
-        painting,
-        evidence,
-        chromosome_map,
-        parameters.preparation,
-        threads=threads,
-        file=file,
-        identity=identity,
-    )
-    return PreparedReference(contig, identity, product.omitted_reason)
+        evidence = refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected_rows)
+        product = run(
+            painting,
+            evidence,
+            chromosome_map,
+            parameters.preparation,
+            threads=threads,
+            file=file,
+            identity=identity,
+            _check_existing=False,
+        )
+        return PreparedReference(contig, identity, product.omitted_reason)
 
 
 def prepared_reference(store, contig, parameters, policy, causes) -> PreparedReference:

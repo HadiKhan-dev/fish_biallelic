@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import CancelledError, Future
 from typing import Any, TypedDict
 
 from .cpu import (
@@ -16,8 +16,10 @@ from .cpu import (
     _no_idle_loans,
     _threading_layer_is_workqueue,
     budget_context,
+    capped_threads,
     executing_task,
     task_owner,
+    thread_budget,
     thread_team,
 )
 from .memory import adopted, depth_below, held_context, memory_governor
@@ -90,12 +92,13 @@ def _drive_slots(slots, queued, running, reserve, execute, governor):
 
     try:
         while queued or running:
+            slots.event.clear()
             limit = slots.publish()
             starting = []
-            slots.waiting = 0
+            slots.set_waiting(0)
             while queued and len(running) + len(starting) < limit:
                 if not slots.admit(queued[0]):
-                    slots.waiting = 1
+                    slots.set_waiting(min(len(queued), max(1, limit - len(running) - len(starting))))
                     break
                 if pending is None:
                     pending = reserve(queued[0])
@@ -106,13 +109,19 @@ def _drive_slots(slots, queued, running, reserve, execute, governor):
                     pending.wait()
                 starting.append((queued.pop(0), pending))
                 pending = None
+            if queued and len(running) + len(starting) < limit:
+                slots.set_waiting(min(len(queued), max(0, limit - len(running) - len(starting))))
             for index, request in starting:
                 future: Future[Any] = Future()
+                future.add_done_callback(lambda _: slots.event.set())
                 running[future] = index
                 threading.Thread(target=perform, args=(future, index, request), daemon=True).start()
-            timeout = CPU_POLL_SECONDS
-            with governor.suspended():
-                done, _ = wait(running, return_when=FIRST_COMPLETED, timeout=timeout)
+            done = [future for future in tuple(running) if future.done()]
+            if not done:
+                timeout = min(CPU_POLL_SECONDS, 0.025) if (queued and slots.budget.live) else CPU_POLL_SECONDS
+                with governor.suspended():
+                    slots.event.wait(timeout=timeout)
+                done = [future for future in tuple(running) if future.done()]
             for future in done:
                 yield (running.pop(future), future.result())
     except BaseException:
@@ -133,7 +142,26 @@ class _ThreadMapState(TypedDict):
 
 
 def one_thread_map(budget: CpuBudget, function, items, label):
+    if not items:
+        return []
     owner = task_owner()
+    if len(items) == 1:
+        if budget.live:
+            capped_threads(budget, 1)
+        try:
+            with (
+                executing_task(owner),
+                thread_team(1),
+                budget_context(FixedBudget(1)),
+                _no_idle_loans(),
+            ):
+                return [function(items[0])]
+        finally:
+            if thread_budget() is budget:
+                try:
+                    budget.threads()
+                except CancelledError:
+                    pass
     results = [None] * len(items)
     state: _ThreadMapState = dict(taken=0, finished=0, workers=0, allowed=1, error=None)
     changed = threading.Condition()
@@ -196,10 +224,11 @@ def one_thread_map(budget: CpuBudget, function, items, label):
             while state["finished"] < len(items) and state["error"] is None:
                 # changed also guards worker starts/retirement: H cannot grow
                 # between this snapshot, the upstream release and publication.
-                state["allowed"] = max(1, int(budget.allowance(state["workers"])))
+                remaining = max(1, len(items) - state["finished"])
+                state["allowed"] = capped_threads(budget, remaining, hold=state["workers"])
                 # Size workers for all unfinished items, including running calls, so queued work
                 # can start when the live share grows while a long call is still running.
-                while state["workers"] < min(state["allowed"], len(items) - state["finished"]):
+                while state["workers"] < min(state["allowed"], remaining):
                     thread = threading.Thread(target=work, daemon=True)
                     thread.start()
                     state["workers"] += 1
@@ -211,6 +240,11 @@ def one_thread_map(budget: CpuBudget, function, items, label):
     if state["error"] is None:
         for worker in started:
             worker.join()
+        if thread_budget() is budget:
+            try:
+                budget.threads()
+            except CancelledError:
+                pass
     if state["error"] is not None:
         raise state["error"]
     return results

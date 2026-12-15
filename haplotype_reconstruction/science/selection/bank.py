@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -43,6 +44,8 @@ from ..discovery.api import (
     uniform_intervals,
     unique_rows,
 )
+from ..shared.copying import COPYING_RATE
+from ..shared.copying_model import PreparedBlock
 from ..shared.misfit import cohort_law, site_frequency
 from .fit import canonical as canonical_start
 from .fit import unique_rows as unique_integer_rows
@@ -296,6 +299,8 @@ def _bank_search(
     threads: ThreadSource = 1,
     map_work=None,
     unknown_mass: float,
+    prepared: PreparedBlock | None = None,
+    redraw_rate: float = COPYING_RATE,
 ):
     """(best-scored tie set (solutions), released starts (calls, latent rows) of the best-scored tie set of
     each source's endpoints, summary). The score of a panel is its marginal likelihood (science.discovery.marginal:
@@ -326,16 +331,55 @@ def _bank_search(
     motion = NOISE_MOTION["nll"]
     collect = census_key is not None and census_enabled(sink=census_sink)
     every = bool(np.all(active))
-    scorer = ScoreWorkspace(
-        likelihood if every else likelihood[active],
-        observed if every else observed[active],
-        uniform_intervals(likelihood.shape[1], bin_reset, model.snps_per_bin) if intervals is None else intervals,
-        unknown_mass,
-        cohort=None if cohort is None else (np.asarray(cohort) if every else np.asarray(cohort)[active]),
-        site_frequency=site_frequency(cohort_law(cohort, likelihood.shape[:2])),
-        threads=threads,
-        map_work=threaded_each if map_work is None else map_work,
+    has_active = bool(np.any(active))
+    sf = (
+        site_frequency(cohort_law(cohort, likelihood.shape[:2]))
+        if likelihood.shape[0] > 0
+        else np.full(likelihood.shape[1], 0.5, dtype=np.float64)
     )
+    if (
+        prepared is not None
+        and every
+        and has_active
+        and intervals is not None
+        and math.isclose(float(redraw_rate), float(COPYING_RATE), rel_tol=0.0, abs_tol=0.0)
+    ):
+        scorer = object.__new__(ScoreWorkspace)
+        scorer.threads = threads
+        scorer.map_work = threaded_each if map_work is None else map_work
+        scorer.observed = prepared.observed
+        scorer.prepared = prepared
+        scorer.site_frequency = prepared.site_frequency
+    elif not has_active:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            scorer = ScoreWorkspace(
+                likelihood[active],
+                observed[active],
+                uniform_intervals(likelihood.shape[1], bin_reset, model.snps_per_bin) if intervals is None else intervals,
+                unknown_mass,
+                cohort=None if cohort is None else np.asarray(cohort)[active],
+                site_frequency=sf,
+                threads=threads,
+                map_work=threaded_each if map_work is None else map_work,
+            )
+        sf_arr = np.ascontiguousarray(sf, dtype=np.float64)
+        sf_arr.flags.writeable = False
+        plo = np.ascontiguousarray(np.log(sf_arr) - np.log1p(-sf_arr), dtype=np.float64)
+        plo.flags.writeable = False
+        scorer.prepared.site_frequency = sf_arr
+        scorer.prepared.prior_log_odds = plo
+    else:
+        scorer = ScoreWorkspace(
+            likelihood if every else likelihood[active],
+            observed if every else observed[active],
+            uniform_intervals(likelihood.shape[1], bin_reset, model.snps_per_bin) if intervals is None else intervals,
+            unknown_mass,
+            cohort=None if cohort is None else (np.asarray(cohort) if every else np.asarray(cohort)[active]),
+            site_frequency=sf,
+            threads=threads,
+            map_work=threaded_each if map_work is None else map_work,
+        )
     scored: dict = {}
     fitted_starts: set = set()
     endpoint_keys: dict = {}
@@ -598,6 +642,8 @@ def candidate_bank(
     threads: ThreadSource = 1,
     map_work=None,
     unknown_mass: float,
+    prepared: PreparedBlock | None = None,
+    redraw_rate: float = COPYING_RATE,
 ):
     """(start panels, bank rows, summary or None) of a block's path search.
 
@@ -642,6 +688,8 @@ def candidate_bank(
             threads=threads,
             map_work=map_work,
             unknown_mass=unknown_mass,
+            prepared=prepared,
+            redraw_rate=redraw_rate,
         )
         distinct: dict[bytes, np.ndarray] = {}
         for calls, latent in released_starts:

@@ -67,9 +67,6 @@ class AssemblySession:
     max_cores: int
     refine: Callable | None = None
     storage: SharedEvidence | None = None
-    # The final role's tail exchange (stages.assembly.tail_exchange.TailExchangeSource), or None (context roles,
-    # read_classes = 1).
-    tail: Any = None
     # The final role's post-exchange cavity-zipper gap refit (stages.assembly.gap_refit.GapRefitSource), or None.
     gap_refit: Any = None
 
@@ -296,23 +293,6 @@ def run_exchange(
                 if exchanging
                 else (tuple(components), empty_exchange(components), tuple(alternatives))
             )
-            if session.tail is not None:
-                # The tail exchange runs before gap refit: no fit under F follows it (F prefers the joins it
-                # undoes).
-                from .exchange import apply_exchange, latent_identities
-                from .tail_exchange import offers_candidates, open_read_terms, tail_exchange_components
-
-                read = open_read_terms(session.tail) if offers_candidates(result[0]) else None
-                if read is not None:
-                    components, exchange, alternatives = result
-                    components, report, alternatives, origins = tail_exchange_components(
-                        components, apply_exchange(prepared, exchange), latent_identities(prepared, exchange), view,
-                        settings, alternatives, read, session.tail.weight, team,
-                    )
-                    exchange = dict(exchange)
-                    exchange["report"] = dict(exchange.get("report") or {}, tail_exchange=report)
-                    exchange["tail_origin"] = origins
-                    result = (tuple(components), exchange, tuple(alternatives))
     else:
         result = (tuple(components), empty_exchange(components), tuple(alternatives))
 

@@ -85,18 +85,23 @@ class Windows:
         self.hazards = np.array(hazards, np.float64, order="C")
         self.samples, self.sites = int(evidence.shape[0]), int(evidence.shape[1])
         self.resident = bool(resident)
-        self.capacity = self.sites if self.resident else min(self.sites, int(capacity))
+        self.capacity = self.sites if self.resident else (min(self.sites, max(1, int(capacity))) if self.sites else 0)
         # partial sites a window can meet: the most in any capacity-long stretch
         cum = np.concatenate(([0], np.cumsum(self.partial, dtype=np.int64)))
         self.partial_capacity = int(np.max(cum[self.capacity :] - cum[: -self.capacity])) if self.sites else 0
         self._lock = threading.Lock()
+        self._logs_lock = threading.Lock()
+        self._cost_locks: dict[tuple[int, bool], threading.Lock] = {}
         self._local = threading.local()
         self._logs: tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.int64]] | None = None
         self._costs: dict[tuple[int, bool], WindowView] = {}
 
     # ---------------------------------------------------------------- resident
     def _resident_logs(self) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.int64]]:
-        with self._lock:
+        logs_tuple = self._logs
+        if logs_tuple is not None:
+            return logs_tuple
+        with self._logs_lock:
             if self._logs is None:
                 logs = np.zeros((self.samples, self.sites, 3))
                 plogs = np.zeros((self.samples, max(1, self.partial_capacity), 4))
@@ -111,38 +116,49 @@ class Windows:
         logs, plogs, pmap = self._resident_logs()
         with self._lock:
             found = self._costs.pop(key, None)
-            if found is None:
-                costs = np.empty((self.samples, self.sites), np.float32)
-                _fill_costs(
-                    self.evidence,
-                    self.kept,
-                    self.hazards,
-                    costs,
-                    0,
-                    0,
-                    self.samples,
-                    0,
-                    self.sites,
-                    int(founders),
-                    bool(reverse),
-                )
-                meta = np.array([0, self.sites, 0, self.samples, int(founders), int(reverse), self.sites, 1], np.int64)
-                found = (
-                    self.evidence,
-                    self.kept,
-                    self.partial,
-                    self.hazards,
-                    logs,
-                    plogs,
-                    pmap,
-                    costs,
-                    meta,
-                    bool(reverse),
-                )
-            self._costs[key] = found
-            while len(self._costs) > COST_ARRAYS:
-                self._costs.pop(next(iter(self._costs)))
-            return found
+            if found is not None:
+                self._costs[key] = found
+                return found
+            key_lock = self._cost_locks.setdefault(key, threading.Lock())
+        # Fill outside global self._lock so concurrent different-(K, reverse) views never serialize (A17-13).
+        with key_lock:
+            with self._lock:
+                found = self._costs.pop(key, None)
+                if found is not None:
+                    self._costs[key] = found
+                    return found
+            costs = np.empty((self.samples, self.sites), np.float32)
+            _fill_costs(
+                self.evidence,
+                self.kept,
+                self.hazards,
+                costs,
+                0,
+                0,
+                self.samples,
+                0,
+                self.sites,
+                int(founders),
+                bool(reverse),
+            )
+            meta = np.array([0, self.sites, 0, self.samples, int(founders), int(reverse), self.sites, 1], np.int64)
+            found = (
+                self.evidence,
+                self.kept,
+                self.partial,
+                self.hazards,
+                logs,
+                plogs,
+                pmap,
+                costs,
+                meta,
+                bool(reverse),
+            )
+            with self._lock:
+                self._costs[key] = found
+                while len(self._costs) > COST_ARRAYS:
+                    self._costs.pop(next(iter(self._costs)))
+                return found
 
     # ---------------------------------------------------------------- streaming
     def _fresh(self, founders: int, capacity: int | None = None) -> WindowBuffers:

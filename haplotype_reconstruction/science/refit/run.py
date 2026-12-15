@@ -29,7 +29,7 @@ from .weights import (
     carrier_pairs,
     painting_mixed,
 )
-from .yield_loss import contig_depth_profile, estimate_component_yields, refit_yield_loss
+from .yield_loss import contig_depth_profile, estimate_component_yields, refit_yield_loss, withhold_artefact_alleles
 
 if TYPE_CHECKING:
     from ...contracts.evidence import ContigEvidence
@@ -66,35 +66,46 @@ def _chunk_plan(
     starts = np.asarray(bins.starts, dtype=np.int64)
     stops = np.asarray(bins.stops, dtype=np.int64)
     chunks: list[tuple[int, int, int, int, int, int]] = []
-    # Split any long non-selected prefix before the first selected site.
-    first_sel_col = int(selected[0])
     c0 = 0
-    while first_sel_col - c0 >= target:
-        chunks.append((c0, c0 + target, 0, 0, 0, 0))
-        c0 += target
     w = 0
     n_win = len(w_starts) - 1
     while w < n_win:
         b0 = int(w_starts[w])
         sel0 = int(starts[b0])
+        b_next = int(w_starts[w + 1])
+        sel_next = int(stops[b_next - 1])
+        # A24-11c: skip empty reference windows (sel_next <= sel0) so c1 == c0 never corrupts bounds.
+        if sel_next <= sel0:
+            w += 1
+            continue
+        # A24-11c: split long unselected gaps before ANY window (not just before window 0).
+        win_first_col = int(selected[sel0])
+        while win_first_col - c0 >= target:
+            chunks.append((c0, c0 + target, 0, 0, 0, 0))
+            c0 += target
         w_end = w + 1
+        b1 = b_next
+        sel1 = sel_next
         while w_end < n_win:
             cand_b1 = int(w_starts[w_end + 1])
             cand_sel1 = int(stops[cand_b1 - 1])
-            cand_c1 = int(selected[cand_sel1 - 1]) + 1 if cand_sel1 > 0 else c0
+            if cand_sel1 <= sel1:
+                w_end += 1
+                continue
+            cand_c1 = int(selected[cand_sel1 - 1]) + 1
             if cand_c1 - c0 > target:
                 break
+            b1 = cand_b1
+            sel1 = cand_sel1
             w_end += 1
-        b1 = int(w_starts[w_end])
-        sel1 = int(stops[b1 - 1])
-        c1 = int(selected[sel1 - 1]) + 1 if sel1 > 0 else c0
-        if c1 < c0:
-            c1 = c0
+        c1 = int(selected[sel1 - 1]) + 1
+        if c1 <= c0:
+            w = w_end
+            continue
         if w_end == n_win and n_sites - c0 <= target:
             c1 = n_sites
-        if c1 > c0:
-            chunks.append((c0, c1, b0, b1, sel0, sel1))
-            c0 = c1
+        chunks.append((c0, c1, b0, b1, sel0, sel1))
+        c0 = c1
         w = w_end
     while c0 < n_sites:
         c1 = min(n_sites, c0 + target)
@@ -103,12 +114,39 @@ def _chunk_plan(
     return chunks
 
 
-def _components(painting: Painting, evidence: ContigEvidence, config: RefitParameters, site_miss: SiteMiss | None = None,
-                emission_cohort=None):
-    """(units, inputs): the painted components with their panels and sites, and the per-component reader of carrier
-    labels, mixed likelihoods, observed cells and carrier masses (the painting's outlier rate; with ``site_miss`` the
-    observation law's allele-loss channel at the run's site rates, science.refit.miss; ``emission_cohort`` the redraw
-    law of the painting's emissions, None: the evidence's cohort law)."""
+def _artefact_carriers(component, panel):
+    """(lab0, lab1 int64[N, B], site_bin int64[L], pair_mass float64[N, B]) of the artefact withholding (M-B16): the
+    released singleton founder rows of each sample's two tracks per bin, each panel column's bin, and the posterior
+    mass of the decoded pair path where both tracks are released singletons (0 elsewhere: such cells are not read)."""
+    labels = np.asarray(component.labels, dtype=np.int64)
+    lab0 = np.ascontiguousarray(labels[:, 0, :])
+    lab1 = np.ascontiguousarray(labels[:, 1, :])
+    site_bin = (np.searchsorted(component.bins.edges, np.asarray(panel.positions, dtype=np.int64), side="right")
+                - 1).astype(np.int64)
+    if component.paths is None or component.pair_states is None or component.pair_masses is None:
+        raise InvariantError("the refit's artefact withholding needs the painting's pair path and pair masses")
+    paths = np.asarray(component.paths, dtype=np.int64)
+    eligible = np.asarray(component.eligible, dtype=np.bool_)[:, None]
+    both = (lab0 >= 0) & (lab1 >= 0) & eligible
+    lab0 = np.ascontiguousarray(np.where(both, lab0, -1), dtype=np.int64)
+    lab1 = np.ascontiguousarray(np.where(both, lab1, -1), dtype=np.int64)
+    carriers = np.where(both[:, :, None], np.transpose(paths, (0, 2, 1)), -1).astype(np.int64)
+    masses = _carrier_bin_masses(
+        _frozen(component.pair_states, np.uint8),
+        _frozen(component.pair_masses, np.float32),
+        _frozen(carriers, np.int64),
+    )
+    pair_mass = np.where(both, masses[:, :, 0], 0.0)
+    return lab0, lab1, site_bin, np.ascontiguousarray(pair_mass, dtype=np.float64)
+
+
+def _prepare_refit_context(
+    painting: Painting,
+    evidence: ContigEvidence,
+    site_miss: SiteMiss | None = None,
+    emission_cohort=None,
+):
+    """Shared panel/cohort/site_miss setup for both _components and _component_streams (A24-19)."""
     if emission_cohort is None:
         emission_cohort = evidence.loo_frequencies
     founder = evidence.founder_view()
@@ -118,7 +156,6 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
         if panel is None:
             raise InvariantError("refit requires the painted component panel")
         units.append((component, panel, panel.site_indices()))
-
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     rates = None if site_miss is None else site_miss.dense(evidence.n_sites)
     if site_miss is not None and site_miss.has_classes and not site_miss.has_overrides:
@@ -126,29 +163,60 @@ def _components(painting: Painting, evidence: ContigEvidence, config: RefitParam
     override_sites = site_miss.override_sites if site_miss is not None and site_miss.has_overrides else None
     override_gl = site_miss.override_gl if override_sites is not None else None
     has_nan_override = False if override_gl is None else bool(np.isnan(override_gl).any())
+    return (
+        emission_cohort, founder, units, cohort, rates, override_sites, override_gl, has_nan_override,
+    )
+
+
+def _mix_chunk(
+    raw, chunk_sites, evidence, painting, cohort, rates, site_miss, override_sites, override_gl, has_nan_override
+):
+    """Apply site overrides, allele-loss channel, cohort background and robustness mixture on one site slice."""
+    gl = (
+        raw
+        if override_sites is None
+        else apply_site_overrides(
+            raw, chunk_sites, evidence.likelihoods.shape[1], override_sites, override_gl, has_nan=has_nan_override,
+        )
+    )
+    if rates is not None:
+        gl = miss_likelihoods(gl, rates[chunk_sites], site_miss.homozygote_factor)
+    background = background_likelihoods(gl, gather_laws(cohort, chunk_sites))
+    likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
+    return likelihoods, background
+
+
+def _weight_by_masses(likelihoods: np.ndarray, background: np.ndarray, masses: np.ndarray) -> np.ndarray:
+    """In-place carrier-mass mixture ``w * L + (1 - w) * B`` with a single [N, chunk] temporary."""
+    w = masses[:, :, 0]
+    wb = np.subtract(1.0, w)
+    wb *= background
+    likelihoods *= w[:, :, None]
+    likelihoods += wb[:, :, None]
+    return likelihoods
+
+
+def _components(painting: Painting, evidence: ContigEvidence, config: RefitParameters, site_miss: SiteMiss | None = None,
+                emission_cohort=None):
+    """(units, inputs): the painted components with their panels and sites, and the per-component reader of carrier
+    labels, mixed likelihoods, observed cells and carrier masses (the painting's outlier rate; with ``site_miss`` the
+    observation law's allele-loss channel at the run's site rates, science.refit.miss; ``emission_cohort`` the redraw
+    law of the painting's emissions, None: the evidence's cohort law)."""
+    del config
+    (
+        emission_cohort, founder, units, cohort, rates, override_sites, override_gl, has_nan_override,
+    ) = _prepare_refit_context(painting, evidence, site_miss, emission_cohort)
 
     def inputs(component, panel, sites):
         labels = carrier_labels(component, panel.positions)
         raw = gather_likelihoods(founder.likelihoods, sites)
-        gl = (
-            raw
-            if override_sites is None
-            else apply_site_overrides(
-                raw, sites, evidence.likelihoods.shape[1], override_sites, override_gl, has_nan=has_nan_override,
-            )
+        likelihoods, background = _mix_chunk(
+            raw, sites, evidence, painting, cohort, rates, site_miss, override_sites, override_gl, has_nan_override,
         )
-        if rates is not None:
-            gl = miss_likelihoods(gl, rates[sites], site_miss.homozygote_factor)
-        background = background_likelihoods(gl, gather_laws(cohort, sites))
-        likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
         masses = carrier_masses(painting, component, panel, raw, gather_observed(evidence.observed, sites), sites,
                                 emission_cohort)
-        w = masses[:, :, 0]
-        wb = np.subtract(1.0, w)
-        wb *= background
-        likelihoods *= w[:, :, None]
-        likelihoods += wb[:, :, None]
-        del wb, gl, raw, background
+        _weight_by_masses(likelihoods, background, masses)
+        del raw, background
         return labels, likelihoods, gather_observed(founder.observed, sites), masses
 
     return units, inputs
@@ -167,23 +235,9 @@ def _component_streams(painting: Painting, evidence: ContigEvidence, config: Ref
 
         return units, single_chunk
 
-    if emission_cohort is None:
-        emission_cohort = evidence.loo_frequencies
-    founder = evidence.founder_view()
-    units = []
-    for component in painting.components:
-        panel = component.panel
-        if panel is None:
-            raise InvariantError("refit requires the painted component panel")
-        units.append((component, panel, panel.site_indices()))
-
-    cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-    rates = None if site_miss is None else site_miss.dense(evidence.n_sites)
-    if site_miss is not None and site_miss.has_classes and not site_miss.has_overrides:
-        raise InvariantError("site_miss carries gated class sites whose override likelihoods were not materialized")
-    override_sites = site_miss.override_sites if site_miss is not None and site_miss.has_overrides else None
-    override_gl = site_miss.override_gl if override_sites is not None else None
-    has_nan_override = False if override_gl is None else bool(np.isnan(override_gl).any())
+    (
+        emission_cohort, founder, units, cohort, rates, override_sites, override_gl, has_nan_override,
+    ) = _prepare_refit_context(painting, evidence, site_miss, emission_cohort)
     gl_route = painting.parameters.read_classes == 1
     floor_prob = float(math.exp(painting.parameters.emission_log_floor))
 
@@ -194,6 +248,7 @@ def _component_streams(painting: Painting, evidence: ContigEvidence, config: Ref
         positions = np.asarray(panel.positions, dtype=np.int64)
         bins = component.bins
         full_bin_masses = None
+        bin_labels = None
         site_bin = None
         carriers = None
         alt_all = None
@@ -209,6 +264,12 @@ def _component_streams(painting: Painting, evidence: ContigEvidence, config: Ref
                 _frozen(component.pair_masses, np.float32),
                 _frozen(carriers, np.int64),
             )
+            # A24-16: compute founder-row bin labels & site_bin once per component instead of per-chunk carrier_labels.
+            row_of_state = np.full(component.states.n_states, -1, dtype=np.int64)
+            for state, members in enumerate(component.states.classes):
+                if len(members) == 1:
+                    row_of_state[state] = members[0]
+            bin_labels = np.where(carriers >= 0, row_of_state[np.maximum(carriers, 0)], -1).astype(np.int16)
             site_bin = np.searchsorted(bins.edges, positions, side="right") - 1
             if gl_route:
                 alt_all = np.vstack((
@@ -234,26 +295,20 @@ def _component_streams(painting: Painting, evidence: ContigEvidence, config: Ref
         for c0, c1, b0, b1, sel0, sel1 in plan:
             chunk_sites = sites[c0:c1]
             chunk_len = c1 - c0
-            labels = carrier_labels(component, positions[c0:c1])
-            raw = gather_likelihoods(founder.likelihoods, chunk_sites)
-            gl = (
-                raw
-                if override_sites is None
-                else apply_site_overrides(
-                    raw, chunk_sites, evidence.likelihoods.shape[1], override_sites, override_gl,
-                    has_nan=has_nan_override,
-                )
-            )
-            if rates is not None:
-                gl = miss_likelihoods(gl, rates[chunk_sites], site_miss.homozygote_factor)
-            background = background_likelihoods(gl, gather_laws(cohort, chunk_sites))
-            likelihoods = mix_likelihoods(gl, background, painting.robustness_epsilon, painting.allele_misread)
+            labels = np.full((n_samples, 2, chunk_len), -1, dtype=np.int16)
             masses = np.ones((n_samples, chunk_len, 3), dtype=np.float64)
-            if full_bin_masses is not None and site_bin is not None:
+            if full_bin_masses is not None and bin_labels is not None and site_bin is not None:
                 sb = site_bin[c0:c1]
                 inside = np.flatnonzero((sb >= 0) & (sb < bins.n_bins))
                 if len(inside):
-                    masses[:, inside, :] = full_bin_masses[:, sb[inside], :]
+                    sb_in = sb[inside]
+                    labels[:, :, inside] = np.transpose(bin_labels[:, sb_in, :], (0, 2, 1))
+                    masses[:, inside, :] = full_bin_masses[:, sb_in, :]
+            raw = gather_likelihoods(founder.likelihoods, chunk_sites)
+            likelihoods, background = _mix_chunk(
+                raw, chunk_sites, evidence, painting, cohort, rates, site_miss,
+                override_sites, override_gl, has_nan_override,
+            )
             if gl_route and b1 > b0 and sel1 > sel0:
                 assert selected_all is not None and alt_all is not None and bg_all is not None
                 assert sel_bin_all is not None and carriers is not None
@@ -285,13 +340,8 @@ def _component_streams(painting: Painting, evidence: ContigEvidence, config: Ref
                 )
                 masses[:, local_sel, :] = held
                 del obs_chunk, laws_sel, mixed, counts, div, held
-            # one [N, chunk_len] temporary: (1 - w) B in place
-            w = masses[:, :, 0]
-            wb = np.subtract(1.0, w)
-            wb *= background
-            likelihoods *= w[:, :, None]
-            likelihoods += wb[:, :, None]
-            del wb, gl, raw, background
+            _weight_by_masses(likelihoods, background, masses)
+            del raw, background
             observed = gather_observed(founder.observed, chunk_sites)
             yield c0, c1, labels, likelihoods, observed, masses
 
@@ -350,7 +400,10 @@ def refit_chromosome(
     same cells. ``site_miss``: the run's site allele-loss rates on this contig (FR09, science.refit.miss; None: m = 0
     everywhere). When ``evidence.counts`` and ``read_model`` are both supplied, also runs the per-founder Quasi-Poisson
     read-yield channel and loss-only refit (FR10, science.refit.yield_loss), excluding both ``evidence.founder_excluded``
-    and QC-A ``corrected_rows`` and strictly skipping Front-1A gated ``site_miss`` loss/conversion/misfit sites.
+    and QC-A ``corrected_rows`` and strictly skipping Front-1A gated ``site_miss`` loss/conversion/misfit sites, and
+    then the artefact withholding (M-B16, science.refit.yield_loss.withhold_artefact_alleles: allelic dropout and copy
+    gain / paralog, on every called cell, site-miss classes included). Each component's inference is its published
+    calls at the panel's kept sites, -1 elsewhere (M-B12).
     """
     if emission_cohort is None:
         emission_cohort = evidence.loo_frequencies
@@ -359,13 +412,15 @@ def refit_chromosome(
         priors = run_priors([chromosome_histogram(painting, evidence, config, site_miss, emission_cohort)])
 
     use_yield = evidence.counts is not None and read_model is not None
+    depth_cache = None
     if use_yield:
         counts_source = evidence.counts
         positions_all = np.asarray(evidence.positions, dtype=np.int64)
         yield_excluded = np.asarray(evidence.founder_excluded, dtype=np.bool_).copy()
         if corrected_rows:
             yield_excluded[np.asarray(corrected_rows, dtype=np.int64)] = True
-        mu, site_dp, denom = contig_depth_profile(counts_source, yield_excluded)
+        # A24-16: fuse contig_depth_profile + estimate_component_yields counts scan into one pass within RAM cap.
+        mu, site_dp, denom, depth_cache = contig_depth_profile(counts_source, yield_excluded, return_depth=True)
         err_s, het_s = read_model.error_and_heterozygote()
         inv_conc = float(read_model.heterozygote_inverse_concentration)
         yield_cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
@@ -403,6 +458,7 @@ def refit_chromosome(
                 mu,
                 site_dp,
                 denom,
+                depth=depth_cache,
             )
             active_cols = y_est.active_sites
             active_rho = y_est.rho_loss
@@ -417,10 +473,9 @@ def refit_chromosome(
         active_observed = np.empty((n_samples, n_active), dtype=np.bool_) if n_active else None
 
         refit_calls = np.empty((n_rows_p, n_cols_p), dtype=np.int8)
-        gain = np.empty((n_rows_p, n_cols_p), dtype=np.float64)
-        guard = np.empty(n_cols_p, dtype=np.bool_)
         cell_class = np.empty((n_rows_p, n_cols_p), dtype=np.int8)
-        residual = np.empty((3, n_cols_p), dtype=np.int32)
+        # A24-16: avoid dense float64[K, L] gain and dense guard/residual arrays; keep sparse changed-cell gains.
+        primary_gains: dict[tuple[int, int], float] = {}
         for c0, c1, labels, likelihoods, observed, masses in stream_chunks(component, panel, sites):
             c_calls, c_gain, c_guard, c_class, c_res = refit_alleles(
                 panel.released[:, c0:c1],
@@ -443,10 +498,13 @@ def refit_chromosome(
             )
             if c1 > c0:
                 refit_calls[:, c0:c1] = c_calls
-                gain[:, c0:c1] = c_gain
-                guard[c0:c1] = c_guard
                 cell_class[:, c0:c1] = c_class
-                residual[:, c0:c1] = c_res
+                guard_sites += int(np.count_nonzero(c_guard))
+                certificate += c_res.sum(axis=1)
+                mr, mc = np.nonzero(c_calls != panel.released[:, c0:c1])
+                if len(mr):
+                    for r_m, c_m, g_m in zip(mr.tolist(), mc.tolist(), c_gain[mr, mc].tolist(), strict=True):
+                        primary_gains[(r_m, c0 + c_m)] = g_m
                 if n_active:
                     a0 = int(np.searchsorted(active_cols, c0, side="left"))
                     a1 = int(np.searchsorted(active_cols, c1, side="left"))
@@ -458,11 +516,13 @@ def refit_chromosome(
                         active_observed[:, a0:a1] = observed[:, local_a]
             del labels, likelihoods, observed, masses
 
-        inference = np.where(panel.inference >= 0, refit_calls, -1).astype(np.int8)
         # Published calls: a called cell the refit scores but cannot identify (one scoring carrier) is released
-        # unknown; the inference keeps it (withhold_unidentified). The changed cells and class counts above are the
-        # refit's moves.
+        # unknown (withhold_unidentified). The changed cells and class counts below are the refit's moves. The
+        # inference is the published calls at the panel's kept sites (M-B12, 4.45: refit fills reach it, withheld
+        # cells leave it, so family phase never reads an allele the refit declined to publish).
         published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
+        kept = np.asarray(panel.kept, dtype=np.bool_)
+        inference = np.where(kept[None, :], published, -1).astype(np.int8)
         primary_moved = refit_calls != panel.released
         yield_moved = np.zeros(refit_calls.shape, dtype=np.bool_)
 
@@ -476,7 +536,7 @@ def refit_chromosome(
             published, inference = refit_yield_loss(
                 published,
                 inference,
-                panel.inference,
+                kept,
                 active_labels,
                 active_masses[:, :, 0],
                 active_observed,
@@ -497,10 +557,70 @@ def refit_chromosome(
                 skip_ev_sites=skip_ev_sites,
             )
             yield_moved = published != published_before
-            if np.any(yield_moved):
-                refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
-                refit_calls[yield_moved] = published[yield_moved]
+            # A24-08: cells newly filled by FR10 had cell_class == -1 from primary refit; assign their carrier class
+            # so FounderRefit.class_filled.sum() matches RefitSummary.filled_alleles.
+            y_filled_rows, y_filled_local = np.nonzero(
+                yield_moved[:, yield_sites]
+                & (panel.released[:, yield_sites] < 0)
+                & (published[:, yield_sites] >= 0)
+                & (cell_class[:, yield_sites] < 0)
+            )
+            if len(y_filled_rows):
+                corr_mask = np.zeros(n_samples, dtype=np.bool_)
+                if corrected_rows:
+                    corr_mask[np.asarray(corrected_rows, dtype=np.int64)] = True
+                for r_f, a_idx in zip(y_filled_rows.tolist(), y_filled_local.tolist(), strict=True):
+                    j_f = int(yield_sites[a_idx])
+                    obs_c = active_observed[:, a_idx] & ~corr_mask
+                    la = active_labels[:, 0, a_idx]
+                    lc = active_labels[:, 1, a_idx]
+                    hom = obs_c & (la == r_f) & (lc == r_f)
+                    het0 = obs_c & (la == r_f) & (lc != r_f) & (lc >= 0)
+                    if np.any(het0):
+                        het0 = het0 & (published[np.maximum(lc, 0), j_f] >= 0)
+                    het1 = obs_c & (lc == r_f) & (la != r_f) & (la >= 0)
+                    if np.any(het1):
+                        het1 = het1 & (published[np.maximum(la, 0), j_f] >= 0)
+                    w_car = float(
+                        active_masses[hom | het0, a_idx, 1].sum() + active_masses[het1, a_idx, 2].sum()
+                    )
+                    n_car = int(math.floor(w_car + 0.5))
+                    if n_car >= 1:
+                        cell_class[r_f, j_f] = np.int8(sum(1 for edge in CARRIER_CLASS_EDGES if n_car >= edge))
             del active_labels, active_masses, active_observed
+        if use_yield and component.bins.n_bins > 0:
+            # M-B16 (4.45): founder-conditioned allelic dropout and copy-gain / paralog withholding on every called
+            # cell, site-miss classes included (science.refit.yield_loss.withhold_artefact_alleles).
+            published_before = published
+            lab0, lab1, site_bin, bin_masses = _artefact_carriers(component, panel)
+            gain_sites = y_est.gain_sites if y_est.gain_sites is not None else np.zeros(0, dtype=np.int64)
+            gain_rho = y_est.gain_rho if y_est.gain_rho is not None else np.ones((n_rows_p, 0), dtype=np.float64)
+            published, inference, _withheld = withhold_artefact_alleles(
+                published,
+                kept,
+                lab0,
+                lab1,
+                site_bin,
+                bin_masses,
+                counts_source,
+                sites,
+                yield_cohort,
+                gain_sites,
+                gain_rho,
+                err_s,
+                het_s,
+                inv_conc,
+                float(painting.robustness_epsilon),
+                float(painting.allele_misread),
+                int(config.min_supporters),
+                excluded_rows=yield_excluded,
+            )
+            yield_moved |= published != published_before
+            del lab0, lab1, site_bin, bin_masses
+        if np.any(yield_moved):
+            refit_calls = np.array(refit_calls, dtype=np.int8, copy=True)
+            refit_calls[yield_moved] = published[yield_moved]
+        inference = np.where(kept[None, :], published, -1).astype(np.int8)
         rows, columns = np.nonzero(refit_calls != panel.released)
         pm_at = primary_moved[rows, columns]
         ym_at = yield_moved[rows, columns]
@@ -509,7 +629,13 @@ def refit_chromosome(
             np.where(pm_at, int(RefitMoveSource.PRIMARY_OVERRIDDEN_BY_YIELD), int(RefitMoveSource.YIELD_ONLY)),
             int(RefitMoveSource.PRIMARY),
         ).astype(np.uint8)
-        move_gain = np.where(ym_at, np.nan, gain[rows, columns]).astype(np.float64)
+        move_gain = np.asarray(
+            [
+                np.nan if is_y else primary_gains.get((r_m, c_m), 0.0)
+                for r_m, c_m, is_y in zip(rows.tolist(), columns.tolist(), ym_at.tolist(), strict=True)
+            ],
+            dtype=np.float64,
+        )
         yield_reversed = int(np.count_nonzero(primary_moved & yield_moved & (refit_calls == panel.released)))
         filled = panel.released[rows, columns] < 0
         released = refit_calls[rows, columns] >= 0
@@ -517,8 +643,6 @@ def refit_chromosome(
         valid = index >= 0
         np.add.at(changed_by_class, index[valid & ~filled & released], 1)
         np.add.at(filled_by_class, index[valid & filled], 1)
-        guard_sites += int(np.count_nonzero(guard))
-        certificate += residual.sum(axis=1)
         components.append(
             ComponentRefit(
                 released=published,
@@ -534,6 +658,7 @@ def refit_chromosome(
                 yield_reversed_alleles=yield_reversed,
             )
         )
+    del depth_cache
     excluded = tuple(
         sample for sample, flag in zip(evidence.sample_ids, evidence.founder_excluded, strict=True) if flag
     )

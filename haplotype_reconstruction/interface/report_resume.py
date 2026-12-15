@@ -25,7 +25,12 @@ def _identity(roots, options, inputs):
         elif isinstance(value, dict) and value and all(
             isinstance(record, RecordKey) and isinstance(identity, str) for record, identity in value.items()
         ):
-            receipts.append((key, sorted(value.items())))
+            # Normalize single-entry RecordKey receipts (e.g. live pedigree {RecordKey('run','pedigree'): hex})
+            # to match the bare str identity returned by _prerequisites() on resume/report.
+            if len(value) == 1:
+                receipts.append((key, next(iter(value.values()))))
+            else:
+                receipts.append((key, sorted(value.items())))
         else:
             return None
     code = code_dependency_identity(roots, pinned=False).digest
@@ -40,10 +45,13 @@ def _check(path, code, options, inputs):
         saved = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    if saved.get("identity") != identity:
+    if not isinstance(saved, dict) or saved.get("identity") != identity:
+        return None
+    raw_files = saved.get("files")
+    if not isinstance(raw_files, list) or not all(isinstance(name, str) for name in raw_files):
         return None
     output = path.parent.parent.resolve()
-    files = tuple((output / name).resolve() for name in saved["files"])
+    files = tuple((output / name).resolve() for name in raw_files)
     if all(file.is_relative_to(output) and file.is_file() for file in files):
         return files
     return None
@@ -85,10 +93,13 @@ def _publish(cached, path, code, options, inputs, function, args, kwargs):
 def _receipt_files(path: Path) -> list[str]:
     """The relative files a report family's existing receipt lists (none without a readable receipt)."""
     try:
-        files = json.loads(path.read_text()).get("files", [])
-    except (OSError, ValueError, AttributeError):
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
         return []
-    return [str(f) for f in files if isinstance(f, str)]
+    files = saved.get("files", []) if isinstance(saved, dict) else []
+    if not isinstance(files, list):
+        return []
+    return [f for f in files if isinstance(f, str)]
 
 
 def bind_report_tasks(tasks: tuple[Task, ...]) -> tuple[Task, ...]:

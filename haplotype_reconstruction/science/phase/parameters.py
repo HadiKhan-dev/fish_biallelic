@@ -282,17 +282,6 @@ class PhaseParameters:
             ),
         },
     )
-    site_error_bic_penalty: float = field(
-        default=0.5,
-        metadata={
-            "units": "nats per log site count",
-            "provenance": (
-                "D1 round 2; marginal gain must exceed 0.5 log(L) (Schwarz/Laplace penalty for one fitted contig "
-                "prevalence). Agrees 84/84 contigs (100%, 55/55 triggered) with exact Jeffreys marginal log Bayes "
-                "factor lbf_J > 0 across 12 audited runs (L = 1,500 to 329,391, tracking lbf_J within < 1 nat)."
-            ),
-        },
-    )
     site_error_direction_posterior: float = field(
         default=0.5,
         metadata={
@@ -313,50 +302,79 @@ class PhaseParameters:
     )
 
     def __post_init__(self):
-        if not self.failure_rate > 0 or not self.failure_length > 0:
+        def _is_finite_real(value) -> bool:
+            return not isinstance(value, (bool, np.bool_)) and isinstance(
+                value, (int, float, np.integer, np.floating)
+            ) and math.isfinite(float(value))
+
+        if (
+            not _is_finite_real(self.failure_rate)
+            or not _is_finite_real(self.failure_length)
+            or not self.failure_rate > 0
+            or not self.failure_length > 0
+        ):
             raise SettingsError("family_phase failure_rate (per Morgan) and failure_length (Morgans) must be positive")
         for name in ("max_sweeps", "junction_min_samples", "junction_pin_max_bp", "junction_pin_max_bins",
                      "junction_pin_min_sites"):
-            if int(getattr(self, name)) != getattr(self, name) or getattr(self, name) < 1:
+            value = getattr(self, name)
+            if not _is_finite_real(value) or int(value) != value or value < 1:
                 raise SettingsError(f"family_phase.{name} must be a positive integer")
-        if not self.junction_pin_morgans > 0 or not self.junction_pin_max_morgans_sparse > 0:
+        if (
+            not _is_finite_real(self.junction_pin_morgans)
+            or not _is_finite_real(self.junction_pin_max_morgans_sparse)
+            or not self.junction_pin_morgans > 0
+            or not self.junction_pin_max_morgans_sparse > 0
+        ):
             raise SettingsError("family_phase junction pin Morgan bounds must be positive")
         if self.junction_pin_max_morgans_sparse < self.junction_pin_morgans:
             raise SettingsError("family_phase.junction_pin_max_morgans_sparse must be at least junction_pin_morgans")
         for name in ("genotype_posterior", "phase_posterior", "set_posterior"):
-            if not 0.5 < getattr(self, name) < 1:
+            value = getattr(self, name)
+            if not _is_finite_real(value) or not 0.5 < value < 1:
                 raise SettingsError(f"family_phase.{name} must lie strictly between 0.5 and 1")
         if self.set_posterior < self.phase_posterior:
             raise SettingsError("family_phase.set_posterior must be at least phase_posterior")
-        if not self.junction_pin_nats > 0:
+        if not _is_finite_real(self.junction_pin_nats) or not self.junction_pin_nats > 0:
             raise SettingsError("family_phase.junction_pin_nats must be positive")
-        if not self.gain_quantum > 0 or not self.tie_quantum >= 0:
+        if (
+            not _is_finite_real(self.gain_quantum)
+            or not _is_finite_real(self.tie_quantum)
+            or not self.gain_quantum > 0
+            or not self.tie_quantum >= 0
+        ):
             raise SettingsError("family_phase quanta must be positive")
         if not self.site_error_rates or any(
-            not math.isfinite(rate) or not (0.0 < rate < 0.5) for rate in self.site_error_rates
+            not _is_finite_real(rate) or not (0.0 < rate < 0.5) for rate in self.site_error_rates
         ):
             raise SettingsError("family_phase.site_error_rates must be non-empty finite probabilities in (0, 0.5)")
-        if not math.isfinite(self.site_error_bic_penalty) or self.site_error_bic_penalty < 0.0:
-            raise SettingsError("family_phase.site_error_bic_penalty must be finite and non-negative")
-        if not math.isfinite(self.site_error_direction_posterior) or not (
+        if not _is_finite_real(self.site_error_direction_posterior) or not (
             0.5 <= self.site_error_direction_posterior < 1.0
         ):
             raise SettingsError("family_phase.site_error_direction_posterior must lie in [0.5, 1)")
         if (
             not isinstance(self.prior_bounds, tuple)
             or len(self.prior_bounds) != 2
-            or any(
-                isinstance(bound, (bool, np.bool_))
-                or not isinstance(bound, (int, float, np.integer, np.floating))
-                for bound in self.prior_bounds
-            )
-            or not (
-                math.isfinite(self.prior_bounds[0])
-                and math.isfinite(self.prior_bounds[1])
-                and 0.0 < self.prior_bounds[0] < self.prior_bounds[1] < 1.0
-            )
+            or any(not _is_finite_real(bound) for bound in self.prior_bounds)
+            or not (0.0 < self.prior_bounds[0] < self.prior_bounds[1] < 1.0)
         ):
             raise SettingsError("family_phase.prior_bounds must be two finite probabilities 0 < low < high < 1")
+        for item in self.protected_intervals:
+            if not isinstance(item, tuple) or len(item) != 3:
+                raise SettingsError(
+                    "family_phase.protected_intervals entries must be (contig, start, end) 3-tuples"
+                )
+            contig_name, start, end = item
+            if (
+                not isinstance(contig_name, str)
+                or not _is_finite_real(start)
+                or not _is_finite_real(end)
+                or int(start) != start
+                or int(end) != end
+                or int(start) > int(end)
+            ):
+                raise SettingsError(
+                    "family_phase.protected_intervals entries must have string contig and integer start <= end"
+                )
 
     def protected_for(self, contig):
         """Closed bp intervals of ``contig`` where meiosis chains reset (reference-order breakpoints)."""
@@ -370,6 +388,15 @@ MEIOSIS_SWITCH_MINIMUM = 1e-12
 # a zero map distance keeps finite log weights; entry and exit share it, so their ratio stays the stationary one.
 NOT_COPY_TRANSITION_MINIMUM = 1e-12
 MEIOSIS_RESET_TOLERANCE = 1e-12
+# M-B13 (4.45, FP10 linked-meiosis SV breakpoint detector, science/phase/junctions.py; lab445 W0-P5 Part B):
+# exact Binomial upper-tail log-p cutoff (p <= 1e-5) rejecting independent crossovers of the linked meioses at one bin
+# edge (multiple testing across bins x label pairs; p <= 1e-6 missed one of the five d3p_f0 breakpoints).
+JUNCTION_LINKED_LOG_P = -5.0 * math.log(10.0)
+# Minimum synchronous linked meiosis switches (V: 0 <-> 1) on a single label pair {a, b} at one non-protected edge
+# (meioses; 2 added false joins on every realistic arm).
+JUNCTION_LINKED_MIN_MEIOSES = 3
+# Minimum distinct switching samples per label at one non-protected edge to flag a co-broken label pair {a, b} (samples).
+JUNCTION_COBROKEN_MIN_SAMPLES = 4
 FLIP_NEGLIGIBLE = 1e-15
 FLIP_CEILING = 0.5
 LOGIT_LIMIT = 700.0

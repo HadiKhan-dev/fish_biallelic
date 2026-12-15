@@ -8,193 +8,62 @@ import math
 from typing import Any, Protocol, cast
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...contracts.likelihoods import gather_likelihoods, readonly
 from ...contracts.painting import state_alt_probabilities
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, mix_likelihoods
-from .parameters import EMISSION_RESCALE_BELOW, INFORMATIVE_SPREAD, PaintingParameters
+from .parameters import (
+    EMISSION_RESCALE_BELOW,
+    INFORMATIVE_SPREAD,
+    NOMINAL_WINDOW_SITES,
+    SHORT_READ_CARRY_REF_BP,
+    PaintingParameters,
+)
 
 # Supported lazy kernel signatures.
-_OVERLOADS = {
-    "informative_sites": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
+_WIN_RW = "f64[3], b[2], f64[2], f64[1]"
+_WIN_RO = "f64[3]:ro, b[2]:ro, f64[2]:ro, f64[1]:ro"
+_OVERLOADS = overload_table(
+    {
+        "informative_sites": (
+            "f64[3], b[2]",
+            "f64[3]:ro, b[2]:ro",
+            "f64[3], b[2]:ro",
         ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
+        "_gather_kernel": "f64[3]:?, b[2]:?, i64[1]",
+        # Phase mixes GLs into writable storage while borrowing observation flags and background.
+        "_emission_kernel": (
+            "f64[3], b[2], f64[2], f64[1]:?, i64[1]*2, f64",
+            "f64[3], b[2], f64[2], f64[1]:ro, i64[1]:ro*2, f64",
+            "f64[3]:ro, b[2]:ro, f64[2], f64[1]:?, i64[1]*2, f64",
+            "f64[3]:ro, b[2]:ro, f64[2], f64[1]:ro, i64[1]:ro*2, f64",
+            "f64[3], b[2]:ro, f64[2], f64[1]:ro, i64[1]*2, f64",
+            "f64[3], b[2]:ro, f64[2], f64[1]:ro, i64[1]:ro*2, f64",
         ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
+        "pack_emissions": "f64[3]*2, i64*2",
+        "unpack_emissions": "f64[3]:?, i64",
+        # The score helper is inlined into both emission kernels; its declarations serve the compilation audit.
+        "_pair_bin_score": (
+            f"{_WIN_RW}, i64*7, f64*2",
+            f"{_WIN_RO}, i64*7, f64*2",
         ),
-    ),
-    "_gather_kernel": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        "_eval_site_laws": "f64*5, b, f64, f64[1]",
+        "_build_bin_reps": "u8[2], b[1], i64*3, i64[1]*2",
+        "_code_site_alleles": (
+            "f64[2], i64*2, u8[1]",
+            "f64[2]:ro, i64*2, u8[1]",
         ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        "_init_law_tables": "i64[1]*2",
+        "_accumulate_compact_bin": (
+            "f64[3]:?, b[2]:?, f64[1]:?, f64[1], b[1], u8[2], i64[1]*4, i64*8, f64*3, f64[3]"
         ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_emission_kernel": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.float64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.float64,
-        ),
-    ) + tuple(
-        # Phase mixes GLs into writable storage while borrowing the observation flags and background.
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=readonly, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=readonly, aligned=True),
-            types.float64,
-        )
-        for readonly in (False, True)
-    ),
-    "pack_emissions": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "unpack_emissions": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-    ),
-}
-
-
-def _window_inputs(readonly: bool) -> tuple:
-    """GL rows, observation flags, ALT probabilities and background frequencies (all read-only or all writable)."""
-    return (
-        types.Array(types.float64, 3, "C", readonly=readonly, aligned=True),
-        types.Array(types.boolean, 2, "C", readonly=readonly, aligned=True),
-        types.Array(types.float64, 2, "C", readonly=readonly, aligned=True),
-        types.Array(types.float64, 1, "C", readonly=readonly, aligned=True),
-    )
-
-
-# The score helper is inlined into both emission kernels; its declarations only serve the compilation audit.
-_OVERLOADS["_pair_bin_score"] = tuple(
-    (*_window_inputs(readonly), *(types.int64,) * 7, types.float64, types.float64)
-    for readonly in (False, True)
-)
-_OVERLOADS["_eval_site_laws"] = (
-    (
-        types.float64,
-        types.float64,
-        types.float64,
-        types.float64,
-        types.float64,
-        types.boolean,
-        types.float64,
-        types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-    ),
-)
-_OVERLOADS["_build_bin_reps"] = (
-    (
-        types.Array(types.uint8, 2, "C", readonly=False, aligned=True),
-        types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-        types.int64,
-        types.int64,
-        types.int64,
-        types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-    ),
-)
-# tempered_into passes every input as a read-only view and the batch's outputs writable: one argument type.
-_OVERLOADS["_tempered_into"] = (
-    (
-        *_window_inputs(True),
-        *(types.Array(types.int64, 1, "C", readonly=True, aligned=True),) * 5,
-        *(types.int64,) * 5,
-        types.float64,
-        types.float64,
-        types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-        types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-        types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-        types.int64,
-    ),
+        # tempered_into passes every input as a read-only view and the batch's outputs writable.
+        "_tempered_into": f"{_WIN_RO}, i64[1]:ro*5, i64*5, f64*2, f64[3], b[2]*2, i64",
+        "_window_read_de_symmetric": "i64[1], b[2], i64[1]*3, f64[1]",
+    }
 )
 
 
@@ -264,15 +133,196 @@ def window_design_effect(bin_counts: np.ndarray, window_index: np.ndarray, corre
     return 1.0 + extra * float(correlation)
 
 
+@kernel(overloads=_OVERLOADS["_window_read_de_symmetric"], cache=True, nogil=True)
+def _window_read_de_symmetric(positions, informative, bin_starts, bin_stops, window_index, carry_bp):
+    """Exact O(n_w) read-sharing Kish design effect D_read(s, b) per sample and bin, averaged forward + backward
+    for exact floating-point contig-reversal symmetry:
+        D_read(s, w) = (1 / n_w) sum_{i,j in w, inf} exp(-|x_i - x_j| / carry_bp).
+    Returns float64[N, B] in [1.0, max(n_w, 1)]. Exact 1.0 when carry_bp <= 0, non-finite, or n_w <= 1.
+    """
+    n_samples = informative.shape[0]
+    n_bins = len(bin_starts)
+    out = np.ones((n_samples, n_bins), dtype=np.float64)
+    if n_samples == 0 or n_bins == 0:
+        return out
+    n_wins = 1
+    for b in range(1, n_bins):
+        if window_index[b] != window_index[b - 1]:
+            n_wins += 1
+    w_b0 = np.empty(n_wins, dtype=np.int64)
+    w_b1 = np.empty(n_wins, dtype=np.int64)
+    w_b0[0] = 0
+    wi = 0
+    for b in range(1, n_bins):
+        if window_index[b] != window_index[b - 1]:
+            w_b1[wi] = b
+            wi += 1
+            w_b0[wi] = b
+    w_b1[n_wins - 1] = n_bins
+
+    for s in range(n_samples):
+        cb = carry_bp[s]
+        if not (cb > 0.0) or not math.isfinite(cb):
+            continue
+        inv_c = 1.0 / cb
+        for w in range(n_wins):
+            b0 = w_b0[w]
+            b1 = w_b1[w]
+            cnt = 0
+            acc_fwd = 0.0
+            sum_fwd = 0.0
+            prev_pos = np.int64(0)
+            for b in range(b0, b1):
+                for t in range(bin_starts[b], bin_stops[b]):
+                    if informative[s, t]:
+                        pos = positions[t]
+                        if cnt > 0:
+                            dx = float(pos - prev_pos)
+                            if dx < 0.0:
+                                dx = -dx
+                            decay = math.exp(-dx * inv_c)
+                            acc_fwd = decay * (acc_fwd + 1.0)
+                            sum_fwd += acc_fwd
+                        prev_pos = pos
+                        cnt += 1
+            if cnt > 1:
+                acc_bwd = 0.0
+                sum_bwd = 0.0
+                seen_any = False
+                next_pos = np.int64(0)
+                for b in range(b1 - 1, b0 - 1, -1):
+                    for t in range(bin_stops[b] - 1, bin_starts[b] - 1, -1):
+                        if informative[s, t]:
+                            pos = positions[t]
+                            if seen_any:
+                                dx = float(next_pos - pos)
+                                if dx < 0.0:
+                                    dx = -dx
+                                decay = math.exp(-dx * inv_c)
+                                acc_bwd = decay * (acc_bwd + 1.0)
+                                sum_bwd += acc_bwd
+                            next_pos = pos
+                            seen_any = True
+                d_read = 1.0 + (sum_fwd + sum_bwd) / float(cnt)
+            else:
+                d_read = 1.0
+            for b in range(b0, b1):
+                out[s, b] = d_read
+    return out
+
+
+def window_read_de_symmetric(
+    positions: np.ndarray,
+    informative: np.ndarray,
+    bin_starts: np.ndarray,
+    bin_stops: np.ndarray,
+    window_index: np.ndarray,
+    carry_bp: np.ndarray,
+) -> np.ndarray:
+    """float64[N, B]: exact O(n_w) forward+backward-averaged exponential read-sharing Kish design effect."""
+    return _window_read_de_symmetric(
+        np.require(positions, dtype=np.int64, requirements=("C", "W")),
+        np.require(informative, dtype=np.bool_, requirements=("C", "W")),
+        np.require(bin_starts, dtype=np.int64, requirements=("C", "W")),
+        np.require(bin_stops, dtype=np.int64, requirements=("C", "W")),
+        np.require(window_index, dtype=np.int64, requirements=("C", "W")),
+        np.require(carry_bp, dtype=np.float64, requirements=("C", "W")),
+    )
+
+
+def read_design_effect(
+    positions: np.ndarray,
+    informative: np.ndarray,
+    bin_starts: np.ndarray,
+    bin_stops: np.ndarray | None,
+    window_index: np.ndarray,
+    correlation: float,
+    carry_bp: np.ndarray | None,
+) -> np.ndarray:
+    """float64[N, B]: smooth residual window design effect for read-state consumers (M-B01).
+
+    For short-read libraries (carry_bp <= SHORT_READ_CARRY_REF_BP = 500 bp, None, or non-finite), returns
+    Kish's window_design_effect bit-for-bit. For long-read libraries (carry_bp > 500 bp), smoothly blends
+    toward min(D_kish, max(D_ess, D_floor(r))) with alpha_lr = 1 - 500 / carry_bp, where
+    n_eff = n_w / D_read(s, w), D_ess = 1 + max(n_eff - 1, 0) * r, and
+    D_floor(r) = sqrt(1 + (NOMINAL_WINDOW_SITES - 1) * r).
+    """
+    n_samples, n_sites = informative.shape
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    n_bins = len(starts)
+    if n_samples == 0 or n_bins == 0:
+        return np.ones((n_samples, n_bins), dtype=np.float64)
+    if bin_stops is None:
+        stops = np.empty_like(starts)
+        if n_bins > 1:
+            stops[:-1] = starts[1:]
+        stops[-1] = n_sites
+    else:
+        stops = np.asarray(bin_stops, dtype=np.int64)
+    w_idx = np.asarray(window_index, dtype=np.int64)
+    bin_counts = _bin_informative_counts(informative, starts, stops)
+    corr = float(correlation)
+    d_kish = window_design_effect(bin_counts, w_idx, corr)
+    if corr <= 0.0 or carry_bp is None:
+        return d_kish
+    carry = np.asarray(carry_bp, dtype=np.float64)
+    if carry.ndim == 0:
+        carry = np.broadcast_to(carry, (n_samples,))
+    elif carry.shape != (n_samples,):
+        raise ValueError(f"carry_bp must have shape ({n_samples},); got {carry.shape}")
+    lr = np.isfinite(carry) & (carry > SHORT_READ_CARRY_REF_BP)
+    if not np.any(lr):
+        return d_kish
+    out = d_kish.copy()
+    lr_rows = np.flatnonzero(lr)
+    carry_lr = np.require(carry[lr_rows], dtype=np.float64, requirements=("C", "W"))
+    inf_lr = np.require(informative[lr_rows], dtype=np.bool_, requirements=("C", "W"))
+    d_read = window_read_de_symmetric(positions, inf_lr, starts, stops, w_idx, carry_lr)
+    w_starts = window_bin_starts(w_idx)
+    w_counts = np.add.reduceat(bin_counts[lr_rows], w_starts, axis=1)
+    w_lens = np.diff(np.r_[w_starts, n_bins])
+    nw_bin = np.repeat(w_counts, w_lens, axis=1).astype(np.float64)
+    n_eff = nw_bin / np.maximum(d_read, 1.0)
+    d_ess = 1.0 + np.maximum(n_eff - 1.0, 0.0) * corr
+    d_floor = math.sqrt(1.0 + float(NOMINAL_WINDOW_SITES - 1) * corr)
+    alpha_lr = (1.0 - SHORT_READ_CARRY_REF_BP / carry_lr)[:, None]
+    d_kish_lr = d_kish[lr_rows]
+    d_lr = np.minimum(d_kish_lr, np.maximum(d_ess, d_floor))
+    out[lr_rows] = (1.0 - alpha_lr) * d_kish_lr + alpha_lr * d_lr
+    return out
+
+
+def _bin_informative_counts(
+    informative: np.ndarray,
+    bin_starts: np.ndarray,
+    bin_stops: np.ndarray | None = None,
+) -> np.ndarray:
+    """int64[N, B]: exact informative-site counts per bin via prefix sums (handles empty bins and gaps)."""
+    starts = np.asarray(bin_starts, dtype=np.int64)
+    n_samples, n_sites = informative.shape
+    if len(starts) == 0:
+        return np.zeros((n_samples, 0), dtype=np.int64)
+    if bin_stops is None:
+        stops = np.empty_like(starts)
+        if len(starts) > 1:
+            stops[:-1] = starts[1:]
+        stops[-1] = n_sites
+    else:
+        stops = np.asarray(bin_stops, dtype=np.int64)
+    csum = np.zeros((n_samples, n_sites + 1), dtype=np.int64)
+    np.cumsum(informative, axis=1, dtype=np.int64, out=csum[:, 1:])
+    return csum[:, stops] - csum[:, starts]
+
+
 class SharedEmissions:
     """An EmissionBuilder that serves every evidence strength from one build per request.
 
     The kernel divides each bin's (or part's) summed site logs by its reference window's design effect
     1 + (n - 1) r as its last operation, so a build at r = 0 holds the sums themselves and the emissions at any r are
     those sums divided by the same design effect: the same values, bit for bit, as a direct build at r. Requests are
-    matched on the sample range, the label alleles, the bin, window and part layout and the outlier rate; the evidence
-    source (likelihoods, observed flags, sites) must be the one this instance was made for. ``max_bytes`` bounds the
-    kept sums; a request that does not fit is built directly at its own strength.
+    matched on the sample range, the label alleles, background frequency, log floor, sites, bin, window and part layout
+    and the outlier rate; the evidence source (likelihoods, observed flags) must be the one this instance was made for.
+    ``max_bytes`` bounds the kept sums; a request that does not fit is built directly at its own strength.
     """
 
     def __init__(self, builder: "EmissionBuilder", max_bytes: int) -> None:
@@ -293,17 +343,27 @@ class SharedEmissions:
             if window_index is None
             else np.asarray(window_index, dtype=np.int64)
         )
+        sample_key = (samples.start, samples.stop, samples.step)
+        log_floor = float(config.emission_log_floor)
+        bg_arr = np.asarray(background_frequency, dtype=np.float64)
+        sites_arr = np.asarray(sites, dtype=np.int64)
         for entry in self.kept:
-            (e_samples, e_epsilon, e_alt, e_starts, e_stops, e_widx, e_parts, sums, flags, informative, extra) = entry
+            (
+                e_samples, e_epsilon, e_floor, e_alt, e_bg, e_sites,
+                e_starts, e_stops, e_widx, e_parts, sums, flags, informative, extra,
+            ) = entry
             if (
-                e_samples == (samples.start, samples.stop)
+                e_samples == sample_key
                 and e_epsilon == float(robustness_epsilon)
+                and e_floor == log_floor
                 and (e_parts is None) == (parts is None)
                 and np.array_equal(e_starts, bin_starts)
                 and np.array_equal(e_stops, bin_stops)
                 and np.array_equal(e_widx, w_idx)
                 and (parts is None or all(np.array_equal(a, b) for a, b in zip(e_parts, parts, strict=True)))
                 and np.array_equal(e_alt, alt_probability)
+                and np.array_equal(e_bg, bg_arr)
+                and np.array_equal(e_sites, sites_arr)
             ):
                 break
         else:
@@ -314,7 +374,7 @@ class SharedEmissions:
             )
             self.builds += 1
             if len(bin_starts):
-                counts = np.add.reduceat(informative.astype(np.int64), np.asarray(bin_starts, dtype=np.int64), axis=1)
+                counts = _bin_informative_counts(informative, bin_starts, bin_stops)
                 extra = _window_extra_sites(counts, w_idx)
             else:
                 extra = np.zeros((informative.shape[0], 0), dtype=np.int64)
@@ -323,7 +383,9 @@ class SharedEmissions:
             if sums.nbytes <= self.remaining:
                 self.remaining -= sums.nbytes
                 self.kept.append((
-                    (samples.start, samples.stop), float(robustness_epsilon), np.array(alt_probability, copy=True),
+                    sample_key, float(robustness_epsilon), log_floor,
+                    np.array(alt_probability, copy=True), np.array(bg_arr, copy=True),
+                    np.array(sites_arr, copy=True),
                     np.array(bin_starts, copy=True), np.array(bin_stops, copy=True),
                     np.array(w_idx, copy=True),
                     None if parts is None else tuple(np.array(a, copy=True) for a in parts),
@@ -340,6 +402,8 @@ def confidence_scale(
     path_correlation: float,
     confidence_correlation: float,
     window_index: np.ndarray,
+    *,
+    bin_stops: np.ndarray | None = None,
 ) -> np.ndarray:
     """float64[N, B]: (1 + (n - 1) r_path) / (1 + (n - 1) r_confidence), n the sample's informative sites of the
     bin's reference window (``informative`` bool[N, L_s] over the component's selected sites, ``window_index``
@@ -349,7 +413,7 @@ def confidence_scale(
     starts = np.asarray(bin_starts, dtype=np.int64)
     if len(starts) == 0:
         return np.ones((informative.shape[0], 0), dtype=np.float64)
-    counts = np.add.reduceat(informative.astype(np.int64), starts, axis=1)
+    counts = _bin_informative_counts(informative, starts, bin_stops)
     extra = _window_extra_sites(counts, window_index)
     return (1.0 + extra * float(path_correlation)) / (1.0 + extra * float(confidence_correlation))
 
@@ -360,6 +424,8 @@ def design_effect(
     bin_starts: np.ndarray,
     correlation: float,
     window_index: np.ndarray,
+    *,
+    bin_stops: np.ndarray | None = None,
 ) -> np.ndarray:
     """float64[N, B]: 1 + (n - 1) r for the n informative sites (informative_sites) of each sample in each reference
     window (1 when n <= 1), r = ``correlation``; ``likelihoods``/``observed`` are gathered at the component's selected
@@ -371,12 +437,7 @@ def design_effect(
     starts = np.asarray(bin_starts, dtype=np.int64)
     if len(starts) == 0:
         return np.ones((likelihoods.shape[0], 0), dtype=np.float64)
-    counts = np.add.reduceat(
-        informative_sites(likelihoods, observed),
-        starts,
-        axis=1,
-        dtype=np.int64,
-    )
+    counts = _bin_informative_counts(informative_sites(likelihoods, observed), starts, bin_stops)
     return window_design_effect(counts, window_index, correlation)
 
 
@@ -565,6 +626,100 @@ def _build_bin_reps(codes, site_compact, s_start, s_stop, n_classes, class_rep, 
     return n_rep + 1
 
 
+@kernel(overloads=_OVERLOADS["_code_site_alleles"], cache=True, inline="always", nogil=True)
+def _code_site_alleles(alt_probability, col, n_classes, codes_row):
+    """Classify one site's named alleles into compact codes (0=REF, 1=ALT, 2=shared fill, 3=BACKGROUND)."""
+    has_fill = False
+    fq = 0.0
+    ok = True
+    for c in range(n_classes):
+        q = alt_probability[c, col]
+        if q == 0.0:
+            codes_row[c] = 0
+        elif q == 1.0:
+            codes_row[c] = 1
+        elif math.isnan(q):
+            ok = False
+            break
+        else:
+            if not has_fill:
+                has_fill = True
+                fq = q
+                codes_row[c] = 2
+            elif q == fq:
+                codes_row[c] = 2
+            else:
+                ok = False
+                break
+    codes_row[n_classes] = 3
+    return fq, has_fill, ok
+
+
+@kernel(overloads=_OVERLOADS["_init_law_tables"], cache=True, inline="always", nogil=True)
+def _init_law_tables(same_law, diff_law):
+    """Populate the 4-entry repeated-class and 16-entry distinct-class lookup tables into law_log[11]."""
+    same_law[0], same_law[1], same_law[2], same_law[3] = 0, 1, 6, 5
+    diff_law[0], diff_law[1], diff_law[2], diff_law[3] = 0, 2, 8, 3
+    diff_law[4], diff_law[5], diff_law[6], diff_law[7] = 2, 1, 9, 4
+    diff_law[8], diff_law[9], diff_law[10], diff_law[11] = 8, 9, 7, 10
+    diff_law[12], diff_law[13], diff_law[14], diff_law[15] = 3, 4, 10, 5
+
+
+@kernel(overloads=_OVERLOADS["_accumulate_compact_bin"], cache=True, inline="always", nogil=True)
+def _accumulate_compact_bin(
+    values, seen, background_frequency, fill_q, site_has_fill, codes, rep_class_row, class_rep_row,
+    same_law, diff_law, sample, target, bin_out, s_start, s_stop, left, r_cnt, n_states,
+    floor_probability, uniform_log, inv_d, out,
+):
+    """Accumulate compact representative pair log emissions for one (sample, bin/part) and scatter symmetrically."""
+    acc_same = np.zeros(r_cnt, dtype=np.float64)
+    acc_diff = np.zeros((r_cnt, r_cnt), dtype=np.float64)
+    law_log = np.empty(11, dtype=np.float64)
+    rc = np.empty(r_cnt, dtype=np.int64)
+    obs_count = np.int64(0)
+    for site in range(s_start, s_stop):
+        if not seen[sample, site]:
+            continue
+        obs_count += 1
+        _eval_site_laws(
+            values[sample, site, 0],
+            values[sample, site, 1],
+            values[sample, site, 2],
+            background_frequency[left + site],
+            fill_q[site],
+            site_has_fill[site],
+            floor_probability,
+            law_log,
+        )
+        for r in range(r_cnt):
+            c = np.int64(codes[site, rep_class_row[r]])
+            rc[r] = c
+            acc_same[r] += law_log[same_law[c]]
+        for r1 in range(r_cnt):
+            row_base = rc[r1] * 4
+            for r2 in range(r1, r_cnt):
+                acc_diff[r1, r2] += law_log[diff_law[row_base + rc[r2]]]
+    offset = obs_count * uniform_log
+    if inv_d == 1.0:
+        for r in range(r_cnt):
+            acc_same[r] -= offset
+            for r2 in range(r, r_cnt):
+                acc_diff[r, r2] -= offset
+    else:
+        for r in range(r_cnt):
+            acc_same[r] = (acc_same[r] - offset) * inv_d
+            for r2 in range(r, r_cnt):
+                acc_diff[r, r2] = (acc_diff[r, r2] - offset) * inv_d
+    for first in range(n_states):
+        r1 = class_rep_row[first]
+        out[target, first * n_states + first, bin_out] = acc_same[r1]
+        for second in range(first + 1, n_states):
+            r2 = class_rep_row[second]
+            val = acc_diff[r1, r2] if r1 <= r2 else acc_diff[r2, r1]
+            out[target, first * n_states + second, bin_out] = val
+            out[target, second * n_states + first, bin_out] = val
+
+
 @kernel(overloads=_OVERLOADS["_emission_kernel"], cache=True, parallel=True, nogil=True)
 def _emission_kernel(likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops, log_floor):
     """float64[N, S*S, B] binned log emissions, evaluating <= 11 unique site laws per observed site on compact bins.
@@ -588,29 +743,7 @@ def _emission_kernel(likelihoods, observed, alt_probability, background_frequenc
     site_has_fill = np.zeros(n_sites, dtype=np.bool_)
     site_compact = np.ones(n_sites, dtype=np.bool_)
     for s in prange(n_sites):
-        has_fill = False
-        fq = 0.0
-        ok = True
-        for c in range(n_classes):
-            q = alt_probability[c, s]
-            if q == 0.0:
-                codes[s, c] = 0
-            elif q == 1.0:
-                codes[s, c] = 1
-            elif math.isnan(q):
-                ok = False
-                break
-            else:
-                if not has_fill:
-                    has_fill = True
-                    fq = q
-                    codes[s, c] = 2
-                elif q == fq:
-                    codes[s, c] = 2
-                else:
-                    ok = False
-                    break
-        codes[s, n_classes] = 3
+        fq, has_fill, ok = _code_site_alleles(alt_probability, s, n_classes, codes[s])
         fill_q[s] = fq
         site_has_fill[s] = has_fill
         site_compact[s] = ok
@@ -624,12 +757,8 @@ def _emission_kernel(likelihoods, observed, alt_probability, background_frequenc
         )
 
     same_law = np.empty(4, dtype=np.int64)
-    same_law[0], same_law[1], same_law[2], same_law[3] = 0, 1, 6, 5
     diff_law = np.empty(16, dtype=np.int64)
-    diff_law[0], diff_law[1], diff_law[2], diff_law[3] = 0, 2, 8, 3
-    diff_law[4], diff_law[5], diff_law[6], diff_law[7] = 2, 1, 9, 4
-    diff_law[8], diff_law[9], diff_law[10], diff_law[11] = 8, 9, 7, 10
-    diff_law[12], diff_law[13], diff_law[14], diff_law[15] = 3, 4, 10, 5
+    _init_law_tables(same_law, diff_law)
 
     for task in prange(n_samples * n_bins):
         sample = task // n_bins
@@ -658,46 +787,12 @@ def _emission_kernel(likelihoods, observed, alt_probability, background_frequenc
                     result[sample, first * n_states + second, bin_index] = score
                     result[sample, second * n_states + first, bin_index] = score
             continue
-        acc_same = np.zeros(r_cnt, dtype=np.float64)
-        acc_diff = np.zeros((r_cnt, r_cnt), dtype=np.float64)
-        law_log = np.empty(11, dtype=np.float64)
-        rc = np.empty(r_cnt, dtype=np.int64)
-        obs_count = np.int64(0)
-        for site in range(s_start, s_stop):
-            if not observed[sample, site]:
-                continue
-            obs_count += 1
-            _eval_site_laws(
-                likelihoods[sample, site, 0],
-                likelihoods[sample, site, 1],
-                likelihoods[sample, site, 2],
-                background_frequency[site],
-                fill_q[site],
-                site_has_fill[site],
-                floor_probability,
-                law_log,
-            )
-            for r in range(r_cnt):
-                c = np.int64(codes[site, rep_class[bin_index, r]])
-                rc[r] = c
-                acc_same[r] += law_log[same_law[c]]
-            for r1 in range(r_cnt):
-                row_base = rc[r1] * 4
-                for r2 in range(r1, r_cnt):
-                    acc_diff[r1, r2] += law_log[diff_law[row_base + rc[r2]]]
-        offset = obs_count * uniform_log
-        for r in range(r_cnt):
-            acc_same[r] -= offset
-            for r2 in range(r, r_cnt):
-                acc_diff[r, r2] -= offset
-        for first in range(n_states):
-            r1 = class_rep[bin_index, first]
-            result[sample, first * n_states + first, bin_index] = acc_same[r1]
-            for second in range(first + 1, n_states):
-                r2 = class_rep[bin_index, second]
-                val = acc_diff[r1, r2] if r1 <= r2 else acc_diff[r2, r1]
-                result[sample, first * n_states + second, bin_index] = val
-                result[sample, second * n_states + first, bin_index] = val
+        _accumulate_compact_bin(
+            likelihoods, observed, background_frequency, fill_q, site_has_fill, codes,
+            rep_class[bin_index], class_rep[bin_index], same_law, diff_law,
+            sample, sample, bin_index, s_start, s_stop, 0, r_cnt, n_states,
+            floor_probability, uniform_log, 1.0, result,
+        )
     return result
 
 
@@ -772,30 +867,7 @@ def _tempered_into(
     site_has_fill = np.zeros(n_sites, dtype=np.bool_)
     site_compact = np.ones(n_sites, dtype=np.bool_)
     for s in prange(n_sites):
-        col = left + s
-        has_fill = False
-        fq = 0.0
-        ok = True
-        for c in range(n_classes):
-            q = alt_probability[c, col]
-            if q == 0.0:
-                codes[s, c] = 0
-            elif q == 1.0:
-                codes[s, c] = 1
-            elif math.isnan(q):
-                ok = False
-                break
-            else:
-                if not has_fill:
-                    has_fill = True
-                    fq = q
-                    codes[s, c] = 2
-                elif q == fq:
-                    codes[s, c] = 2
-                else:
-                    ok = False
-                    break
-        codes[s, n_classes] = 3
+        fq, has_fill, ok = _code_site_alleles(alt_probability, left + s, n_classes, codes[s])
         fill_q[s] = fq
         site_has_fill[s] = has_fill
         site_compact[s] = ok
@@ -811,12 +883,8 @@ def _tempered_into(
         )
 
     same_law = np.empty(4, dtype=np.int64)
-    same_law[0], same_law[1], same_law[2], same_law[3] = 0, 1, 6, 5
     diff_law = np.empty(16, dtype=np.int64)
-    diff_law[0], diff_law[1], diff_law[2], diff_law[3] = 0, 2, 8, 3
-    diff_law[4], diff_law[5], diff_law[6], diff_law[7] = 2, 1, 9, 4
-    diff_law[8], diff_law[9], diff_law[10], diff_law[11] = 8, 9, 7, 10
-    diff_law[12], diff_law[13], diff_law[14], diff_law[15] = 3, 4, 10, 5
+    _init_law_tables(same_law, diff_law)
 
     for task in prange(n_samples * n_parts):
         sample = task // n_parts
@@ -849,47 +917,12 @@ def _tempered_into(
                     raw[target, first * n_states + second, part] = value
                     raw[target, second * n_states + first, part] = value
             continue
-        acc_same = np.zeros(r_cnt, dtype=np.float64)
-        acc_diff = np.zeros((r_cnt, r_cnt), dtype=np.float64)
-        law_log = np.empty(11, dtype=np.float64)
-        rc = np.empty(r_cnt, dtype=np.int64)
-        obs_count = np.int64(0)
-        for site in range(s_start, s_stop):
-            if not seen[sample, site]:
-                continue
-            obs_count += 1
-            _eval_site_laws(
-                values[sample, site, 0],
-                values[sample, site, 1],
-                values[sample, site, 2],
-                background_frequency[left + site],
-                fill_q[site],
-                site_has_fill[site],
-                floor_probability,
-                law_log,
-            )
-            for r in range(r_cnt):
-                c = np.int64(codes[site, rep_class[p, r]])
-                rc[r] = c
-                acc_same[r] += law_log[same_law[c]]
-            for r1 in range(r_cnt):
-                row_base = rc[r1] * 4
-                for r2 in range(r1, r_cnt):
-                    acc_diff[r1, r2] += law_log[diff_law[row_base + rc[r2]]]
-        offset = obs_count * uniform_log
-        inv_d = 1.0 / d_val
-        for r in range(r_cnt):
-            acc_same[r] = (acc_same[r] - offset) * inv_d
-            for r2 in range(r, r_cnt):
-                acc_diff[r, r2] = (acc_diff[r, r2] - offset) * inv_d
-        for first in range(n_states):
-            r1 = class_rep[p, first]
-            raw[target, first * n_states + first, part] = acc_same[r1]
-            for second in range(first + 1, n_states):
-                r2 = class_rep[p, second]
-                value = acc_diff[r1, r2] if r1 <= r2 else acc_diff[r2, r1]
-                raw[target, first * n_states + second, part] = value
-                raw[target, second * n_states + first, part] = value
+        _accumulate_compact_bin(
+            values, seen, background_frequency, fill_q, site_has_fill, codes,
+            rep_class[p], class_rep[p], same_law, diff_law,
+            sample, target, part, s_start, s_stop, left, r_cnt, n_states,
+            floor_probability, uniform_log, 1.0 / d_val, raw,
+        )
 
 
 def tempered_into(
@@ -1016,6 +1049,8 @@ __all__ = [
     "confidence_scale",
     "window_bin_starts",
     "window_design_effect",
+    "window_read_de_symmetric",
+    "read_design_effect",
     "gather_sites",
     "binned_emissions",
     "pack_emissions",

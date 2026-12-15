@@ -88,7 +88,7 @@ class WindowStore:
         self.statistics = dict(calls=0, hits=0, waits=0, evictions=0, pinned=0, peak_entry_bytes=0)
         self._block_active = None
         self._template_active = {}
-        self.stage1_limit = max(4 << 20, self.limit // 4) if self.limit > 0 else 0
+        self.stage1_limit = self.limit // 4 if self.limit > 0 else 0
         self.stage1_entries = OrderedDict()
         self.stage1_pending = {}
         self.stage1_used = 0
@@ -155,38 +155,55 @@ class WindowStore:
         l_sig = _snap_flank(l_cl)
         r_sig = _snap_flank(r_cl)
         order, position, states = label_frame(rows, l_sig, r_sig)
-        parts = (rows[order], l_sig[:, states], r_sig[:, states], m_l_sig)
-        return parts, order, position, inactive_offset
+        parts_hash = digest(rows[order], l_sig[:, states], r_sig[:, states], m_l_sig)
+        return parts_hash, order, position, inactive_offset
 
     def framed_key(self, index, a, c, X, fwd, bwd, convention):
         """(key, order, position) using closed effective flanks, active samples, and founder framing."""
-        parts, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
-        if parts is None:
+        parts_hash, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        if parts_hash is None:
             return self.key(index, a, c, X, fwd, bwd, convention), order, position
-        key = digest("win", int(index), bool(convention), *parts)
+        key = digest("win", int(index), bool(convention), parts_hash)
         return key, order, position
 
     def framed_keys_both(self, index, a, c, X, fwd, bwd):
-        """(key_false, key_true) computing effective flanks and founder frame once."""
-        parts, _, _, _ = self._effective_problem(index, a, c, X, fwd, bwd)
-        if parts is None:
+        """(key_false, key_true) computing effective flanks, founder frame, and flank hash once."""
+        parts_hash, _, _, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        if parts_hash is None:
             return (
                 self.key(index, a, c, X, fwd, bwd, False),
                 self.key(index, a, c, X, fwd, bwd, True),
             )
         return (
-            digest("win", int(index), False, *parts),
-            digest("win", int(index), True, *parts),
+            digest("win", int(index), False, parts_hash),
+            digest("win", int(index), True, parts_hash),
+        )
+
+    def framed_keys_with_frame(self, index, a, c, X, fwd, bwd):
+        """(key_false, key_true, order, position) computing effective flanks and hash once for sweep-0 reuse."""
+        parts_hash, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        if parts_hash is None:
+            return (
+                self.key(index, a, c, X, fwd, bwd, False),
+                self.key(index, a, c, X, fwd, bwd, True),
+                order,
+                position,
+            )
+        return (
+            digest("win", int(index), False, parts_hash),
+            digest("win", int(index), True, parts_hash),
+            order,
+            position,
         )
 
     def stage1_key(self, index, a, c, X, fwd, bwd):
         """(key, order, position, inactive_offset) for convention-free stage-1 sharing."""
-        parts, order, position, inactive_offset = self._effective_problem(
+        parts_hash, order, position, inactive_offset = self._effective_problem(
             index, a, c, X, fwd, bwd, need_inactive_offset=True
         )
-        if parts is None:
+        if parts_hash is None:
             return digest("s1", int(index), X[:, a:c], fwd[a], bwd[c]), order, position, 0.0
-        key = digest("s1", int(index), *parts)
+        key = digest("s1", int(index), parts_hash)
         return key, order, position, inactive_offset
 
     def claim_stage1(self, key):
@@ -220,7 +237,9 @@ class WindowStore:
                 return
             self.stage1_entries[key] = payload, size
             self.stage1_used += size
-            while self.stage1_used > self.stage1_limit and self.stage1_entries:
+            while self.stage1_entries and (
+                self.stage1_used > self.stage1_limit or self.used + self.stage1_used > self.limit
+            ):
                 _, old = self.stage1_entries.popitem(last=False)
                 self.stage1_used -= old[1]
                 self.stage1_statistics["evictions"] += 1
@@ -238,7 +257,11 @@ class WindowStore:
         return 16 * len(X) * (c - a) + 2048 * len(X) + 4096
 
     def _evict(self):
-        while self.used > self.limit and self.entries:
+        while self.used + self.stage1_used > self.limit and self.stage1_entries:
+            _, old = self.stage1_entries.popitem(last=False)
+            self.stage1_used -= old[1]
+            self.stage1_statistics["evictions"] += 1
+        while self.used + self.stage1_used > self.limit and self.entries:
             _, old = self.entries.popitem(last=False)
             self.used -= old[1]
             self.statistics["evictions"] += 1
@@ -375,27 +398,46 @@ class ProposalCache:
     """One search's last solved window inputs and results (SweepEngine.proposals).
 
     Invariant: the cached result of template t was solved from the rows windows[t][0] and the
-    boundary messages fwd[a_t], bwd[c_t] held here (a boundary's messages are replaced only when
-    every template ending there is re-solved), or is that solve restated in the founder labels a pass's
-    suffix exchanges left (relabel). Every result is a pure function of its inputs (the hybrid search
-    controls are fixed), fallbacks included."""
+    boundary messages whose 128-bit BLAKE2b digests (plus any pending founder-label permutation
+    from suffix exchanges in relabel()) are held in fwd[a_t], bwd[c_t], or is that solve restated
+    in the founder labels a pass's suffix exchanges left (relabel). Storing 16-byte digests instead
+    of dense (S, Q) boundary copies keeps per-search flank memory O(B K) (~KiB) instead of O(B S Q)
+    (up to 1.78 GiB at K=30), while preserving exact lookup and restatement semantics."""
 
     def __init__(self):
+        # Each boundary holds (16-byte BLAKE2b digest, perm int64[K] | None) where perm[new] = orig
+        # maps current founder labels back to the label order when the digest was recorded.
         self.fwd = {}
         self.bwd = {}
         self.windows = {}
         self._fwd_same = self._bwd_same = None
+        self._fwd_dig = self._bwd_dig = None
         # Templates whose held entry relabel() restated since the last lookup, and the focals of each whose seeded
         # search was order-sensitive (seeded_tie): those focal results are not restated but solved afresh when the
         # template is reused (SweepEngine.proposals). lookup() consumes both marks into restated_hits (the restated
         # templates among its hits) and partial_hits (those with such focals: template -> focals).
         self.restated = set()
         self.partial = {}
+        self._maybe_self_sym = {}
         self.restated_hits = []
         self.partial_hits = {}
         # Verification counters (SweepEngine.verify_reuse): order-sensitive focals checked against a fresh solve,
         # and those whose restatement would have differed.
         self.verify_flagged = self.verify_flagged_differ = 0
+
+    @staticmethod
+    def _matches(entry, arr, raw_dig_cache, boundary, inv_state_maps):
+        stored_digest, perm = entry
+        if perm is None:
+            dig = raw_dig_cache.get(boundary)
+            if dig is None:
+                dig = raw_dig_cache[boundary] = digest(arr)
+            return dig == stored_digest
+        key = perm.tobytes()
+        inv_states = inv_state_maps.get(key)
+        if inv_states is None:
+            inv_states = inv_state_maps[key] = state_permutation(np.argsort(perm))
+        return digest(np.ascontiguousarray(arr[:, inv_states])) == stored_digest
 
     def lookup(self, spans, X, fwd, bwd, results):
         """Fill results[t] = cached result for templates with unchanged inputs; return the
@@ -403,16 +445,29 @@ class ProposalCache:
         focals; every restatement mark is consumed (a held entry not re-solved is, from here on, the solve of the
         problem it now matches)."""
         self._fwd_same, self._bwd_same = {}, {}
+        self._fwd_dig, self._bwd_dig = {}, {}
         self.restated_hits, self.partial_hits = [], {}
+        inv_state_maps = {}
         todo = []
         for index, (a, c) in enumerate(spans):
             held = self.windows.get(index)
             if held is not None:
                 if a not in self._fwd_same:
-                    self._fwd_same[a] = np.array_equal(self.fwd[a], fwd[a])
+                    self._fwd_same[a] = self._matches(self.fwd[a], fwd[a], self._fwd_dig, a, inv_state_maps)
                 if c not in self._bwd_same:
-                    self._bwd_same[c] = np.array_equal(self.bwd[c], bwd[c])
+                    self._bwd_same[c] = self._matches(self.bwd[c], bwd[c], self._bwd_dig, c, inv_state_maps)
                 if self._fwd_same[a] and self._bwd_same[c] and np.array_equal(held[0], X[:, a:c]):
+                    sym = self._maybe_self_sym.get(index)
+                    if (
+                        sym is not None
+                        and self._matches(sym[0], fwd[a], self._fwd_dig, a, inv_state_maps)
+                        and self._matches(sym[1], bwd[c], self._bwd_dig, c, inv_state_maps)
+                    ):
+                        # Renaming mapped (rows, fwd[a], bwd[c]) to itself bitwise: ordinary hit.
+                        orig_result = sym[2]
+                        self.windows[index] = (held[0], orig_result)
+                        results[index] = orig_result
+                        continue
                     results[index] = held[1]
                     if index in self.restated:
                         self.restated_hits.append(index)
@@ -422,6 +477,7 @@ class ProposalCache:
             todo.append(index)
         self.restated.clear()
         self.partial.clear()
+        self._maybe_self_sym.clear()
         return todo
 
     def relabel(self, spans, sigma):
@@ -430,32 +486,26 @@ class ProposalCache:
         sigma int64 (B, K), forward block order: after the pass, label k on block b holds the path that label
         sigma[b, k] held when the pass started (state_permutation). A template [a, c) whose first and last
         blocks carry one map is the held problem with its founders renamed by that map: its rows, its focal
-        results and the flank copies are restated in the new labels, and lookup() then accepts it only if the
-        renamed rows and flanks equal the panel's bitwise. The renamed problem, solved afresh, gives the renamed
-        results: the window solver's decisions read values and content, never founder indices, except a
-        seeded-search trace at an exact tie that can change the search's wishes (seeded_search.latent, order code
-        2, reported as the focal diagnostic seeded_tie); those focals are listed in partial and solved afresh on
-        reuse. A template whose ends carry different maps is dropped. A held problem that the renaming maps to
-        itself bitwise (rows and both flanks) is left as it is: the released search reuses it unrenamed, so its
-        reuse stays an ordinary hit. The forward flank copy at boundary a is restated in block a's labels, the
-        backward one at c in block c - 1's: the labels of every template that reads them.
-        Returns (restated, dropped)."""
+        results and the flank permutation descriptors are restated in the new labels, and lookup() then accepts
+        it only if the renamed rows and flanks match bitwise (via 128-bit digest). A template whose ends carry
+        different maps is dropped. A held problem that the renaming maps to itself bitwise (rows and both flanks)
+        stays an ordinary hit (detected in lookup via the pre-relabel boundary digests). Returns (restated, dropped)."""
         founders = sigma.shape[1]
-        identity = ~np.any(sigma != np.arange(founders), axis=1)
-        maps = {}
-
-        def states(block):
-            key = sigma[block].tobytes()
-            found = maps.get(key)
-            if found is None:
-                found = maps[key] = state_permutation(sigma[block])
-            return found
-
+        ident = np.arange(founders, dtype=np.int64)
+        identity = ~np.any(sigma != ident, axis=1)
         blocks = len(sigma)
-        fwd = {a: np.ascontiguousarray(self.fwd[a][:, states(a)]) for a in self.fwd if a < blocks and not identity[a]}
-        bwd = {
-            c: np.ascontiguousarray(self.bwd[c][:, states(c - 1)]) for c in self.bwd if c >= 1 and not identity[c - 1]
-        }
+
+        def compose(entry, perm):
+            dig, old_perm = entry
+            merged = perm.copy() if old_perm is None else old_perm[perm]
+            if np.array_equal(merged, ident):
+                merged = None
+            return (dig, merged)
+
+        prev_fwd = {a: self.fwd[a] for a in self.fwd if a < blocks and not identity[a]}
+        prev_bwd = {c: self.bwd[c] for c in self.bwd if c >= 1 and not identity[c - 1]}
+        new_fwd = {a: compose(prev_fwd[a], sigma[a]) for a in prev_fwd}
+        new_bwd = {c: compose(prev_bwd[c], sigma[c - 1]) for c in prev_bwd}
         restated = dropped = 0
         for index, (a, c) in enumerate(spans):
             held = self.windows.get(index)
@@ -464,16 +514,11 @@ class ProposalCache:
             rows, result = held
             if not np.array_equal(sigma[a], sigma[c - 1]):
                 del self.windows[index]
+                self._maybe_self_sym.pop(index, None)
                 dropped += 1
                 continue
             order = sigma[a]
             renamed = np.ascontiguousarray(rows[order])
-            if (
-                np.array_equal(renamed, rows)
-                and np.array_equal(fwd[a], self.fwd[a])
-                and np.array_equal(bwd[c], self.bwd[c])
-            ):
-                continue
             if any(int(item[3]) != k for k, item in enumerate(result)):
                 raise InvariantError("proposal cache: a held window result is not in focal order")
             moved = []
@@ -487,14 +532,22 @@ class ProposalCache:
                     kind, a0, c0, k0, proposal, diagnostic = moved[k]
                     focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
                     moved[k] = (kind, a0, c0, k0, proposal, dict(focal, **receipt) if k == 0 else focal)
+            if np.array_equal(renamed, rows):
+                self._maybe_self_sym[index] = (
+                    prev_fwd.get(a, self.fwd[a]),
+                    prev_bwd.get(c, self.bwd[c]),
+                    result,
+                )
+            else:
+                self._maybe_self_sym.pop(index, None)
             self.windows[index] = (renamed, moved)
             self.restated.add(index)
             flagged = tuple(k for k, item in enumerate(moved) if item[5].get("seeded_tie", False))
             if flagged:
                 self.partial[index] = flagged
             restated += 1
-        self.fwd.update(fwd)
-        self.bwd.update(bwd)
+        self.fwd.update(new_fwd)
+        self.bwd.update(new_bwd)
         return restated, dropped
 
     def keep(self, index, result):
@@ -506,10 +559,16 @@ class ProposalCache:
             a, c = spans[index]
             self.windows[index] = (X[:, a:c].copy(), result)
             if not self._fwd_same.get(a, False):
-                self.fwd[a] = fwd[a].copy()
+                dig = self._fwd_dig.get(a)
+                if dig is None:
+                    dig = self._fwd_dig[a] = digest(fwd[a])
+                self.fwd[a] = (dig, None)
                 self._fwd_same[a] = True
             if not self._bwd_same.get(c, False):
-                self.bwd[c] = bwd[c].copy()
+                dig = self._bwd_dig.get(c)
+                if dig is None:
+                    dig = self._bwd_dig[c] = digest(bwd[c])
+                self.bwd[c] = (dig, None)
                 self._bwd_same[c] = True
 
 

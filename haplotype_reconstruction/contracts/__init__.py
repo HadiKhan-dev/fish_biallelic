@@ -29,8 +29,8 @@ from .panels import (
 )
 from .payload import from_payload, to_payload
 from .release import ReleasedSites
-from .roles import FieldRole, FieldSpec, field_specs, record_field, require_schema, schema_field
-from .source import ContigReads, ObservationSource
+from .roles import FieldRole, record_field, require_schema, schema_field
+from .source import ContigReads
 
 __all__ = [
     "ChromosomeGeneticMap",
@@ -50,11 +50,8 @@ __all__ = [
     "to_payload",
     "ReleasedSites",
     "FieldRole",
-    "FieldSpec",
-    "field_specs",
     "record_field",
     "require_schema",
     "schema_field",
     "ContigReads",
-    "ObservationSource",
 ]

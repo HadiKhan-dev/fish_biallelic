@@ -14,13 +14,8 @@ from haplotype_reconstruction.science.pedigree.regimes import MaterialAxis
 
 
 def fast_parameters(**groups) -> PedigreeParameters:
-    """Default pedigree parameters with small Monte Carlo counts for fast unit fixtures."""
+    """Default pedigree parameters for fast unit fixtures."""
     base = PedigreeParameters()
-    base = replace(
-        base,
-        order=replace(base.order, burn_in_sweeps=20, resample_sweeps=60, full_sweeps=500),
-        resampling=replace(base.resampling, bootstrap_replicates=40),
-    )
     return replace(base, **groups) if groups else base
 
 
@@ -41,4 +36,4 @@ def published_budget(morgans: float = 0.8, reverse: bool = False, second: tuple[
     summary = (ChromosomeSummaryView("one", 1, 1, 6, None, morgans),)
     axis = MaterialAxis(("one",), (0.0,), (morgans,), morgans, round(morgans))
     params = replace(fast_parameters(), reverse_conventions=reverse)
-    return budget_release.assemble(ids, summary, axis, None, params, claims, np.array([[12, 15, 13, 10, 11]]))
+    return budget_release.assemble(ids, summary, axis, params, claims, np.array([[12, 15, 13, 10, 11]]))

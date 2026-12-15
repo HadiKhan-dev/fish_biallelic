@@ -19,7 +19,7 @@ a small header, then one payload; they are replaced atomically and durably.
 
 from __future__ import annotations
 
-import bisect
+import math
 import os
 import pickle
 import socket
@@ -30,16 +30,15 @@ import threading
 import zlib
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager
 from threading import RLock
 
 import numpy as np
 
-CLEVEL = 5
+# ZSTD level 1 with per-buffer dtype itemsize shuffle: 3.7x-20.6x faster encoding than level 5
+# with hardcoded typesize=8 across real evidence/painting/selection arrays for ~5% disk delta,
+# while staying 100% decode-compatible with existing checkpoints (Blosc2 records typesize per chunk).
+CLEVEL = 1
 
-# Assembly records and work states are rewritten or superseded often and are not evidence arrays: ZSTD level 1
-# writes them ~2.4x faster than level 5 for ~5% more bytes (assembly preprocess, 452 MB raw). Decoding is
-# unchanged. Not for floating-point evidence arrays (genotype likelihoods: 25% more bytes).
 FAST_CLEVEL = 1
 
 
@@ -131,21 +130,21 @@ def _codec_threads(nthreads, raw_bytes, *, borrow=True):
     return max(1, min(requested, limit))
 
 
-def _compress(raw, nthreads, clevel, *, borrow=True):
-    # A packed group may end with int8 calls and have an odd byte length. Blosc2 4.5.1 emits unreadable all-zero
-    # special chunks when that length is not divisible by its default eight-byte element size. Keep the
-    # established shuffle for aligned chunks; otherwise compress as bytes.
+def _compress(raw, nthreads, clevel, *, borrow=True, typesize=1):
+    # Use the array's element itemsize (1, 2, 4 or 8 bytes) when divisible by chunk length so
+    # Blosc2 byte-shuffle aligns with the true dtype (and avoids Blosc2 4.5.1's odd-length bug).
+    # Metadata streams and mixed-dtype packed groups pass typesize=1.
     blosc2 = _blosc()
 
     size = memoryview(raw).nbytes
-    typesize = 8 if size % 8 == 0 else 1
+    ts = typesize if typesize in (1, 2, 4, 8) and size % typesize == 0 else 1
     return blosc2.compress2(
         raw,
         cparams=blosc2.CParams(
             nthreads=_codec_threads(nthreads, size, borrow=borrow),
             clevel=clevel,
             codec=blosc2.Codec.ZSTD,
-            typesize=typesize,
+            typesize=ts,
         ),
     )
 
@@ -296,8 +295,8 @@ class _ChunkPipeline:
             _PARALLEL_READ_LOCK.release()
 
 
-def _compress_checked(raw, clevel, nthreads, *, borrow=True):
-    compressed = _compress(raw, nthreads, clevel, borrow=borrow)
+def _compress_checked(raw, clevel, typesize, nthreads, *, borrow=True):
+    compressed = _compress(raw, nthreads, clevel, borrow=borrow, typesize=typesize)
     return raw.nbytes, compressed, zlib.crc32(compressed)
 
 
@@ -318,23 +317,29 @@ class _BufferWriter:
 
     def __call__(self, pickle_buffer):
         raw = pickle_buffer.raw()
+        mv = memoryview(pickle_buffer)
+        try:
+            itemsize = mv.itemsize
+        finally:
+            mv.release()
+        typesize = itemsize if itemsize in (1, 2, 4, 8) else 1
         nbytes = raw.nbytes
         self.n_buffers += 1
         if nbytes >= _DIRECT_BUFFER_BYTES:
             self.flush()
-            self._write_group([(raw, raw.readonly, pickle_buffer)])
+            self._write_group([(raw, raw.readonly, pickle_buffer, typesize)])
         else:
             aligned_start = (self.pending_bytes + _BUFFER_ALIGNMENT - 1) & -_BUFFER_ALIGNMENT
             next_bytes = aligned_start + nbytes
             if self.pending and next_bytes > _GROUP_BYTES:
                 self.flush()
                 next_bytes = nbytes
-            self.pending.append((raw, raw.readonly, pickle_buffer))
+            self.pending.append((raw, raw.readonly, pickle_buffer, typesize))
             self.pending_bytes = next_bytes
         return None
 
     def _release(self, key):
-        for raw, _readonly, pickle_buffer in self.owners.pop(key, ()):
+        for raw, _readonly, pickle_buffer, _typesize in self.owners.pop(key, ()):
             raw.release()
             pickle_buffer.release()
 
@@ -344,7 +349,7 @@ class _BufferWriter:
             self.pending_bytes = 0
             self._write_group(pending)
 
-    def _chunk(self, raw, release=None):
+    def _chunk(self, raw, release=None, *, typesize=1):
         blosc2 = _blosc()
 
         prefix, self.prefix = self.prefix, bytearray()
@@ -365,38 +370,44 @@ class _BufferWriter:
             if self.pipeline is None:
                 self.pipeline = _ChunkPipeline(self.nthreads, ordered=True)
             # Blosc output is bounded by raw bytes plus its small frame overhead.
-            self.pipeline.add(_compress_checked, (raw, self.clevel), 2 * raw.nbytes + blosc2.MAX_OVERHEAD, consume)
+            self.pipeline.add(
+                _compress_checked, (raw, self.clevel, typesize), 2 * raw.nbytes + blosc2.MAX_OVERHEAD, consume
+            )
         else:
-            consume(_compress_checked(raw, self.clevel, self.nthreads))
+            consume(_compress_checked(raw, self.clevel, typesize, self.nthreads))
 
     def _write_group(self, buffers):
         key = id(buffers)
         self.owners[key] = buffers
-        offsets, total = _buffer_layout(raw.nbytes for raw, _, _ in buffers)
+        offsets, total = _buffer_layout(raw.nbytes for raw, _, _, _ in buffers)
         self.decoded_bytes += total
         self.prefix += _U32.pack(len(buffers))
-        for raw, readonly, _ in buffers:
+        for raw, readonly, _, _ in buffers:
             self.prefix += _BUFFER_DESC.pack(raw.nbytes, int(readonly))
         if total == 0:
             self.prefix += _U32.pack(0)
             self._release(key)
             return
         if len(buffers) == 1:
-            raw = buffers[0][0]
+            raw, _readonly, _pb, typesize = buffers[0]
             self.prefix += _U32.pack((total + _CHUNK_BYTES - 1) // _CHUNK_BYTES)
             for start in range(0, total, _CHUNK_BYTES):
                 stop = min(total, start + _CHUNK_BYTES)
-                self._chunk(raw[start:stop], key if stop == total else None)
+                self._chunk(raw[start:stop], key if stop == total else None, typesize=typesize)
             return
         packed = bytearray(total)
         destination = memoryview(packed)
-        for (raw, _readonly, _), offset in zip(buffers, offsets, strict=False):
+        nonzero_ts = set()
+        for (raw, _readonly, _, typesize), offset in zip(buffers, offsets, strict=False):
             destination[offset : offset + raw.nbytes] = raw
+            if raw.nbytes:
+                nonzero_ts.add(typesize)
+        group_ts = next(iter(nonzero_ts)) if len(nonzero_ts) == 1 else 1
         # Asynchronous compression reads the packed copy, so source views can be released.
         # Direct buffers retain their owners until done.
         self._release(key)
         self.prefix += _U32.pack(1)
-        self._chunk(destination)
+        self._chunk(destination, typesize=group_ts)
 
     def finish(self):
         self.flush()
@@ -412,7 +423,7 @@ class _BufferWriter:
         finally:
             for key in tuple(self.owners):
                 self._release(key)
-            for raw, _, buffer in self.pending:
+            for raw, _, buffer, _ in self.pending:
                 raw.release()
                 buffer.release()
             self.pending.clear()
@@ -428,7 +439,7 @@ def _write_metadata(handle, metadata, metadata_size, nthreads, clevel):
         raw = metadata.read(min(_GROUP_BYTES, remaining))
         if not raw:
             raise OSError("failed to read spooled checkpoint metadata")
-        compressed = _compress(raw, nthreads, clevel)
+        compressed = _compress(raw, nthreads, clevel, typesize=1)
         handle.write(_CHUNK_DESC.pack(len(raw), len(compressed), zlib.crc32(compressed)))
         handle.write(compressed)
         remaining -= len(raw)
@@ -646,9 +657,115 @@ def _spool_metadata(handle, end, nthreads, metadata):
     metadata.seek(0)
 
 
+class _BufRef:
+    """Zero-allocation placeholder for an out-of-band NumPy array during metadata/partial unpickling."""
+
+    __slots__ = ("index", "dtype", "shape", "order", "readonly")
+
+    def __init__(self, index: int, dtype: np.dtype, shape: tuple[int, ...], order: str, readonly: bool):
+        self.index = index
+        self.dtype = dtype
+        self.shape = shape
+        self.order = order
+        self.readonly = readonly
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def nbytes(self) -> int:
+        return math.prod(self.shape) * self.dtype.itemsize
+
+    def __len__(self) -> int:
+        if not self.shape:
+            raise TypeError("len() of unsized object")
+        return self.shape[0]
+
+
+class _PlaceholderArray(np.ndarray):
+    """Zero-stride ndarray placeholder (O(itemsize) bytes) for unselected custom __reduce__ fallbacks."""
+
+    def __new__(cls, index: int, dtype: np.dtype, shape: tuple[int, ...], order: str, readonly: bool):
+        dt = np.dtype(dtype)
+        itemsize = max(1, dt.itemsize)
+        backing = bytes(itemsize) if readonly else bytearray(itemsize)
+        obj = np.ndarray.__new__(cls, shape, dtype=dt, buffer=backing, strides=(0,) * len(shape))
+        obj.index = index
+        obj.order = order
+        obj.readonly = readonly
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self.index = getattr(obj, "index", -1)
+        self.order = getattr(obj, "order", "C")
+        self.readonly = getattr(obj, "readonly", True)
+
+
+_PLACEHOLDER_TYPES = (_BufRef, _PlaceholderArray)
+
+
+class _PlaceholderBuffers:
+    """Zero-byte sentinels for unrequested buffers paired with optional decoded real buffers."""
+
+    __slots__ = ("sentinels", "id_to_index", "real", "use_ndarray")
+
+    def __init__(self, count: int, real: dict[int, object] | None = None, *, use_ndarray: bool = False):
+        self.sentinels = [bytearray() for _ in range(count)]
+        self.id_to_index = {id(s): i for i, s in enumerate(self.sentinels)}
+        self.real = {} if real is None else real
+        self.use_ndarray = bool(use_ndarray)
+
+    def buffers_list(self) -> list:
+        if not self.real:
+            return self.sentinels
+        return [self.real.get(i, s) for i, s in enumerate(self.sentinels)]
+
+
+class _SelectiveUnpickler(pickle.Unpickler):
+    """Unpickler returning _BufRef (or zero-stride _PlaceholderArray fallback) for sentinel buffers
+    and real ndarrays for decoded buffers."""
+
+    def __init__(self, file, placeholders: _PlaceholderBuffers):
+        self._id_to_index = placeholders.id_to_index
+        self._use_ndarray = placeholders.use_ndarray
+        super().__init__(file, buffers=placeholders.buffers_list())
+
+    def find_class(self, module: str, name: str):
+        if name == "_frombuffer" and module in ("numpy._core.numeric", "numpy.core.numeric"):
+            real_frombuffer = super().find_class(module, name)
+            id_map = self._id_to_index
+            use_ndarray = self._use_ndarray
+
+            def _frombuffer_or_ref(buf, dtype, shape, order):
+                obj = buf.obj if isinstance(buf, memoryview) else buf
+                index = id_map.get(id(obj))
+                if index is not None:
+                    ro = isinstance(buf, memoryview) and buf.readonly
+                    shape_t = (shape,) if isinstance(shape, int) else tuple(shape)
+                    if use_ndarray:
+                        return _PlaceholderArray(index, np.dtype(dtype), shape_t, order, ro)
+                    return _BufRef(index, np.dtype(dtype), shape_t, order, ro)
+                return real_frombuffer(buf, dtype, shape, order)
+
+            return _frombuffer_or_ref
+        return super().find_class(module, name)
+
+
 def _unpickle(metadata, buffers):
     metadata.seek(0)
     try:
+        if isinstance(buffers, _PlaceholderBuffers):
+            try:
+                return _SelectiveUnpickler(metadata, buffers).load()
+            except (TypeError, AttributeError):
+                if buffers.use_ndarray:
+                    raise
+                buffers.use_ndarray = True
+                metadata.seek(0)
+                return _SelectiveUnpickler(metadata, buffers).load()
         return pickle.Unpickler(metadata, buffers=buffers).load()
     except (EOFError, pickle.UnpicklingError) as error:
         raise ValueError("corrupt checkpoint: invalid pickle metadata") from error
@@ -717,7 +834,9 @@ def decode(handle, start, end, metadata_offset, expected_buffers, nthreads):
 
 
 def _plain_arrays(value):
-    """The arrays inside plain data (arrays, dicts, lists, tuples, scalars, strings)."""
+    """The arrays (or pass-1 placeholders) inside plain data (arrays, dicts, lists, tuples, scalars, strings)."""
+    if isinstance(value, _PLACEHOLDER_TYPES):
+        return [value]
     if isinstance(value, np.ndarray) and not value.dtype.hasobject:
         return [value]
     if isinstance(value, dict):
@@ -729,26 +848,8 @@ def _plain_arrays(value):
     raise TypeError(f"selective reads select plain data, not {type(value).__name__}")
 
 
-_SCOPED_CHECK = threading.local()
-
-
-@contextmanager
-def _record_check(check):
-    """Run ``check(record)`` once on the next ``_select_path`` call in this thread."""
-    previous = getattr(_SCOPED_CHECK, "fn", None)
-    _SCOPED_CHECK.fn = check
-    try:
-        yield
-    finally:
-        _SCOPED_CHECK.fn = previous
-
-
 def _select_path(payload, path, context):
     """Descend plain dictionary metadata without touching any array buffer."""
-    check = getattr(_SCOPED_CHECK, "fn", None)
-    if check is not None:
-        _SCOPED_CHECK.fn = None
-        check(payload)
     for key in path:
         if type(payload) is not dict:
             raise TypeError(f"{context}: selection path requires plain dictionaries")
@@ -773,30 +874,24 @@ def decode_items(
 ):
     """Selected entries of a dict payload, decoding only their arrays.
 
-    ``check``, when given, receives the whole top-level record (arrays as untouched placeholders)
-    from the first metadata pass, before any buffer group is decompressed: a publication envelope is checked on the
-    same decode that selects its payload fields instead of a decode of its own.
+    ``check``, when given, receives the whole top-level record (arrays as zero-allocation placeholders)
+    from the first metadata pass, before any buffer group header is scanned or decompressed: a publication
+    envelope is checked on the same decode that selects its payload fields instead of a decode of its own.
 
     ``path`` descends plain-dict keys before selection; an empty path preserves the
     top-level projection behavior. A missing path key raises KeyError; non-dicts raise TypeError.
 
-    Entries must be plain data. The metadata is first unpickled against untouched placeholder buffers (an
-    unwritten allocation holds no memory) to find which buffers the selected arrays use; only the buffer groups
-    holding those are read, checked and decoded, and the metadata is unpickled again with them. Missing keys
-    are omitted. ``out`` maps selected array keys to writable contiguous ndarrays of the same shape and dtype.
-    A full array in its own buffer group is decoded straight into the destination when its storage order matches;
-    packed groups and other layouts use the ordinary checked decode followed by a copy. Returned entries are the
-    caller's arrays. No on-disk format changes are needed. ``metadata_only`` is the
-    status-reader capability: selected arrays or output buffers raise TypeError
-    before any array buffer group is decompressed; ordinary reads are unchanged.
+    Entries must be plain data. The metadata is sought directly and unpickled against zero-byte
+    sentinels (zero VmSize spike) to find which buffers the selected arrays use; if no arrays are
+    selected (or ``metadata_only=True``), buffer groups are never touched. Otherwise only the needed
+    buffer groups are read, checked and decoded (with ``_ChunkReader`` parallelism for multi-group
+    large reads), and the metadata is unpickled once more with only those decoded buffers. Missing keys
+    are omitted. ``out`` maps selected array keys to writable contiguous ndarrays of matching shape
+    and dtype. Returned entries are the caller's arrays.
     """
     out = {} if out is None else out
     nthreads = cpu_threads(nthreads)
-    handle.seek(start)
-    groups = []
-    for descriptors, offsets, total, n_chunks in _buffer_group_headers(handle, metadata_offset, expected_buffers):
-        groups.append((descriptors, offsets, total, n_chunks, handle.tell()))
-        _chunk_layout(handle, total, n_chunks, metadata_offset, "buffer group")
+    handle.seek(metadata_offset)
     with tempfile.SpooledTemporaryFile(max_size=_METADATA_SPOOL_BYTES, mode="w+b") as metadata:
         _spool_metadata(handle, end, nthreads, metadata)
 
@@ -809,36 +904,27 @@ def decode_items(
                 raise TypeError(f"{context}: selective reads need a dict payload")
             return {key: payload[key] for key in keys if key in payload}
 
-        buffers = [np.empty(size, dtype=np.uint8) for descriptors, *_ in groups for size, _readonly in descriptors]
-        items = selected(buffers, first=True)
+        placeholders = _PlaceholderBuffers(expected_buffers)
+        items = selected(placeholders, first=True)
         if metadata_only:
             if out or _plain_arrays(items):
                 raise TypeError(f"{context}: status metadata cannot contain arrays or output buffers")
             return items
-        if not out:
-            selected_arrays = _plain_arrays(items)
-            if not selected_arrays:
-                return items
-        else:
-            selected_arrays = None
-        spans = sorted(
-            (buffer.ctypes.data, buffer.nbytes, index) for index, buffer in enumerate(buffers) if buffer.nbytes
-        )
-        starts = [begin for begin, _, _ in spans]
+        selected_arrays = _plain_arrays(items)
+        if not out and not selected_arrays:
+            return items
 
-        def buffer_index(array):
-            if array.nbytes:
-                address = array.ctypes.data
-                position = bisect.bisect_right(starts, address) - 1
-                if position >= 0 and address < spans[position][0] + spans[position][1]:
-                    return spans[position][2]
-            return None
+        ref_counts: dict[int, int] = {}
+        for array in selected_arrays:
+            if isinstance(array, _PLACEHOLDER_TYPES):
+                ref_counts[array.index] = ref_counts.get(array.index, 0) + 1
 
-        destinations = {}
+        out_refs: dict[int, list[str]] = {}
+        destinations: dict[int, memoryview] = {}
         for key, target in out.items():
             source = items[key]
             if (
-                not isinstance(source, np.ndarray)
+                not isinstance(source, (_BufRef, np.ndarray))
                 or not isinstance(target, np.ndarray)
                 or target.shape != source.shape
                 or target.dtype != source.dtype
@@ -846,53 +932,106 @@ def decode_items(
                 or not (target.flags.c_contiguous or target.flags.f_contiguous)
             ):
                 raise ValueError(f"{context}: out[{key!r}] must be a writable contiguous array of matching shape/dtype")
-            index = buffer_index(source)
-            if (
-                index is not None
-                and source.ctypes.data == buffers[index].ctypes.data
-                and source.nbytes == buffers[index].nbytes
-                and source.strides == target.strides
-            ):
-                destinations[index] = memoryview(target.ravel(order="K")).cast("B")
-        if selected_arrays is None:
-            selected_arrays = _plain_arrays(items)
-        needed = {index for array in selected_arrays if (index := buffer_index(array)) is not None}
-        first = 0
-        for descriptors, offsets, total, n_chunks, chunk_list in groups:
-            indices = range(first, first + len(descriptors))
-            first += len(descriptors)
-            if needed.isdisjoint(indices):
-                continue
-            handle.seek(chunk_list)
-            destination = destinations.get(indices.start) if len(descriptors) == 1 else None
-            backing = memoryview(
-                _read_chunks(handle, total, n_chunks, metadata_offset, nthreads, "buffer group", out=destination)
-            )
-            # Detach selected buffers from a multi-buffer packed group so callers holding one item
-            # (e.g. one sample out of a 130 MiB packed group) do not pin the entire decompressed group.
-            # Compare against unpadded payload bytes so 64-byte alignment padding never forces a copy
-            # when every buffer in the group is selected.
-            group_bytes = sum(size for size, _readonly in descriptors)
-            selected_bytes = sum(
-                size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
-            )
-            detach = len(descriptors) > 1 and selected_bytes < group_bytes
-            for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
-                if index not in needed:
-                    continue
-                if detach:
-                    copy = _aligned_buffer(size)
-                    view = memoryview(copy)
-                    view[:] = backing[offset : offset + size]
+            if isinstance(source, _PLACEHOLDER_TYPES) and source.nbytes:
+                out_refs.setdefault(source.index, []).append(key)
+                order_matches = target.flags.f_contiguous if source.order == "F" else target.flags.c_contiguous
+                if order_matches and source.index not in destinations:
+                    destinations[source.index] = memoryview(target.ravel(order="K")).cast("B")
+
+        # Only decode/copy directly into a caller's ``out`` buffer when that buffer index is exclusively
+        # referenced by that single ``out`` key (no aliasing with other keys).
+        for idx, out_keys in out_refs.items():
+            if len(out_keys) > 1 or ref_counts.get(idx, 0) != 1:
+                destinations.pop(idx, None)
+        exclusive_out_any = {idx for idx, out_keys in out_refs.items() if len(out_keys) == 1 and ref_counts.get(idx, 0) == 1}
+
+        real_buffers: dict[int, object] = {}
+        needed: set[int] = set()
+        for array in selected_arrays:
+            if isinstance(array, _PLACEHOLDER_TYPES):
+                if array.nbytes:
+                    needed.add(array.index)
                 else:
-                    view = backing[offset : offset + size]
-                buffers[index] = view.toreadonly() if readonly else view
-            del backing
-        result = selected(buffers)
+                    real_buffers[array.index] = memoryview(b"" if array.readonly else bytearray())
+
+        decoded_groups: list[tuple[range, list, list, memoryview]] = []
+        if needed:
+            handle.seek(start)
+            needed_groups = []
+            first = 0
+            for descriptors, offsets, total, n_chunks in _buffer_group_headers(
+                handle, metadata_offset, expected_buffers
+            ):
+                indices = range(first, first + len(descriptors))
+                first += len(descriptors)
+                chunk_list = handle.tell()
+                _chunk_layout(handle, total, n_chunks, metadata_offset, "buffer group")
+                if not needed.isdisjoint(indices):
+                    needed_groups.append((indices, descriptors, offsets, total, n_chunks, chunk_list))
+
+            needed_bytes = sum(total for _i, _d, _o, total, _nc, _cl in needed_groups)
+            use_reader = (
+                nthreads > 1
+                and needed_bytes >= _DIRECT_BUFFER_BYTES
+                and (len(needed_groups) > 1 or any(nc > 1 for _i, _d, _o, _t, nc, _cl in needed_groups))
+            )
+            reader = _ChunkReader(handle, nthreads) if use_reader else None
+            try:
+                for indices, descriptors, offsets, total, n_chunks, chunk_list in needed_groups:
+                    handle.seek(chunk_list)
+                    destination = destinations.get(indices.start) if len(descriptors) == 1 else None
+                    backing = memoryview(
+                        _read_chunks(
+                            handle,
+                            total,
+                            n_chunks,
+                            metadata_offset,
+                            nthreads,
+                            "buffer group",
+                            reader=reader,
+                            out=destination,
+                        )
+                    )
+                    decoded_groups.append((indices, descriptors, offsets, backing))
+                if reader is not None:
+                    reader.flush()
+            finally:
+                if reader is not None:
+                    reader.close()
+
+            for indices, descriptors, offsets, backing in decoded_groups:
+                # Detach selected buffers from a multi-buffer packed group so callers holding one item
+                # (e.g. one sample out of a 130 MiB packed group) do not pin the entire decompressed group.
+                # Compare against unpadded payload bytes so 64-byte alignment padding never forces a copy
+                # when every buffer in the group is selected; skip intermediate copy for exclusive ``out=`` targets.
+                group_bytes = sum(size for size, _readonly in descriptors)
+                selected_bytes = sum(
+                    size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
+                )
+                detach = len(descriptors) > 1 and selected_bytes < group_bytes
+                for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
+                    if index not in needed:
+                        continue
+                    if len(descriptors) > 1 and index in destinations:
+                        dest = destinations[index]
+                        dest[:] = backing[offset : offset + size]
+                        view = dest
+                    elif detach and index not in exclusive_out_any:
+                        copy = _aligned_buffer(size)
+                        view = memoryview(copy)
+                        view[:] = backing[offset : offset + size]
+                    else:
+                        view = backing[offset : offset + size]
+                    real_buffers[index] = view.toreadonly() if readonly else view
+
+        result = selected(
+            _PlaceholderBuffers(expected_buffers, real=real_buffers, use_ndarray=placeholders.use_ndarray)
+        )
         for key, target in out.items():
             if not np.shares_memory(result[key], target):
                 np.copyto(target, result[key], casting="no")
             result[key] = target
+        decoded_groups.clear()
         return result
 
 

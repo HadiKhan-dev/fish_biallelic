@@ -22,6 +22,7 @@ from ...contracts.observations import PairArray
 from ...contracts.panels import LocalPanel, unknown_copy_mass
 from ...contracts.roles import freeze_record_arrays, record_field
 from ...contracts.selection import BlockSelection, MemoHits, PathFit, SelectionMemo, SelectionSummary
+from ...core.digest import array_digest, json_digest
 from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ...core.progress import frame as progress_frame
@@ -30,11 +31,12 @@ from ..discovery.api import DiscoveryParameters, align_tied_rows, bin_reset, sea
 from ..shared.alleles import complement_calls
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from .bank import candidate_bank
+from .fit import canonical_order
 from .objective import ContextFounders, selection_objective
 from .parameters import SEARCH_GROWTH, TASK_WORKSPACE_BASE_BYTES, SelectionParameters
 from ..shared.copying_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
-from .release import PathRelease, context_witnessed, local_panel, release
-from .search import DECISION_MOTION, LikelihoodMemo, SearchOutcome, fitted_start, search_panel
+from .release import PathRelease, context_witnessed, local_panel, release, release_with_witness
+from .search import DECISION_MOTION, LikelihoodMemo, SearchOutcome, context_digest, fitted_start, search_panel
 
 __all__ = ["BlockTask", "select_block", "block_task_bytes", "select_task"]
 
@@ -115,25 +117,20 @@ def _least_confident(probabilities) -> np.ndarray:
     return np.where(low >= 0.5, low, np.where(high <= 0.5, high, 0.5))
 
 
-def _consensus_panel(
+def _consensus_panel_with_witness(
     task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None
 ):
-    """The LocalPanel released for tied alternative panels, and the count of founder rows with
-    any latent tie disagreement. Builds the undirected graph across every tied alternative's rows
-    using all pairwise ``align_tied_rows`` optimal minimum-Hamming bijections, then intersects
-    every row in each connected component (every equal-K component has the exact same multiplicity
-    ``m_C`` in every alternative, with ``sum_C m_C == K``). For each component and kept site,
-    sites where all ``M * m_C`` rows agree on the latent allele keep an agreed call (-1 elsewhere),
-    the least confident ALT probability (``_least_confident``) and the smallest support; sites with
-    any latent disagreement are withheld (call -1, ALT probability 1/2, support 0). Unknown slots
-    are the largest over the alternatives; rows are in the order of their released calls and, among
-    equal calls, of the alternatives' permutation-invariant mean ALT probability. Nothing depends
-    on panel order, row permutation, or which alternative represents the others."""
+    """Consensus LocalPanel across tied alternatives plus (withheld_rows, surviving_context_witnessed)."""
     released = []
+    has_ctx = context is not None and task.witness is not None and len(context) > 0
     for alternative in alternatives:
+        same_as_outcome = alternative is outcome or (
+            np.array_equal(alternative.fit.panel, outcome.fit.panel)
+            and np.array_equal(alternative.fit.frequencies, outcome.fit.frequencies)
+        )
         own = (
             path_release
-            if alternative is outcome
+            if same_as_outcome
             else release(
                 alternative.fit,
                 prepared,
@@ -143,17 +140,28 @@ def _consensus_panel(
                 census_sink=census_sink,
             )
         )
+        if has_ctx and getattr(own, "context_cells", 0) > 0:
+            cw_a = context_witnessed(alternative.fit.panel, context, task.witness)
+            cand = (own.calls >= 0) & (own.supporters < release_config.min_supporters) & cw_a
+            if int(cand.sum()) == int(own.context_cells):
+                rescued_a = cand
+            else:
+                direct_a = release(alternative.fit, prepared, release_config)
+                rescued_a = (own.calls >= 0) & (direct_a.calls < 0)
+        else:
+            rescued_a = np.zeros(own.calls.shape, dtype=np.bool_)
         released.append(
             (
                 alternative.fit.panel,
                 local_panel(task.block, task.site_start, task.positions, task.kept, alternative.fit, own),
+                rescued_a,
             )
         )
     m = len(released)
     representative = released[0][1]
     k, length = representative.calls.shape
     kept_mask = np.asarray(representative.kept, dtype=np.bool_)
-    slots = np.max(np.vstack([panel.unknown_slots for _fitted, panel in released]), axis=0).astype(np.int8)
+    slots = np.max(np.vstack([panel.unknown_slots for _fitted, panel, _rescued in released]), axis=0).astype(np.int8)
     if k == 0:
         return (
             replace(
@@ -161,6 +169,7 @@ def _consensus_panel(
                 unknown_slots=slots,
                 unknown_mass=unknown_copy_mass(slots, representative.has_depth),
             ),
+            0,
             0,
         )
 
@@ -204,6 +213,7 @@ def _consensus_panel(
     mean_probability = np.full((k, length), 0.5, dtype=np.float64)  # the row order's second key only
     support = np.zeros((k, length), dtype=np.float64)
     withheld_rows = 0
+    surviving_witnessed = 0
     out_idx = 0
     for members in components.values():
         # Every optimal matching is a bijection, so each component contains m_c rows from each panel.
@@ -212,10 +222,12 @@ def _consensus_panel(
         call_stack = np.asarray([released[a][1].calls[i, kept_mask] for a, i in members], dtype=np.int8)
         prob_stack = np.asarray([released[a][1].alt_probability[i, kept_mask] for a, i in members], dtype=np.float64)
         sup_stack = np.asarray([released[a][1].support[i, kept_mask] for a, i in members], dtype=np.float64)
+        rescued_stack = np.asarray([released[a][2][i] for a, i in members], dtype=np.bool_)
         latent_agreed = np.all(lat_stack == lat_stack[0:1], axis=0)
         call_agreed = latent_agreed & (call_stack[0] >= 0) & np.all(call_stack == call_stack[0:1], axis=0)
         if np.any(~latent_agreed):
             withheld_rows += m_c
+        surviving_witnessed += m_c * int(np.count_nonzero(call_agreed & np.any(rescued_stack, axis=0)))
         comp_calls = np.where(call_agreed, call_stack[0], -1).astype(np.int8)
         comp_prob = np.where(latent_agreed, _least_confident(prob_stack), 0.5)
         comp_sup = np.where(latent_agreed, np.min(sup_stack, axis=0), 0.0)
@@ -238,7 +250,19 @@ def _consensus_panel(
             unknown_mass=unknown_copy_mass(slots, representative.has_depth),
         ),
         int(withheld_rows),
+        int(surviving_witnessed),
     )
+
+
+def _consensus_panel(
+    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None
+):
+    """The LocalPanel released for tied alternative panels, and the count of founder rows with
+    any latent tie disagreement."""
+    panel, withheld_rows, _surviving = _consensus_panel_with_witness(
+        task, outcome, path_release, alternatives, prepared, release_config, context, census_sink=census_sink
+    )
+    return panel, withheld_rows
 
 
 def _apply_incumbent_tie_mask(
@@ -251,6 +275,8 @@ def _apply_incumbent_tie_mask(
     context: ContextFounders | None,
     witness: np.ndarray | None,
     incumbent_withheld_by_ties: int = 0,
+    *,
+    direct_release: PathRelease | None = None,
 ) -> tuple[LocalPanel, int, int]:
     """Apply a retained tie-withheld incumbent panel's consensus conservatism and withholding mask onto a
     freshly released LocalPanel without carrying stale context witnesses or discarding fresh witnesses on
@@ -280,10 +306,12 @@ def _apply_incumbent_tie_mask(
         & (fresh.alt_probability[:, kept_mask] == 0.5)
         & (fresh.support[:, kept_mask] == 0.0)
     )
-    direct = None
-    if np.any(inc_calls_kept < 0):
+    direct = direct_release
+    if direct is None and np.any(inc_calls_kept < 0):
         direct = release(fit, prepared, release_config)
+    min_call_prob = float(release_config.min_call_probability)
     withheld_mask = np.zeros((k, n_kept), dtype=np.bool_)
+    withheld_calls_mask = np.zeros((k, n_kept), dtype=np.bool_)
     effective_mask = np.zeros((k, n_kept), dtype=np.bool_)
     for i, matches in enumerate(aligned):
         row_mask = (
@@ -293,11 +321,13 @@ def _apply_incumbent_tie_mask(
         )
         withheld_mask[i] = row_mask
         call_disagreed = np.zeros(n_kept, dtype=np.bool_)
+        under_confident = np.zeros(n_kept, dtype=np.bool_)
         if matches:
             m_idx = list(matches)
             # Preserve consensus posterior and support conservatism on latent-agreed sites (never leaks witnesses).
             prob_stack = np.vstack([alt_probability[i, kept_mask][None, :], inc_prob_kept[m_idx]])
-            alt_probability[i, kept_mask] = _least_confident(prob_stack)
+            clamped_prob = _least_confident(prob_stack)
+            alt_probability[i, kept_mask] = clamped_prob
             support[i, kept_mask] = np.minimum(support[i, kept_mask], np.min(inc_sup_kept[m_idx], axis=0))
             if direct is not None:
                 # Preserve tie-withheld abstention on direct-called sites where a tied peer withheld,
@@ -305,11 +335,18 @@ def _apply_incumbent_tie_mask(
                 call_disagreed = (~row_mask) & np.any(inc_calls_kept[m_idx] < 0, axis=0) & (direct.calls[i] >= 0)
                 if np.any(call_disagreed):
                     calls[i, kept_mask] = np.where(call_disagreed, -1, calls[i, kept_mask])
+            # Never emit a call (direct or witness-rescued) whose clamped posterior fell below min_call_probability.
+            calls_i = calls[i, kept_mask]
+            call_prob = np.where(calls_i == 1, clamped_prob, 1.0 - clamped_prob)
+            under_confident = (~row_mask) & (calls_i >= 0) & (call_prob < min_call_prob)
+            if np.any(under_confident):
+                calls[i, kept_mask] = np.where(under_confident, -1, calls_i)
         if np.any(row_mask):
             calls[i, kept_mask] = np.where(row_mask, -1, calls[i, kept_mask])
             alt_probability[i, kept_mask] = np.where(row_mask, 0.5, alt_probability[i, kept_mask])
             support[i, kept_mask] = np.where(row_mask, 0.0, support[i, kept_mask])
-        effective_mask[i] = (row_mask & ~fresh_neutral[i]) | call_disagreed
+        effective_mask[i] = (row_mask & ~fresh_neutral[i]) | call_disagreed | under_confident
+        withheld_calls_mask[i] = row_mask | call_disagreed | under_confident
     withheld_rows = int(np.count_nonzero(np.any(effective_mask, axis=1)))
     if withheld_rows == 0 and incumbent_withheld_by_ties > 0 and np.any(withheld_mask):
         withheld_rows = min(k, int(incumbent_withheld_by_ties))
@@ -330,11 +367,11 @@ def _apply_incumbent_tie_mask(
     surviving_witnessed = int(path_release.context_cells)
     if surviving_witnessed > 0 and context is not None and witness is not None and len(context):
         cw_mask = context_witnessed(fit.panel, context, witness)
-        if np.any(withheld_mask & (path_release.calls >= 0) & cw_mask):
+        if np.any(withheld_calls_mask & (path_release.calls >= 0) & cw_mask):
             if direct is None:
                 direct = release(fit, prepared, release_config)
             rescued_mask = (path_release.calls >= 0) & (direct.calls < 0)
-            surviving_witnessed = int(np.count_nonzero(rescued_mask & ~withheld_mask))
+            surviving_witnessed = int(np.count_nonzero(rescued_mask & ~withheld_calls_mask))
     return masked_panel, withheld_rows, surviving_witnessed
 
 
@@ -369,6 +406,76 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
     return searched
 
 
+_BLOCK_KEY_SEP = "|blk:"
+
+
+def _extract_block_key(input_key: str) -> str | None:
+    _base, sep, rest = input_key.partition(_BLOCK_KEY_SEP)
+    return rest if sep else None
+
+
+def _stamp_block_key(outcome: SearchOutcome, block_key: str) -> SearchOutcome:
+    base = outcome.input_key.partition("|")[0]
+    return replace(outcome, input_key=f"{base}{_BLOCK_KEY_SEP}{block_key}")
+
+
+def _proposal_set_digest(proposal_panels: tuple) -> tuple[str, ...]:
+    """Order-preserving digest of distinct normalized proposal panels (all-uncalled rows dropped,
+    rows canonically sorted so duplicate panels and row permutations produce identical keys)."""
+    seen: set[str] = set()
+    digests: list[str] = []
+    for panel in proposal_panels:
+        arr = np.asarray(panel, dtype=np.int8)
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            continue
+        informative = (arr >= 0).any(axis=1)
+        if not np.any(informative):
+            continue
+        norm = np.ascontiguousarray(arr[informative], dtype=np.int8)
+        order = canonical_order(norm)
+        digest = array_digest(np.ascontiguousarray(norm[order], dtype=np.int8))
+        if digest not in seen:
+            seen.add(digest)
+            digests.append(digest)
+    return tuple(digests)
+
+
+def _block_round_input_key(
+    task: BlockTask,
+    prepared: PreparedBlock,
+    settings: tuple[SelectionParameters, DiscoveryParameters, float, float],
+    context: ContextFounders | None,
+    incumbent_fit: PathFit,
+    cohort: np.ndarray | None,
+    reverse: bool,
+) -> str:
+    """Exact digest of a context round's candidate-bank + search + hysteresis inputs."""
+    config, discovery_config, redraw_rate, unknown_mass = settings
+    return json_digest(
+        {
+            "version": "selection-block-v1",
+            "reverse": bool(reverse),
+            "latent": array_digest(np.asarray(task.latent, dtype=np.int64)),
+            "alternatives": tuple(array_digest(np.asarray(panel, dtype=np.int64)) for panel in task.alternatives),
+            "proposals": _proposal_set_digest(task.proposals),
+            "incumbent_panel": array_digest(incumbent_fit.panel),
+            "incumbent_frequencies": array_digest(incumbent_fit.frequencies),
+            "context": context_digest(context, prepared.site_frequency),
+            "gl": array_digest(prepared.gl),
+            "observed": array_digest(prepared.observed),
+            "rates": array_digest(prepared.rates),
+            "intervals": array_digest(np.asarray(task.intervals, dtype=np.float64)),
+            "site_frequency": array_digest(prepared.site_frequency),
+            "cohort": None if cohort is None else array_digest(np.asarray(cohort, dtype=np.float64)),
+            "redraw_rate": float(redraw_rate),
+            "unknown_mass": float(unknown_mass),
+            "search": config.search,
+            "bank": config.bank,
+            "discovery": discovery_config,
+        }
+    )
+
+
 def select_block(
     task: BlockTask,
     likelihoods: np.ndarray,
@@ -380,6 +487,7 @@ def select_block(
     census_sink=None,
     threads: int | Callable[[], int] = 1,
     progress: Progress | None = None,
+    load_memo: Callable[[], SelectionMemo] | None = None,
 ) -> BlockSelection:
     """Select one block's panel (``likelihoods``/``observed``: its discovery-site columns). ``threads``: an int,
     or the caller's live share re-read at the block's lane boundaries.
@@ -404,110 +512,183 @@ def select_block(
     )
     incumbent = task.incumbent
     census_key = task.label or None
+    census_active = census_key is not None and census_enabled(sink=census_sink)
     context = None if task.founders is None else ContextFounders(task.founders, site_frequency=prepared.site_frequency)
     tolerance = config.search.decision_tolerance
+    is_context_round = bool(task.proposals) or task.founders is not None
+    block_key = (
+        _block_round_input_key(task, prepared, settings, context, incumbent.fit, cohort, reverse)
+        if is_context_round and incumbent is not None
+        else None
+    )
     saved = None if progress is None else progress.take("block")
-    if saved is not None:
-        ties, starts, bank, bank_summary = saved["ties"], saved["starts"], saved["bank"], saved["bank_summary"]
-        memo, searched, outcomes = saved["memo"], saved["searched"], list(saved["outcomes"])
+    reuse_block = (
+        saved is None
+        and block_key is not None
+        and not census_active
+        and incumbent is not None
+        and _extract_block_key(incumbent.input_key) == block_key
+    )
+    if reuse_block:
+        assert incumbent is not None
+        ties = TieCounter()
+        starts: list = []
+        searched: list = []
+        bank_summary = None
+        attempted = replace(incumbent, search_start="reused", trace=(), work=(("reused_previous_block", 1),))
+        alternatives: list = []
+        retained = True
+        incumbent_margin: float | None = 0.0
+        outcome = incumbent
+        memo_hits = MemoHits()
+        if task.keep_memo:
+            incoming_memo = task.memo if task.memo is not None else (None if load_memo is None else load_memo())
+            memo_out = (
+                LikelihoodMemo(incoming_memo).state(keep_context_free=context is None)
+                if incoming_memo is not None
+                else SelectionMemo()
+            )
+        else:
+            memo_out = None
     else:
-        ties, outcomes = TieCounter(), []
-        starts, bank, bank_summary = candidate_bank(
-            likelihoods,
-            observed,
-            task.latent,
-            task.proposals,
-            discovery_config,
-            config.bank,
-            incumbent_panel=None if incumbent is None else incumbent.fit.panel,
-            ties=ties,
-            census_key=census_key,
-            alternatives=task.alternatives,
-            reverse=reverse,
-            cohort=cohort,
-            # Map coordinates of the block's discovery sites from the gaps between them.
-            bin_reset=bin_reset(np.concatenate(([0.0], np.cumsum(task.intervals))), discovery_config),
-            intervals=np.asarray(task.intervals, dtype=np.float64),
-            census_sink=census_sink,
-            unknown_mass=unknown_mass,
-            # The live source, not a count read now: the bank's fixed-K kernels re-read the task's share (and so
-            # its kernel team) at their own boundaries as sibling blocks finish.
-            threads=threads,
-        )
-        memo = LikelihoodMemo(task.memo)
-        searched = _searched_starts(starts, prepared, config, memo, context, ties, reverse, census_sink)
+        if saved is not None:
+            ties, starts, bank, bank_summary = saved["ties"], saved["starts"], saved["bank"], saved["bank_summary"]
+            memo, searched, outcomes = saved["memo"], saved["searched"], list(saved["outcomes"])
+        else:
+            ties, outcomes = TieCounter(), []
+            starts, bank, bank_summary = candidate_bank(
+                likelihoods,
+                observed,
+                task.latent,
+                task.proposals,
+                discovery_config,
+                config.bank,
+                incumbent_panel=None if incumbent is None else incumbent.fit.panel,
+                ties=ties,
+                census_key=census_key,
+                alternatives=task.alternatives,
+                reverse=reverse,
+                cohort=cohort,
+                # Map coordinates of the block's discovery sites from the gaps between them.
+                bin_reset=bin_reset(np.concatenate(([0.0], np.cumsum(task.intervals))), discovery_config),
+                intervals=np.asarray(task.intervals, dtype=np.float64),
+                census_sink=census_sink,
+                unknown_mass=unknown_mass,
+                # The live source, not a count read now: the bank's fixed-K kernels re-read the task's share (and so
+                # its kernel team) at their own boundaries as sibling blocks finish.
+                threads=threads,
+                prepared=prepared,
+                redraw_rate=redraw_rate,
+            )
+            incoming_memo = task.memo if task.memo is not None else (None if load_memo is None else load_memo())
+            memo = LikelihoodMemo(incoming_memo)
+            searched = _searched_starts(starts, prepared, config, memo, context, ties, reverse, census_sink)
 
-    def block_state():
-        return dict(
-            ties=ties,
-            starts=starts,
-            bank=bank,
-            bank_summary=bank_summary,
-            memo=memo,
-            searched=searched,
-            outcomes=tuple(outcomes),
-        )
+        def block_state():
+            return dict(
+                ties=ties,
+                starts=starts,
+                bank=bank,
+                bank_summary=bank_summary,
+                memo=memo,
+                searched=searched,
+                outcomes=tuple(outcomes),
+            )
 
-    with progress_frame(progress, "block", block_state):
-        for n in range(len(outcomes), len(searched)):
-            outcomes.append(
-                search_panel(
-                    searched[n],
-                    bank,
-                    prepared,
-                    config.search,
-                    incumbent=incumbent,
-                    founders=task.founders,
-                    memo=memo,
-                    ties=ties,
-                    census_key=census_key if n == 0 or census_key is None else f"{census_key}/s{n}",
-                    reverse=reverse,
-                    census_sink=census_sink,
-                    progress=progress,
+        with progress_frame(progress, "block", block_state):
+            for n in range(len(outcomes), len(searched)):
+                outcomes.append(
+                    search_panel(
+                        searched[n],
+                        bank,
+                        prepared,
+                        config.search,
+                        incumbent=incumbent,
+                        founders=context,
+                        memo=memo,
+                        ties=ties,
+                        census_key=census_key if n == 0 or census_key is None else f"{census_key}/s{n}",
+                        reverse=reverse,
+                        census_sink=census_sink,
+                        progress=progress,
+                    )
                 )
+        attempted, alternatives = _best_outcome(outcomes, tolerance, ties, reverse=reverse)
+        retained = False
+        incumbent_margin = None
+        if incumbent is not None:
+            # Keep-incumbent rule (hysteresis): the new search replaces the previous round's outcome
+            # only when it beats it by more than the decision tolerance (both under this round's
+            # context code).
+            incumbent_objective = selection_objective(incumbent.fit, context)
+            incumbent_margin = float(attempted.selection_objective - incumbent_objective)
+            tolerance = config.search.decision_tolerance
+            retained = not improves(attempted.selection_objective, incumbent_objective, tolerance)
+            ties.note(
+                "ls.keep_incumbent",
+                inside_tie=bool(
+                    abs(incumbent_margin) <= tolerance and not np.array_equal(attempted.fit.panel, incumbent.fit.panel)
+                ),
+                boundary=int(abs(abs(incumbent_margin) - tolerance) <= BOUNDARY_GUARD * DECISION_MOTION),
             )
-    attempted, alternatives = _best_outcome(outcomes, tolerance, ties, reverse=reverse)
-    retained = False
-    incumbent_margin = None
-    if incumbent is not None:
-        # Keep-incumbent rule (hysteresis): the new search replaces the previous round's outcome
-        # only when it beats it by more than the decision tolerance (both under this round's
-        # context code).
-        incumbent_objective = selection_objective(incumbent.fit, context)
-        incumbent_margin = float(attempted.selection_objective - incumbent_objective)
-        tolerance = config.search.decision_tolerance
-        retained = not improves(attempted.selection_objective, incumbent_objective, tolerance)
-        ties.note(
-            "ls.keep_incumbent",
-            inside_tie=bool(
-                abs(incumbent_margin) <= tolerance and not np.array_equal(attempted.fit.panel, incumbent.fit.panel)
-            ),
-            boundary=int(abs(abs(incumbent_margin) - tolerance) <= BOUNDARY_GUARD * DECISION_MOTION),
-        )
-        if census_key is not None and census_enabled(sink=census_sink):
-            census(
-                "ls.keep",
-                f"{census_key}/keep",
-                (-incumbent_objective, -attempted.selection_objective),
-                sink=census_sink,
-            )
-    outcome = incumbent if retained else attempted
+            if census_active:
+                census(
+                    "ls.keep",
+                    f"{census_key}/keep",
+                    (-incumbent_objective, -attempted.selection_objective),
+                    sink=census_sink,
+                )
+        outcome = incumbent if retained else attempted
+        assert outcome is not None
+        # Stamp the exact context-round input key onto `outcome` so an unchanged subsequent round (l2)
+        # can short-circuit both candidate_bank and search_panel with mathematically identical results.
+        if is_context_round and not alternatives:
+            if retained and block_key is not None:
+                outcome = _stamp_block_key(outcome, block_key)
+            elif (
+                not retained
+                and outcome.fit.converged
+                and len(searched) == 1
+                and not (bank_summary is not None and bank_summary.budget_bound)
+                and not outcome.round_backstop
+                and not any(name.endswith("backstop") and count for name, count in outcome.work)
+            ):
+                bank_row_set = {row.tobytes() for row in bank}
+                outcome_rows_set = {row.tobytes() for row in outcome.fit.panel}
+                if outcome_rows_set <= bank_row_set:
+                    # candidate_bank(l2) always retains task.latent, starts, and the new incumbent (outcome);
+                    # rows from complete_proposals or alternatives not selected by _bank_search are dropped.
+                    l2_bank_rows = (
+                        {row.tobytes() for row in np.asarray(task.latent, dtype=np.int64)}
+                        | {row.tobytes() for s in starts for row in np.asarray(s, dtype=np.int64)}
+                        | outcome_rows_set
+                    )
+                    inc_rows_covered = incumbent is None or all(
+                        row.tobytes() in l2_bank_rows for row in incumbent.fit.panel
+                    )
+                    if inc_rows_covered:
+                        next_block_key = _block_round_input_key(
+                            task, prepared, settings, context, outcome.fit, cohort, reverse
+                        )
+                        outcome = _stamp_block_key(outcome, next_block_key)
+        memo_hits = MemoHits(**memo.hits)
+        memo_out = memo.state(keep_context_free=context is None) if task.keep_memo else None
     assert outcome is not None
     # Context snaps decided inside a tie class (by content), for the selected fit.
     ties.note("ls.snap.tie", inside_tie=bool(getattr(outcome.fit, "snap_ties", 0)))
-    # The release is a function of the selected (panel, frequencies) and the block data, and in a feedback round
-    # also of the round's context witnesses: an incumbent's release is reused when they are equal and
-    # the round has no witnesses and the incumbent's release used none (it may have seen another round's context).
+    # The direct release statistics depend only on (panel, frequencies, prepared), independent of
+    # context witnesses. Whenever incumbent_release is a direct release (context_cells == 0) of the
+    # same (panel, frequencies), reuse it and apply O(K*L) context-witness rescue directly.
     reuse = (
         incumbent is not None
         and task.incumbent_release is not None
-        and task.witness is None
+        and not census_active
         and getattr(task.incumbent_release, "context_cells", 0) == 0
         and np.array_equal(outcome.fit.panel, incumbent.fit.panel)
         and np.array_equal(outcome.fit.frequencies, incumbent.fit.frequencies)
     )
     path_release = (
-        task.incumbent_release
+        release_with_witness(outcome.fit, task.incumbent_release, config.release, context=context, witness=task.witness)
         if reuse
         else release(
             outcome.fit,
@@ -525,11 +706,11 @@ def select_block(
     withheld_by_ties = 0
     context_witnessed_count = int(path_release.context_cells)
     if alternatives and (not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)):
-        panel, withheld_by_ties = _consensus_panel(
+        panel, withheld_by_ties, context_witnessed_count = _consensus_panel_with_witness(
             task, outcome, path_release, alternatives, prepared, config.release, context, census_sink=census_sink
         )
     elif retained and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
-        if reuse:
+        if reuse and task.witness is None:
             panel = task.incumbent_panel
             withheld_by_ties = int(task.incumbent_withheld_by_ties)
         else:
@@ -543,6 +724,7 @@ def select_block(
                 context,
                 task.witness,
                 int(task.incumbent_withheld_by_ties),
+                direct_release=task.incumbent_release if reuse else None,
             )
     tie_counts = {
         entry.kind: {name: getattr(entry, name) for name in ("decisions", "inside_tie", "wide", "boundary")}
@@ -569,20 +751,20 @@ def select_block(
         searched_starts=len(searched),
         tied_alternatives=len(alternatives),
         withheld_by_ties=withheld_by_ties,
-        # Context-witness rescues of the representative release (after incumbent tie-masking when retained without reuse).
+        # Context-witness rescues surviving consensus and incumbent tie-masking.
         context_witnessed=context_witnessed_count,
         cut_overflow=sum(
             int(tie_counts.get(f"ls.rank.{kind}.overflow", {}).get("inside_tie", 0))
             for kind in ("drop", "merge", "add")
         ),
-        memo_hits=MemoHits(**memo.hits),
+        memo_hits=memo_hits,
     )
     return BlockSelection(
         index=task.index,
         panel=panel,
         outcome=outcome,
         release=path_release,
-        memo=memo.state() if task.keep_memo else None,
+        memo=memo_out,
         summary=summary,
     )
 
@@ -619,14 +801,19 @@ def block_task_bytes(task: BlockTask, samples: int) -> int:
     return TASK_WORKSPACE_BASE_BYTES + data + trajectories + release + bank + 2 * _memo_bytes(task.memo, sites, peak)
 
 
-def _reflect_outcome(outcome):
+def _reflect_outcome(outcome: SearchOutcome) -> SearchOutcome:
+    """Complement alleles back to input coding without re-sorting rows, preserving canonical-frame row identity
+    under REF/ALT exchange (matching discovery and keeping downstream Viterbi/track tie-breaking equivariant)."""
     fit = outcome.fit
     probability = fit.allele_probability
-    return replace(outcome, fit=replace(
-        fit,
-        panel=1 - fit.panel,
-        allele_probability=None if probability is None else 1.0 - probability,
-    ))
+    return replace(
+        outcome,
+        fit=replace(
+            fit,
+            panel=np.ascontiguousarray(1 - fit.panel),
+            allele_probability=None if probability is None else np.ascontiguousarray(1.0 - probability),
+        ),
+    )
 
 
 def select_task(
@@ -643,6 +830,7 @@ def select_task(
     census_sink=None,
     threads: int | Callable[[], int] = 1,
     progress: Progress | None = None,
+    load_memo: Callable[[], SelectionMemo] | None = None,
 ) -> BlockSelection:
     """Select a block from immutable contig arrays, making a private missing-neutral evidence copy.
 
@@ -675,10 +863,12 @@ def select_task(
             alternatives=tuple(1 - panel for panel in block.alternatives),
             founders=None if block.founders is None else complement_calls(block.founders),
             incumbent=None if block.incumbent is None else _reflect_outcome(block.incumbent),
-            incumbent_release=None if block.incumbent_release is None else replace(
-                block.incumbent_release, calls=complement_calls(block.incumbent_release.calls)
-            ),
-            incumbent_panel=None if block.incumbent_panel is None else replace(
+            incumbent_release=None
+            if block.incumbent_release is None
+            else replace(block.incumbent_release, calls=complement_calls(block.incumbent_release.calls)),
+            incumbent_panel=None
+            if block.incumbent_panel is None
+            else replace(
                 block.incumbent_panel,
                 calls=complement_calls(block.incumbent_panel.calls),
                 alt_probability=1.0 - block.incumbent_panel.alt_probability,
@@ -694,6 +884,7 @@ def select_task(
         census_sink=census_sink,
         threads=threads,
         progress=progress,
+        load_memo=load_memo,
     )
     if search_alleles_reversed:
         result = replace(

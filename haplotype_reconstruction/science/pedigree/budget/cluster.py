@@ -1,4 +1,4 @@
-"""Sibling support and local dosage alone, for unobserved-parent hypotheses."""
+"""Sibling support, local dosage signatures, and edge-model feature schema."""
 
 import math
 
@@ -18,6 +18,7 @@ from .parameters import (
     D_LONGEST_TRACT,
     H_SCALE,
 )
+from .scan import EXTRA
 
 _SIGNATURE_NAMES: tuple[str, ...] = (
     "obs_fraction",
@@ -53,7 +54,7 @@ _PEER_NAMES: tuple[str, ...] = (
     "peer_exchanges_mean",
     "max_reverse_changes_per_contig",
 )
-# Authoritative feature names for columns 0..97 of `describe` entering `sib.npz` (col 98 is eligibility gate only).
+# Authoritative feature names for columns 0..97 of `_describe_core` entering `sib.npz` (col 98 is gate only).
 NAMES: tuple[str, ...] = (
     _SIGNATURE_NAMES
     + _PEER_NAMES
@@ -91,69 +92,220 @@ NAMES: tuple[str, ...] = (
 )
 assert len(NAMES) == 98 and len(set(NAMES)) == 98
 
+# Authoritative feature names for the 81-column partial-link descriptor entering `edge.npz`.
+EDGE_NAMES: tuple[str, ...] = tuple(EXTRA) + (
+    "pair_error",
+    "pair_gap",
+    "pair_reverse",
+    "pair_longest_tract",
+    "pair_coverage",
+    "panel_mass",
+    "panel_het",
+    "panel_unexplained",
+    "panel_error",
+    "pair_novelty",
+    "pair_exchange_diff",
+    "opportunity",
+    "coparent_conflict",
+    "coparent_vote",
+    "pair_family_votes",
+    "pair_min_novelty",
+    "panel_mean_novelty",
+    "single_error",
+    "single_tract",
+    "single_coverage",
+    "single_identical",
+    "single_exposed",
+    "single_exchanges",
+    "single_rev_exchanges",
+    "single_change_diff",
+    "single_changes",
+    "single_change_ratio",
+    "single_family_votes",
+    "single_score",
+    "single_runner",
+    "single_reverse_score",
+    "single_exchange_diff",
+    "n_contigs_scaled",
+    "child_flat",
+    "donor_flat",
+    "donor_reuse",
+    "panel_max_flat",
+    "donor_pair_mass",
+    "donor_single_mass",
+    "child_pair_mass",
+    "child_single_mass",
+    "donor_depth",
+    "child_depth",
+    "donor_offspring_scaled",
+    "donor_solitary_scaled",
+    "panel_partial_mean",
+    "complement_residual",
+    "complement_callable",
+    "pair_rank_score",
+    "zero_rank_score",
+    "single_rank_score",
+    "donor_in_best_pair",
+    "complement_spread",
+)
+assert len(EDGE_NAMES) == 81 and len(set(EDGE_NAMES)) == 81
+
+
+_DENSE_SIGNATURE_LIMIT = 256
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _accum_signature_moments(m0, x, y, copies, cx, cy, m, norm, diversity, concentration):
+    freq = copies * norm
+    saturation = (cx - 1 - int(x == y)) * norm * 0.5
+    low = (cy - 1 - int(x == y)) * norm * 0.5
+    rarity = min(saturation, low)
+    m0[0] += 1
+    m0[1] += int(copies == 0)
+    m0[2] += math.exp(-20.0 * freq)
+    m0[3] += freq
+    m0[4] += freq * freq
+    m0[5] += math.exp(-20.0 * rarity)
+    m0[6] += int(rarity <= 0)
+    m0[7] += rarity
+    m0[8] += max(saturation, low)
+    m0[9] += int(x == y)
+    m0[10] += diversity
+    m0[11] += concentration
+    expected = saturation * low * (1.0 if x == y else 2.0)
+    deficit = max(0.0, expected - freq)
+    m0[12] += deficit
+    m0[13] += deficit**2
+    m0[14] += int(copies == 0) * rarity
+    m0[15] += (1 + copies) / (1.0 + m)
+    m0[16] += math.log((1.0 + copies) / (1.0 + (m - 1) * expected))
+    m0[17] += int(x != y) * freq
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _search_sorted(arr, length, target):
+    lo = 0
+    hi = length - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        v = arr[mid]
+        if v == target:
+            return mid
+        if v < target:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return -1
+
 
 @kernel(overloads=OVERLOADS["cluster.signatures"], cache=True, nogil=True)
-def signatures(r, ends):
+def signatures(r):
     n, b, _ = r.shape
     moments = np.zeros((n, 18))
     if b == 0 or n == 0:
         return moments
     k = max(1, int(np.max(r)) + 1)
-    pairs = np.zeros((k, k), np.int32)
-    count = np.zeros(k, np.int32)
-    # For a simple sibship, apparent donor genotypes may be depleted or
-    # over-represented relative to the otherwise common segregating products.
-    for j in range(b):
-        count.fill(0)
-        pairs.fill(0)
-        m = 0
-        for i in range(n):
-            x, y = r[i, j]
-            if min(x, y) < 0:
+    if k <= _DENSE_SIGNATURE_LIMIT:
+        pairs = np.zeros((k, k), np.int32)
+        count = np.zeros(k, np.int32)
+        # For a simple sibship, apparent donor genotypes may be depleted or
+        # over-represented relative to the otherwise common segregating products.
+        for j in range(b):
+            count.fill(0)
+            pairs.fill(0)
+            m = 0
+            for i in range(n):
+                x, y = r[i, j]
+                if min(x, y) < 0:
+                    continue
+                m += 1
+                pairs[min(x, y), max(x, y)] += 1
+                count[x] += 1
+                count[y] += 1
+            if m < 3:
                 continue
-            m += 1
-            pairs[min(x, y), max(x, y)] += 1
-            count[x] += 1
-            count[y] += 1
-        if m < 3:
-            continue
-        norm = 1.0 / (m - 1.0)
-        diversity = 0.0
-        concentration = 0.0
-        for q in range(k):
-            if count[q] > 0:
-                diversity -= count[q] / (2 * m) * math.log(count[q] / (2 * m))
-                concentration += (count[q] / (2 * m)) ** 2
-        for i in range(n):
-            x, y = r[i, j]
-            if min(x, y) < 0:
+            norm = 1.0 / (m - 1.0)
+            diversity = 0.0
+            concentration = 0.0
+            for q in range(k):
+                if count[q] > 0:
+                    diversity -= count[q] / (2 * m) * math.log(count[q] / (2 * m))
+                    concentration += (count[q] / (2 * m)) ** 2
+            for i in range(n):
+                x, y = r[i, j]
+                if min(x, y) < 0:
+                    continue
+                copies = pairs[min(x, y), max(x, y)] - 1
+                _accum_signature_moments(
+                    moments[i], x, y, copies, count[x], count[y], m, norm, diversity, concentration
+                )
+    else:
+        # Sort-based sparse fallback when raw-label width exceeds _DENSE_SIGNATURE_LIMIT (O(N) RAM, O(B N log N) time).
+        alleles = np.empty(2 * n, np.int32)
+        u_allele = np.empty(2 * n, np.int32)
+        u_acnt = np.empty(2 * n, np.int32)
+        pair_keys = np.empty(n, np.int64)
+        u_pkey = np.empty(n, np.int64)
+        u_pcnt = np.empty(n, np.int32)
+        for j in range(b):
+            m = 0
+            for i in range(n):
+                x, y = r[i, j]
+                if min(x, y) < 0:
+                    continue
+                lo_lbl = x if x <= y else y
+                hi_lbl = y if x <= y else x
+                pair_keys[m] = (np.int64(lo_lbl) << 16) | np.int64(hi_lbl)
+                alleles[2 * m] = x
+                alleles[2 * m + 1] = y
+                m += 1
+            if m < 3:
                 continue
-            copies = pairs[min(x, y), max(x, y)] - 1
-            freq = copies * norm
-            saturation = (count[x] - 1 - int(x == y)) * norm * 0.5
-            low = (count[y] - 1 - int(x == y)) * norm * 0.5
-            rarity = min(saturation, low)
-            m0 = moments[i]
-            m0[0] += 1
-            m0[1] += int(copies == 0)
-            m0[2] += math.exp(-20.0 * freq)
-            m0[3] += freq
-            m0[4] += freq * freq
-            m0[5] += math.exp(-20.0 * rarity)
-            m0[6] += int(rarity <= 0)
-            m0[7] += rarity
-            m0[8] += max(saturation, low)
-            m0[9] += int(x == y)
-            m0[10] += diversity
-            m0[11] += concentration
-            expected = saturation * low * (1.0 if x == y else 2.0)
-            deficit = max(0.0, expected - freq)
-            m0[12] += deficit
-            m0[13] += deficit**2
-            m0[14] += int(copies == 0) * rarity
-            m0[15] += (1 + copies) / (1.0 + m)
-            m0[16] += math.log((1.0 + copies) / (1.0 + (m - 1) * expected))
-            m0[17] += int(x != y) * freq
+            m2 = 2 * m
+            alleles[:m2].sort()
+            na = 0
+            idx = 0
+            while idx < m2:
+                val = alleles[idx]
+                nxt = idx + 1
+                while nxt < m2 and alleles[nxt] == val:
+                    nxt += 1
+                u_allele[na] = val
+                u_acnt[na] = nxt - idx
+                na += 1
+                idx = nxt
+            pair_keys[:m].sort()
+            np_u = 0
+            idx = 0
+            while idx < m:
+                pk = pair_keys[idx]
+                nxt = idx + 1
+                while nxt < m and pair_keys[nxt] == pk:
+                    nxt += 1
+                u_pkey[np_u] = pk
+                u_pcnt[np_u] = nxt - idx
+                np_u += 1
+                idx = nxt
+            norm = 1.0 / (m - 1.0)
+            diversity = 0.0
+            concentration = 0.0
+            for q in range(na):
+                cq = u_acnt[q]
+                diversity -= cq / (2 * m) * math.log(cq / (2 * m))
+                concentration += (cq / (2 * m)) ** 2
+            for i in range(n):
+                x, y = r[i, j]
+                if min(x, y) < 0:
+                    continue
+                lo_lbl = x if x <= y else y
+                hi_lbl = y if x <= y else x
+                pk = (np.int64(lo_lbl) << 16) | np.int64(hi_lbl)
+                copies = u_pcnt[_search_sorted(u_pkey, np_u, pk)] - 1
+                cx = u_acnt[_search_sorted(u_allele, na, x)]
+                cy = u_acnt[_search_sorted(u_allele, na, y)]
+                _accum_signature_moments(
+                    moments[i], x, y, copies, cx, cy, m, norm, diversity, concentration
+                )
     for i in range(n):
         moments[i, 1:] /= max(1.0, moments[i, 0])
         moments[i, 0] /= b
@@ -161,7 +313,7 @@ def signatures(r, ends):
 
 
 @kernel(overloads=OVERLOADS["cluster._describe_core"], cache=True, nogil=True, parallel=True)
-def _describe_core(d, m, edges, h, b):
+def _describe_core(d, m, h, b):
     n = len(m)
     z = np.zeros((n, 99))
     if b == 0 or n == 0 or h <= 0:
@@ -241,7 +393,7 @@ def _describe_core(d, m, edges, h, b):
         least = 1.0
         gate = 1.0
         for j in range(n):
-            if i == j or edges[j, 0] == i or edges[j, 1] == i:
+            if i == j:
                 continue
             v = d[i, j, D_KNOWN]
             coverage = v / b
@@ -294,17 +446,5 @@ def _describe_core(d, m, edges, h, b):
             for k in range(12):
                 z[i, 85 + k] = x[top, k]
         z[i, 97] = max_m2
-        z[i, 98] = int(top >= 0 and gate > 0 and edges[i, 0] < 0)
+        z[i, 98] = int(top >= 0 and gate > 0)
     return z
-
-
-@kernel(overloads=OVERLOADS["cluster.describe"], cache=True, nogil=True)
-def describe(d, r, ends, edges, h, sig=None):
-    n, b, _ = r.shape
-    if b == 0 or n == 0 or h <= 0:
-        return np.zeros((n, 99))
-    if sig is None:
-        m = signatures(r, ends)
-    else:
-        m = sig
-    return _describe_core(d, m, edges, h, b)

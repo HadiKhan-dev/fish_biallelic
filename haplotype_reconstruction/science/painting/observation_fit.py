@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import math
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from scipy.optimize import brentq, minimize
 from scipy.special import expit
 
@@ -22,16 +24,6 @@ from .parameters import (
     RATE_SCORE_TOLERANCE,
     SANDWICH_WINDOWS_BP,
 )
-
-_F = types.float64
-_I = types.int64
-_F1 = types.Array(_F, 1, "C")
-_F2 = types.Array(_F, 2, "C")
-_I1 = types.Array(_I, 1, "C")
-_MARKERS = types.Array(types.int32, 1, "C")
-_GL = types.Array(_F, 3, "C")
-_SEEN = types.Array(types.boolean, 2, "C")
-
 
 @dataclass(frozen=True)
 class Cells:
@@ -58,7 +50,34 @@ class Cells:
         return len(self.offsets) - 1
 
 
-@kernel(overloads=((_GL, _GL, _GL, _SEEN, _I1, _I1, _I1, _F2, _MARKERS, _I1),), parallel=True, nogil=True, cache=True)
+@dataclass(frozen=True)
+class StreamedCells:
+    """Per-contig streamed calibration cells avoiding concurrent multi-contig materialization (A36-11).
+
+    ``offsets`` int64[N+1]: pooled per-sample observed cell offsets across all contigs.
+    ``load_coefficients(idx)`` -> (coefficients float64[M_c, 4], local_offsets int64[N+1]).
+    ``load_blocks(idx)`` -> (coefficients float64[M_c, 4], local_offsets int64[N+1], fine_blocks int32[M_c], n_slots int).
+    """
+
+    offsets: np.ndarray
+    n_contigs: int
+    load_coefficients: Callable[[int], tuple[np.ndarray, np.ndarray]]
+    load_blocks: Callable[[int], tuple[np.ndarray, np.ndarray, np.ndarray, int]]
+
+    @property
+    def samples(self) -> int:
+        return len(self.offsets) - 1
+
+    def iter_shards(self):
+        for idx in range(self.n_contigs):
+            yield self.load_coefficients(idx)
+
+    def iter_block_shards(self):
+        for idx in range(self.n_contigs):
+            yield self.load_blocks(idx)
+
+
+@kernel(overloads="f64[3]*3, b[2], i64[1]*3, f64[2], i32[1], i64[1]", parallel=True, nogil=True, cache=True)
 def _fit_coefficients(gl, own, other, observed, sites, site_positions, offsets, coefficients, markers, positions):
     for n in prange(len(own)):
         cell = offsets[n]
@@ -114,7 +133,7 @@ def collect_cells(likelihoods, observed, sites, own, sums, batch_samples, *, pos
     return Cells(coefficients, offsets, markers, None if positions is None else cell_positions)
 
 
-@kernel(overloads=((_F2, _I1, _F1, _F),), parallel=True, nogil=True, cache=True)
+@kernel(overloads="f64[2], i64[1], f64[1], f64", parallel=True, nogil=True, cache=True)
 def _sum_derivatives(coefficients, offsets, eps, d):
     """Negative log likelihood, gradient, and arrowhead Hessian, one row per sample."""
     result = np.empty((len(eps), 6), dtype=np.float64)
@@ -141,7 +160,7 @@ def _sum_derivatives(coefficients, offsets, eps, d):
     return result
 
 
-@kernel(overloads=((_F2, _I1, _F1, _F1),), parallel=True, nogil=True, cache=True)
+@kernel(overloads="f64[2], i64[1], f64[1]*2", parallel=True, nogil=True, cache=True)
 def _relative_loss(coefficients, offsets, before, after):
     """Direct NLL change, resolving small improvements on a large coefficient tape."""
     change = np.empty(len(offsets) - 1)
@@ -166,13 +185,40 @@ def _relative_loss(coefficients, offsets, before, after):
 
 
 def _loss_change(cells, before, after):
+    if isinstance(cells, StreamedCells):
+        change = np.zeros(cells.samples, dtype=np.float64)
+        before_c = np.ascontiguousarray(before, dtype=np.float64)
+        after_c = np.ascontiguousarray(after, dtype=np.float64)
+        with bounded_team(cells.samples):
+            for coeffs, local_offsets in cells.iter_shards():
+                change += _relative_loss(
+                    np.ascontiguousarray(coeffs, dtype=np.float64),
+                    np.ascontiguousarray(local_offsets, dtype=np.int64),
+                    before_c,
+                    after_c,
+                )
+        return float(change.sum())
     with bounded_team(cells.samples):
         change = _relative_loss(cells.coefficients, cells.offsets, before, after)
     return float(change.sum())
 
 
-def derivatives(cells: Cells, theta: np.ndarray):
+def derivatives(cells: Cells | StreamedCells, theta: np.ndarray):
     """Return NLL, gradient and the three arrowhead Hessian terms."""
+    if isinstance(cells, StreamedCells):
+        rows = np.zeros((cells.samples, 6), dtype=np.float64)
+        eps_c = np.ascontiguousarray(theta[:-1], dtype=np.float64)
+        d_val = float(theta[-1])
+        with bounded_team(cells.samples):
+            for coeffs, local_offsets in cells.iter_shards():
+                rows += _sum_derivatives(
+                    np.ascontiguousarray(coeffs, dtype=np.float64),
+                    np.ascontiguousarray(local_offsets, dtype=np.int64),
+                    eps_c,
+                    d_val,
+                )
+        gradient = np.concatenate((rows[:, 1], [rows[:, 2].sum()]))
+        return float(rows[:, 0].sum()), gradient, (rows[:, 3], rows[:, 4], float(rows[:, 5].sum()))
     with bounded_team(cells.samples):
         rows = _sum_derivatives(cells.coefficients, cells.offsets, np.ascontiguousarray(theta[:-1]), theta[-1])
     gradient = np.concatenate((rows[:, 1], [rows[:, 2].sum()]))
@@ -194,7 +240,7 @@ def solve_arrowhead(diagonal, cross, last, rhs, free):
 
 
 def _logit_objective(x, cells):
-    theta = RATE_LIMIT * expit(x)
+    theta = np.clip(RATE_LIMIT * expit(x), RATE_FLOOR, RATE_LIMIT)
     value, gradient, _ = derivatives(cells, theta)
     return value, gradient * theta * (1.0 - theta / RATE_LIMIT)
 
@@ -231,19 +277,27 @@ def _polish(cells, theta):
             curvature = np.concatenate((diagonal, [abs(last)]))
             update[free] = -gradient[free] / np.maximum(curvature[free], 1e-300)
         step = 1.0
+        accepted = False
+        hit_bound = False
+        moved = 0.0
         while step > 1e-12:
             trial = np.clip(theta + step * update, RATE_FLOOR, RATE_LIMIT)
-            moved = np.max(np.abs(trial - theta))
-            if moved < RATE_FLOOR:
+            moved = float(np.max(np.abs(trial - theta)))
+            if moved == 0.0:
+                break
+            hit_bound = bool(
+                np.any((trial == RATE_FLOOR) & (theta > RATE_FLOOR))
+                or np.any((trial == RATE_LIMIT) & (theta < RATE_LIMIT))
+            )
+            if moved < RATE_FLOOR and not hit_bound:
                 break
             if _loss_change(cells, theta, trial) <= 0.0:
                 theta = trial
                 value, gradient, hessian = derivatives(cells, theta)
+                accepted = True
                 break
             step /= 2.0
-        else:
-            break
-        if moved < RATE_FLOOR:
+        if not accepted or (moved < RATE_FLOOR and not hit_bound):
             break
     return theta, (value, gradient, hessian), steps + 1
 
@@ -252,8 +306,7 @@ def _fit_start(cells, d_start, observed):
     # Return the projected Newton result when fit would call it converged and the curvature checks pass.
     # Use the logit search for flat, singular or unconverged starts.
     initial = np.full(cells.samples, MISREAD_STARTS[0])
-    with bounded_team(cells.samples):
-        conditional = _profile_sample_rates(cells.coefficients, cells.offsets, initial, d_start)
+    conditional = _profile_rates(cells, initial, d_start)
     theta, evaluated, steps = _polish(cells, np.r_[conditional, d_start])
     value, gradient, (diagonal, cross, last) = evaluated
     free = observed & ~_at_bound(theta[:-1])
@@ -268,15 +321,14 @@ def _fit_start(cells, d_start, observed):
                 lbfgs_message="Projected Newton converged", newton_steps=steps,
             )
 
-    theta = np.full(cells.samples + 1, MISREAD_STARTS[0])
-    theta[-1] = d_start
-    # Start each sample near its conditional optimum at the current d.
-    for _ in range(30):
-        _, gradient, (diagonal, _, _) = derivatives(cells, theta)
-        theta[:-1] = np.clip(theta[:-1] - gradient[:-1] / np.maximum(diagonal, 1e-300), 1e-8, 0.49)
+    theta = np.empty(cells.samples + 1, dtype=np.float64)
+    theta[:-1] = np.clip(conditional, 1e-8, 0.49)
+    theta[-1] = min(0.49, max(1e-8, float(d_start)))
     start = np.log(theta / (RATE_LIMIT - theta))
+    logit_low = math.log(RATE_FLOOR / (RATE_LIMIT - RATE_FLOOR))
+    bounds = [(logit_low, 36.0)] * len(start)
     optimized = minimize(
-        _logit_objective, start, args=(cells,), method="L-BFGS-B", jac=True,
+        _logit_objective, start, args=(cells,), method="L-BFGS-B", jac=True, bounds=bounds,
         options=dict(maxiter=5000, maxfun=10000, ftol=1e-15, gtol=1e-9, maxcor=30),
     )
     theta, (value, _, _), steps = _polish(cells, RATE_LIMIT * expit(optimized.x))
@@ -288,7 +340,7 @@ def _fit_start(cells, d_start, observed):
     )
 
 
-@kernel(overloads=((_F2, _I1, _F, _F),), parallel=True, nogil=True, cache=True)
+@kernel(overloads="f64[2], i64[1], f64*2", parallel=True, nogil=True, cache=True)
 def _epsilon_derivatives(coefficients, offsets, d, eps):
     """Common-rate score and the two information terms needed for its interval."""
     rows = np.empty((len(offsets) - 1, 3), dtype=np.float64)
@@ -310,6 +362,18 @@ def _epsilon_derivatives(coefficients, offsets, d, eps):
 
 
 def _common_information(cells, d, eps):
+    if isinstance(cells, StreamedCells):
+        rows = np.zeros((cells.samples, 3), dtype=np.float64)
+        d_val, e_val = float(d), float(eps)
+        with bounded_team(cells.samples):
+            for coeffs, local_offsets in cells.iter_shards():
+                rows += _epsilon_derivatives(
+                    np.ascontiguousarray(coeffs, dtype=np.float64),
+                    np.ascontiguousarray(local_offsets, dtype=np.int64),
+                    d_val,
+                    e_val,
+                )
+        return tuple(float(column.sum()) for column in rows.T)
     with bounded_team(cells.samples):
         rows = _epsilon_derivatives(cells.coefficients, cells.offsets, d, eps)
     return tuple(float(column.sum()) for column in rows.T)
@@ -327,20 +391,50 @@ def common_epsilon(cells, d):
     return float(brentq(slope, RATE_FLOOR, RATE_LIMIT, xtol=RATE_FLOOR))
 
 
+_MARKER_FINE_WIDTH = 50
+
+
+def symmetric_fine_blocks(
+    positions: np.ndarray,
+    pos_min: int,
+    pos_max: int,
+    fine_width: int = SANDWICH_WINDOWS_BP[0],
+    coarse_width: int = SANDWICH_WINDOWS_BP[-1],
+) -> tuple[np.ndarray, int]:
+    """Mirror-symmetric fine block indices in ``[0, n_fine)`` for coordinates in ``[pos_min, pos_max]``.
+
+    Centers ``n_coarse = (pos_max - pos_min) // coarse_width + 1`` coarse blocks (``n_fine = n_coarse * ratio`` fine
+    blocks) symmetrically on ``[pos_min, pos_max]`` so mirroring ``x -> pos_min + pos_max - x`` maps every non-midpoint
+    fine block ``b`` to ``(n_fine - 1) - b`` and every coarse block ``c`` to ``(n_coarse - 1) - c``.
+    """
+    span = int(pos_max) - int(pos_min)
+    ratio = int(coarse_width) // int(fine_width)
+    n_coarse = span // int(coarse_width) + 1
+    n_slots = n_coarse * ratio
+    n_fine = (span // int(fine_width) + 1) if n_coarse == 1 else n_slots
+    if len(positions) == 0:
+        return np.empty(0, dtype=np.int64), n_slots
+    pad = n_fine * int(fine_width) - span
+    two_fine = 2 * int(fine_width)
+    u = np.asarray(positions, dtype=np.int64) - int(pos_min)
+    left = (2 * u + pad) // two_fine
+    right = (n_fine - 1) - ((2 * (span - u) + pad) // two_fine)
+    return np.where(2 * u <= span, left, right), n_slots
+
+
 @kernel(
-    overloads=(
-        (_F2, _I1, _I1, _F1, _F, _F, _F1, _F, _F, _F, _I, _I, _I),
-        (_F2, _I1, _MARKERS, _F1, _F, _F, _F1, _F, _F, _F, _I, _I, _I),
-    ),
+    overloads="f64[2], i64[1], i64[1]|i32[1], f64[1], f64*2, f64[1], f64*3, i64*4",
     parallel=True,
     nogil=True,
     cache=True,
 )
 def _block_influences(coefficients, offsets, positions, eps, d, common, d_sample, d_global,
-                      common_curvature, common_cross, origin, width, blocks):
+                      common_curvature, common_cross, origin, width, blocks, span):
     """Return each library's contribution to each shared physical genomic block's influence."""
     result = np.zeros((len(eps), blocks, 2), dtype=np.float64)
     seen = np.zeros((len(eps), blocks), dtype=np.bool_)
+    pad = blocks * width - span
+    two_w = 2 * width
     for n in prange(len(eps)):
         eps_n = eps[n]
         first, stop = offsets[n], offsets[n + 1]
@@ -348,7 +442,14 @@ def _block_influences(coefficients, offsets, positions, eps, d, common, d_sample
         su, sv, sc = 0.0, 0.0, 0.0
         for i in range(first, stop):
             pos_i = np.int64(positions[i])
-            block_i = pos_i - origin if width == 1 else (pos_i - origin) // width
+            if width == 1:
+                block_i = pos_i - origin
+            else:
+                u = pos_i - origin
+                if 2 * u <= span:
+                    block_i = (2 * u + pad) // two_w
+                else:
+                    block_i = (blocks - 1) - ((2 * (span - u) + pad) // two_w)
             if block_i != block and i != first:
                 if 0 <= block < blocks:
                     influence_d = d_sample[n] * su + d_global * sv
@@ -412,42 +513,76 @@ def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
     fine_width = SANDWICH_WINDOWS_BP[0]
     coarse_width = SANDWICH_WINDOWS_BP[-1]
     ratio = coarse_width // fine_width
-    if cells.fine_blocks is not None:
-        raw_fb = np.asarray(cells.fine_blocks)
-        coords = np.require(
-            raw_fb,
-            dtype=np.int32 if raw_fb.dtype == np.int32 else np.int64,
-            requirements=("C", "W"),
-        )
-        step_width = 1
+    if isinstance(cells, StreamedCells):
+        fine_parts = []
+        occ_parts = []
+        eps_c = np.require(theta[:-1], dtype=np.float64, requirements=("C", "W"))
+        d_inf_c = np.require(d_influence[:-1], dtype=np.float64, requirements=("C", "W"))
+        d_glob = float(d_influence[-1])
+        for coeffs_c, offsets_c, fb_c, n_slots_c in cells.iter_block_shards():
+            if n_slots_c <= 0 or int(offsets_c[-1]) <= int(offsets_c[0]):
+                continue
+            coeffs_w = np.require(coeffs_c, dtype=np.float64, requirements=("C", "W"))
+            offsets_w = np.require(offsets_c, dtype=np.int64, requirements=("C", "W"))
+            fb_w = np.require(fb_c, dtype=np.int32 if fb_c.dtype == np.int32 else np.int64, requirements=("C", "W"))
+            with bounded_team(cells.samples):
+                rows_c, seen_c = _block_influences(
+                    coeffs_w, offsets_w, fb_w, eps_c, d, common,
+                    d_inf_c, d_glob, information, common_cross, 0, 1, int(n_slots_c), 0,
+                )
+            fine_parts.append(rows_c.sum(axis=0))
+            occ_parts.append(seen_c.any(axis=0))
+            del coeffs_c, coeffs_w, fb_c, fb_w, rows_c, seen_c
+        if not fine_parts:
+            return correlation, {}
+        fine = np.concatenate(fine_parts, axis=0)
+        occupied = np.concatenate(occ_parts, axis=0)
+        blocks = len(fine)
     else:
-        raw_coords = cells.markers if cells.positions is None else cells.positions
-        if raw_coords is None:
+        if cells.fine_blocks is not None:
+            raw_fb = np.asarray(cells.fine_blocks)
+            coords = np.require(
+                raw_fb,
+                dtype=np.int32 if raw_fb.dtype == np.int32 else np.int64,
+                requirements=("C", "W"),
+            )
+            step_width = 1
+            coarse_step = ratio
+        elif cells.positions is not None:
+            coords = np.require(cells.positions, dtype=np.int64, requirements=("C", "W"))
+            step_width = fine_width
+            coarse_step = coarse_width
+        elif cells.markers is not None:
+            coords = np.require(cells.markers, dtype=np.int64, requirements=("C", "W"))
+            step_width = _MARKER_FINE_WIDTH
+            coarse_step = _MARKER_FINE_WIDTH * ratio
+        else:
             raise ValueError("Cells requires fine_blocks, positions, or markers for block sandwich")
-        coords = np.require(raw_coords, dtype=np.int64, requirements=("C", "W"))
-        step_width = fine_width
-    nonempty = np.diff(cells.offsets) > 0
-    start_all = int(cells.offsets[0])
-    stop_all = int(cells.offsets[-1])
-    if not nonempty.any() or stop_all <= start_all or len(coords) == 0:
-        return correlation, {}
-    active_coords = coords[start_all:stop_all]
-    if cells.fine_blocks is not None:
-        origin = (int(active_coords.min()) // ratio) * ratio
-        blocks = int(active_coords.max()) - origin + 1
-    else:
-        origin = (int(active_coords.min()) // coarse_width) * coarse_width
-        blocks = (int(active_coords.max()) - origin) // fine_width + 1
-    coeffs = np.require(cells.coefficients, dtype=np.float64, requirements=("C", "W"))
-    offsets = np.require(cells.offsets, dtype=np.int64, requirements=("C", "W"))
-    with bounded_team(cells.samples):
-        rows, seen = _block_influences(
-            coeffs, offsets, coords, np.require(theta[:-1], dtype=np.float64, requirements=("C", "W")), d, common,
-            np.require(d_influence[:-1], dtype=np.float64, requirements=("C", "W")), d_influence[-1],
-            information, common_cross, origin, step_width, blocks,
-        )
-    fine = rows.sum(axis=0)
-    occupied = seen.any(axis=0)
+        nonempty = np.diff(cells.offsets) > 0
+        start_all = int(cells.offsets[0])
+        stop_all = int(cells.offsets[-1])
+        if not nonempty.any() or stop_all <= start_all or len(coords) == 0:
+            return correlation, {}
+        active_coords = coords[start_all:stop_all]
+        if cells.fine_blocks is not None:
+            origin = (int(active_coords.min()) // ratio) * ratio
+            blocks = int(active_coords.max()) - origin + 1
+            span = 0
+        else:
+            origin = int(active_coords.min())
+            span = int(active_coords.max()) - origin
+            n_coarse = span // coarse_step + 1
+            blocks = (span // step_width + 1) if n_coarse == 1 else n_coarse * ratio
+        coeffs = np.require(cells.coefficients, dtype=np.float64, requirements=("C", "W"))
+        offsets = np.require(cells.offsets, dtype=np.int64, requirements=("C", "W"))
+        with bounded_team(cells.samples):
+            rows, seen = _block_influences(
+                coeffs, offsets, coords, np.require(theta[:-1], dtype=np.float64, requirements=("C", "W")), d, common,
+                np.require(d_influence[:-1], dtype=np.float64, requirements=("C", "W")), d_influence[-1],
+                information, common_cross, origin, step_width, blocks, span,
+            )
+        fine = rows.sum(axis=0)
+        occupied = seen.any(axis=0)
     for width in SANDWICH_WINDOWS_BP:
         starts = np.arange(0, blocks, width // SANDWICH_WINDOWS_BP[0])
         influences = np.add.reduceat(fine, starts, axis=0).T
@@ -463,7 +598,7 @@ def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
     return correlation, windows
 
 
-@kernel(overloads=((_F2, _I1, _F1, _F),), parallel=True, nogil=True, cache=True)
+@kernel(overloads="f64[2], i64[1], f64[1], f64", parallel=True, nogil=True, cache=True)
 def _profile_sample_rates(coefficients, offsets, initial, d):
     """At fixed d, solve each concave sample likelihood with bracketed Newton."""
     rates = initial.copy()
@@ -493,6 +628,74 @@ def _profile_sample_rates(coefficients, offsets, initial, d):
     return rates
 
 
+@kernel(overloads="f64[2], i64[1], f64[1], b[1], f64", parallel=True, nogil=True, cache=True)
+def _profile_sample_step(coefficients, offsets, rates, active, d):
+    """One streamed Newton score/curvature evaluation over active samples only."""
+    n_samples = len(rates)
+    score = np.zeros(n_samples, dtype=np.float64)
+    curvature = np.zeros(n_samples, dtype=np.float64)
+    for n in prange(n_samples):
+        if not active[n]:
+            continue
+        eps = rates[n]
+        sc, cv = 0.0, 0.0
+        for i in range(offsets[n], offsets[n + 1]):
+            a0, a1, a2, background = coefficients[i]
+            a = a0 + d * (a1 + d * a2)
+            u = (background - a) / ((1.0 - eps) * a + eps * background)
+            sc += u
+            cv += u * u
+        score[n] = sc
+        curvature[n] = cv
+    return score, curvature
+
+
+def _profile_rates(cells, initial, d):
+    if not isinstance(cells, StreamedCells):
+        with bounded_team(cells.samples):
+            return _profile_sample_rates(cells.coefficients, cells.offsets, initial, d)
+    rates = np.array(initial, dtype=np.float64, copy=True)
+    n = len(rates)
+    lo = np.full(n, RATE_FLOOR, dtype=np.float64)
+    hi = np.full(n, RATE_LIMIT, dtype=np.float64)
+    active = np.ones(n, dtype=np.bool_)
+    d_val = float(d)
+    for _ in range(60):
+        if not active.any():
+            break
+        score = np.zeros(n, dtype=np.float64)
+        curvature = np.zeros(n, dtype=np.float64)
+        with bounded_team(n):
+            for coeffs, local_offsets in cells.iter_shards():
+                sc, cv = _profile_sample_step(
+                    np.ascontiguousarray(coeffs, dtype=np.float64),
+                    np.ascontiguousarray(local_offsets, dtype=np.int64),
+                    rates,
+                    active,
+                    d_val,
+                )
+                score += sc
+                curvature += cv
+        for idx in np.flatnonzero(active):
+            sc = float(score[idx])
+            cv = float(curvature[idx])
+            if sc == 0.0:
+                active[idx] = False
+                continue
+            eps = float(rates[idx])
+            if sc > 0.0:
+                lo[idx] = eps
+            else:
+                hi[idx] = eps
+            trial = min(RATE_LIMIT, max(RATE_FLOOR, eps + sc / cv))
+            if abs(trial - eps) <= RATE_FLOOR:
+                rates[idx] = trial
+                active[idx] = False
+                continue
+            rates[idx] = trial if lo[idx] < trial < hi[idx] else (lo[idx] + hi[idx]) / 2.0
+    return rates
+
+
 def _profile_interval(rate, rise):
     """First one-sided crossing of the likelihood-ratio cutoff inside the rate domain."""
     lower = rate < RATE_LIMIT
@@ -519,8 +722,7 @@ def _boundary_profiles(cells, theta, common):
     profiles = dict(d=None, epsilon=None)
     if _at_bound(d):
         def d_rise(trial):
-            with bounded_team(cells.samples):
-                rates = _profile_sample_rates(cells.coefficients, cells.offsets, theta[:-1], trial)
+            rates = _profile_rates(cells, theta[:-1], trial)
             return _loss_change(cells, theta, np.r_[rates, trial])
 
         profiles["d"] = _profile_interval(d, d_rise)
@@ -534,7 +736,7 @@ def _boundary_profiles(cells, theta, common):
     return profiles
 
 
-@kernel(overloads=((_F2, _I, _I, _F, _F, _F),), inline="always", nogil=True, cache=True)
+@kernel(overloads="f64[2], i64*2, f64*3", inline="always", nogil=True, cache=True)
 def _sample_profile_rise(coefficients, start, stop, fitted, trial, d):
     loss, slope = 0.0, 0.0
     for i in range(start, stop):
@@ -549,7 +751,7 @@ def _sample_profile_rise(coefficients, start, stop, fitted, trial, d):
     return loss, slope
 
 
-@kernel(overloads=((_F2, _I1, _F1, _F),), parallel=True, nogil=True, cache=True)
+@kernel(overloads="f64[2], i64[1], f64[1], f64", parallel=True, nogil=True, cache=True)
 def _sample_profile_ranges(coefficients, offsets, rates, d):
     """Bracket the convex conditional NLL sublevel set, one row per library."""
     ranges = np.empty((len(rates), 2), dtype=np.float64)
@@ -582,14 +784,86 @@ def _sample_profile_ranges(coefficients, offsets, rates, d):
     return ranges
 
 
-def sample_profile_ranges(cells: Cells, rates: np.ndarray, d: float) -> tuple[tuple[float, float], ...]:
+@kernel(overloads="f64[2], i64[1], f64[1], f64[2], b[2], f64", parallel=True, nogil=True, cache=True)
+def _sample_profile_rise_batch(coefficients, offsets, fitted, trial, active, d):
+    """One streamed lockstep rise/slope evaluation across all active (sample, side) pairs."""
+    n_samples = len(fitted)
+    rise = np.zeros((n_samples, 2), dtype=np.float64)
+    slope = np.zeros((n_samples, 2), dtype=np.float64)
+    for n in prange(n_samples):
+        start, stop = offsets[n], offsets[n + 1]
+        if start >= stop:
+            continue
+        for side in range(2):
+            if active[n, side]:
+                r, s = _sample_profile_rise(coefficients, start, stop, fitted[n], trial[n, side], d)
+                rise[n, side] = r
+                slope[n, side] = s
+    return rise, slope
+
+
+def sample_profile_ranges(cells: Cells | StreamedCells, rates: np.ndarray, d: float) -> tuple[tuple[float, float], ...]:
     """Library redraw ranges at fitted d and other rates, with 2 ΔNLL ≤ 2.70554."""
+    if isinstance(cells, StreamedCells):
+        rates_c = np.ascontiguousarray(rates, dtype=np.float64)
+        n = len(rates_c)
+        inside = np.repeat(rates_c[:, None], 2, axis=1)
+        outside = np.empty((n, 2), dtype=np.float64)
+        outside[:, 0] = 0.0
+        outside[:, 1] = RATE_LIMIT
+        trial = outside.copy()
+        active = np.ones((n, 2), dtype=np.bool_)
+        d_val = float(d)
+        for _ in range(60):
+            if not active.any():
+                break
+            rise_sum = np.zeros((n, 2), dtype=np.float64)
+            slope_sum = np.zeros((n, 2), dtype=np.float64)
+            with bounded_team(n):
+                for coeffs, local_offsets in cells.iter_shards():
+                    r_part, s_part = _sample_profile_rise_batch(
+                        np.ascontiguousarray(coeffs, dtype=np.float64),
+                        np.ascontiguousarray(local_offsets, dtype=np.int64),
+                        rates_c,
+                        trial,
+                        active,
+                        d_val,
+                    )
+                    rise_sum += r_part
+                    slope_sum += s_part
+            for idx in range(n):
+                for side in range(2):
+                    if not active[idx, side]:
+                        continue
+                    rise = float(rise_sum[idx, side])
+                    slope = float(slope_sum[idx, side])
+                    tr = float(trial[idx, side])
+                    if rise <= PROFILE_NLL_RISE:
+                        if tr == outside[idx, side]:
+                            active[idx, side] = False
+                            continue
+                        inside[idx, side] = tr
+                    else:
+                        outside[idx, side] = tr
+                        if rise - PROFILE_NLL_RISE <= 1e-8:
+                            active[idx, side] = False
+                            continue
+                    ins, outs = float(inside[idx, side]), float(outside[idx, side])
+                    if abs(outs - ins) <= RATE_FLOOR:
+                        active[idx, side] = False
+                        continue
+                    next_trial = tr - (rise - PROFILE_NLL_RISE) / slope if slope != 0.0 else tr
+                    lo, hi = min(ins, outs), max(ins, outs)
+                    if not lo < next_trial < hi or abs(next_trial - tr) <= RATE_FLOOR:
+                        next_trial = (ins + outs) / 2.0
+                    trial[idx, side] = next_trial
+        return tuple((float(lo), float(hi)) for lo, hi in outside)
     with bounded_team(cells.samples):
         ranges = _sample_profile_ranges(cells.coefficients, cells.offsets, rates, d)
     return tuple((float(lo), float(hi)) for lo, hi in ranges)
 
 
-def fit(cells: Cells, pilot_epsilon: float, *, start_fit=None) -> dict:
+def fit(cells: Cells | StreamedCells, pilot_epsilon: float, *, start_fit=None) -> dict:
     """Fit the two rates. Retain the better likelihood for downstream working rates on unresolved data."""
     observed = np.diff(cells.offsets) > 0
     if not observed.any():

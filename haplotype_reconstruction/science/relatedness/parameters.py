@@ -218,10 +218,6 @@ class FamilyParameters:
         default=1e-7,
         metadata={"provenance": "rl21: relative log-likelihood gain below which a start of the ancestry fit stops (ratio)."},
     )
-    source_seed: int = field(
-        default=4190,
-        metadata={"provenance": "rl21: seed of the ancestry fit's starts (integer); the fit uses no sample name or order."},
-    )
     source_site_iterations: int = field(
         default=30,
         metadata={

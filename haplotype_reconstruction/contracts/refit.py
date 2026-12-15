@@ -49,26 +49,18 @@ class ComponentRefit:
     when read counts / read model were unavailable.
     """
 
-    released: NDArray[np.int8] = record_field("call", axes=("K", "L"), units="1", dtype="int8")
-    inference: NDArray[np.int8] = record_field("state", axes=("K", "L"), units="1", dtype="int8")
-    changed_rows: NDArray[np.int64] = record_field("report", axes=("Q",), units="1", dtype="int64")
-    changed_sites: NDArray[np.int64] = record_field("report", axes=("Q",), units="site", dtype="int64")
-    gain_nats: NDArray[np.float64] = record_field("report", axes=("Q",), units="nats", dtype="float64")
-    filled: NDArray[np.bool_] = record_field("report", axes=("Q",), units="1", dtype="bool")
-    yield_sites: NDArray[np.int64] | None = record_field(
-        "state", axes=("A",), units="site", dtype="int64", default=None, kw_only=True
-    )
-    yield_rho: NDArray[np.float64] | None = record_field(
-        "state", axes=("K", "A"), units="1", dtype="float64", default=None, kw_only=True
-    )
-    move_source: NDArray[np.uint8] | None = record_field(
-        "report", axes=("Q",), units="1", dtype="uint8", default=None, kw_only=True
-    )
-    yield_reversed_alleles: int = record_field(
-        "report", axes=(), units="1", dtype="int64", default=0, kw_only=True
-    )
+    released: NDArray[np.int8] = record_field("call")
+    inference: NDArray[np.int8] = record_field("state")
+    changed_rows: NDArray[np.int64] = record_field("report")
+    changed_sites: NDArray[np.int64] = record_field("report", units="site")
+    gain_nats: NDArray[np.float64] = record_field("report", units="nats")
+    filled: NDArray[np.bool_] = record_field("report")
+    yield_sites: NDArray[np.int64] | None = record_field("state", units="site", default=None, kw_only=True)
+    yield_rho: NDArray[np.float64] | None = record_field("state", default=None, kw_only=True)
+    move_source: NDArray[np.uint8] | None = record_field("report", default=None, kw_only=True)
+    yield_reversed_alleles: int = record_field("report", default=0, kw_only=True)
 
-    panel: ComponentPanel | None = record_field("state", dtype="ComponentPanel | None", stored=False, default=None)
+    panel: ComponentPanel | None = record_field("state", stored=False, default=None)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -84,26 +76,26 @@ class SiteMiss:
     and optional materialized override likelihoods float64[N, C, 3] for those sites. Every unlisted site keeps its raw
     law (m = 0, no override)."""
 
-    sites: NDArray[np.int64] = record_field("state", axes=("M",), units="site", dtype="int64")
-    rates: NDArray[np.float64] = record_field("state", axes=("M",), units="probability", dtype="float64")
-    homozygote_factor: float = record_field("state", axes=(), units="1", dtype="float64", default=0.0)
-    class_sites: NDArray[np.int64] | None = record_field(
-        "state", axes=("C",), units="site", dtype="int64", default=None, kw_only=True
-    )
-    class_weights: NDArray[np.float64] | None = record_field(
-        "state", axes=("C", "W"), units="probability", dtype="float64", default=None, kw_only=True
-    )
-    conversion_grid: NDArray[np.float64] | None = record_field(
-        "state", axes=("Gc",), units="probability", dtype="float64", default=None, kw_only=True
-    )
-    misfit_grid: NDArray[np.float64] | None = record_field(
-        "state", axes=("Gm",), units="probability", dtype="float64", default=None, kw_only=True
-    )
+    sites: NDArray[np.int64] = record_field("state", units="site")
+    rates: NDArray[np.float64] = record_field("state", units="probability")
+    homozygote_factor: float = record_field("state", default=0.0)
+    class_sites: NDArray[np.int64] | None = record_field("state", units="site", default=None, kw_only=True)
+    class_weights: NDArray[np.float64] | None = record_field("state", units="probability", default=None, kw_only=True)
+    conversion_grid: NDArray[np.float64] | None = record_field("state", units="probability", default=None, kw_only=True)
+    misfit_grid: NDArray[np.float64] | None = record_field("state", units="probability", default=None, kw_only=True)
     override_sites: NDArray[np.int64] | None = record_field(
-        "state", axes=("C",), units="site", dtype="int64", stored=False, default=None, kw_only=True
+        "state",
+        units="site",
+        stored=False,
+        default=None,
+        kw_only=True,
     )
     override_gl: NDArray[np.float64] | None = record_field(
-        "evidence", axes=("N", "C", "3"), units="probability", dtype="float64", stored=False, default=None, kw_only=True
+        "evidence",
+        units="probability",
+        stored=False,
+        default=None,
+        kw_only=True,
     )
 
     def __post_init__(self) -> None:
@@ -111,16 +103,27 @@ class SiteMiss:
 
     def dense(self, n_sites: int) -> np.ndarray | None:
         """float64[n_sites] signed rates on the evidence axis, or None when every rate is 0."""
+        n = int(n_sites)
+        if n < 0:
+            raise InvariantError(f"n_sites must be nonnegative, got {n}")
         if not len(self.sites):
             return None
-        out = np.zeros(int(n_sites), dtype=np.float64)
-        out[np.asarray(self.sites, dtype=np.int64)] = self.rates
+        sites = np.asarray(self.sites, dtype=np.int64)
+        rates = np.asarray(self.rates, dtype=np.float64)
+        if sites.ndim != 1 or rates.ndim != 1 or len(sites) != len(rates):
+            raise InvariantError(f"SiteMiss sites {sites.shape} and rates {rates.shape} must be matching 1D arrays")
+        if np.any(sites < 0) or np.any(sites >= n):
+            raise InvariantError(f"SiteMiss site indices out of range [0, {n})")
+        if len(sites) > 1 and len(np.unique(sites)) != len(sites):
+            raise InvariantError("SiteMiss site indices must be unique")
+        out = np.zeros(n, dtype=np.float64)
+        out[sites] = rates
         return out
 
     @property
     def has_classes(self) -> bool:
         """Whether this contig has any gated non-loss (conversion or misfit) site classes."""
-        return self.class_sites is not None and len(self.class_sites) > 0
+        return self.class_sites is not None and self.class_weights is not None and len(self.class_sites) > 0
 
     @property
     def has_overrides(self) -> bool:
@@ -133,41 +136,27 @@ class FounderRefit:
     """One contig refit; no changes to the immutable painting or pedigree inputs."""
 
     schema: int = schema_field(7)
-    contig: str = record_field("obs", axes=(), units="1", dtype="str")
-    sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
-    components: tuple[ComponentRefit, ...] = record_field("call", axes=("C",), units="1", dtype="ComponentRefit")
-    excluded_samples: tuple[str, ...] = record_field("state", axes=(), units="1", dtype="str")
+    contig: str = record_field("obs")
+    sample_ids: tuple[str, ...] = record_field("obs")
+    components: tuple[ComponentRefit, ...] = record_field("call")
+    excluded_samples: tuple[str, ...] = record_field("state")
     # 4.21 acceptance rule (ADVICE2 sections 12 and 15.1), per carrier class (science.refit.parameters.CARRIER_CLASS_EDGES:
     # one carrier, 2, 3-4, 5-8, 9-16, 17-32, 33+): start-state called cells and those with a positive gain, the pooled
     # class's discordance coefficient (a working coefficient, not a probability of error) and penalty (+inf / NaN where
     # nothing can depart), whether the coefficient sits at a bound, changed and filled cells; and the residual
     # certificate: sites cut off by the coordinate-sweep guard, single-row moves still eligible and supported after the
     # sweeps, moves refused by support alone (the discarded repairs) and moves eligible after the fills.
-    class_cells: np.ndarray | None = record_field(
-        "report", axes=("7",), units="1", dtype="int64", default=None, kw_only=True
-    )
-    class_positive: np.ndarray | None = record_field(
-        "report", axes=("7",), units="1", dtype="int64", default=None, kw_only=True
-    )
-    class_discordance: np.ndarray | None = record_field(
-        "report", axes=("7",), units="1", dtype="float64", default=None, kw_only=True
-    )
-    class_penalty: np.ndarray | None = record_field(
-        "report", axes=("7",), units="nats", dtype="float64", default=None, kw_only=True
-    )
-    class_bound: np.ndarray | None = record_field(
-        "report", axes=("7",), units="1", dtype="bool", default=None, kw_only=True
-    )
-    class_changed: np.ndarray | None = record_field(
-        "report", axes=("7",), units="1", dtype="int64", default=None, kw_only=True
-    )
-    class_filled: np.ndarray | None = record_field(
-        "report", axes=("7",), units="1", dtype="int64", default=None, kw_only=True
-    )
-    guard_sites: int = record_field("report", axes=(), units="1", dtype="int64", default=0, kw_only=True)
-    eligible_remaining: int = record_field("report", axes=(), units="1", dtype="int64", default=0, kw_only=True)
-    refused_by_support: int = record_field("report", axes=(), units="1", dtype="int64", default=0, kw_only=True)
-    eligible_after_fills: int = record_field("report", axes=(), units="1", dtype="int64", default=0, kw_only=True)
+    class_cells: np.ndarray | None = record_field("report", default=None, kw_only=True)
+    class_positive: np.ndarray | None = record_field("report", default=None, kw_only=True)
+    class_discordance: np.ndarray | None = record_field("report", default=None, kw_only=True)
+    class_penalty: np.ndarray | None = record_field("report", units="nats", default=None, kw_only=True)
+    class_bound: np.ndarray | None = record_field("report", default=None, kw_only=True)
+    class_changed: np.ndarray | None = record_field("report", default=None, kw_only=True)
+    class_filled: np.ndarray | None = record_field("report", default=None, kw_only=True)
+    guard_sites: int = record_field("report", default=0, kw_only=True)
+    eligible_remaining: int = record_field("report", default=0, kw_only=True)
+    refused_by_support: int = record_field("report", default=0, kw_only=True)
+    eligible_after_fills: int = record_field("report", default=0, kw_only=True)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)

@@ -24,7 +24,6 @@ from haplotype_reconstruction.store.protocol import ContigPayload, payload_ident
 
 from . import vcf_alleles
 
-_BASES = frozenset("ACGTacgt")
 _WINDOWS_PER_WORKER = 4
 _MINIMUM_WINDOW_BP = 100_000
 _INITIAL_CHUNK_SITES = 256
@@ -71,7 +70,7 @@ def inspect(path: str | Path) -> VcfHeader:
             sample_ids=tuple(reader.samples),
             contigs=tuple(reader.seqnames),
             lengths=lengths,
-            has_allele_depths="##FORMAT=<ID=AD," in reader.raw_header,
+            has_allele_depths=any(line.startswith("##FORMAT=<ID=AD,") for line in lines),
         )
     finally:
         reader.close()
@@ -116,13 +115,20 @@ def _decode_window(
                 not_snp += 1
                 continue
             ad = record.format("AD")
-            if ad is None or (ad.shape[1] in (1, 2) and ad.size and ad[0, 0] < 0 and np.all(ad < 0)):
+            if ad is None or (
+                ad.ndim == 2
+                and ad.dtype.kind in "iu"
+                and ad.shape[1] in (1, 2)
+                and ad.size
+                and ad[0, 0] < 0
+                and np.all(ad < 0)
+            ):
                 # The VCF spellings . and .,. decode to one or two all-missing sentinel columns.
                 ad = None
-            elif ad.shape != (n_samples, 2):
+            elif ad.ndim != 2 or ad.dtype.kind not in "iu" or ad.shape != (n_samples, 2):
                 raise InputError(
                     f"{path}: {contig}:{position}: AD must hold REF and ALT depths "
-                    f"for every sample (found shape {ad.shape})"
+                    f"for every sample (found dtype {ad.dtype}, shape {ad.shape})"
                 )
             if buf is None or filled == chunk_cap:
                 if buf is not None:
@@ -217,6 +223,8 @@ def _read(
     canonical_ids: tuple[str, ...] | None = None,
 ) -> ContigReads | tuple[ContigReads, ContigPayload]:
     """Decode admitted SNPs directly into one final sample-major buffer, optionally in canonical sample order."""
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise InputError(f"{path}: VCF reader workers must be a positive integer, got {workers!r}")
     header = inspect(path)
     if contig not in header.contigs:
         raise InputError(f"{path}: contig {contig!r} is not in the header")
@@ -232,8 +240,11 @@ def _read(
         (str(path), contig, start, stop, None if samples is None else sample_ids, with_payload)
         for start, stop in _windows(header.lengths.get(contig), workers)
     ]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda task: _decode_window(*task), tasks))
+    if len(tasks) == 1:
+        results = [_decode_window(*tasks[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda task: _decode_window(*task), tasks))
     positions = np.concatenate([result[0] for result in results]) if len(results) > 1 else results[0][0]
     total_sites = len(positions)
     out_sample_ids = sample_ids if canonical_ids is None else canonical_ids
@@ -288,19 +299,6 @@ def _read(
     return reads, payload
 
 
-def read_contig(
-    path: str | Path, contig: str, workers: int = 1, *, samples: Sequence[str] | None = None
-) -> ContigReads:
-    """Return int32[N,L,2] depths after the exact EC01 admission policy.
-
-    One pass per window: admit, decode, drop duplicates.
-
-    workers bounds independent physical windows, gathered in position order.
-    Malformed AD raises InputError even at duplicate positions; inputs are unchanged.
-    """
-    return cast(ContigReads, _read(path, contig, workers, samples, with_payload=False))
-
-
 def read_with_payload(
     path: str | Path, contig: str, workers: int = 1, *, samples: Sequence[str] | None = None
 ) -> tuple[ContigReads, ContigPayload]:
@@ -322,6 +320,8 @@ class VcfSource:
     kind = "vcf"
 
     def __init__(self, path: str | Path, contigs: Sequence[str], *, workers: int = 1) -> None:
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            raise InputError(f"{path}: VCF reader workers must be a positive integer, got {workers!r}")
         self.path = Path(path)
         self._contigs = tuple(contigs)
         self.workers = workers
@@ -342,6 +342,8 @@ class VcfSource:
         reader = VCF(str(self.path))
         try:
             empty = [contig for contig in self._contigs if next(iter(reader(contig)), None) is None]
+        except (AssertionError, OSError, RuntimeError) as error:
+            raise InputError(f"{self.path}: indexed VCF/BCF required ({error})") from error
         finally:
             reader.close()
         if empty:
@@ -410,15 +412,15 @@ class VcfSource:
     def site_alleles(self, contig: str, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, int | None]:
         """Return REF/ALT and header length at requested positions; missing sites raise InputError."""
         payload = self.read_with_payload(contig)[1]
-        return vcf_alleles.site_alleles(payload, positions, expected_identity=payload_identity(payload))
+        return vcf_alleles._site_alleles(payload, positions)
 
     def allele_totals(self, contig: str, positions: np.ndarray, samples: Sequence[str]) -> tuple[np.ndarray, ...]:
         """Return AD totals, or unphased GT totals only at unusable AD records (OU01)."""
         payload = self.read_with_payload(contig)[1]
-        return vcf_alleles.allele_totals(payload, positions, samples, expected_identity=payload_identity(payload))
+        return vcf_alleles._allele_totals(payload, positions, samples)
 
 
-__all__ = ["VcfHeader", "VcfSource", "inspect", "read_contig", "read_with_payload"]
+__all__ = ["VcfHeader", "VcfSource", "VerifiedVcfView", "inspect", "read_with_payload"]
 
 
 @dataclass(frozen=True)
@@ -435,10 +437,10 @@ class VerifiedVcfView:
         """Return alleles from this verified payload; a different contig is an input error."""
         if contig != self.payload.contig:
             raise InputError(f"{contig}: verified payload belongs to {self.payload.contig}")
-        return vcf_alleles.site_alleles(self.payload, positions, expected_identity=self.expected_identity)
+        return vcf_alleles._site_alleles(self.payload, positions)
 
     def allele_totals(self, contig: str, positions: np.ndarray, samples: Sequence[str]) -> tuple[np.ndarray, ...]:
         """Return source totals using the same fresh payload as site_alleles."""
         if contig != self.payload.contig:
             raise InputError(f"{contig}: verified payload belongs to {self.payload.contig}")
-        return vcf_alleles.allele_totals(self.payload, positions, samples, expected_identity=self.expected_identity)
+        return vcf_alleles._allele_totals(self.payload, positions, samples)

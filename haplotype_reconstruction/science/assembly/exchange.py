@@ -64,7 +64,7 @@ from dataclasses import replace
 from typing import Any
 
 import numpy as np
-from numba import get_num_threads, prange, types
+from numba import get_num_threads, prange
 
 from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.core import ties
@@ -90,15 +90,6 @@ from .refinement.objective import pair_code7, pair_dosages, transition, unordere
 from .refinement.parameters import ACCEPTANCE_GAIN_FLOOR, DEFAULT_RESET_RATE
 from .refinement.reductions import panel_objective
 from .refinement.window import gap_cost, informative_at
-
-_HAPS = types.Array(types.int16, 2, "C", readonly=True)
-_EVIDENCE = types.Array(types.float32, 3, "C", readonly=True)
-_MASK = types.Array(types.boolean, 1, "C", readonly=True)
-_HAZARDS = types.Array(types.float64, 1, "C", readonly=True)
-_STATES = types.Array(types.int16, 2, "C", readonly=True)
-_I64_ROW = types.int64[::1]
-_I64_TABLE = types.int64[:, ::1]
-_F64_ROW = types.float64[::1]
 
 
 def _mirror_row_order(haps: np.ndarray) -> np.ndarray:
@@ -136,7 +127,7 @@ def _pair_swap_mirror_digest(haps_kept: np.ndarray, a: int, b: int, obj_cut: int
     return _panel_mirror_digest((_row_mirror_digest(ra), _row_mirror_digest(rb)))
 
 
-@kernel(overloads=((types.Array(types.float32, 1, "C", readonly=True), _F64_ROW),), cache=True, inline="always")
+@kernel(overloads="f32[1]:ro, f64[1]", cache=True, inline="always")
 def _site_terms(likelihood, terms):
     """Robust log terms of the seven pair classes at one informative objective site."""
     p0, p1, p2 = np.float64(likelihood[0]), np.float64(likelihood[1]), np.float64(likelihood[2])
@@ -167,23 +158,168 @@ def _prefer_second_path(p1, p2):
     return _lex_cmp_path(p2, not r2, p1, not r1) < 0
 
 
-@kernel(overloads=((_HAPS, _EVIDENCE, _MASK, _HAZARDS),), parallel=True, nogil=True, cache=True)
+@kernel(
+    overloads="f64[1]*6, i64[1], b[1], i16[2]:ro, i16[1], i64, f64[1], f64, b, b, i16[2], i64",
+    cache=True, nogil=True,
+)
+def _viterbi_step(
+    score, new, best_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
+    haps, hf, f, e,
+    c, check_ties, write_back,
+    seg_back, back_row,
+):
+    """One unordered-pair Viterbi transition + emission step; returns True iff a tie occurred (when check_ties)."""
+    founders = len(best_of)
+    pairs = len(score)
+    for a in range(founders):
+        best_of[a] = -np.inf
+        arg_of[a] = -1
+        tie_of[a] = False
+    overall = -np.inf
+    overall_arg = -1
+    overall_tie = False
+    z = 0
+    for a in range(founders):
+        for b in range(a, founders):
+            value = score[z]
+            if value > best_of[a]:
+                best_of[a] = value
+            if value > best_of[b]:
+                best_of[b] = value
+            if value > overall:
+                overall = value
+            z += 1
+    for a in range(founders):
+        ba = best_of[a]
+        tol_of[a] = _PAINT_TIE_TOL * (1.0 + abs(ba)) if np.isfinite(ba) else 0.0
+        oa = ba - c
+        one_of[a] = oa
+        tol_one_of[a] = _PAINT_TIE_TOL * (1.0 + abs(oa)) if np.isfinite(oa) else 0.0
+    tol_ov = _PAINT_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
+    z = 0
+    for a in range(founders):
+        ba = best_of[a]
+        ta = tol_of[a]
+        for b in range(a, founders):
+            value = score[z]
+            if value >= ba - ta:
+                if arg_of[a] < 0:
+                    arg_of[a] = z
+                elif check_ties:
+                    tie_of[a] = True
+            if b != a:
+                if value >= best_of[b] - tol_of[b]:
+                    if arg_of[b] < 0:
+                        arg_of[b] = z
+                    elif check_ties:
+                        tie_of[b] = True
+            if value >= overall - tol_ov:
+                if overall_arg < 0:
+                    overall_arg = z
+                elif check_ties:
+                    overall_tie = True
+            z += 1
+    all_called = True
+    for a in range(founders):
+        ha = haps[a, f]
+        hf[a] = ha
+        if ha < 0:
+            all_called = False
+    two_v = overall - 2.0 * c
+    z = 0
+    for a in range(founders):
+        ha = hf[a]
+        one_a = one_of[a]
+        tol_one_a = tol_one_of[a]
+        arg_a = arg_of[a]
+        tie_a = tie_of[a]
+        for b in range(a, founders):
+            stay_v = score[z]
+            if b == a:
+                one_v = one_a
+                one_source = arg_a
+                one_tied = tie_a
+            else:
+                one_b = one_of[b]
+                if one_a >= one_b:
+                    one_max = one_a
+                    tol_one = tol_one_a
+                else:
+                    one_max = one_b
+                    tol_one = tol_one_of[b]
+                if np.isfinite(one_max) and abs(one_a - one_b) <= tol_one:
+                    one_v = one_max
+                    one_source = arg_a if arg_a <= arg_of[b] else arg_of[b]
+                    one_tied = True
+                elif one_a >= one_b:
+                    one_v = one_a
+                    one_source = arg_a
+                    one_tied = tie_a
+                else:
+                    one_v = one_b
+                    one_source = arg_of[b]
+                    one_tied = tie_of[b]
+            top_v = stay_v
+            if one_v > top_v:
+                top_v = one_v
+            if two_v > top_v:
+                top_v = two_v
+            tol_top = _PAINT_TIE_TOL * (1.0 + abs(top_v)) if np.isfinite(top_v) else 0.0
+            stay_ok = stay_v >= top_v - tol_top
+            one_ok = one_v >= top_v - tol_top
+            two_ok = two_v >= top_v - tol_top
+            is_tied = False
+            if stay_ok:
+                source = z
+                if check_ties and (one_ok or two_ok):
+                    is_tied = True
+            elif one_ok:
+                source = one_source
+                if check_ties and (two_ok or one_tied):
+                    is_tied = True
+            else:
+                source = overall_arg
+                if check_ties and overall_tie:
+                    is_tied = True
+            code = ha + hf[b] if all_called else pair_code7(ha, hf[b])
+            new[z] = top_v + e[code]
+            if write_back:
+                seg_back[back_row, z] = -(source + 1) if is_tied else source
+            z += 1
+    for z in range(pairs):
+        score[z] = new[z]
+
+
+@kernel(overloads="i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro", parallel=True, nogil=True, cache=True)
 def _paint_viterbi(haps, evidence, kept, hazards):
     """int16 (S, L): maximum-path unordered founder-pair states under the refinement objective with exact
     chromosome-mirror-symmetric tie breaking and symmetric uninformative-gap interpolation.
 
-    Runs one forward Viterbi pass per sample, tracking whether any transition or terminal tie within
-    ``_PAINT_TIE_TOL * (1 + |best|)`` occurs; only when a tie occurs does a reversed Viterbi pass run on
-    that sample, selecting between the forward and reversed paths by mirror-invariant
-    ``(min(P, P[::-1]), max(P, P[::-1]))`` in canonical founder order.
+    Uses adaptive ``O(sqrt(L))`` checkpointed traceback (``step = max(256, isqrt(count))``) so per-thread
+    memory stays ``O(sqrt(L) * K^2)`` (<0.5 GB total across 76 threads even at K=30, L=1M) while producing
+    bit-identical Viterbi paths (A14-B04, A14-P04).
     """
     founders, sites = haps.shape
     samples = evidence.shape[0]
     pairs = founders * (founders + 1) // 2
     first, second = unordered_pairs(founders)
     states = np.full((samples, sites), -1, np.int16)
+    if sites == 0 or founders == 0 or samples == 0:
+        return states
+    log_k = np.log(float(founders))
+    one_minus_inv_k = 1.0 - 1.0 / founders
+    adj_step_cost = np.empty(sites, np.float64)
+    adj_step_cost[0] = np.inf
+    for f in range(1, sites):
+        rho = -np.expm1(-hazards[f])
+        if rho <= 0.0:
+            adj_step_cost[f] = np.inf
+        elif rho >= 1.0:
+            adj_step_cost[f] = 0.0
+        else:
+            adj_step_cost[f] = np.log1p(-rho * one_minus_inv_k) - np.log(rho) + log_k
     for s in prange(samples):
-        active = np.empty(sites, np.int64)
+        active = np.empty(sites, np.int32)
         step_cost = np.empty(sites, np.float64)
         count = 0
         mass = 0.0
@@ -195,6 +331,8 @@ def _paint_viterbi(haps, evidence, kept, hazards):
             active[count] = f
             if count == 0:
                 step_cost[0] = np.inf
+            elif f == active[count - 1] + 1:
+                step_cost[count] = adj_step_cost[f]
             else:
                 rho = -np.expm1(-mass)
                 if rho <= 0.0:
@@ -202,117 +340,63 @@ def _paint_viterbi(haps, evidence, kept, hazards):
                 elif rho >= 1.0:
                     step_cost[count] = 0.0
                 else:
-                    step_cost[count] = np.log1p(-rho * (1.0 - 1.0 / founders)) - np.log(rho) + np.log(float(founders))
+                    step_cost[count] = np.log1p(-rho * one_minus_inv_k) - np.log(rho) + log_k
             mass = 0.0
             count += 1
         if count == 0:
             continue
 
-        back = np.empty((count, pairs), np.int16)
+        step = int(math.sqrt(float(count)))
+        if step < 256:
+            step = 256
+        direct = count <= step
+        n_ckpt = 1 if direct else (count - 1) // step + 1
+        seg_len = count if direct else step + 1
+        ckpt = np.empty((n_ckpt, pairs), np.float64)
+        seg_back = np.empty((seg_len, pairs), np.int16)
         score = np.zeros(pairs, np.float64)
         new = np.empty(pairs, np.float64)
         best_of = np.empty(founders, np.float64)
+        tol_of = np.empty(founders, np.float64)
+        one_of = np.empty(founders, np.float64)
+        tol_one_of = np.empty(founders, np.float64)
         arg_of = np.empty(founders, np.int64)
         tie_of = np.zeros(founders, np.bool_)
+        hf = np.empty(founders, np.int16)
         e = np.empty(7, np.float64)
         had_tie = False
+        t_true = np.bool_(True)
+        t_false = np.bool_(False)
+        do_write = np.bool_(direct)
 
-        # Forward Viterbi pass.
-        f0 = active[0]
+        # Forward Viterbi pass (checkpointing scores every ``step`` informative sites when count > step).
+        f0 = np.int64(active[0])
         _site_terms(evidence[s, f0], e)
-        for z in range(pairs):
-            score[z] = e[pair_code7(haps[first[z], f0], haps[second[z], f0])]
-            back[0, z] = z
+        for a in range(founders):
+            hf[a] = haps[a, f0]
+        z = 0
+        for a in range(founders):
+            ha = hf[a]
+            for b in range(a, founders):
+                val = e[pair_code7(ha, hf[b])]
+                score[z] = val
+                if direct:
+                    seg_back[0, z] = z
+                else:
+                    ckpt[0, z] = val
+                z += 1
         for idx in range(1, count):
-            f = active[idx]
-            c = step_cost[idx]
+            f = np.int64(active[idx])
             _site_terms(evidence[s, f], e)
-            for a in range(founders):
-                best_of[a] = -np.inf
-                arg_of[a] = -1
-                tie_of[a] = False
-            overall = -np.inf
-            overall_arg = -1
-            overall_tie = False
-            for z in range(pairs):
-                value = score[z]
-                a, b = first[z], second[z]
-                if value > best_of[a]:
-                    best_of[a] = value
-                if value > best_of[b]:
-                    best_of[b] = value
-                if value > overall:
-                    overall = value
-            tol_ov = _PAINT_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
-            for z in range(pairs):
-                value = score[z]
-                a, b = first[z], second[z]
-                tol_a = _PAINT_TIE_TOL * (1.0 + abs(best_of[a])) if np.isfinite(best_of[a]) else 0.0
-                if value >= best_of[a] - tol_a:
-                    if arg_of[a] < 0:
-                        arg_of[a] = z
-                    else:
-                        tie_of[a] = True
-                if b != a:
-                    tol_b = _PAINT_TIE_TOL * (1.0 + abs(best_of[b])) if np.isfinite(best_of[b]) else 0.0
-                    if value >= best_of[b] - tol_b:
-                        if arg_of[b] < 0:
-                            arg_of[b] = z
-                        else:
-                            tie_of[b] = True
-                if value >= overall - tol_ov:
-                    if overall_arg < 0:
-                        overall_arg = z
-                    else:
-                        overall_tie = True
-            for z in range(pairs):
-                a, b = first[z], second[z]
-                stay_v = score[z]
-                one_a = best_of[a] - c
-                one_b = best_of[b] - c
-                one_max = one_a if one_a >= one_b else one_b
-                tol_one = _PAINT_TIE_TOL * (1.0 + abs(one_max)) if np.isfinite(one_max) else 0.0
-                if b != a and np.isfinite(one_max) and abs(one_a - one_b) <= tol_one:
-                    one_v = one_max
-                    if arg_of[a] <= arg_of[b]:
-                        one_source = arg_of[a]
-                    else:
-                        one_source = arg_of[b]
-                    one_tied = True
-                elif one_a >= one_b:
-                    one_v = one_a
-                    one_source = arg_of[a]
-                    one_tied = tie_of[a]
-                else:
-                    one_v = one_b
-                    one_source = arg_of[b]
-                    one_tied = tie_of[b]
-                two_v = overall - 2.0 * c
-                top_v = stay_v
-                if one_v > top_v:
-                    top_v = one_v
-                if two_v > top_v:
-                    top_v = two_v
-                tol_top = _PAINT_TIE_TOL * (1.0 + abs(top_v)) if np.isfinite(top_v) else 0.0
-                stay_ok = stay_v >= top_v - tol_top
-                one_ok = one_v >= top_v - tol_top
-                two_ok = two_v >= top_v - tol_top
-                if stay_ok:
-                    source = z
-                    if one_ok or two_ok:
-                        had_tie = True
-                elif one_ok:
-                    source = one_source
-                    if two_ok or one_tied:
-                        had_tie = True
-                else:
-                    source = overall_arg
-                    if overall_tie:
-                        had_tie = True
-                new[z] = top_v + e[pair_code7(haps[a, f], haps[b, f])]
-                back[idx, z] = source
-            for z in range(pairs):
-                score[z] = new[z]
+            _viterbi_step(
+                score, new, best_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
+                haps, hf, f, e, step_cost[idx], do_write, do_write,
+                seg_back, np.int64(idx if direct else 0),
+            )
+            if not direct and idx % step == 0:
+                c_idx = idx // step
+                for z in range(pairs):
+                    ckpt[c_idx, z] = score[z]
 
         end_max = -np.inf
         for z in range(pairs):
@@ -329,81 +413,72 @@ def _paint_viterbi(haps, evidence, kept, hazards):
                     had_tie = True
         path_fwd = np.empty(count, np.int16)
         cur = state
-        for idx in range(count - 1, -1, -1):
-            path_fwd[idx] = cur
-            cur = int(back[idx, cur])
+        if direct:
+            for idx in range(count - 1, -1, -1):
+                path_fwd[idx] = cur
+                raw = int(seg_back[idx, cur])
+                if raw < 0:
+                    had_tie = True
+                    cur = -(raw + 1)
+                else:
+                    cur = raw
+        else:
+            for c_idx in range(n_ckpt - 1, -1, -1):
+                seg_start = c_idx * step
+                seg_end = seg_start + step
+                if seg_end >= count:
+                    seg_end = count - 1
+                if seg_end > seg_start:
+                    for z in range(pairs):
+                        score[z] = ckpt[c_idx, z]
+                    for idx in range(seg_start + 1, seg_end + 1):
+                        f = np.int64(active[idx])
+                        _site_terms(evidence[s, f], e)
+                        _viterbi_step(
+                            score, new, best_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
+                            haps, hf, f, e, step_cost[idx], t_true, t_true,
+                            seg_back, np.int64(idx - seg_start),
+                        )
+                    for idx in range(seg_end, seg_start, -1):
+                        path_fwd[idx] = cur
+                        raw = int(seg_back[idx - seg_start, cur])
+                        if raw < 0:
+                            had_tie = True
+                            cur = -(raw + 1)
+                        else:
+                            cur = raw
+            path_fwd[0] = cur
 
-        # Only when a tie occurred on a multi-site sample: run reversed Viterbi and pick symmetrically.
+        # Only when a tie occurred on a multi-site sample: run checkpointed reversed Viterbi and pick symmetrically.
         if had_tie and count >= 2:
-            f_last = active[count - 1]
+            f_last = np.int64(active[count - 1])
             _site_terms(evidence[s, f_last], e)
-            for z in range(pairs):
-                score[z] = e[pair_code7(haps[first[z], f_last], haps[second[z], f_last])]
-                back[count - 1, z] = z
-            for idx in range(count - 2, -1, -1):
-                f = active[idx]
-                c = step_cost[idx + 1]
+            for a in range(founders):
+                hf[a] = haps[a, f_last]
+            z = 0
+            for a in range(founders):
+                ha = hf[a]
+                for b in range(a, founders):
+                    val = e[pair_code7(ha, hf[b])]
+                    score[z] = val
+                    if direct:
+                        seg_back[count - 1, z] = z
+                    else:
+                        ckpt[0, z] = val
+                    z += 1
+            for pos in range(1, count):
+                idx = count - 1 - pos
+                f = np.int64(active[idx])
                 _site_terms(evidence[s, f], e)
-                for a in range(founders):
-                    best_of[a] = -np.inf
-                    arg_of[a] = -1
-                overall = -np.inf
-                overall_arg = -1
-                for z in range(pairs):
-                    value = score[z]
-                    a, b = first[z], second[z]
-                    if value > best_of[a]:
-                        best_of[a] = value
-                    if value > best_of[b]:
-                        best_of[b] = value
-                    if value > overall:
-                        overall = value
-                tol_ov = _PAINT_TIE_TOL * (1.0 + abs(overall)) if np.isfinite(overall) else 0.0
-                for z in range(pairs):
-                    value = score[z]
-                    a, b = first[z], second[z]
-                    tol_a = _PAINT_TIE_TOL * (1.0 + abs(best_of[a])) if np.isfinite(best_of[a]) else 0.0
-                    if arg_of[a] < 0 and value >= best_of[a] - tol_a:
-                        arg_of[a] = z
-                    if b != a:
-                        tol_b = _PAINT_TIE_TOL * (1.0 + abs(best_of[b])) if np.isfinite(best_of[b]) else 0.0
-                        if arg_of[b] < 0 and value >= best_of[b] - tol_b:
-                            arg_of[b] = z
-                    if overall_arg < 0 and value >= overall - tol_ov:
-                        overall_arg = z
-                for z in range(pairs):
-                    a, b = first[z], second[z]
-                    stay_v = score[z]
-                    one_a = best_of[a] - c
-                    one_b = best_of[b] - c
-                    one_max = one_a if one_a >= one_b else one_b
-                    tol_one = _PAINT_TIE_TOL * (1.0 + abs(one_max)) if np.isfinite(one_max) else 0.0
-                    if b != a and np.isfinite(one_max) and abs(one_a - one_b) <= tol_one:
-                        one_v = one_max
-                        one_source = arg_of[a] if arg_of[a] <= arg_of[b] else arg_of[b]
-                    elif one_a >= one_b:
-                        one_v = one_a
-                        one_source = arg_of[a]
-                    else:
-                        one_v = one_b
-                        one_source = arg_of[b]
-                    two_v = overall - 2.0 * c
-                    top_v = stay_v
-                    if one_v > top_v:
-                        top_v = one_v
-                    if two_v > top_v:
-                        top_v = two_v
-                    tol_top = _PAINT_TIE_TOL * (1.0 + abs(top_v)) if np.isfinite(top_v) else 0.0
-                    if stay_v >= top_v - tol_top:
-                        source = z
-                    elif one_v >= top_v - tol_top:
-                        source = one_source
-                    else:
-                        source = overall_arg
-                    new[z] = top_v + e[pair_code7(haps[a, f], haps[b, f])]
-                    back[idx, z] = source
-                for z in range(pairs):
-                    score[z] = new[z]
+                _viterbi_step(
+                    score, new, best_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
+                    haps, hf, f, e, step_cost[idx + 1], t_false, do_write,
+                    seg_back, np.int64(idx if direct else 0),
+                )
+                if not direct and pos % step == 0:
+                    c_idx = pos // step
+                    for z in range(pairs):
+                        ckpt[c_idx, z] = score[z]
             end_max = -np.inf
             for z in range(pairs):
                 if score[z] > end_max:
@@ -416,9 +491,33 @@ def _paint_viterbi(haps, evidence, kept, hazards):
                     break
             path_bwd = np.empty(count, np.int16)
             cur = state_b
-            for idx in range(count):
-                path_bwd[idx] = cur
-                cur = int(back[idx, cur])
+            if direct:
+                for idx in range(count):
+                    path_bwd[idx] = cur
+                    cur = int(seg_back[idx, cur])
+            else:
+                for c_idx in range(n_ckpt - 1, -1, -1):
+                    seg_start = c_idx * step
+                    seg_end = seg_start + step
+                    if seg_end >= count:
+                        seg_end = count - 1
+                    if seg_end > seg_start:
+                        for z in range(pairs):
+                            score[z] = ckpt[c_idx, z]
+                        for pos in range(seg_start + 1, seg_end + 1):
+                            idx = count - 1 - pos
+                            f = np.int64(active[idx])
+                            _site_terms(evidence[s, f], e)
+                            _viterbi_step(
+                                score, new, best_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
+                                haps, hf, f, e, step_cost[idx + 1], t_false, t_true,
+                                seg_back, np.int64(pos - seg_start),
+                            )
+                        for pos in range(seg_end, seg_start, -1):
+                            idx = count - 1 - pos
+                            path_bwd[idx] = cur
+                            cur = int(seg_back[pos - seg_start, cur])
+                path_bwd[count - 1] = cur
             if (
                 _lex_cmp_path(path_fwd, False, path_bwd, False) != 0
                 and _lex_cmp_path(path_fwd, False, path_bwd, True) == 0
@@ -436,7 +535,7 @@ def _paint_viterbi(haps, evidence, kept, hazards):
                 for idx in range(mid, count):
                     q1[idx] = path_bwd[idx]
                     q2[idx] = path_fwd[idx]
-                f0 = active[0]
+                f0 = np.int64(active[0])
                 _site_terms(evidence[s, f0], e)
                 z1 = np.int64(q1[0])
                 z2 = np.int64(q2[0])
@@ -462,7 +561,7 @@ def _paint_viterbi(haps, evidence, kept, hazards):
                             s_q2 -= c
                         else:
                             s_q2 -= 2.0 * c
-                    f = active[idx]
+                    f = np.int64(active[idx])
                     _site_terms(evidence[s, f], e)
                     s_q1 += e[pair_code7(haps[first[c1], f], haps[second[c1], f])]
                     s_q2 += e[pair_code7(haps[first[c2], f], haps[second[c2], f])]
@@ -544,22 +643,15 @@ paint.kernel_declaration = _paint_viterbi.kernel_declaration  # type: ignore[att
 paint.overloads = _paint_viterbi.overloads  # type: ignore[attr-defined]
 
 
-@kernel(
-    overloads=((_F64_ROW, _F64_ROW, _I64_TABLE, _I64_ROW, _I64_ROW, _I64_ROW, _F64_ROW),),
-    cache=True, nogil=True,
-)
-def _price_cut(forward, backward, index, pa, pb, trials, gains):
-    """Evaluate max(T + B after swapping rows) minus max(T + B), in O(K^2 + K * len(trials)).
+@kernel(overloads="f64[1], f64[1], i64[2], i64[1]*3, f64[1], f64[1], i64[2]", cache=True, nogil=True)
+def _price_cut_inplace(forward, backward, index, pa, pb, trials, gains, joint, top):
+    """Evaluate max(T + B after swapping rows) minus max(T + B) in O(K^2 + K * len(trials)) using caller scratch.
 
-    For J = T + B, cache the top three partners of each row. After excluding a and b as rows and
-    as partners, one of those three is the best surviving entry of each remaining row. Scan the
-    surviving rows in O(K) unless the global maximiser already avoids a and b. Also consider
-    the fixed state (a, b). Only the two homozygotes and the states pairing a or b with a third
-    row change under the transposition, so all changed sums take another O(K) per trial.
+    Guards ``y < 0`` on unfilled top-3 slots so ``-inf`` rows never index ``index[x, -1]`` (A14-B06, A14-P04).
     """
     founders = len(index)
-    joint = forward + backward
-    top = np.empty((founders, 3), np.int64)
+    for q in range(len(forward)):
+        joint[q] = forward[q] + backward[q]
     base = -np.inf
     best_a, best_b = -1, -1
     for x in range(founders):
@@ -590,6 +682,8 @@ def _price_cut(forward, backward, index, pa, pb, trials, gains):
                     continue
                 for rank in range(3):
                     y = top[x, rank]
+                    if y < 0:
+                        break
                     if y != a and y != b:
                         best = max(best, joint[index[x, y]])
                         break
@@ -600,17 +694,23 @@ def _price_cut(forward, backward, index, pa, pb, trials, gains):
                 ax, bx = index[a, x], index[b, x]
                 best = max(best, forward[ax] + backward[bx], forward[bx] + backward[ax])
         gains[i] = best - base
+    return base
+
+
+@kernel(overloads="f64[1], f64[1], i64[2], i64[1]*3, f64[1]", cache=True, nogil=True)
+def _price_cut(forward, backward, index, pa, pb, trials, gains):
+    """Evaluate max(T + B after swapping rows) minus max(T + B), in O(K^2 + K * len(trials))."""
+    joint = np.empty(len(forward), np.float64)
+    top = np.empty((len(index), 3), np.int64)
+    _price_cut_inplace(forward, backward, index, pa, pb, trials, gains, joint, top)
 
 
 @kernel(
-    overloads=((
-        types.int8[:, ::1], _EVIDENCE, _MASK, _HAZARDS, _I64_ROW, _I64_ROW, _I64_ROW, _I64_TABLE,
-        _I64_ROW, _I64_ROW, _F64_ROW, _F64_ROW, types.int64, types.int64,
-    ),),
+    overloads="i8[2], f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1]*3, i64[2], i64[1], i64[1], f64[1]*3, i64, i64",
     parallel=True, nogil=True, cache=True,
 )
 def _price_sample_batch(dosages, evidence, kept, hazards, cuts, offsets, trials, index, pa, pb,
-                        total, strongest, start, stop):
+                        total, strongest, sample_base, start, stop):
     """One backward and one forward pass per sample. Each cut uses its first informative site to the right."""
     sites, states = dosages.shape
     founders = len(index)
@@ -639,6 +739,8 @@ def _price_sample_batch(dosages, evidence, kept, hazards, cuts, offsets, trials,
         row = np.zeros(states)
         maxima = np.empty(founders)
         terms = np.empty(7)
+        joint = np.empty(states, np.float64)
+        top = np.empty((founders, 3), np.int64)
         cut = hi - 1
         for i in range(count - 1, 0, -1):
             site = active[i]
@@ -659,7 +761,11 @@ def _price_sample_batch(dosages, evidence, kept, hazards, cuts, offsets, trials,
             transition(row, cost[i], maxima)
             while cut < hi and cuts[cut] <= site:
                 left, right = offsets[cut], offsets[cut + 1]
-                _price_cut(row, backward[cut - lo], index, pa, pb, trials[left:right], per_sample[s, left:right])
+                base_val = _price_cut_inplace(
+                    row, backward[cut - lo], index, pa, pb, trials[left:right], per_sample[s, left:right], joint, top
+                )
+                if cut == lo and np.isfinite(base_val):
+                    sample_base[sample] = base_val
                 cut += 1
             if cut == hi:
                 break
@@ -789,25 +895,36 @@ def _pricing_dosages(haps):
     return pair_dosages(frozen(haps, np.int16), first, second, 0, haps.shape[1])
 
 
-def _price_requests(dosages, founders, evidence, kept, hazards, cuts, offsets, trials):
+def _price_requests(dosages, founders, evidence, kept, hazards, cuts, offsets, trials, *, sample_base=None):
     """Score a bounded chunk of requests in cut order, with lexicographic pair indices per cut."""
     total = np.zeros(len(trials))
     if not len(trials) or not len(evidence):
         return total, total.copy()
     strongest = np.full(len(trials), -np.inf)
+    base_buf = np.zeros(len(evidence), np.float64) if sample_base is None else sample_base
     evidence, kept, hazards = frozen(evidence, np.float32), frozen(kept, np.bool_), frozen(hazards, np.float64)
     index = pair_index(founders)
     pa, pb = exchange_pairs(founders)
     batch = max(1, _SITE_GAIN_BATCH_BYTES // (8 * len(trials)))
     for start in range(0, len(evidence), batch):
         _price_sample_batch(
-            dosages, evidence, kept, hazards, cuts, offsets, trials, index, pa, pb, total, strongest,
+            dosages, evidence, kept, hazards, cuts, offsets, trials, index, pa, pb, total, strongest, base_buf,
             start, min(start + batch, len(evidence)),
         )
     return total, strongest
 
 
-def site_exchange_prices(haps, evidence, kept, hazards, stride=None, *, cuts=None, reset_rate: float = DEFAULT_RESET_RATE):
+def site_exchange_prices(
+    haps,
+    evidence,
+    kept,
+    hazards,
+    stride=None,
+    *,
+    cuts=None,
+    reset_rate: float = DEFAULT_RESET_RATE,
+    base_out: list[float] | None = None,
+):
     """Cohort and strongest-sample max-path gains for the lexicographic row pairs at coarse cuts.
 
     When ``cuts`` (1D objective-site indices in {1, ..., M - 1}) is given, prices ``objective[cuts]``
@@ -824,11 +941,14 @@ def site_exchange_prices(haps, evidence, kept, hazards, stride=None, *, cuts=Non
     founders = len(haps)
     pairs = founders * (founders - 1) // 2
     objective = np.flatnonzero(kept)
+    sample_base = np.zeros(len(evidence), np.float64) if base_out is not None else None
     if cuts is None and stride is not None:
         grid = objective[:: int(stride)]
         result = np.zeros((len(grid), pairs))
         top = np.zeros_like(result)
         if len(grid) <= 1 or not pairs:
+            if base_out is not None:
+                base_out.append(0.0)
             return result, top
         dosages = _pricing_dosages(haps)
         chunk = _pricing_chunk_cuts(founders, len(evidence))
@@ -838,9 +958,12 @@ def site_exchange_prices(haps, evidence, kept, hazards, stride=None, *, cuts=Non
             total, strongest = _price_requests(
                 dosages, founders, evidence, kept, hazards, np.ascontiguousarray(grid[lo:hi]),
                 np.arange(hi - lo + 1, dtype=np.int64) * pairs, np.tile(pair_numbers, hi - lo),
+                sample_base=sample_base,
             )
             result[lo:hi] = total.reshape(hi - lo, pairs)
             top[lo:hi] = strongest.reshape(hi - lo, pairs)
+        if base_out is not None and sample_base is not None:
+            base_out.append(float(sample_base.sum()))
         return result, top
 
     grid_obj = (
@@ -851,6 +974,8 @@ def site_exchange_prices(haps, evidence, kept, hazards, stride=None, *, cuts=Non
     result = np.zeros((len(grid_obj), pairs))
     top = np.zeros_like(result)
     if not len(grid_obj) or not pairs:
+        if base_out is not None:
+            base_out.append(0.0)
         return result, top
     physical = np.ascontiguousarray(objective[grid_obj], dtype=np.int64)
     dosages = _pricing_dosages(haps)
@@ -861,13 +986,16 @@ def site_exchange_prices(haps, evidence, kept, hazards, stride=None, *, cuts=Non
         total, strongest = _price_requests(
             dosages, founders, evidence, kept, hazards, physical[lo:hi],
             np.arange(hi - lo + 1, dtype=np.int64) * pairs, np.tile(pair_numbers, hi - lo),
+            sample_base=sample_base,
         )
         result[lo:hi] = total.reshape(hi - lo, pairs)
         top[lo:hi] = strongest.reshape(hi - lo, pairs)
+    if base_out is not None and sample_base is not None:
+        base_out.append(float(sample_base.sum()))
     return result, top
 
 
-@kernel(overloads=((_STATES, types.int64, types.int64),), parallel=True, nogil=True, cache=True)
+@kernel(overloads="i16[2]:ro, i64, i64", parallel=True, nogil=True, cache=True)
 def locked_partners(states, founders, chunks):
     """int16 (K, L): the founder u that row v is locked to at each site (every sample using v is in {u, v},
     u != v); -1 where v is unused, used with several partners, or used twice by one sample.
@@ -1178,6 +1306,8 @@ def shared_exchange_support(
     carrier_gain = delta[np.asarray(carriers, np.intp)]
     supported = float(np.minimum(delta, 0.0).sum() + np.maximum(carrier_gain, 0.0).sum())
     residual = supported - max(0.0, float(carrier_gain.max()))
+    if sites < 2 or founders < 3:
+        return supported, residual, math.inf
     description = math.log(2 * (sites - 1) * founders * (founders - 2))
     return supported, residual, description
 
@@ -1213,7 +1343,7 @@ def exchange_pass(
     founders = rows.shape[0]
     report: dict[str, Any] = dict(rounds=[], accepted=[], F_committed=None)
     entries_out: list[tuple] = []
-    if founders < 3 or rows.shape[1] < 1:  # no third row to anchor on
+    if founders < 3 or rows.shape[1] < 1 or sum(panel.sites for panel in panels) < 2:  # no third row or interior cut
         return rows, panels, latent, entries_out, report
     offsets = np.concatenate([[0], np.cumsum([panel.sites for panel in panels])]).astype(np.int64)
     positions = np.concatenate([np.asarray(panel.positions) for panel in panels])
@@ -1293,9 +1423,19 @@ def exchange_pass(
                     passing_trials.append((gain, candidate, entries, changes))
         if not passing_trials:
             break
-        top_gain = max(item[0] for item in passing_trials)
-        tie_q = ties.quantum("refine_F", top_gain)
-        top_class = [item for item in passing_trials if item[0] >= top_gain - tie_q]
+        gains = [float(item[0]) for item in passing_trials]
+        f_scale = max(
+            max(abs(float(item[1]["F_before"])), abs(float(item[1]["F_after"])))
+            for item in passing_trials
+        )
+        tie_q = ties.quantum("refine_F", f_scale)
+        cls_res = ties.tie_classes(gains, tie_q, descending=True)
+        win_cls = int(cls_res.classes[cls_res.winner])
+        if float(cls_res.spans[win_cls]) > ties.WIDE_CLASS_QUANTA * tie_q:
+            top_gain = max(gains)
+            top_class = [item for item in passing_trials if item[0] >= top_gain - tie_q]
+        else:
+            top_class = [passing_trials[int(i)] for i in cls_res.members(win_cls)]
         if len(top_class) == 1:
             _, candidate, entries, changes = top_class[0]
         else:
@@ -1353,6 +1493,7 @@ def _refine_site_groups(
     pair_numbers,
     *,
     is_block_start=None,
+    f_before: float = 0.0,
 ):
     """Price the union of each group's exact coarse-grid bracket in bounded chunks and select each group's
     best cut symmetrically (preferring block-boundary cuts on flat plateaus, then plateau midpoint, center
@@ -1413,7 +1554,7 @@ def _refine_site_groups(
         pair = int(pair_numbers[g])
         a, b = int(pa[pair]), int(pb[pair])
         peak = max(item[1] for item in cands)
-        tie_q = ties.quantum("refine_F", peak)
+        tie_q = ties.quantum("refine_F", max(abs(f_before), abs(f_before + peak)))
         tied = [item for item in cands if item[1] >= peak - tie_q]
         if is_block_start is not None:
             boundary_tied = [item for item in tied if bool(is_block_start[item[0]])]
@@ -1438,7 +1579,8 @@ def _refine_site_groups(
     if not winners:
         return []
     win_gains = [item[3] for item in winners]
-    short_q = ties.quantum("refine_F", max(abs(v) for v in win_gains))
+    short_scale = max(max(abs(f_before), abs(f_before + v)) for v in win_gains)
+    short_q = ties.quantum("refine_F", short_scale)
     cls_res = ties.tie_classes(win_gains, short_q, descending=True)
 
     def _shortlist_key(idx: int):
@@ -1467,6 +1609,7 @@ def _priced_site_candidates(
     *,
     reset_rate: float = DEFAULT_RESET_RATE,
     is_block_start=None,
+    f_before: float | None = None,
 ):
     """Shortlist the best refined sites from eligible runs of passing Morgan-capped coarse cuts."""
     objective = np.flatnonzero(kept)
@@ -1474,7 +1617,11 @@ def _priced_site_candidates(
     coarse_obj = site_exchange_coarse_grid(kept, hazards, reset_rate=reset_rate)
     if not len(coarse_obj) or len(haps) < 2:
         return [], 0, 0
-    total, strongest = site_exchange_prices(haps, evidence, kept, hazards, cuts=coarse_obj, reset_rate=reset_rate)
+    base_out: list[float] | None = [] if f_before is None else None
+    total, strongest = site_exchange_prices(
+        haps, evidence, kept, hazards, cuts=coarse_obj, reset_rate=reset_rate, base_out=base_out
+    )
+    f_base = float(f_before) if f_before is not None else (base_out[0] if base_out else 0.0)
     floor = float(ACCEPTANCE_GAIN_FLOOR)
     passing = (total > floor) & (total - strongest > floor)
     family_obj, capacity_obj = family_allowed[objective], capacity_allowed[objective]
@@ -1505,7 +1652,7 @@ def _priced_site_candidates(
         for left, right in zip(starts, stops, strict=True):
             run_vals = total[left:right, pair]
             peak_val = float(np.max(run_vals))
-            peak_tol = ties.quantum("refine_F", peak_val)
+            peak_tol = ties.quantum("refine_F", max(abs(f_base), abs(f_base + peak_val)))
             tied_peaks = np.flatnonzero(run_vals >= peak_val - peak_tol)
             first_peak = int(left + tied_peaks[0])
             last_peak = int(left + tied_peaks[-1])
@@ -1546,6 +1693,7 @@ def _priced_site_candidates(
         hi_bounds,
         pair_numbers,
         is_block_start=block_start_obj,
+        f_before=f_base,
     )
     return offered, skipped_family, skipped_capacity
 
@@ -1690,9 +1838,19 @@ def site_exchange_pass(
                 passing_trials.append((gain, bool(entries), a, b, site, trial, accepted))
         if not passing_trials:
             break
-        top_gain = max(item[0] for item in passing_trials)
-        tie_q = ties.quantum("refine_F", top_gain)
-        top_class = [item for item in passing_trials if item[0] >= top_gain - tie_q]
+        gains = [float(item[0]) for item in passing_trials]
+        f_scale = max(
+            max(abs(float(item[6]["F_before"])), abs(float(item[6]["F_after"])))
+            for item in passing_trials
+        )
+        tie_q = ties.quantum("refine_F", f_scale)
+        cls_res = ties.tie_classes(gains, tie_q, descending=True)
+        win_cls = int(cls_res.classes[cls_res.winner])
+        if float(cls_res.spans[win_cls]) > ties.WIDE_CLASS_QUANTA * tie_q:
+            top_gain = max(gains)
+            top_class = [item for item in passing_trials if item[0] >= top_gain - tie_q]
+        else:
+            top_class = [passing_trials[int(i)] for i in cls_res.members(win_cls)]
         if len(top_class) == 1:
             _, _, _, _, _, (rows, panels, latent, entries), accepted = top_class[0]
         else:

@@ -31,7 +31,7 @@ def _read_map(path: MapPath, assigned_contig: str | None = None) -> dict[str, tu
     """
     rows: dict[str, tuple[list[int], list[float]]] = {}
     mode = None
-    with open(path, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8-sig") as handle:
         for line_number, line in enumerate(handle, 1):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -110,4 +110,7 @@ def load_genetic_maps(
                     )
             except (OSError, ValueError) as error:
                 raise InputError(f"{path}: {error}") from error
-    return GeneticMapSet(maps, default_rate_cm_per_mb)
+    try:
+        return GeneticMapSet(maps, default_rate_cm_per_mb)
+    except ValueError as error:
+        raise InputError(str(error)) from error

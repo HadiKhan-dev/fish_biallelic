@@ -206,11 +206,16 @@ def cached_payload_identity(file: CheckpointFile, source: Path, compute: Callabl
     cache_key = "input/payload-cache"
     if file.has(cache_key):
         cached = file.get(cache_key)
-        if cached.get("payload_schema") == _PAYLOAD_SCHEMA and cached["source"] == key:
+        if (
+            cached.get("payload_schema") == _PAYLOAD_SCHEMA
+            and cached["source"] == key
+            and cached.get("source_dev", status.st_dev) == status.st_dev
+        ):
             return bind_payload_identity(file, cached["identity"])
     identity = compute()
     after = source.stat()
-    if (status.st_size, status.st_mtime_ns, status.st_ino, status.st_ctime_ns) != (
+    if (status.st_dev, status.st_size, status.st_mtime_ns, status.st_ino, status.st_ctime_ns) != (
+        after.st_dev,
         after.st_size,
         after.st_mtime_ns,
         after.st_ino,
@@ -218,7 +223,7 @@ def cached_payload_identity(file: CheckpointFile, source: Path, compute: Callabl
     ):
         raise CheckpointMismatch(f"{source}: source changed while computing payload identity")
     bind_payload_identity(file, identity)
-    file.put(cache_key, dict(payload_schema=_PAYLOAD_SCHEMA, source=key, identity=identity))
+    file.put(cache_key, dict(payload_schema=_PAYLOAD_SCHEMA, source=key, source_dev=status.st_dev, identity=identity))
     return identity
 
 
@@ -314,6 +319,9 @@ def publish(file: CheckpointFile, key: str, identity: str, payload: Any) -> Reco
     so this protocol does not redundantly hash all scientific outputs.
     """
     envelope = dict(publication_schema=_PUBLICATION_SCHEMA, derivation=identity, payload=payload)
+    if getattr(file, "_group_commit_enabled", False):
+        with file.encode(envelope) as encoded:
+            return file._commit_published([(key, identity, encoded)])[0]
     with file.encode(envelope) as encoded, file._append_lock() as (fd, index):
         existing = index.records.get(key)
         if existing is not None:
@@ -356,27 +364,31 @@ def publish_many(file: CheckpointFile, records: Sequence[tuple[str, str, Any]]) 
             identity, payload = unique[key]
             envelope = dict(publication_schema=_PUBLICATION_SCHEMA, derivation=identity, payload=payload)
             encoded[key] = stack.enter_context(file.encode(envelope))
-        with file._append_lock() as (fd, index):
-            resolved: dict[str, RecordInfo] = {}
-            existing_checks: list[tuple[str, str, RecordInfo]] = []
-            to_append: list[tuple[str, Any]] = []
-            for key in order:
-                identity, _payload = unique[key]
-                existing = index.records.get(key)
-                if existing is not None:
-                    existing_checks.append((key, identity, existing))
-                else:
-                    to_append.append((key, encoded[key]))
-            if existing_checks:
-                with open(file.path, "rb") as handle:
-                    for key, identity, existing in existing_checks:
-                        saved = file._decode(handle, existing, 1, items=("publication_schema", "derivation"))
-                        _check(saved, identity, f"{file.label}:{key}")
-                        resolved[key] = existing
-            if to_append:
-                appended = file._append_many(fd, index, to_append, None, None)
-                for (key, _enc), info in zip(to_append, appended, strict=True):
-                    resolved[key] = info
+        if getattr(file, "_group_commit_enabled", False):
+            committed = file._commit_published([(key, unique[key][0], encoded[key]) for key in order])
+            resolved = dict(zip(order, committed, strict=True))
+        else:
+            with file._append_lock() as (fd, index):
+                resolved = {}
+                existing_checks: list[tuple[str, str, RecordInfo]] = []
+                to_append: list[tuple[str, Any]] = []
+                for key in order:
+                    identity, _payload = unique[key]
+                    existing = index.records.get(key)
+                    if existing is not None:
+                        existing_checks.append((key, identity, existing))
+                    else:
+                        to_append.append((key, encoded[key]))
+                if existing_checks:
+                    with open(file.path, "rb") as handle:
+                        for key, identity, existing in existing_checks:
+                            saved = file._decode(handle, existing, 1, items=("publication_schema", "derivation"))
+                            _check(saved, identity, f"{file.label}:{key}")
+                            resolved[key] = existing
+                if to_append:
+                    appended = file._append_many(fd, index, to_append, None, None)
+                    for (key, _enc), info in zip(to_append, appended, strict=True):
+                        resolved[key] = info
     return tuple(resolved[key] for key, _identity, _payload in entries)
 
 
@@ -509,17 +521,21 @@ def read_output(file: CheckpointFile, key: str, *, identity: Callable[[Any], str
 
 def is_complete(file: CheckpointFile, records: Mapping[str, str]) -> bool:
     """Check every declared record's identity; never read a completion marker as truth (many records: one index
-    snapshot and one handle, CheckpointFile.batch)."""
+    lookup and one open handle, without copying the full container index)."""
     if not records:
         return True
     _ensure_verified(file)
     if len(records) == 1:
         ((key, expected),) = records.items()
         return _envelope_matches(file, file, key, expected)
-    complete = True
-    with file.batch() as reader:
-        for key, expected in records.items():
-            complete = _envelope_matches(file, reader, key, expected) and complete
+    infos = file._lookup_many(records.keys())
+    present = [(key, expected, info) for key, expected in records.items() if (info := infos[key]) is not None]
+    complete = len(present) == len(records)
+    if present:
+        with open(file.path, "rb") as handle:
+            for key, expected, info in present:
+                envelope = file._decode(handle, info, 1, items=("publication_schema", "derivation"))
+                _check(envelope, expected, f"{file.label}:{key}")
     return complete
 
 
@@ -610,7 +626,7 @@ def claim(file: CheckpointFile, key: str, identity: str, *, blocking: bool = Tru
     unlinks ``lock`` only if the path still resolves to its own locked inode, so a live
     competitor's claim target is never unlinked. Lock files hold no completion state.
     """
-    if not blocking and is_complete(file, {key: identity}):
+    if is_complete(file, {key: identity}):
         yield False
         return
     path = Path(file.path)
@@ -623,14 +639,16 @@ def claim(file: CheckpointFile, key: str, identity: str, *, blocking: bool = Tru
         return
     handle, fd_stat = acquired
     completed = False
+    needed = True
     try:
         if hasattr(file, "_refresh_reads"):
             file._refresh_reads()
-        yield not is_complete(file, {key: identity})
+        needed = not is_complete(file, {key: identity})
+        yield needed
         completed = True
     finally:
         try:
-            if completed and is_complete(file, {key: identity}):
+            if completed and (not needed or is_complete(file, {key: identity})):
                 try:
                     path_stat = os.stat(lock)
                 except FileNotFoundError:

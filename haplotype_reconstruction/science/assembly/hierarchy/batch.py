@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.contracts.assembly import JoinInputs, JoinRecord, JoinSummaryView, JoinTask, ReleaseFamily
 from haplotype_reconstruction.contracts.panels import ComponentPanel, materialise
@@ -39,22 +39,7 @@ from ..count_rule.founder_gate import founder_gate
 from ..parameters import MAX_BRANCHES
 
 
-@kernel(
-    overloads=tuple(
-        (
-            types.Array(types.float32, 3, layout, readonly=r),
-            types.Array(types.int64, 1, "C", readonly=samples_frozen),
-            types.Array(types.int64, 1, "C", readonly=sites_frozen),
-        )
-        for layout in ("C", "A")
-        for r in (False, True)
-        for samples_frozen in (False, True)
-        for sites_frozen in (False, True)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f32[3]:?|f32[3]:A|f32[3]:A:ro, i64[1]:?, i64[1]:?", cache=True, parallel=True, nogil=True)
 def gather_evidence(scoring, samples, sites):
     """float32[S, L, 3] = scoring[samples][:, sites] (a pure copy spread over the samples)."""
     result = np.empty((len(samples), len(sites), 3), dtype=scoring.dtype)
@@ -224,7 +209,7 @@ def _search(
     join_parameters = settings.join
     count_parameters = settings.count_rule
 
-    def ordered_map(function, items, task_bytes=0):
+    def ordered_map(function, items):
         return budget.thread_map(function, items) if budget is not None else tuple(map(function, items))
 
     def run_linker_tasks(tasks, child_workspace):

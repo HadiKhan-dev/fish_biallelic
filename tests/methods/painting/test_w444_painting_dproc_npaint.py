@@ -211,23 +211,24 @@ def test_mass_objective_formula_concavity_and_mirror_symmetry():
         + (class_draws + alpha) * math.log1p(-w)
         + float(np.sum(bg_stays * np.log1p(-rho * (1.0 - w)) + class_stays * np.log1p(-rho * (1.0 - (1.0 - w) / n_classes))))
     )
-    val = fidelity.mass_objective(w, bg_draws, class_draws, bg_stays, class_stays, morgans, rate, n_classes, alpha)
+    val = fidelity._mass_objective_rho(w, bg_draws, class_draws, bg_stays, class_stays, rho, n_classes, alpha)
     # Direct sum vs ordered_sum over 25 edges (AGENTS.md §2.6: well above float64 ULP drift).
     assert_allclose(val, expected, rtol=1e-9, atol=1e-10)
 
     # Mirror symmetry under edge reversal (e -> E - 1 - e).
-    val_rev = fidelity.mass_objective(
-        w, bg_draws, class_draws, bg_stays[::-1], class_stays[::-1], morgans[::-1], rate, n_classes, alpha
+    rho_rev = transitions.reset_probabilities(morgans[::-1], rate)
+    val_rev = fidelity._mass_objective_rho(
+        w, bg_draws, class_draws, bg_stays[::-1], class_stays[::-1], rho_rev, n_classes, alpha
     )
     # Reversed edge order via ordered_sum vs forward order (AGENTS.md §2.6: well above float64 ULP drift).
     assert_allclose(val_rev, val, rtol=1e-9, atol=1e-10)
 
     # Strict concavity on (0, 1): midpoint strictly dominates average of endpoints.
     for w1, w2 in ((1e-5, 0.01), (0.01, 0.30), (0.10, 0.90)):
-        q1 = fidelity.mass_objective(w1, bg_draws, class_draws, bg_stays, class_stays, morgans, rate, n_classes, alpha)
-        q2 = fidelity.mass_objective(w2, bg_draws, class_draws, bg_stays, class_stays, morgans, rate, n_classes, alpha)
-        qm = fidelity.mass_objective(
-            0.5 * (w1 + w2), bg_draws, class_draws, bg_stays, class_stays, morgans, rate, n_classes, alpha
+        q1 = fidelity._mass_objective_rho(w1, bg_draws, class_draws, bg_stays, class_stays, rho, n_classes, alpha)
+        q2 = fidelity._mass_objective_rho(w2, bg_draws, class_draws, bg_stays, class_stays, rho, n_classes, alpha)
+        qm = fidelity._mass_objective_rho(
+            0.5 * (w1 + w2), bg_draws, class_draws, bg_stays, class_stays, rho, n_classes, alpha
         )
         assert qm > 0.5 * (q1 + q2)
 
@@ -241,11 +242,11 @@ def test_mass_objective_formula_concavity_and_mirror_symmetry():
     assert_allclose(found_rev, found, rtol=1e-9, atol=1e-10)
     grid = np.exp(np.linspace(math.log(MASS_BOUNDS[0]), math.log(MASS_BOUNDS[1]), 4001))
     best_grid = max(
-        fidelity.mass_objective(float(g), bg_draws, class_draws, bg_stays, class_stays, morgans, rate, n_classes, alpha)
+        fidelity._mass_objective_rho(float(g), bg_draws, class_draws, bg_stays, class_stays, rho, n_classes, alpha)
         for g in grid
     )
-    found_val = fidelity.mass_objective(
-        found, bg_draws, class_draws, bg_stays, class_stays, morgans, rate, n_classes, alpha
+    found_val = fidelity._mass_objective_rho(
+        found, bg_draws, class_draws, bg_stays, class_stays, rho, n_classes, alpha
     )
     assert found_val >= best_grid - 1e-9
 
@@ -715,6 +716,7 @@ def test_zero_undeclared_overloads_in_fidelity_and_read_chain():
         read_batch, m_read, capable, rp_fwd, rp_rev, public_ids, local_keys, errors=True, pairs=2
     )
     tracks = fidelity.track_states(capable)
+    fidelity.structured_emissions(raw, tracks, reverse=True)
     unordered, swap = read_decode._maps(tracks, n_labels)
     r_mat, r_log, entry, perm = read_batch.chain_inputs()
     read_chain.read_chain_kernel(

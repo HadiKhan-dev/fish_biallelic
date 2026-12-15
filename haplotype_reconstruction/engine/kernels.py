@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import functools
 import hashlib
 import io
 import logging
@@ -25,6 +26,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from importlib import metadata
@@ -64,6 +66,7 @@ _INDEX_SUFFIX = f".py{sys.version_info[0]}{sys.version_info[1]}{getattr(sys, 'ab
 _LOG = logging.getLogger(__name__)
 
 
+@functools.cache
 def _host_cpu_model() -> str:
     """CPU vendor, model and instruction-set flags (Linux), else the platform name."""
     try:
@@ -78,6 +81,11 @@ def _host_cpu_model() -> str:
         for name, value in (line.split(":", 1) for line in first.splitlines() if ":" in line)
     }
     return " | ".join(fields.get(name, "") for name in ("vendor_id", "model name", "flags"))
+
+
+@functools.cache
+def _codegen_versions() -> tuple[tuple[str, str], ...]:
+    return tuple((name, metadata.version(name)) for name in ("numpy", "numba", "llvmlite"))
 
 
 def _kernel_scratch() -> Path:
@@ -171,6 +179,134 @@ def _prune(root: Path, keep: str) -> None:
             os.close(descriptor)  # releases the exclusive lock
 
 
+_RACY_STAT_NS = 10_000_000  # 10 ms guard against same-tick equal-length edits on coarse filesystems
+_PACKAGE_DIGEST_CACHE: dict[Path, tuple[tuple, str]] = {}
+_FIXED_PACKAGE_DIGEST: dict[Path, str] = {}
+_PACKAGE_MODULES_CACHE: dict[Path, tuple[tuple, frozenset[str]]] = {}
+_FIXED_PACKAGE_MODULES: dict[Path, frozenset[str]] = {}
+
+
+def _codegen_key(root: Path, code_digest_hex: str) -> str:
+    digest = hashlib.sha256()
+
+    def add(*values):
+        for value in values:
+            digest.update(str(value).encode("utf-8", "surrogateescape") + b"\0")
+
+    add(str(root), sys.version, sys.implementation.cache_tag, getattr(sys, "abiflags", ""))
+    for name, version in _codegen_versions():
+        add(name, version)
+    for name in sorted(os.environ):
+        if name.startswith("NUMBA_") and name not in {"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"}:
+            add(name, os.environ[name])
+    add(_host_cpu_model(), code_digest_hex)
+    return digest.hexdigest()[:24]
+
+
+def _walk_package_files(
+    root: Path, *, include_toml: bool = True
+) -> tuple[list[tuple[str, Path, os.stat_result]], list[tuple[str, Path, os.stat_result]]]:
+    py_files: list[tuple[str, Path, os.stat_result]] = []
+    toml_files: list[tuple[str, Path, os.stat_result]] = []
+    root_str = str(root)
+    for current, subdirectories, files in os.walk(root_str):
+        subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
+        rel_dir = os.path.relpath(current, root_str)
+        prefix = "" if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/"
+        for name in files:
+            is_py = name.endswith(".py")
+            is_toml = include_toml and not is_py and name.endswith(".toml")
+            if not (is_py or is_toml):
+                continue
+            full = os.path.join(current, name)
+            try:
+                status = os.stat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(status.st_mode):
+                continue
+            entry = (prefix + name, Path(full), status)
+            if is_py:
+                py_files.append(entry)
+            else:
+                toml_files.append(entry)
+    py_files.sort(key=lambda item: item[0])
+    toml_files.sort(key=lambda item: item[0])
+    return py_files, toml_files
+
+
+def _package_modules(package_root: Path = PACKAGE_ROOT) -> frozenset[str]:
+    """All dotted Python module names under ``package_root`` without AST-parsing any file."""
+    from ..store import identity
+
+    root = Path(package_root).resolve()
+    fixed = identity._SOURCES_FIXED and root == PACKAGE_ROOT.resolve()
+    if fixed and root in _FIXED_PACKAGE_MODULES:
+        return _FIXED_PACKAGE_MODULES[root]
+    py_files, _ = _walk_package_files(root, include_toml=False)
+    sig = tuple((rel, st.st_ino) for rel, _, st in py_files)
+    cached = _PACKAGE_MODULES_CACHE.get(root)
+    if cached is not None and cached[0] == sig:
+        modules = cached[1]
+    else:
+        pkg = root.name
+        found: set[str] = set()
+        for rel, _, _ in py_files:
+            parts = rel[:-3].split("/")
+            if parts[-1] == "__init__":
+                parts.pop()
+            found.add(".".join([pkg, *parts]) if parts else pkg)
+        modules = frozenset(found)
+        _PACKAGE_MODULES_CACHE[root] = (sig, modules)
+    if fixed:
+        _FIXED_PACKAGE_MODULES[root] = modules
+    return modules
+
+
+def _package_source_digest(root: Path) -> str:
+    """Stat-keyed SHA-256 of every ``*.py`` then ``*.toml`` under ``root`` (racy-file safe)."""
+    from ..store import identity
+
+    fixed = identity._SOURCES_FIXED and root == PACKAGE_ROOT.resolve()
+    if fixed and root in _FIXED_PACKAGE_DIGEST:
+        return _FIXED_PACKAGE_DIGEST[root]
+    py_files, toml_files = _walk_package_files(root, include_toml=True)
+    ordered = [*py_files, *toml_files]
+    now_ns = time.time_ns()
+    racy = any(st.st_mtime_ns > now_ns or (now_ns - st.st_mtime_ns) < _RACY_STAT_NS for _, _, st in ordered)
+    stat_sig = tuple((rel, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) for rel, _, st in ordered)
+    if not racy:
+        cached = _PACKAGE_DIGEST_CACHE.get(root)
+        if cached is not None and cached[0] == stat_sig:
+            if fixed:
+                _FIXED_PACKAGE_DIGEST[root] = cached[1]
+            return cached[1]
+    installed = (
+        identity._installed_sources()
+        if fixed and identity._installed_sources.cache_info().currsize > 0
+        else None
+    )
+    to_read: list[Path] = []
+    for _, path, _ in ordered:
+        if installed is None or path not in installed:
+            to_read.append(path)
+    if len(to_read) >= 16:
+        with ThreadPoolExecutor(max_workers=min(32, len(to_read))) as pool:
+            loaded = dict(zip(to_read, pool.map(Path.read_bytes, to_read), strict=True))
+    else:
+        loaded = {path: path.read_bytes() for path in to_read}
+    code_digest = hashlib.sha256()
+    for rel, path, _ in ordered:
+        data = installed[path] if installed is not None and path in installed else loaded[path]
+        code_digest.update(rel.encode("utf-8", "surrogateescape") + b"\0" + data + b"\0")
+    hex_digest = code_digest.hexdigest()
+    if not racy:
+        _PACKAGE_DIGEST_CACHE[root] = (stat_sig, hex_digest)
+    if fixed:
+        _FIXED_PACKAGE_DIGEST[root] = hex_digest
+    return hex_digest
+
+
 def cache_key(roots: Iterable[str], *, package_root: Path = PACKAGE_ROOT) -> str:
     """Hash source closure, its location and every code-generation input; no writes.
 
@@ -180,20 +316,7 @@ def cache_key(roots: Iterable[str], *, package_root: Path = PACKAGE_ROOT) -> str
     and do not affect this key; every other NUMBA_* setting does.
     """
     code = code_dependency_identity(roots, package_root=package_root, pinned=False)
-    digest = hashlib.sha256()
-
-    def add(*values):
-        for value in values:
-            digest.update(str(value).encode("utf-8", "surrogateescape") + b"\0")
-
-    add(str(Path(package_root).resolve()), sys.version, sys.implementation.cache_tag, getattr(sys, "abiflags", ""))
-    for name in ("numpy", "numba", "llvmlite"):
-        add(name, metadata.version(name))
-    for name in sorted(os.environ):
-        if name.startswith("NUMBA_") and name not in {"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"}:
-            add(name, os.environ[name])
-    add(_host_cpu_model(), code.digest)
-    return digest.hexdigest()[:24]
+    return _codegen_key(Path(package_root).resolve(), code.digest)
 
 
 def package_cache_key(*, package_root: Path = PACKAGE_ROOT) -> str:
@@ -205,28 +328,7 @@ def package_cache_key(*, package_root: Path = PACKAGE_ROOT) -> str:
     this key; every other NUMBA_* setting does.
     """
     root = Path(package_root).resolve()
-    code_digest = hashlib.sha256()
-    for pattern in ("*.py", "*.toml"):
-        for path in sorted(root.rglob(pattern), key=lambda item: item.relative_to(root).as_posix()):
-            rel_path = path.relative_to(root)
-            if not path.is_file() or "__pycache__" in rel_path.parts:
-                continue
-            rel = rel_path.as_posix().encode("utf-8", "surrogateescape")
-            code_digest.update(rel + b"\0" + path.read_bytes() + b"\0")
-    digest = hashlib.sha256()
-
-    def add(*values):
-        for value in values:
-            digest.update(str(value).encode("utf-8", "surrogateescape") + b"\0")
-
-    add(str(root), sys.version, sys.implementation.cache_tag, getattr(sys, "abiflags", ""))
-    for name in ("numpy", "numba", "llvmlite"):
-        add(name, metadata.version(name))
-    for name in sorted(os.environ):
-        if name.startswith("NUMBA_") and name not in {"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"}:
-            add(name, os.environ[name])
-    add(_host_cpu_model(), code_digest.hexdigest())
-    return digest.hexdigest()[:24]
+    return _codegen_key(root, _package_source_digest(root))
 
 
 def cache_directory(key: str, base: str | Path | None = None) -> Path:
@@ -236,20 +338,24 @@ def cache_directory(key: str, base: str | Path | None = None) -> Path:
 
     The cache is ``<base>/<host>/<key>`` under an explicit base (``[execution] scratch``/kernels or NUMBA_CACHE_DIR),
     else under this user's mode-0700 directory in Slurm job scratch, memory scratch or temporary storage, tried in that
-    order. If ``base`` is already ``.../<host>/<key>``, it is reused idempotently without double-nesting. Every
-    invocation on this host with the same key reuses it, concurrent ones included: install_compile_lock compiles each
-    overload in one process and serializes each function's index saves, install_signature_guard makes a wrong index
-    entry a miss, and other code or another CPU target has another key, hence another directory. This process holds
-    the key's use lock for its lifetime; least recently used idle keys beyond KERNEL_CACHE_BYTES are removed (_prune).
-    Workers reuse the returned path supplied by their parent. Filesystem errors propagate so the boundary can fall
-    back to lazy, uncached compilation.
+    order. If ``base`` is already ``.../<host>/<key>`` (or a sibling host key ``.../<host>/<old_key>``), its host
+    root is reused without double-nesting. Every invocation on this host with the same key reuses it, concurrent ones
+    included: install_compile_lock compiles each overload in one process and serializes each function's index saves,
+    install_signature_guard makes a wrong index entry a miss, and other code or another CPU target has another key,
+    hence another directory. This process holds the key's use lock for its lifetime; least recently used idle keys
+    beyond KERNEL_CACHE_BYTES are removed (_prune). Workers reuse the returned path supplied by their parent.
+    Filesystem errors propagate so the boundary can fall back to lazy, uncached compilation.
     """
     host = re.sub(r"[^A-Za-z0-9_.-]", "_", socket.gethostname())
     if base is None:
         root = _own_directory(_kernel_scratch() / f"haplotype-reconstruction-numba-{os.getuid()}") / host
     else:
         base_path = Path(base)
-        if base_path.name == key and base_path.parent.name == host:
+        if base_path.parent.name == host and (
+            base_path.name == key
+            or (base_path.parent / f"{base_path.name}.lock").exists()
+            or bool(re.fullmatch(r"[0-9a-f]{24}", base_path.name))
+        ):
             root = base_path.parent
         else:
             root = base_path / host
@@ -274,8 +380,17 @@ def check_closure(roots: Iterable[str], key_closure: CodeIdentity | Iterable[str
     from ..core.kernels import declarations
 
     modules = set(key_closure.modules if isinstance(key_closure, CodeIdentity) else key_closure)
-    if not set(code_dependency_identity(roots, pinned=False).modules) <= modules:
-        raise InvariantError("kernel roots exceed the cache key's dependency closure")
+    roots = tuple(roots)
+    if roots:
+        pkg_modules = _package_modules(PACKAGE_ROOT)
+        if pkg_modules <= modules:
+            pkg_prefix = PACKAGE_ROOT.name + "."
+            for name in roots:
+                qualified = name if name == PACKAGE_ROOT.name or name.startswith(pkg_prefix) else pkg_prefix + name
+                if qualified not in pkg_modules:
+                    raise ValueError(f"no source module {qualified}")
+        elif not set(code_dependency_identity(roots, pinned=False).modules) <= modules:
+            raise InvariantError("kernel roots exceed the cache key's dependency closure")
     missing = sorted({entry.module for entry in declarations() if entry.cache and entry.module not in modules})
     if missing:
         raise InvariantError("cacheable kernels outside the keyed closure: " + ", ".join(missing))
@@ -552,7 +667,7 @@ def plan_warm_up(
     cache: Path | None = None,
     store: Path | None = None,
     key: str | None = None,
-    key_closure: CodeIdentity | None = None,
+    key_closure: CodeIdentity | Iterable[str] | None = None,
 ) -> CacheState:
     """Seed the cache and find what warm-up must compile: per function, the union of declared and learned overloads
     and those the cache lacks (``state.missing``). Compiles nothing.
@@ -618,15 +733,16 @@ def warm_up(
     cache: Path | None = None,
     store: Path | None = None,
     key: str | None = None,
-    key_closure: CodeIdentity | None = None,
+    key_closure: CodeIdentity | Iterable[str] | None = None,
 ) -> CacheState:
     """Seed and warm declarations plus learned signatures before scientific pools.
 
     The caller preloads roots and sets NUMBA_CACHE_DIR before importing Numba.
     One graph task per overload compiles the missing set; a second graph with
-    fresh workers verifies the complete union after a cold compile. Learned failures are counted/skipped;
-    declared overload failures raise InvariantError. Store I/O failures only log.
-    Call publish(state) in a finally block, including after scientific failure.
+    fresh workers verifies the newly compiled overloads after a cold compile.
+    Learned failures are counted/skipped; declared overload failures raise
+    InvariantError. Store I/O failures only log. Call publish(state) in a
+    finally block, including after scientific failure.
     """
     state = plan_warm_up(roots, requests, cache=cache, store=store, key=key, key_closure=key_closure)
     state.compiled, timings = _compile_requests(state, state.missing, cores)
@@ -634,9 +750,10 @@ def warm_up(
     total = sum(map(len, state.union.values()))
     state.verified = total
     if state.requested:
-        # The first graph has closed its workers. Verify the full union in fresh
-        # processes so a loaded dispatcher cannot hide a missing cache overload.
-        state.verified, _ = _compile_requests(state, state.union, cores)
+        # The first graph has closed its workers. Verify the newly compiled
+        # overloads in fresh processes without re-verifying already-cached entries.
+        verified_missing, _ = _compile_requests(state, state.missing, cores)
+        state.verified = total - state.requested + verified_missing
     state.stale = state.compiled < state.requested or state.verified < total
     state.skipped = total - state.verified
     return state

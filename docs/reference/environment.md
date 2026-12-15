@@ -17,7 +17,6 @@ The reference platform is Linux x86_64 with CPU execution. These are tested runt
 | `blosc2` | `4.14.1` |
 | `matplotlib` | `3.11.2` |
 | `threadpoolctl` | `3.7.0` |
-| `hdbscan` | `0.8.44` |
 
 Install a supplied wheel or source distribution with these constraints; see [installation](../user/installation.md). Build tools and optional developer/test tools are separate from runtime dependencies.
 
@@ -28,7 +27,6 @@ Science reads no environment variables. The application establishes the numerica
 | Variable | Runtime use | Readers |
 |---|---|---|
 | `NUMBA_` | Optional external execution-scope identifier for private cache naming; no scientific effect. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
-| `NUMBA_*` | Inherited code-generation controls can change compiled code; the compilation cache keys their values. NUMBA_CACHE_DIR, NUMBA_NUM_THREADS and NUMBA_THREADING_LAYER are excluded from that key. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |
 | `NUMBA_CACHE_DIR` | Base of the host's shared compilation cache (`<base>/<host>/<code key>`) when `[execution] scratch` is not set; the runtime passes its chosen cache directory to workers through it. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py), [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `NUMBA_NUM_THREADS` | Inherited runtime team capacity. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py), [runtime.py](../../haplotype_reconstruction/engine/runtime.py) |
 | `NUMBA_THREADING_LAYER` | Optional external execution-scope identifier for private cache naming; no scientific effect. | [kernels.py](../../haplotype_reconstruction/engine/kernels.py) |

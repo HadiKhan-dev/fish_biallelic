@@ -233,15 +233,13 @@ def test_h1_evidence_schema_4_contract_roundtrip_and_schema_3_rejection(tmp_path
     with pytest.raises(ValueError, match="site_information must have shape"):
         replace(ev, site_information=np.zeros(reads.n_sites - 1, dtype=np.float64))
 
-    # Round-trip via CheckpointFile (paired/coded AND dense via load_dense).
+    # Round-trip via CheckpointFile (paired/coded via load; A38-D09 retired dead load_dense).
     file = CheckpointFile(tmp_path / "c1.ckpt", kind="contig", name="c1")
     ident = evidence_records.identity(_ev_params(), "pid-1", ev.sample_ids)
     evidence_records.write(file, prepared, ident, payload_identity="pid-1")
     loaded = evidence_records.load(file, expected_identity=ident)
-    loaded_dense = evidence_records.load_dense(file, expected_identity=ident)
-    assert loaded.schema == 4 and loaded_dense.schema == 4
+    assert loaded.schema == 4
     assert_array_equal(loaded.site_information, ev.site_information)  # stored array round trip
-    assert_array_equal(loaded_dense.site_information, ev.site_information)
     assert not loaded.site_information.flags.writeable
 
     # Legacy schema == 3 record is rejected before constructing ContigEvidence or reading items.

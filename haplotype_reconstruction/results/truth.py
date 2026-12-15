@@ -66,6 +66,16 @@ def read_truth(path: Path) -> ContigTruth:
     return truth_from_record(payload)
 
 
+def read_truth_axes(path: Path) -> tuple[tuple[str, ...], np.ndarray]:
+    """Decode only sample_ids and positions from a truth-v2 NPZ without decompressing haplotype/allele arrays."""
+    with np.load(path, allow_pickle=False) as data:
+        meta = json.loads(str(data["metadata"]))
+        sample_ids = tuple(str(name) for name in meta["sample_ids"])
+        pos_spec = meta["positions"]
+        positions = data[pos_spec["array"]] if isinstance(pos_spec, dict) and set(pos_spec) == {"array"} else np.asarray(pos_spec, dtype=np.int64)
+    return sample_ids, np.asarray(positions, dtype=np.int64)
+
+
 def observation_binding(reads: ContigReads, length_bp: int) -> dict[str, str]:
     """Consumed-payload identities for both supported canonical sample orders."""
     names = tuple(reads.sample_ids)
@@ -283,8 +293,27 @@ class TruthSidecar:
             raise InputError(f"{contig}: truth sample or site axis differs from manifest")
         return truth
 
+    def _truth_axes(self, contig: str) -> tuple[tuple[str, ...], np.ndarray]:
+        """Verify bytes and axes without decompressing haplotype/allele arrays."""
+        if contig not in self._entries:
+            raise InputError(f"{contig}: absent from observation truth")
+        entry = self._entries[contig]
+        path = self.root / entry["file"]
+        if file_digest(path) != entry["sha256"]:
+            raise InputError(f"{contig}: truth record digest differs")
+        sample_ids, positions = read_truth_axes(path)
+        if (
+            sample_ids != self.sample_ids
+            or array_digest(positions) != entry["positions"]
+            or len(positions) != entry["sites"]
+        ):
+            raise InputError(f"{contig}: truth sample or site axis differs from manifest")
+        return sample_ids, positions
+
     def validate_run(self, reader, contigs: Sequence[str] | None = None) -> None:
         """Bind checked run inputs to the package before any score is computed."""
+        from types import SimpleNamespace
+
         if reader.manifest.get("source", {}).get("kind") != "vcf":
             raise InputError("truth sidecars require a VCF-route run")
         if tuple(reader.manifest.get("source", {}).get("input_sample_ids", ())) != self.sample_ids:
@@ -303,7 +332,12 @@ class TruthSidecar:
             expected = entry["payloads"].get(json_digest(axes.sample_ids))
             if axes.payload_identity != expected:
                 raise InputError(f"{contig}: run consumed a different observation payload")
-            _projection_indices(self.truth(contig), axes.positions, axes.sample_ids)
+            truth_samples, truth_positions = self._truth_axes(contig)
+            _projection_indices(
+                SimpleNamespace(sample_ids=truth_samples, positions=truth_positions),
+                axes.positions,
+                axes.sample_ids,
+            )
 
     def description(self) -> dict:
         """Portable provenance for an evaluation report."""

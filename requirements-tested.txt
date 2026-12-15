@@ -11,4 +11,3 @@ cyvcf2==0.34.0
 blosc2==4.14.1
 matplotlib==3.11.2
 threadpoolctl==3.7.0
-hdbscan==0.8.44

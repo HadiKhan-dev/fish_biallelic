@@ -11,8 +11,9 @@ Array ownership and cache-view lifetimes remain part of the owning record's cont
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import MISSING, dataclass, field, fields, is_dataclass
+from dataclasses import MISSING, field, fields, is_dataclass
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -22,10 +23,8 @@ from ..core.errors import InputError
 
 __all__ = [
     "FieldRole",
-    "FieldSpec",
     "record_field",
     "schema_field",
-    "field_specs",
     "require_schema",
     "freeze_record_arrays",
     "frozen_array",
@@ -43,24 +42,14 @@ class FieldRole(StrEnum):
     DIAGNOSTIC = "diagnostic"
 
 
-@dataclass(frozen=True)
-class FieldSpec:
-    """Declare a field's comparison meaning and whether it belongs in the payload."""
-
-    role: FieldRole
-    axes: tuple[str, ...]
-    units: str
-    dtype: str
-    stored: bool = True
-
-
 def record_field(
     role: FieldRole | str,
     *,
     axes: tuple[str, ...] = (),
     units: str = "1",
-    dtype: str,
+    dtype: str = "",
     stored: bool = True,
+    storage_dtype: Any = None,
     default: Any = MISSING,
     default_factory: Any = MISSING,
     kw_only: bool = False,
@@ -70,14 +59,19 @@ def record_field(
 ) -> Any:
     """Declare field meaning using standard dataclass metadata; invalid roles raise ValueError.
 
-    Axes name dimensions (N, L, B, K, ...); fixed sizes may be strings such as
-    '2'. Dtype is an explicit storage type or a documented structured type name.
-    stored=False marks derived fields/views that adapters must omit from payloads;
-    it does not remove their comparison metadata. Defaults retain ordinary dataclass
-    behavior. Nothing is registered, wrapped or automatically serialized.
-    The Any return annotation follows dataclasses.field: its runtime Field becomes
-    the annotated record attribute, so static checkers must not treat it as Field.
+    ``stored=False`` marks derived fields/views that adapters must omit from payloads.
+    ``storage_dtype`` optionally specifies a narrower integer NumPy dtype for lossless on-disk
+    compaction in :mod:`.payload` while preserving the field's annotated runtime dtype.
+    Optional ``axes`` and ``dtype`` keyword arguments remain accepted for compatibility with
+    external callers. Defaults retain ordinary dataclass behavior.
     """
+    metadata: dict[str, Any] = {"role": FieldRole(role).value, "units": units, "stored": stored}
+    if axes:
+        metadata["axes"] = tuple(axes)
+    if dtype:
+        metadata["dtype"] = dtype
+    if storage_dtype is not None:
+        metadata["storage_dtype"] = np.dtype(storage_dtype)
     return field(
         default=default,
         default_factory=default_factory,
@@ -85,7 +79,7 @@ def record_field(
         init=init,
         repr=repr,
         compare=compare,
-        metadata={"role": FieldRole(role).value, "axes": tuple(axes), "units": units, "dtype": dtype, "stored": stored},
+        metadata=metadata,
     )
 
 
@@ -95,27 +89,7 @@ def schema_field(version: int) -> Any:
     The version is checked separately from scientific comparison. Keyword-only avoids
     imposing field-order restrictions on the scientific payload of a dataclass.
     """
-    return record_field(FieldRole.DIAGNOSTIC, dtype="int", default=version, kw_only=True)
-
-
-def field_specs(record: Any) -> dict[str, FieldSpec]:
-    """Read all field specs, including derived fields; absent stored metadata defaults to True.
-
-    Missing role/axes/units/dtype metadata raises ValueError. Inputs are not mutated.
-    """
-    result = {}
-    for item in fields(record):
-        try:
-            result[item.name] = FieldSpec(
-                FieldRole(item.metadata["role"]),
-                tuple(item.metadata["axes"]),
-                item.metadata["units"],
-                item.metadata["dtype"],
-                item.metadata.get("stored", True),
-            )
-        except KeyError as error:
-            raise ValueError(f"{item.name}: missing field metadata {error.args[0]}") from error
-    return result
+    return record_field(FieldRole.DIAGNOSTIC, default=version, kw_only=True)
 
 
 def require_schema(record: Any, supported: int | tuple[int, ...]) -> int:
@@ -158,12 +132,24 @@ def freeze_record_arrays(record: Any) -> None:
         if is_dataclass(value) and not isinstance(value, type):
             return value
         if isinstance(value, tuple):
-            return tuple(freeze(item) for item in value)
+            items = [freeze(item) for item in value]
+            if all(new is old for new, old in zip(items, value, strict=True)):
+                return value
+            return tuple(items)
         if isinstance(value, list):
-            return [freeze(item) for item in value]
+            items = [freeze(item) for item in value]
+            if all(new is old for new, old in zip(items, value, strict=True)):
+                return value
+            return items
         if isinstance(value, Mapping):
-            return {key: freeze(item) for key, item in value.items()}
+            items = {key: freeze(item) for key, item in value.items()}
+            if all(items[key] is value[key] for key in value):
+                return value
+            return MappingProxyType(items) if isinstance(value, MappingProxyType) else items
         return value
 
     for item in fields(record):
-        object.__setattr__(record, item.name, freeze(getattr(record, item.name)))
+        current = getattr(record, item.name)
+        frozen = freeze(current)
+        if frozen is not current:
+            object.__setattr__(record, item.name, frozen)

@@ -18,7 +18,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numba import types
 
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.ties import rev
@@ -29,10 +28,9 @@ if TYPE_CHECKING:
 __all__ = ["edge_clique_cover", "screened_components", "lift_groups"]
 
 # Supported lazy overloads for the declared kernel routes.
-_UINT64_2C = types.Array(types.uint64, 2, "C", readonly=False)
 
 
-@kernel(overloads=((types.uint64,),), cache=True, inline="always", nogil=True)
+@kernel(overloads="u64", cache=True, inline="always", nogil=True)
 def _count(word):
     count = 0
     while word:
@@ -41,7 +39,7 @@ def _count(word):
     return count
 
 
-@kernel(overloads=((types.uint64,),), cache=True, inline="always", nogil=True)
+@kernel(overloads="u64", cache=True, inline="always", nogil=True)
 def _low_index(word):
     # Binary search for the trailing set bit (word is nonzero).
     offset = 0
@@ -65,16 +63,7 @@ def _low_index(word):
     return offset
 
 
-@kernel(
-    overloads=(
-        (
-            _UINT64_2C,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u64[2], i64", cache=True, nogil=True)
 def _edge_cover(adjacent, edges):
     """One packed maximal clique per edge; vertices already in content order.
 
@@ -136,7 +125,7 @@ def _edge_cover(adjacent, edges):
                 while candidates[word]:
                     vertex = 64 * word + _low_index(candidates[word])
                     row[word] |= np.uint64(1) << np.uint64(vertex % 64)
-                    for other in range(words):
+                    for other in range(word, words):
                         candidates[other] &= adjacent[vertex, other]
                     calls += words
             key_work[emitted] = calls
@@ -161,8 +150,11 @@ def edge_clique_cover(
     """
     vertices = tuple(sorted(vertices, key=content_keys.__getitem__, reverse=rev("d13", reverse=reverse, keep=keep)))
     n = len(vertices)
-    packed = _packed_graph(vertices, adjacent)
-    edges = sum(len(adjacent[vertex]) for vertex in vertices) // 2
+    if n < 2:
+        return vertices, np.zeros((0, (n + 63) // 64), dtype=np.uint64), 0
+    packed, edges = _packed_graph(vertices, adjacent)
+    if edges == 0:
+        return vertices, np.zeros((0, packed.shape[1]), dtype=np.uint64), 0
     if edges == n * (n - 1) // 2:
         # Avoid E identical maximal extensions in the common complete component.
         row = np.zeros((1, packed.shape[1]), dtype=np.uint64)
@@ -170,20 +162,14 @@ def edge_clique_cover(
             row[0, vertex // 64] |= np.uint64(1) << np.uint64(vertex % 64)
         return vertices, row, n
     rows, work = _edge_cover(packed, edges)
-    rows = np.unique(rows, axis=0)
+    if len(rows) > 1:
+        table_size = 1 << (2 * len(rows) - 1).bit_length()
+        unique, _, _ = _unique_lifted(rows, n, table_size)
+        rows = rows[:unique]
     return vertices, rows, int(work)
 
 
-@kernel(
-    overloads=(
-        (
-            _UINT64_2C,
-            _UINT64_2C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u64[2], u64[2]", cache=True, nogil=True)
 def _lift_cover(groups, memberships):
     output = np.zeros((len(groups), memberships.shape[1]), dtype=np.uint64)
     for group in range(len(groups)):
@@ -199,23 +185,28 @@ def _lift_cover(groups, memberships):
 
 def _packed_graph(vertices, adjacent):
     slots = {vertex: index for index, vertex in enumerate(vertices)}
-    packed = np.zeros((len(vertices), (len(vertices) + 63) // 64), dtype=np.uint64)
+    n = len(vertices)
+    words = (n + 63) // 64
+    packed = np.zeros((n, words), dtype=np.uint64)
     # Python integers accumulate a whole row; NumPy scalar operations per edge
     # dominate small dense components despite their tiny actual clique output.
     mask = (1 << 64) - 1
+    edges = 0
     for index, vertex in enumerate(vertices):
         row = 0
         for other in adjacent[vertex]:
             local = slots.get(other)
-            if local is not None:
+            if local is not None and local != index:
                 row |= 1 << local
-        for word in range(packed.shape[1]):
-            packed[index, word] = row & mask
-            row >>= 64
-    return packed
+        if row:
+            edges += (row >> (index + 1)).bit_count()
+            for word in range(words):
+                packed[index, word] = row & mask
+                row >>= 64
+    return packed, edges
 
 
-@kernel(overloads=((types.uint64,),), cache=True, inline="always", nogil=True)
+@kernel(overloads="u64", cache=True, inline="always", nogil=True)
 def _mix_word(value):
     value ^= value >> np.uint64(30)
     value *= np.uint64(0xBF58476D1CE4E5B9)
@@ -224,17 +215,7 @@ def _mix_word(value):
     return value ^ (value >> np.uint64(31))
 
 
-@kernel(
-    overloads=(
-        (
-            _UINT64_2C,
-            types.int64,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u64[2], i64, i64", cache=True, nogil=True)
 def _unique_lifted(rows, records, table_size):
     """Compact exact identities in place and count original-record size classes.
 

@@ -7,7 +7,7 @@ The engine owns parallel compilation, cache publication and admission.
 """
 
 from ..shared import calibration
-from . import exchange, pairs, tail_exchange
+from . import exchange, pairs
 from .alleles import cavity, gap_refit
 from .count_rule import founder_gate
 from .join import certify, emissions, objective, pair_segments, proposals, splice
@@ -24,7 +24,6 @@ from .refinement import proposals as refinement_proposals
 MODULES = (
     pairs,
     exchange,
-    tail_exchange,
     cavity,
     gap_refit,
     founder_gate,

@@ -40,6 +40,9 @@ def _support(part: _Partition, ranges, weights=None):
             row_parts.append(np.asarray([j], dtype=np.int64))
             col_parts.append(np.asarray([p], dtype=np.int64))
     excluded_rows, excluded_cols = np.concatenate(row_parts), np.concatenate(col_parts)
+    excluded_mask = np.zeros((F, N), dtype=np.bool_)
+    if F and N:
+        excluded_mask[excluded_rows, excluded_cols] = True
     named = part.slots[live] >= 0
     joins, rest, alone, latent = np.empty((F, N)), np.empty(N), np.empty(N), np.empty((F, 2))
     for lo, hi, weight in kept:
@@ -47,15 +50,15 @@ def _support(part: _Partition, ranges, weights=None):
         llk = np.empty(F)
         classed = getattr(part, "class_prior", None) is not None  # rl21: two source populations
         if classed:
-            _class_unit(part, live, family_of, named, lo, hi, llk, joins, rest, alone, latent)
+            _class_unit(part, live, family_of, single, excluded_mask, named, lo, hi, llk, joins, rest, alone, latent)
         else:
             family_logliks(part.S, part.slots, live, part.logpi, part.logpost, lo, hi, llk)
             unit_terms(
                 part.S, part.C, part.slots, live, llk, family_of, part.logpi, part.logpost, lo, hi, joins, rest, alone
             )
-        rest[single] = 0.0
+            rest[single] = 0.0
+            joins[excluded_rows, excluded_cols] = -np.inf
         stay = llk[family_of] - rest
-        joins[excluded_rows, excluded_cols] = -np.inf
         elsewhere = np.maximum(joins.max(axis=0) if F else np.full(N, -np.inf), alone)
         hits += weight * (stay > elsewhere + part.parameters.gain_tolerance)
         if not classed:
@@ -65,17 +68,22 @@ def _support(part: _Partition, ranges, weights=None):
     return hits / total, parent_hits / total
 
 
-def _class_unit(part: _Partition, live, family_of, named, lo, hi, llk, joins, rest, alone, latent):
+def _class_unit(part: _Partition, live, family_of, single, excluded_mask, named, lo, hi, llk, joins, rest, alone, latent):
     """One support unit with two source populations (rl21): family_logliks, unit_terms and latent_alternatives as
     class marginals over the unit's own sites (the unit is scored as if it were the genome)."""
-    F, N = len(live), part.N
     llk[:] = part.class_values(FAMILY, live, slots=part.slots[live], lo=lo, hi=hi)
-    families = np.repeat(live, N)
-    joins[:] = part.class_values(
-        FAMILY_SAMPLE, families, np.tile(part.everyone, F), 1.0, part.slots[families], lo, hi
-    ).reshape(F, N) - llk[:, None]
-    own = live[family_of]
-    rest[:] = part.class_values(FAMILY_SAMPLE, own, part.everyone, -1.0, part.slots[own], lo, hi)
+    joins[:] = -np.inf
+    valid_f, valid_c = np.nonzero(~excluded_mask)
+    if len(valid_f):
+        valid_live = live[valid_f]
+        joins[valid_f, valid_c] = (
+            part.class_values(FAMILY_SAMPLE, valid_live, valid_c, 1.0, part.slots[valid_live], lo, hi) - llk[valid_f]
+        )
+    rest[:] = 0.0
+    many = np.flatnonzero(~single)
+    if len(many):
+        own_many = live[family_of[many]]
+        rest[many] = part.class_values(FAMILY_SAMPLE, own_many, many, -1.0, part.slots[own_many], lo, hi)
     alone[:] = part.class_values(SAMPLE, part.everyone, lo=lo, hi=hi)
     latent[:] = np.nan
     for k in (0, 1):

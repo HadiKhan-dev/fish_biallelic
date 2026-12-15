@@ -38,6 +38,14 @@ from ...store.container import CheckpointFile
 from ...store.identity import CodeIdentity
 from ...store.protocol import Derivation, NumericalPolicy
 from ...store.store import CheckpointStore
+from ..record_support import (
+    DataclassAdapter,
+    manifest_policy_and_ties,
+    record_progress,
+    require_header,
+    stage_derivation,
+    validated_contig,
+)
 from .boundaries import chromosome_prior_counts, validate_parent_edges, validate_sample_order
 
 __all__ = ["canonical_component_inputs"]
@@ -180,23 +188,12 @@ def canonical_component_inputs(
     )
 
 
-class PhasedSamplesAdapter:
+@dataclass(frozen=True)
+class PhasedSamplesAdapter(DataclassAdapter[PhasedSamples]):
     """Encode the complete schema-1 contig record with the shared frozen-record codec."""
 
-    schema = 1
-
-    def encode(self, product: PhasedSamples) -> dict[str, Any]:
-        from ...contracts.payload import to_payload
-
-        return to_payload(product)
-
-    def decode(self, payload: Mapping[str, Any]) -> PhasedSamples:
-        from ...contracts.payload import from_payload
-        from ...contracts.phase import PhasedSamples
-        from ...contracts.roles import require_schema
-
-        require_schema(payload, self.schema)
-        return from_payload(PhasedSamples, payload)
+    record_type: type[PhasedSamples] = PhasedSamples
+    schema: int = 1
 
 
 KEY = "phase"
@@ -220,22 +217,21 @@ def derivation(
     from dataclasses import asdict
 
     from ...core.errors import InvariantError
-    from ...store.identity import code_dependency_identity
-    from ...store.protocol import Derivation, NumericalPolicy
 
     if any(not value for value in asdict(identities).values()):
         raise InvariantError("phase requires every upstream derivation identity")
-    return Derivation(
-        code_dependency_identity(CODE_ROOTS) if code is None else code,
+    return stage_derivation(
+        CODE_ROOTS,
         dict(
             contig=contig,
             sample_ids=tuple(sample_ids),
             phase=parameters,
             **(dict(included_contigs=included_contigs) if included_contigs else {}),
         ),
-        NumericalPolicy.current() if policy is None else policy,
         asdict(identities),
-        tie_reverse=bool(reverse),
+        policy=policy,
+        reverse=reverse,
+        code=code,
     )
 
 
@@ -325,17 +321,17 @@ def expected(
 ) -> Derivation:
     """Derive phase identity from checked upstream products, never the phase envelope itself."""
     from ...contracts.payload import from_payload
-    from ...contracts.roles import require_schema
     from ...core.errors import InputError, InvariantError
-    from ...store.protocol import NumericalPolicy, read_items
+    from ...store.protocol import read_items
     from ..evidence import records as evidence_records
     from ..painting import records as painting_records
     from ..pedigree import records as pedigree_records
     from ..refit import records as refit_records
     from ..relatedness.working_map import map_identity
 
-    if product not in ("phase", "phase_summary") or contig is None or contig not in manifest["contigs"]:
+    if product not in ("phase", "phase_summary"):
         raise InputError("phase reader requires a declared product and bound contig")
+    contig = validated_contig(manifest, contig, "phase")
     file = store.contig(contig)
     requests = (
         evidence_records.result_reader(store, manifest, product="evidence", contig=contig),
@@ -356,11 +352,17 @@ def expected(
     # Only the edges enter phase's identity: decode that one field of the identity-checked pedigree publication
     # (its header identity is checked before any payload is decompressed) and derive the edge-content identity
     # from the decoded edges themselves, never from an envelope.
-    saved = read_items(store.run, pedigree_request.key, pedigree_request.identity, ("schema", "edges"))
-    if saved is None or "edges" not in saved.payload:
+    pedigree_header = require_header(
+        store.run,
+        pedigree_request.key,
+        pedigree_request.identity,
+        ("edges",),
+        schemas=pedigree_request.schema,
+        context="phase",
+    )
+    if "edges" not in pedigree_header:
         raise InvariantError("phase pedigree publication is incomplete")
-    require_schema(saved.payload, pedigree_request.schema)
-    edges = from_payload(ParentEdges, saved.payload["edges"])
+    edges = from_payload(ParentEdges, pedigree_header["edges"])
     if not isinstance(edges, ParentEdges):
         raise InvariantError("phase upstream reader did not return the parent-edges contract")
     identities = PhaseInputIdentities(
@@ -374,13 +376,14 @@ def expected(
     from ...contracts.contigs import AnalysisContigs
 
     selection = AnalysisContigs.from_manifest(manifest)
+    policy, ties = manifest_policy_and_ties(manifest)
     expected = derivation(
         contig,
         tuple(manifest["sample_ids"]),
         identities,
         parameters,
-        reverse=manifest["ties"]["reverse"],
-        policy=NumericalPolicy(**manifest["numerical_policy"]),
+        reverse=ties.reverse,
+        policy=policy,
         **selection.identity_inputs,
     )
     return expected
@@ -403,16 +406,28 @@ def result_reader(
 
 def progress(file: CheckpointFile) -> dict[str, Any]:
     """Return committed product status from container metadata without decoding arrays."""
-    info = file.info(KEY)
-    return dict(
-        stage="family_phase",
-        complete=info is not None,
-        **({} if info is None else dict(decoded_bytes=info.decoded_bytes)),
-    )
+    return record_progress(file, KEY, stage="family_phase")
 
 
-# The solved unit's payload version: 2 adds the destination law's logs (ldest) and per-label stay/move logs (4.30).
-SOLVED_SCHEMA = 2
+# The solved unit's payload version: 3 deduplicates read-only model arrays (E, par, transition logs) shared across
+# the default and mirror solves so large E tensors are serialized once and re-aliased on decode (A35-05); 4 adds
+# precomputed ``bstay = log1p(-beta)`` to the shared transition logs (A28-16).
+SOLVED_SCHEMA = 4
+
+# Arrays shared identically across default and mirror LabelModels in a solve unit.
+_SHARED_MODEL_FIELDS = (
+    "E",
+    "par",
+    "lstay",
+    "lmove",
+    "ldest",
+    "mstay",
+    "mmove",
+    "ain",
+    "astay",
+    "bout",
+    "bstay",
+)
 
 # Persist every numerical/model field, including cached pedigree orders and
 # transition logs. Only execution callbacks and thread-local scratch are rebuilt.
@@ -430,6 +445,7 @@ _MODEL_FIELDS = (
     "ain",
     "astay",
     "bout",
+    "bstay",
     "init_copy",
     "init_bottom",
     "child_tracks",
@@ -454,6 +470,18 @@ _MODEL_FIELDS = (
 _MODEL_EXECUTION_FIELDS = {"config", "map_work", "_scratch"}
 
 
+def _same_array(first: Any, other: Any) -> bool:
+    if first is other:
+        return True
+    return (
+        isinstance(first, np.ndarray)
+        and isinstance(other, np.ndarray)
+        and first.dtype == other.dtype
+        and first.shape == other.shape
+        and bool(np.array_equal(first, other))
+    )
+
+
 def encode_unit(unit: tuple, value: Any) -> dict[str, Any]:
     """Encode exact unit state as plain values and arrays, without model instances."""
     from dataclasses import replace
@@ -464,21 +492,30 @@ def encode_unit(unit: tuple, value: Any) -> dict[str, Any]:
     kind = unit_kind(unit)
     if kind == "solve":
         models, parents = value
-        encoded = []
         for model in models:
             if set(vars(model)) != set(_MODEL_FIELDS) | _MODEL_EXECUTION_FIELDS:
                 raise InvariantError("phase solved-model codec does not cover every model field")
-            state = {name: getattr(model, name) for name in _MODEL_FIELDS}
+        shared: dict[str, Any] = {}
+        if len(models) > 1:
+            first = models[0]
+            for name in _SHARED_MODEL_FIELDS:
+                base = getattr(first, name)
+                if all(_same_array(base, getattr(other, name)) for other in models[1:]):
+                    shared[name] = base
+        encoded = []
+        for model in models:
+            state = {name: getattr(model, name) for name in _MODEL_FIELDS if name not in shared}
             # Lists of pairing triples may contain NumPy scalar indices.
             state["pairings"] = [[int(p), int(b), float(g)] for p, b, g in model.pairings]
             state["pairing_moves"] = [[int(p), int(b), float(g)] for p, b, g in model.pairing_moves]
             encoded.append(dict(state=state, parameters=to_payload(model.config)))
-        return dict(schema=SOLVED_SCHEMA, models=encoded, parents=parents)
+        return dict(schema=SOLVED_SCHEMA, shared=shared, models=encoded, parents=parents)
     if kind == "release":
         return dict(schema=1, releases=[[to_payload(sample) for sample in solved] for solved in value])
     # The ordinary contract codec requires string mapping keys. Restore these
     # sample indices explicitly, rather than silently changing their types.
-    state = replace(value, withheld={}, pairing={})
+    # phase_contig never reads state.emissions on component resume; omit the redundant E tensor (A35-05).
+    state = replace(value, emissions=np.empty((0, 0, 0, 0), dtype=np.float64), withheld={}, pairing={})
     payload = to_payload(state)
     payload["withheld"] = {str(k): list(v) for k, v in value.withheld.items()}
     payload["pairing"] = {str(k): list(v) for k, v in value.pairing.items()}
@@ -498,16 +535,17 @@ def decode_unit(unit: tuple, payload: Mapping[str, Any]) -> Any:
     kind = unit_kind(unit)
     require_schema(payload, SOLVED_SCHEMA if kind == "solve" else 1)
     if kind == "solve":
+        shared = payload.get("shared", {})
         models = []
         for saved in payload["models"]:
             state = saved["state"]
-            if set(state) != set(_MODEL_FIELDS):
+            if (set(state) | set(shared)) != set(_MODEL_FIELDS):
                 from ...core.errors import InputError
 
                 raise InputError("phase solved-model payload has incompatible fields")
             model = LabelModel.__new__(LabelModel)
             for name in _MODEL_FIELDS:
-                setattr(model, name, state[name])
+                setattr(model, name, shared[name] if name in shared else state[name])
             model.pairings = [tuple(row) for row in model.pairings]
             model.pairing_moves = [tuple(row) for row in model.pairing_moves]
             model.config = from_payload(PhaseParameters, saved["parameters"])
@@ -555,9 +593,12 @@ class PhaseMemo:
     This execution capability is deliberately not a scientific product record.
     """
 
-    def __init__(self, contig: CheckpointFile, expected: Derivation) -> None:
+    def __init__(
+        self, contig: CheckpointFile, expected: Derivation, *, skip_final_component: bool = False,
+    ) -> None:
         from pathlib import Path
 
+        from ...store.codec import FAST_CLEVEL
         from .parameters import PHASE_RELEASE_BATCH
 
         path = Path(contig.path)
@@ -566,11 +607,12 @@ class PhaseMemo:
             kind="contig",
             name=contig.name,
             nthreads=contig.nthreads,
-            clevel=contig.clevel,
+            clevel=FAST_CLEVEL,
         )
         self.identity = expected.identity
         self.batch = PHASE_RELEASE_BATCH
         self.reused = 0
+        self._skip_final_component = bool(skip_final_component)
 
     def binding(self, unit: tuple) -> tuple[str, str]:
         """Return the owned partial key and its independently derived identity."""
@@ -603,6 +645,8 @@ class PhaseMemo:
 
     def save(self, unit: tuple, value: Any) -> None:
         """Durably publish one complete unit; a test may interrupt after this returns."""
+        if self._skip_final_component and unit == (0, "component"):
+            return
         from ...store.protocol import publish
 
         key, identity = self.binding(unit)

@@ -143,9 +143,9 @@ def test_outlier_scoring_requires_the_cohort_law(known_block, config):
 
 
 def test_one_thread_block_allocates_no_site_oriented_tables(known_block, config):
-    # Cost and scope: the (L, N, c) tables exist only for a site-parallel singleton sweep.
+    # Cost and scope: unified RLE sweeps never allocate (L, N, c) site-oriented tables.
     from haplotype_reconstruction.science.discovery.fixed_k.fit import fit_starts, prepare_workspace
 
     workspace = prepare_workspace(known_block.likelihoods, known_block.observed, config.model, threads=1, bin_reset=B.BIN_RESET)
     fit_starts(workspace, [known_block.founders], config.model.max_iterations)
-    assert workspace._costs_by_site is None
+    assert getattr(workspace, "_costs_by_site", None) is None

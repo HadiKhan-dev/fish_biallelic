@@ -200,7 +200,6 @@ Each carried core or accretion unit has one section. The [accretion register](..
 - [RC11](refinement.md#rc11) — Core
 - [RC12](refinement.md#rc12) — Core
 - [RC13](refinement.md#rc13) — Core
-- [RC15](refinement.md#rc15) — Core
 - [RC16](refinement.md#rc16) — Core
 - [RC17](refinement.md#rc17) — Core
 - [RC18](refinement.md#rc18) — Core

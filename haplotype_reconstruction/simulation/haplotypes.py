@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 
 import numpy as np
 
 from ..contracts.roles import freeze_record_arrays, record_field
+
+
+def keyed_stream(name: str, seed: int, *key) -> np.random.Generator:
+    """Independent PCG64 stream keyed by realised seed and SHA-256 JSON key words."""
+    digest = hashlib.sha256(
+        json.dumps([name, *key], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).digest()
+    words = [int.from_bytes(digest[i : i + 4], "little") for i in range(0, len(digest), 4)]
+    return np.random.default_rng(np.random.SeedSequence([int(seed), *words]))
 
 
 @dataclass(frozen=True)

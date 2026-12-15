@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...contracts.contigs import AnalysisContigs
 from ...store.namespace import StoreLocation
@@ -59,6 +60,21 @@ def location(root: str | PathLike, selection: AnalysisContigs) -> str | StoreLoc
         dict(analysis=selection.document()),
         _SCOPED_PREFIXES,
     )
+
+
+def selected_contigs(manifest: Mapping[str, Any]) -> tuple[str, ...]:
+    """Included analysis contigs from ``manifest`` via shared record support."""
+    from ..record_support import included_contigs
+
+    return included_contigs(manifest)
+
+
+def progress(store: CheckpointStore, selection: AnalysisContigs) -> dict[str, Any]:
+    """Status row for a declared excluded-contig analysis namespace."""
+    from ..record_support import record_progress
+
+    key = DEFINITION + selection.namespace
+    return record_progress(store.run, key, stage="analysis")
 
 
 def output_directory(output: str | PathLike, selection: AnalysisContigs) -> Path:

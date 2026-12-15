@@ -105,7 +105,7 @@ FAILURE_LENGTH = 0.0025
 # audit: 0 production callers pass cohort=None).
 UNIFORM_HOMOZYGOTE = 0.25
 # Predictive ALT-allele probability (dimensionless probability, Bernoulli(1/2)) for an uncalled (-1) founder allele in
-# shared pair-code emissions (science.shared.emissions, assembly founder_gate, observation pilot, painting read_pairs).
+# shared pair-code emissions (science.shared.emissions, assembly founder_gate, observation pilot).
 # Kept declared at 0.5 as the minimax MNAR-safe prior (lab444 A-misc truth audit over 2,438 uncalled founder cells
 # across lowdepth, h_sparse_lowdepth and h_var_map; 19,249 sample-blocks; 183 consecutive edges): uncalled founder
 # alleles are strongly Missing Not At Random (at q < 0.10, P(true=ALT | uncalled) is 0.228-0.714, 4x-11x above mean

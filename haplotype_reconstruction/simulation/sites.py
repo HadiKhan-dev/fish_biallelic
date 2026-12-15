@@ -9,14 +9,13 @@ coordinates subtract the map at extent.start_bp, including maps with origins/tai
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-import numba as nb
 import numpy as np
 
 from ..contracts.roles import frozen_array, record_field, schema_field
 from ..core.errors import InputError
-from ..core.kernels import kernel
 from .parameters import (PROFILE_MASKED_FRACTION, PROFILE_MASKED_MEAN_BP, PROFILE_SCALES_BP,
                          PROFILE_SIGMAS, SITE_BISECTION_STEPS, SITE_CHUNK_BP)
 
@@ -226,20 +225,6 @@ def weight_chunks(extent, chromosome_map, starts_morgans, S, profile, *, chunk_s
         yield y, w
 
 
-@kernel(overloads=((nb.float64[::1], nb.float64, nb.float64, nb.float64),), cache=True)
-def _probability_sum(weights, threshold, total, correction):
-    """Sequential compensated sum carried across chunks: exactly the same addition order."""
-    for w in weights:
-        value = -np.expm1(-threshold * w)
-        new = total + value
-        if abs(total) >= abs(value):
-            correction += (total - new) + value
-        else:
-            correction += (value - new) + total
-        total = new
-    return total, correction
-
-
 def _rle_positive(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compress positive entries of ``w`` into consecutive (value, count) runs."""
     pos = w[w > 0]
@@ -351,47 +336,6 @@ def _threshold_compressed(u_vals: np.ndarray, m_counts: np.ndarray, target: floa
     return lo + 0.5 * (hi - lo)
 
 
-def _threshold(chunks, target, maximum):
-    """Compress chunks in one pass, then solve for the clock threshold via safeguarded Newton."""
-    val_parts: list[np.ndarray] = []
-    count_parts: list[np.ndarray] = []
-    for _, w in chunks():
-        vals, counts = _rle_positive(w)
-        _append_rle(val_parts, count_parts, vals, counts)
-    u_vals = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float64)
-    m_counts = np.concatenate(count_parts) if count_parts else np.empty(0, dtype=np.int64)
-    return _threshold_compressed(u_vals, m_counts, target, maximum)
-
-
-def _wide_threshold(chunks, target, lower):
-    """Extended-range fallback for finite weights requiring c beyond float64.
-
-    Keep sequential compensated additions across chunks, as in the fast kernel.
-    This path also keeps tiny positive weights when larger ones have saturated.
-    """
-    def expected(c):
-        total, correction = np.longdouble(0), np.longdouble(0)
-        for _, w in chunks():
-            for value in -np.expm1(-c * w.astype(np.longdouble)):
-                new = total + value
-                if abs(total) >= abs(value):
-                    correction += (total - new) + value
-                else:
-                    correction += (value - new) + total
-                total = new
-        return total + correction
-    lo, hi = np.longdouble(lower), 2 * np.longdouble(lower)
-    while expected(hi) < target:
-        hi *= 2
-    for _ in range(SITE_BISECTION_STEPS):
-        mid = lo + (hi - lo) / 2
-        if expected(mid) < target:
-            lo = mid
-        else:
-            hi = mid
-    return lo + (hi - lo) / 2
-
-
 def _smallest(clocks, positions, count):
     if len(clocks) <= count:
         return clocks, positions
@@ -404,14 +348,295 @@ def _smallest(clocks, positions, count):
     return clocks[chosen], positions[chosen]
 
 
+def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray, starts_bp, keys) -> np.ndarray:
+    """Exact integer bp start in [lo, hi + 1] for each separating interval."""
+    n_seg = len(starts)
+    bp = np.empty(n_seg, dtype=np.int64)
+    bp[0] = lo
+    if n_seg == 1:
+        return bp
+    cmap = getattr(chromosome_map, "chromosome", chromosome_map)
+    m0 = float(chromosome_map.cumulative_morgans(lo))
+    est_f = None
+    if hasattr(cmap, "inverse_morgans"):
+        try:
+            est_f = np.ceil(np.asarray(cmap.inverse_morgans(m0 + starts[1:]), dtype=np.float64))
+        except ValueError:
+            est_f = None
+    if est_f is None:
+        est_f = np.full(n_seg - 1, float(lo), dtype=np.float64)
+    if starts_bp is not None:
+        same = (starts[1:] == starts[:-1]) & np.isfinite(starts_bp[1:])
+        if np.any(same):
+            est_f = np.where(same, np.ceil(starts_bp[1:]), est_f)
+    bp[1:] = np.clip(est_f, float(lo), float(hi + 1)).astype(np.int64)
+
+    # Pull back any overestimate (0-1 step normally; binary search fallback across wide plateaus).
+    cand = np.flatnonzero(bp[1:] > lo) + 1
+    for _step in range(3):
+        if not len(cand):
+            break
+        rows = _separating_rows(extent, chromosome_map, bp[cand] - 1, starts, keys)
+        move = rows >= cand
+        if not np.any(move):
+            cand = np.empty(0, dtype=np.int64)
+            break
+        bp[cand[move]] -= 1
+        cand = cand[move]
+        cand = cand[bp[cand] > lo]
+    if len(cand):
+        b_lo = np.full(len(cand), lo, dtype=np.int64)
+        b_hi = bp[cand].copy()
+        while np.any(b_lo < b_hi):
+            mid = (b_lo + b_hi) // 2
+            rows = _separating_rows(extent, chromosome_map, mid, starts, keys)
+            go_left = rows >= cand
+            b_hi = np.where(go_left, mid, b_hi)
+            b_lo = np.where(go_left, b_lo, mid + 1)
+        bp[cand] = b_lo
+
+    # Push forward any underestimate (0-1 step normally; binary search fallback across wide plateaus).
+    cand = np.flatnonzero(bp[1:] <= hi) + 1
+    for _step in range(3):
+        if not len(cand):
+            break
+        rows = _separating_rows(extent, chromosome_map, bp[cand], starts, keys)
+        move = rows < cand
+        if not np.any(move):
+            cand = np.empty(0, dtype=np.int64)
+            break
+        bp[cand[move]] += 1
+        cand = cand[move]
+        cand = cand[bp[cand] <= hi]
+    if len(cand):
+        b_lo = bp[cand].copy()
+        b_hi = np.full(len(cand), hi + 1, dtype=np.int64)
+        while np.any(b_lo < b_hi):
+            mid = (b_lo + b_hi) // 2
+            rows = _separating_rows(extent, chromosome_map, mid, starts, keys)
+            go_right = rows < cand
+            b_lo = np.where(go_right, mid + 1, b_lo)
+            b_hi = np.where(go_right, b_hi, mid)
+        bp[cand] = b_lo
+    return bp
+
+
+def _split_runs_by_excluded(
+    r_starts: np.ndarray, r_counts: np.ndarray, r_vals: np.ndarray, excl: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Remove sorted unique integer positions ``excl`` from sorted disjoint runs ``(r_starts, r_counts, r_vals)``."""
+    if not len(r_starts) or not len(excl):
+        return r_starts, r_counts, r_vals
+    r_ends = r_starts + r_counts
+    idx = np.searchsorted(r_starts, excl, side="right") - 1
+    hit = (idx >= 0) & (excl < r_ends[np.maximum(idx, 0)])
+    if not np.any(hit):
+        return r_starts, r_counts, r_vals
+    ex = excl[hit]
+    cuts = np.unique(np.concatenate((r_starts, r_ends, ex, ex + 1)))
+    a, b = cuts[:-1], cuts[1:]
+    orig = np.searchsorted(r_starts, a, side="right") - 1
+    in_orig = (orig >= 0) & (a < r_ends[np.maximum(orig, 0)])
+    ex_pos = np.searchsorted(ex, a)
+    is_ex = (ex_pos < len(ex)) & (ex[np.minimum(ex_pos, len(ex) - 1)] == a)
+    keep = in_orig & ~is_ex
+    return a[keep], (b - a)[keep], r_vals[orig[keep]]
+
+
+def _exact_runs(
+    extent, chromosome_map, lo: int, hi: int, starts: np.ndarray, sep: np.ndarray, profile, excl: np.ndarray, starts_bp
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build exact positive piecewise-constant weight runs ``(starts, counts, vals)`` without per-bp loops."""
+    if lo > hi:
+        return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float64)
+    keys = None if starts_bp is None else _interval_keys(starts, starts_bp)
+    seg_bp_start = _smc_bp_starts(extent, chromosome_map, lo, hi, starts, starts_bp, keys)
+    spec = profile.specification if isinstance(profile, RealisedProfile) else profile
+    excl_in = excl[(excl >= lo) & (excl <= hi)] if len(excl) else excl
+
+    if spec.kind == "none":
+        seg_bp_end = np.r_[seg_bp_start[1:], hi + 1]
+        counts = seg_bp_end - seg_bp_start
+        keep = (counts > 0) & (sep > 0)
+        return _split_runs_by_excluded(seg_bp_start[keep], counts[keep], sep[keep], excl_in)
+
+    # Cascade profile: piecewise-constant on 10-bp cells (except rare boundary-straddling cells evaluated per bp).
+    base_scale = int(PROFILE_SCALES_BP[0])
+    c0 = (lo - 1) // base_scale
+    c1 = (hi - 1) // base_scale
+    n_cells = int(c1 - c0 + 1)
+    cell_idx = np.arange(c0, c1 + 1, dtype=np.int64)
+    cell_lo = np.maximum(lo, 1 + cell_idx * base_scale)
+    cell_hi = np.minimum(hi + 1, 1 + (cell_idx + 1) * base_scale)
+    cell_counts = cell_hi - cell_lo
+
+    logm = profile.log_cells[0][cell_idx - profile.first_cell[0]].copy()
+    for scale_i, scale in enumerate(PROFILE_SCALES_BP[1:], start=1):
+        mult = int(scale) // base_scale
+        logm += profile.log_cells[scale_i][(cell_idx // mult) - profile.first_cell[scale_i]]
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        m_val = np.exp(logm)
+
+    dirty = np.zeros(n_cells, dtype=bool)
+    if len(profile.mask_starts):
+        m_idx = np.searchsorted(profile.mask_starts, cell_lo, side="right") - 1
+        masked_lo = (m_idx >= 0) & (cell_lo < profile.mask_ends[np.maximum(m_idx, 0)])
+        m_val[masked_lo] = 0.0
+        for edge_arr in (profile.mask_starts, profile.mask_ends):
+            edge_bp = np.ceil(edge_arr).astype(np.int64)
+            in_ext = (edge_bp > lo) & (edge_bp <= hi)
+            if np.any(in_ext):
+                ci = (edge_bp[in_ext] - 1) // base_scale - c0
+                dirty[ci] = True
+                # A boundary landing at cell_lo only flips the transition between ci-1 and ci;
+                # marking ci covers any interior split and ci-1 is untouched unless straddled.
+    if len(seg_bp_start) > 1:
+        cuts = seg_bp_start[1:]
+        in_ext = (cuts > lo) & (cuts <= hi)
+        if np.any(in_ext):
+            dirty[(cuts[in_ext] - 1) // base_scale - c0] = True
+    if len(excl_in):
+        dirty[(excl_in - 1) // base_scale - c0] = True
+
+    clean = ~dirty
+    c_lo = cell_lo[clean]
+    c_cnt = cell_counts[clean]
+    s_idx = np.searchsorted(seg_bp_start, c_lo, side="right") - 1
+    with np.errstate(over="ignore", invalid="ignore"):
+        w_clean = sep[s_idx] * m_val[clean]
+    if np.any(~np.isfinite(w_clean)):
+        raise InputError("site weights S*m must be finite")
+    pos_c = w_clean > 0
+    r_starts_parts = [c_lo[pos_c]]
+    r_counts_parts = [c_cnt[pos_c]]
+    r_vals_parts = [w_clean[pos_c]]
+
+    dirty_idx = np.flatnonzero(dirty)
+    if len(dirty_idx):
+        d_lo = cell_lo[dirty_idx]
+        d_cnt = cell_counts[dirty_idx]
+        offsets = np.arange(int(d_cnt.sum()), dtype=np.int64) - np.repeat(np.cumsum(d_cnt) - d_cnt, d_cnt)
+        y_d = np.repeat(d_lo, d_cnt) + offsets
+        idx_d = _separating_rows(extent, chromosome_map, y_d, starts, keys)
+        with np.errstate(over="ignore", invalid="ignore"):
+            w_d = sep[idx_d] * profile_values(profile, y_d)
+        if np.any(~np.isfinite(w_d)):
+            raise InputError("site weights S*m must be finite")
+        if len(excl_in):
+            ep = np.searchsorted(excl_in, y_d)
+            is_ex = (ep < len(excl_in)) & (excl_in[np.minimum(ep, len(excl_in) - 1)] == y_d)
+            w_d[is_ex] = 0.0
+        pos_d = w_d > 0
+        if np.any(pos_d):
+            r_starts_parts.append(y_d[pos_d])
+            r_counts_parts.append(np.ones(int(np.count_nonzero(pos_d)), dtype=np.int64))
+            r_vals_parts.append(w_d[pos_d])
+
+    r_starts = np.concatenate(r_starts_parts) if len(r_starts_parts) > 1 else r_starts_parts[0]
+    r_counts = np.concatenate(r_counts_parts) if len(r_counts_parts) > 1 else r_counts_parts[0]
+    r_vals = np.concatenate(r_vals_parts) if len(r_vals_parts) > 1 else r_vals_parts[0]
+    order = np.argsort(r_starts)
+    return r_starts[order], r_counts[order], r_vals[order]
+
+
+def _run_hit_probs(threshold, r_vals: np.ndarray) -> np.ndarray:
+    """1 - exp(-threshold * w) clipped to [0, 1], handling float64 and longdouble thresholds."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if isinstance(threshold, np.longdouble):
+            p = (-np.expm1(-threshold * r_vals.astype(np.longdouble))).astype(np.float64)
+        else:
+            p = -np.expm1(-float(threshold) * r_vals)
+    return np.clip(p, 0.0, 1.0)
+
+
+def _sample_from_runs(
+    r_starts: np.ndarray, r_counts: np.ndarray, k_run: np.ndarray, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw ``k_run[j]`` distinct uniform integer positions from each run ``j``, returning ``(positions, run_indices)``."""
+    nz = np.flatnonzero(k_run > 0)
+    if not len(nz):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    k_nz = k_run[nz]
+    is_one = k_nz == 1
+    pos_parts: list[np.ndarray] = []
+    idx_parts: list[np.ndarray] = []
+    if np.any(is_one):
+        j1 = nz[is_one]
+        pos_parts.append(r_starts[j1] + rng.integers(0, r_counts[j1]))
+        idx_parts.append(j1)
+    if not np.all(is_one):
+        for j in nz[~is_one].tolist():
+            cnt = int(r_counts[j])
+            k = int(k_run[j])
+            if k == cnt:
+                offs = np.arange(cnt, dtype=np.int64)
+            else:
+                offs = rng.choice(cnt, size=k, replace=False).astype(np.int64)
+            pos_parts.append(int(r_starts[j]) + offs)
+            idx_parts.append(np.full(k, j, dtype=np.int64))
+    pos = np.concatenate(pos_parts) if len(pos_parts) > 1 else pos_parts[0]
+    ridx = np.concatenate(idx_parts) if len(idx_parts) > 1 else idx_parts[0]
+    return pos, ridx
+
+
+def _draw_count_from_runs(
+    r_starts: np.ndarray, r_counts: np.ndarray, r_vals: np.ndarray, count: int, rng: np.random.Generator
+) -> np.ndarray:
+    """Exact Exp(1)/w top-``count`` weighted race directly on piecewise-constant runs."""
+    picked: list[np.ndarray] = []
+    rem_starts, rem_counts, rem_vals = r_starts, r_counts, r_vals
+    need = int(count)
+    while need > 0:
+        rem_cap = int(rem_counts.sum())
+        if need >= rem_cap:
+            offs = np.arange(rem_cap, dtype=np.int64) - np.repeat(np.cumsum(rem_counts) - rem_counts, rem_counts)
+            picked.append(np.repeat(rem_starts, rem_counts) + offs)
+            break
+        if rem_cap <= max(4096, 2 * need):
+            offs = np.arange(rem_cap, dtype=np.int64) - np.repeat(np.cumsum(rem_counts) - rem_counts, rem_counts)
+            y = np.repeat(rem_starts, rem_counts) + offs
+            w = np.repeat(rem_vals, rem_counts)
+            with np.errstate(over="ignore", under="ignore"):
+                clocks = rng.exponential(1.0, len(y)).astype(np.longdouble) / w
+            _, best_y = _smallest(clocks, y, need)
+            picked.append(best_y)
+            break
+        q_target = min(rem_cap - 0.5, need + 6.0 * math.sqrt(need) + 32.0)
+        c_hi = _threshold_compressed(rem_vals, rem_counts, q_target, float(rem_vals.max()))
+        p_run = _run_hit_probs(c_hi, rem_vals)
+        k_run = rng.binomial(rem_counts, p_run)
+        n_fired = int(k_run.sum())
+        if n_fired == 0:
+            continue
+        pos_fired, ridx_fired = _sample_from_runs(rem_starts, rem_counts, k_run, rng)
+        if n_fired >= need:
+            u = rng.random(n_fired)
+            w_f = rem_vals[ridx_fired]
+            p_f = p_run[ridx_fired]
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                # Exact truncated exponential T | (T <= c_hi): inverse CDF is -log1p(-u * p) / w.
+                clocks = (-np.log1p(-u * p_f)).astype(np.longdouble) / w_f.astype(np.longdouble)
+            _, best_y = _smallest(clocks, pos_fired, need)
+            picked.append(best_y)
+            break
+        # All fired sites strictly precede every unfired site; keep them and continue by memorylessness.
+        picked.append(pos_fired)
+        need -= n_fired
+        rem_starts, rem_counts, rem_vals = _split_runs_by_excluded(
+            rem_starts, rem_counts, rem_vals, np.sort(pos_fired)
+        )
+    return np.sort(np.concatenate(picked) if len(picked) > 1 else (picked[0] if picked else np.empty(0, np.int64)))
+
+
 def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *, chunk_size=SITE_CHUNK_BP,
                exclude_positions=(), starts_bp=None):
     """Return sorted unique positions int64[L] and dropped positions int64[D].
 
-    Every eligible bp consumes one Exp(1)/w clock, in physical order; extended
-    precision retains the range of all positive finite float64 weights. Exact machine
-    ties resolve by bp order. Chunk size changes allocation only, including in the
-    per_mb bisection. Count zero and per_mb endpoints are refused by the design.
+    Exact Exp(1)/w weighted site race evaluated on piecewise-constant weight runs
+    (SMC' intervals under profile 'none', 10-bp cells with exact boundary splits
+    under profile 'cascade'). Chunk size is accepted for interface compatibility
+    and never changes the realised site set. Count zero and per_mb endpoints are
+    refused by the design.
     """
     if not isinstance(mode, SiteMode):
         mode = SiteMode(**mode)
@@ -430,59 +655,26 @@ def draw_sites(extent, chromosome_map, starts_morgans, S, profile, mode, rng, *,
         keep = sep[idx] > 0
         return y[keep].copy(), y[~keep].copy()
     excl = (
-        np.sort(np.asarray(exclude_positions, dtype=np.int64))
+        np.unique(np.asarray(exclude_positions, dtype=np.int64))
         if len(exclude_positions)
         else np.empty(0, dtype=np.int64)
     )
-
-    def chunks():
-        for y, w in weight_chunks(extent, chromosome_map, starts, sep, profile, chunk_size=chunk_size,
-                                  starts_bp=starts_bp):
-            if len(excl) and len(y):
-                # y is a contiguous integer bp range [y[0] .. y[-1]], so searchsorted locates all hits in O(log E).
-                left = int(np.searchsorted(excl, int(y[0]), side='left'))
-                right = int(np.searchsorted(excl, int(y[-1]), side='right'))
-                if left < right:
-                    w[excl[left:right] - int(y[0])] = 0.0
-            yield y, w
-    # Validate every weight, collect RLE weights for per_mb Newton solve, and check capacity before drawing clocks.
-    capacity, maximum = 0, 0.0
-    need_rle = mode.count is None
-    val_parts: list[np.ndarray] = []
-    count_parts: list[np.ndarray] = []
-    cache_single = (hi - lo + 1) <= min(int(chunk_size), 1_000_000)
-    cached_chunks: list[tuple[np.ndarray, np.ndarray]] | None = [] if cache_single else None
-    for y, w in chunks():
-        capacity += int(np.count_nonzero(w > 0))
-        maximum = max(maximum, float(w.max(initial=0)))
-        if need_rle:
-            vals, counts = _rle_positive(w)
-            _append_rle(val_parts, count_parts, vals, counts)
-        if cached_chunks is not None:
-            cached_chunks.append((y, w))
-    threshold = None
+    r_starts, r_counts, r_vals = _exact_runs(extent, chromosome_map, lo, hi, starts, sep, profile, excl, starts_bp)
+    capacity = int(r_counts.sum())
+    maximum = float(r_vals.max(initial=0.0))
     if mode.count is not None:
         if mode.count > capacity:
             raise InputError(f'count {mode.count} exceeds eligible-position capacity {capacity}')
-    else:
-        _, end = _bounds(extent)
-        target = mode.per_mb * end / 1e6
-        if not np.isfinite(target) or not 0 < target < capacity:
-            raise InputError(f'per_mb target {target} must be strictly between zero and capacity {capacity}')
-        u_vals = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float64)
-        m_counts = np.concatenate(count_parts) if count_parts else np.empty(0, dtype=np.int64)
-        threshold = _threshold_compressed(u_vals, m_counts, target, maximum)
-    best_c, best_y, retained = np.empty(0, np.longdouble), np.empty(0, np.int64), []
-    for y, w in (cached_chunks if cached_chunks is not None else chunks()):
-        eligible = w > 0
-        y, w = y[eligible], w[eligible]
-        with np.errstate(over='ignore', under='ignore'):
-            clocks = rng.exponential(1.0, len(y)).astype(np.longdouble) / w
-        if mode.count is not None:
-            best_c, best_y = _smallest(np.concatenate((best_c, clocks)), np.concatenate((best_y, y)), mode.count)
-        else:
-            retained.append(y[clocks <= threshold])
-    positions = np.sort(best_y) if mode.count is not None else np.concatenate(retained)
+        positions = _draw_count_from_runs(r_starts, r_counts, r_vals, int(mode.count), rng)
+        return positions, np.empty(0, np.int64)
+    target = mode.per_mb * (hi - lo + 1) / 1e6
+    if not np.isfinite(target) or not 0 < target < capacity:
+        raise InputError(f'per_mb target {target} must be strictly between zero and capacity {capacity}')
+    threshold = _threshold_compressed(r_vals, r_counts, target, maximum)
+    p_run = _run_hit_probs(threshold, r_vals)
+    k_run = rng.binomial(r_counts, p_run)
+    positions, _ = _sample_from_runs(r_starts, r_counts, k_run, rng)
+    positions.sort()
     return positions, np.empty(0, np.int64)
 
 

@@ -9,21 +9,46 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..configure import ResolvedConfiguration
     from ...contracts.genetic_map import GeneticMapSet
+    from ...store.store import CheckpointStore
+    from ..configure import ResolvedConfiguration
+    from ..inputs.protocol import ProductInputs
 
 import numpy as np
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
+from ...contracts.payload import from_payload
 from ...contracts.pedigree import ParentEdges
-from ...contracts.phase import PhasedSamples
+from ...contracts.phase import PhaseDiagnostics, PhasedSamples
 from ...contracts.recombination import Recombination
-from ...core.errors import InvariantError
+from ...contracts.roles import require_schema
+from ...core.errors import InvariantError, SettingsError
 from ...science.recombination.follow import map_chromosome
 from ...science.recombination.parameters import RecombinationParameters
 from ...store.container import CheckpointFile
 from ...store.protocol import Derivation, is_complete, mark_complete, read_items
+from ..context import StageRun
+from ..framework import RecordKey, ResourceRequest, Task
+from ..inputs.products import task_inputs
 from . import records
+
+# Recombination reads only meiosis chains, bin axes, site positions/components and diagnostics from phase,
+# skipping calls, frame_undetermined, coverage and phase_breaks (~10.5x less resident RAM per contig).
+_PHASE_RECOMBINATION_ITEMS = (
+    "schema",
+    "contig",
+    "sample_ids",
+    "positions",
+    "component_ids",
+    "bin_edges",
+    "bin_edge_offsets",
+    "bin_centers",
+    "edges_identity",
+    "chain_source",
+    "chain_support",
+    "chain_reset",
+    "diagnostics",
+)
 
 
 def validate_inputs(phase: PhasedSamples, edges: ParentEdges, genetic_map: ChromosomeGeneticMap) -> None:
@@ -61,6 +86,7 @@ def publish_contig(
     expected: Derivation,
     *,
     reverse: bool = False,
+    bound: bool = False,
 ) -> Recombination:
     """Bind before resume, then publish and mark completion only after all checks pass."""
     validate_inputs(phase, edges, genetic_map)
@@ -77,38 +103,79 @@ def publish_contig(
     )
     if actual.identity != expected.identity:
         raise InvariantError("recombination task inputs differ from its supplied derivation")
-    saved = records.load(file, expected)
+    saved = records.load(file, expected, bound=bound)
     if saved is not None:
         mark_complete(file, records.KEY, {records.KEY: expected.identity})
         return saved
     product = execute_recombination(phase, edges, parameters, genetic_map, reverse=reverse)
-    records.write(file, expected, product)
+    records.write(file, expected, product, bound=True)
     mark_complete(file, records.KEY, {records.KEY: expected.identity})
     return product
 
 
-from ..inputs.products import task_inputs, required_product
-from ..context import StageRun
-from ..framework import Task, RecordKey, ResourceRequest
+def _load_phase_chains(reader: ProductInputs, file: CheckpointFile, contig: str) -> PhasedSamples:
+    """Selectively decode only the meiosis-chain and axis fields of PhasedSamples."""
+    from ..phase import records as phase_records
+
+    request = reader.request(phase_records, "phase", contig)
+    saved = None if request is None else read_items(file, request.key, request.identity, _PHASE_RECOMBINATION_ITEMS)
+    if saved is None:
+        raise SettingsError(f"{contig}: required publication is missing")
+    require_schema(saved.payload, request.schema)
+    payload = saved.payload
+    return PhasedSamples(
+        contig=str(payload["contig"]),
+        sample_ids=tuple(payload["sample_ids"]),
+        positions=payload["positions"],
+        component_ids=payload["component_ids"],
+        bin_edges=payload["bin_edges"],
+        bin_edge_offsets=payload["bin_edge_offsets"],
+        bin_centers=payload["bin_centers"],
+        calls=np.zeros((0, 0, 2), dtype=np.int8),
+        coverage=np.zeros((0, 2), dtype=np.int64),
+        coverage_offsets=np.zeros(0, dtype=np.int64),
+        edges_identity=str(payload["edges_identity"]),
+        frame_undetermined=np.zeros((0, 0), dtype=np.int8),
+        phase_breaks=np.zeros(0, dtype=np.int64),
+        phase_break_offsets=np.zeros(0, dtype=np.int64),
+        chain_source=payload.get("chain_source"),
+        chain_support=payload.get("chain_support"),
+        chain_reset=payload.get("chain_reset"),
+        diagnostics=from_payload(PhaseDiagnostics, payload["diagnostics"]),
+    )
+
+
+def _load_pedigree_edges(reader: ProductInputs, store: CheckpointStore) -> ParentEdges:
+    """Selectively decode only ParentEdges from the checked pedigree publication."""
+    from ..pedigree import records as pedigree_records
+
+    request = reader.request(pedigree_records, "pedigree", None)
+    saved = None if request is None else read_items(store.run, request.key, request.identity, ("schema", "edges"))
+    if saved is None or "edges" not in saved.payload:
+        raise SettingsError("None: required publication is missing")
+    require_schema(saved.payload, request.schema)
+    edges = from_payload(ParentEdges, saved.payload["edges"])
+    if not isinstance(edges, ParentEdges):
+        raise InvariantError("recombination upstream reader did not return the parent-edges contract")
+    return edges
 
 
 def run(
     root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMapSet
 ) -> str:
     """Execute recombination against checked phase and conditioned edges, binding before resume."""
-    from ..pedigree import records as pedigree_records
-    from ..phase import records as phase_records
-    from ..recombination import records
-    from ..recombination.tasks import publish_contig
     from ..relatedness.working_map import working_maps
 
     reader, store = task_inputs(root)
-    from ...contracts.roles import require_schema
-
     file = store.contig(contig)
     reverse = reader.manifest["ties"]["reverse"]
-    expected = records.expected(store, reader.manifest, product="recombination", contig=contig,
-                                parameters=resolved.parameters.recombination)
+    expected = records.expected(
+        store,
+        reader.manifest,
+        product="recombination",
+        contig=contig,
+        parameters=resolved.parameters.recombination,
+    )
     saved = read_items(file, records.KEY, expected.identity, ("schema",))
     if saved is not None:
         require_schema(saved.payload, records.RecombinationAdapter.schema)
@@ -119,16 +186,19 @@ def run(
             mark_complete(file, records.KEY, {records.KEY: expected.identity})
         return expected.identity
 
-    phase = required_product(reader, phase_records, "phase", contig)
-    pedigree = required_product(reader, pedigree_records, "pedigree", None)
+    # Verify/publish the persistent binding before decoding upstream arrays.
+    records.bind(file, expected)
+    phase = _load_phase_chains(reader, file, contig)
+    edges = _load_pedigree_edges(reader, store)
     publish_contig(
         file,
         phase,
-        pedigree.edges,
+        edges,
         resolved.parameters.recombination,
         working_maps(store, reader.manifest, maps).for_contig(contig),
         expected,
         reverse=reverse,
+        bound=True,
     )
     return expected.identity
 

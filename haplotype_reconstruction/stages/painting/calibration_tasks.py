@@ -1,7 +1,6 @@
 """CPU-budgeted per-contig fits and durable calibration reductions."""
 
 from contextlib import ExitStack
-from dataclasses import replace
 from functools import partial
 from itertools import batched
 from math import fsum
@@ -14,9 +13,11 @@ from ...contracts.panels import materialise_released
 from ...core.concurrency import threaded_each
 from ...core.errors import InvariantError, SettingsError
 from ...engine.cpu import CpuBudget, budget_context, thread_team
+from ...engine.memory import MEMORY_SOFT_FRACTION, current_governor
 from ...engine.records import record_diagnostic
+from ...engine.runtime import memory_pressure
 from ...science.painting import calibration as science
-from ...science.painting import observation_fit, read_calibration
+from ...science.painting import observation_fit
 from ...science.shared.cohort import GenotypePredictions
 from ...store.protocol import claim, publish, read_items, resume
 from ..framework import Expansion, RecordKey, ResourceRequest, Task, TaskKey
@@ -47,11 +48,12 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, *
 
     ``cores`` sets the requested sample batch. The scheduler controls the kernel team.
     """
+    from ...contracts.roles import require_schema
     from ..assembly import records as assembly_records
     from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import working_maps
-    from .tasks import read_evidence, windowed_emissions, _at_batch_boundary
+    from .evidence_windows import WindowEvidence, _at_batch_boundary, windowed_emissions
 
     began = perf_counter()
     reader, store = task_inputs(root)
@@ -62,33 +64,46 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, *
     painting = resolved.parameters.painting
     file = store.contig(contig)
     panels = materialise_released(assembled.components, assembled.prepared)
-    with read_evidence(file, ev.identity) as source:
-        # All fold passes reuse one compact resident evidence view.
-        likelihoods = evidence_records.load_likelihoods(file, expected_identity=ev.identity)
-        observed = evidence_records.load_observed(file, expected_identity=ev.identity, likelihoods=likelihoods)
-        source = replace(source, likelihoods=likelihoods, observed=observed)
-        builder = partial(
-            _at_batch_boundary,
-            partial(windowed_emissions, sample_tile=batch, cohort=source.loo_frequencies, allele_misread=allele_misread),
-            batch,
-        )
-        if function in (science.divisor_unit, science.divisor_scores):
-            options["allele_misread"] = allele_misread
-        if function is science.reference_fold:
-            sharing = evidence_records.load_read_sharing(file, ev.identity)
-            options["read_sharing_reach_bp"] = 0 if sharing is None else int(sharing.consumer_curve()[2])
-        # Initial BACKGROUND mass for per-component MAP-EM refinement in every model fit: discovery's contig
-        # unexplained-copy estimate (matching painting).
-        options["copy_mass"] = discovery_records.copy_mass(store, manifest, contig).mass
-        value = function(
-            panels,
-            source,
-            painting,
-            working_maps(store, manifest, maps).for_contig(contig),
-            batch_samples=batch,
-            emission_builder=builder,
-            **options,
-        )
+    # A23-S3: read compact header + resident likelihoods/observed directly without opening unused WindowArrays.
+    found = read_items(
+        file, "evidence", ev.identity, ("schema", "contig", "sample_ids", "payload_identity", "loo_frequencies")
+    )
+    if found is None:
+        raise InvariantError("painting calibration requires the evidence record")
+    payload = found.payload
+    require_schema(payload, evidence_records.SCHEMA)
+    likelihoods = evidence_records.load_likelihoods(file, expected_identity=ev.identity)
+    observed = evidence_records.load_observed(file, expected_identity=ev.identity, likelihoods=likelihoods)
+    source = WindowEvidence(
+        payload["contig"],
+        tuple(payload["sample_ids"]),
+        likelihoods,
+        observed,
+        payload["payload_identity"],
+        np.asarray(payload["loo_frequencies"], dtype=np.float32),
+    )
+    builder = partial(
+        _at_batch_boundary,
+        partial(windowed_emissions, sample_tile=batch, cohort=source.loo_frequencies, allele_misread=allele_misread),
+        batch,
+    )
+    if function in (science.divisor_unit, science.divisor_scores):
+        options["allele_misread"] = allele_misread
+    if function is science.reference_fold:
+        sharing = evidence_records.load_read_sharing(file, ev.identity)
+        options["read_sharing_reach_bp"] = 0 if sharing is None else int(sharing.consumer_curve()[2])
+    # Initial BACKGROUND mass for per-component MAP-EM refinement in every model fit: discovery's contig
+    # unexplained-copy estimate (matching painting).
+    options["copy_mass"] = discovery_records.copy_mass(store, manifest, contig).mass
+    value = function(
+        panels,
+        source,
+        painting,
+        working_maps(store, manifest, maps).for_contig(contig),
+        batch_samples=batch,
+        emission_builder=builder,
+        **options,
+    )
     return value, perf_counter() - began
 
 
@@ -255,7 +270,7 @@ def _read_sharing(store, manifest, contig):
 def _strengths(config, read, contigs):
     """Pool the scalar held-out scores and select the two strengths with the existing tie rule."""
     if read:
-        return read_calibration.confidence_divisor(config), read_calibration.path_divisor(config), ()
+        return float(config.confidence_divisor), float(config.path_divisor), ()
     grid = sorted(set(config.divisor_grid))
     if len(grid) == 1:
         return float(grid[0]), float(grid[0]), ()
@@ -336,14 +351,12 @@ def _gather_reference(root, contig, folds, *, team=1):
             evidence_id = evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
             gl = evidence_records.load_likelihoods(file, expected_identity=evidence_id)
             observed = evidence_records.load_observed(file, expected_identity=evidence_id, likelihoods=gl)
-            all_positions = evidence_records.load_arrays(
-                file, ("positions",), expected_identity=evidence_id
-            )["positions"]
-            site_positions = np.ascontiguousarray(all_positions[sites], dtype=np.int64)
-            cells = observation_fit.collect_cells(gl, observed, sites, own, sums, team, positions=site_positions)
+            # A23-P5: omit redundant 193.5 MB/chr int64 positions array; _pooled_cells reconstructs positions
+            # directly from compact int32 markers + evidence/positions.
+            cells = observation_fit.collect_cells(gl, observed, sites, own, sums, team, positions=None)
             publish(file, request.key, request.identity, dict(
                 schema=1, sites=sites, own=own, sums=sums, coefficients=cells.coefficients, offsets=cells.offsets,
-                markers=cells.markers, positions=cells.positions, fold_seconds=fold_seconds,
+                markers=cells.markers, fold_seconds=fold_seconds,
                 seconds=perf_counter() - wall, cpu_seconds=process_time() - cpu,
             ))
     return request.identity
@@ -364,24 +377,28 @@ def _reference_expansion(root, contig, resolved, maps, ties, cores):
     divisor, _, _ = _strengths(config, read, scores)
     folds = range(config.observation_fit_folds)
     team = min(DIVISOR_FOLD_CORES, max(1, cores // len(folds)))
-    # Real TroMau's folds have serial model and relabelling steps. Give small
-    # cohorts one seat per fold and use independent folds to fill the node.
-    # Larger views keep the existing lease to bound their concurrent memory.
-    fold_team = 1 if len(manifest["sample_ids"]) <= 128 else team
+    # A23-P6 / A35-06: size fold_team to fill the node when total (contigs * folds) < cores instead of pinning 1t.
+    small_team = max(1, min(DIVISOR_FOLD_CORES, cores // max(1, len(contigs) * len(folds))))
+    fold_team = small_team if len(manifest["sample_ids"]) <= 128 else team
     tasks = tuple(Task(
         TaskKey("calibration_reference", "fold", contig, str(fold)), _reference_fold,
         (root, contig, resolved, maps, ties, fold, divisor), resources=ResourceRequest(fold_team, fold_team),
         thread_argument="team", outputs=(RecordKey(contig, records.reference_fold_key(fold)),),
     ) for fold in folds)
+    # A23-P6: gather is mostly I/O + single-contig collect_cells; keep ResourceRequest elastic instead of fixed (team, team).
+    gather_cap = max(1, min(4, team))
     gather = Task(
         TaskKey("calibration_reference", "gather", contig), _gather_reference, (root, contig, folds),
-        depends_on=tuple(task.key for task in tasks), resources=ResourceRequest(team, team), thread_argument="team",
+        depends_on=tuple(task.key for task in tasks), resources=ResourceRequest(1, gather_cap), thread_argument="team",
     )
     return Expansion(tasks, gather)
 
 
-def _pooled_cells(store, manifest, contigs):
-    """Load each coefficient shard once and group it into disjoint sample spans."""
+OUTLIER_STREAM_THRESHOLD_BYTES = 2 << 30
+
+
+def _pooled_cells(store, manifest, contigs, *, stream_threshold_bytes: int = OUTLIER_STREAM_THRESHOLD_BYTES):
+    """Load each coefficient shard once and group it into disjoint sample spans, or stream per contig above threshold."""
     headers = threaded_each(
         lambda c: _stored(store, manifest, "reference", c, fields=("offsets", "fold_seconds", "seconds", "cpu_seconds")),
         contigs,
@@ -389,56 +406,165 @@ def _pooled_cells(store, manifest, contigs):
     shard_counts = [np.diff(row["offsets"]) for row in headers]
     counts = np.sum(shard_counts, axis=0, dtype=np.int64)
     offsets = np.r_[0, counts.cumsum()]
-    cursor = offsets[:-1].copy()
-    coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
-    fine_blocks = np.empty(offsets[-1], dtype=np.int32)
     fine_width = observation_fit.SANDWICH_WINDOWS_BP[0]
     coarse_width = observation_fit.SANDWICH_WINDOWS_BP[-1]
     ratio = coarse_width // fine_width
     int32_max = int(np.iinfo(np.int32).max)
 
+    def load_coefficients(contig):
+        shard = _stored(store, manifest, "reference", contig, fields=("coefficients",))
+        return np.asarray(shard["coefficients"], dtype=np.float64)
+
     def load(contig):
+        if store is not None:
+            from ..evidence import records as evidence_records
+
+            shard = _stored(store, manifest, "reference", contig, fields=("coefficients", "markers"))
+            ev = evidence_records.expected(store, manifest, product="evidence", contig=contig)
+            ev_pos = evidence_records.load_arrays(
+                store.contig(contig), ("positions",), expected_identity=ev.identity
+            )["positions"]
+            return dict(coefficients=shard["coefficients"], markers=shard["markers"], evidence_positions=ev_pos)
         return _stored(store, manifest, "reference", contig, fields=("coefficients", "positions"))
 
+    # A36-11: above stream_threshold_bytes on multi-contig runs, stream per-contig sufficient statistics
+    # instead of concurrently materialising float64[M, 4] + int32[M] (~67 GiB at N=300). When the caller
+    # leaves the default threshold, scale it up to 40% of live available RAM so moderate WGS cohorts
+    # (e.g. bc8 ~6-8 GiB, TroMau ~10-15 GiB) stay resident instead of re-decompressing shards every
+    # L-BFGS-B iteration (~19x faster) while large N=300 cohorts still stream cleanly.
+    total_cells = int(offsets[-1])
+    pooled_bytes = total_cells * (4 * np.dtype(np.float64).itemsize + np.dtype(np.int32).itemsize)
+    threshold = int(stream_threshold_bytes)
+    if threshold == OUTLIER_STREAM_THRESHOLD_BYTES:
+        pressure = memory_pressure()
+        governor = current_governor()
+        avail = 0
+        if pressure is not None:
+            used, limit, available = pressure
+            if governor is not None:
+                limit = min(limit, governor.limit)
+            avail = max(0, min(available, int(MEMORY_SOFT_FRACTION * limit) - max(used, limit - available)))
+        elif governor is not None:
+            used, limit = governor.pressure_sample()
+            avail = max(0, int(MEMORY_SOFT_FRACTION * limit) - used)
+        if avail > 0:
+            threshold = max(threshold, int(0.4 * avail))
+    if len(contigs) > 1 and total_cells > 0 and pooled_bytes > threshold:
+        active = [
+            (contig, np.asarray(header["offsets"], dtype=np.int64))
+            for contig, header in zip(contigs, headers, strict=True)
+            if int(header["offsets"][-1]) > int(header["offsets"][0])
+        ]
+
+        def _stream_coeffs(idx: int):
+            contig, local_offsets = active[idx]
+            return load_coefficients(contig), local_offsets
+
+        def _stream_blocks(idx: int):
+            contig, local_offsets = active[idx]
+            shard = load(contig)
+            coeffs = np.asarray(shard["coefficients"], dtype=np.float64)
+            lo_all, hi_all = int(local_offsets[0]), int(local_offsets[-1])
+            if "positions" in shard:
+                active_pos = np.asarray(shard["positions"][lo_all:hi_all], dtype=np.int64)
+                full_pos = np.asarray(shard["positions"], dtype=np.int64)
+                ev_pos = None
+                shard_markers = None
+            else:
+                ev_pos = np.asarray(shard["evidence_positions"], dtype=np.int64)
+                shard_markers = shard["markers"]
+                active_pos = ev_pos[shard_markers[lo_all:hi_all]]
+                full_pos = None
+            pos_min, pos_max = int(active_pos.min()), int(active_pos.max())
+            n_slots = ratio * ((pos_max - pos_min) // coarse_width + 1)
+            if n_slots - 1 > int32_max:
+                raise OverflowError(
+                    f"calibration fine_blocks index {n_slots - 1} exceeds int32 maximum {int32_max}"
+                )
+            fb = np.empty(len(coeffs), dtype=np.int32)
+            for lo, hi in zip(local_offsets[:-1], local_offsets[1:], strict=True):
+                if hi <= lo:
+                    continue
+                pos_slice = ev_pos[shard_markers[lo:hi]] if ev_pos is not None else full_pos[lo:hi]
+                fb_slice, _ = observation_fit.symmetric_fine_blocks(
+                    pos_slice, pos_min, pos_max, fine_width, coarse_width
+                )
+                fb[lo:hi] = fb_slice
+            return coeffs, local_offsets, fb, n_slots
+
+        return (
+            observation_fit.StreamedCells(
+                offsets=offsets,
+                n_contigs=len(active),
+                load_coefficients=_stream_coeffs,
+                load_blocks=_stream_blocks,
+            ),
+            headers,
+        )
+
+    cursor = offsets[:-1].copy()
+    coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
+    fine_blocks = np.empty(offsets[-1], dtype=np.int32)
+
     def scatter(part):
-        shard, local_offsets, starts, fine_origin, pos_base = part
+        shard, local_offsets, starts, fine_origin, pos_min, pos_max = part
         shard_coeffs = shard["coefficients"]
-        shard_pos = shard["positions"]
+        ev_pos = shard.get("evidence_positions")
+        if ev_pos is not None:
+            ev_pos = np.asarray(ev_pos, dtype=np.int64)
+            shard_markers = shard["markers"]
+        else:
+            shard_pos = shard["positions"]
         for start, lo, hi in zip(starts, local_offsets[:-1], local_offsets[1:], strict=True):
             if hi <= lo:
                 continue
             stop = start + hi - lo
             coefficients[start:stop] = shard_coeffs[lo:hi]
-            pos_slice = np.asarray(shard_pos[lo:hi], dtype=np.int64)
-            fine_blocks[start:stop] = (pos_slice - pos_base) // fine_width + fine_origin
+            if ev_pos is not None:
+                pos_slice = ev_pos[shard_markers[lo:hi]]
+            else:
+                pos_slice = np.asarray(shard_pos[lo:hi], dtype=np.int64)
+            # A37-11: mirror-symmetric centered fine blocks per contig (coarse-aligned so no block crosses contigs).
+            fb_slice, _ = observation_fit.symmetric_fine_blocks(pos_slice, pos_min, pos_max, fine_width, coarse_width)
+            fine_blocks[start:stop] = fb_slice + fine_origin
 
     fine_origin = 0
-    # Overlap I/O and copying for ordinary chromosomes without multiplying
-    # the temporary working set for large coefficient shards.
+    # A36-11: lower batch_size cutoff from 1 GiB to 256 MiB so large shards (e.g. 740 MiB/chr on bc8) stream 1
+    # contig at a time instead of holding 4x = 3.7 GiB transient shards simultaneously.
     largest = max((int(row["offsets"][-1]) for row in headers), default=0)
-    cell_bytes = coefficients.itemsize * coefficients.shape[1] + np.dtype(np.int64).itemsize
-    batch_size = 4 if largest * cell_bytes <= (1 << 30) else 1
+    cell_bytes = coefficients.itemsize * coefficients.shape[1] + (
+        np.dtype(np.int32).itemsize if store is not None else np.dtype(np.int64).itemsize
+    )
+    batch_size = 4 if largest * cell_bytes <= (256 << 20) else 1
     for batch in batched(zip(contigs, headers, shard_counts, strict=True), batch_size):
-        shards = threaded_each(load, (c for c, _, _ in batch))
+        shards = [load(batch[0][0])] if len(batch) == 1 else threaded_each(load, (c for c, _, _ in batch))
         parts = []
         for shard, (_, header, lengths) in zip(shards, batch, strict=True):
             local_offsets = header["offsets"]
             lo_all = int(local_offsets[0])
             hi_all = int(local_offsets[-1])
             if hi_all > lo_all:
-                active_pos = shard["positions"][lo_all:hi_all]
-                pos_base = int(active_pos.min())
-                span_bp = int(active_pos.max()) - pos_base
+                if "positions" in shard:
+                    active_pos = shard["positions"][lo_all:hi_all]
+                else:
+                    ev_pos = np.asarray(shard["evidence_positions"], dtype=np.int64)
+                    active_pos = ev_pos[shard["markers"][lo_all:hi_all]]
+                pos_min = int(active_pos.min())
+                pos_max = int(active_pos.max())
+                span_bp = pos_max - pos_min
                 # Align each contig to the coarse physical sandwich width so no block crosses a contig boundary.
                 next_origin = fine_origin + ratio * (span_bp // coarse_width + 1)
                 if next_origin - 1 > int32_max:
                     raise OverflowError(
                         f"pooled calibration fine_blocks index {next_origin - 1} exceeds int32 maximum {int32_max}"
                     )
-                parts.append((shard, local_offsets, cursor.copy(), fine_origin, pos_base))
+                parts.append((shard, local_offsets, cursor.copy(), fine_origin, pos_min, pos_max))
                 fine_origin = next_origin
             cursor += lengths
-        threaded_each(scatter, parts)
+        if len(parts) == 1:
+            scatter(parts[0])
+        elif parts:
+            threaded_each(scatter, parts)
         del shards, parts, shard
     return observation_fit.Cells(coefficients, offsets, fine_blocks=fine_blocks), headers
 
@@ -465,11 +591,7 @@ def run(root, product, contig, resolved, maps, ties, *, cores=1):
             analysed = tuple(AnalysisContigs.from_manifest(manifest).included)
 
             def get(which, c=None):
-                q = records.expected(store, manifest, product=which, contig=c)
-                saved = resume(store.run if c is None else store.contig(c), q.key, q.identity)
-                if saved is None:
-                    raise RuntimeError(f"calibration prerequisite missing: {which}/{c}")
-                return saved.payload
+                return _stored(store, manifest, which, c)
 
             if product == "read_setup":
                 payload = dict(schema=1, **_read_sharing(store, manifest, contig))
@@ -481,11 +603,16 @@ def run(root, product, contig, resolved, maps, ties, *, cores=1):
                 # libraries, 24 fit threads used 86% of their lease and 268 CPU s
                 # versus 66% and 378 CPU s at 76 threads on the same node.
                 with thread_team(cap=4 if small_cohort else None) as width, budget_context(CpuBudget.fixed(width)):
-                    setups = dict(zip(analysed, threaded_each(lambda c: get("read_setup", c), analysed), strict=True))
+                    setups = (
+                        dict(zip(analysed, threaded_each(lambda c: get("read_setup", c), analysed), strict=True))
+                        if config.read_classes > 1
+                        else {}
+                    )
                     pilot = observation_records.outlier_rate_blocks(reader, store)
                     cells, references = _pooled_cells(store, manifest, analysed)
                 with thread_team(cap=24 if small_cohort else None):
                     fitted = observation_fit.fit(cells, pilot, start_fit=_timed_observation_start)
+                del cells
                 rates = fitted.pop("sample_rates")
                 rates = () if rates is None else tuple(map(float, rates))
                 epsilon = fitted.pop("epsilon")
@@ -593,7 +720,7 @@ def task(key, context, *, gather_only=False):
             key, run_divisor, (context.root, contig, context.resolved, context.maps, context.ties),
             kwargs=dict(cores=context.cores, gather_only=gather_only), outputs=outputs,
         )
-    threads = context.cores if product == "outlier" else 1
+    threads = context.cores if product == "outlier" else (min(context.cores, 4) if product == "read_setup" else 1)
     return Task(
         key,
         run,

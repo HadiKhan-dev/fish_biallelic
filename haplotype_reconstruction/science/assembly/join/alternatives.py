@@ -511,6 +511,17 @@ def resolve_replays(
     if not replay.complete:
         # Preserve the complete domain, including alternatives not executed because
         # the joint tree exceeded the bound or its forced prefix did not reproduce.
+        # Deduplicate matching decision-point entries by upgrading the richer branch
+        # record's status to unresolved_replay_budget instead of emitting both records.
+        budget_keys = {_family_key(family) for family in replay.unresolved_families}
+        families = [
+            (
+                {**family, "status": "unresolved_replay_budget"}
+                if family.get("unresolved_search", False) and _family_key(family) in budget_keys
+                else family
+            )
+            for family in families
+        ]
         families.extend(replay.unresolved_families)
     distinct: dict[tuple, dict] = {}
     for family in families:
@@ -604,7 +615,7 @@ def observed_plateau_family(
         reverse=tie_settings.reverse,
     )
     links = None if linkage is None else [sum(linkage(path) for path in key) for key in panels]
-    members = sorted(tie_rules.symmetric_members(classes, links, reverse=tie_settings.reverse))
+    members = sorted(tie_rules.symmetric_members(classes, links, contents=panels, reverse=tie_settings.reverse))
     if panels.index(nominal) not in members:
         return None
     return dict(

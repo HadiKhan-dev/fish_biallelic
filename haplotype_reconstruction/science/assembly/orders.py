@@ -274,7 +274,14 @@ def linkage_order(result: ties.TieClasses, links, contents, kind: str = "beam", 
     return out
 
 
-def symmetric_members(result: ties.TieClasses, links, kind: str = "beam", *, reverse: bool = False) -> list:
+def symmetric_members(
+    result: ties.TieClasses,
+    links,
+    kind: str = "beam",
+    *,
+    contents=None,
+    reverse: bool = False,
+) -> list:
     """The elements a tie-class decision's winner is still tied with once the data criteria are used: the members
     of its class (not wider than WIDE_CLASS_QUANTA x q) that are also tied with it on the linker score (all of them
     without links). Empty when the data decide. A non-empty list is a fully symmetric decision, decided by the
@@ -289,10 +296,19 @@ def symmetric_members(result: ties.TieClasses, links, kind: str = "beam", *, rev
         return members
     values = [float(links[m]) for m in members]
     finite = [abs(v) for v in values if np.isfinite(v)]
-    sub = ties.tie_classes(values, quantum(kind, max(finite) if finite else 0.0), descending=True, reverse=reverse)
+    sub = ties.tie_classes(
+        values,
+        quantum(kind, max(finite) if finite else 0.0),
+        content=None if contents is None else [contents[m] for m in members],
+        descending=True,
+        reverse=reverse,
+    )
     if not sub.tied_winner:
         return []
-    return [members[k] for k in sub.members(int(sub.classes[sub.winner]))]
+    sub_c = int(sub.classes[sub.winner])
+    if float(sub.spans[sub_c]) > ties.WIDE_CLASS_QUANTA * float(sub.quantum):
+        return []
+    return [members[k] for k in sub.members(sub_c)]
 
 
 __all__ += ["sort_panel", "path_codes", "path_class_order", "linkage_order", "symmetric_members"]

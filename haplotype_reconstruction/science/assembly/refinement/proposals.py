@@ -269,6 +269,13 @@ def _extend(parent_n, parent_c, emis, col, focal, row, first, second, penalty, o
     """
     samples, states = parent_n.shape
     bins = emis.shape[2]
+    pidx = np.empty(states, np.int64)
+    for z in range(states):
+        a = first[z]
+        b = second[z]
+        ra = row if a == focal else col[a]
+        rb = row if b == focal else col[b]
+        pidx[z] = pair_index(ra, rb)
     total = 0.0
     for s in range(samples):
         for z in range(states):
@@ -276,14 +283,10 @@ def _extend(parent_n, parent_c, emis, col, focal, row, first, second, penalty, o
         for bn in range(bins):
             sw = row_max(out_n[s]) - penalty
             for z in range(states):
-                a = first[z]
-                b = second[z]
-                ra = row if a == focal else col[a]
-                rb = row if b == focal else col[b]
                 v = out_n[s, z]
                 if sw > v:
                     v = sw
-                out_n[s, z] = v + emis[s, pair_index(ra, rb), bn]
+                out_n[s, z] = v + emis[s, pidx[z], bn]
         m = row_max(out_n[s])
         lo = m - penalty
         for z in range(states):
@@ -402,23 +405,54 @@ def _state_tables(emis, col, first, second):
     by = np.zeros((samples, bins, bins), np.int64)
     mx = np.full((samples, bins, bins), -np.inf)
     my = np.full((samples, bins, bins), -np.inf)
+    pidx = np.empty(states, np.int64)
+    for z in range(states):
+        pidx[z] = pair_index(col[first[z]], col[second[z]])
+    if bins == 1:
+        for s in range(samples):
+            bval = -np.inf
+            fx = 0
+            fy = 0
+            for z in range(states):
+                v = emis[s, pidx[z], 0]
+                P[s, z, 0] = v
+                T[s, z, 0] = v
+                if v > bval:
+                    bval = v
+                    fx = first[z]
+                    fy = second[z]
+            best[s, 0, 0] = bval
+            bx[s, 0, 0] = fx
+            by[s, 0, 0] = fy
+            mvx = -np.inf
+            mvy = -np.inf
+            for z in range(states):
+                v = P[s, z, 0]
+                fz0 = first[z]
+                fz1 = second[z]
+                if fz0 != fx and fz1 != fx and v > mvx:
+                    mvx = v
+                if fz0 != fy and fz1 != fy and v > mvy:
+                    mvy = v
+            mx[s, 0, 0] = mvx
+            my[s, 0, 0] = mvy
+        return P, T, best, bx, by, mx, my
     runs = np.empty((states, bins, bins))
     for s in range(samples):
         for z in range(states):
-            ra = col[first[z]]
-            rb = col[second[z]]
+            pz = pidx[z]
             acc = 0.0
             for k in range(bins):
-                acc += emis[s, pair_index(ra, rb), k]
+                acc += emis[s, pz, k]
                 P[s, z, k] = acc
             acc = 0.0
             for k in range(bins - 1, -1, -1):
-                acc += emis[s, pair_index(ra, rb), k]
+                acc += emis[s, pz, k]
                 T[s, z, k] = acc
             for a in range(bins):
                 run = 0.0
                 for c in range(a, bins):
-                    run += emis[s, pair_index(ra, rb), c]
+                    run += emis[s, pz, c]
                     runs[z, a, c] = run
                     if run > best[s, a, c]:
                         best[s, a, c] = run
@@ -499,6 +533,10 @@ def window_box(emissions, cols, cands, offsets, focal, first, second, penalty, e
         begin = offsets[u]
         rows = offsets[u + 1] - begin
         ra, rb = _unit_rows(cands, begin, rows, col, focal, first, second, fz)
+        pidx = np.empty((rows, founders), np.int64)
+        for g in range(rows):
+            for c in range(founders):
+                pidx[g, c] = pair_index(ra[g, c], rb[g, c])
         start = np.empty(founders)
         top = np.empty(founders)
         for s in range(samples):
@@ -517,14 +555,13 @@ def window_box(emissions, cols, cands, offsets, focal, first, second, penalty, e
             for k in range(bins):
                 best_m[k] = -np.inf
             for g in range(rows):
-                ga = ra[g]
-                gb = rb[g]
+                gp = pidx[g]
                 if bins == 1:
                     # The general step below for one bin, its passes merged (same operations and
                     # comparison order per value).
                     m = ue[0]
                     for c in range(founders):
-                        y = start[c] + emis[s, pair_index(ga[c], gb[c]), 0]
+                        y = start[c] + emis[s, gp[c], 0]
                         yf[c] = y
                         if y > m:
                             m = y
@@ -547,7 +584,7 @@ def window_box(emissions, cols, cands, offsets, focal, first, second, penalty, e
                         if v > m:
                             m = v
                     for c in range(founders):
-                        yf[c] += emis[s, pair_index(ga[c], gb[c]), k]
+                        yf[c] += emis[s, gp[c], k]
                         if yf[c] > m:
                             m = yf[c]
                     mrow[k] = m
@@ -805,12 +842,15 @@ def _row_maxima(emis, ra, rb):
     samples = emis.shape[0]
     bins = emis.shape[2]
     emax = np.empty((rows, samples, bins))
+    pidx = np.empty(founders, np.int64)
     for g in range(rows):
+        for c in range(founders):
+            pidx[c] = pair_index(ra[g, c], rb[g, c])
         for s in range(samples):
             for k in range(bins):
-                m = emis[s, pair_index(ra[g, 0], rb[g, 0]), k]
+                m = emis[s, pidx[0], k]
                 for c in range(1, founders):
-                    v = emis[s, pair_index(ra[g, c], rb[g, c]), k]
+                    v = emis[s, pidx[c], k]
                     if v > m:
                         m = v
                 emax[g, s, k] = m
@@ -918,6 +958,9 @@ def _child(
     samples = a0.shape[0]
     founders = a0.shape[1]
     bins = emis.shape[2]
+    pidx = np.empty(founders, np.int64)
+    for c in range(founders):
+        pidx[c] = pair_index(ra[c], rb[c])
     xf = np.empty(founders)
     total = 0.0
     bound = 0.0
@@ -951,13 +994,13 @@ def _child(
             # focal states are formed (the comparisons of the general case, in the same order).
             m = pb[s, 0]
             for c in range(founders):
-                x = a0[s, c] + emis[s, pair_index(ra[c], rb[c]), 0]
+                x = a0[s, c] + emis[s, pidx[c], 0]
                 xf[c] = x
                 if x > m:
                     m = x
         else:
             for c in range(founders):
-                xf[c] = a0[s, c] + emis[s, pair_index(ra[c], rb[c]), 0]
+                xf[c] = a0[s, c] + emis[s, pidx[c], 0]
             for k in range(1, bins):
                 m = pb[s, k - 1]
                 for l in range(1, k):
@@ -973,7 +1016,7 @@ def _child(
                     v = xf[c]
                     if sw > v:
                         v = sw
-                    xf[c] = v + emis[s, pair_index(ra[c], rb[c]), k]
+                    xf[c] = v + emis[s, pidx[c], k]
             m = pb[s, bins - 1]
             for l in range(1, bins):
                 v = out_s[s, l] + seg[s, l, bins - 1]
@@ -1116,7 +1159,10 @@ def _same_parent_bounds(
                 fd = v
         a = mi[s]
         b2 = mj[s]
-        if bins == 1:
+        if len(bg) == 0:
+            ub = -np.inf
+            lb = -np.inf
+        elif bins == 1:
             h1 = max(hi[s] - a, -penalty) - max(hi[s] - b2, -penalty)
             h2 = max(lo[s] - a, -penalty) - max(lo[s] - b2, -penalty)
             ub = max(h1, h2)
@@ -1183,14 +1229,19 @@ def _one_bin_background(parent_n, pmax, emis, col, first, second, bg, penalty, o
     O(N Q) time.
     """
     samples = parent_n.shape[0]
+    nb = len(bg)
+    pidx = np.empty(nb, np.int64)
+    for b in range(nb):
+        z = bg[b]
+        pidx[b] = pair_index(col[first[z]], col[second[z]])
     for s in range(samples):
         sw = pmax[s] - penalty
-        for b in range(len(bg)):
+        for b in range(nb):
             z = bg[b]
             v = parent_n[s, z]
             if sw > v:
                 v = sw
-            out[s, z] = v + emis[s, pair_index(col[first[z]], col[second[z]]), 0]
+            out[s, z] = v + emis[s, pidx[b], 0]
 
 
 @kernel(overloads=overloads_for(__name__, "_cross_lower_bound"), cache=True, nogil=True)
@@ -1335,6 +1386,120 @@ def _rows2(buffer, rows, a):
     if buffer.shape[0] >= rows:
         return buffer
     return np.empty((max(rows, 2 * buffer.shape[0]), a))
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _check_kept_dominance(
+    p,
+    i,
+    j,
+    bg_slot,
+    bg_clock,
+    p_bg_slot,
+    bg_slot_tick,
+    bg_slot_owner,
+    bg_slots,
+    p_bg,
+    one_bin,
+    front_n,
+    front_c,
+    p_max,
+    emis,
+    col,
+    focal,
+    cho,
+    first,
+    second,
+    bg,
+    fz,
+    nb,
+    prefix,
+    suffix,
+    bins,
+    penalty,
+    cur_m,
+    cur_f,
+    cur_s,
+    totals,
+    p_probe,
+    kept_n,
+    kept_t,
+    dom_tol,
+    materialised,
+    mat_t,
+    mat_n,
+    mat_c,
+):
+    """Shared LRU parent-background lookup and full dominance test against kept child j (inlined)."""
+    if bg_slot < 0:
+        bg_clock += 1
+        sl = p_bg_slot[p]
+        if sl >= 0:
+            bg_slot_tick[sl] = bg_clock
+        else:
+            sl = 0
+            oldest = bg_slot_tick[0]
+            for idx in range(1, bg_slots):
+                if bg_slot_tick[idx] < oldest:
+                    oldest = bg_slot_tick[idx]
+                    sl = idx
+            prev_p = bg_slot_owner[sl]
+            if prev_p >= 0:
+                p_bg_slot[prev_p] = -1
+            if one_bin:
+                _one_bin_background(front_n[p], p_max[p], emis, col, first, second, bg, penalty, p_bg[sl])
+            else:
+                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, p_bg[sl])
+            bg_slot_owner[sl] = p
+            p_bg_slot[p] = sl
+            bg_slot_tick[sl] = bg_clock
+        bg_slot = sl
+    background = p_bg[bg_slot]
+    verdict = -1
+    if nb > 0 and _cross_lower_bound(
+        cur_m,
+        cur_f,
+        totals[i],
+        background,
+        fz,
+        p_probe[p],
+        kept_n[j],
+        kept_t[j],
+        penalty,
+        one_bin,
+        cur_s,
+        suffix,
+        bins,
+        dom_tol + _safety(totals[i], kept_t[j], 0.0),
+    ):
+        flag, value = False, dom_tol
+        verdict = 0
+    elif one_bin:
+        flag, value = _dominance_one_bin(
+            cur_m, cur_f, totals[i], background, fz, bg, kept_n[j], kept_t[j], dom_tol, penalty
+        )
+    else:
+        verdict = _dominance_multi_bin(
+            cur_m,
+            cur_f,
+            cur_s,
+            totals[i],
+            background,
+            suffix,
+            fz,
+            bg,
+            kept_n[j],
+            kept_t[j],
+            dom_tol,
+            penalty,
+        )
+        flag, value = verdict == 1, dom_tol
+    if verdict == -1 and not one_bin:
+        if not materialised:
+            mat_t = _extend(front_n[p], front_c[p], emis, col, focal, cho[i], first, second, penalty, mat_n, mat_c)
+            materialised = True
+        flag, value = _dominance_value(mat_n, mat_t, kept_n[j], kept_t[j], dom_tol)
+    return flag, value, bg_slot, bg_clock, materialised, mat_t
 
 
 @kernel(overloads=overloads_for(__name__, "window_dp"), cache=True, nogil=True)
@@ -1726,79 +1891,47 @@ def window_dp(
                         dom_j = j
                         dom_d = up
                         break
-                    if bg_slot < 0:
-                        bg_clock += 1
-                        sl = p_bg_slot[p]
-                        if sl >= 0:
-                            bg_slot_tick[sl] = bg_clock
-                        else:
-                            sl = 0
-                            oldest = bg_slot_tick[0]
-                            for idx in range(1, bg_slots):
-                                if bg_slot_tick[idx] < oldest:
-                                    oldest = bg_slot_tick[idx]
-                                    sl = idx
-                            prev_p = bg_slot_owner[sl]
-                            if prev_p >= 0:
-                                p_bg_slot[prev_p] = -1
-                            if one_bin:
-                                _one_bin_background(
-                                    front_n[p], p_max[p], emis, col, first, second, bg, penalty, p_bg[sl]
-                                )
-                            else:
-                                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, p_bg[sl])
-                            bg_slot_owner[sl] = p
-                            p_bg_slot[p] = sl
-                            bg_slot_tick[sl] = bg_clock
-                        bg_slot = sl
-                    background = p_bg[bg_slot]
-                    verdict = -1
-                    if nb > 0 and _cross_lower_bound(
-                        cur_m,
-                        cur_f,
-                        totals[i],
-                        background,
-                        fz,
-                        p_probe[p],
-                        kept_n[j],
-                        kept_t[j],
-                        penalty,
+                    flag, value, bg_slot, bg_clock, materialised, mat_t = _check_kept_dominance(
+                        p,
+                        i,
+                        j,
+                        bg_slot,
+                        bg_clock,
+                        p_bg_slot,
+                        bg_slot_tick,
+                        bg_slot_owner,
+                        bg_slots,
+                        p_bg,
                         one_bin,
-                        cur_s,
+                        front_n,
+                        front_c,
+                        p_max,
+                        emis,
+                        col,
+                        focal,
+                        cho,
+                        first,
+                        second,
+                        bg,
+                        fz,
+                        nb,
+                        prefix,
                         suffix,
                         bins,
-                        dom_tol + _safety(totals[i], kept_t[j], 0.0),
-                    ):
-                        # The reference's sum exceeds tol (its terms are each at least these).
-                        flag, value = False, dom_tol
-                        verdict = 0
-                    elif one_bin:
-                        flag, value = _dominance_one_bin(
-                            cur_m, cur_f, totals[i], background, fz, bg, kept_n[j], kept_t[j], dom_tol, penalty
-                        )
-                    else:
-                        verdict = _dominance_multi_bin(
-                            cur_m,
-                            cur_f,
-                            cur_s,
-                            totals[i],
-                            background,
-                            suffix,
-                            fz,
-                            bg,
-                            kept_n[j],
-                            kept_t[j],
-                            dom_tol,
-                            penalty,
-                        )
-                        flag, value = verdict == 1, dom_tol
-                    if verdict == -1 and not one_bin:
-                        if not materialised:
-                            mat_t = _extend(
-                                front_n[p], front_c[p], emis, col, focal, cho[i], first, second, penalty, mat_n, mat_c
-                            )
-                            materialised = True
-                        flag, value = _dominance_value(mat_n, mat_t, kept_n[j], kept_t[j], dom_tol)
+                        penalty,
+                        cur_m,
+                        cur_f,
+                        cur_s,
+                        totals,
+                        p_probe,
+                        kept_n,
+                        kept_t,
+                        dom_tol,
+                        materialised,
+                        mat_t,
+                        mat_n,
+                        mat_c,
+                    )
                     if flag:
                         dominated = True
                         dom_j = j
@@ -1811,79 +1944,47 @@ def window_dp(
                     _debit(work, 7, 128, samples, cell_cost)
                     if par[kept_i[j]] == p:
                         continue
-                    if bg_slot < 0:
-                        bg_clock += 1
-                        sl = p_bg_slot[p]
-                        if sl >= 0:
-                            bg_slot_tick[sl] = bg_clock
-                        else:
-                            sl = 0
-                            oldest = bg_slot_tick[0]
-                            for idx in range(1, bg_slots):
-                                if bg_slot_tick[idx] < oldest:
-                                    oldest = bg_slot_tick[idx]
-                                    sl = idx
-                            prev_p = bg_slot_owner[sl]
-                            if prev_p >= 0:
-                                p_bg_slot[prev_p] = -1
-                            if one_bin:
-                                _one_bin_background(
-                                    front_n[p], p_max[p], emis, col, first, second, bg, penalty, p_bg[sl]
-                                )
-                            else:
-                                _multi_bin_background(front_n[p], p_max[p], prefix, bg, penalty, p_bg[sl])
-                            bg_slot_owner[sl] = p
-                            p_bg_slot[p] = sl
-                            bg_slot_tick[sl] = bg_clock
-                        bg_slot = sl
-                    background = p_bg[bg_slot]
-                    verdict = -1
-                    if nb > 0 and _cross_lower_bound(
-                        cur_m,
-                        cur_f,
-                        totals[i],
-                        background,
-                        fz,
-                        p_probe[p],
-                        kept_n[j],
-                        kept_t[j],
-                        penalty,
+                    flag, value, bg_slot, bg_clock, materialised, mat_t = _check_kept_dominance(
+                        p,
+                        i,
+                        j,
+                        bg_slot,
+                        bg_clock,
+                        p_bg_slot,
+                        bg_slot_tick,
+                        bg_slot_owner,
+                        bg_slots,
+                        p_bg,
                         one_bin,
-                        cur_s,
+                        front_n,
+                        front_c,
+                        p_max,
+                        emis,
+                        col,
+                        focal,
+                        cho,
+                        first,
+                        second,
+                        bg,
+                        fz,
+                        nb,
+                        prefix,
                         suffix,
                         bins,
-                        dom_tol + _safety(totals[i], kept_t[j], 0.0),
-                    ):
-                        # The reference's sum exceeds tol (its terms are each at least these).
-                        flag, value = False, dom_tol
-                        verdict = 0
-                    elif one_bin:
-                        flag, value = _dominance_one_bin(
-                            cur_m, cur_f, totals[i], background, fz, bg, kept_n[j], kept_t[j], dom_tol, penalty
-                        )
-                    else:
-                        verdict = _dominance_multi_bin(
-                            cur_m,
-                            cur_f,
-                            cur_s,
-                            totals[i],
-                            background,
-                            suffix,
-                            fz,
-                            bg,
-                            kept_n[j],
-                            kept_t[j],
-                            dom_tol,
-                            penalty,
-                        )
-                        flag, value = verdict == 1, dom_tol
-                    if verdict == -1 and not one_bin:
-                        if not materialised:
-                            mat_t = _extend(
-                                front_n[p], front_c[p], emis, col, focal, cho[i], first, second, penalty, mat_n, mat_c
-                            )
-                            materialised = True
-                        flag, value = _dominance_value(mat_n, mat_t, kept_n[j], kept_t[j], dom_tol)
+                        penalty,
+                        cur_m,
+                        cur_f,
+                        cur_s,
+                        totals,
+                        p_probe,
+                        kept_n,
+                        kept_t,
+                        dom_tol,
+                        materialised,
+                        mat_t,
+                        mat_n,
+                        mat_c,
+                    )
                     if flag:
                         dominated = True
                         dom_j = j
@@ -2362,6 +2463,99 @@ def _canonical_restricted(
     return OK, best, fixing, frontier
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value):
+    """incumbent_value excluding path-independent offsets of samples with all-zero emissions in the window."""
+    samples, states = start_n.shape
+    units = len(emissions)
+    inactive = 0.0
+    for s in range(samples):
+        active = False
+        for u in range(units):
+            e = emissions[u]
+            pairs = e.shape[1]
+            bins = e.shape[2]
+            for p in range(pairs):
+                for t in range(bins):
+                    if e[s, p, t] != 0.0:
+                        active = True
+                        break
+                if active:
+                    break
+            if active:
+                break
+        if not active:
+            m = start_n[s, 0] + end[s, 0]
+            for z in range(1, states):
+                v = start_n[s, z] + end[s, z]
+                if v > m:
+                    m = v
+            inactive += start_c[s] + m
+    return incumbent_value - inactive
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _seeded_fallback(
+    emissions,
+    cols,
+    cands,
+    offsets,
+    focal,
+    incumbent,
+    first,
+    second,
+    fz,
+    bg,
+    penalty,
+    start_n,
+    start_c,
+    end,
+    upper,
+    incumbent_value,
+    tol,
+    work,
+):
+    """Shared seeded-search fallback after frontier overflow in solve_focal and solve_template_stage2 (inlined)."""
+    units = len(emissions)
+    samples, states = start_n.shape
+    total_bins = 0
+    max_rows = 0
+    # Non-literal bool initialisation prevents Numba pass-1 typing search_emissions with Literal[bool](False).
+    reversed_order = units < 0
+    for u in range(units):
+        total_bins += emissions[u].shape[2]
+        max_rows = max(max_rows, offsets[u + 1] - offsets[u])
+        if offsets[u + 1] - offsets[u] > 1:
+            reversed_order = cands[offsets[u]] > cands[offsets[u + 1] - 1]
+    seeds = samples + 1
+    starts = 1 + SEED_STARTS + INTERVAL_SEED_STARTS
+    _debit(work, 15, 128, samples, total_bins + units + 1, states + max_rows * len(fz) + 1)
+    _debit(work, 15, 128, samples, total_bins, total_bins, states + 1)
+    _debit(work, 15, 128, samples, max_rows, total_bins, len(fz) + total_bins + 1)
+    _debit(work, 15, 128, seeds, seeds, units)
+    _debit(work, 15, 128, samples, units, units, total_bins)
+    _debit(work, 15, 128, samples, seeds, units, total_bins * (len(fz) + total_bins + 1) + units * len(fz))
+    _debit(work, 15, 128, INTERVAL_SEED_STARTS + SEED_STARTS + 1, seeds, units, units * (units + 1))
+    _debit(
+        work,
+        15,
+        128,
+        starts,
+        LOCAL_ITERATIONS,
+        samples,
+        (max_rows + 1) * total_bins * (len(fz) + total_bins + 1) + units * total_bins,
+    )
+    _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
+    _debit(work, 15, 128, samples, total_bins, states + 1)
+    whole = start_n + start_c.reshape((len(start_c), 1))
+    best, _, stats = seeded_search.search_emissions(
+        emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty, whole, end, upper, tol, reversed_order
+    )
+    exact = path_value(emissions, cols, focal, best, first, second, penalty, start_n, start_c, end)
+    status = CHANGED if exact > incumbent_value + tol else UNCHANGED
+    return status, best, stats[7]
+
+
 @kernel(overloads=overloads_for(__name__, "solve_focal"), cache=True, nogil=True)
 def solve_focal(
     emissions,
@@ -2417,8 +2611,10 @@ def solve_focal(
         suffixes,
         segs,
     )
-    tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent_value))
-    certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * max(1.0, abs(incumbent_value))
+    active_scale = _active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value)
+    scale_mag = max(1.0, abs(active_scale))
+    tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * scale_mag
+    certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * scale_mag
     if _join(start_n, start_c, upper[0]) <= certificate:
         return UNCHANGED, incumbent.copy(), True, False, 0, 0, 0
     # Reuse the already-computed focal layout, unit tables, and window box instead of calling
@@ -2427,7 +2623,7 @@ def solve_focal(
     _charge_window(work, 1, emissions, cols, offsets)
     exact_rows = incumbent.copy()
     lower = incumbent_value
-    margin = tol + (units + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(lower))
+    margin = tol + (units + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * scale_mag
     status, value, path, exact_frontier, _ = window_dp(
         emissions,
         cols,
@@ -2501,50 +2697,27 @@ def solve_focal(
             return (CHANGED if changed else UNCHANGED), exact_rows, False, True, exact_frontier, exact_fixing, 0
     if st != FRONTIER_LIMIT and st != BEAM_LIMIT:
         return st, exact_rows, False, True, exact_frontier, exact_fixing, 0
-    samples, states = start_n.shape
-    total_bins = 0
-    max_rows = 0
-    # Non-literal bool initialisation prevents Numba pass-1 typing search_emissions with Literal[bool](False).
-    reversed_order = units < 0
-    for u in range(units):
-        total_bins += emissions[u].shape[2]
-        max_rows = max(max_rows, offsets[u + 1] - offsets[u])
-        if offsets[u + 1] - offsets[u] > 1:
-            reversed_order = cands[offsets[u]] > cands[offsets[u + 1] - 1]
-    # Bound every search domain before allocating the gathered emissions.
-    # N samples, W units, B bins, R rows, Q pair states, P<=N+1 wishes,
-    # L<=13 starts, I<=32 ascent sweeps. Factor 128 is the account's common
-    # normalization, not a literal FLOP estimate; method: refinement.md rs07.
-    seeds = samples + 1
-    starts = 1 + SEED_STARTS + INTERVAL_SEED_STARTS
-    _debit(work, 15, 128, samples, total_bins + units + 1, states + max_rows * len(fz) + 1)
-    _debit(work, 15, 128, samples, total_bins, total_bins, states + 1)
-    _debit(work, 15, 128, samples, max_rows, total_bins, len(fz) + total_bins + 1)
-    _debit(work, 15, 128, seeds, seeds, units)
-    _debit(work, 15, 128, samples, units, units, total_bins)
-    _debit(work, 15, 128, samples, seeds, units, total_bins * (len(fz) + total_bins + 1) + units * len(fz))
-    _debit(work, 15, 128, INTERVAL_SEED_STARTS + SEED_STARTS + 1, seeds, units, units * (units + 1))
-    _debit(
+    s_status, best, s_tied = _seeded_fallback(
+        emissions,
+        cols,
+        cands,
+        offsets,
+        focal,
+        incumbent,
+        first,
+        second,
+        fz,
+        bg,
+        penalty,
+        start_n,
+        start_c,
+        end,
+        upper,
+        incumbent_value,
+        tol,
         work,
-        15,
-        128,
-        starts,
-        LOCAL_ITERATIONS,
-        samples,
-        (max_rows + 1) * total_bins * (len(fz) + total_bins + 1) + units * total_bins,
     )
-    _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
-    _debit(work, 15, 128, samples, total_bins, states + 1)
-    start = start_n + start_c.reshape((len(start_c), 1))
-    best, value, stats = seeded_search.search_emissions(
-        emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty, start, end, upper, tol, reversed_order
-    )
-    # The shared-background evaluator is mathematical elimination of the same
-    # max-plus chain. The ordinary recurrence remains the final score authority.
-    exact = path_value(emissions, cols, focal, best, first, second, penalty, start_n, start_c, end)
-    stats[0] += 1
-    changed = exact > incumbent_value + tol
-    return (CHANGED if changed else UNCHANGED), best, False, True, exact_frontier, exact_fixing, stats[7]
+    return s_status, best, False, True, exact_frontier, exact_fixing, s_tied
 
 
 @kernel(overloads=overloads_for(__name__, "solve_template"), cache=True, nogil=True)
@@ -2697,6 +2870,9 @@ def solve_template_stage1(emissions, cols, sizes, focals, penalty, start, end, s
     incumbent_value = path_value(
         emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
     )
+    scale_mag = max(1.0, abs(_active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value)))
+    tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * scale_mag
+    certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * scale_mag
     tables = List()
     for u in range(units):
         tables.append(_state_tables(emissions[u], cols[u], first, second))
@@ -2715,14 +2891,12 @@ def solve_template_stage1(emissions, cols, sizes, focals, penalty, start, end, s
         upper = window_box(
             emissions, cols, cands, offsets, k, first, second, penalty, end, fz, bg, prefixes, suffixes, segs
         )
-        tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent_value))
-        certificate = incumbent_value + tol - BOX_ARITHMETIC_MARGIN * max(1.0, abs(incumbent_value))
         if _join(start_n, start_c, upper[0]) <= certificate:
             code[i] = S1_CERTIFIED
             continue
         _charge_window(work, 1, emissions, cols, offsets)
         lower = incumbent_value
-        margin = tol + (units + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(lower))
+        margin = tol + (units + 1) * DOMINANCE_TOLERANCE + PROGRAMME_RELATIVE_MARGIN * scale_mag
         status, found, path, reached, truncated = window_dp(
             emissions,
             cols,
@@ -2805,15 +2979,18 @@ def solve_template_stage2(
         if code[i] == S1_CANONICAL or code[i] == S1_LIMIT:
             needed = True
     incumbent_value = 0.0
+    scale_mag = 1.0
     tables = List()
     if needed:
         k0 = focals[0]
         incumbent_value = path_value(
             emissions, cols, k0, np.ascontiguousarray(cols[:, k0]), first, second, penalty, start_n, start_c, end
         )
+        scale_mag = max(1.0, abs(_active_incumbent_scale(emissions, start_n, start_c, end, incumbent_value)))
     for u in range(units):
         if needed:
             tables.append(_state_tables(emissions[u], cols[u], first, second))
+    tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * scale_mag
     for i in range(n):
         k = focals[i]
         incumbent = np.ascontiguousarray(cols[:, k])
@@ -2842,7 +3019,6 @@ def solve_template_stage2(
         upper = window_box(
             emissions, cols, cands, offsets, k, first, second, penalty, end, fz, bg, prefixes, suffixes, segs
         )
-        tol = CANONICAL_TOL + PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent_value))
         reached_most = frontier1[i]
         fixed = 0
         if c == S1_CANONICAL:
@@ -2885,46 +3061,31 @@ def solve_template_stage2(
                 fixing[i] = fixed
                 continue
         # Frontier overflow (in the programme or in the canonical fixing): solve_focal's seeded search.
-        samples = start_n.shape[0]
-        total_bins = 0
-        max_rows = 0
-        # Non-literal bool initialisation prevents Numba pass-1 typing search_emissions with Literal[bool](False).
-        reversed_order = units < 0
-        for u in range(units):
-            total_bins += emissions[u].shape[2]
-            max_rows = max(max_rows, offsets[u + 1] - offsets[u])
-            if offsets[u + 1] - offsets[u] > 1:
-                reversed_order = cands[offsets[u]] > cands[offsets[u + 1] - 1]
-        seeds = samples + 1
-        starts = 1 + SEED_STARTS + INTERVAL_SEED_STARTS
-        _debit(work, 15, 128, samples, total_bins + units + 1, states + max_rows * len(fz) + 1)
-        _debit(work, 15, 128, samples, total_bins, total_bins, states + 1)
-        _debit(work, 15, 128, samples, max_rows, total_bins, len(fz) + total_bins + 1)
-        _debit(work, 15, 128, seeds, seeds, units)
-        _debit(work, 15, 128, samples, units, units, total_bins)
-        _debit(work, 15, 128, samples, seeds, units, total_bins * (len(fz) + total_bins + 1) + units * len(fz))
-        _debit(work, 15, 128, INTERVAL_SEED_STARTS + SEED_STARTS + 1, seeds, units, units * (units + 1))
-        _debit(
+        s_status, seeded, s_tied = _seeded_fallback(
+            emissions,
+            cols,
+            cands,
+            offsets,
+            k,
+            incumbent,
+            first,
+            second,
+            fz,
+            bg,
+            penalty,
+            start_n,
+            start_c,
+            end,
+            upper,
+            incumbent_value,
+            tol,
             work,
-            15,
-            128,
-            starts,
-            LOCAL_ITERATIONS,
-            samples,
-            (max_rows + 1) * total_bins * (len(fz) + total_bins + 1) + units * total_bins,
         )
-        _debit(work, 15, 128, starts, LOCAL_ITERATIONS, len(cands) + 1, units)
-        _debit(work, 15, 128, samples, total_bins, states + 1)
-        whole = start_n + start_c.reshape((len(start_c), 1))
-        seeded, gained, stats = seeded_search.search_emissions(
-            emissions, cols, cands, offsets, k, incumbent, first, second, fz, bg, penalty, whole, end, upper, tol, reversed_order
-        )
-        exact = path_value(emissions, cols, k, seeded, first, second, penalty, start_n, start_c, end)
         rows[i] = seeded
-        status[i] = CHANGED if exact > incumbent_value + tol else UNCHANGED
+        status[i] = s_status
         frontier[i] = reached_most
         fixing[i] = fixed
-        tied[i] = stats[7]
+        tied[i] = s_tied
     return status, rows, box, dp, frontier, fixing, tied
 
 
@@ -2969,14 +3130,22 @@ def gather_macro(emissions, groups, rows_by_group):
         offset = 0
         for block in range(start, stop):
             value = emissions[block]
+            n_rows = len(rows)
+            n_pairs = n_rows * (n_rows + 1) // 2
+            src_pidx = np.empty(n_pairs, np.int64)
+            p = 0
+            for b_idx in range(n_rows):
+                bb = rows[b_idx, block - start]
+                for a_idx in range(b_idx + 1):
+                    src_pidx[p] = pair_index(rows[a_idx, block - start], bb)
+                    p += 1
+            n_bins = value.shape[2]
             for sample in range(samples):
-                for a in range(len(rows)):
-                    aa = rows[a, block - start]
-                    for b in range(a, len(rows)):
-                        bb = rows[b, block - start]
-                        for site in range(value.shape[2]):
-                            output[sample, pair_index(a, b), offset + site] = value[sample, pair_index(aa, bb), site]
-            offset += value.shape[2]
+                for p in range(n_pairs):
+                    sp = src_pidx[p]
+                    for site in range(n_bins):
+                        output[sample, p, offset + site] = value[sample, sp, site]
+            offset += n_bins
     return outputs
 
 
@@ -3122,7 +3291,7 @@ def window_templates(
     tasks = []
     starts = symmetric_window_starts(blocks, fw, fs)
     tasks.extend(("fine", a, min(blocks, a + fw)) for a in starts)
-    if groups is not None:
+    if groups:
         units = len(groups)
         starts = symmetric_window_starts(units, cw, cs)
         tasks.extend(("coarse", i, min(units, i + cw)) for i in starts)
@@ -3206,6 +3375,37 @@ def focal_chunks(samples, units, bins, founders, focals):
     return max(1, min(focals, focals * cells // THREAD_WORK_FLOOR))
 
 
+def _merge_work_chunks(works):
+    """Merge independent focal-chunk work arrays in arbitrary-precision Python int before writing back to int64.
+
+    Avoids signed int64 wrap-around when summing many near-budget chunks (e.g. K=30 coarse templates).
+    Returns the merged int64 work array, or None if any chunk or the deduplicated total exceeds budget.
+    """
+    if any(int(w[2]) == WORK_LIMIT for w in works):
+        return None
+    base = works[0]
+    budget = int(base[0]) + int(base[1])
+    total_used = sum(int(w[1]) for w in works)
+    phases = [sum(int(w[4 + p]) for w in works) for p in range(16)]
+    tail = [sum(int(w[21 + t]) for w in works) for t in range(len(base) - 21)]
+    for phase, slot in ((0, WINDOW_SHARED), (13, WINDOW_SHARED + 1)):
+        t_idx = slot - 21
+        repeated = tail[t_idx] - int(base[slot])
+        phases[phase] -= repeated
+        tail[t_idx] -= repeated
+        total_used -= repeated
+    if total_used > budget or total_used < 0:
+        return None
+    work = base.copy()
+    work[1] = total_used
+    work[0] = budget - total_used
+    for p in range(16):
+        work[4 + p] = phases[p]
+    for t in range(len(tail)):
+        work[21 + t] = tail[t]
+    return work
+
+
 def merge_focal_chunks(chunks):
     """Merge independent focal chunks into the one-template result and account.
 
@@ -3213,22 +3413,9 @@ def merge_focal_chunks(chunks):
     any chunk or the total exhausts the allowance, return None so the single call supplies the deterministic
     stop receipt.
     """
-    if any(work[2] == WORK_LIMIT for _, _, work in chunks):
+    work = _merge_work_chunks([w for _, _, w in chunks])
+    if work is None:
         return None
-    work = chunks[0][2].copy()
-    budget = int(work[0]) + int(work[1])
-    for _, _, other in chunks[1:]:
-        work[1] += other[1]
-        work[4:20] += other[4:20]
-        work[21:] += other[21:]
-    for phase, slot in ((0, WINDOW_SHARED), (13, WINDOW_SHARED + 1)):
-        repeated = int(work[slot]) - int(chunks[0][2][slot])
-        work[4 + phase] -= repeated
-        work[slot] -= repeated
-        work[1] -= repeated
-    if int(work[1]) > budget:
-        return None
-    work[0] = budget - int(work[1])
     solved = {}
     for part, _, _ in chunks:
         solved.update(part)
@@ -3366,14 +3553,18 @@ class WindowSolver:
             return self._solve_chunk(emissions, cols, sizes, chosen, start, end, store_limit, convention, account)
 
         solution = None
+        stage2_limit = False
         if stage1 is not None and len(focals) == founders:
             solution = self._solve_stage2(emissions, cols, sizes, focals, start, end, store_limit, convention, stage1)
             if solution[2][2] == WORK_LIMIT:
-                # The two stages debit in another order than one call: the one call below gives the exhaustion
-                # receipt (phase and units at the limit), as for exhausted focal chunks.
+                # The two stages debit in another order than one call: jump straight to the single-call
+                # solve below to produce the deterministic exhaustion receipt without a wasted chunk retry.
                 solution = None
+                stage2_limit = True
         if solution is not None:
             solved, step, work = solution
+        elif stage2_limit:
+            solved, step, work = solve_chunk(focals)
         else:
             chunks = 1
             if team is not None:

@@ -151,20 +151,35 @@ def copy_counts(painting, positions, founders: int, *, absent: np.ndarray | None
     ``absent`` (optional bool [F, L]): founder haplotype cells inside a structural deletion carried by that founder;
     those alleles are never sequenced and receive copy count 0 so strata agree with ``represented_ancestry``.
     """
+    n_sites = len(positions)
     starts = np.asarray(painting.start, dtype=np.int64)
     ends = np.asarray(painting.end, dtype=np.int64)
-    change = np.zeros((founders, len(positions) + 1), np.int64)
+    change = np.zeros((founders, n_sites + 1), np.int32)
     for haplotype in (np.asarray(painting.hap1), np.asarray(painting.hap2)):
         keep = (haplotype >= 0) & (haplotype < founders)
-        np.add.at(change, (haplotype[keep], starts[keep]), 1)
-        np.add.at(change, (haplotype[keep], ends[keep]), -1)
-    counts = np.cumsum(change, axis=1)[:, :-1].astype(np.int32)
+        if np.any(keep):
+            h_k = haplotype[keep]
+            np.add.at(change, (h_k, np.clip(starts[keep], 0, n_sites)), 1)
+            np.add.at(change, (h_k, np.clip(ends[keep], 0, n_sites)), -1)
+    np.cumsum(change, axis=1, out=change)
+    counts = change[:, :-1]
     if absent is not None:
         mask = np.asarray(absent, dtype=bool)
         if mask.shape != counts.shape:
             raise InputError("founder absent mask has the wrong axes")
-        counts = np.where(mask, np.int32(0), counts)
+        counts[mask] = 0
     return counts
+
+
+def _panel_index(positions: np.ndarray, sites: np.ndarray) -> np.ndarray:
+    """Map panel site coordinates onto truth positions, verifying every site is present."""
+    sites_arr = np.asarray(sites, dtype=np.int64)
+    if len(sites_arr) == 0:
+        return np.empty(0, dtype=np.int64)
+    index = np.searchsorted(positions, sites_arr)
+    if np.any(index >= len(positions)) or not np.array_equal(positions[index], sites_arr):
+        raise InputError("founder panel sites are not a subset of truth positions")
+    return index
 
 
 def stratum_counts(panels, matches, truth, counts) -> dict:
@@ -180,7 +195,9 @@ def stratum_counts(panels, matches, truth, counts) -> dict:
     for match in matches:
         matched.setdefault(match["component"], []).append((match["predicted_row"], match["truth_founder"]))
     for component, (sites, calls) in enumerate(panels):
-        index = np.searchsorted(positions, sites)
+        if len(sites) == 0:
+            continue
+        index = _panel_index(positions, sites)
         for row, founder in matched.get(component, ()):
             call = np.asarray(calls[row])
             correct = call == haplotypes[founder, index]
@@ -218,7 +235,8 @@ def _component_window_mismatches(
         changes = np.flatnonzero(window[1:] != window[:-1]) + 1
         starts = np.r_[0, changes]
         stops = np.r_[changes, len(window)]
-        keep = (stops - starts) >= LABEL_MIN_CALLS
+        lengths = stops - starts
+        keep = lengths >= LABEL_MIN_CALLS
         if not np.any(keep):
             return (
                 np.empty(0, dtype=np.int64),
@@ -227,6 +245,7 @@ def _component_window_mismatches(
             )
         starts = starts[keep]
         stops = stops[keep]
+        lengths = lengths[keep]
         occ_w = window[starts]
         called = calls >= 0
         cs = np.empty((n_rows, len(window) + 1), dtype=np.int32)
@@ -237,7 +256,24 @@ def _component_window_mismatches(
         assert prepared.signed_haplotypes is not None
         st_idx = prepared.signed_haplotypes[:, index]
         mismatches = np.empty((n_rows, founders, len(occ_w)), dtype=np.int32)
-        for wi, (s, e) in enumerate(zip(starts.tolist(), stops.tolist(), strict=True)):
+        full_mask = lengths == IDENTITY_WINDOW_MARKERS
+        full_idx = np.flatnonzero(full_mask)
+        if len(full_idx):
+            w_size = IDENTITY_WINDOW_MARKERS
+            if len(full_idx) == 1 or bool(np.all(starts[full_idx[1:]] == stops[full_idx[:-1]])):
+                s0 = int(starts[full_idx[0]])
+                e0 = int(stops[full_idx[-1]])
+                nf = len(full_idx)
+                sc_b = signed_call[:, s0:e0].reshape(n_rows, nf, w_size).transpose(1, 0, 2)
+                st_b = st_idx[:, s0:e0].reshape(founders, nf, w_size).transpose(1, 2, 0)
+            else:
+                offs = starts[full_idx][:, None] + np.arange(w_size, dtype=np.int64)[None, :]
+                sc_b = signed_call[:, offs].transpose(1, 0, 2)
+                st_b = st_idx[:, offs].transpose(1, 2, 0)
+            dots = np.matmul(sc_b, st_b).transpose(1, 2, 0)
+            mismatches[:, :, full_idx] = (n_counts[:, None, full_idx] - np.rint(dots).astype(np.int32)) // 2
+        for wi in np.flatnonzero(~full_mask).tolist():
+            s, e = int(starts[wi]), int(stops[wi])
             dots = signed_call[:, s:e] @ st_idx[:, s:e].T
             mismatches[:, :, wi] = (n_counts[:, wi : wi + 1] - np.rint(dots).astype(np.int32)) // 2
         return occ_w, n_counts, mismatches
@@ -261,27 +297,6 @@ def _component_window_mismatches(
     return occ_w, n_counts, mismatches
 
 
-def _window_labels(calls, index, window, haplotypes, windows) -> np.ndarray:
-    """int32 [K, W]: each row's truth label per window, -1 where unlabelled."""
-    labels = np.full((len(calls), windows), -1, np.int32)
-    for row in range(len(calls)):
-        called = calls[row] >= 0
-        where = window[called]
-        n = np.bincount(where, minlength=windows)
-        mismatches = np.stack(
-            [
-                np.bincount(where, weights=calls[row, called] != haplotypes[f, index[called]], minlength=windows)
-                for f in range(len(haplotypes))
-            ]
-        )
-        ordered = np.sort(mismatches, axis=0)
-        close = ordered[0] <= np.maximum(LABEL_MIN_ERRORS, np.floor(LABEL_ERROR_FRACTION * n))
-        if len(haplotypes) > 1:
-            close &= ordered[1] - ordered[0] >= LABEL_MARGIN
-        labels[row] = np.where(close & (n >= LABEL_MIN_CALLS), np.argmin(mismatches, axis=0), -1)
-    return labels
-
-
 def evaluate_identity_stage(
     panels, prepared: IdentityTruth, flags=None, *, include_single: bool = True, include_set: bool = True
 ) -> tuple[dict, dict]:
@@ -302,27 +317,36 @@ def evaluate_identity_stage(
     single_result.update(flagged_correct=0, flagged_wrong=0, labelled_cells=0)
     set_result: dict = dict(direct_correct=0, direct_wrong=0, gap_correct=0, gap_wrong=0)
 
-    def flagged(component, row, left, right):
-        marks = None if flags is None else flags.get(component, {}).get(row)
-        if marks is None or not len(marks):
-            return False
-        i = np.searchsorted(marks, left, side="right")
-        return i < len(marks) and marks[i] <= right
+    def _is_flagged(marks: np.ndarray, left: int, right: int) -> bool:
+        i = int(np.searchsorted(marks, left, side="right"))
+        return i < len(marks) and int(marks[i]) <= right
 
-    holders: dict[tuple[int, int], list[tuple[int, int]]] = {}
-    rows_labels: dict[int, tuple[int, np.ndarray]] = {}
+    single_gap = np.zeros((founders, windows), dtype=np.int32) if include_single else None
+    single_pair_class = np.zeros((founders, windows), dtype=np.int8) if include_single else None
+    if include_single and single_gap is not None and single_pair_class is not None:
+        for f in range(founders):
+            ew = np.flatnonzero(eligible[f])
+            if len(ew) > 1:
+                gaps = np.diff(ew)
+                keep = gaps <= COVERAGE_MAX_GAP
+                w1s = ew[:-1][keep]
+                w2s = ew[1:][keep]
+                single_gap[f, w2s] = gaps[keep]
+                single_pair_class[f, w2s] = np.where(np.minimum(window_class[f, w1s], window_class[f, w2s]) >= 2, 2, 1)
+
+    cov_single = np.zeros((founders, windows), dtype=bool) if include_single else None
+    cov_single_unflagged = np.zeros((founders, windows), dtype=bool) if include_single else None
+    bucket_counts = np.zeros(12, dtype=np.int64) if include_single else None
     covered = np.zeros((founders, windows), dtype=bool) if include_set else None
     size_counts = np.zeros(founders + 1, dtype=np.int64) if include_set else None
 
     for component, (sites, calls) in enumerate(panels):
         calls_arr = np.asarray(calls)
-        index = np.searchsorted(positions, np.asarray(sites))
+        index = _panel_index(positions, np.asarray(sites))
         occ_w, n_counts, mm = _component_window_mismatches(calls_arr, index, marker_window[index], prepared)
         n_rows = len(calls_arr)
         n_occ = len(occ_w)
         if n_occ == 0 or n_rows == 0 or founders == 0:
-            if include_set and size_counts is not None:
-                size_counts[0] += n_rows * windows
             continue
 
         if founders > 1:
@@ -340,30 +364,118 @@ def evaluate_identity_stage(
         span = w_max - w_min
         local_occ = occ_w - w_min
 
-        if include_single:
+        if (
+            include_single
+            and single_gap is not None
+            and cov_single is not None
+            and cov_single_unflagged is not None
+            and bucket_counts is not None
+        ):
             single_ok = base_ok if second is None else (base_ok & ((second - best) >= LABEL_MARGIN))
             labels_occ = np.where(single_ok, np.argmin(mm, axis=1), -1).astype(np.int32)
             single_result["labelled_cells"] += int(np.count_nonzero(labels_occ >= 0))
-            span_labels = np.full((n_rows, span), -1, dtype=np.int32)
-            span_labels[:, local_occ] = labels_occ
-            rows_labels[component] = (w_min, span_labels)
-            for row in range(n_rows):
-                pos_occ = np.flatnonzero(labels_occ[row] >= 0)
-                if not len(pos_occ):
-                    continue
-                labelled = occ_w[pos_occ]
-                row_lbls = labels_occ[row, pos_occ]
-                for w_val, f_val in zip(labelled.tolist(), row_lbls.tolist(), strict=True):
-                    holders.setdefault((f_val, w_val), []).append((component, row))
-                for w1, w2, f1, f2 in zip(
-                    labelled[:-1].tolist(), labelled[1:].tolist(), row_lbls[:-1].tolist(), row_lbls[1:].tolist(), strict=True
-                ):
+            comp_flags = None if flags is None else flags.get(component)
+            if span >= 16:
+                span_labels = np.full((n_rows, span), -1, dtype=np.int32)
+                span_labels[:, local_occ] = labels_occ
+                gap_span = single_gap[:, w_min:w_max]
+                cov_span = cov_single[:, w_min:w_max]
+                cov_unf_span = cov_single_unflagged[:, w_min:w_max]
+                max_gap = min(COVERAGE_MAX_GAP, span - 1)
+                for row in range(n_rows):
+                    pos_occ = np.flatnonzero(labels_occ[row] >= 0)
+                    if len(pos_occ) < 2:
+                        continue
+                    marks = None if comp_flags is None else comp_flags.get(row)
+                    has_marks = marks is not None and len(marks) > 0
+                    labelled = occ_w[pos_occ]
+                    row_lbls = labels_occ[row, pos_occ]
+                    w1, w2 = labelled[:-1], labelled[1:]
+                    f1, f2 = row_lbls[:-1], row_lbls[1:]
                     good = f1 == f2
-                    if flagged(component, row, int(centre[w1]), int(centre[w2])):
-                        single_result["flagged_correct" if good else "flagged_wrong"] += 1
-                    stratum = min(window_class[f1, w1], window_class[f1, w2]) if good else window_class[f1, w2]
-                    kind = "direct" if w2 == w1 + 1 else "gap"
-                    single_result[f"{kind}_{'correct' if good else 'wrong'}_{STRATA[stratum]}"] += 1
+                    is_gap = (w2 - w1) != 1
+                    stratum = np.where(good, np.minimum(window_class[f1, w1], window_class[f1, w2]), window_class[f1, w2])
+                    buckets = (is_gap.astype(np.int64) * 2 + (~good).astype(np.int64)) * 3 + stratum
+                    bucket_counts += np.bincount(buckets, minlength=12)
+                    if has_marks:
+                        assert marks is not None
+                        idx_f = np.searchsorted(marks, centre[w1], side="right")
+                        is_fl = (idx_f < len(marks)) & (marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2])
+                        single_result["flagged_correct"] += int(np.count_nonzero(is_fl & good))
+                        single_result["flagged_wrong"] += int(np.count_nonzero(is_fl & ~good))
+                    if max_gap >= 1:
+                        rl = span_labels[row]
+                        for gap in range(1, max_gap + 1):
+                            left_f = rl[:-gap]
+                            right_f = rl[gap:]
+                            ok = (left_f >= 0) & (left_f == right_f)
+                            if not np.any(ok):
+                                continue
+                            for off in range(1, gap):
+                                mid = rl[off : span - gap + off]
+                                ok &= (mid < 0) | (mid == left_f)
+                            hits = np.flatnonzero(ok)
+                            if not len(hits):
+                                continue
+                            f_hit = left_f[hits]
+                            w2_loc = hits + gap
+                            match_pair = gap_span[f_hit, w2_loc] == gap
+                            if not np.any(match_pair):
+                                continue
+                            f_hit = f_hit[match_pair]
+                            w2_loc = w2_loc[match_pair]
+                            cov_span[f_hit, w2_loc] = True
+                            if not has_marks:
+                                cov_unf_span[f_hit, w2_loc] = True
+                            else:
+                                assert marks is not None
+                                w1_abs = w_min + w2_loc - gap
+                                w2_abs = w_min + w2_loc
+                                idx_f = np.searchsorted(marks, centre[w1_abs], side="right")
+                                is_fl = (idx_f < len(marks)) & (
+                                    marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2_abs]
+                                )
+                                unf = ~is_fl
+                                if np.any(unf):
+                                    cov_unf_span[f_hit[unf], w2_loc[unf]] = True
+            else:
+                occ_list = occ_w.tolist()
+                for row in range(n_rows):
+                    row_arr = labels_occ[row].tolist()
+                    labelled_w: list[int] = []
+                    labelled_f: list[int] = []
+                    for wi_pos, f_val in enumerate(row_arr):
+                        if f_val >= 0:
+                            labelled_w.append(occ_list[wi_pos])
+                            labelled_f.append(f_val)
+                    n_lab = len(labelled_w)
+                    if n_lab < 2:
+                        continue
+                    marks = None if comp_flags is None else comp_flags.get(row)
+                    has_marks = marks is not None and len(marks) > 0
+                    for idx_i in range(n_lab - 1):
+                        w1 = labelled_w[idx_i]
+                        w2 = labelled_w[idx_i + 1]
+                        f1 = labelled_f[idx_i]
+                        f2 = labelled_f[idx_i + 1]
+                        good = f1 == f2
+                        if has_marks and _is_flagged(marks, int(centre[w1]), int(centre[w2])):
+                            single_result["flagged_correct" if good else "flagged_wrong"] += 1
+                        wc2 = int(window_class[f1, w2])
+                        st = min(int(window_class[f1, w1]), wc2) if good else wc2
+                        bucket_counts[((1 if w2 != w1 + 1 else 0) * 2 + (0 if good else 1)) * 3 + st] += 1
+                    for idx_i in range(n_lab - 1):
+                        w1 = labelled_w[idx_i]
+                        f1 = labelled_f[idx_i]
+                        for idx_j in range(idx_i + 1, n_lab):
+                            w2 = labelled_w[idx_j]
+                            gap = w2 - w1
+                            if gap > COVERAGE_MAX_GAP or labelled_f[idx_j] != f1:
+                                break
+                            if single_gap[f1, w2] == gap:
+                                cov_single[f1, w2] = True
+                                if not has_marks or not _is_flagged(marks, int(centre[w1]), int(centre[w2])):
+                                    cov_single_unflagged[f1, w2] = True
 
         if include_set and covered is not None and size_counts is not None:
             members_occ = (mm - best[:, None, :] < LABEL_MARGIN) & base_ok[:, None, :]
@@ -374,7 +486,6 @@ def evaluate_identity_stage(
                 m_occ = members_occ[row]  # (F, W_occ)
                 sizes_occ = m_occ.sum(axis=0)
                 size_counts += np.bincount(sizes_occ, minlength=founders + 1)
-                size_counts[0] += windows - n_occ
                 pos_occ = np.flatnonzero(sizes_occ > 0)
                 if len(pos_occ) < 2:
                     continue
@@ -398,28 +509,22 @@ def evaluate_identity_stage(
                             bridge &= span_members[:, offset:stop] | ~span_labelled[offset:stop]
                         covered_span[:, gap:] |= bridge & (pair_gap_span[:, gap:] == gap)
 
-    if include_single:
-        for name in ("single", "multi"):
-            single_result[f"coverage_pairs_{name}"] = single_result[f"coverage_covered_{name}"] = 0
-            single_result[f"coverage_covered_unflagged_{name}"] = 0
-        for founder in range(founders):
-            eligible_windows = np.flatnonzero(eligible[founder])
-            for w1, w2 in zip(eligible_windows[:-1].tolist(), eligible_windows[1:].tolist(), strict=False):
-                if w2 - w1 > COVERAGE_MAX_GAP:
-                    continue
-                name = "multi" if min(window_class[founder, w1], window_class[founder, w2]) >= 2 else "single"
-                single_result[f"coverage_pairs_{name}"] += 1
-                covered_pair = unflagged = False
-                for component, row in set(holders.get((founder, w1), ())) & set(holders.get((founder, w2), ())):
-                    w_min, span_labels = rows_labels[component]
-                    between = span_labels[row, (w1 - w_min) + 1 : (w2 - w_min)]
-                    if np.all((between < 0) | (between == founder)):
-                        covered_pair = True
-                        if not flagged(component, row, int(centre[w1]), int(centre[w2])):
-                            unflagged = True
-                            break
-                single_result[f"coverage_covered_{name}"] += covered_pair
-                single_result[f"coverage_covered_unflagged_{name}"] += unflagged
+    if (
+        include_single
+        and single_pair_class is not None
+        and cov_single is not None
+        and cov_single_unflagged is not None
+        and bucket_counts is not None
+    ):
+        for ki, kind in enumerate(("direct", "gap")):
+            for vi, verdict in enumerate(("correct", "wrong")):
+                for si, name in enumerate(STRATA):
+                    single_result[f"{kind}_{verdict}_{name}"] = int(bucket_counts[(ki * 2 + vi) * 3 + si])
+        for cls_id, name in ((1, "single"), (2, "multi")):
+            mask = single_pair_class == cls_id
+            single_result[f"coverage_pairs_{name}"] = int(np.count_nonzero(mask))
+            single_result[f"coverage_covered_{name}"] = int(np.count_nonzero(mask & cov_single))
+            single_result[f"coverage_covered_unflagged_{name}"] = int(np.count_nonzero(mask & cov_single_unflagged))
         single_result["windows"] = int(windows)
 
     if include_set and covered is not None and size_counts is not None:
@@ -448,26 +553,6 @@ def identity_counts(panels, truth, counts, flags=None, *, prepared: IdentityTrut
     truth_tables = prepare_identity_truth(truth, counts) if prepared is None else prepared
     single, _ = evaluate_identity_stage(panels, truth_tables, flags, include_single=True, include_set=False)
     return single
-
-
-def _row_window_label_sets(calls, index, window, haplotypes, windows) -> np.ndarray:
-    """bool [F, W] membership for one row; an all-false window is unlabelled.
-
-    Only one row's founder-by-window mismatch table is built, as in the released
-    label evaluator. No row-by-founder-by-window array is retained.
-    """
-    if not len(haplotypes):
-        return np.zeros((0, windows), dtype=bool)
-    called = calls >= 0
-    where = window[called]
-    n = np.bincount(where, minlength=windows)
-    called_index, values = index[called], calls[called]
-    mismatches = np.stack(
-        [np.bincount(where, weights=values != founder[called_index], minlength=windows) for founder in haplotypes]
-    )
-    best = mismatches.min(axis=0)
-    labelled = (n >= LABEL_MIN_CALLS) & (best <= np.maximum(LABEL_MIN_ERRORS, np.floor(LABEL_ERROR_FRACTION * n)))
-    return (mismatches - best < LABEL_MARGIN) & labelled
 
 
 def identity_set_counts(panels, truth, counts, *, prepared: IdentityTruth | None = None) -> dict:

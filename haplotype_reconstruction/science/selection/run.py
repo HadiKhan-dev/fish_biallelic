@@ -18,9 +18,16 @@ import numpy as np
 from ...contracts.discovery import DiscoveredBlock
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.selection import ContextProposal
+from .parameters import SelectionParameters
 from .rounds import BlockSelection, BlockTask
 
-__all__ = ["initial_tasks", "round_tasks"]
+__all__ = ["round_names", "initial_tasks", "round_tasks"]
+
+
+def round_names(context_levels: Sequence[int] | None = None) -> tuple[str, ...]:
+    """Ordered round names derived from SelectionParameters.context_levels."""
+    levels = SelectionParameters().context_levels if context_levels is None else context_levels
+    return ("initial",) + tuple(f"l{int(level)}" for level in levels)
 
 
 def initial_tasks(
@@ -72,15 +79,18 @@ def round_tasks(
     proposals: Sequence[ContextProposal] | None,
     *,
     label: str = "",
+    context_levels: Sequence[int] | None = None,
 ) -> tuple[BlockTask, ...]:
-    """Build initial/l1/l2 block tasks without changing any candidate or memo state.
+    """Build selection round block tasks without changing any candidate or memo state.
 
     selected_calls contains all earlier released panels on their original block
     axes. A context proposal is sliced only after its duplicate founders/witnesses
     are expanded. previous is the immediate round's representative outcome.
     All outputs are immutable task records; no input is mutated.
     """
-    name = ("initial", "l1", "l2")[round_index]
+    names = round_names(context_levels)
+    name = names[round_index]
+    keep_memo = round_index < len(names) - 1
     tasks: list[BlockTask] = []
     for block in initial:
         index, kept = block.index, block.kept
@@ -111,7 +121,7 @@ def round_tasks(
                     else prior.summary.withheld_by_ties
                 ),
                 memo=None if prior is None else prior.memo,
-                keep_memo=round_index < 2,
+                keep_memo=keep_memo,
                 label=f"{label}/{name}/i{index}" if label else "",
             )
         )

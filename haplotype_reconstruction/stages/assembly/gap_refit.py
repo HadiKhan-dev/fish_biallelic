@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from time import perf_counter, process_time
 from typing import Any
 
+import numba
 import numpy as np
 
 from haplotype_reconstruction.contracts.assembly import ReleaseFamily
@@ -26,6 +27,7 @@ from haplotype_reconstruction.contracts.observations import PairArray, gather_ob
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.engine.records import record_diagnostic
+from haplotype_reconstruction.science.assembly import orders as tie_orders
 from haplotype_reconstruction.science.assembly.alleles.cavity import endpoint_midpoint_intervals
 from haplotype_reconstruction.science.assembly.alleles.gap_refit import (
     component_multiplicity,
@@ -140,7 +142,39 @@ def _unique_row_map(panel: np.ndarray) -> dict[bytes, int]:
     return {key: idx for idx, key in enumerate(keys) if counts[key] == 1}
 
 
-def _rebind_family_same_k(
+def _apply_multiset_rebind(
+    arr: np.ndarray,
+    sub: np.ndarray,
+    sub_before: np.ndarray,
+    sub_after: np.ndarray,
+    changed_rows: Sequence[int],
+    changed_cols: Mapping[int, np.ndarray],
+    offset: int,
+) -> bool:
+    """Fast-path rebind when ``sub`` has the exact same row multiset as ``sub_before``."""
+    sub_unique = _unique_row_map(sub)
+    for e_r in changed_rows:
+        p_r = sub_unique.get(sub_before[e_r].tobytes())
+        if p_r is None:
+            return False
+        for j in changed_cols[e_r]:
+            arr[p_r, offset + int(j)] = sub_after[e_r, int(j)]
+    return True
+
+
+def _segment_map(
+    panel: np.ndarray,
+    seg: tuple[int, int],
+    cache: dict[tuple[int, int], dict[bytes, int]],
+) -> dict[bytes, int]:
+    found = cache.get(seg)
+    if found is None:
+        found = _unique_row_map(panel[:, seg[0] : seg[1]])
+        cache[seg] = found
+    return found
+
+
+def _rebind_family(
     panels: Sequence[np.ndarray],
     clipped: Sequence[np.ndarray],
     sub_before: np.ndarray,
@@ -153,221 +187,159 @@ def _rebind_family_same_k(
     cuts_before: tuple[int, ...],
     intervals_before: tuple[tuple[int, int], ...],
     bad_before: tuple[int, ...],
+    *,
+    same_k: bool,
 ) -> tuple[np.ndarray, ...] | None:
-    """Rebind every equal-K panel in one family, preserving exact continuity (cuts, intervals, bad)."""
+    """Rebind every panel in one release family (same-K or unequal-K), preserving exact continuity."""
     width = sub_before.shape[1]
-    bad_set = set(bad_before)
-    edges = (0, *cuts_before, width)
-    col_segment: dict[int, tuple[int, int]] = {}
-    for seg_lo, seg_hi in zip(edges[:-1], edges[1:], strict=True):
-        if seg_lo not in bad_set:
-            for col in range(seg_lo, seg_hi):
-                col_segment[col] = (seg_lo, seg_hi)
-
-    zone_cache: dict[int, tuple[int, ...]] = {}
-
-    def _zone_anchors(j: int) -> tuple[int, ...]:
-        cached = zone_cache.get(j)
-        if cached is not None:
-            return cached
-        if any(a <= j < b for a, b in intervals_before):
-            result: tuple[int, ...] = ()
-        else:
-            z_lo = max((b for _, b in intervals_before if b <= j), default=0)
-            z_hi = min((a for a, _ in intervals_before if a > j), default=width)
-            result = tuple(c for c in range(z_lo, z_hi) if c not in bad_set)
-        zone_cache[j] = result
-        return result
-
+    offset = lo - src_start
     before_seg_maps: dict[tuple[int, int], dict[bytes, int]] = {}
-    before_zone_maps: dict[tuple[int, ...], tuple[list[bytes], dict[bytes, int]]] = {}
     new_panels: list[np.ndarray] = []
+
+    if same_k:
+        bad_set = set(bad_before)
+        edges = (0, *cuts_before, width)
+        col_segment = {
+            col: (seg_lo, seg_hi)
+            for seg_lo, seg_hi in zip(edges[:-1], edges[1:], strict=True)
+            if seg_lo not in bad_set
+            for col in range(seg_lo, seg_hi)
+        }
+        zone_cache: dict[int, tuple[int, ...]] = {}
+        before_zone_maps: dict[tuple[int, ...], tuple[list[bytes], dict[bytes, int]]] = {}
+
+        def _zone_anchors(j: int) -> tuple[int, ...]:
+            cached = zone_cache.get(j)
+            if cached is not None:
+                return cached
+            if any(a <= j < b for a, b in intervals_before):
+                result: tuple[int, ...] = ()
+            else:
+                z_lo = max((b for _, b in intervals_before if b <= j), default=0)
+                z_hi = min((a for a, _ in intervals_before if a > j), default=width)
+                result = tuple(c for c in range(z_lo, z_hi) if c not in bad_set)
+            zone_cache[j] = result
+            return result
 
     for value, sub in zip(panels, clipped, strict=True):
         arr = np.array(value, dtype=np.int32, copy=True)
         if _row_multiset(sub) == sub_key:
-            sub_unique = _unique_row_map(sub)
-            for e_r in changed_rows:
-                p_r = sub_unique.get(sub_before[e_r].tobytes())
-                if p_r is None:
-                    return None
-                for j in changed_cols[e_r]:
-                    arr[p_r, lo - src_start + int(j)] = sub_after[e_r, int(j)]
-            new_panels.append(arr)
-            continue
-
-        sub_seg_maps: dict[tuple[int, int], dict[bytes, int]] = {}
-        sub_zone_maps: dict[tuple[int, ...], dict[bytes, int] | None] = {}
-        written: set[tuple[int, int]] = set()
-
-        for e_r in changed_rows:
-            for j_raw in changed_cols[e_r]:
-                j = int(j_raw)
-                p_r: int | None = None
-                if j not in bad_set:
-                    seg = col_segment[j]
-                    b_map = before_seg_maps.get(seg)
-                    if b_map is None:
-                        b_map = _unique_row_map(sub_before[:, seg[0] : seg[1]])
-                        before_seg_maps[seg] = b_map
-                    key = sub_before[e_r, seg[0] : seg[1]].tobytes()
-                    if key in b_map:
-                        s_map = sub_seg_maps.get(seg)
-                        if s_map is None:
-                            s_map = _unique_row_map(sub[:, seg[0] : seg[1]])
-                            sub_seg_maps[seg] = s_map
-                        p_r = s_map.get(key)
-                if p_r is None:
-                    z_cols = _zone_anchors(j)
-                    if z_cols:
-                        if z_cols not in before_zone_maps:
-                            z_before = sub_before[:, z_cols]
-                            before_zone_maps[z_cols] = (_row_multiset(z_before), _unique_row_map(z_before))
-                        b_multi, b_map = before_zone_maps[z_cols]
-                        if z_cols not in sub_zone_maps:
-                            z_sub = sub[:, z_cols]
-                            sub_zone_maps[z_cols] = _unique_row_map(z_sub) if _row_multiset(z_sub) == b_multi else None
-                        s_map_z = sub_zone_maps[z_cols]
-                        if s_map_z is not None:
-                            key = sub_before[e_r, z_cols].tobytes()
-                            if key in b_map:
-                                p_r = s_map_z.get(key)
-                if p_r is None or (p_r, j) in written:
-                    return None
-                if j not in bad_set:
-                    if int(sub[p_r, j]) != int(sub_before[e_r, j]):
-                        return None
-                    arr[p_r, lo - src_start + j] = sub_after[e_r, j]
-                    written.add((p_r, j))
-                elif int(sub[p_r, j]) == int(sub_before[e_r, j]):
-                    arr[p_r, lo - src_start + j] = sub_after[e_r, j]
-                    written.add((p_r, j))
-        new_panels.append(arr)
-
-    new_clipped = [arr[:, lo - src_start : lo - src_start + width] for arr in new_panels]
-    if continuity(new_clipped) != (cuts_before, intervals_before, bad_before):
-        return None
-    new_key = _row_multiset(sub_after)
-    if not any(_row_multiset(nc) == new_key for nc in new_clipped):
-        return None
-    return tuple(new_panels)
-
-
-def _rebind_family_unequal_k(
-    panels: Sequence[np.ndarray],
-    clipped: Sequence[np.ndarray],
-    sub_before: np.ndarray,
-    sub_after: np.ndarray,
-    sub_key: list[bytes],
-    changed_rows: Sequence[int],
-    changed_cols: Mapping[int, np.ndarray],
-    lo: int,
-    src_start: int,
-    cuts_before: tuple[int, ...],
-    intervals_before: tuple[tuple[int, int], ...],
-    bad_before: tuple[int, ...],
-) -> tuple[np.ndarray, ...] | None:
-    """Rebind every unequal-K panel via exact unique full or contiguous segment paths."""
-    width = sub_before.shape[1]
-    before_seg_maps: dict[tuple[int, int], dict[bytes, int]] = {}
-    new_panels: list[np.ndarray] = []
-
-    for value, sub in zip(panels, clipped, strict=True):
-        arr = np.array(value, dtype=np.int32, copy=True)
-        if _row_multiset(sub) == sub_key:
-            sub_unique = _unique_row_map(sub)
-            for e_r in changed_rows:
-                p_r = sub_unique.get(sub_before[e_r].tobytes())
-                if p_r is None:
-                    return None
-                for j in changed_cols[e_r]:
-                    arr[p_r, lo - src_start + int(j)] = sub_after[e_r, int(j)]
-            new_panels.append(arr)
-            continue
-
-        sub_full_counts = Counter(row.tobytes() for row in sub)
-        sub_unique_full = _unique_row_map(sub)
-        sub_seg_maps: dict[tuple[int, int], dict[bytes, int]] = {}
-        written: set[tuple[int, int]] = set()
-
-        for e_r in changed_rows:
-            full_key = sub_before[e_r].tobytes()
-            if sub_full_counts[full_key] > 1:
+            if not _apply_multiset_rebind(arr, sub, sub_before, sub_after, changed_rows, changed_cols, offset):
                 return None
-            if full_key in sub_unique_full:
-                p_r = sub_unique_full[full_key]
+            new_panels.append(arr)
+            continue
+
+        sub_seg_maps: dict[tuple[int, int], dict[bytes, int]] = {}
+        written: set[tuple[int, int]] = set()
+
+        if same_k:
+            sub_zone_maps: dict[tuple[int, ...], dict[bytes, int] | None] = {}
+            for e_r in changed_rows:
                 for j_raw in changed_cols[e_r]:
                     j = int(j_raw)
-                    if (p_r, j) in written or int(sub[p_r, j]) != int(sub_before[e_r, j]):
+                    p_r: int | None = None
+                    if j not in bad_set:
+                        seg = col_segment[j]
+                        b_map = _segment_map(sub_before, seg, before_seg_maps)
+                        key = sub_before[e_r, seg[0] : seg[1]].tobytes()
+                        if key in b_map:
+                            p_r = _segment_map(sub, seg, sub_seg_maps).get(key)
+                    if p_r is None:
+                        z_cols = _zone_anchors(j)
+                        if z_cols:
+                            if z_cols not in before_zone_maps:
+                                z_before = sub_before[:, z_cols]
+                                before_zone_maps[z_cols] = (_row_multiset(z_before), _unique_row_map(z_before))
+                            b_multi, b_map = before_zone_maps[z_cols]
+                            if z_cols not in sub_zone_maps:
+                                z_sub = sub[:, z_cols]
+                                sub_zone_maps[z_cols] = (
+                                    _unique_row_map(z_sub) if _row_multiset(z_sub) == b_multi else None
+                                )
+                            s_map_z = sub_zone_maps[z_cols]
+                            if s_map_z is not None:
+                                key = sub_before[e_r, z_cols].tobytes()
+                                if key in b_map:
+                                    p_r = s_map_z.get(key)
+                    if p_r is None or (p_r, j) in written:
                         return None
-                    arr[p_r, lo - src_start + j] = sub_after[e_r, j]
+                    if j not in bad_set:
+                        if int(sub[p_r, j]) != int(sub_before[e_r, j]):
+                            return None
+                        arr[p_r, offset + j] = sub_after[e_r, j]
+                        written.add((p_r, j))
+                    elif int(sub[p_r, j]) == int(sub_before[e_r, j]):
+                        arr[p_r, offset + j] = sub_after[e_r, j]
+                        written.add((p_r, j))
+        else:
+            sub_full_counts = Counter(row.tobytes() for row in sub)
+            sub_unique_full = _unique_row_map(sub)
+            for e_r in changed_rows:
+                full_key = sub_before[e_r].tobytes()
+                if sub_full_counts[full_key] > 1:
+                    return None
+                if full_key in sub_unique_full:
+                    p_r = sub_unique_full[full_key]
+                    for j_raw in changed_cols[e_r]:
+                        j = int(j_raw)
+                        if (p_r, j) in written or int(sub[p_r, j]) != int(sub_before[e_r, j]):
+                            return None
+                        arr[p_r, offset + j] = sub_after[e_r, j]
+                        written.add((p_r, j))
+                    continue
+                for j_raw in changed_cols[e_r]:
+                    j = int(j_raw)
+                    candidates: list[int] = []
+                    for p_r in range(len(sub)):
+                        if int(sub[p_r, j]) != int(sub_before[e_r, j]):
+                            continue
+                        a = j
+                        while a > 0 and int(sub[p_r, a - 1]) == int(sub_before[e_r, a - 1]):
+                            a -= 1
+                        b = j + 1
+                        while b < width and int(sub[p_r, b]) == int(sub_before[e_r, b]):
+                            b += 1
+                        seg = (a, b)
+                        seg_key = sub_before[e_r, a:b].tobytes()
+                        if seg_key in _segment_map(sub_before, seg, before_seg_maps) and seg_key in _segment_map(
+                            sub, seg, sub_seg_maps
+                        ):
+                            candidates.append(p_r)
+                    if len(candidates) != 1 or (candidates[0], j) in written:
+                        return None
+                    p_r = candidates[0]
+                    arr[p_r, offset + j] = sub_after[e_r, j]
                     written.add((p_r, j))
-                continue
-
-            for j_raw in changed_cols[e_r]:
-                j = int(j_raw)
-                candidates: list[int] = []
-                for p_r in range(len(sub)):
-                    if int(sub[p_r, j]) != int(sub_before[e_r, j]):
-                        continue
-                    a = j
-                    while a > 0 and int(sub[p_r, a - 1]) == int(sub_before[e_r, a - 1]):
-                        a -= 1
-                    b = j + 1
-                    while b < width and int(sub[p_r, b]) == int(sub_before[e_r, b]):
-                        b += 1
-                    seg = (a, b)
-                    b_map = before_seg_maps.get(seg)
-                    if b_map is None:
-                        b_map = _unique_row_map(sub_before[:, a:b])
-                        before_seg_maps[seg] = b_map
-                    seg_key = sub_before[e_r, a:b].tobytes()
-                    if seg_key not in b_map:
-                        continue
-                    s_map = sub_seg_maps.get(seg)
-                    if s_map is None:
-                        s_map = _unique_row_map(sub[:, a:b])
-                        sub_seg_maps[seg] = s_map
-                    if seg_key in s_map:
-                        candidates.append(p_r)
-                if len(candidates) != 1:
-                    return None
-                p_r = candidates[0]
-                if (p_r, j) in written:
-                    return None
-                arr[p_r, lo - src_start + j] = sub_after[e_r, j]
-                written.add((p_r, j))
         new_panels.append(arr)
 
-    new_clipped = [arr[:, lo - src_start : lo - src_start + width] for arr in new_panels]
+    new_clipped = [arr[:, offset : offset + width] for arr in new_panels]
     if continuity(new_clipped) != (cuts_before, intervals_before, bad_before):
         return None
     new_key = _row_multiset(sub_after)
     if not any(_row_multiset(nc) == new_key for nc in new_clipped):
         return None
-    # Verify multiplicity agreement on every touched column (never fabricate disagreement on innocent partners)
-    # and preserve every originally unique shared full path.
-    touched_cols = np.flatnonzero(np.any(sub_before != sub_after, axis=0))
-    for j_raw in touched_cols:
-        j = int(j_raw)
-        m_before = [Counter(s[:, j].tolist()) for s in clipped]
-        m_after = [Counter(s[:, j].tolist()) for s in new_clipped]
-        for old_id in set(sub_before[:, j].tolist()):
-            agreed_before = len({c[old_id] for c in m_before}) == 1
-            agreed_after = len({c[old_id] for c in m_after}) == 1
-            if agreed_before != agreed_after:
-                return None
-        for e_r in changed_rows:
-            if int(sub_before[e_r, j]) != int(sub_after[e_r, j]):
-                new_id = int(sub_after[e_r, j])
-                if len({c[new_id] for c in m_after}) != 1:
+    if not same_k:
+        # Verify multiplicity agreement on every touched column (never fabricate disagreement on innocent partners)
+        # and preserve every originally unique shared full path.
+        touched_cols = np.flatnonzero(np.any(sub_before != sub_after, axis=0))
+        for j_raw in touched_cols:
+            j = int(j_raw)
+            m_before = [Counter(s[:, j].tolist()) for s in clipped]
+            m_after = [Counter(s[:, j].tolist()) for s in new_clipped]
+            for old_id in set(sub_before[:, j].tolist()):
+                if (len({c[old_id] for c in m_before}) == 1) != (len({c[old_id] for c in m_after}) == 1):
                     return None
-    before_full = [Counter(row.tobytes() for row in s) for s in clipped]
-    after_full = [Counter(row.tobytes() for row in s) for s in new_clipped]
-    for r in range(len(sub_before)):
-        if all(c[sub_before[r].tobytes()] == 1 for c in before_full):
-            if not all(c[sub_after[r].tobytes()] == 1 for c in after_full):
-                return None
+            for e_r in changed_rows:
+                if int(sub_before[e_r, j]) != int(sub_after[e_r, j]):
+                    new_id = int(sub_after[e_r, j])
+                    if len({c[new_id] for c in m_after}) != 1:
+                        return None
+        before_full = [Counter(row.tobytes() for row in s) for s in clipped]
+        after_full = [Counter(row.tobytes() for row in s) for s in new_clipped]
+        for r in range(len(sub_before)):
+            if all(c[sub_before[r].tobytes()] == 1 for c in before_full):
+                if not all(c[sub_after[r].tobytes()] == 1 for c in after_full):
+                    return None
     return tuple(new_panels)
 
 
@@ -436,36 +408,21 @@ def _rebind_release_alternatives(
 
         changed_cols = {r: np.flatnonzero(sub_before[r] != sub_after[r]) for r in changed_rows}
         cuts_before, intervals_before, bad_before = continuity(clipped)
-        if len({len(item) for item in clipped}) == 1:
-            rebound = _rebind_family_same_k(
-                panels,
-                clipped,
-                sub_before,
-                sub_after,
-                sub_key,
-                changed_rows,
-                changed_cols,
-                lo,
-                src_start,
-                cuts_before,
-                intervals_before,
-                bad_before,
-            )
-        else:
-            rebound = _rebind_family_unequal_k(
-                panels,
-                clipped,
-                sub_before,
-                sub_after,
-                sub_key,
-                changed_rows,
-                changed_cols,
-                lo,
-                src_start,
-                cuts_before,
-                intervals_before,
-                bad_before,
-            )
+        rebound = _rebind_family(
+            panels,
+            clipped,
+            sub_before,
+            sub_after,
+            sub_key,
+            changed_rows,
+            changed_cols,
+            lo,
+            src_start,
+            cuts_before,
+            intervals_before,
+            bad_before,
+            same_k=len({len(item) for item in clipped}) == 1,
+        )
         updated.append(family if rebound is None else family.updated(panels=rebound))
     return tuple(updated)
 
@@ -515,7 +472,8 @@ def gap_refit_components(
     ev_pos = np.asarray(gap_ev.positions, dtype=np.int64)
     current_prepared = list(apply_exchange(prepared, base_exchange))
     rows_out = list(exchange_rows(base_exchange))
-    tail_origins = base_exchange.get("tail_origin")
+    raw_origins = base_exchange.get("tail_origin")
+    tail_origins = None if raw_origins is None else list(raw_origins)
     active_alternatives = tuple(alternatives)
 
     updated_components: list[FounderComponent] = []
@@ -553,9 +511,24 @@ def gap_refit_components(
 
         panels = current_prepared[component.start : component.stop]
         h_inf, h_rel, kept, starts, stops, positions = _component_arrays(component, panels)
-        cols = np.searchsorted(ev_pos, positions)
-        if np.any(cols >= len(ev_pos)) or not np.array_equal(ev_pos[np.minimum(cols, len(ev_pos) - 1)], positions):
-            raise InvariantError("gap refit component sites are missing from the founder evidence record")
+        if panels and all(
+            int(panels[i].site_start) + int(panels[i].sites) == int(panels[i + 1].site_start)
+            for i in range(len(panels) - 1)
+        ):
+            s0 = int(panels[0].site_start)
+            cols = np.arange(s0, s0 + len(positions), dtype=np.int64)
+        else:
+            cols = np.concatenate(
+                [np.arange(int(p.site_start), int(p.site_start) + int(p.sites), dtype=np.int64) for p in panels]
+            )
+        if (
+            len(cols) != len(positions)
+            or (len(cols) > 0 and (int(cols.min()) < 0 or int(cols.max()) >= len(ev_pos)))
+            or not np.array_equal(ev_pos[cols], positions)
+        ):
+            cols = np.searchsorted(ev_pos, positions)
+            if np.any(cols >= len(ev_pos)) or not np.array_equal(ev_pos[np.minimum(cols, len(ev_pos) - 1)], positions):
+                raise InvariantError("gap refit component sites are missing from the founder evidence record")
 
         gl = gather_likelihoods(gap_ev.likelihoods, cols)
         if gl.shape[0] == 0:
@@ -595,19 +568,26 @@ def gap_refit_components(
         else:
             raw_coh = None if src_coh is None else np.asarray(src_coh[:, cols], dtype=np.float64)
             law = cohort_law(raw_coh, gl.shape[:2], copy=False)
-        if gap_ev.outlier_rate > 0.0 or gap_ev.allele_misread > 0.0:
-            bg = background_likelihoods(gl, law)
-            gl = mix_likelihoods(gl, bg, gap_ev.outlier_rate, gap_ev.allele_misread)
-            del bg
-        site_morgans = (
-            np.asarray(genetic_map.interval_morgans(positions[0], positions), dtype=np.float64)
-            if len(positions)
-            else np.empty(0, dtype=np.float64)
-        )
-        intervals_morgans = endpoint_midpoint_intervals(site_morgans, starts, stops)
-
         scope = nullcontext() if team is None else team.scope(max(1, min(int(team.cores), int(gl.shape[0]))))
+
+        def _claim(n: int = int(gl.shape[0])) -> int:
+            if team is None:
+                return int(numba.get_num_threads())
+            target = max(1, min(int(team.cores), n, int(numba.config.NUMBA_NUM_THREADS)))
+            numba.set_num_threads(target)
+            return target
+
         with scope:
+            if gap_ev.outlier_rate > 0.0 or gap_ev.allele_misread > 0.0:
+                bg = background_likelihoods(gl, law)
+                gl = mix_likelihoods(gl, bg, gap_ev.outlier_rate, gap_ev.allele_misread)
+                del bg
+            site_morgans = (
+                np.asarray(genetic_map.interval_morgans(positions[0], positions), dtype=np.float64)
+                if len(positions)
+                else np.empty(0, dtype=np.float64)
+            )
+            intervals_morgans = endpoint_midpoint_intervals(site_morgans, starts, stops)
             result = gap_refit_component(
                 h_inf,
                 h_rel,
@@ -623,6 +603,7 @@ def gap_refit_components(
                 parameters,
                 reverse=reverse,
                 search_alleles_reversed=gap_ev.search_alleles_reversed,
+                claim_threads=_claim,
                 site_morgans=site_morgans,
                 owns_gl=True,
                 owns_cohort=True,
@@ -664,7 +645,10 @@ def gap_refit_components(
             active_alternatives = _rebind_release_alternatives(
                 active_alternatives, component, component.rows, new_rows, origin
             )
-            updated_components.append(replace(component, rows=np.ascontiguousarray(new_rows, dtype=np.int32)))
+            new_rows_canon, row_order = tie_orders.canonical_rows(new_rows)
+            if tail_origins is not None and number < len(tail_origins) and tail_origins[number] is not None:
+                tail_origins[number] = np.ascontiguousarray(np.asarray(tail_origins[number])[row_order])
+            updated_components.append(replace(component, rows=np.ascontiguousarray(new_rows_canon, dtype=np.int32)))
         else:
             updated_components.append(component)
 

@@ -30,7 +30,7 @@ from typing import Any, cast
 import numpy as np
 from scipy.linalg import LinAlgError, cho_factor, cho_solve
 from scipy.optimize import brentq, minimize, minimize_scalar
-from scipy.special import logit
+from scipy.special import expit, logit
 
 from haplotype_reconstruction.contracts.evidence import (
     FixedFitDetails,
@@ -44,7 +44,13 @@ from haplotype_reconstruction.contracts.evidence import (
     StationaryStart,
 )
 
-from .emission import em_statistics, samples_objective_parallel, samples_objective_serial, shared_nuisance_curvature
+from .emission import (
+    em_statistics,
+    samples_objective_parallel,
+    samples_objective_serial,
+    samples_objective_sym_parallel,
+    samples_objective_sym_serial,
+)
 from .parameters import (
     EM_DECREASE_PER_OBSERVATION,
     HYPERFIT_VARIANCE_CEILING_FACTOR,
@@ -143,11 +149,86 @@ def fixed_model(error: float, n_samples: int) -> ReadModelFit:
 # ---------------------------------------------------------------------------------------------
 
 
+def _softplus(x):
+    """Overflow-safe log(1 + exp(x))."""
+    arr = np.asarray(x, dtype=np.float64)
+    return np.where(arr >= 0.0, arr + np.log1p(np.exp(-arr)), np.log1p(np.exp(arr)))
+
+
+def _sym_to_mixing(u_het, u_skew):
+    """Convert symmetric (u_het, u_skew) -> ALT/ALT-referenced (m0, m1)."""
+    return np.asarray(u_skew, dtype=np.float64), np.asarray(u_het, dtype=np.float64) + _softplus(u_skew)
+
+
+def _mixing_to_sym(m0, m1):
+    """Convert ALT/ALT-referenced (m0, m1) -> REF/ALT-symmetric (u_het, u_skew)."""
+    return np.asarray(m1, dtype=np.float64) - _softplus(m0), np.asarray(m0, dtype=np.float64)
+
+
+def _mixture_to_sym(mixture):
+    """Convert genotype probabilities (N, 3) -> REF/ALT-symmetric (u_het, u_skew) (N, 2)."""
+    probs = np.maximum(np.asarray(mixture, dtype=np.float64), POSITIVE_WEIGHT_FLOOR)
+    hom_mass = np.maximum(probs[:, 0] + probs[:, 2], POSITIVE_WEIGHT_FLOOR)
+    u_het = np.log(probs[:, 1]) - np.log(hom_mass)
+    u_skew = np.log(probs[:, 0]) - np.log(probs[:, 2])
+    return np.column_stack((u_het, u_skew))
+
+
+def _sym_vector_to_mixing_vector(vector_sym: np.ndarray) -> np.ndarray:
+    """Convert shared vector [e_logit, b_logit, u_het_0, u_skew_0, ...] -> [e_logit, b_logit, m0_0, m1_0, ...]."""
+    out = np.asarray(vector_sym, dtype=np.float64).copy()
+    if len(out) > 2:
+        u = out[2:].reshape(-1, 2)
+        m0, m1 = _sym_to_mixing(u[:, 0], u[:, 1])
+        out[2:] = np.column_stack((m0, m1)).ravel()
+    return out
+
+
 def _objective(local, het_inverse, hist, depth, alt, mean, variance):
     """(-sum of sample values / scale, -gradients / scale); gradients (n, 5) as sample_objective."""
-    kernel = samples_objective_serial if len(hist) == 1 else samples_objective_parallel
-    values, gradients = kernel(local, het_inverse, hist, depth, alt, mean, variance)
-    scale = max(1.0, float(hist.sum()))
+    local_c = _writable_contiguous(local, np.float64)
+    hist_a = (
+        hist
+        if isinstance(hist, np.ndarray)
+        and hist.dtype == np.float64
+        and (hist.flags.c_contiguous or hist.flags.f_contiguous)
+        and hist.flags.writeable
+        else np.array(hist, dtype=np.float64, order="C", copy=True)
+    )
+    depth_c = _writable_contiguous(depth, np.int64)
+    alt_c = _writable_contiguous(alt, np.int64)
+    mean_c = _writable_contiguous(mean, np.float64)
+    var_c = _writable_contiguous(variance, np.float64)
+    kernel = samples_objective_serial if len(hist_a) == 1 else samples_objective_parallel
+    values, gradients = kernel(local_c, het_inverse, hist_a, depth_c, alt_c, mean_c, var_c)
+    scale = max(1.0, float(hist_a.sum()))
+    return -float(values.sum()) / scale, -gradients / scale
+
+
+def _writable_contiguous(arr, dtype) -> np.ndarray:
+    """Return a writeable C-contiguous ndarray of ``dtype``, copying only when needed."""
+    out = np.ascontiguousarray(arr, dtype=dtype)
+    return out if out.flags.writeable else np.array(out, dtype=dtype, order="C", copy=True)
+
+
+def _objective_sym(local_sym, het_inverse, hist, depth, alt, mean, variance):
+    """(-sum of sample values / scale, -gradients / scale) in symmetric (e, b, u_het, u_skew) coordinates."""
+    local_c = _writable_contiguous(local_sym, np.float64)
+    hist_a = (
+        hist
+        if isinstance(hist, np.ndarray)
+        and hist.dtype == np.float64
+        and (hist.flags.c_contiguous or hist.flags.f_contiguous)
+        and hist.flags.writeable
+        else np.array(hist, dtype=np.float64, order="C", copy=True)
+    )
+    depth_c = _writable_contiguous(depth, np.int64)
+    alt_c = _writable_contiguous(alt, np.int64)
+    mean_c = _writable_contiguous(mean, np.float64)
+    var_c = _writable_contiguous(variance, np.float64)
+    kernel = samples_objective_sym_serial if len(hist_a) == 1 else samples_objective_sym_parallel
+    values, gradients = kernel(local_c, float(het_inverse), hist_a, depth_c, alt_c, mean_c, var_c)
+    scale = max(1.0, float(hist_a.sum()))
     return -float(values.sum()) / scale, -gradients / scale
 
 
@@ -155,6 +236,13 @@ def joint_objective(vector, hist, depth, alt, mean, variance):
     """Per-sample (logit e, logit balance, mixing 0, mixing 1) and one shared log kappa."""
     local = vector[:-1].reshape(len(hist), 4)
     value, gradients = _objective(local, np.exp(-vector[-1]), hist, depth, alt, mean, variance)
+    return value, np.r_[gradients[:, :4].ravel(), gradients[:, 4].sum()]
+
+
+def _joint_objective_sym(vector_sym, hist, depth, alt, mean, variance):
+    """Per-sample (logit e, logit balance, u_het, u_skew) and one shared log kappa."""
+    local = vector_sym[:-1].reshape(len(hist), 4)
+    value, gradients = _objective_sym(local, float(np.exp(-vector_sym[-1])), hist, depth, alt, mean, variance)
     return value, np.r_[gradients[:, :4].ravel(), gradients[:, 4].sum()]
 
 
@@ -185,14 +273,20 @@ def log_predictive(fit: ReadModelFit, depth, alt) -> np.ndarray:
 
 def _held(x, gradient, lower, upper):
     """Coordinates that do not move: fixed (lower == upper) or at a bound with the gradient pushing outward."""
-    return (lower == upper) | ((x <= lower) & (gradient > 0)) | ((x >= upper) & (gradient < 0))
+    span = np.maximum(0.0, upper - lower)
+    lo_tol = np.minimum(1e-12 * np.maximum(1.0, np.abs(lower)), 0.25 * span)
+    hi_tol = np.minimum(1e-12 * np.maximum(1.0, np.abs(upper)), 0.25 * span)
+    return (lower == upper) | ((x <= lower + lo_tol) & (gradient > 0)) | ((x >= upper - hi_tol) & (gradient < 0))
 
 
 def _polish_step(evaluate, x, f, gradient, step, free, lower, upper):
-    """Apply a Newton step on the ``free`` coordinates (clipped to the bounds); a step whose predicted decrease is
-    above the objective's rounding must decrease it (halving up to 12 times). Returns (x, f, gradient, moved) or None
-    when no acceptable step exists."""
+    """Apply a Newton step on the ``free`` coordinates (clipped to the bounds); rejects non-descent directions
+    (predicted <= 0) and uphill steps (halving up to POLISH_BACKTRACK_TRIALS times). Returns (x, f, gradient, moved)
+    or None when no acceptable step exists."""
     predicted = -0.5 * float(gradient[free] @ step)
+    if not (np.isfinite(predicted) and predicted > 0.0):
+        return None
+    allowance = _POLISH_DECREASE * max(1.0, abs(f))
     alpha = 1.0
     for _ in range(POLISH_BACKTRACK_TRIALS):
         candidate = x.copy()
@@ -201,7 +295,7 @@ def _polish_step(evaluate, x, f, gradient, step, free, lower, upper):
         if not np.isfinite(value):
             alpha /= 2.0
             continue
-        if predicted <= _POLISH_DECREASE * max(1.0, abs(f)) or value <= f:
+        if value <= f or (predicted <= allowance and value <= f + allowance):
             moved = float(np.max(np.abs(candidate - x) / np.maximum(1.0, np.abs(x)), initial=0.0))
             return candidate, value, slope, moved
         alpha /= 2.0
@@ -242,7 +336,12 @@ def _polish(evaluate, x, lower, upper):
                 factor = cho_factor(hessian)
             except (LinAlgError, ValueError):
                 return x, iteration - 1, False
-        result = _polish_step(evaluate, x, f, gradient, -cho_solve(factor, gradient[free]), free, lower, upper)
+        if not np.any(gradient[free]):
+            return x, iteration - 1, True
+        step = -cho_solve(factor, gradient[free])
+        if not np.any(step):
+            return x, iteration - 1, True
+        result = _polish_step(evaluate, x, f, gradient, step, free, lower, upper)
         if result is None:
             return x, iteration - 1, False
         x, f, gradient, moved = result
@@ -252,139 +351,37 @@ def _polish(evaluate, x, lower, upper):
     return x, _POLISH_ITERATIONS, False
 
 
-def _polish_joint(vector, hist, depth, alt, mean, variance, lower, upper):
-    """Newton polish of the joint fit (N x 4 sample effects and one shared log kappa).
-
-    The Hessian is an arrowhead: one 4 x 4 block per sample (samples are independent given kappa), each coupled to log
-    kappa. Central differences of the per-sample gradient rows give every block from 4 x 2 evaluations (one effect of
-    every sample moved at once) and the kappa column from 2; the step solves the arrowhead system through the Schur
-    complement of log kappa. Returns (vector, iterations, converged).
-    """
-    n = len(hist)
-    lower, upper = np.asarray(lower, float), np.asarray(upper, float)
-    x = np.clip(np.asarray(vector, float).copy(), lower, upper)
-    scale = max(1.0, float(hist.sum()))
-    kernel = samples_objective_serial if n == 1 else samples_objective_parallel
-
-    def evaluate(point):
-        return joint_objective(point, hist, depth, alt, mean, variance)
-
-    def rows(local, log_kappa):
-        return -kernel(local, np.exp(-log_kappa), hist, depth, alt, mean, variance)[1] / scale
-
-    f, gradient = evaluate(x)
-    previous = np.inf
-    for iteration in range(1, _POLISH_ITERATIONS + 1):
-        held = _held(x, gradient, lower, upper)
-        if held.all():
-            return x, iteration - 1, True
-        local, log_kappa = x[:-1].reshape(n, 4), x[-1]
-        blocks = np.empty((n, 4, 4))
-        coupling = np.empty((n, 4))
-        for j in range(4):
-            h = _POLISH_STEP * np.maximum(1.0, np.abs(local[:, j]))
-            up, down = local.copy(), local.copy()
-            up[:, j] += h
-            down[:, j] -= h
-            difference = (rows(up, log_kappa) - rows(down, log_kappa)) / (2.0 * h[:, None])
-            blocks[:, :, j] = difference[:, :4]
-            coupling[:, j] = difference[:, 4]
-        h = _POLISH_STEP * max(1.0, abs(log_kappa))
-        difference = (rows(local, log_kappa + h) - rows(local, log_kappa - h)) / (2.0 * h)
-        coupling = (coupling + difference[:, :4]) / 2.0
-        corner = float(difference[:, 4].sum())
-        raw_blocks = (blocks + blocks.transpose(0, 2, 1)) / 2.0
-        # Held coordinates: identity rows/columns, zero gradient and coupling (their step is exactly 0).
-        held = held.copy()
-        held_local = held[:-1].reshape(n, 4)
-
-        def _mask_blocks(mask):
-            g = np.where(mask, 0.0, gradient[:-1].reshape(n, 4))
-            c = np.where(mask, 0.0, coupling)
-            b = np.where(mask[:, :, None] | mask[:, None, :], 0.0, raw_blocks)
-            b[:, np.arange(4), np.arange(4)] += mask
-            return b, g, c
-
-        blocks, local_gradient, masked_coupling = _mask_blocks(held_local)
-        held_nonstationary = False
-        grad_local = gradient[:-1].reshape(n, 4)
-        try:
-            np.linalg.cholesky(blocks)
-        except np.linalg.LinAlgError:
-            # A sample with zero training reads or flat mixing has no curvature on those coordinates:
-            # hold low-curvature coordinates (or a degenerate sample block) and polish the remaining samples.
-            for s in range(n):
-                if held_local[s].all():
-                    continue
-                try:
-                    np.linalg.cholesky(blocks[s])
-                    continue
-                except np.linalg.LinAlgError:
-                    pass
-                free_j = ~held_local[s]
-                diagonal = np.diag(raw_blocks[s])
-                finite_free = free_j & np.isfinite(diagonal)
-                max_diag = max(float(diagonal[finite_free].max(initial=0.0)), 0.0)
-                kept = finite_free & (diagonal > _POLISH_CURVATURE_FLOOR * max_diag)
-                newly_held = free_j & ~kept
-                if newly_held.any() and np.any(np.abs(grad_local[s, newly_held]) > _POLISH_TOLERANCE):
-                    held_nonstationary = True
-                held_local[s] = ~kept
-                if kept.any():
-                    try:
-                        np.linalg.cholesky(raw_blocks[s][np.ix_(kept, kept)])
-                    except np.linalg.LinAlgError:
-                        if np.any(np.abs(grad_local[s, kept]) > _POLISH_TOLERANCE):
-                            held_nonstationary = True
-                        held_local[s] = True
-            held[:-1] = held_local.ravel()
-            if held.all():
-                return x, iteration - 1, False
-            blocks, local_gradient, masked_coupling = _mask_blocks(held_local)
-            try:
-                np.linalg.cholesky(blocks)
-            except np.linalg.LinAlgError:
-                return x, iteration - 1, False
-        solved_gradient = np.linalg.solve(blocks, local_gradient[..., None])[..., 0]
-        solved_coupling = np.linalg.solve(blocks, masked_coupling[..., None])[..., 0]
-        kappa_step = 0.0
-        if not held[-1]:
-            schur = corner - float(np.sum(masked_coupling * solved_coupling))
-            if not (np.isfinite(schur) and schur > 0.0):
-                if held[:-1].all():
-                    return x, iteration - 1, False
-                if abs(float(gradient[-1])) > _POLISH_TOLERANCE:
-                    held_nonstationary = True
-                held[-1] = True
-            else:
-                kappa_step = -(float(gradient[-1]) - float(np.sum(masked_coupling * solved_gradient))) / schur
-        step = np.r_[(-solved_gradient - solved_coupling * kappa_step).ravel(), kappa_step]
-        free = np.flatnonzero(~held)
-        result = _polish_step(evaluate, x, f, gradient, step[free], free, lower, upper)
-        if result is None:
-            return x, iteration - 1, False
-        x, f, gradient, moved = result
-        if moved <= _POLISH_TOLERANCE or (moved <= _POLISH_STAGNATION and moved > previous / POLISH_STAGNATION_RATIO):
-            return x, iteration, not held_nonstationary
-        previous = moved
-    return x, _POLISH_ITERATIONS, False
-
-
 # ---------------------------------------------------------------------------------------------
-# Shared binomial model (EM)
+# Shared binomial model (EM + L-BFGS-B refinement)
 # ---------------------------------------------------------------------------------------------
+
+# Relative shared-logit agreement scale distinguishing the same optimum from competing local modes
+# after standard L-BFGS-B convergence (nuisance mixture logits are not compared because flat
+# missing-genotype ridges do not affect downstream likelihoods).
+_SHARED_ENDPOINT_TOLERANCE = 1e-2
+_SHARED_FIT_OPTIONS = dict(maxiter=1200, ftol=1e-12, gtol=1e-8, maxcor=20)
 
 
 def _em(hist, depth, alt, initial, config: ReadModelParameters):
-    """EM for P(ALT count | depth, sample) with ordered components e < q < 1 - e."""
+    """EM for P(ALT count | depth, sample) with ordered components e < q < 1 - e.
+
+    An iteration-capped run whose likelihood remained finite and monotone within the ordered domain
+    returns its final iterate for L-BFGS-B refinement (handling slow O(1/t) boundary convergence on
+    100%-het F1 cohorts without aborting to the fixed fallback).
+    """
+    hist_c = _writable_contiguous(hist, np.float64)
+    depth_c = _writable_contiguous(depth, np.int64)
+    alt_c = _writable_contiguous(alt, np.int64)
     error, heterozygote = initial
-    mixture = np.full((len(hist), 3), 1 / 3.0)
-    sample_weight = hist.sum(axis=1)
+    mixture = np.full((len(hist_c), 3), 1 / 3.0)
+    sample_weight = hist_c.sum(axis=1)
     scale = max(1.0, float(sample_weight.sum()))
     old = -np.inf
     last_gain = None
+    value = -np.inf
+    iteration = 0
     for iteration in range(config.em_maximum_iterations):
-        values, mass, moments = em_statistics(hist, depth, alt, error, heterozygote, mixture)
+        values, mass, moments = em_statistics(hist_c, depth_c, alt_c, error, heterozygote, mixture)
         value = float(values.sum())  # the binomial coefficient cancels in comparisons
         if not np.isfinite(value) or value < old - EM_DECREASE_PER_OBSERVATION * scale:
             raise RuntimeError("read-model EM likelihood decreased or became non-finite")
@@ -397,12 +394,16 @@ def _em(hist, depth, alt, initial, config: ReadModelParameters):
             mass, sample_weight[:, None], out=np.full_like(mass, 1 / 3.0), where=sample_weight[:, None] > 0
         )
         totals = moments.sum(axis=0)
-        error = float(totals[0] / max(totals[1], POSITIVE_WEIGHT_FLOOR))
-        heterozygote = float(totals[2] / max(totals[3], POSITIVE_WEIGHT_FLOOR))
+        if totals[3] > POSITIVE_WEIGHT_FLOOR:
+            heterozygote = float(totals[2] / totals[3])
+        else:
+            heterozygote = 0.5
+        if totals[1] > POSITIVE_WEIGHT_FLOOR:
+            error = float(totals[0] / totals[1])
+        else:
+            error = min(float(config.fixed_error), 0.5 * min(heterozygote, 1.0 - heterozygote))
         if not (0 < error < heterozygote < 1 - error < 1):
             raise ValueError("EM left the ordered-component domain")
-    else:
-        raise RuntimeError("read-model EM did not converge")
     return dict(
         error=error,
         heterozygote_alt=heterozygote,
@@ -422,170 +423,129 @@ def shared_objective(vector, hist, depth, alt):
     return value, np.r_[gradients[:, :2].sum(axis=0), gradients[:, 2:4].ravel()]
 
 
-def _shared_em_vector(endpoint):
+def _shared_objective_sym(vector_sym, hist, depth, alt):
+    """Shared binomial error/balance and per-sample symmetric (u_het, u_skew) logits."""
+    local = np.empty((len(hist), 4))
+    local[:, :2] = vector_sym[:2]
+    local[:, 2:] = vector_sym[2:].reshape(len(hist), 2)
+    value, gradients = _objective_sym(local, 0.0, hist, depth, alt, np.zeros(2), np.zeros(2))
+    return value, np.r_[gradients[:, :2].sum(axis=0), gradients[:, 2:4].ravel()]
+
+
+def _shared_em_sym_vector(endpoint):
     error, heterozygote = endpoint["error"], endpoint["heterozygote_alt"]
-    mixture = np.maximum(endpoint["mixture"], POSITIVE_WEIGHT_FLOOR)
+    u_sym = _mixture_to_sym(endpoint["mixture"])
     return np.r_[
         logit(error),
         logit((heterozygote - error) / (1 - 2 * error)),
-        (np.log(mixture[:, :2]) - np.log(mixture[:, 2, None])).ravel(),
+        u_sym.ravel(),
     ]
 
 
-class _ActiveSetCycle(RuntimeError):
-    """The constrained Newton subproblem repeated an active face."""
+def _shared_em_vector(endpoint):
+    return _sym_vector_to_mixing_vector(_shared_em_sym_vector(endpoint))
 
 
-def _shared_box_step(shared, blocks, coupling, gradient, lower, upper, fixed):
-    """Minimise the structured Newton quadratic over its displacement box.
-
-    Each face is solved by the same shared/nuisance Schur complement. Travel
-    towards its minimiser until the first bound, adding all exactly tied
-    blockers. At a feasible face minimiser, release the largest wrong-sign
-    multiplier class. Neither incoming sample order nor a numerical threshold
-    selects a constraint. Nonpositive curvature and repeated faces fail.
-    """
-    n = len(blocks)
-
-    def product(step):
-        top, local = step[:2], step[2:].reshape(n, 2)
-        return np.r_[
-            shared @ top + np.einsum("nli,nl->i", coupling, local),
-            (np.einsum("nij,nj->ni", blocks, local) + np.einsum("nli,i->nl", coupling, top)).ravel(),
-        ]
-
-    def face_minimum(active, point):
-        hs, hl = active[:2], active[2:].reshape(n, 2)
-        a = np.where(hs[:, None] | hs[None, :], 0.0, shared)
-        a[np.arange(2), np.arange(2)] += hs
-        b = np.where(hl[:, :, None] | hl[:, None, :], 0.0, blocks)
-        b[:, np.arange(2), np.arange(2)] += hl
-        c = np.where(hl[:, :, None] | hs[None, None, :], 0.0, coupling)
-        fixed_step = np.where(active, point, 0.0)
-        rhs = gradient + product(fixed_step)
-        gs = np.where(hs, 0.0, rhs[:2])
-        gl = np.where(hl, 0.0, rhs[2:].reshape(n, 2))
-        np.linalg.cholesky(b)
-        bg = np.linalg.solve(b, gl[..., None])[..., 0]
-        bc = np.linalg.solve(b, c)
-        factor = cho_factor(a - np.einsum("nli,nlj->ij", c, bc))
-        top = -cho_solve(factor, gs - np.einsum("nli,nl->i", c, bg))
-        local = -bg - np.einsum("nli,i->nl", bc, top)
-        return fixed_step + np.r_[top, local.ravel()]
-
-    step = np.zeros_like(gradient)
-    active = fixed | ((lower == 0.0) & (gradient > 0.0)) | ((upper == 0.0) & (gradient < 0.0))
-    seen = set()
-    while True:
-        face = np.where(fixed, 2, np.where(active, np.where(step == lower, -1, 1), 0))
-        key = face.tobytes()
-        if key in seen:
-            raise _ActiveSetCycle("Shared Newton quadratic repeated an active face")
-        seen.add(key)
-        target = face_minimum(active, step)
-        below, above = (~active & (target < lower)), (~active & (target > upper))
-        if np.any(below | above):
-            direction = target - step
-            fractions = np.full(len(step), np.inf)
-            fractions[below] = (lower[below] - step[below]) / direction[below]
-            fractions[above] = (upper[above] - step[above]) / direction[above]
-            fraction = float(fractions.min())
-            blocking = fractions == fraction
-            step += fraction * direction
-            step[blocking & below] = lower[blocking & below]
-            step[blocking & above] = upper[blocking & above]
-            active |= blocking
-            continue
-        step = target
-        slope = gradient + product(step)
-        wrong = np.where(
-            active & ~fixed & (step == lower), -slope, np.where(active & ~fixed & (step == upper), slope, 0.0)
-        )
-        largest = float(wrong.max(initial=0.0))
-        if largest <= 0.0:
-            return step
-        active[wrong == largest] = False
-
-
-def _polish_shared(vector, hist, depth, alt, *, diagnostics=None):
-    """Newton polish with a two-shared-coordinate block Hessian.
-
-    Samples have independent two-coordinate nuisance mixtures conditional on the
-    shared error and balance. The shared block uses central differences; analytic
-    covariance terms preserve nearly absent nuisance components and their shared
-    coupling. Each Newton direction solves the box-constrained quadratic via
-    the structured Schur system. Box bounds, backtracking and motion/stagnation tests control each step.
-    """
-
-    def finish(point, iterations, converged, reason):
-        if diagnostics is not None:
-            diagnostics["termination"] = reason
-        return point, iterations, converged
-
+def _refine_shared(vector_sym, hist, depth, alt):
+    """Refine a shared-binomial EM endpoint in symmetric (u_het, u_skew) box coordinates."""
     n = len(hist)
     bounds = [_ERROR_LOGIT_BOUNDS, _BALANCE_LOGIT_BOUNDS] + [_MIXING_BOUNDS] * (2 * n)
     lower, upper = np.asarray(bounds, float).T
-    x = np.clip(np.asarray(vector, float).copy(), lower, upper)
-    scale = max(1.0, float(hist.sum()))
-    kernel = samples_objective_serial if n == 1 else samples_objective_parallel
+    start = np.clip(np.asarray(vector_sym, float), lower, upper)
+    init_value, _ = _shared_objective_sym(start, hist, depth, alt)
+    opt = minimize(
+        _shared_objective_sym,
+        start,
+        args=(hist, depth, alt),
+        jac=True,
+        method="L-BFGS-B",
+        bounds=bounds,
+        options=_SHARED_FIT_OPTIONS,
+    )
+    point = np.clip(np.asarray(opt.x, float), lower, upper)
+    if not np.isfinite(opt.fun) or opt.fun > init_value:
+        point = start
+    converged = bool(opt.success)
+    termination = "lbfgsb" if converged else str(opt.message)
+    return point, int(opt.nit), converged, termination
 
-    def evaluate(point):
-        return shared_objective(point, hist, depth, alt)
 
-    def rows(local):
-        return -kernel(local, 0.0, hist, depth, alt, np.zeros(2), np.zeros(2))[1][:, :4] / scale
+def _fit_pure_het_shared(hist, depth, alt, config: ReadModelParameters):
+    """Exact 1-component heterozygote-only boundary fit (p0 = p2 = 0, p1 = 1) with error anchored to fixed_error."""
+    w_d = float((hist * depth[None, :]).sum())
+    w_a = float((hist * alt[None, :]).sum())
+    if w_d <= 0.0:
+        return -np.inf, 0.5, None
+    q_het = float(np.clip(w_a / w_d, 1e-12, 1.0 - 1e-12))
+    e_lo, e_hi = float(expit(_ERROR_LOGIT_BOUNDS[0])), float(expit(_ERROR_LOGIT_BOUNDS[1]))
+    e_anchor = float(np.clip(min(float(config.fixed_error), 0.5 * min(q_het, 1.0 - q_het)), e_lo, e_hi))
+    bal = float(np.clip((q_het - e_anchor) / max(1.0 - 2.0 * e_anchor, 1e-12), 1e-12, 1.0 - 1e-12))
+    e_logit = float(np.clip(logit(e_anchor), *_ERROR_LOGIT_BOUNDS))
+    b_logit = float(np.clip(logit(bal), *_BALANCE_LOGIT_BOUNDS))
+    n = len(hist)
+    u = np.column_stack((np.full(n, _MIXING_BOUNDS[1], dtype=np.float64), np.zeros(n, dtype=np.float64)))
+    vec_sym = np.r_[e_logit, b_logit, u.ravel()]
+    val, _ = _shared_objective_sym(vec_sym, hist, depth, alt)
+    ll = -val * max(1.0, float(hist.sum()))
+    return ll, q_het, vec_sym
 
-    f, gradient = evaluate(x)
-    previous = np.inf
-    for iteration in range(1, _POLISH_ITERATIONS + 1):
-        held = _held(x, gradient, lower, upper)
-        if held.all():
-            return finish(x, iteration - 1, True, "bound_active")
-        local = np.column_stack((np.broadcast_to(x[:2], (n, 2)), x[2:].reshape(n, 2)))
-        shared = np.empty((2, 2))
-        for j in range(2):
-            h = _POLISH_STEP * np.maximum(1.0, np.abs(local[:, j]))
-            up, down = local.copy(), local.copy()
-            up[:, j] += h
-            down[:, j] -= h
-            difference = (rows(up) - rows(down)) / (2.0 * h[:, None])
-            shared[:, j] = difference[:, :2].sum(axis=0)
-        shared = (shared + shared.T) / 2.0
-        blocks, coupling = shared_nuisance_curvature(local, hist, depth, alt)
-        blocks /= scale
-        coupling /= scale
-        diagonal = np.r_[np.diag(shared), np.diagonal(blocks, axis1=1, axis2=2).ravel()]
 
-        fixed = lower == upper
+def _fit_pure_hom_shared(hist, depth, alt, config: ReadModelParameters):
+    """Exact REF/ALT-symmetric 2-component pure-homozygote fit (p1 = 0, balance_logit = 0)."""
+    n = len(hist)
+    sw = hist.sum(axis=1)
+    if float(sw.sum()) <= 0.0:
+        return -np.inf, 0.5, None
+    ref = depth - alt
+    e_lo, e_hi = float(expit(_ERROR_LOGIT_BOUNDS[0])), float(expit(_ERROR_LOGIT_BOUNDS[1]))
+    e = float(np.clip(config.fixed_error, e_lo, min(0.25, e_hi)))
+    p0 = np.full(n, 0.5, dtype=np.float64)
+    for _ in range(400):
+        le = float(np.log(e))
+        l1e = float(np.log1p(-e))
+        l0 = alt[None, :] * le + ref[None, :] * l1e + np.log(np.maximum(p0, POSITIVE_WEIGHT_FLOOR))[:, None]
+        l2 = ref[None, :] * le + alt[None, :] * l1e + np.log(np.maximum(1.0 - p0, POSITIVE_WEIGHT_FLOOR))[:, None]
+        hi = np.maximum(l0, l2)
+        z = hi + np.log(np.exp(l0 - hi) + np.exp(l2 - hi))
+        r0 = hist * np.exp(l0 - z)
+        r2 = hist * np.exp(l2 - z)
+        p0 = np.divide(r0.sum(axis=1), sw, out=np.full(n, 0.5), where=sw > 0)
+        num = float((r0 * alt[None, :] + r2 * ref[None, :]).sum())
+        den = float(((r0 + r2) * depth[None, :]).sum())
+        e_new = float(np.clip(num / max(den, POSITIVE_WEIGHT_FLOOR), e_lo, e_hi))
+        if abs(e_new - e) <= 1e-12:
+            e = e_new
+            break
+        e = e_new
+    u_skew_init = np.where(
+        sw > 0,
+        np.log(np.maximum(p0, POSITIVE_WEIGHT_FLOOR)) - np.log(np.maximum(1.0 - p0, POSITIVE_WEIGHT_FLOOR)),
+        0.0,
+    )
+    u_skew_init = np.clip(u_skew_init, *_MIXING_BOUNDS)
+    bounds = [_ERROR_LOGIT_BOUNDS] + [_MIXING_BOUNDS] * n
+    start = np.r_[float(np.clip(logit(e), *_ERROR_LOGIT_BOUNDS)), u_skew_init]
 
-        try:
-            step = _shared_box_step(shared, blocks, coupling, gradient, lower - x, upper - x, fixed)
-        except _ActiveSetCycle:
-            return finish(x, iteration - 1, False, "active_set_cycle")
-        except (LinAlgError, ValueError):
-            # Hold coordinates whose curvature falls below the relative diagonal floor.
-            free = ~held
-            kept = diagonal > _POLISH_CURVATURE_FLOOR * max(float(diagonal[free].max(initial=0.0)), 0.0)
-            if kept[free].all() or not kept[free].any():
-                return finish(x, iteration - 1, False, "curvature")
-            fixed = fixed | ~kept
-            try:
-                step = _shared_box_step(shared, blocks, coupling, gradient, lower - x, upper - x, fixed)
-            except _ActiveSetCycle:
-                return finish(x, iteration - 1, False, "active_set_cycle")
-            except (LinAlgError, ValueError):
-                return finish(x, iteration - 1, False, "curvature")
-        free = np.flatnonzero(~fixed)
-        result = _polish_step(evaluate, x, f, gradient, step[free], free, lower, upper)
-        if result is None:
-            return finish(x, iteration - 1, False, "backtracking")
-        x, f, gradient, moved = result
-        if moved <= _POLISH_TOLERANCE:
-            return finish(x, iteration, True, "small_step")
-        if moved <= _POLISH_STAGNATION and moved > previous / POLISH_STAGNATION_RATIO:
-            return finish(x, iteration, True, "stagnation")
-        previous = moved
-    return finish(x, _POLISH_ITERATIONS, False, "iteration_limit")
+    def hom_obj(x):
+        local = np.empty((n, 4), dtype=np.float64)
+        local[:, 0] = x[0]
+        local[:, 1] = 0.0
+        local[:, 2] = _MIXING_BOUNDS[0]
+        local[:, 3] = x[1:]
+        val, grad = _objective_sym(local, 0.0, hist, depth, alt, np.zeros(2), np.zeros(2))
+        return val, np.r_[grad[:, 0].sum(), grad[:, 3]]
+
+    init_val, _ = hom_obj(start)
+    opt = minimize(hom_obj, start, jac=True, method="L-BFGS-B", bounds=bounds, options=_SHARED_FIT_OPTIONS)
+    lo, hi = np.asarray(bounds, float).T
+    pt = np.clip(np.asarray(opt.x, float), lo, hi)
+    if not np.isfinite(opt.fun) or opt.fun > init_val:
+        pt = start
+    u = np.column_stack((np.full(n, _MIXING_BOUNDS[0], dtype=np.float64), pt[1:]))
+    vec_sym = np.r_[pt[0], 0.0, u.ravel()]
+    val, _ = _shared_objective_sym(vec_sym, hist, depth, alt)
+    ll = -val * max(1.0, float(hist.sum()))
+    return ll, float(expit(pt[0])), vec_sym
 
 
 def _shared_diagnostics(record):
@@ -617,6 +577,79 @@ class SharedStationarityError(RuntimeError):
         self.diagnostics = _shared_diagnostics(diagnostics)
 
 
+def _select_boundary_fit(hist, depth, alt, config: ReadModelParameters):
+    """Evaluate exact nested single-class boundary fits (pure-hom and pure-het) and choose by exact log-likelihood."""
+    options: list[tuple[float, np.ndarray, str]] = []
+    ll_hom, e_hom, vec_hom_sym = _fit_pure_hom_shared(hist, depth, alt, config)
+    if vec_hom_sym is not None and e_hom < 0.25:
+        options.append((ll_hom, vec_hom_sym, "shared-binomial pure-homozygote fit"))
+    ll_het, q_het, vec_het_sym = _fit_pure_het_shared(hist, depth, alt, config)
+    if vec_het_sym is not None and 0.25 <= q_het <= 0.75:
+        options.append((ll_het, vec_het_sym, "shared-binomial pure-heterozygote fit (error anchored to fixed_error)"))
+    if not options:
+        return None
+    return max(options, key=lambda item: item[0])
+
+
+def _boundary_read_model_fit(
+    boundary_ll: float,
+    boundary_sym: np.ndarray,
+    boundary_msg: str,
+    *,
+    n: int,
+    undo: np.ndarray,
+    candidates: list[dict[str, Any]],
+    failed: list[str],
+    start_records: list[dict[str, Any]],
+) -> ReadModelFit:
+    """Wrap an exact single-class boundary fit in a ``ReadModelFit`` with start diagnostics."""
+    vector = _sym_vector_to_mixing_vector(boundary_sym)
+    diagnostics = [
+        dict(
+            train_log_likelihood=c["log_likelihood"],
+            em_iterations=c["endpoint"]["iterations"],
+            polish_iterations=c["polish_steps"],
+            polish_converged=c["polish_converged"],
+            polish_termination=c["polish_termination"],
+            gradient_max=c["gradient_max"],
+        )
+        for c in candidates
+    ]
+    return ReadModelFit(
+        name=BINOMIAL,
+        error_logit=np.full(n, vector[0]),
+        balance_logit=np.full(n, vector[1]),
+        log_concentration=None,
+        mixing=vector[2:].reshape(n, 2)[undo].copy(),
+        success=True,
+        details=SharedFitDetails(
+            fit_diagnostics=_shared_diagnostics(
+                dict(
+                    starts=start_records,
+                    pairwise_distances=[],
+                    successful_start_indices=[i for i, row in enumerate(start_records) if "failure" not in row],
+                    best_successful_start=None,
+                    likelihood_tie_nats=_LIKELIHOOD_TIE_NATS,
+                    reason=None,
+                )
+            ),
+            message=boundary_msg,
+            iterations=0,
+            failed_starts=tuple(failed),
+            train_log_likelihood=boundary_ll,
+            starts_in_band=max(1, len(candidates)),
+            stationary_relative_distance=0.0,
+            stationary_shared_relative_distance=0.0,
+            stationary_nuisance_relative_distance=0.0,
+            stationary_shared_resolution=_SHARED_ENDPOINT_TOLERANCE,
+            stationary_nuisance_resolution=_SHARED_ENDPOINT_TOLERANCE,
+            stationary_representative="maximum_training_ll_then_lexicographic_parameters",
+            stationary_sample_order="training_histogram_content",
+            stationary_starts=tuple(StationaryStart(**row) for row in diagnostics),
+        ),
+    )
+
+
 def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
     """Polish every start and retain a representative of equivalent stationary fits.
 
@@ -630,7 +663,9 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
     # Equal histogram rows contribute identical terms; no sample label or incoming row position chooses a numerical endpoint.
     order = np.asarray(sorted(range(len(hist)), key=lambda i: hist[i].tobytes()), dtype=np.int64)
     undo = np.argsort(order)
-    hist = np.ascontiguousarray(hist[order])
+    hist = _writable_contiguous(hist[order], np.float64)
+    depth = _writable_contiguous(depth, np.int64)
+    alt = _writable_contiguous(alt, np.int64)
     candidates, failed, start_records = [], [], []
     for initial in config.em_starts:
         start: dict[str, Any] = dict(initial=list(initial))
@@ -641,22 +676,24 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             failed.append(str(error))
             start.update(failure=str(error), phase="em")
             continue
-        polish: dict[str, Any] = {}
         try:
-            initial_vector = _shared_em_vector(endpoint)
+            initial_sym = _shared_em_sym_vector(endpoint)
+            initial_vector = _sym_vector_to_mixing_vector(initial_sym)
             start.update(em_vector=initial_vector.tolist(), em_log_likelihood=endpoint["log_likelihood"])
-            vector, steps, converged = _polish_shared(initial_vector, hist, depth, alt, diagnostics=polish)
-            value, gradient = shared_objective(vector, hist, depth, alt)
+            vector_sym, steps, converged, termination = _refine_shared(initial_sym, hist, depth, alt)
+            value, gradient = _shared_objective_sym(vector_sym, hist, depth, alt)
+            vector = _sym_vector_to_mixing_vector(vector_sym)
         except (ValueError, RuntimeError, LinAlgError) as error:
             failed.append(str(error))
             start.update(failure=str(error), phase="polish", em_iterations=endpoint["iterations"])
             continue
         candidate = dict(
             vector=vector,
+            vector_sym=vector_sym,
             endpoint=endpoint,
             polish_steps=steps,
             polish_converged=converged,
-            polish_termination=polish.get("termination"),
+            polish_termination=termination,
             gradient_max=float(np.max(np.abs(gradient), initial=0.0)),
             log_likelihood=-value * max(1.0, float(hist.sum())),
         )
@@ -666,42 +703,135 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             em_iterations=endpoint["iterations"],
             polish_iterations=steps,
             polish_converged=converged,
-            polish_termination=polish.get("termination"),
+            polish_termination=termination,
         )
         if not converged:
-            reason = f"Shared-binomial stationary polish did not converge: {polish.get('termination')}"
+            reason = f"Shared-binomial L-BFGS-B refinement did not converge: {termination}"
             failed.append(reason)
             start.update(failure=reason, phase="polish")
             continue
         candidates.append(candidate)
+
+    n = len(hist)
+    total_obs = float(hist.sum())
+    active_cells = hist.sum(axis=0) > 0
+    max_depth = int(depth[active_cells].max()) if active_cells.any() else 0
+    can_boundary = total_obs > 0.0 and max_depth >= 2
+
     if not candidates:
+        if can_boundary:
+            boundary = _select_boundary_fit(hist, depth, alt, config)
+            if boundary is not None:
+                return _boundary_read_model_fit(
+                    *boundary,
+                    n=n,
+                    undo=undo,
+                    candidates=candidates,
+                    failed=failed,
+                    start_records=start_records,
+                )
         reason = f"No shared-binomial EM fit converged: {failed}"
         raise SharedStationarityError(
             reason, dict(reason="no_shared_start_converged", starts=start_records, pairwise_distances=[])
         )
     vectors = np.asarray([c["vector"] for c in candidates])
-    # Numerical equivalence, not an error bound: shared observation parameters
-    # retain the small-step resolution; nuisance logits use the Newton
-    # stagnation resolution. Both distances are checked over the complete family.
+    vectors_sym = np.asarray([c["vector_sym"] for c in candidates])
+    sample_weights = hist.sum(axis=1)
+    total_weight = max(1.0, float(sample_weights.sum()))
+    het_shares = np.array(
+        [float((sample_weights * expit(v_sym[2:].reshape(n, 2)[:, 0])).sum() / total_weight) for v_sym in vectors_sym],
+        dtype=np.float64,
+    )
+    hom_shares = 1.0 - het_shares
+    # Distinguish genuinely competing shared-model optima using error_logit relative distance
+    # and physical heterozygote ALT probability q = e + (1 - 2e) * expit(balance_logit), gating
+    # each coordinate on non-negligible posterior mass for its identifying genotype class.
     shared_distance = nuisance_distance = 0.0
     distances = []
     distinct = np.zeros((len(vectors), len(vectors)), dtype=bool)
+    e_probs = expit(vectors[:, 0])
+    q_probs = e_probs + (1.0 - 2.0 * e_probs) * expit(vectors[:, 1])
     for i in range(len(vectors)):
         for j in range(i):
-            scale = np.maximum(1.0, np.maximum(np.abs(vectors[i]), np.abs(vectors[j])))
-            difference = np.abs(vectors[i] - vectors[j]) / scale
-            shared = float(np.max(difference[:2], initial=0.0))
+            scale = np.maximum(1.0, np.maximum(np.abs(vectors_sym[i]), np.abs(vectors_sym[j])))
+            difference = np.abs(vectors_sym[i] - vectors_sym[j]) / scale
+            err_diff = float(difference[0])
+            q_diff = float(abs(q_probs[i] - q_probs[j]))
+            err_active = (hom_shares[i] >= 1e-3) or (hom_shares[j] >= 1e-3)
+            q_active = (het_shares[i] >= 1e-3) or (het_shares[j] >= 1e-3)
+            shared = max(err_diff if err_active else 0.0, q_diff if q_active else 0.0)
             nuisance = float(np.max(difference[2:], initial=0.0))
             shared_distance = max(shared_distance, shared)
             nuisance_distance = max(nuisance_distance, nuisance)
-            distinct[i, j] = distinct[j, i] = shared > _POLISH_TOLERANCE or nuisance > _POLISH_STAGNATION
+            distinct[i, j] = distinct[j, i] = (err_active and err_diff > _SHARED_ENDPOINT_TOLERANCE) or (
+                q_active and q_diff > 5e-3
+            )
             distances.append(dict(first=i, second=j, shared=shared, nuisance=nuisance))
     # Largest training likelihood, then lexicographically smallest parameter vector.
     # Start order, duplicates, convention reversal and held-out data have no vote.
     best_index = min(
-        range(len(candidates)), key=lambda i: (-candidates[i]["log_likelihood"], tuple(candidates[i]["vector"]))
+        range(len(candidates)),
+        key=lambda i: (
+            -candidates[i]["log_likelihood"],
+            candidates[i]["vector_sym"][0],
+            abs(candidates[i]["vector_sym"][1]),
+            tuple(candidates[i]["vector"]),
+        ),
     )
     best = candidates[best_index]
+    unresolved = bool(distinct.any()) and not all(
+        best["log_likelihood"] - candidate["log_likelihood"] > _LIKELIHOOD_TIE_NATS
+        for i, candidate in enumerate(candidates)
+        if distinct[best_index, i]
+    )
+    # Invoke exact nested single-class boundary fits ONLY when the converged 3-component optimum
+    # sits at a single-class boundary (pure homozygote, pure heterozygote, or collapsed component
+    # separation) or hits an unresolved boundary ridge, AND the 3-component likelihood gain over
+    # the nested boundary model stays within the constant Wilks LR tolerance (10 nats, 2*dLL <= 20,
+    # p ~ 4.5e-5 under chi^2_2) — never overriding informative interior fits (e.g. RIL F8 / near-F1).
+    _BOUNDARY_LR_NATS = 10.0
+    collapsed = (
+        min(
+            float(q_probs[best_index] - e_probs[best_index]),
+            float(1.0 - e_probs[best_index] - q_probs[best_index]),
+        )
+        < 0.05
+    )
+    at_boundary = (
+        float(het_shares[best_index]) < 1e-2
+        or float(hom_shares[best_index]) < 1e-2
+        or float(e_probs[best_index]) >= 0.45
+        or collapsed
+    )
+    if can_boundary and (at_boundary or unresolved):
+        boundary = _select_boundary_fit(hist, depth, alt, config)
+        if boundary is not None:
+            lr_gap = float(best["log_likelihood"]) - float(boundary[0])
+            if at_boundary:
+                use_boundary = lr_gap <= _BOUNDARY_LR_NATS
+            else:
+                tied_boundary = any(
+                    best["log_likelihood"] - candidates[i]["log_likelihood"] <= _LIKELIHOOD_TIE_NATS
+                    and (
+                        het_shares[i] < 1e-2
+                        or hom_shares[i] < 1e-2
+                        or e_probs[i] >= 0.45
+                        or min(float(q_probs[i] - e_probs[i]), float(1.0 - e_probs[i] - q_probs[i])) < 0.05
+                    )
+                    for i in range(len(candidates))
+                )
+                use_boundary = (tied_boundary and lr_gap <= _BOUNDARY_LR_NATS) or (
+                    lr_gap <= _LIKELIHOOD_TIE_NATS
+                )
+            if use_boundary:
+                return _boundary_read_model_fit(
+                    *boundary,
+                    n=n,
+                    undo=undo,
+                    candidates=candidates,
+                    failed=failed,
+                    start_records=start_records,
+                )
     warning = None
     diagnostics_policy = None
     if failed or distinct.any():
@@ -714,12 +844,7 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             likelihood_tie_nats=_LIKELIHOOD_TIE_NATS,
         )
         if distinct.any():
-            resolved = all(
-                best["log_likelihood"] - candidate["log_likelihood"] > _LIKELIHOOD_TIE_NATS
-                for i, candidate in enumerate(candidates)
-                if distinct[best_index, i]
-            )
-            if not resolved:
+            if unresolved:
                 diagnostics_policy["reason"] = "shared_endpoints_unresolved"
                 raise SharedStationarityError("shared_endpoints_unresolved", diagnostics_policy)
             warning = "shared_endpoints_resolved" + ("; shared_start_failed" if failed else "")
@@ -765,8 +890,8 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
             stationary_relative_distance=max(shared_distance, nuisance_distance),
             stationary_shared_relative_distance=shared_distance,
             stationary_nuisance_relative_distance=nuisance_distance,
-            stationary_shared_resolution=_POLISH_TOLERANCE,
-            stationary_nuisance_resolution=_POLISH_STAGNATION,
+            stationary_shared_resolution=_SHARED_ENDPOINT_TOLERANCE,
+            stationary_nuisance_resolution=_SHARED_ENDPOINT_TOLERANCE,
             stationary_representative="maximum_training_ll_then_lexicographic_parameters",
             stationary_sample_order="training_histogram_content",
             stationary_starts=tuple(StationaryStart(**row) for row in diagnostics),
@@ -784,61 +909,170 @@ def fit_shared(hist, depth, alt, config: ReadModelParameters) -> ReadModelFit:
 # ---------------------------------------------------------------------------------------------
 
 
+def _profile_effect_variances(vector, histogram, depth, alt, bounds, *, sym_vector=None):
+    """float64[2]: observed profile Fisher variances of (logit e, logit balance) at a fitted sample vector;
+    ``inf`` marks an effect the sample does not identify.
+
+    Evaluates the genotype-mixture nuisances in REF/ALT-symmetric coordinates ``(u_het, u_skew)``
+    (``u_het = logit(p1)``, ``u_skew = logit(p0 / (p0 + p2))``) on symmetric bounds so REF <-> ALT
+    exchange maps ``(balance_logit, u_skew) -> (-balance_logit, -u_skew)`` with identical active
+    bounds, identical zero modes, and identical profile Hessians. The nuisances are profiled out by
+    the Moore-Penrose Schur complement ``I = H_tt - H_te H_ee^+ H_et``. Only nuisance coordinates
+    held at a bound (``_held``) are fixed; the effects are never boundary-held, so a clean library at
+    the lower error bound keeps its finite large variance instead of being censored out of
+    ``_normal_hyperfit``. A nuisance zero mode (an absent genotype class: inbred p1 = 0, backcross
+    p0 = 0 or p2 = 0, or 100%-het p0 = p2 = 0) is excluded from the pseudo-inverse with a zero-mode
+    tolerance scaled by the largest nuisance eigenvalue; a nuisance eigenvalue below minus that
+    tolerance (a saddle) rejects both effects. Each effect is gated on its own curvature and profile
+    information (> _HESSIAN_EIGENVALUE_FLOOR), and the kept effects' profile information is inverted
+    when its smallest eigenvalue exceeds the floor. On an interior stationary fit with a positive-
+    definite 4x4 Hessian this equals the diagonal of the full inverse in either parameterization.
+    """
+    variances = np.full(2, np.inf)
+    n_obs = float(histogram.sum())
+    if n_obs == 0.0:
+        return variances
+    zeros = np.zeros(2)
+    if sym_vector is None:
+        u_het, u_skew = _mixing_to_sym(vector[2], vector[3])
+        sym = np.array([vector[0], vector[1], float(u_het), float(u_skew)], dtype=np.float64)
+    else:
+        sym = np.asarray(sym_vector, dtype=np.float64).copy()
+    sym_bounds = [bounds[0], bounds[1], _MIXING_BOUNDS, _MIXING_BOUNDS]
+    lower_bounds = np.array([bound[0] for bound in sym_bounds], dtype=np.float64)
+    upper_bounds = np.array([bound[1] for bound in sym_bounds], dtype=np.float64)
+    span = np.maximum(0.0, upper_bounds - lower_bounds)
+    lo_tol = np.minimum(1e-12 * np.maximum(1.0, np.abs(lower_bounds)), 0.25 * span)
+    hi_tol = np.minimum(1e-12 * np.maximum(1.0, np.abs(upper_bounds)), 0.25 * span)
+    sym = np.where(np.abs(sym - lower_bounds) <= lo_tol, lower_bounds, sym)
+    sym = np.where(np.abs(sym - upper_bounds) <= hi_tol, upper_bounds, sym)
+    gradient = _objective_sym(sym[None], 0.0, histogram, depth, alt, zeros, zeros)[1][0, :4]
+    held = _held(sym, gradient, lower_bounds, upper_bounds)
+    nuisances = [j for j in (2, 3) if not held[j]]
+    indices = np.array([0, 1, *nuisances], dtype=np.int64)
+    hessian = np.empty((len(indices), len(indices)))
+    for column, j in enumerate(indices):
+        upper, lower = sym.copy(), sym.copy()
+        upper[j] += _HESSIAN_STEP
+        lower[j] -= _HESSIAN_STEP
+        gu = _objective_sym(upper[None], 0.0, histogram, depth, alt, zeros, zeros)[1][0, :4]
+        gl = _objective_sym(lower[None], 0.0, histogram, depth, alt, zeros, zeros)[1][0, :4]
+        hessian[:, column] = (gu[indices] - gl[indices]) / (2 * _HESSIAN_STEP) * n_obs
+    hessian = (hessian + hessian.T) / 2
+    effects = [i for i in range(2) if hessian[i, i] > _HESSIAN_EIGENVALUE_FLOOR]
+    if not effects:
+        return variances
+    information = hessian[np.ix_(effects, effects)]
+    if nuisances:
+        rest = list(range(2, len(indices)))
+        eigenvalues, eigenvectors = np.linalg.eigh(hessian[np.ix_(rest, rest)])
+        tolerance = _HESSIAN_EIGENVALUE_FLOOR * max(1.0, float(eigenvalues.max()))
+        if float(eigenvalues.min()) < -tolerance:
+            return variances
+        positive = eigenvalues > tolerance
+        if positive.any():
+            projection = hessian[np.ix_(effects, rest)] @ eigenvectors[:, positive]
+            information = information - (projection / eigenvalues[positive]) @ projection.T
+            information = (information + information.T) / 2
+    keep = np.diag(information) > _HESSIAN_EIGENVALUE_FLOOR
+    if keep.any():
+        kept = information[np.ix_(keep, keep)]
+        if float(np.linalg.eigvalsh(kept).min()) > _HESSIAN_EIGENVALUE_FLOOR:
+            variances[np.array(effects, dtype=np.int64)[keep]] = np.diag(np.linalg.inv(kept))
+    return variances
+
+
 def _fit_sample(task, depth, alt, shared: ReadModelFit, prior=None):
     """One sample's binomial fit from the shared model; returns (vector, variances, success, polished).
 
-    vector = (logit e, logit balance, mixing 0, mixing 1). Without a prior, the variances of the
-    two logits come from the observed Hessian (genotype-mixture uncertainty profiled out); with
-    a prior (mean, variance), effects of zero prior variance stay at the prior mean.
+    Internal optimization and Hessian profiling run in REF/ALT-symmetric mixture coordinates
+    ``(logit e, logit balance, u_het, u_skew)`` on symmetric bounds, converting the fitted mixture
+    back to ``(mixing 0, mixing 1)`` relative to genotype 2 for ``ReadModelFit``. Without a prior,
+    the variances of the two logits come from the observed profile Hessian; with a prior (mean,
+    variance), effects of zero prior variance stay at the prior mean.
     """
     index, counts = task
-    vector = shared.local()[index].copy()
+    vector_in = shared.local()[index].copy()
     if counts.sum() == 0:
         # With no training reads the normal prior is the entire objective: use its mode,
         # including exactly pooled (zero-variance) effects.
         if prior is not None:
-            vector[:2] = prior[0]
-        return vector, np.full(2, np.inf), True, True
-    free = np.ones(len(vector), bool)
+            vector_in[:2] = prior[0]
+        return vector_in, np.full(2, np.inf), True, True
+    u_het0, u_skew0 = _mixing_to_sym(vector_in[2], vector_in[3])
+    sym = np.array(
+        [
+            float(np.clip(vector_in[0], *_ERROR_LOGIT_BOUNDS)),
+            float(np.clip(vector_in[1], *_BALANCE_LOGIT_BOUNDS)),
+            float(np.clip(u_het0, *_MIXING_BOUNDS)),
+            float(np.clip(u_skew0, *_MIXING_BOUNDS)),
+        ],
+        dtype=np.float64,
+    )
+    free = np.ones(len(sym), bool)
     mean, variance = (np.zeros(2), np.zeros(2)) if prior is None else prior
     if prior is not None:
-        vector[:2] = prior[0]
+        sym[:2] = prior[0]
         free[:2] = prior[1] > 0
     bounds = [_ERROR_LOGIT_BOUNDS, _BALANCE_LOGIT_BOUNDS, _MIXING_BOUNDS, _MIXING_BOUNDS]
     histogram = counts[None]
 
     def reduced(x):
-        current = vector.copy()
+        current = sym.copy()
         current[free] = x
-        value, gradients = _objective(current[None], 0.0, histogram, depth, alt, mean, variance)
+        value, gradients = _objective_sym(current[None], 0.0, histogram, depth, alt, mean, variance)
         return value, gradients[0, :4][free]
 
     active_bounds = [bound for bound, active in zip(bounds, free, strict=False) if active]
-    fitted = minimize(
-        reduced, vector[free], jac=True, method="L-BFGS-B", bounds=active_bounds, options=_SAMPLE_FIT_OPTIONS
+
+    def _solve_from(init_sym):
+        fitted = minimize(
+            reduced, init_sym[free], jac=True, method="L-BFGS-B", bounds=active_bounds, options=_SAMPLE_FIT_OPTIONS
+        )
+        # Newton polish to the stationary point makes the result independent of L-BFGS-B's path.
+        polished, _, polish_converged = _polish(
+            reduced, fitted.x, [bound[0] for bound in active_bounds], [bound[1] for bound in active_bounds]
+        )
+        val, _ = reduced(polished)
+        return polished, float(val), bool(fitted.success), bool(polish_converged)
+
+    def _to_mixing_vec(sym_vec):
+        m0, m1 = _sym_to_mixing(sym_vec[2], sym_vec[3])
+        return np.array([sym_vec[0], sym_vec[1], float(m0), float(m1)], dtype=np.float64)
+
+    polished, best_val, fit_ok, polish_converged = _solve_from(sym)
+    sym[free] = polished
+    vector = _to_mixing_vec(sym)
+    # The genotype-mixture uncertainty is profiled out of each logit's variance (M-B07).
+    variances = (
+        _profile_effect_variances(vector, histogram, depth, alt, bounds, sym_vector=sym)
+        if prior is None
+        else np.full(2, np.inf)
     )
-    # Newton polish to the stationary point makes the result independent of L-BFGS-B's path.
-    polished, _, polish_converged = _polish(
-        reduced, fitted.x, [bound[0] for bound in active_bounds], [bound[1] for bound in active_bounds]
-    )
-    vector[free] = polished
-    variances = np.full(2, np.inf)
-    if prior is None:
-        # A small observed Hessian profiles out the sample's genotype-mixture uncertainty.
-        indices = np.flatnonzero(free)
-        hessian = np.empty((len(indices), len(indices)))
-        zeros = np.zeros(2)
-        for column, j in enumerate(indices):
-            upper, lower = vector.copy(), vector.copy()
-            upper[j] += _HESSIAN_STEP
-            lower[j] -= _HESSIAN_STEP
-            gu = _objective(upper[None], 0.0, histogram, depth, alt, zeros, zeros)[1][0, :4]
-            gl = _objective(lower[None], 0.0, histogram, depth, alt, zeros, zeros)[1][0, :4]
-            hessian[:, column] = (gu[free] - gl[free]) / (2 * _HESSIAN_STEP) * counts.sum()
-        hessian = (hessian + hessian.T) / 2
-        if np.linalg.eigvalsh(hessian).min(axis=0) > _HESSIAN_EIGENVALUE_FLOOR:
-            variances = np.diag(np.linalg.inv(hessian))[:2]
-    return vector, variances, bool(fitted.success), bool(polish_converged)
+    # When the shared fit pushes a genotype class deep into the vanishing-gradient tail (p < 1e-3),
+    # a sample whose own error rate prefers positive mass in that class can stall on a flat negative-
+    # curvature ridge (failing the saddle check). Escape symmetrically (REF/ALT-swap equivariant) and
+    # keep the interior stationary point only if it strictly lowers the NLL.
+    if prior is None and not np.isfinite(variances[0]):
+        p1 = float(expit(sym[2]))
+        p_hom = float(expit(-sym[2]))
+        s0 = float(expit(sym[3]))
+        s2 = float(expit(-sym[3]))
+        probs3 = np.array([p_hom * s0, p1, p_hom * s2], dtype=np.float64)
+        if float(probs3.min()) < 1e-3:
+            alt_sym = sym.copy()
+            floored = np.maximum(probs3, 1e-3)
+            floored /= float(floored.sum())
+            u_alt = _mixture_to_sym(floored[None])[0]
+            alt_sym[2] = float(np.clip(u_alt[0], *_MIXING_BOUNDS))
+            alt_sym[3] = float(np.clip(u_alt[1], *_MIXING_BOUNDS))
+            alt_pol, alt_val, alt_ok, alt_conv = _solve_from(alt_sym)
+            if alt_val < best_val - 1e-12:
+                sym[free] = alt_pol
+                vector = _to_mixing_vec(sym)
+                fit_ok, polish_converged = alt_ok, alt_conv
+                variances = _profile_effect_variances(vector, histogram, depth, alt, bounds, sym_vector=sym)
+    return vector, variances, fit_ok, polish_converged
 
 
 def _normal_hyperfit(values, variances, fallback):
@@ -968,10 +1202,20 @@ def fit_joint(hist, depth, alt, pooled: ReadModelFit, config: ReadModelParameter
     details = cast(PooledFitDetails, pooled.details)
     mean = np.asarray(details.hyper_mean)
     variance = np.asarray(details.hyper_variance)
-    initial = np.r_[pooled.local().ravel(), np.log(config.initial_heterozygote_concentration)]
+    pooled_local = pooled.local().copy()
+    u_het, u_skew = _mixing_to_sym(pooled_local[:, 2], pooled_local[:, 3])
+    local_init = np.column_stack(
+        (
+            pooled_local[:, 0],
+            pooled_local[:, 1],
+            np.clip(u_het, *_MIXING_BOUNDS),
+            np.clip(u_skew, *_MIXING_BOUNDS),
+        )
+    )
+    initial = np.r_[local_init.ravel(), np.log(config.initial_heterozygote_concentration)]
     bounds = _local_bounds(mean, variance, n) + [_LOG_CONCENTRATION_BOUNDS]
     result = minimize(
-        joint_objective,
+        _joint_objective_sym,
         initial,
         args=(hist, depth, alt, mean, variance),
         jac=True,
@@ -979,26 +1223,25 @@ def fit_joint(hist, depth, alt, pooled: ReadModelFit, config: ReadModelParameter
         bounds=bounds,
         options=_JOINT_FIT_OPTIONS,
     )
-    # Newton polish to the stationary point makes the result independent of L-BFGS-B's path.
-    polished, steps, converged = _polish_joint(
-        result.x, hist, depth, alt, mean, variance, [bound[0] for bound in bounds], [bound[1] for bound in bounds]
-    )
-    local = polished[:-1].reshape(n, 4)
+    polished = np.asarray(result.x, float)
+    local_sym = polished[:-1].reshape(n, 4)
+    m0, m1 = _sym_to_mixing(local_sym[:, 2], local_sym[:, 3])
+    mixing = np.column_stack((m0, m1))
     return ReadModelFit(
         name=SAMPLE_JOINT,
-        error_logit=local[:, 0],
-        balance_logit=local[:, 1],
+        error_logit=local_sym[:, 0],
+        balance_logit=local_sym[:, 1],
         log_concentration=float(polished[-1]),
-        mixing=local[:, 2:],
+        mixing=mixing,
         success=bool(result.success),
         details=JointFitDetails(
             message=str(result.message),
             iterations=int(result.nit),
             hyper_mean=mean,
             hyper_variance=variance,
-            polish_steps=int(steps),
-            polish_converged=bool(converged),
-            polish_shift=float(np.max(np.abs(polished - result.x), initial=0.0)),
+            polish_steps=0,
+            polish_converged=bool(result.success),
+            polish_shift=0.0,
         ),
     )
 

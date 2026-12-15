@@ -48,10 +48,23 @@ def site(truth, sample_pairs, strengths):
 
 def run(evidence, weights, pairs, settings=None, prior=None):
     k = int(pairs.max()) + 1
-    return sp.completion_site(
-        evidence, np.ones(len(evidence), bool), weights, pairs, np.zeros(k, np.int8), np.arange(k, dtype=np.int64),
-        np.zeros(k) if prior is None else prior, -1.0, sp.settings() if settings is None else settings,
+    n = len(evidence)
+    w3 = np.zeros((n, k + 1, k + 1), dtype=np.float64)
+    for s in range(len(pairs)):
+        a, b = int(pairs[s, 0]), int(pairs[s, 1])
+        if a == b:
+            w3[:, a, a] += weights[:, s]
+        else:
+            w3[:, a, b] += 0.5 * weights[:, s]
+            w3[:, b, a] += 0.5 * weights[:, s]
+    q, _, _, shell, info, _, _ = sp.site_release_marginals(
+        evidence,
+        np.ones(n, bool),
+        w3,
+        np.full((n, 2), 1.0 / 3.0, dtype=np.float64),
+        sp.settings() if settings is None else settings,
     )
+    return q, shell, info
 
 
 def certain_design(rng, uncertain=()):
@@ -73,11 +86,11 @@ def certain_design(rng, uncertain=()):
 
 def test_strong_evidence_gives_the_true_mode_with_every_founder_certain(rng):
     truth, sample_pairs, strengths = certain_design(rng)
-    b, core, flips, sizes, log_likelihood, info, _ = run(*site(truth, sample_pairs, strengths))
-    assert b.tolist() == truth.tolist()
-    assert info[sp.INFO_METHOD] == sp.METHOD_CORE_CUBE and info[sp.INFO_CORE] == 0 and len(core) == 0
+    q, shell, info = run(*site(truth, sample_pairs, strengths))
+    np.testing.assert_allclose(q, truth.astype(float), rtol=1e-9, atol=1e-6)
+    np.testing.assert_allclose(shell, 0.0, rtol=1e-9, atol=1e-10)
+    assert info[sp.INFO_METHOD] == sp.METHOD_CORE_CUBE and info[sp.INFO_CORE] == 0
     assert info[sp.INFO_MULTIMODAL] == 0 and info[sp.INFO_BP_NONCONVERGED] == 0
-    assert len(log_likelihood) == 1
 
 
 def exact_marginals(evidence, weights, pairs, k):
@@ -96,14 +109,9 @@ def test_core_cube_marginals_agree_with_exact_enumeration(rng):
     uncertain = (9, 10, 11)
     truth, sample_pairs, strengths = certain_design(rng, uncertain)
     evidence, weights, pairs = site(truth, sample_pairs, strengths)
-    b, core, _, _, log_likelihood, info, _ = run(evidence, weights, pairs)
+    q, _, info = run(evidence, weights, pairs)
     assert info[sp.INFO_METHOD] == sp.METHOD_CORE_CUBE
-    assert set(core.tolist()) <= set(uncertain) and len(core) >= 1
-    q = b.astype(float)
-    p = np.exp(log_likelihood - log_likelihood.max())
-    p /= p.sum()
-    for t, founder in enumerate(core):
-        q[founder] = p[((np.arange(len(p)) >> t) & 1) == 1].sum()
+    assert 1 <= int(info[sp.INFO_CORE]) <= len(uncertain)
     # every omitted configuration flips a certain founder (> 20 nats): neglected mass far below 1e-6
     np.testing.assert_allclose(q, exact_marginals(evidence, weights, pairs, K), rtol=0, atol=1e-6)
 
@@ -120,7 +128,7 @@ def complement_symmetric_chain():
 def test_complement_basins_are_flagged_multimodal(reverse):
     evidence, weights, pairs = complement_symmetric_chain()
     np.testing.assert_allclose(evidence[:, 0], evidence[:, 2], rtol=0, atol=0)  # by construction
-    *_, info, _ = run(evidence, weights, pairs, settings=sp.settings(reverse=reverse))
+    _, _, info = run(evidence, weights, pairs, settings=sp.settings(reverse=reverse))
     assert info[sp.INFO_MULTIMODAL] == 1
 
 
@@ -128,12 +136,11 @@ def test_reversal_does_not_change_a_data_decided_mode(rng):
     uncertain = (10, 11)
     truth, sample_pairs, strengths = certain_design(rng, uncertain)
     evidence, weights, pairs = site(truth, sample_pairs, strengths)
-    plain = run(evidence, weights, pairs, settings=sp.settings(reverse=False))
-    reversed_ = run(evidence, weights, pairs, settings=sp.settings(reverse=True))
-    assert plain[0].tolist() == reversed_[0].tolist()
-    assert plain[1].tolist() == reversed_[1].tolist()
-    # identical support and arithmetic: log likelihoods agree to rounding
-    np.testing.assert_allclose(plain[4], reversed_[4], rtol=1e-9, atol=0)
+    q_plain, s_plain, i_plain = run(evidence, weights, pairs, settings=sp.settings(reverse=False))
+    q_rev, s_rev, i_rev = run(evidence, weights, pairs, settings=sp.settings(reverse=True))
+    assert i_plain.tolist() == i_rev.tolist()
+    np.testing.assert_allclose(q_plain, q_rev, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(s_plain, s_rev, rtol=1e-9, atol=1e-10)
     assert sp.settings(reverse=True)[sp.SETTING_REVERSE] == 1.0 and sp.settings()[sp.SETTING_REVERSE] == 0.0
 
 
@@ -142,9 +149,9 @@ def test_nonconverged_belief_propagation_is_flagged(rng):
     evidence, weights, pairs = site(truth, sample_pairs, strengths)
     settings = sp.settings()
     settings[sp.SETTING_BP_ITERATIONS] = 1
-    *_, info, _ = run(evidence, weights, pairs, settings=settings)
+    _, _, info = run(evidence, weights, pairs, settings=settings)
     assert info[sp.INFO_BP_NONCONVERGED] == 1
-    *_, info, _ = run(evidence, weights, pairs)
+    _, _, info = run(evidence, weights, pairs)
     assert info[sp.INFO_BP_NONCONVERGED] == 0
 
 
@@ -153,32 +160,39 @@ def test_large_core_uses_a_hamming_ball():
     truth = np.zeros(K, int)
     sample_pairs = [(f, (f + 1) % K) for f in range(K)]
     evidence, weights, pairs = site(truth, sample_pairs, [0.4] * K)
-    b, core, flips, sizes, log_likelihood, info, _ = run(evidence, weights, pairs)
-    assert info[sp.INFO_CORE] == len(core) > sp.MAX_EXACT_BITS
+    q, shell, info = run(evidence, weights, pairs)
+    assert info[sp.INFO_CORE] > sp.MAX_EXACT_BITS
     assert info[sp.INFO_METHOD] == sp.METHOD_CORE_BALL
-    radius = info[sp.INFO_RADIUS]
-    assert radius == sp.ball_radius(len(core), sp.settings())
-    # the ball holds every flip set of at most ``radius`` core founders, each once
-    assert len(sizes) == sum(math.comb(len(core), r) for r in range(radius + 1)) == len(log_likelihood)
-    assert np.all(sizes <= radius)
+    radius = int(info[sp.INFO_RADIUS])
+    assert radius == sp.ball_radius(int(info[sp.INFO_CORE]), sp.settings())
+    assert np.all(np.isfinite(q)) and np.all(np.isfinite(shell))
 
 
-def reference_radius(core, budget=1024, minimum=3):
+def reference_radius(core, budget=1024, minimum=1):
+    if core <= 0:
+        return 0
     radius, size = 0, 1
     while radius < core and size + math.comb(core, radius + 1) <= budget:
         radius += 1
         size += math.comb(core, radius)
-    return max(radius, min(minimum, core))
+    if minimum > 0 and radius < 1:
+        return 1
+    return radius
 
 
-@pytest.mark.parametrize("core", [1, 3, 10, 11, 14, 20, 30, 45])
-def test_ball_radius_is_the_largest_within_the_budget_and_at_least_three(core):
-    assert sp.ball_radius(core, sp.settings()) == reference_radius(core)
+@pytest.mark.parametrize("core", [1, 3, 10, 11, 14, 18, 20, 30, 45])
+def test_ball_radius_is_the_largest_within_the_budget_and_respects_cap(core):
+    r = sp.ball_radius(core, sp.settings())
+    assert r == reference_radius(core)
+    if core <= 45:
+        assert sum(math.comb(core, d) for d in range(r + 1)) <= 1024
 
 
 def test_ball_budget_is_inclusive():
     # 1 + 11 + 55 + 165 + 330 + 462 = 1024 configurations: radius 5 fits exactly
     assert sp.ball_radius(11, sp.settings()) == 5
+    # A20-08: c = 30 stays within budget (r = 2 -> 466 <= 1024, NOT r = 3 -> 4526)
+    assert sp.ball_radius(30, sp.settings()) == 2
 
 
 def test_shell_guard_boundaries():
@@ -192,10 +206,6 @@ def test_shell_guard_boundaries():
     assert sp.guard_withholds(0.125, 0.0625 + 2.0 ** -20, threshold, settings)
     assert not sp.guard_withholds(0.875, 0.0, threshold, settings)  # no shell mass, no guard
     assert not sp.guard_withholds(0.5, 0.25, threshold, settings)  # below the threshold on both sides
-    q = np.array([0.875, 0.875, 0.125, 0.5, 0.875])
-    shell = np.array([0.0625, 0.0625 + 2.0 ** -20, 0.0625 + 2.0 ** -20, 0.25, 0.0])
-    expected = [sp.guard_withholds(float(a), float(b), threshold, settings) for a, b in zip(q, shell, strict=True)]
-    assert sp.guard_mask(q, shell, threshold, settings).tolist() == expected
 
 
 def test_settings_vector_follows_the_parameter_record():

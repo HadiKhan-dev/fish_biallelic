@@ -30,8 +30,8 @@ def test_stage_panels_prefer_refined_records_and_verify_the_upstream_closure(tmp
     manifest = {
         "contigs": ["c1"],
         "ties": {"reverse": False, "keep": []},
-        # read_classes = 1: the final role's tail exchange is off, so this record test needs no painting parameters or
-        # evidence identities of other contigs in its manifest (stages.assembly.tail_exchange.source_identity)
+        # read_classes = 1: read-sharing correction is off, so this record test needs no painting parameters or
+        # evidence identities of other contigs in its manifest (stages.assembly.read_memory.source_identity)
         "parameters": {"assembly": to_payload(AssemblyParameters(read_classes=1))},
         "numerical_policy": asdict(NumericalPolicy.current()),
     }
@@ -114,3 +114,29 @@ def test_join_key_binds_scoring_and_parameters_and_reuses_across_batch_indices(t
     assert records.load_join(file, derivation(reverse), index=17) is None
     with pytest.raises(InputError, match="schema"):
         records.decode_join({**records.encode_join(found), "schema": 0}, index=17)
+
+
+def test_tail_exchange_modules_retired_and_read_memory_intact():
+    import importlib
+
+    from haplotype_reconstruction.core.errors import InvariantError
+    from haplotype_reconstruction.stages.assembly import read_memory
+
+    for retired in (
+        "haplotype_reconstruction.science.assembly.tail_exchange",
+        "haplotype_reconstruction.stages.assembly.tail_exchange",
+        "haplotype_reconstruction.science.painting.read_pairs",
+    ):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(retired)
+
+    for symbol in ("ReadMemorySource", "objective_sites", "open_builder", "open_read_memory", "source_identity"):
+        assert hasattr(read_memory, symbol)
+
+    upstream = dict(panels="p", evidence="e", payload="s", map="m")
+    params = AssemblyParameters(read_classes=3)
+    id_plain = records.assembly_identity(params, upstream, role="final", levels=None)
+    id_mem = records.assembly_identity(params, {**upstream, "read_memory": "rm-1"}, role="final", levels=None)
+    assert id_plain != id_mem
+    with pytest.raises(InvariantError):
+        records.assembly_identity(params, {**upstream, "tail_exchange": "te-1"}, role="final", levels=None)

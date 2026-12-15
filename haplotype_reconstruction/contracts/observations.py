@@ -14,6 +14,7 @@ import numpy as np
 from .likelihoods import (
     PARALLEL_GATHER_CELLS,
     CodedLikelihoods,
+    _axis_indices,
     _coded_flags,
     _columns,
     _read_rows,
@@ -27,8 +28,8 @@ from .roles import freeze_record_arrays, record_field
 ObservationKind = Literal["counts", "observed"]
 
 
-def gather_pairs(source: Any, dense: Any, kind: ObservationKind, samples: slice, columns: Any) -> np.ndarray:
-    selected = range(*samples.indices(len(source.widths)))
+def gather_pairs(source: Any, dense: Any, kind: ObservationKind, samples: Any, columns: Any) -> np.ndarray:
+    selected = _axis_indices(samples, len(source.widths), "sample")
     columns = _columns(columns, source.sites)
     shape = (len(selected), len(columns)) + ((2,) if kind == "counts" else ())
     result: np.ndarray = np.empty(shape, dtype=np.int32 if kind == "counts" else np.bool_)
@@ -42,12 +43,12 @@ def gather_pairs(source: Any, dense: Any, kind: ObservationKind, samples: slice,
         _coded_flags(
             *coded_arguments(source, "pairs"),
             readonly(dense, np.bool_),
-            readonly(np.asarray(selected), np.int64),
+            readonly(selected, np.int64),
             readonly(columns, np.int64),
             result,
         )
         return result
-    for target, sample in enumerate(selected):
+    for target, sample in enumerate(selected.tolist()):
         width, row = int(source.widths[sample]), int(source.rows[sample])
         if width:
             codes = getattr(source, {1: "codes8", 2: "codes16", 4: "codes32"}[width])
@@ -65,6 +66,15 @@ def gather_pairs(source: Any, dense: Any, kind: ObservationKind, samples: slice,
     return result
 
 
+def _restore_pair_array(
+    compact: CodedLikelihoods,
+    dense: np.ndarray,
+    kind: ObservationKind,
+    excluded: np.ndarray | None,
+) -> PairArray:
+    return PairArray(compact, dense, kind, excluded, 0, compact.sites)
+
+
 @dataclass(frozen=True)
 class PairArray:
     """Read-only logical counts or mask, with optional founder exclusions/site view.
@@ -74,20 +84,26 @@ class PairArray:
     gathers only, without changing raw GL/counts or copying N by L flags.
     """
 
-    source: CodedLikelihoods = record_field("evidence", dtype="CodedLikelihoods")
-    dense: np.ndarray = record_field("obs", dtype="ndarray")
-    kind: ObservationKind = record_field("state", dtype="str")
-    excluded: np.ndarray | None = record_field("state", dtype="bool", default=None)
-    start: int = record_field("state", dtype="int", default=0)
-    stop: int | None = record_field("state", dtype="int | None", default=None)
+    source: CodedLikelihoods = record_field("evidence")
+    dense: np.ndarray = record_field("obs")
+    kind: ObservationKind = record_field("state")
+    excluded: np.ndarray | None = record_field("state", default=None)
+    start: int = record_field("state", default=0)
+    stop: int | None = record_field("state", default=None)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
 
+    def _bounds(self) -> tuple[int, int]:
+        sites = self.source.sites
+        lo = max(0, min(sites, self.start))
+        hi = sites if self.stop is None else max(lo, min(sites, self.stop))
+        return lo, hi
+
     @property
     def shape(self) -> tuple[int, ...]:
-        length = (self.source.sites if self.stop is None else self.stop) - self.start
-        return (len(self.source.widths), length) + ((2,) if self.kind == "counts" else ())
+        lo, hi = self._bounds()
+        return (len(self.source.widths), hi - lo) + ((2,) if self.kind == "counts" else ())
 
     @property
     def dtype(self) -> np.dtype:
@@ -97,17 +113,36 @@ class PairArray:
     def nbytes(self) -> int:
         return self.dense.nbytes  # dictionary/codes are borrowed from likelihoods
 
-    def gather(self, samples: slice, columns: Any) -> np.ndarray:
-        columns = self.start + _columns(columns, self.shape[1])
+    def __reduce__(self):
+        if isinstance(self.source, CodedLikelihoods) and isinstance(self.dense, np.ndarray):
+            lo, hi = self._bounds()
+            if lo > 0 or hi < self.source.sites:
+                compact = self.source.slice_sites(lo, hi, include_likelihoods=False)
+                compact_dense = np.ascontiguousarray(self.dense[:, lo:hi])
+                return (_restore_pair_array, (compact, compact_dense, self.kind, self.excluded))
+            return (PairArray, (self.source, self.dense, self.kind, self.excluded, lo, hi))
+        return (PairArray, (self.source, self.dense, self.kind, self.excluded, self.start, self.stop))
+
+    def gather(self, samples: Any, columns: Any) -> np.ndarray:
+        lo, hi = self._bounds()
+        columns = lo + _columns(columns, hi - lo)
         result = gather_pairs(self.source, self.dense, self.kind, samples, columns)
         if self.excluded is not None and self.kind == "observed":
-            result[self.excluded[samples]] = False
+            selected = _axis_indices(samples, self.shape[0], "sample")
+            result[self.excluded[selected]] = False
         return result
 
     def __getitem__(self, selection: Any) -> np.ndarray:
         # Existing sample/site projections stay explicit dense kernel inputs.
-        samples, columns = selection if isinstance(selection, tuple) else (selection, slice(None))
-        sample_scalar, site_scalar = isinstance(samples, (int, np.integer)), isinstance(columns, (int, np.integer))
+        parts = selection if isinstance(selection, tuple) else (selection,)
+        ndim = 3 if self.kind == "counts" else 2
+        if len(parts) > ndim:
+            raise IndexError(f"too many indices for array: array is {ndim}-dimensional, but {len(parts)} were indexed")
+        samples = parts[0] if len(parts) >= 1 else slice(None)
+        columns = parts[1] if len(parts) >= 2 else slice(None)
+        tail = parts[2:]
+        sample_scalar = isinstance(samples, (int, np.integer)) and not isinstance(samples, (bool, np.bool_))
+        site_scalar = isinstance(columns, (int, np.integer)) and not isinstance(columns, (bool, np.bool_))
         if sample_scalar:
             sample = int(samples)
             if sample < 0:
@@ -122,10 +157,28 @@ class PairArray:
             if not 0 <= site < self.shape[1]:
                 raise IndexError(site)
             columns = np.asarray([site], dtype=np.int64)
-        result = self.gather(samples, columns)
-        if site_scalar:
-            result = result[:, 0]
-        return result[0] if sample_scalar else result
+        both_fancy = (
+            not sample_scalar
+            and not site_scalar
+            and not isinstance(samples, slice)
+            and not isinstance(columns, slice)
+        )
+        if both_fancy:
+            s_idx = _axis_indices(samples, self.shape[0], "sample")
+            c_idx = _columns(columns, self.shape[1])
+            s_b, c_b = np.broadcast_arrays(s_idx, c_idx)
+            u_s, inv_s = np.unique(s_b, return_inverse=True)
+            u_c, inv_c = np.unique(c_b, return_inverse=True)
+            result = self.gather(u_s, u_c)[inv_s, inv_c]
+        else:
+            result = self.gather(samples, columns)
+            if site_scalar:
+                result = result[:, 0]
+            if sample_scalar:
+                result = result[0]
+        if tail:
+            result = result[(slice(None),) * (result.ndim - 1) + tail]
+        return result
 
     def materialise(self) -> np.ndarray:
         return self.gather(slice(None), slice(None))
@@ -146,13 +199,20 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
         raise ValueError(f"observation_counts axis must be 0 or 1, got {axis}")
     if rows is not None and axis != 1:
         raise ValueError("a sample range applies to per-sample totals (axis 1) only")
-    first, stop = (0, observed.shape[0]) if rows is None else (int(rows[0]), int(rows[1]))
+    if rows is None:
+        first, stop = 0, observed.shape[0]
+    else:
+        first, stop, _ = slice(int(rows[0]), int(rows[1])).indices(observed.shape[0])
+        if stop < first:
+            stop = first
     if isinstance(observed, np.ndarray):
         subset = observed if rows is None else observed[first:stop]
         if subset.ndim == 3:
             subset = (subset[..., 0] != 0) | (subset[..., 1] != 0)
         return np.count_nonzero(subset, axis=axis)
     result = np.zeros(stop - first if axis == 1 else observed.shape[1], dtype=np.int64)
+    if first == stop and axis == 1:
+        return result
     if (
         isinstance(observed, PairArray)
         and observed.kind == "observed"  # Counts-kind arrays use the row-at-a-time route below.
@@ -190,16 +250,20 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
     return result
 
 
-def gather_observed(observed: Any, columns: Any, samples: slice = slice(None)) -> np.ndarray:
+def gather_observed(observed: Any, columns: Any, samples: Any = slice(None)) -> np.ndarray:
     if isinstance(observed, np.ndarray):
         return np.ascontiguousarray(observed[samples][:, columns], dtype=np.bool_)
     return observed.gather(samples, columns)
 
 
-def slice_observed(observed: Any, start: int, stop: int) -> Any:
+def slice_observed(observed: Any, start: int | None, stop: int | None) -> Any:
     if isinstance(observed, np.ndarray):
         return observed[:, start:stop]
-    return replace(observed, start=observed.start + start, stop=observed.start + stop)
+    base_lo, base_hi = observed._bounds() if isinstance(observed, PairArray) else (observed.start, observed.start + observed.shape[1])
+    lo, hi, _ = slice(start, stop).indices(base_hi - base_lo)
+    if hi < lo:
+        hi = lo
+    return replace(observed, start=base_lo + lo, stop=base_lo + hi)
 
 
 def pair_views(likelihoods: CodedLikelihoods, counts: np.ndarray) -> tuple[PairArray, PairArray]:

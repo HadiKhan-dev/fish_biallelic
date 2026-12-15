@@ -50,7 +50,8 @@ def complete_stage(inputs: AssemblyInputs, records: RecordCapability | None) -> 
         summary = dict(tie_events=to_payload(TieCounts(())))
         if inputs.calibration is not None:
             summary["calibration"] = dict(inputs.calibration)
-        product = CompletionProduct(prepare_panels(inputs.panels, inputs.release_level), summary)
+        prepared = inputs.prepared if inputs.prepared is not None else prepare_panels(inputs.panels, inputs.release_level)
+        product = CompletionProduct(prepared, summary)
         if records is not None:
             records.save(COMPLETION, encode_completion(product))
         return product

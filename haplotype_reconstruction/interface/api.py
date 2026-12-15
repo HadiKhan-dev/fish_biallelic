@@ -33,19 +33,24 @@ def load_settings(path: str | Path | None = None, **overrides: Any) -> Settings:
     arguments = dict(overrides)
     preset = arguments.pop("preset", None)
     cwd = arguments.pop("cwd", None)
-    sets = arguments.pop("overrides", ())
-    options = arguments.pop("options", {})
-    mapping: dict[str, Any] = {}
+    sets = arguments.pop("overrides", None)
+    sets = () if sets is None else sets
+    options = arguments.pop("options", None)
+    merged: dict[str, Any] = {} if options is None else _merge({}, options)
     for key, value in arguments.items():
-        _assign(mapping, key.split("."), value)
-    return _load_settings(path, preset=preset, options=_merge(options, mapping), overrides=sets, cwd=cwd)
+        layer: dict[str, Any] = {}
+        _assign(layer, key.split("."), value)
+        merged = _merge(merged, layer)
+    return _load_settings(path, preset=preset, options=merged, overrides=sets, cwd=cwd)
 
 
 def _run_configured(settings: Settings, cores: int, *, in_process: bool = False) -> RunResult:
     """Enter a numerical runtime before importing graph or scientific dependencies."""
     from ..engine.runtime import configure_worker
+    from ..store.identity import fix_installed_sources
 
     configure_worker(cores)
+    fix_installed_sources()
     from .run import execute
 
     return execute(settings, command="run", in_process=in_process)
@@ -66,6 +71,10 @@ def run(
     """
     if not isinstance(settings, Settings):
         settings = load_settings(settings)
+    else:
+        from .settings.load import validate
+
+        validate(settings)
     settings = replace(settings, run=replace(settings.run, output=Path(output).expanduser().resolve()))
     if cores is not None:
         settings = replace(settings, execution=replace(settings.execution, cores=cores))
@@ -87,8 +96,10 @@ def open_results(path: str | Path, *, checkpoints: str | Path | None = None) -> 
     The state is pinned for this process, so the folder opened last decides it."""
     from ..results import Results
     from ..results.paths import RunPaths
+    from ..store.identity import fix_installed_sources
     from . import reuse
 
+    fix_installed_sources()
     root = RunPaths.from_directory(path).checkpoints if checkpoints is None else Path(checkpoints).expanduser().resolve()
     reuse.install(root, None, "read")
     return Results(path, checkpoints=checkpoints)

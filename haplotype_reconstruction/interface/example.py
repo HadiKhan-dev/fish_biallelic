@@ -20,7 +20,7 @@ def create_example(
         raise SettingsError("contigs, sites and length_bp must be positive integers")
     if sites > length_bp:
         raise SettingsError("sites exceeds the number of integer genome positions")
-    destination = Path(destination).resolve()
+    destination = Path(destination).expanduser().resolve()
     if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
         raise SettingsError("example destination must be new or empty")
     names = [f"chr{i + 1}" for i in range(contigs)]

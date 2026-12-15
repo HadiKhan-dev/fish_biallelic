@@ -17,7 +17,6 @@ from ...core.errors import InvariantError
 from .records import SitesAdapter
 
 if TYPE_CHECKING:
-    from ...contracts.evidence import ContigEvidence, EvidenceDecisions
     from ...contracts.release import ReleasedSites
     from ...store.container import CheckpointFile
 
@@ -154,25 +153,6 @@ def build(
     return (result, SiteDecisions(bits, ref_total, alt_total, provenance)) if trace else result
 
 
-def from_evidence(evidence: ContigEvidence, report: EvidenceDecisions, *, synthetic: bool = False) -> SiteEvidence:
-    """Project evidence's typed evidence/report onto the source-site boundary; no dictionary walk."""
-    quality = report.site_quality
-    return SiteEvidence(
-        contig=evidence.contig,
-        sample_ids=evidence.sample_ids,
-        positions=evidence.positions,
-        input_positions=report.input_positions,
-        founder_excluded=evidence.founder_excluded,
-        rule_bits=quality.rule_bits,
-        applied_rules=tuple(quality.applied_rules),
-        enabled=quality.enabled,
-        applied=quality.applied,
-        reason=quality.reason,
-        dropped=report.dropped,
-        synthetic=synthetic,
-    )
-
-
 def publish_sites(
     file: CheckpointFile,
     source: VerifiedSource,
@@ -181,6 +161,7 @@ def publish_sites(
     expected: str,
     payload_identity: str,
     team: int = 1,
+    check_existing: bool = True,
 ) -> ReleasedSites:
     """Verify the source once, build/resume and publish sites before output tasks read them.
 
@@ -194,15 +175,16 @@ def publish_sites(
     from ..framework import load_product, publish_product
 
     adapter = SitesAdapter()
-    previous = load_product(file, "sites", expected, adapter)
-    if previous is not None:
-        verify_cached = getattr(source, "verify_cached_payload", None)
-        if verify_cached is not None and verify_cached(
-            file, evidence.contig, payload_identity, evidence.sample_ids
-        ):
+    if check_existing:
+        previous = load_product(file, "sites", expected, adapter)
+        if previous is not None:
+            verify_cached = getattr(source, "verify_cached_payload", None)
+            if verify_cached is not None and verify_cached(
+                file, evidence.contig, payload_identity, evidence.sample_ids
+            ):
+                return previous
+            source.verified_view(evidence.contig, payload_identity, team=team)
             return previous
-        source.verified_view(evidence.contig, payload_identity, team=team)
-        return previous
     view = source.verified_view(evidence.contig, payload_identity, team=team)
     result = build(view, evidence)
     publish_product(file, "sites", expected, result, adapter)
@@ -212,6 +194,9 @@ def publish_sites(
 from ..inputs.products import task_inputs, required_product
 from ..context import StageRun
 from ..framework import Task, TaskKey, RecordKey, ResourceRequest
+
+# Cap VCF window-reader threads in sites so narrow I/O work never leases a whole node (A35-06).
+_SITES_VCF_MAX_CORES = 4
 
 
 def run(root: str, contig: str, source: Any, *, team: int = 1) -> str:
@@ -281,13 +266,25 @@ def run(root: str, contig: str, source: Any, *, team: int = 1) -> str:
         expected=expected.identity,
         payload_identity=str(saved.payload["payload_identity"]),
         team=team,
+        check_existing=False,
     )
     return expected.identity
 
 
 def task(key, context: StageRun) -> Task:
-    """Declare the production option-independent site publisher."""
-    return Task(key, run, (context.root, key.scope, context.source),
-                depends_on=(TaskKey("evidence", "contig", key.scope),),
-                inputs=(RecordKey(key.scope, "evidence"),), outputs=(RecordKey(key.scope, "sites"),),
-                resources=ResourceRequest(1, context.cores), thread_argument="team")
+    """Declare the production option-independent site publisher with right-sized core leases."""
+    from ...store.store import CheckpointStore
+
+    existing = CheckpointStore(context.root).contig(key.scope).has("sites")
+    synthetic = getattr(context.source, "kind", None) == "simulation"
+    max_cores = 1 if (existing or synthetic) else min(context.cores, _SITES_VCF_MAX_CORES)
+    return Task(
+        key,
+        run,
+        (context.root, key.scope, context.source),
+        depends_on=(TaskKey("evidence", "contig", key.scope),),
+        inputs=(RecordKey(key.scope, "evidence"),),
+        outputs=(RecordKey(key.scope, "sites"),),
+        resources=ResourceRequest(1, max_cores),
+        thread_argument="team",
+    )

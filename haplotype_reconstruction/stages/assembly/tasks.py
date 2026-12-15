@@ -97,7 +97,7 @@ def run(
     cores: int = 1,
 ) -> Expansion | dict[RecordKey, str]:
     """Expand one assembly context/final role from checked selected panels and founder evidence."""
-    from ...engine.graph import Expansion, ResultRef, Task, TaskKey
+    from ...engine.graph import Expansion, Task, TaskKey
     from ...science.assembly.run import AssemblyInputs, Role
     from ..assembly.final import assembly_task, AssemblySession
     from ..assembly.join_team import task_cpu_ceiling
@@ -130,7 +130,8 @@ def run(
     # (science.assembly.prepared); one value for the role's prepared panels and its correction's objective sites
     release_level = float(resolved.parameters.local_selection.release.min_call_probability)
     from ...engine.cpu import spare_threads, thread_team
-    from ...science.assembly.evidence import DEPTH_ROWS
+    from ...engine.runtime import memory_pressure
+    from ...science.assembly.evidence import DEFAULT_DEPTH_BUDGET_BYTES, DEPTH_ROWS
     from ..inputs.calibration import calibrated_panels
 
     genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
@@ -148,7 +149,7 @@ def run(
     # The views are built in this serial chain step, which the contig's other work waits for: the task's CPUs plus
     # its lane's idle ones. When running on a contig affinity worker, allocate the float32 evidence views directly
     # into affinity-owned shared memory (zero heap copy, zero per-level /dev/shm re-copy across batches/refinement).
-    from ...core.digest import array_digest, json_digest
+    from ...core.digest import json_digest
     from ...engine.workers import current_affinity, release_output, share_output
 
     active_affinity = current_affinity()
@@ -168,22 +169,25 @@ def run(
         with thread_team(spare_threads(DEPTH_ROWS)):
             memory = None
             read_source = None
+            prepared_panels = None
             if int(resolved.parameters.assembly.read_classes) > 1:
                 # The read chain of the scoring view's read-sharing correction, on the objective sites of this role's
                 # selected panels (science.assembly.evidence); it lives only while the view is built.
                 from ...science.assembly.prepared import prepare_panels
-                from ..assembly.read_memory import open_read_memory
-                from ..assembly.tail_exchange import source_identity
+                from ..assembly.read_memory import open_read_memory, source_identity
 
                 read_source = source_identity(store, reader.manifest)
-                # the prepared panels the role's completion step publishes (the same pure function of the selected
-                # panels and of the release level): the correction's objective sites are the sites of their reading
+                # Build prepared panels once and pass through AssemblyInputs so complete_stage reuses them.
+                prepared_panels = prepare_panels(tuple(selected), release_level)
                 memory = open_read_memory(
-                    root, contig, resolved.parameters.painting, prepare_panels(tuple(selected), release_level),
+                    root, contig, resolved.parameters.painting, prepared_panels,
                     len(source.positions), evidence=evidence, label="" if context is None else f" context {context}",
                 )
-            objective_digest = None if memory is None else array_digest(memory.objective)
-            view = source(memory, allocate=allocate_shared if use_shared else None)
+            pressure = memory_pressure()
+            depth_budget = (
+                None if pressure is None else min(DEFAULT_DEPTH_BUDGET_BYTES, int(pressure[2]) // 8)
+            )
+            view = source(memory, allocate=allocate_shared if use_shared else None, budget_bytes=depth_budget)
             del memory
         # If the read chain changed no cell (every sample bypassed the read state), neutral and scoring are
         # identical: alias neutral to scoring and immediately unlink the duplicate neutral shared segment.
@@ -192,6 +196,9 @@ def run(
             shared_refs.pop("neutral", None)
             view = replace(view, neutral=view.scoring)
             release_output(neutral_key, missing_ok=True)
+        # Base scoring identity excludes whole-contig objective_digest (A20-01 / A35-02): join_derivation
+        # binds each batch's exact local objective slice and boundary float32 triples so distant block edits
+        # across ctx.l1 -> ctx.l2 -> final never invalidate unchanged join batches.
         scoring_identity = json_digest(
             dict(
                 evidence=evidence_request.identity,
@@ -199,7 +206,6 @@ def run(
                 allele_misread=float(source.allele_misread),
                 corrected=bool(view.corrected),
                 read_source=read_source if view.corrected else None,
-                objective=objective_digest if view.corrected else None,
             )
         )
         view = replace(view, scoring_identity=scoring_identity)
@@ -218,7 +224,6 @@ def run(
 
             release_resident_namespace(_CHAIN_INPUTS)  # the final assembly is the chain inputs' last consumer
         child_key = TaskKey("assembly", "compute", contig, round_name)
-        tail = None
         gap_refit = None
         if context is None:
             from ..assembly.gap_refit import GapRefitSource
@@ -231,28 +236,27 @@ def run(
                 redraw_rate=float(resolved.parameters.local_selection.model.redraw_rate_per_morgan),
                 search_alleles_reversed=evidence.search_alleles_reversed,
             )
-        if context is None and int(resolved.parameters.assembly.read_classes) > 1:
-            from ..assembly.tail_exchange import TailExchangeSource
-
-            painting = resolved.parameters.painting
-            # the painting's read-state settings and path strength with assembly's class count; own classes only
-            tail = TailExchangeSource(
-                root, contig,
-                replace(painting, read_classes=int(resolved.parameters.assembly.read_classes), foreign_read_share=0.0),
-                1.0 / float(painting.path_divisor),
-            )
+        ctx_levels = getattr(resolved.parameters.local_selection, "context_levels", (1, 2))
+        context_level_count = (
+            None
+            if context is None
+            else int(ctx_levels[int(context[1:]) - 1])
+            if 0 <= int(context[1:]) - 1 < len(ctx_levels)
+            else int(context[1:])
+        )
         session = AssemblySession(
             AssemblyInputs(
                 tuple(selected), view, genetic_map,
                 search_alleles_reversed=evidence.search_alleles_reversed,
                 release_level=release_level,
                 calibration=calibration.summary(),
+                prepared=prepared_panels,
             ),
             resolved.parameters.assembly,
             Role.FINAL if context is None else Role.CONTEXT,
-            None if context is None else int(context[1:]),
+            context_level_count,
             capability,
-            ties, child_key, task_cpu_ceiling(cores), storage=storage, tail=tail, gap_refit=gap_refit,
+            ties, child_key, task_cpu_ceiling(cores), storage=storage, gap_refit=gap_refit,
         )
         child = assembly_task(session)
         gather = Task(

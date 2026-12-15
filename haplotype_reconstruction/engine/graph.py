@@ -10,6 +10,7 @@ module owns task declarations, result references and dependency validation (ENG-
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any
@@ -142,19 +143,32 @@ class PackedCall:
 
 
 def _references(value):
-    if isinstance(value, ResultRef):
-        yield value.task
-    elif isinstance(value, PackedCall):
-        yield from value.refs
-    elif isinstance(value, (tuple, list)):
-        for item in value:
-            yield from _references(item)
-    elif is_dataclass(value) and (not isinstance(value, type)):
-        for item in fields(value):
-            yield from _references(getattr(value, item.name))
-    elif isinstance(value, Mapping):
-        for item in value.values():
-            yield from _references(item)
+    seen: set[int] = set()
+    pending: list[Any] = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ResultRef):
+            yield item.task
+            continue
+        if isinstance(item, PackedCall):
+            yield from item.refs
+            continue
+        if isinstance(item, (str, bytes, int, float, complex, bool, type(None))):
+            continue
+        item_id = id(item)
+        if item_id in seen:
+            continue
+        if isinstance(item, (tuple, list)):
+            seen.add(item_id)
+            pending.extend(reversed(item))
+        else:
+            names = _field_names(item)
+            if names is not None:
+                seen.add(item_id)
+                pending.extend(getattr(item, name) for name in reversed(names))
+            elif isinstance(item, Mapping):
+                seen.add(item_id)
+                pending.extend(reversed(tuple(item.values())))
 
 
 def dependency_order(tasks: Sequence[Task]) -> tuple[TaskKey, ...]:
@@ -167,8 +181,8 @@ def dependency_order(tasks: Sequence[Task]) -> tuple[TaskKey, ...]:
         request = task.resources
         if request.min_cores < 1 or request.max_cores < request.min_cores or request.width < 1:
             raise SettingsError(f"{task.key}: invalid CPU range {request.min_cores}..{request.max_cores}")
-        if request.cost < 0:
-            raise SettingsError(f"{task.key}: task cost must be nonnegative")
+        if not math.isfinite(request.cost) or request.cost < 0:
+            raise SettingsError(f"{task.key}: task cost must be finite and nonnegative")
         missing = set(task.depends_on) - indexed.keys()
         if missing:
             raise SettingsError(f"{task.key}: unknown dependencies {sorted(missing)}")
@@ -296,7 +310,10 @@ def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
             raise SettingsError(f"{value.task}: expansion-local result already consumed; use retain_intermediates=True")
         return result
     if isinstance(value, tuple):
-        return tuple(resolve_results(item, results) for item in value)
+        resolved = tuple(resolve_results(item, results) for item in value)
+        if hasattr(type(value), "_fields") and hasattr(type(value), "_make"):
+            return type(value)._make(resolved)
+        return resolved
     if isinstance(value, list):
         return [resolve_results(item, results) for item in value]
     if is_dataclass(value) and (not isinstance(value, type)):

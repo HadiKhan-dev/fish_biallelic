@@ -20,12 +20,11 @@ from haplotype_reconstruction.contracts.pedigree import ParentEdges
 from haplotype_reconstruction.contracts.phase import PhaseDiagnostics, PhasedSamples
 from haplotype_reconstruction.core.ties import TieSettings
 from haplotype_reconstruction.outputs.reports.recombination import map_figure, map_table
-from haplotype_reconstruction.science.painting.calibration import hidden_scores, path_score, predictive_score
+from haplotype_reconstruction.science.painting.calibration import hidden_scores, path_score
 from haplotype_reconstruction.science.painting.contamination import donor_frequency, donor_probabilities
 from haplotype_reconstruction.science.painting.fidelity import fidelity_table, initial_log, track_states
 from haplotype_reconstruction.science.painting.read_chain import read_chain_kernel
 from haplotype_reconstruction.science.painting.read_factor import swap_classes
-from haplotype_reconstruction.science.painting.read_pairs import ORDERED_CODES, ordered_pair_terms
 from haplotype_reconstruction.science.painting.transitions import destination_law, track_transition
 from haplotype_reconstruction.science.phase.junctions import JunctionInputs, homologue_pinned
 from haplotype_reconstruction.science.phase.model import LabelModel
@@ -139,37 +138,6 @@ def test_b063_read_chain_all_zero_mass_produces_minus_inf_ll_and_no_nans():
             assert out[11][0, zero_bin] == -np.inf  # bin_log_likelihood
 
 
-# --------------------------------------------------------------------------- B-192: read_pairs q1 clamp + renorm
-def test_b192_ordered_pair_terms_clamps_q1_and_renormalizes_on_float32_overshoot():
-    """B-192: float32 rounding making q0 + q2 > 1 must clamp q1 = 0 and renormalize (q0, q2) instead of using a
-    negative q1 weight for heterozygote GL."""
-    active = np.array([[True, True]], dtype=np.bool_)
-    bypass = np.array([True], dtype=np.bool_)
-    operators = np.zeros((2, 1, 1, 1), dtype=np.float64)
-    laws = np.ones((2, 1, 1), dtype=np.float64)
-    likelihoods = np.ones((1, 2, 4, 1), dtype=np.float64)
-    # Site 0: q0 + q2 = 1.2 (> 1.0) with gl = (0.2, 0.8, 0.0).
-    # Unclamped: cohort = 0.6*0.2 + (-0.2)*0.8 + 0.6*0.0 = -0.04 < 0 (site wrongly dropped!).
-    # Clamped & renormalized: q = (0.5, 0.0, 0.5), cohort = 0.5*0.2 = 0.1 > 0.
-    # Site 1: well-conditioned q0=0.25, q2=0.25 -> q1=0.5, unchanged.
-    gl = np.array([[[0.2, 0.8, 0.0], [0.2, 0.5, 0.3]]], dtype=np.float64)
-    loo = np.array([[[0.6, 0.6], [0.25, 0.25]]], dtype=np.float32)
-    terms = np.zeros((1, 2, ORDERED_CODES, 1), dtype=np.float64)
-    edges = np.zeros((1, 2, 1, 1), dtype=np.float64)
-    initial = np.zeros((1, 1), dtype=np.float64)
-    site_laws = np.zeros((1, 2, 1), dtype=np.float64)
-
-    ordered_pair_terms(active, bypass, operators, laws, likelihoods, gl, loo, 0.01, 0.0, terms, edges, initial, site_laws)
-
-    assert np.all(np.isfinite(terms))
-    # Site 0, code 0 (hom REF 00): pair = g0 = 0.2, cohort = 0.5 * 0.2 = 0.1 -> ratio = (0.99 * 0.2 + 0.01 * 0.1) / 0.1
-    expected_s0_c0 = math.log((0.99 * 0.2 + 0.01 * 0.1) / 0.1)
-    assert_allclose(terms[0, 0, 0, 0], expected_s0_c0, rtol=1e-9, atol=1e-10)
-    # Site 1 (well-conditioned): cohort = 0.25*0.2 + 0.5*0.5 + 0.25*0.3 = 0.375
-    expected_s1_c0 = math.log((0.99 * 0.2 + 0.01 * 0.375) / 0.375)
-    assert_allclose(terms[0, 1, 0, 0], expected_s1_c0, rtol=1e-9, atol=1e-10)
-
-
 # --------------------------------------------------------------------------- B-193: calibration prediction floor
 def test_b193_calibration_scores_floor_zero_prediction_on_singleton_cells():
     """B-193: zero-GL singleton cells with prediction == 0 must floor before np.log instead of returning -inf."""
@@ -190,7 +158,6 @@ def test_b193_calibration_scores_floor_zero_prediction_on_singleton_cells():
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        pred_val, count = predictive_score(mass, probs, values, observed, eps, cohort)
         path_val = path_score(paths, probs, values, observed, eps, cohort)
         h_pred, h_path, h_count = hidden_scores(
             mass.reshape(1, 9, 1),
@@ -203,10 +170,10 @@ def test_b193_calibration_scores_floor_zero_prediction_on_singleton_cells():
             np.array([[0.0, 0.5 * 0.8 + 0.3 * 0.2]], dtype=np.float64),
         )
 
-    assert count == 2 and h_count == 2
-    assert math.isfinite(pred_val) and math.isfinite(path_val)
+    assert h_count == 2
+    assert math.isfinite(path_val)
     assert np.all(np.isfinite(h_pred)) and np.all(np.isfinite(h_path))
-    assert_allclose([pred_val, path_val, h_pred[0], h_path[0]], [expected_total] * 4, rtol=1e-9, atol=1e-10)
+    assert_allclose([path_val, h_pred[0], h_path[0]], [expected_total] * 3, rtol=1e-9, atol=1e-10)
 
 
 # --------------------------------------------------------------------------- B-195: donor_frequency fallback

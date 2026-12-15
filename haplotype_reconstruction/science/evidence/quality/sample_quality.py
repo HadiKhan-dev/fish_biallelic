@@ -90,7 +90,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 import numpy as np
-from numba import get_num_threads, prange, types
+from numba import get_num_threads, prange
 from scipy.optimize import brentq
 from scipy.stats import binom, chi2, ncx2
 
@@ -151,9 +151,6 @@ from .parameters import (
     SAMPLE_REDUCE_ENTRIES as _REDUCE_ENTRIES,
 )
 from .parameters import (
-    SAMPLE_SHARE_BISECTIONS as _SHARE_BISECTIONS,
-)
-from .parameters import (
     SAMPLE_SHARE_FLOOR as _SHARE_FLOOR,
 )
 from .parameters import (
@@ -196,27 +193,37 @@ def carrier_thresholds(max_depth: int, error_rate: float, level: float) -> np.nd
 
 
 def _region_bounds(passing_positions, regions):
-    """Positions cutting the passing sites into ``regions`` runs of about equal site counts; a cell's region is the
-    number of cuts at or below its position. Cuts that coincide, or fall at the first passing site, are dropped."""
+    """Positions cutting the passing sites into a palindromic balanced run of about ``regions`` regions; a cell's
+    region is the number of cuts at or below its position. Cuts that coincide, or fall at the first passing site,
+    are dropped. Palindromic region sizes preserve exact chromosome-mirror invariance."""
     n = len(passing_positions)
-    if n == 0 or regions <= 1:
+    if n <= 1 or regions <= 1:
         return np.zeros(0, np.int64)
-    indices = (np.arange(1, regions) * n) // regions
+    k = min(int(regions), n)
+    if (n % 2 == 1) and (k % 2 == 0):
+        k = k + 1 if k < n else k - 1
+    if k <= 1:
+        return np.zeros(0, np.int64)
+    base, extra = divmod(n, k)
+    sizes = [base] * k
+    if extra > 0:
+        if (k - extra) % 2 == 0:
+            start = (k - extra) // 2
+            for idx in range(start, start + extra):
+                sizes[idx] += 1
+        else:
+            center = k // 2
+            half = extra // 2
+            for idx in range(center - half, center):
+                sizes[idx] += 1
+            for idx in range(center + 1, center + 1 + half):
+                sizes[idx] += 1
+    indices = np.cumsum(sizes[:-1], dtype=np.int64)
     cuts = passing_positions[indices]
     return np.unique(cuts[cuts > passing_positions[0]]).astype(np.int64)
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.int64, 1, "C", readonly=True), types.int64[::1], types.int64[::1], types.int64[::1],
-            types.int64[::1], types.int64[::1], types.int64[::1], types.float64[::1], types.float64[::1],
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="i64[1]:ro, i64[1]*6, f64[1], f64[1]", cache=True, parallel=True, nogil=True)
 def _binned_sums(position, block_start, block_stop, block_first, block_end, lower, upper, weights, out):
     """out[c] = sum over bins b of weights[b] x (number of the other cells of c's sample at distance [lower[b],
     upper[b]) bp from c), for cells sorted by (sample, position). The read-sharing curve is constant on each bin, so
@@ -371,16 +378,18 @@ class _Collector:
         deepest = int(dep.max())
         if deepest >= len(self.table):
             self.table = carrier_thresholds(max(deepest, 2 * len(self.table)), self.error_rate, self.level)
-        # At equal read totals ALT is minor by convention (REF under convention reversal).
+        # At equal read totals neither allele is minor; exclude exact 50/50 ties from minor-allele direction so
+        # direct assess_counts calls stay strictly REF/ALT-swap symmetric even when reverse=False (A37-14).
         alt_total, ref_total = alt.sum(axis=1), (dep - alt).sum(axis=1)
-        minor_is_alt = (alt_total < ref_total) if self.reverse else (alt_total <= ref_total)
+        has_minor = alt_total != ref_total
+        minor_is_alt = alt_total < ref_total
         minor = np.where(minor_is_alt[:, None], alt, dep - alt)
         observed = dep > 0
         self.observed += observed.sum(axis=0)
         threshold = self.table[dep]
-        carrier = observed & (minor >= threshold)
+        carrier = observed & has_minor[:, None] & (minor >= threshold)
         carriers = carrier.sum(axis=1)
-        eligible = observed & (carriers[:, None] - carrier == 0)
+        eligible = observed & has_minor[:, None] & (carriers[:, None] - carrier == 0)
         site, sample = np.nonzero(eligible)
         d, k = dep[site, sample], minor[site, sample]
         self.eligible += np.bincount(sample, minlength=n)
@@ -424,8 +433,9 @@ class _Collector:
         equal = (alt_total == ref_total) & (alt_total > 0)
         alt_carriers = (observed & (alt >= threshold)).sum(axis=1)
         ref_carriers = (observed & (dep - alt >= threshold)).sum(axis=1)
-        self.contributing += int((has_cells | (equal & ((alt_carriers <= 2) | (ref_carriers <= 2)))).sum())
-        self.tied += int(equal.sum())
+        contributing_tie = equal & (has_cells | (alt_carriers <= 2) | (ref_carriers <= 2))
+        self.contributing += int((has_cells | contributing_tie).sum())
+        self.tied += int(contributing_tie.sum())
         site_n, sample_n = np.nonzero(carrier[near])
         site_n = near[site_n]
         partner = np.full(len(site_n), -1, np.int64)
@@ -499,34 +509,13 @@ class _Collector:
 # ---------------------------------------------------------------------------------------------
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64*3", cache=True, nogil=True)
 def _log_binomial(k, d, p):
     """log of p^k (1 - p)^(d - k) (the binomial coefficient is common to every component)."""
     return k * math.log(p) + (d - k) * math.log1p(-p)
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64*4", cache=True, nogil=True)
 def _log_beta_binomial(k, d, h, rho):
     """Beta-binomial (mean h, latent dispersion rho) without the binomial coefficient; rho = 0 is Bin(d, h)."""
     if rho == 0.0:
@@ -543,58 +532,14 @@ def _log_beta_binomial(k, d, h, rho):
     )
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64, f64", cache=True, nogil=True)
 def _log_artefact(k, d):
     """A local artefact's minor fraction, uniform on [0, 1], without the binomial coefficient: B(k + 1, d - k + 1)
     (with it, k is uniform on 0..d)."""
     return math.lgamma(k + 1.0) + math.lgamma(d - k + 1.0) - math.lgamma(d + 2.0)
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.int64,
-            types.literal(False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.int64,
-            types.literal(True),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.int64,
-            types.bool,
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[1], f64[1], i64[1], i64, i64, lit(False)|lit(True)|b, f64[1]", cache=True, nogil=True)
 def _objective(F, FA, n, cls, Q, contamination, with_c, y):
     value = 0.0
     for b in range(len(n)):
@@ -610,21 +555,9 @@ def _objective(F, FA, n, cls, Q, contamination, with_c, y):
     return value
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _cholesky_solve(A, b, out):
-    """Solve A out = b for a symmetric positive definite A (Cholesky); False when A is not numerically definite."""
-    size = len(b)
-    factor = np.zeros((size, size))
+@kernel(overloads="f64[2], i64, f64[1], f64[1], b, f64[2], f64[1], f64[1]", cache=True, nogil=True)
+def _cholesky_factor_solve2(A, size, rhs1, rhs2, solve2, factor, out1, out2):
+    """Factor the leading size x size SPD block of A once (Cholesky) and solve for out1 (and out2 if solve2)."""
     for i in range(size):
         for j in range(i + 1):
             total = A[i, j]
@@ -637,110 +570,62 @@ def _cholesky_solve(A, b, out):
             else:
                 factor[i, j] = total / factor[j, j]
     for i in range(size):
-        total = b[i]
+        total = rhs1[i]
         for q in range(i):
-            total -= factor[i, q] * out[q]
-        out[i] = total / factor[i, i]
+            total -= factor[i, q] * out1[q]
+        out1[i] = total / factor[i, i]
     for i in range(size - 1, -1, -1):
-        total = out[i]
+        total = out1[i]
         for q in range(i + 1, size):
-            total -= factor[q, i] * out[q]
-        out[i] = total / factor[i, i]
+            total -= factor[q, i] * out1[q]
+        out1[i] = total / factor[i, i]
+    if solve2:
+        for i in range(size):
+            total = rhs2[i]
+            for q in range(i):
+                total -= factor[i, q] * out2[q]
+            out2[i] = total / factor[i, i]
+        for i in range(size - 1, -1, -1):
+            total = out2[i]
+            for q in range(i + 1, size):
+                total -= factor[q, i] * out2[q]
+            out2[i] = total / factor[i, i]
     return True
 
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.literal(False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.literal(300),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.literal(False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.literal(4),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.literal(True),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.literal(300),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.literal(True),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.literal(4),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.bool,
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.literal(4),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.bool,
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.int64,
-        ),
+        "f64[2], f64[1], f64[1], i64[1], i64, lit(False)|lit(True)|b, f64[1], lit(4)",
+        "f64[2], f64[1], f64[1], i64[1], i64, b, f64[1], i64",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _weights(F, FA, n, cls, classes, with_c, y, iterations):
     """Maximise sum_b n_b log(sum_p y[cls_b Q + p] F[p, b] + y[classes Q] FA_b) over the mixture weights: y >= 0,
     and in every class the Q component weights plus the contamination share (common to all classes) sum to 1.
     y holds a feasible start and returns the improved weights; at most ``iterations`` Newton iterations.
 
-    Projected, damped Newton on the concave objective. Each iteration eliminates every class's sum constraint
-    through its largest weight (the pivot, at least (1 - c) / Q of the class: far from its bound unless the
-    contamination share c nears one, where steps moving weight between c and the class weights are rejected and the
-    search stays at the all-foreign vertex; _profiles therefore also fits each fraction from the null's weights); an active set
-    holds at 0 the other weights whose gradient points outward; the free block solves (-H + lambda I) s = g by
-    Cholesky, lambda (Levenberg-Marquardt, relative to the largest curvature) shrinking after an accepted step and
-    growing after a rejected one, so collinear components (neighbouring rates at low depth) cannot stall the search.
-    A step that would make a pivot negative is rejected. Stops when an accepted step gains less than 1e-12
-    (relative) or the damping exceeds 1e12. Every accepted step increases the objective."""
+    Projected, damped Newton on the concave objective using the exact block-diagonal arrowhead structure of the
+    Hessian (J independent P x P blocks coupled only through the single contamination scalar c via 1D Schur
+    complement), reducing the Cholesky solve from O((J P)^3) to O(J P^3)."""
     Q = F.shape[0]
     P = Q - 1
     contamination = classes * Q
-    size = classes * P + (1 if with_c else 0)
-    c_index = classes * P
     pivot = np.empty(classes, np.int64)
-    gradient = np.zeros(size)
-    hessian = np.zeros((size, size))
+    g_blk = np.zeros((classes, P))
+    h_blk = np.zeros((classes, P, P))
+    h_c = np.zeros((classes, P))
     direction = np.empty(P + 1)
     trial = np.empty(len(y))
-    index = np.empty(size, np.int64)
     density = np.empty(len(n))
+    free_idx = np.empty((classes, P), np.int64)
+    free_cnt = np.empty(classes, np.int64)
+    A = np.empty((P, P))
+    factor = np.empty((P, P))
+    rhs = np.empty(P)
+    rhs_c = np.empty(P)
+    sol_g = np.empty((classes, P))
+    sol_c = np.empty((classes, P))
     value = _objective(F, FA, n, cls, Q, contamination, with_c, y)
     damping = WEIGHT_DAMPING_FLOOR
     for _ in range(iterations):
@@ -750,16 +635,11 @@ def _weights(F, FA, n, cls, classes, with_c, y, iterations):
                 if y[j * Q + p] > y[j * Q + best]:
                     best = p
             pivot[j] = best
-        gradient[:] = 0.0
-        hessian[:, :] = 0.0
-        # The mixture density of every weighted bin, and the unit the sums below are formed in. A bin that no weighted
-        # component explains has a density far below the others (the components are scaled per bin, so a class whose
-        # weights sit on low error rates gives a clear heterozygote 1e-160 and less); its curvature weight n / m^2 then
-        # leaves the float range (m * m underflowed to 0 and the division raised: TroMau chr7, item RS). The Newton
-        # system is homogeneous in the densities: with m' = m / scale, g' = scale g and H' = scale^2 H, so the step of
-        # the damped system (-H + damping x largest curvature) s = g is scale times the step of the primed one. scale
-        # is the smallest density when its square would fall below POSITIVE_WEIGHT_FLOOR and 1 otherwise (then the
-        # arithmetic is the unscaled one, bit for bit).
+        g_blk[:, :] = 0.0
+        h_blk[:, :, :] = 0.0
+        h_c[:, :] = 0.0
+        g_c = 0.0
+        h_cc = 0.0
         smallest = np.inf
         for b in range(len(n)):
             if n[b] == 0.0:
@@ -778,7 +658,6 @@ def _weights(F, FA, n, cls, classes, with_c, y, iterations):
             if n[b] == 0.0:
                 continue
             j = cls[b]
-            base = j * Q
             m = density[b] / scale
             weight = n[b] / (m * m)
             f0 = F[pivot[j], b]
@@ -787,63 +666,79 @@ def _weights(F, FA, n, cls, classes, with_c, y, iterations):
                 direction[p] = F[q, b] - f0
             if with_c:
                 direction[P] = FA[b] - f0
-            row = j * P
+            nb_over_m = n[b] / m
             for p in range(P):
-                gradient[row + p] += n[b] * direction[p] / m
+                dp = direction[p]
+                g_blk[j, p] += nb_over_m * dp
+                wdp = weight * dp
                 for u in range(p + 1):
-                    hessian[row + p, row + u] -= weight * direction[p] * direction[u]
+                    h_blk[j, p, u] += wdp * direction[u]
                 if with_c:
-                    hessian[row + p, c_index] -= weight * direction[p] * direction[P]
+                    h_c[j, p] += wdp * direction[P]
             if with_c:
-                gradient[c_index] += n[b] * direction[P] / m
-                hessian[c_index, c_index] -= weight * direction[P] * direction[P]
-        for j in range(classes):
-            for p in range(P):
-                for u in range(p):
-                    hessian[j * P + u, j * P + p] = hessian[j * P + p, j * P + u]
-                if with_c:
-                    hessian[c_index, j * P + p] = hessian[j * P + p, c_index]
-        free = 0
-        for i in range(size):
-            if i == c_index and with_c:
-                current = y[contamination]
-            else:
-                j = i // P
-                p = i % P
-                current = y[j * Q + (p if p < pivot[j] else p + 1)]
-            if not (current <= 0.0 and gradient[i] <= 0.0):
-                index[free] = i
-                free += 1
-        if free == 0:
-            break
-        A = np.empty((free, free))
-        rhs = np.empty(free)
-        solved = np.empty(free)
+                g_c += nb_over_m * direction[P]
+                h_cc += weight * direction[P] * direction[P]
+        total_free = 0
         largest = 0.0
-        for i in range(free):
-            rhs[i] = gradient[index[i]]
-            for k in range(free):
-                A[i, k] = -hessian[index[i], index[k]]
-            largest = max(largest, A[i, i])
-        if not largest > 0.0:
+        for j in range(classes):
+            cnt = 0
+            for p in range(P):
+                q = p if p < pivot[j] else p + 1
+                if not (y[j * Q + q] <= 0.0 and g_blk[j, p] <= 0.0):
+                    free_idx[j, cnt] = p
+                    cnt += 1
+                    if h_blk[j, p, p] > largest:
+                        largest = h_blk[j, p, p]
+            free_cnt[j] = cnt
+            total_free += cnt
+        c_free = with_c and not (y[contamination] <= 0.0 and g_c <= 0.0)
+        if c_free:
+            total_free += 1
+            if h_cc > largest:
+                largest = h_cc
+        if total_free == 0 or not largest > 0.0:
             break
         accepted = False
         new_value = value
         while damping <= WEIGHT_DAMPING_CEILING:
-            for i in range(free):
-                A[i, i] = -hessian[index[i], index[i]] + damping * largest
-            if _cholesky_solve(A, rhs, solved):
+            ok = True
+            schur = (h_cc + damping * largest) if c_free else 1.0
+            schur_rhs = g_c if c_free else 0.0
+            for j in range(classes):
+                cnt = free_cnt[j]
+                if cnt == 0:
+                    continue
+                for a in range(cnt):
+                    pa = free_idx[j, a]
+                    rhs[a] = g_blk[j, pa]
+                    if c_free:
+                        rhs_c[a] = h_c[j, pa]
+                    for b_i in range(a):
+                        pb_i = free_idx[j, b_i]
+                        v = h_blk[j, pa, pb_i] if pa >= pb_i else h_blk[j, pb_i, pa]
+                        A[a, b_i] = v
+                        A[b_i, a] = v
+                    A[a, a] = h_blk[j, pa, pa] + damping * largest
+                if not _cholesky_factor_solve2(A, cnt, rhs, rhs_c, c_free, factor, sol_g[j], sol_c[j]):
+                    ok = False
+                    break
+                if c_free:
+                    for a in range(cnt):
+                        schur -= rhs_c[a] * sol_c[j, a]
+                        schur_rhs -= rhs_c[a] * sol_g[j, a]
+            if ok and (not c_free or schur > 0.0):
+                dc = (schur_rhs / schur) if c_free else 0.0
                 for i in range(len(y)):
                     trial[i] = y[i]
-                for i in range(free):
-                    t = index[i]
-                    if with_c and t == c_index:
-                        trial[contamination] = max(y[contamination] + scale * solved[i], 0.0)
-                    else:
-                        j = t // P
-                        p = t % P
+                if c_free:
+                    trial[contamination] = max(y[contamination] + scale * dc, 0.0)
+                for j in range(classes):
+                    cnt = free_cnt[j]
+                    for a in range(cnt):
+                        p = free_idx[j, a]
                         q = j * Q + (p if p < pivot[j] else p + 1)
-                        trial[q] = max(y[q] + scale * solved[i], 0.0)
+                        step_q = sol_g[j, a] - (sol_c[j, a] * dc if c_free else 0.0)
+                        trial[q] = max(y[q] + scale * step_q, 0.0)
                 feasible = True
                 share = trial[contamination] if with_c else 0.0
                 for j in range(classes):
@@ -872,18 +767,7 @@ def _weights(F, FA, n, cls, classes, with_c, y, iterations):
     return value
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.int64,
-            types.int64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], i64, i64, f64", cache=True, nogil=True)
 def _feasible(y, classes, Q, share):
     """Scale each class's component weights so that they and the contamination share sum to 1."""
     for j in range(classes):
@@ -900,94 +784,61 @@ def _feasible(y, classes, Q, share):
                 y[j * Q + p] = fill
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.int64,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64[1], i64[1], f64[1], i64, i64", cache=True, nogil=True)
 def _region_share(x, A, pb, pw, start, stop):
     """The artefact share pi in [0, 1) maximising sum_e w_e log((1 - pi) x_b + pi A_b) over a region's cells (concave
-    in pi): 0 when the slope at 0 is not positive, else bisection of log pi on the sign of the derivative."""
-    slope = 0.0
+    in pi): 0 when the slope at 0 is not positive, else safeguarded 1D Newton on the monotone derivative."""
+    slope0 = 0.0
     for e in range(start, stop):
         b = pb[e]
-        slope += pw[e] * (A[b] - x[b]) / x[b]
-    if slope <= 0.0:
+        slope0 += pw[e] * (A[b] - x[b]) / x[b]
+    if slope0 <= 0.0:
         return 0.0
-    low, high = math.log(_SHARE_FLOOR), math.log(1.0 - REGION_SHARE_CEILING_GAP)
-    for _ in range(_SHARE_BISECTIONS):
-        middle = 0.5 * (low + high)
-        pi = math.exp(middle)
-        slope = 0.0
+    lo = _SHARE_FLOOR
+    hi = 1.0 - REGION_SHARE_CEILING_GAP
+    slope_hi = 0.0
+    for e in range(start, stop):
+        b = pb[e]
+        diff = A[b] - x[b]
+        slope_hi += pw[e] * diff / ((1.0 - hi) * x[b] + hi * A[b])
+    if slope_hi >= 0.0:
+        return hi
+    slope_lo = 0.0
+    for e in range(start, stop):
+        b = pb[e]
+        diff = A[b] - x[b]
+        slope_lo += pw[e] * diff / ((1.0 - lo) * x[b] + lo * A[b])
+    if slope_lo <= 0.0:
+        return lo
+    pi = 0.05 if 0.05 < hi else 0.5 * (lo + hi)
+    for _ in range(32):
+        g = 0.0
+        h = 0.0
         for e in range(start, stop):
             b = pb[e]
-            slope += pw[e] * (A[b] - x[b]) / ((1.0 - pi) * x[b] + pi * A[b])
-        if slope > 0.0:
-            low = middle
+            diff = A[b] - x[b]
+            denom = (1.0 - pi) * x[b] + pi * A[b]
+            r = diff / denom
+            g += pw[e] * r
+            h += pw[e] * r * r
+        if g > 0.0:
+            lo = pi
         else:
-            high = middle
-    return math.exp(0.5 * (low + high))
+            hi = pi
+        if hi - lo <= 1e-14 * max(_SHARE_FLOOR, pi):
+            return 0.5 * (lo + hi)
+        cand = (pi + g / h) if h > 0.0 else 0.5 * (lo + hi)
+        if not (lo < cand < hi):
+            cand = math.sqrt(lo * hi) if hi > 10.0 * lo else 0.5 * (lo + hi)
+        if abs(cand - pi) <= 1e-14 * max(_SHARE_FLOOR, pi):
+            return cand
+        pi = cand
+    return 0.5 * (lo + hi)
 
 
 @kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.literal(False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.literal(True),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.int64,
-            types.bool,
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
+    overloads="f64[2], f64[1], f64[1], i64[1], i64, lit(False)|lit(True)|b, f64[1], i64[1], i64[1], f64[1]*4",
+    cache=True, nogil=True,
 )
 def _artefact_em(F, FA, A, cls, classes, with_c, y, region_start, pb, pw, nbar, x, share):
     """Maximise sum_R max_{pi_R} sum_{b in R} w_b log((1 - pi_R) x_b + pi_R A_b) over the mixture weights y (and c
@@ -1029,32 +880,10 @@ def _artefact_em(F, FA, A, cls, classes, with_c, y, region_start, pb, pw, nbar, 
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 2, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
+        "i64[1], i64[1], f64[1], f64[1], i64[1], i64[1], i64[2], i64[1], i64[1],"
+        " f64[1], f64[1], f64[2], f64[1], f64[1], f64[2]*3, f64[1], f64[1], f64[2]"
     ),
-    cache=True,
-    nogil=True,
-    parallel=True,
+    cache=True, nogil=True, parallel=True,
 )
 def _profiles(
     bin_start,
@@ -1220,11 +1049,7 @@ def _power_noncentrality(threshold):
     return brentq(lambda nc: ncx2.sf(threshold, 1, nc) - SAMPLE_DETECTION_POWER, 0.0, upper)
 
 
-@kernel(
-    overloads=((types.float64, types.float64),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64, f64", cache=True, nogil=True)
 def _relative_entropy_term(alternative, log_null):
     """One nonnegative term of KL, including the linear terms that cancel over the support."""
     null = math.exp(log_null)
@@ -1233,11 +1058,7 @@ def _relative_entropy_term(alternative, log_null):
     return alternative * (math.log(alternative) - log_null) - alternative + null
 
 
-@kernel(
-    overloads=((types.float64[:, ::1], types.float64, types.float64, types.float64),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64*3", cache=True, nogil=True)
 def _asimov_bound(law, share, lower, upper):
     """Exact weighted 2 KL at a point, or an upper bound over an amplitude interval.
 
@@ -1261,11 +1082,7 @@ def _asimov_bound(law, share, lower, upper):
     return 2.0 * total
 
 
-@kernel(
-    overloads=((types.float64[:, ::1], types.float64, types.float64, types.float64, types.float64),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64*4", cache=True, nogil=True)
 def _detection_amplitude(law, share, minimum, ceiling, target):
     """Find the first crossing by left-first bisection, pruning intervals with proven sub-target bounds."""
     if _asimov_bound(law, share, minimum, minimum) >= target:
@@ -1295,14 +1112,8 @@ def _detection_amplitude(law, share, minimum, ceiling, target):
 
 
 @kernel(
-    overloads=((
-        types.int64[::1], types.int64[::1], types.float64[::1], types.int64[::1], types.int64[:, ::1],
-        types.int64[::1], types.int64[::1], types.float64[::1], types.float64[::1], types.float64[:, ::1],
-        types.float64[:, ::1], types.float64[:, ::1], types.float64, types.float64, types.float64, types.float64,
-    ),),
-    cache=True,
-    nogil=True,
-    parallel=True,
+    overloads="i64[1], i64[1], f64[1], i64[1], i64[2], i64[1], i64[1], f64[1], f64[1], f64[2]*3, f64*4",
+    cache=True, nogil=True, parallel=True,
 )
 def _detection_limits(
     offsets, orientation, depth, labels, region_start, pair_offsets, pair_bin, pair_weight,
@@ -1570,7 +1381,7 @@ def assess_counts(
         for start in range(0, len(selected), chunk_sites):
             columns = selected[start : start + chunk_sites]
             alt = np.asarray(counts[:, columns, 1].T, np.int64)
-            dep = np.asarray(counts[:, columns, :].sum(axis=2, dtype=np.int32).T, np.int64)
+            dep = np.asarray(counts[:, columns, :].sum(axis=2, dtype=np.int64).T, np.int64)
             yield alt, dep, passing_positions[start : start + chunk_sites]
 
     return _assess(
@@ -1693,7 +1504,7 @@ def _assess(
                 balance_fit[s] = float(het_mass @ balances[:, 0] / het_mass.sum())
                 dispersion[s] = float(het_mass @ balances[:, 1] / het_mass.sum())
             profile = np.maximum(alternative[s], null[s])
-            best = ties.conv_argmax(profile, reverse=False)
+            best = ties.conv_argmax(profile, reverse=reverse)
             lrt[s] = 2.0 * (profile[best] - null[s])
             share[s] = alternative_share[s, best] if profile[best] > null[s] else 0.0
             # A zero-weight component has no identifiable amplitude. A flat
@@ -1727,9 +1538,9 @@ def _assess(
         c_pop=population_share,
         observed_cells=collector.observed,
         eligible_cells=collector.eligible,
-        eligible_windows=np.bincount(sample, weights=weight, minlength=n_samples),
+        eligible_windows=np.asarray(np.bincount(sample, weights=weight, minlength=n_samples), dtype=np.float64),
         minor_cells=collector.minor_cells,
-        near_private_cells=np.bincount(cells[4], minlength=n_samples),
+        near_private_cells=np.asarray(np.bincount(cells[4], minlength=n_samples), dtype=np.int64),
         significance_threshold=threshold,
         minimum_fraction=minimum,
         fraction_ceiling=ceiling,

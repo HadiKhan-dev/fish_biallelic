@@ -42,6 +42,7 @@ from haplotype_reconstruction.science.phase.site_error import (
     _score,
     adjust_likelihoods,
     fit_site_error,
+    jeffreys_log_bf,
 )
 from haplotype_reconstruction.science.shared.observation import count_log_likelihoods, hom_log_likelihood, misread_matrix
 from tests.methods.phase import _fp_builders as fb
@@ -180,8 +181,8 @@ def test_skipped_empty_component_retains_fallback_bin_geometry_and_chain_alignme
 
 
 # ---------------------------------------------------------------------------- Part B: site-specific wrong-allele reads
-def _minimal_painting_for_site_error(sample_ids, positions, panel_released, labels, *, eps=0.005, label_error=None, allele_misread=0.0):
-    """Construct a genuine Painting record with one component for site_error tests."""
+def _minimal_painting_for_site_error(sample_ids, positions, panel_released, labels, *, eps=0.005, allele_misread=0.0):
+    """Construct a genuine Painting record with one component (schema 3+ pair_states/pair_masses) for site_error tests."""
     N, _, B = labels.shape
     K, L = panel_released.shape
     S = K + 1
@@ -195,6 +196,8 @@ def _minimal_painting_for_site_error(sample_ids, positions, panel_released, labe
         support=np.ones((K, L), dtype=np.float64), atomic_offsets=np.array([0], dtype=np.int64),
         atomic_site_starts=np.array([0], dtype=np.int64), rows=np.arange(K, dtype=np.int32)[:, None],
     )
+    pair_states = np.ascontiguousarray(labels.transpose(0, 2, 1)[:, :, None, :], dtype=np.uint8)
+    pair_masses = np.ones((N, B, 1), dtype=np.float32)
     comp = ComponentPainting(
         panel=panel,
         states=PaintingStates(np.arange(L, dtype=np.int64), positions, panel_released, tuple((r,) for r in range(K)), np.full(L, 0.5)),
@@ -209,15 +212,16 @@ def _minimal_painting_for_site_error(sample_ids, positions, panel_released, labe
         member_ids=np.ones((N, 2, B), dtype=np.int32),
         member_sets=((), (0,)),
         switch_counts=np.zeros(N, dtype=np.int64),
-        label_error=label_error,
+        pair_states=pair_states,
+        pair_masses=pair_masses,
     )
     lc = LabelContinuity(False, "no_move", 0, K, None, None, None, 0, (), None)
     return Painting("chrT", tuple(sample_ids), (comp,), (lc,), PaintingParameters(), eps, 1.0, 1.0, allele_misread=allele_misread)
 
 
-def test_site_error_score_and_fit_match_reference_and_bic_gate():
+def test_site_error_score_and_fit_match_reference_and_jeffreys_gate():
     """Verify _score against independent NumPy formula, exclusion of heterozygotes/zero-depth/ineligible libraries,
-    and BIC acceptance/rejection on clean vs recurrent wrong-allele sites."""
+    and parameter-free 1D Jeffreys log-BF acceptance/rejection on clean vs recurrent wrong-allele sites."""
     N, L = 12, 10
     sample_ids = tuple(f"s{i}" for i in range(N))
     positions = (np.arange(L, dtype=np.int64) + 1) * 100
@@ -227,18 +231,15 @@ def test_site_error_score_and_fit_match_reference_and_bic_gate():
     labels = np.zeros((N, 2, 1), dtype=np.int32)
     labels[8, :, 0] = [0, 1]
     labels[9:, :, 0] = [1, 1]
-    label_error = np.full((N, 1, 3), 0.02, dtype=np.float32)
-    label_error[0, 0, 0] = np.nan  # NaN pair error falls back to 0
 
-    painting = _minimal_painting_for_site_error(sample_ids, positions, panel, labels, eps=0.005, label_error=label_error)
+    painting = _minimal_painting_for_site_error(sample_ids, positions, panel, labels, eps=0.005)
     weights, redraw = _project(painting, positions)
-    # Exact: the released labels are point masses on the painted dosage (0/1 by construction).
+    # Exact: the top pairs are point masses on the painted dosage (0/1 by construction).
     assert np.all(weights[:8] == [1.0, 0.0, 0.0])
     assert np.all(weights[8] == [0.0, 1.0, 0.0])
     assert np.all(weights[9:] == [0.0, 0.0, 1.0])
-    # Tolerance: float32 label_error cast to float64 matches 1 - (1 - eps)(1 - u) to float32 precision.
-    np.testing.assert_allclose(redraw[0], 0.005, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(redraw[1], 1.0 - (1.0 - 0.005) * (1.0 - float(np.float32(0.02))), rtol=1e-9, atol=1e-10)
+    # Exact: _project returns scalar robustness_epsilon directly without allocating [N, L] pair_error (A29-S01).
+    assert redraw == 0.005
 
     cohort = np.full((N, L, 2), 0.25, dtype=np.float64)
     eligible = np.ones(N, dtype=bool)
@@ -246,13 +247,14 @@ def test_site_error_score_and_fit_match_reference_and_bic_gate():
     read_model = fixed_model(0.002, N)
     params = PhaseParameters()
 
-    # Clean counts: no wrong-allele excess -> BIC must reject slab (prevalence == 0).
+    # Clean counts: no wrong-allele excess -> Jeffreys marginal log-BF must reject slab (prevalence == 0, gain <= 0).
     clean_counts = np.zeros((N, L, 2), dtype=np.int32)
     clean_counts[:8, :, 0] = 30
     clean_counts[8, :, :] = 15
     clean_counts[9:, :, 1] = 30
     clean_fit = fit_site_error(painting, positions, clean_counts, cohort, eligible, read_model, params, map)
     assert clean_fit.prevalence == 0.0
+    assert clean_fit.gain <= 0.0
     assert np.all(clean_fit.direction == -1)
     np.testing.assert_array_equal(clean_fit.rate, 0.0)
 
@@ -272,7 +274,7 @@ def test_site_error_score_and_fit_match_reference_and_bic_gate():
 
     fit = fit_site_error(painting, positions, counts, cohort, eligible, read_model, params, map)
     assert fit.prevalence > 0.0
-    assert fit.gain > params.site_error_bic_penalty * math.log(L)
+    assert fit.gain > 0.0
     assert fit.direction[2] == 0  # HOM_REF excess
     assert fit.direction[5] == 2  # HOM_ALT excess
     assert fit.direction[0] == -1  # ineligible + het samples did not affect site 0
@@ -462,3 +464,122 @@ def test_site_error_is_the_marginal_likelihood_ratio_over_the_label_posterior():
                           weights, redraw, cohort, np.ones(N, bool), rates)
     assert weighted > 3.0
     assert 0.0 < single[0, 0, 1] < 0.5
+
+
+def test_site_error_jeffreys_log_bf_matches_scipy_quad_across_extremes():
+    """Verify exact 1D Jeffreys marginal log Bayes factor quadrature against scipy.integrate.quad across
+    L in {0, 1, 10, 1500, 300000} and pi_hat in {0, 1e-5, 1e-3, 0.01, 0.2, 0.99, 0.9999, 1.0}, plus extreme scales."""
+    import warnings
+
+    from scipy import integrate
+
+    half_pi = 0.5 * math.pi
+
+    def quad_reference(lb: np.ndarray) -> float:
+        if lb.size == 0 or np.all(lb == 0.0):
+            return 0.0
+        vals, cnts = np.unique(lb, return_counts=True)
+
+        def ell(th: float) -> float:
+            if th > 0.25 * math.pi:
+                phi = half_pi - th
+                s, c = math.cos(phi), math.sin(phi)
+            else:
+                s, c = math.sin(th), math.cos(th)
+            p, q = s * s, c * c
+            acc = 0.0
+            for v, cnt in zip(vals, cnts, strict=True):
+                if v == 0.0:
+                    continue
+                if v < 0.0:
+                    if p < 0.5:
+                        t = math.log1p(p * math.expm1(v))
+                    elif v > -700.0:
+                        t = math.log(q + p * math.exp(v))
+                    else:
+                        lp = math.log(p) if p > 0.0 else -np.inf
+                        lq = math.log(q) if q > 0.0 else -np.inf
+                        t = float(np.logaddexp(lq, lp + v))
+                elif q < 0.5:
+                    t = v + math.log1p(q * math.expm1(-v))
+                elif v < 700.0:
+                    t = v + math.log(p + q * math.exp(-v))
+                else:
+                    lp = math.log(p) if p > 0.0 else -np.inf
+                    lq = math.log(q) if q > 0.0 else -np.inf
+                    t = float(np.logaddexp(lq, lp + v))
+                acc += float(cnt) * t
+            return acc
+
+        # Locate mode on a fine grid + brent for quad breakpoints (never sharing solver code).
+        from scipy.optimize import minimize_scalar
+
+        grid = np.concatenate(([0.0], np.geomspace(1e-6, half_pi - 1e-6, 400), [half_pi]))
+        best_i = int(np.argmax([ell(float(t)) for t in grid]))
+        lo_g = float(grid[max(0, best_i - 1)])
+        hi_g = float(grid[min(len(grid) - 1, best_i + 1)])
+        res = minimize_scalar(lambda t: -ell(t), bounds=(lo_g, hi_g), method="bounded", options={"xatol": 1e-14})
+        th_hat = float(res.x)
+        l_hat = max(ell(0.0), ell(half_pi), ell(th_hat))
+        bends = [math.atan(math.exp(-0.5 * float(v))) for v in vals if 2.0 < v < 60.0]
+        bends += [half_pi - math.atan(math.exp(0.5 * float(v))) for v in vals if -60.0 < v < -2.0]
+        pts = sorted(
+            {
+                0.0,
+                half_pi,
+                th_hat,
+                *[b for b in bends if 0.0 < b < half_pi],
+                *[
+                    max(0.0, min(half_pi, th_hat + d))
+                    for d in (-1e-1, -1e-2, -1e-3, -1e-4, 1e-4, 1e-3, 1e-2, 1e-1)
+                ],
+            }
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", integrate.IntegrationWarning)
+            integral = sum(
+                integrate.quad(lambda t: math.exp(ell(t) - l_hat), a, b, epsabs=0.0, epsrel=1e-13, limit=200)[0]
+                for a, b in zip(pts[:-1], pts[1:], strict=True)
+                if b > a
+            )
+        return l_hat + math.log(integral * (2.0 / math.pi))
+
+    # Empty & all-zero vectors must return exact 0.0.
+    assert jeffreys_log_bf(np.empty(0, dtype=np.float64)) == 0.0
+    assert jeffreys_log_bf(np.zeros(25, dtype=np.float64)) == 0.0
+
+    cases: list[tuple[str, np.ndarray]] = []
+    for L in (1, 10, 1500, 300_000):
+        for pi_target in (0.0, 1e-5, 1e-3, 0.01, 0.2, 0.99, 0.9999, 1.0):
+            k = int(round(L * pi_target))
+            if 0.0 < pi_target < 1.0 and k == 0 and L >= 10:
+                if L * pi_target >= 0.5:
+                    k = 1
+                else:
+                    continue
+            lb = np.full(L, -2.5, dtype=np.float64)
+            if k > 0:
+                lb[:k] = 25.0
+            cases.append((f"L={L},pi={pi_target},k={k}", lb))
+
+    # Extreme magnitudes, knife-edge boundary, and two-scale peak cases.
+    cases.extend(
+        [
+            ("L=1,b=+1000", np.array([1000.0])),
+            ("L=1,b=-1000", np.array([-1000.0])),
+            ("L=2,b=[1000,-1000]", np.array([1000.0, -1000.0])),
+            ("L=300k,1_site_b=15", np.concatenate(([15.0], np.full(299_999, -50.0)))),
+            ("L=300k,1_site_b=12.6_knife", np.concatenate(([12.6], np.full(299_999, -10.0)))),
+            ("L=300k,two_scale", np.concatenate(([1000.0, 15.0], np.full(299_998, -50.0)))),
+        ]
+    )
+
+    for label, lb in cases:
+        # Also verify read-only input buffer support.
+        ro = lb.view()
+        ro.flags.writeable = False
+        got = jeffreys_log_bf(ro)
+        ref = quad_reference(lb)
+        # Tolerance: Gauss-Legendre quadrature vs scipy.integrate.quad (epsrel=1e-13); well below meaningful nats.
+        np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12, err_msg=label)
+

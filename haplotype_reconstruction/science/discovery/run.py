@@ -113,6 +113,17 @@ def block_intervals(evidence: BlockEvidence, genetic_map) -> np.ndarray:
     return np.ascontiguousarray(np.diff(genetic_map.cumulative_morgans(sites)), dtype=np.float64)
 
 
+def _sanitise_observed(likelihoods: np.ndarray, observed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Treat observed cells with zero-sum, negative, or non-finite GLs as unobserved (A39-06)."""
+    obs = np.ascontiguousarray(observed, dtype=np.bool_)
+    gl = np.array(likelihoods, dtype=np.float64, order="C", copy=True)
+    valid = np.isfinite(gl).all(axis=2) & (gl.min(axis=2) >= 0.0) & (gl.sum(axis=2) > 0.0)
+    if (obs & ~valid).any():
+        obs = np.ascontiguousarray(obs & valid, dtype=np.bool_)
+    gl[~obs] = 1.0 / 3.0
+    return gl, obs
+
+
 def search_block(
     likelihoods: np.ndarray,
     observed: np.ndarray,
@@ -140,9 +151,7 @@ def search_block(
     ``intervals``: float64[L - 1] Morgans between adjacent sites, the panel score's copying model (block_intervals;
     None: evenly spaced at the bin gap).
     """
-    observed = np.ascontiguousarray(observed, dtype=np.bool_)
-    likelihood = np.array(likelihoods, dtype=np.float64, order="C", copy=True)
-    likelihood[~observed] = 1.0 / 3.0
+    likelihood, observed = _sanitise_observed(likelihoods, observed)
     order = None
     if sample_ids is not None:
         if len(sample_ids) != likelihood.shape[0]:
@@ -217,6 +226,9 @@ def discover_block(
     if not observed_kept.any():
         return None
     likelihoods_kept = gather_likelihoods(evidence.likelihoods, kept_idx)
+    likelihoods_kept, observed_kept = _sanitise_observed(likelihoods_kept, observed_kept)
+    if not observed_kept.any():
+        return None
     cohort_kept = None if evidence.cohort is None else np.ascontiguousarray(evidence.cohort[:, kept_idx], dtype=np.float64)
     if outlier_rate > 0.0 or allele_misread > 0.0:
         if cohort_kept is None:

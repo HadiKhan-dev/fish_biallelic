@@ -98,7 +98,7 @@ def _expand_pedigree_like(max_cores: int) -> Expansion:
     """Mirror ``stages/pedigree/tasks.py``: ``owner=None`` parent expanding into ``scale[None]`` +
     contig-affinity ``prepare`` children + ``gather[None]``."""
     scale = Task(
-        TaskKey("pedigree", "map_scale"),
+        TaskKey("pedigree", "precheck"),
         echo,
         args=("scale-ok",),
         resources=ResourceRequest(1, max_cores),
@@ -1136,7 +1136,7 @@ def test_unowned_pedigree_like_expansion_releases_lane_at_lanes1_and_lanes2(tmp_
     monkeypatch.setattr(memory, "memory_pressure", lambda: (50, 100, 50))
 
     k_pedigree = TaskKey("pedigree", "run")
-    k_scale = TaskKey("pedigree", "map_scale")
+    k_scale = TaskKey("pedigree", "precheck")
     k_prep_c1 = TaskKey("pedigree", "prepare", "c1")
     k_prep_c2 = TaskKey("pedigree", "prepare", "c2")
     k_decision = TaskKey("pedigree", "decision")

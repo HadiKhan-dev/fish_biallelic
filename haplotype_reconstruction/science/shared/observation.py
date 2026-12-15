@@ -54,7 +54,8 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
+from scipy.special import gammaln
 
 from ...contracts.likelihoods import LikelihoodView, gather_likelihoods
 from ...core.kernels import bounded_team, kernel
@@ -65,31 +66,35 @@ __all__ = ["observation_log_likelihood", "centred_log_likelihood", "cohort_backg
            "miss_likelihoods", "apply_site_overrides", "MissedLikelihoods", "missed_view", "miss_rates",
            "coded_source"]
 
-_F = types.float64
 
-
-@kernel(overloads=((_F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*3", cache=True, inline="always", nogil=True)
 def observation_log_likelihood(model_probability, background, epsilon):
     """e = log[(1 - eps) P + eps B]: the log likelihood of a sample's genotype likelihoods at a site under a model
     probability P = sum_g p(g) (K_d L)(g), with cohort likelihood B = sum_g q(g) L(g) (module docstring)."""
     return math.log((1.0 - epsilon) * model_probability + epsilon * background)
 
 
-@kernel(overloads=((_F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64, f64", cache=True, inline="always", nogil=True)
 def centred_log_likelihood(mixed_probability, background):
     """c = log(P' / B) with P' = sum_g p(g) L'(g) under the mixed likelihoods (= (1 - eps) P + eps B): the centred
     score of the module docstring, at least log eps."""
+    if background <= 0.0:
+        if mixed_probability <= 0.0:
+            return 0.0
+        return math.inf
+    if mixed_probability <= 0.0:
+        return -math.inf
     return math.log(mixed_probability / background)
 
 
-@kernel(overloads=((_F, _F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*6", cache=True, inline="always", nogil=True)
 def cohort_background(l0, l1, l2, q0, q1, q2):
     """B = sum_g q(g) L(g): the likelihood of a sample's genotype likelihoods (l0, l1, l2) under the site's cohort
     genotype frequencies (q0, q1, q2)."""
     return q0 * l0 + q1 * l1 + q2 * l2
 
 
-@kernel(overloads=((_F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*4", cache=True, inline="always", nogil=True)
 def misread_unordered(l0, l1, l2, d):
     """Project the raw likelihood onto true dosage by independently flipping each allele."""
     if d == 0.0:
@@ -102,7 +107,7 @@ def misread_unordered(l0, l1, l2, d):
             both * l0 + (2.0 * one) * l1 + same * l2)
 
 
-@kernel(overloads=((_F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*5", cache=True, inline="always", nogil=True)
 def miss_unordered(l0, l1, l2, rate, homozygote_factor):
     """L_m of the module docstring: the raw likelihoods of a cell through the allele-loss channel at the site's signed
     rate ``rate`` (m > 0 ALT loss, m < 0 REF loss at |m|) and homozygote factor f. Returns the inputs unchanged at
@@ -117,10 +122,7 @@ def miss_unordered(l0, l1, l2, rate, homozygote_factor):
     return (1.0 - lost) * l0 + lost * l2, (1.0 - m) * l1 + m * l2, l2
 
 
-_RATIOS = types.Array(_F, 2, "C")
-
-
-@kernel(overloads=((_RATIOS, _F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64*5", cache=True, inline="always", nogil=True)
 def miss_class_ratios(ratios, g0, g1, g2, rate, homozygote_factor):
     """The read-class factors ``ratios`` [4, C] (ordered configurations 00, 01, 10, 11 by class, each with
     sum_c pi(c) kappa(c) = 1) of a cell whose likelihoods (g0, g1, g2) are already L_m (miss_unordered), in place.
@@ -139,14 +141,16 @@ def miss_class_ratios(ratios, g0, g1, g2, rate, homozygote_factor):
         survivor, het_source, hom_index, hom_value = 0, g0, 3, g2
     else:
         survivor, het_source, hom_index, hom_value = 3, g2, 0, g0
-    het = m * het_source / g1 if g1 > 0.0 else 0.0
-    hom = lost * het_source / hom_value if (hom_value > 0.0 and lost > 0.0) else 0.0
+    het = min(1.0, m * het_source / g1) if g1 > 0.0 else 0.0
+    hom = min(1.0, lost * het_source / hom_value) if (hom_value > 0.0 and lost > 0.0) else 0.0
+    om_het = 1.0 - het
+    om_hom = 1.0 - hom
     for c in range(ratios.shape[1]):
         kept = ratios[survivor, c]
-        ratios[1, c] += het * (kept - ratios[1, c])
-        ratios[2, c] += het * (kept - ratios[2, c])
+        ratios[1, c] = om_het * ratios[1, c] + het * kept
+        ratios[2, c] = om_het * ratios[2, c] + het * kept
         if hom > 0.0:
-            ratios[hom_index, c] += hom * (kept - ratios[hom_index, c])
+            ratios[hom_index, c] = om_hom * ratios[hom_index, c] + hom * kept
 
 
 def miss_likelihoods(likelihoods: np.ndarray, rates, homozygote_factor: float = HOMOZYGOTE_MISS_FACTOR) -> np.ndarray:
@@ -363,7 +367,11 @@ def miss_rates(likelihoods, columns) -> tuple[np.ndarray, float]:
     seen without the channel. Read-class routes use them to split the miss branch (miss_class_ratios)."""
     if isinstance(likelihoods, MissedLikelihoods):
         return np.ascontiguousarray(likelihoods.rates[columns], dtype=np.float64), likelihoods.homozygote_factor
-    count = len(range(*columns.indices(likelihoods.shape[1]))) if isinstance(columns, slice) else len(columns)
+    if isinstance(columns, slice):
+        count = len(range(*columns.indices(likelihoods.shape[1])))
+    else:
+        col_arr = np.asarray(columns)
+        count = int(np.count_nonzero(col_arr)) if col_arr.dtype == np.bool_ else len(col_arr)
     return np.zeros(count, dtype=np.float64), float(HOMOZYGOTE_MISS_FACTOR)
 
 
@@ -372,7 +380,7 @@ def coded_source(likelihoods):
     return likelihoods.source if isinstance(likelihoods, MissedLikelihoods) else likelihoods
 
 
-@kernel(overloads=((_F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*5", cache=True, inline="always", nogil=True)
 def misread_ordered(v00, v01, v10, v11, d):
     """Apply kron(F, F) in 00, 01, 10, 11 order to values or configuration weights."""
     if d == 0.0:
@@ -388,18 +396,6 @@ def misread_ordered(v00, v01, v10, v11, d):
             both * v00 + hetero + same * v11)
 
 
-@kernel(overloads=((_F, _F, _F, _F, _F, _F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
-def ordered_class_likelihoods(g0, g1, g2, k00, k01, k10, k11, background, epsilon, d):
-    """Likelihoods of the four true configurations for one class, including the raw redraw."""
-    keep = 1.0 - epsilon
-    redraw = epsilon * background
-    if d == 0.0:
-        return (keep * g0 * k00 + redraw, keep * g1 * k01 + redraw,
-                keep * g1 * k10 + redraw, keep * g2 * k11 + redraw)
-    v00, v01, v10, v11 = misread_ordered(g0 * k00, g1 * k01, g1 * k10, g2 * k11, d)
-    return (keep * v00 + redraw, keep * v01 + redraw, keep * v10 + redraw, keep * v11 + redraw)
-
-
 def misread_matrix(d: float) -> np.ndarray:
     """True-by-read dosage channel for vectorized marginalization."""
     same, one, both = (1.0 - d)**2, d * (1.0 - d), d * d
@@ -410,17 +406,7 @@ def misread_matrix(d: float) -> np.ndarray:
 BACKGROUND_BLOCK_SITES = 4096
 
 
-def _background_signatures():
-    out = []
-    for readonly_l in (False, True):
-        for law in (types.float32, _F):
-            for readonly_q in (False, True):
-                out.append((types.Array(_F, 3, "C", readonly=readonly_l), types.Array(law, 3, "C", readonly=readonly_q),
-                            types.Array(_F, 2, "C")))
-    return tuple(out)
-
-
-@kernel(overloads=_background_signatures(), cache=True, parallel=True, nogil=True)
+@kernel(overloads="f64[3]:?, f32[3]:?|f64[3]|f64[3]:ro, f64[2]", cache=True, parallel=True, nogil=True)
 def _background_into(likelihoods, homozygotes, out):
     """background_likelihoods of a sample x site block, in parallel over samples and site blocks: per cell the same
     float64 products and sums in the same order as the NumPy form (_background_reference)."""
@@ -431,18 +417,18 @@ def _background_into(likelihoods, homozygotes, out):
         for s in range(block * BACKGROUND_BLOCK_SITES, min(sites, (block + 1) * BACKGROUND_BLOCK_SITES)):
             q0 = np.float64(homozygotes[n, s, 0])
             q2 = np.float64(homozygotes[n, s, 1])
-            q1 = (1.0 - q0) - q2
+            q1 = 1.0 - (q0 + q2)
             if q1 < 0.0:
                 q1 = 0.0
-            out[n, s] = q0 * likelihoods[n, s, 0] + q1 * likelihoods[n, s, 1] + q2 * likelihoods[n, s, 2]
+            out[n, s] = (q0 * likelihoods[n, s, 0] + q2 * likelihoods[n, s, 2]) + q1 * likelihoods[n, s, 1]
 
 
 def _background_reference(likelihoods: np.ndarray, homozygotes: np.ndarray) -> np.ndarray:
     """background_likelihoods in NumPy, for any broadcastable shapes (the reference form of _background_into)."""
     q0, q2 = np.moveaxis(np.asarray(homozygotes, dtype=np.float64), -1, 0)
     l0, l1, l2 = np.moveaxis(likelihoods, -1, 0)
-    q1 = np.maximum(0.0, (1.0 - q0) - q2)
-    return q0 * l0 + q1 * l1 + q2 * l2
+    q1 = np.maximum(0.0, 1.0 - (q0 + q2))
+    return (q0 * l0 + q2 * l2) + q1 * l1
 
 
 def background_likelihoods(likelihoods: np.ndarray, homozygotes: np.ndarray) -> np.ndarray:
@@ -463,21 +449,7 @@ def background_likelihoods(likelihoods: np.ndarray, homozygotes: np.ndarray) -> 
     return _background_reference(likelihoods, homozygotes)
 
 
-def _mix_signatures():
-    out = []
-    for readonly_l in (False, True):
-        for readonly_q in (False, True):
-            out.append((
-                types.Array(_F, 3, "C", readonly=readonly_l),
-                types.Array(_F, 2, "C", readonly=readonly_q),
-                _F,
-                _F,
-                types.Array(_F, 3, "C"),
-            ))
-    return tuple(out)
-
-
-@kernel(overloads=_mix_signatures(), cache=True, parallel=True, nogil=True)
+@kernel(overloads="f64[3]:?, f64[2]:?, f64, f64, f64[3]", cache=True, parallel=True, nogil=True)
 def _mix_into(likelihoods, background, epsilon, allele_misread, out):
     """Mix K_d L and the raw background likelihood, in parallel over samples."""
     n_samples, n_sites, _ = likelihoods.shape
@@ -531,29 +503,96 @@ def refined_maximum(grid: np.ndarray, total: np.ndarray, best: int) -> float:
 
 
 def hom_log_likelihood(minor, major, error):
-    return minor * np.log(error) + major * np.log1p(-error)
+    minor = np.asarray(minor)
+    major = np.asarray(major)
+    error = np.asarray(error, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        minor_term = np.where(minor == 0, 0.0, minor * np.log(error))
+        major_term = np.where(major == 0, 0.0, major * np.log1p(-error))
+    return minor_term + major_term
+
+
+def _betabinom_rising_log_likelihoods(ref: np.ndarray, alt: np.ndarray, balance_c: np.ndarray, inv: float) -> np.ndarray:
+    """Cancellation-free rising-product beta-binomial log likelihood for 0 < inv < 1e-5."""
+    n_samples = ref.shape[0]
+    depth = ref + alt
+    max_d = int(depth.max()) if depth.size else 0
+    cap = min(max_d, 4096)
+    out = np.empty(ref.shape, dtype=np.float64)
+    k_vec = np.arange(cap, dtype=np.float64)
+    pref_d = np.empty(cap + 1, dtype=np.float64)
+    pref_d[0] = 0.0
+    if cap > 0:
+        np.cumsum(np.log1p(k_vec * inv), out=pref_d[1:])
+    for s in range(n_samples):
+        bal = float(balance_c[s, 0])
+        if bal <= 0.0 or bal >= 1.0:
+            out[s] = hom_log_likelihood(alt[s], ref[s], bal)
+            continue
+        one_minus = 1.0 - bal
+        pref_a = np.empty(cap + 1, dtype=np.float64)
+        pref_r = np.empty(cap + 1, dtype=np.float64)
+        pref_a[0] = 0.0
+        pref_r[0] = 0.0
+        if cap > 0:
+            np.cumsum(np.log(bal + k_vec * inv), out=pref_a[1:])
+            np.cumsum(np.log(one_minus + k_vec * inv), out=pref_r[1:])
+        a_s = alt[s]
+        r_s = ref[s]
+        d_s = depth[s]
+        if max_d <= cap:
+            out[s] = pref_a[a_s] + pref_r[r_s] - pref_d[d_s]
+        else:
+            deep = d_s > cap
+            in_cap = ~deep
+            if in_cap.any():
+                out[s, in_cap] = pref_a[a_s[in_cap]] + pref_r[r_s[in_cap]] - pref_d[d_s[in_cap]]
+            for idx in np.flatnonzero(deep):
+                ai = int(a_s[idx])
+                ri = int(r_s[idx])
+                di = int(d_s[idx])
+                val = pref_a[min(ai, cap)] + pref_r[min(ri, cap)] - pref_d[cap]
+                if ai > cap:
+                    val += float(np.log(bal + np.arange(cap, ai, dtype=np.float64) * inv).sum())
+                if ri > cap:
+                    val += float(np.log(one_minus + np.arange(cap, ri, dtype=np.float64) * inv).sum())
+                if di > cap:
+                    val -= float(np.log1p(np.arange(cap, di, dtype=np.float64) * inv).sum())
+                out[s, idx] = val
+    return out
 
 
 def count_log_likelihoods(ref, alt, error, balance, inverse):
     """Native genotype likelihoods in log space, omitting the shared binomial coefficient."""
     ref, alt = np.asarray(ref, dtype=np.int64), np.asarray(alt, dtype=np.int64)
-    error, balance = error[:, None], balance[:, None]
-    if inverse:
-        # The evidence model's rising products, accumulated at integer read depths.
-        depth = ref + alt
-        shifts = np.arange(depth.max()) * inverse
-
-        def prefix(mean):
-            return np.pad(np.cumsum(np.log(mean + shifts), axis=1), ((0, 0), (1, 0)))
-
-        rows = np.arange(len(error))[:, None]
-        heterozygote = (
-            prefix(balance)[rows, alt] + prefix(1 - balance)[rows, ref]
-            - np.r_[0.0, np.cumsum(np.log1p(shifts))][depth]
-        )
+    error_c = np.asarray(error, dtype=np.float64)[:, None]
+    balance_c = np.asarray(balance, dtype=np.float64)[:, None]
+    inv = float(inverse)
+    if inv > 0.0:
+        degenerate = (balance_c <= 0.0) | (balance_c >= 1.0)
+        if inv >= 1e-5:
+            conc = 1.0 / inv
+            safe_bal = np.where(degenerate, 0.5, balance_c)
+            a = safe_bal * conc
+            b = (1.0 - safe_bal) * conc
+            depth = ref + alt
+            heterozygote = (
+                (gammaln(alt + a) - gammaln(a))
+                + (gammaln(ref + b) - gammaln(b))
+                + (gammaln(conc) - gammaln(depth + conc))
+            )
+            if degenerate.any():
+                heterozygote = np.where(degenerate, hom_log_likelihood(alt, ref, balance_c), heterozygote)
+        else:
+            depth = ref + alt
+            max_d = int(depth.max()) if depth.size else 0
+            if max_d == 0 or inv * max_d < 1e-15:
+                heterozygote = hom_log_likelihood(alt, ref, balance_c)
+            else:
+                heterozygote = _betabinom_rising_log_likelihoods(ref, alt, balance_c, inv)
     else:
-        heterozygote = hom_log_likelihood(alt, ref, balance)
+        heterozygote = hom_log_likelihood(alt, ref, balance_c)
     return np.stack(
-        (hom_log_likelihood(alt, ref, error), heterozygote, hom_log_likelihood(ref, alt, error)),
+        (hom_log_likelihood(alt, ref, error_c), heterozygote, hom_log_likelihood(ref, alt, error_c)),
         axis=-1,
     )

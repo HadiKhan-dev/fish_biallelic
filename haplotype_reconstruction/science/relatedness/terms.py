@@ -41,10 +41,11 @@ def family_terms(
     terms = np.log(np.maximum(np.einsum("nmg,kg->nmk", g, TRANSMISSION), parameters.term_floor))
     prior = np.stack([(1 - p) ** 2, 2 * p * (1 - p), p**2], axis=1)
     post = g * prior[None]
-    post /= post.sum(axis=2, keepdims=True)
+    denom = post.sum(axis=2, keepdims=True)
+    post = np.where(denom > 0.0, post / np.maximum(denom, parameters.term_floor), prior[None])
     return (
         np.ascontiguousarray(terms),
-        np.ascontiguousarray(np.log(prior)),
+        np.ascontiguousarray(np.log(np.maximum(prior, parameters.term_floor))),
         np.ascontiguousarray(np.log(np.maximum(post, parameters.term_floor))),
     )
 

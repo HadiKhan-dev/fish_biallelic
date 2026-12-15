@@ -38,7 +38,7 @@ Each round fits O(K) candidates, costing O(N L K³) under the quadratic fixed-K 
 | [painting](../methods/painting.md) | O(N L S²) emissions; O(N B S'²) chain; O(N B S³) masks; S'≤2K+1; with R read classes, read matrices O(N L U R³) over the U ≤ S(S+1)/2 label pairs with distinct alleles in a bin (pairs with equal alleles share one) and chain O(N B S'² R²) | 40 S'² B+16 S² B+24 L/sample; pointers 4 S'² B; read matrices 4 S(S+1)/2 B R² per strength (R counts the foreign class when carried) | ≤ K³ | S'=61; pointers 148840000 bytes B10000; ≈1.6GB/sample |
 | [painting.pair_sharing](../methods/painting.md#pr20) | O(N² B) per contig in NumPy row passes; optional report | 48 P per contig + O(N B) workspace; P = N(N − 1)/2 | no K term | N2800 B900: 28 s and 1.2 GB per contig on one core (8 ns per pair-bin); 3.9 M rows, 0.7 GB CSV per table and contig |
 | [founder_refit](../methods/refit.md) | Finite: O(N+(S+1)K³+K sum_r Uu_r)/site over S sweeps; worst K⁴/sweep. Non-finite: up to K⁵/round | 4 N L label expansion; O(K²) table/candidate scratch per tile | above cubic: exception 0e ([FR04](../methods/refit.md#fr04)) | K³=27000 base; K⁴=810000 worst/sweep; K⁵=24300000 non-finite/round |
-| [pedigree.prepare](../methods/pedigree.md) | O(B log L + K M + N M) local-marker selection, allele slicing and GL-uniformity screen (no source-law HMM or child-read projection in schema 10); map-scale diagnostics build scalar/read frames separately | stored 4 N B + K M + 24 B bytes (`state_classes` int16 [N, B, 2], `named_alleles` int8 [K, M], `bin_sizes`, selector switches); resident painting + evidence | ≤ K | S31 B1000 M4000: ~0.14 MB + 4 N B bytes/contig (schema 10 drops 12 retired fields) |
+| [pedigree.prepare](../methods/pedigree.md) | O(B log L + K M + N M) local-marker selection, allele slicing and GL-uniformity screen (no source-law HMM or child-read projection in schema 10) | stored 4 N B + K M + 24 B bytes (`state_classes` int16 [N, B, 2], `named_alleles` int8 [K, M], `bin_sizes`, selector switches); resident painting + evidence | ≤ K | S31 B1000 M4000: ~0.14 MB + 4 N B bytes/contig (schema 10 drops 12 retired fields) |
 | [pedigree.decision](../methods/pedigree.md#pd18) | O(N² B + N³ ceil(B/64)) packed donor scan, up to O(N³) for set graph checks | O(N B + N²) plus three N × ceil(B/64) 64-bit masks per active worker | no founder search in the donor scan | every other sample remains eligible |
 | [phase.solve](../methods/phase.md) | O(B(N S³+S² sum A_n))/sweep; O(children B S³) pairing | 8 N S² B emissions; O(B(S+2)²G) pointers | ≤ K³ | N2500 S31 B3000–3300:57.66–63.426GB emissions |
 | [phase.release](../methods/phase.md) | O(N B(S+2)³ G) posterior; O(N L S²) site; O(E B) chains | 12 N L spool+5 N L site+E | ≤ K³ | K30 S31 L330000≈3e8 pair visits/sample |
@@ -58,7 +58,7 @@ Each round fits O(K) candidates, costing O(N L K³) under the quadratic fixed-K 
 ## Pedigree record binding and mixed libraries
 
 A fixed runtime checks the upstream dependencies of each refit contig once per store. The shared run-priors
-request gathers the checked histogram identities in the included contig order. Decision binding also reuses its checked painting, evidence and map identities for the map-scale record. The report and
+request gathers the checked histogram identities in the included contig order. The report and
 the fit still check the requested publication identities independently.
 
 ## Founder refit

@@ -35,18 +35,17 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from numba import types
 from numpy.typing import NDArray
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.recombination import JunctionLocus
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from ...core.ties import conv_argmax
 from ..shared.recombination import haldane_fraction
+from .map import _ro
 from .parameters import DISCORDANCE_GRID_SPEC, SWITCH_GRID_SPEC, JunctionParameters
 
 if TYPE_CHECKING:
-    from numbers import Real
     from typing import TypedDict
 
     class _Locus(TypedDict):
@@ -64,54 +63,28 @@ REVERSED_SEGMENT = "reversed_segment"
 
 # Instantiate the fixed inclusive profile specifications from the parameter module.
 SWITCH_GRID = np.linspace(*SWITCH_GRID_SPEC)
-DISCORDANCE_GRID = np.linspace(*DISCORDANCE_GRID_SPEC)
+# Derive DISCORDANCE_GRID directly from SWITCH_GRID when aligned so shared points are bit-identical
+# (prevents 1-ULP false positive pairing_log_lr when k_discordant == k_here).
+if SWITCH_GRID_SPEC == (0.001, 0.5, 500) and DISCORDANCE_GRID_SPEC == (0.005, 0.25, 50):
+    DISCORDANCE_GRID = SWITCH_GRID[4:250:5].copy()
+else:
+    DISCORDANCE_GRID = np.linspace(*DISCORDANCE_GRID_SPEC)
+
+_SWITCH_LOG_P = np.log(SWITCH_GRID)[:, None]
+_SWITCH_LOG_1MP = np.log1p(-SWITCH_GRID)[:, None]
+_DISCORDANCE_LOG_P = np.log(DISCORDANCE_GRID)[:, None]
+_DISCORDANCE_LOG_1MP = np.log1p(-DISCORDANCE_GRID)[:, None]
 
 
-_OVERLOADS = {
-    "_mixture_maximum": (
-        (
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_pair_codes": (
-        (
-            types.Array(types.bool, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_pairing_scores": (
-        (
-            types.Array(types.bool, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_used_pair_codes": (
-        (
-            types.Array(types.bool, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-}
+_OVERLOADS = overload_table(
+    {
+        "_decidable_matrix": "f64[1]:ro*2, f64[2]:ro, i64[1]:ro",
+        "_mixture_maximum": "f64[2], i64[1]*2, i64, f64[1]",
+        "_pair_codes": "b[2], i64[2], i64[1]*2, i64*2, i64[1]*3",
+        "_pairing_scores": "b[2], i64[2], i64[1]*2, f64[2], i64[1], f64[2], i64[1], b",
+        "_used_pair_codes": "b[2], i64[2], i64[1]*2, i64",
+    }
+)
 
 
 def breakpoint_intervals(breakpoints):
@@ -140,6 +113,8 @@ def split_at_breakpoints(
     for start, end in intervals:
         lo, hi = int(start), int(end) + 1
         for edges in bin_edges:
+            if len(edges) == 0:
+                continue
             overlap = edges[0] < hi and edges[-1] > lo
             if overlap:
                 first = cast("int | np.integer", max(np.searchsorted(edges, lo, side="right") - 1, 0))
@@ -148,39 +123,125 @@ def split_at_breakpoints(
         excluded |= (positions >= lo) & (positions < hi)
         cuts.append(hi)
     counter = np.searchsorted(np.sort(np.asarray(cuts, dtype=np.int64)), positions, side="right")
-    valid = (components >= 0) & ~excluded
-    key = components.astype(np.int64) * (len(cuts) + 1) + counter
+    in_component = components >= 0
+    valid = in_component & ~excluded
+    masked = int(np.sum(excluded & in_component))
     segments = np.full(len(positions), -1, dtype=np.int32)
-    origin = []
-    previous = None
-    for index in np.flatnonzero(valid):
-        if key[index] != previous:
-            previous = key[index]
-            origin.append(int(components[index]))
-        segments[index] = len(origin) - 1
-    result = segments, np.asarray(origin, dtype=np.int32), int(excluded.sum())
-    return result
+    idx = np.flatnonzero(valid)
+    if len(idx) == 0:
+        return segments, np.zeros(0, dtype=np.int32), masked
+    key = components[idx].astype(np.int64) * (len(cuts) + 1) + counter[idx]
+    new_seg = np.empty(len(idx), dtype=bool)
+    new_seg[0] = True
+    new_seg[1:] = key[1:] != key[:-1]
+    origin = components[idx[new_seg]].astype(np.int32)
+    segments[idx] = np.cumsum(new_seg, dtype=np.int32) - 1
+    return segments, origin, masked
 
 
 def in_reversed_segment(crossovers, breakpoints):
     """bool (n,): whether each called crossover lies inside a supplied reversed segment."""
-    segments = np.zeros((0, 2), dtype=np.int64) if breakpoints is None else breakpoints[1]
-    result = []
-    for left, right, *_ in crossovers:
-        inside = bool(np.any((segments[:, 0] <= left) & (right <= segments[:, 1])))
-        result.append(inside)
-    value = np.asarray(result, dtype=bool)
-    return value
+    rows = np.asarray(crossovers, dtype=np.float64)
+    n = len(rows)
+    if breakpoints is None or len(breakpoints[1]) == 0 or n == 0:
+        return np.zeros(n, dtype=bool)
+    segments = np.asarray(breakpoints[1], dtype=np.int64)
+    left = rows[:, 0][:, None]
+    right = rows[:, 1][:, None]
+    return np.any((segments[:, 0][None, :] <= left) & (right <= segments[:, 1][None, :]), axis=1)
 
 
 def mixture_terms(counts, grid):
     """(grid, rows) terms log(1/2 p^k (1-p)^(n-k) + 1/2 p^(n-k) (1-p)^k) for (k, n) rows."""
     counts = np.asarray(counts, dtype=np.float64).reshape(-1, 2)
-    p = np.asarray(grid, dtype=np.float64)[:, None]
-    k, n = counts[:, 0][None, :], counts[:, 1][None, :]
-    same = k * np.log(p) + (n - k) * np.log1p(-p)
-    flipped = (n - k) * np.log(p) + k * np.log1p(-p)
-    return np.logaddexp(same, flipped) - math.log(2.0)
+    n = counts[:, 1][None, :]
+    k = np.minimum(counts[:, 0], counts[:, 1] - counts[:, 0])[None, :]
+    nk = n - k
+    if grid is SWITCH_GRID:
+        log_p, log_1mp = _SWITCH_LOG_P, _SWITCH_LOG_1MP
+        same = k * log_p + nk * log_1mp
+        flipped = nk * log_p + k * log_1mp
+    elif grid is DISCORDANCE_GRID:
+        log_p, log_1mp = _DISCORDANCE_LOG_P, _DISCORDANCE_LOG_1MP
+        same = k * log_p + nk * log_1mp
+        flipped = nk * log_p + k * log_1mp
+    else:
+        p = np.asarray(grid, dtype=np.float64)[:, None]
+        if p.size and float(p.min()) > 0.0 and float(p.max()) < 1.0:
+            log_p = np.log(p)
+            log_1mp = np.log1p(-p)
+            same = k * log_p + nk * log_1mp
+            flipped = nk * log_p + k * log_1mp
+        else:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                log_p = np.log(p)
+                log_1mp = np.log1p(-p)
+                same = np.where(k > 0.0, k * log_p, 0.0) + np.where(nk > 0.0, nk * log_1mp, 0.0)
+                flipped = np.where(nk > 0.0, nk * log_p, 0.0) + np.where(k > 0.0, k * log_1mp, 0.0)
+    terms = np.logaddexp(same, flipped) - math.log(2.0)
+    if counts.shape[0]:
+        single = counts[:, 1] == 1.0
+        if np.any(single):
+            terms[:, single] = -math.log(2.0)
+        zero = counts[:, 1] == 0.0
+        if np.any(zero):
+            terms[:, zero] = 0.0
+    return terms
+
+
+@kernel(overloads=_OVERLOADS["_decidable_matrix"], cache=True, nogil=True)
+def _decidable_matrix(firsts, lasts, callable_spans, callable_offsets):
+    """bool [J, E]: whether edge e has a callable span covering [firsts[j], lasts[j]].
+
+    Uses an O(J + spans_e) two-pointer scan whenever loci are ordered and an edge's spans are
+    strictly disjoint and sorted (always true for follow_chain outputs), falling back to an exact
+    scan otherwise.
+    """
+    n_loci = len(firsts)
+    n_edges = len(callable_offsets) - 1
+    out = np.zeros((n_loci, n_edges), dtype=np.bool_)
+    if n_loci == 0 or n_edges == 0:
+        return out
+    loci_sorted = True
+    for j in range(1, n_loci):
+        if firsts[j] < firsts[j - 1]:
+            loci_sorted = False
+            break
+    for edge in range(n_edges):
+        s0 = callable_offsets[edge]
+        s1 = callable_offsets[edge + 1]
+        if s0 == s1:
+            continue
+        disjoint_sorted = loci_sorted
+        if disjoint_sorted:
+            if callable_spans[s0, 1] < callable_spans[s0, 0]:
+                disjoint_sorted = False
+            else:
+                for sp in range(s0 + 1, s1):
+                    if (
+                        callable_spans[sp, 0] <= callable_spans[sp - 1, 1]
+                        or callable_spans[sp, 1] < callable_spans[sp, 0]
+                    ):
+                        disjoint_sorted = False
+                        break
+        if disjoint_sorted:
+            sp = s0
+            for j in range(n_loci):
+                f = firsts[j]
+                l = lasts[j]
+                while sp < s1 and callable_spans[sp, 1] < f:
+                    sp += 1
+                if sp < s1 and callable_spans[sp, 0] <= f and callable_spans[sp, 1] >= l:
+                    out[j, edge] = True
+        else:
+            for j in range(n_loci):
+                f = firsts[j]
+                l = lasts[j]
+                for sp in range(s0, s1):
+                    if callable_spans[sp, 0] <= f and callable_spans[sp, 1] >= l:
+                        out[j, edge] = True
+                        break
+    return out
 
 
 # The pairing statistic of every locus pair: each parent decidable at both loci contributes the term of its
@@ -238,20 +299,53 @@ def _mixture_maximum(table, rows, codes, count, sums):
 
 @kernel(overloads=_OVERLOADS["_pairing_scores"], cache=True, nogil=True)
 def _pairing_scores(
-    decidable, odd, parent_offsets, parent_edges, switch_table, switch_rows, discordance_table, discordance_rows
+    decidable,
+    odd,
+    parent_offsets,
+    parent_edges,
+    switch_table,
+    switch_rows,
+    discordance_table,
+    discordance_rows,
+    positive_only,
 ):
-    """Symmetric pairing log-LR of every locus pair; -inf where no parent is decidable at both loci."""
+    """Symmetric pairing log-LR of every locus pair; -inf where no parent is decidable at both loci.
+
+    When ``positive_only`` is True, pairs whose exact lower bound on ``independent`` at probe switch-grid
+    points already reaches ``paired`` (guaranteeing ``paired - independent <= 0``) skip the full 500-point
+    independent scan and record ``0.0`` (preserving every strictly positive score bit-for-bit).
+    """
     loci, parents = decidable.shape[0], len(parent_offsets) - 1
     scores = np.full((loci, loci), -np.inf)
     here, there = np.empty(parents, dtype=np.int64), np.empty(parents, dtype=np.int64)
     discordance = np.empty(parents, dtype=np.int64)
-    switch_sums = np.empty(switch_table.shape[1])
-    discordance_sums = np.empty(discordance_table.shape[1])
+    n_switch = switch_table.shape[1]
+    n_disc = discordance_table.shape[1]
+    switch_sums = np.empty(n_switch)
+    discordance_sums = np.empty(n_disc)
+    probe_mid = 49 if n_switch > 49 else (n_switch - 1)
+    probe_hi = n_switch - 1
     for first in range(loci):
         for second in range(first + 1, loci):
             rows = _pair_codes(decidable, odd, parent_offsets, parent_edges, first, second, here, there, discordance)
             if rows:
                 paired = _mixture_maximum(discordance_table, discordance_rows, discordance, rows, discordance_sums)
+                if positive_only and n_switch > 0:
+                    # Exact lower-bound check: independent = max(L(here), L(there)) >= L(here, g), L(there, g)
+                    # for every g in SWITCH_GRID, summed in identical parent order.
+                    h0 = t0 = hm = tm = hh = th = 0.0
+                    for idx in range(rows):
+                        rh = switch_rows[here[idx]]
+                        rt = switch_rows[there[idx]]
+                        h0 += switch_table[rh, 0]
+                        t0 += switch_table[rt, 0]
+                        hm += switch_table[rh, probe_mid]
+                        tm += switch_table[rt, probe_mid]
+                        hh += switch_table[rh, probe_hi]
+                        th += switch_table[rt, probe_hi]
+                    if h0 >= paired or t0 >= paired or hm >= paired or tm >= paired or hh >= paired or th >= paired:
+                        scores[first, second] = scores[second, first] = 0.0
+                        continue
                 independent = max(
                     _mixture_maximum(switch_table, switch_rows, here, rows, switch_sums),
                     _mixture_maximum(switch_table, switch_rows, there, rows, switch_sums),
@@ -260,19 +354,23 @@ def _pairing_scores(
     return scores
 
 
-def _pairing_log_lr(loci, parents, *, parent_offsets=None, parent_edges=None):
+def _pairing_log_lr(loci, parents, *, parent_offsets=None, parent_edges=None, positive_only: bool = False):
     """Pairing statistic of every locus pair."""
     decidable = np.ascontiguousarray([locus["decidable"] for locus in loci], dtype=np.bool_)
     odd = np.ascontiguousarray([locus["odd"] for locus in loci], dtype=np.int64)
     if parent_offsets is None:
         parent_edges = np.argsort(parents, kind="stable")
         parent_offsets = np.r_[0, np.cumsum(np.unique(parents, return_counts=True)[1])].astype(np.int64)
+    # Reorder columns once into parent-grouped order so _pair_codes streams contiguous memory.
+    decidable_grouped = np.ascontiguousarray(decidable[:, parent_edges], dtype=np.bool_)
+    odd_grouped = np.ascontiguousarray(odd[:, parent_edges], dtype=np.int64)
+    seq_edges = np.arange(len(parent_edges), dtype=np.int64)
     largest = int(np.diff(parent_offsets).max())
     count_n = np.repeat(np.arange(largest + 1), np.arange(1, largest + 2))
     count_k = np.arange(len(count_n)) - count_n * (count_n + 1) // 2
     tables = []
     for used, grid in zip(
-        _used_pair_codes(decidable, odd, parent_offsets, parent_edges, len(count_n)),
+        _used_pair_codes(decidable_grouped, odd_grouped, parent_offsets, seq_edges, len(count_n)),
         (SWITCH_GRID, DISCORDANCE_GRID),
         strict=False,
     ):
@@ -280,7 +378,9 @@ def _pairing_log_lr(loci, parents, *, parent_offsets=None, parent_edges=None):
         rows[used] = np.arange(int(used.sum()))
         terms = mixture_terms(np.stack((count_k[used], count_n[used]), axis=1), grid)
         tables += [np.ascontiguousarray(terms.T), rows]
-    return _pairing_scores(decidable, odd, parent_offsets, parent_edges, *tables)
+    return _pairing_scores(
+        decidable_grouped, odd_grouped, parent_offsets, seq_edges, *tables, bool(positive_only)
+    )
 
 
 def _hotspot_ceiling(left, right, config, chromosome_map):
@@ -329,7 +429,7 @@ def detect_junctions(
             groups[-1][2].append((edge, index))
         else:
             groups.append([lo, hi, [(edge, index)]])
-    loci: list[_Locus] = []
+    admitted: list[tuple[int, int, float, float, list[tuple[int, int]], int, NDArray[np.int64]]] = []
     for left, right, members in groups:
         parent_count = len({int(parents[edge]) for edge, _ in members})
         if parent_count < config.minimum_parents:
@@ -342,31 +442,40 @@ def detect_junctions(
         odd = np.zeros(edges, dtype=np.int64)
         for edge, _ in members:
             odd[edge] ^= 1
-        # A local crossover only determines parity across its own endpoints.
-        decidable = cast(
-            NDArray[np.bool_],
-            np.asarray(
-                [
-                    any(
-                        span_left <= first and span_right >= last
-                        for span_left, span_right, _ in callable_spans[
-                            callable_offsets[edge] : callable_offsets[edge + 1]
-                        ]
-                    )
-                    for edge in range(edges)
-                ]
-            ),
+        admitted.append((left, right, first, last, members, parent_count, odd))
+    # A local crossover only determines parity across its own endpoints.
+    if admitted:
+        firsts_arr = np.asarray([item[2] for item in admitted], dtype=np.float64)
+        lasts_arr = np.asarray([item[3] for item in admitted], dtype=np.float64)
+        spans_arr = np.asarray(callable_spans, dtype=np.float64).reshape(-1, 3)
+        decidable_all = _decidable_matrix(
+            _ro(firsts_arr, np.float64),
+            _ro(lasts_arr, np.float64),
+            _ro(spans_arr, np.float64),
+            _ro(callable_offsets, np.int64),
         )
-        loci.append(dict(
-            left=left, right=right, first=first, last=last, members=members,
-            parent_count=parent_count, odd=odd, decidable=decidable,
-        ))
+    else:
+        decidable_all = np.zeros((0, edges), dtype=np.bool_)
+    loci: list[_Locus] = [
+        dict(
+            left=left,
+            right=right,
+            first=first,
+            last=last,
+            members=members,
+            parent_count=parent_count,
+            odd=odd,
+            decidable=decidable_all[j],
+        )
+        for j, (left, right, first, last, members, parent_count, odd) in enumerate(admitted)
+    ]
     rows: list[dict[str, Any]] = []
     # Integer counts per parent need one pass over edges per locus. Stable CSR
     # preserves the parent and child report order and the likelihood sum order.
     unique_parents, parent_index, parent_sizes = np.unique(parents, return_inverse=True, return_counts=True)
     parent_edges = np.argsort(parents, kind="stable")
     parent_offsets = np.r_[0, np.cumsum(parent_sizes)].astype(np.int64)
+    bp_intervals = breakpoint_intervals(breakpoints) if breakpoints is not None else ()
     for number, locus in enumerate(loci):
         counts: list[tuple[int, int]] | NDArray[np.int64]
         children_text: list[str]
@@ -394,18 +503,23 @@ def detect_junctions(
             switch_fraction = float("nan")
             flip_adjusted = float("nan")
             mixing_log_lr = 0.0
+        elif not np.any(counts[:, 1] >= 2):
+            # Every decidable parent has n = 1, where 1/2 p + 1/2 (1-p) == 1/2 identically: q is unidentifiable.
+            switch_fraction = float(odd_total / decidable_total)
+            flip_adjusted = float("nan")
+            mixing_log_lr = 0.0
         else:
             mixture = mixture_terms(counts, SWITCH_GRID).sum(axis=1)
-            bounded = mixture_terms(
-                counts, np.r_[SWITCH_GRID[SWITCH_GRID < ceiling], max(ceiling, SWITCH_GRID[0])]
-            ).sum(axis=1)
+            below = mixture[SWITCH_GRID < ceiling]
+            boundary = float(mixture_terms(counts, np.array([max(ceiling, float(SWITCH_GRID[0]))])).sum())
+            bounded_max = max(float(below.max()), boundary) if below.size else boundary
             fraction_index = conv_argmax(mixture, reverse=rev)
             switch_fraction = float(odd_total / decidable_total)
             flip_adjusted = float(SWITCH_GRID[fraction_index])
-            mixing_log_lr = max(float(mixture.max() - bounded.max()), 0.0)
+            mixing_log_lr = max(float(mixture.max() - bounded_max), 0.0)
         nearest, distance = "", np.nan
-        if breakpoints is not None:
-            for start, end in breakpoint_intervals(breakpoints):
+        if bp_intervals:
+            for start, end in bp_intervals:
                 gap = max(int(start) - locus["right"], locus["left"] - int(end), 0)
                 # The first nearest interval (the last under the reversal); distance starts as NaN.
                 closer = (not gap > distance) if rev else (not gap >= distance)
@@ -417,8 +531,8 @@ def detect_junctions(
                 locus=f"{contig}:{number}",
                 left_bp=int(locus["left"]),
                 right_bp=int(locus["right"]),
-                calls_left_bp=int(locus["first"]),
-                calls_right_bp=int(locus["last"]),
+                calls_left_bp=math.floor(locus["first"]),
+                calls_right_bp=math.ceil(locus["last"]),
                 calls=len(locus["members"]),
                 parents_with_calls=locus["parent_count"],
                 odd_meioses=odd_total,
@@ -441,14 +555,15 @@ def detect_junctions(
         )
     tests = len(loci) * (len(loci) - 1) // 2
     scores = (
-        _pairing_log_lr(loci, parents, parent_offsets=parent_offsets, parent_edges=parent_edges)
+        _pairing_log_lr(loci, parents, parent_offsets=parent_offsets, parent_edges=parent_edges, positive_only=True)
         if len(loci) > 1
         else None
     )
     for i, locus in enumerate(loci):
         # The best pairing is the first locus with the largest positive score (the last under the reversal).
+        # Gate above floating-point summation drift so exact mathematical zeros never emit false pairings.
         j = -1 if scores is None else conv_argmax(scores[i], reverse=rev)
-        positive = j >= 0 and cast(np.ndarray, scores)[i, j] > 0.0
+        positive = j >= 0 and cast(np.ndarray, scores)[i, j] > 1e-12
         if positive:
             other = loci[j]
             both = locus["decidable"] & other["decidable"]
@@ -459,13 +574,16 @@ def detect_junctions(
             )
         rows[i]["pairing_tests"] = tests
     result = []
+    min_switch = float(SWITCH_GRID[0])
     for row in rows:
         adjusted = row["pairing_log_lr"] - (math.log(row["pairing_tests"]) if row["pairing_tests"] else 0.0)
         row["junction_log_lr"] = max(row["mixing_log_lr"], adjusted, 0.0)
         row["flagged"] = bool(row["junction_log_lr"] >= config.flag_log_likelihood_ratio)
         if row["flagged"]:
             row["interpretation"] = "junction"
-        elif row["all_or_none_parents"] and row["flip_adjusted_switch_fraction"] <= row["hotspot_ceiling"]:
+        elif row["all_or_none_parents"] and row["flip_adjusted_switch_fraction"] <= max(
+            row["hotspot_ceiling"], min_switch
+        ):
             row["interpretation"] = "parent_frame_flips"
         else:
             row["interpretation"] = "recombination_or_unresolved"

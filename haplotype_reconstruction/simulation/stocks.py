@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 
 import numpy as np
 
 from ..contracts.roles import freeze_record_arrays, record_field, schema_field
 from ..core.errors import InputError
-from .haplotypes import Mosaic, founder_mosaic, transmit
+from .haplotypes import Mosaic, founder_mosaic, keyed_stream, transmit
 from .pedigree import _map_crossovers
 from .structure import ContigStructure, sv_stream, structured_transmit
 
@@ -29,9 +27,7 @@ def stock_stream(name: str, seed: int, *key) -> np.random.Generator:
         "simulation.profile",
     ):
         raise ValueError(f"unknown generating stream {name!r}")
-    digest = hashlib.sha256(json.dumps([name, *key], ensure_ascii=True, separators=(",", ":")).encode()).digest()
-    words = [int.from_bytes(digest[i : i + 4], "little") for i in range(0, len(digest), 4)]
-    return np.random.default_rng(np.random.SeedSequence([int(seed), *words]))
+    return keyed_stream(name, seed, *key)
 
 
 @dataclass(frozen=True)

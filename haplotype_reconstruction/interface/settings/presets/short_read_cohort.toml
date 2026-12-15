@@ -20,3 +20,7 @@ site_loss_fine_window_bp = 300
 region_depth_cv = 0.27
 region_depth_window_bp = 4000
 count_dispersion = 0.0
+
+# The call-set layer's per-cell balance redraw does not apply to paired-end reads (the settings refuse a nonzero value).
+[simulation.artefacts]
+balance_dispersion = 0.0

@@ -25,7 +25,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numpy.typing import NDArray
 
 from ...core.kernels import bounded_team, kernel
@@ -40,7 +40,6 @@ __all__ = [
     "sample_read_scalars",
     "betabinom_log_pq",
     "ordered_yield_gl_hoisted",
-    "ordered_yield_gl",
     "ordered_yield_mixed_logs",
     "build_state_yield_table",
     "patch_allele_evidence_yield",
@@ -48,19 +47,9 @@ __all__ = [
     "patch_site_posteriors_yield",
 ]
 
-_F = types.float64
-_I64 = types.int64
 _PROB_FLOOR = 1e-12
 _DENOM_FLOOR = 1e-30
 _INV_TOL = 1e-12
-
-
-def _ro(dtype, ndim: int):
-    return types.Array(dtype, ndim, "C", readonly=True, aligned=True)
-
-
-def _rw(dtype, ndim: int):
-    return types.Array(dtype, ndim, "C", readonly=False, aligned=True)
 
 
 def _frozen(array: np.ndarray, dtype) -> np.ndarray:
@@ -70,7 +59,7 @@ def _frozen(array: np.ndarray, dtype) -> np.ndarray:
     return view
 
 
-@kernel(overloads=((_F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64, f64", cache=True, inline="always", nogil=True)
 def library_allele_balance(error, het):
     """Invert pre-error library allele balance (b_alt, b_ref) from (error, het) with exact 0/1 swap symmetry.
 
@@ -88,7 +77,7 @@ def library_allele_balance(error, het):
     return b_alt, b_ref
 
 
-@kernel(overloads=((_I64, _I64, _F, _F, _F, _F, _F),), cache=True, inline="always", nogil=True)
+@kernel(overloads="i64, i64, f64*5", cache=True, inline="always", nogil=True)
 def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
     """Log Beta-Binomial(alt; alt+ref, p*conc, q*conc) or Binomial(alt; alt+ref, p) without log C(dp, alt).
 
@@ -103,17 +92,23 @@ def betabinom_log_pq(alt, ref, p, q, inv, conc, bb_depth):
         p = 1.0 - _PROB_FLOOR
     if inv <= _INV_TOL:
         return alt * math.log(p) + ref * math.log(q)
+    dp = alt + ref
+    # Avoid lgamma(conc) catastrophic cancellation when conc is very large (small inv_eff near hemizygous deletion).
+    if inv < 1e-7 and dp <= 2048:
+        acc = 0.0
+        for j in range(alt):
+            acc += math.log(p + j * inv)
+        for j in range(ref):
+            acc += math.log(q + j * inv)
+        for j in range(dp):
+            acc -= math.log1p(j * inv)
+        return acc
     a = p * conc
     b = q * conc
     return (math.lgamma(alt + a) - math.lgamma(a)) + (math.lgamma(ref + b) - math.lgamma(b)) + bb_depth
 
 
-@kernel(
-    overloads=((_I64, _I64, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F),),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="i64, i64, f64*12", cache=True, inline="always", nogil=True)
 def ordered_yield_gl_hoisted(ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, bb_depth, rx, ry, m0, m2):
     """Normalized 4-state ordered likelihoods (g00, g01, g10, g11) for carrier pair (x, y) using hoisted scalars.
 
@@ -121,8 +116,14 @@ def ordered_yield_gl_hoisted(ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, b
     11 = hom-ALT. Normalized on the unordered scale g00 + 0.5*(g01 + g10) + g11 = 1, then mixed with
     optional directional allele-loss rates (m0: ALT loss, m2: REF loss). Strictly 0/1-swap equivariant:
     ``(ref <-> alt, b_alt <-> b_ref, l00 <-> l11, m0 <-> m2)`` swaps ``(g00 <-> g11, g01 <-> g10)``.
+
+    Heterozygote Beta-Binomial overdispersion scales by the haplotype-mixing variance factor
+    ``4 * u * (1 - u) = 4 * rx * ry / (rx + ry)^2`` (1 at equal yields ``rx == ry`` for exact continuity
+    with standard unordered GLs, and 0 at hemizygous deletion ``rx == 0`` or ``ry == 0`` so ``g10 == g11``
+    and ``g01 == g00`` exactly).
     """
-    if ref + alt <= 0:
+    dp = ref + alt
+    if dp <= 0:
         return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
 
     # (1, 0): x carries ALT (weight rx * b_alt), y carries REF (weight ry * b_ref)
@@ -152,8 +153,29 @@ def ordered_yield_gl_hoisted(ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, b
     p01 = w01 * one_me + v01 * e_n
     q01 = v01 * one_me + w01 * e_n
 
-    l10 = betabinom_log_pq(alt, ref, p10, q10, inv, conc, bb_depth)
-    l01 = betabinom_log_pq(alt, ref, p01, q01, inv, conc, bb_depth)
+    r_sum = rx + ry
+    if inv > _INV_TOL and r_sum > _DENOM_FLOOR:
+        if rx == ry:
+            inv_eff = inv
+            conc_eff = conc
+            bb_eff = bb_depth
+        else:
+            h_mix = (4.0 * rx * ry) / (r_sum * r_sum)
+            inv_eff = h_mix * inv
+            if inv_eff > _INV_TOL:
+                conc_eff = 1.0 / inv_eff
+                bb_eff = (math.lgamma(conc_eff) - math.lgamma(dp + conc_eff)) if (inv_eff >= 1e-7 or dp > 2048) else 0.0
+            else:
+                inv_eff = 0.0
+                conc_eff = 0.0
+                bb_eff = 0.0
+    else:
+        inv_eff = 0.0
+        conc_eff = 0.0
+        bb_eff = 0.0
+
+    l10 = betabinom_log_pq(alt, ref, p10, q10, inv_eff, conc_eff, bb_eff)
+    l01 = betabinom_log_pq(alt, ref, p01, q01, inv_eff, conc_eff, bb_eff)
 
     top = l00 if l00 >= l11 else l11
     if l10 > top:
@@ -181,48 +203,7 @@ def ordered_yield_gl_hoisted(ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, b
     return g00, g01, g10, g11
 
 
-@kernel(
-    overloads=((_I64, _I64, _F, _F, _F, _F, _F, _F, _F),),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
-def ordered_yield_gl(ref, alt, error, het, inverse, rx, ry, m0, m2):
-    """Standalone scalar ordered read-yield likelihoods (g00, g01, g10, g11) for one cell."""
-    dp = ref + alt
-    if dp <= 0:
-        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
-    e_clamped = error
-    if e_clamped < _PROB_FLOOR:
-        e_clamped = _PROB_FLOOR
-    elif e_clamped > 1.0 - _PROB_FLOOR:
-        e_clamped = 1.0 - _PROB_FLOOR
-    log_e = math.log(e_clamped)
-    log_1me = math.log1p(-e_clamped)
-    l00 = alt * log_e + ref * log_1me
-    l11 = ref * log_e + alt * log_1me
-    b_alt, b_ref = library_allele_balance(e_clamped, het)
-    if inverse > _INV_TOL:
-        conc = 1.0 / inverse
-        bb_depth = math.lgamma(conc) - math.lgamma(dp + conc)
-    else:
-        conc = 0.0
-        bb_depth = 0.0
-    return ordered_yield_gl_hoisted(
-        ref, alt, e_clamped, b_alt, b_ref, inverse, conc, l00, l11, bb_depth, rx, ry, m0, m2
-    )
-
-
-@kernel(
-    overloads=(
-        (
-            _I64, _I64, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F,
-        ),
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="i64, i64, f64*17", cache=True, inline="always", nogil=True)
 def ordered_yield_mixed_logs(
     ref, alt, e_n, b_alt, b_ref, inv, conc, l00, l11, bb_depth, rx, ry, m0, m2, q0, q2, eps, allele_misread, pair_mass
 ):
@@ -395,37 +376,13 @@ def sample_read_scalars(error: np.ndarray, het: np.ndarray):
     )
 
 
-def _patch_ae_overloads():
-    return tuple(
-        (
-            _rw(_F, 2),          # evidence [S, m]
-            _ro(_I64, 2),        # X0 [N, B]
-            _ro(_I64, 2),        # X1 [N, B]
-            _ro(_I64, 1),        # site_bin [m]
-            _ro(types.int8, 2),  # alleles [S, m]
-            _ro(gl_dtype, 3),    # site_gl [N, m, 3]
-            _ro(types.int32, 3), # counts_active [N, A_m, 2]
-            _ro(_F, 3),          # cohort_active [N, A_m, 2] (q0, q2)
-            _ro(types.bool_, 1), # excluded [N]
-            _ro(types.bool_, 1), # corrected [N]
-            _ro(_I64, 1),        # active_cols [A_m]
-            _ro(_F, 2),          # state_rho [S, A_m]
-            _ro(_F, 1),          # err [N]
-            _ro(_F, 1),          # log_e [N]
-            _ro(_F, 1),          # log_1me [N]
-            _ro(_F, 1),          # b_alt [N]
-            _ro(_F, 1),          # b_ref [N]
-            _F,                  # inverse
-            _ro(_F, 1),          # m0_active [A_m]
-            _ro(_F, 1),          # m2_active [A_m]
-            _F,                  # eps
-            _F,                  # allele_misread
-        )
-        for gl_dtype in (types.float32, _F)
-    )
-
-
-@kernel(overloads=_patch_ae_overloads(), cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        "f64[2], i64[2]:ro, i64[2]:ro, i64[1]:ro, i8[2]:ro, f32[3]:ro|f64[3]:ro, i32[3]:ro, f64[3]:ro, b[1]:ro, "
+        "b[1]:ro, i64[1]:ro, f64[2]:ro, f64[1]:ro*5, f64, f64[1]:ro, f64[1]:ro, f64, f64"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def _patch_allele_evidence_yield(
     evidence,
     X0,
@@ -499,10 +456,7 @@ def _patch_allele_evidence_yield(
                     ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
                     rx, ry, m0s, m2s, q0, q2, eps, allele_misread, 1.0,
                 )
-                if same:
-                    e0 = lg11 - lg00
-                else:
-                    e0 = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
+                e0 = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
                 e1 = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
             else:
                 g0 = float(site_gl[n, s, 0])
@@ -626,32 +580,13 @@ def patch_allele_evidence_yield(
     return evidence
 
 
-_SAMPLE_TERMS_OVERLOAD = (
-    (
-        _rw(_F, 1),          # e0 [w]
-        _rw(_F, 1),          # e1 [w]
-        _ro(_I64, 1),        # labels0 [w]
-        _ro(_I64, 1),        # labels1 [w]
-        _ro(types.int8, 2),  # alleles [S, w]
-        _ro(types.int32, 2), # counts_active [A_m, 2]
-        _ro(_F, 2),          # cohort [w, 3] (q0, q1, q2)
-        _ro(types.int32, 1), # site_slot [w]
-        _ro(_F, 2),          # state_rho [S, A_m]
-        _F,                  # err_n
-        _F,                  # log_e_n
-        _F,                  # log_1me_n
-        _F,                  # b_alt_n
-        _F,                  # b_ref_n
-        _F,                  # inverse
-        _ro(_F, 1),          # m0_active [A_m]
-        _ro(_F, 1),          # m2_active [A_m]
-        _F,                  # eps
-        _F,                  # allele_misread
+@kernel(
+    overloads=(
+        "f64[1], f64[1], i64[1]:ro, i64[1]:ro, i8[2]:ro, i32[2]:ro, f64[2]:ro, i32[1]:ro, f64[2]:ro, f64*6, "
+        "f64[1]:ro, f64[1]:ro, f64, f64"
     ),
+    cache=True, nogil=True,
 )
-
-
-@kernel(overloads=_SAMPLE_TERMS_OVERLOAD, cache=True, nogil=True)
 def _sample_yield_carrier_terms(
     e0,
     e1,
@@ -712,11 +647,8 @@ def _sample_yield_carrier_terms(
             rx, ry, m0_active[slot], m2_active[slot], cohort[i, 0], cohort[i, 2],
             eps, allele_misread, 1.0,
         )
-        if same:
-            e0[i] = lg11 - lg00
-        else:
-            e0[i] = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
-            e1[i] = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
+        e0[i] = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
+        e1[i] = (lg11 - lg10) if a0 >= 1 else (lg01 - lg00)
 
 
 def _active_miss_vectors(
@@ -809,37 +741,13 @@ def sample_yield_carrier_terms(
     return e0, e1
 
 
-def _patch_posteriors_overloads():
-    return tuple(
-        (
-            _rw(_F, 2),          # out [4, w]
-            _ro(_F, 3),          # post [B_loc, S, S]
-            _ro(_I64, 1),        # local_bin [w]
-            _ro(types.int8, 2),  # alleles [S, w]
-            _ro(gl_dtype, 2),    # gl [w, 3]
-            _ro(_F, 2),          # cohort [w, 3]
-            _F,                  # epsilon
-            _ro(_F, 2),          # flips [S, w]
-            _ro(_I64, 2),        # own_state [2, w]
-            _ro(_F, 2),          # own_flip [2, w]
-            _F,                  # allele_misread
-            _ro(types.int32, 1), # site_slot [w]
-            _ro(_F, 2),          # state_rho [S, A_m]
-            _ro(types.int32, 2), # counts_active [A_m, 2]
-            _F,                  # err_n
-            _F,                  # log_e_n
-            _F,                  # log_1me_n
-            _F,                  # b_alt_n
-            _F,                  # b_ref_n
-            _F,                  # inverse
-            _ro(_F, 1),          # m0_active [A_m]
-            _ro(_F, 1),          # m2_active [A_m]
-        )
-        for gl_dtype in (types.float32, _F)
-    )
-
-
-@kernel(overloads=_patch_posteriors_overloads(), cache=True, nogil=True)
+@kernel(
+    overloads=(
+        "f64[2], f64[3]:ro, i64[1]:ro, i8[2]:ro, f32[2]:ro|f64[2]:ro, f64[2]:ro, f64, f64[2]:ro, i64[2]:ro, "
+        "f64[2]:ro, f64, i32[1]:ro, f64[2]:ro, i32[2]:ro, f64*6, f64[1]:ro, f64[1]:ro"
+    ),
+    cache=True, nogil=True,
+)
 def _patch_site_posteriors_yield(
     out,
     post,

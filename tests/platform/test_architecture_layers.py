@@ -25,7 +25,6 @@ DEPENDENCIES = {
 SCIENCE_APIS = {
     "observation": {"discovery"},
     "selection": {"discovery", "assembly"},
-    "pedigree": {"painting"},
     "phase": {"painting"},
 }
 TASK_TYPES = {"TaskKey", "RecordKey", "ResourceRequest", "ResultRef", "Task"}

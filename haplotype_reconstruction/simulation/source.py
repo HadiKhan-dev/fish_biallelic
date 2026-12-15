@@ -14,10 +14,10 @@ read workers consume sample blocks with independently indexed per-sample streams
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -27,10 +27,10 @@ from ..contracts.source import ContigReads
 from ..core.errors import InputError, SettingsError
 from ..core.random import read_seeds, stream
 from .artefacts import ArtefactModel, ArtefactResult, apply_artefacts
-from .design import PedigreeRow, ReadModel, SimulationConfig, observed_indices
+from .design import ReadModel, observed_indices
 from .genealogy import mutations, separating_intervals_by_bp, separating_length
 from .haplotypes import Extent, Mosaic, alleles, founder_mosaic, source_at
-from .pedigree import PedigreeTable, materialise_founders, pair_founders, simulate_explicit_pedigree, simulate_pedigree
+from .pedigree import materialise_founders, pair_founders, simulate_explicit_pedigree, simulate_pedigree
 from .reads import (
     ReadInputs,
     contamination_levels,
@@ -38,6 +38,7 @@ from .reads import (
     exogenous_shares,
     library_error_factors,
     read_inputs,
+    sample_depth_factors,
 )
 from .sites import draw_site_set, realise_profile, relative_morgans
 from .stocks import stock_founders, stock_record, stock_stream
@@ -66,8 +67,6 @@ __all__ = [
     "FounderTemplate",
     "SourcePanel",
     "ContigSimulation",
-    "SimulationPlan",
-    "prepare_simulation",
     "contig_read_inputs",
     "contig_result",
 ]
@@ -249,7 +248,7 @@ class FounderTemplate:
 class ContigSimulation:
     """A whole-contig reads task with its already drawn seed and observed truth.
 
-    Offspring and ancestry hold [N][2] Mosaic pairs; no allele arrays are retained.
+    Offspring holds [N][2] Mosaic pairs; no allele arrays are retained.
     ``contig_read_inputs`` prepares read factors; sample tasks generate counts and
     ``contig_result`` combines counts with unchanged truth. These operations do not mutate
     this record. Each sample has its own stream (simulation/reads.py), so the sample
@@ -260,7 +259,6 @@ class ContigSimulation:
     sample_ids: tuple[str, ...] = record_field("obs", axes=(), units="1", dtype="tuple[str, ...]")
     positions: np.ndarray = record_field("obs", axes=(), units="1", dtype="np.ndarray")
     offspring: list = record_field("obs", axes=(), units="1", dtype="list")
-    ancestry: list = record_field("obs", axes=(), units="1", dtype="list")
     founders: list = record_field("obs", axes=(), units="1", dtype="list")
     panel: SourcePanel = record_field("obs", units="1", dtype="SourcePanel")
     crossovers: TruthCrossovers = record_field("obs", axes=(), units="1", dtype="TruthCrossovers")
@@ -280,101 +278,11 @@ class ContigSimulation:
     # Unsequenced contamination donors (explicit pedigrees): identifiers and their haplotype pairs (Mosaic).
     donor_ids: tuple[str, ...] = record_field("obs", dtype="tuple[str, ...]", default=())
     donor_haplotypes: tuple = record_field("obs", dtype="tuple", default=())
+    # Precomputed PSV mask bool[L] when collapsed paralogs are enabled (avoids redrawing PSV stream 3x per contig).
+    collapsed_psv: np.ndarray | None = record_field("obs", axes=("L",), dtype="bool | None", default=None)
 
     def __post_init__(self):
         freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class SimulationPlan:
-    """Shared pedigree truth and contig tasks in the configured contig order."""
-
-    generated: PedigreeTable = record_field("obs", axes=(), units="1", dtype="PedigreeTable")
-    observed: PedigreeTable = record_field("obs", axes=(), units="1", dtype="PedigreeTable")
-    contigs: tuple[ContigSimulation, ...] = record_field(
-        "obs", axes=(), units="1", dtype="tuple[ContigSimulation, ...]"
-    )
-
-
-def _materialise_contig_panel(task) -> SourcePanel:
-    """Module-scope callback for ordered contig materialisation, including thread pools."""
-    template, seed, index = task
-    return template.materialise(stream("simulation.founders", seed=seed, index=index))
-
-
-def prepare_simulation(
-    config: SimulationConfig,
-    seed: int,
-    templates: Sequence[FounderTemplate],
-    chromosome_maps: Sequence[ChromosomeGeneticMap],
-    *,
-    pedigree_rows: tuple[PedigreeRow, ...] | None = None,
-    cores: int = 1,
-    runner: Callable | None = None,
-    map_work: Callable | None = None,
-) -> SimulationPlan:
-    """Materialise founders and shared pedigree; return tasks with all read seeds bound.
-
-    Templates/maps follow config.contigs order. A supplied seed is already realised.
-    Explicit rows override cohorts and retain table observation. Input axes are not
-    mutated; unequal founder counts across contigs raise InputError before draws.
-    The runner executes independent child batches and returns indexed results.
-    ``map_work(function, items)`` (ordered, optional) draws the contigs' founders concurrently, each
-    from its own stream, so the founders are the same.
-    """
-    if len(templates) != len(config.contigs) or len(chromosome_maps) != len(config.contigs):
-        raise InputError("templates and generating maps must follow the configured contig axis")
-    if config.structure.enabled:
-        raise InputError("structural variants are generated contig by contig (prepare_contig), not by this planner")
-    if len({len(t.population) for t in templates}) != 1:
-        raise InputError("simulation contigs have different founder counts")
-    sites = [t.positions for t in templates]
-
-    panel_tasks = [(template, seed, c) for c, template in enumerate(templates)]
-    panels = list(
-        map(_materialise_contig_panel, panel_tasks)
-        if map_work is None
-        else map_work(_materialise_contig_panel, panel_tasks)
-    )
-    founders = [
-        pair_founders([founder_mosaic(panel.positions[0], int(h), int(h)) for h in panel.source_id]) for panel in panels
-    ]
-    common: dict[str, Any] = dict(
-        seed=seed,
-        recombination_rate=chromosome_maps[0].fallback_rate_per_bp,
-        mutation_rate=config.mutation_rate_per_bp,
-        chromosome_maps=[m if m.has_map else None for m in chromosome_maps],
-        budget=cores,
-        runner=runner,
-    )
-    if pedigree_rows is not None:
-        generated, simulated = simulate_explicit_pedigree(founders, sites, pedigree_rows, **common)
-        selected = np.asarray([i for i, row in enumerate(pedigree_rows) if row.observed], dtype=np.int64)
-    else:
-        generated, simulated = simulate_pedigree(founders, sites, config.cohorts, design=config.design, **common)
-        selected = observed_indices(generated.cohorts, config.design, seed)
-    observed = generated.take(selected)
-    analysed = {int(row): index for index, row in enumerate(selected)}
-    seeds = read_seeds(seed, len(config.contigs))
-    tasks = tuple(
-        ContigSimulation(
-            contig,
-            observed.samples,
-            sites[c],
-            [simulated[c].haplotypes[row] for row in selected],
-            [simulated[c].ancestry[row] for row in selected],
-            founders[c],
-            panels[c],
-            truth_crossovers(simulated[c].gametes, analysed, generated.samples, generated.cohorts),
-            config.depth,
-            config.reads,
-            seeds[c],
-            seed,
-            config.artefacts,
-        )
-        for c, contig in enumerate(config.contigs)
-    )
-    return SimulationPlan(generated, observed, tasks)
 
 
 def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
@@ -412,6 +320,14 @@ def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
         hap0, hap1, injected = inject(hap0, hap1, task.read_model.injected_outlier_rate,
                                       task.read_model.injected_outlier_pattern, task.seed, tuple(task.sample_ids))
     inputs = read_inputs(hap0, hap1, task.positions, task.depth, task.read_model, rng)
+    if task.read_model.depth_cv:
+        # Sample depth factor is a library-level genome-wide property keyed by (generating_seed, sample_id).
+        inputs = replace(
+            inputs,
+            factor=np.ascontiguousarray(
+                sample_depth_factors(task.sample_ids, task.read_model, task.generating_seed), dtype=np.float64
+            ),
+        )
     if injected is not None:
         inputs = replace(inputs, original0=original[0], original1=original[1], injected=injected)
     if task.read_model.exogenous_read_share:
@@ -435,7 +351,7 @@ def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
         # The copy's base: ALT at a PSV, the ancestral base elsewhere inside a segment (REF unless the reference genome
         # holds the derived allele), -1 outside every segment.
         inside = task.collapsed.index(task.positions) >= 0
-        psv = collapsed_psv_sites(task.collapsed, task.positions)
+        psv = task.collapsed_psv if task.collapsed_psv is not None else collapsed_psv_sites(task.collapsed, task.positions)
         allele = np.where(inside, (psv | task.panel.reference_derived).astype(np.int8), np.int8(-1)).astype(np.int8)
         inputs = replace(
             inputs,
@@ -453,7 +369,17 @@ def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
     present, copies = copy_alleles(
         task.offspring, task.structure, task.positions, task.panel.alleles, task.panel.source_id, paralog
     )
-    return replace(inputs, structure=StructureReads(present, copies, *paralog))
+    donor_present = donor_copies = None
+    if task.donor_ids:
+        donor_present, donor_copies = copy_alleles(
+            list(task.donor_haplotypes), task.structure, task.positions, task.panel.alleles, task.panel.source_id, paralog
+        )
+    return replace(
+        inputs,
+        structure=StructureReads(present, copies, *paralog),
+        donor_present=donor_present,
+        donor_copies=donor_copies,
+    )
 
 
 def contig_result(
@@ -552,7 +478,11 @@ def _structure_truth(task: ContigSimulation, inputs: ReadInputs) -> StructureTru
             collapsed_start=inputs.collapsed_start,
             collapsed_end=inputs.collapsed_end,
             collapsed_copies=inputs.collapsed_copies,
-            collapsed_psv_sites=np.flatnonzero(collapsed_psv_sites(task.collapsed, task.positions)).astype(np.int64),
+            collapsed_psv_sites=np.flatnonzero(
+                task.collapsed_psv
+                if task.collapsed_psv is not None
+                else collapsed_psv_sites(task.collapsed, task.positions)
+            ).astype(np.int64),
         )),
     )
 
@@ -720,7 +650,7 @@ def _contig_batches(active, function, batches):
             results.append(function(batch))
         else:
             placeholder = batch[4][0]
-            children = [(placeholder, placeholder, [np.empty(0), np.empty(0)]) for _ in pairs]
+            children = [(placeholder, [np.empty(0), np.empty(0)]) for _ in pairs]
             results.append((c, first, children))
     return results
 
@@ -735,7 +665,7 @@ def streamed_cross(config, seed, maps, rows, founder_count, *, active=None, foun
         axis[active], sites[active] = founders, positions
     common = dict(
         seed=seed,
-        recombination_rate=maps[0].fallback_rate_per_bp,
+        recombination_rate=[m.fallback_rate_per_bp for m in maps],
         mutation_rate=config.mutation_rate_per_bp,
         chromosome_maps=[m if m.has_map else None for m in maps],
         budget=1,
@@ -774,8 +704,10 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
     collapsed = draw_collapsed(
         config.structure, seed, contig, int(extent.start_bp), int(extent.end_bp), int(panel.total_sources)
     )
+    collapsed_psv = None
     if collapsed is not None:
-        panel = _with_psv_sites(panel, collapsed_psv_sites(collapsed, panel.positions))
+        collapsed_psv = collapsed_psv_sites(collapsed, panel.positions)
+        panel = _with_psv_sites(panel, collapsed_psv)
     # The generated extent is [1, length_bp], independently of its retained sites.
     # A terminal sentinel keeps the released no-map traversal on the whole extent.
     # Scalar clock origin and actual marker coordinates remain separate.
@@ -827,7 +759,6 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
         observed.samples,
         panel.positions,
         offspring,
-        offspring,
         founders,
         panel,
         truth_crossovers(simulated.gametes, analysed, generated.samples, generated.cohorts),
@@ -842,6 +773,7 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
         collapsed,
         donor_ids,
         donor_haplotypes,
+        collapsed_psv,
     )
 
 
@@ -873,7 +805,9 @@ def _contig_structure(config, seed, contig, extent, chromosome_map, records, pan
 
     Carriers: with a coalescent source, the derived state of a mutation on the source genealogy at each variant's
     anchor, replayed on the same trees as the sites (the source stream restarted; the traversal's draws do not depend
-    on the carried sets); with a file source, independent draws per source haplotype."""
+    on the carried sets); copy variants (deletions/duplications) draw mutations only on branches not ancestral to the
+    reference leaf so every placed variant has at least one carrier; with a file source, independent draws per source
+    haplotype."""
     model = config.structure
     if not model.enabled:
         return None
@@ -887,17 +821,22 @@ def _contig_structure(config, seed, contig, extent, chromosome_map, records, pan
         leaves = np.r_[populations, np.int64(reference)]
         length = float(relative_morgans(extent, chromosome_map, np.array([extent.end_bp]))[0])
 
-        def genealogy(anchors, uniforms):
+        def _replay(anchors, uniforms, exclude_leaf: int = -1):
             order = np.argsort(anchors, kind="stable")
             x = np.clip(relative_morgans(extent, chromosome_map, np.asarray(anchors, np.float64)[order]), 0, length)
             rng = stock_stream("simulation.source", seed, contig)
             derived = mutations(
                 leaves, parent, split, size, length, rng, np.array([0.0, length]),
                 np.ones((1, len(leaves)), bool), x, np.asarray(uniforms, np.float64)[order],
+                exclude_leaf=exclude_leaf,
             )
             result = np.empty_like(derived)
             result[:, order] = derived
             return result
 
-        return draw_structure(model, seed, contig, first, last, len(populations), genealogy)
+        return draw_structure(
+            model, seed, contig, first, last, len(populations),
+            _replay,
+            copy_genealogy=lambda anchors, uniforms: _replay(anchors, uniforms, exclude_leaf=len(leaves) - 1),
+        )
     return draw_structure(model, seed, contig, first, last, len(panel.source_id))

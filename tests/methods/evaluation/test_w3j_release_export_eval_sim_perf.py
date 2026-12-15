@@ -209,12 +209,11 @@ def test_b109_b252_stage_present_and_tie_sources_avoid_heavy_decodes(monkeypatch
     assert paint_reqs and paint_reqs[0][4] == {"panels": False, "emissions": False}
     assert refit_reqs and refit_reqs[0][4] == {"panels": False}
 
-    # tie_sources must validate founder_refit via receipt() and never call _read() on refit_records.
+    # tie_sources must skip founder_refit completely (it publishes no tie events) without calling _read() or request().
     calls.clear()
     monkeypatch.setattr(r, "_has", lambda contig, prefix: prefix == "founder_refit")
     assert r.tie_sources("chr1") == ()
-    assert not any(c[0] == "_read" and "refit" in c[1] for c in calls)
-    assert any(c[0] == "receipt" and c[2] == "chr1" for c in calls)
+    assert not any("refit" in str(c[1]) for c in calls)
 
 
 # ---------------------------------------------------------------------------
@@ -328,16 +327,24 @@ def test_b297b_validate_run_checks_only_selected_contigs(observation_fixture, tm
         contigs=sidecar.contigs,
         observation_axes=axes_by_contig.__getitem__,
     )
-    loaded: list[str] = []
+    loaded_axes: list[str] = []
+    loaded_full: list[str] = []
+    orig_axes = sidecar._truth_axes
     orig_truth = sidecar.truth
 
+    def spy_axes(contig):
+        loaded_axes.append(contig)
+        return orig_axes(contig)
+
     def spy_truth(contig):
-        loaded.append(contig)
+        loaded_full.append(contig)
         return orig_truth(contig)
 
+    monkeypatch.setattr(sidecar, "_truth_axes", spy_axes)
     monkeypatch.setattr(sidecar, "truth", spy_truth)
     sidecar.validate_run(reader, contigs=(first_contig,))
-    assert loaded == [first_contig]
+    assert loaded_axes == [first_contig]
+    assert loaded_full == []  # Never decompresses full haplotype/allele arrays during validate_run!
 
     with pytest.raises(InputError, match="unique names"):
         sidecar.validate_run(reader, contigs=("no_such_contig",))
@@ -358,30 +365,31 @@ def test_b297b_validate_run_checks_only_selected_contigs(observation_fixture, tm
         )
 
     for ped_stages in (("available",), ("all",), ("pedigree",)):
-        loaded.clear()
+        loaded_axes.clear()
         try:
             plan_evaluation(_plan_reader(), truth=sidecar, stages=ped_stages, contigs=(first_contig,))
         except InputError:
             # Explicit ("pedigree",) fails after validate_run because reader.pedigree() is None.
             assert ped_stages == ("pedigree",)
-        assert set(loaded) == set(sidecar.contigs)
+        assert set(loaded_axes) == set(sidecar.contigs)
 
-    loaded.clear()
+    loaded_axes.clear()
     _rep, planned_tasks, _ev_reader = plan_evaluation(
         _plan_reader(), truth=sidecar, stages=("founder_refit",), contigs=(first_contig,)
     )
-    assert loaded == [first_contig]
+    assert loaded_axes == [first_contig]
     assert [t.contig for t in planned_tasks] == [first_contig]
 
     # Single-use generator iterators for stages and contigs work cleanly on sidecar path.
-    loaded.clear()
+    loaded_axes.clear()
     gen_rep, gen_tasks, _gen_reader = plan_evaluation(
         _plan_reader(),
         truth=sidecar,
         stages=(s for s in ("founder_refit",)),
         contigs=(c for c in (first_contig,)),
     )
-    assert loaded == [first_contig]
+    assert loaded_axes == [first_contig]
+    assert loaded_full == []
     assert [t.contig for t in gen_tasks] == [first_contig]
     assert gen_tasks[0].founder_stages == ("founder_refit",)
     assert gen_rep["requested_stages"] == ["founder_refit"]
@@ -634,7 +642,7 @@ def test_b115b_identity_fast_path_matches_reference_exact():
     flags = {0: {0: np.asarray([int(positions[150])], dtype=np.int64)}}
     grid = dict(haplotypes=haplotypes, positions=positions)
 
-    # Standalone reference using legacy _window_labels and _row_window_label_sets.
+    # Standalone textbook reference for per-window single labels and label sets.
     W_SIZE = eval_identity.IDENTITY_WINDOW_MARKERS
     W = (markers + W_SIZE - 1) // W_SIZE
     marker_w = np.arange(markers) // W_SIZE
@@ -643,10 +651,47 @@ def test_b115b_identity_fast_path_matches_reference_exact():
     assert fast_single == eval_identity.identity_counts(panels, grid, counts, flags)
     assert fast_set == eval_identity.identity_set_counts(panels, grid, counts)
 
-    # Verify per-component single labels match legacy _window_labels exactly.
+    def _ref_window_labels(calls, index, window, haps, n_windows) -> np.ndarray:
+        labels = np.full((len(calls), n_windows), -1, np.int32)
+        for row in range(len(calls)):
+            called = calls[row] >= 0
+            where = window[called]
+            n = np.bincount(where, minlength=n_windows)
+            mismatches = np.stack(
+                [
+                    np.bincount(where, weights=calls[row, called] != haps[f, index[called]], minlength=n_windows)
+                    for f in range(len(haps))
+                ]
+            )
+            ordered = np.sort(mismatches, axis=0)
+            close = ordered[0] <= np.maximum(
+                eval_identity.LABEL_MIN_ERRORS, np.floor(eval_identity.LABEL_ERROR_FRACTION * n)
+            )
+            if len(haps) > 1:
+                close &= ordered[1] - ordered[0] >= eval_identity.LABEL_MARGIN
+            labels[row] = np.where(close & (n >= eval_identity.LABEL_MIN_CALLS), np.argmin(mismatches, axis=0), -1)
+        return labels
+
+    def _ref_row_window_label_sets(calls, index, window, haps, n_windows) -> np.ndarray:
+        if not len(haps):
+            return np.zeros((0, n_windows), dtype=bool)
+        called = calls >= 0
+        where = window[called]
+        n = np.bincount(where, minlength=n_windows)
+        called_index, values = index[called], calls[called]
+        mismatches = np.stack(
+            [np.bincount(where, weights=values != founder[called_index], minlength=n_windows) for founder in haps]
+        )
+        best = mismatches.min(axis=0)
+        labelled = (n >= eval_identity.LABEL_MIN_CALLS) & (
+            best <= np.maximum(eval_identity.LABEL_MIN_ERRORS, np.floor(eval_identity.LABEL_ERROR_FRACTION * n))
+        )
+        return (mismatches - best < eval_identity.LABEL_MARGIN) & labelled
+
+    # Verify per-component single labels match reference exactly.
     for sites, calls in panels:
         idx = np.searchsorted(positions, sites)
-        ref_lbl = eval_identity._window_labels(calls, idx, marker_w[idx], haplotypes, W)
+        ref_lbl = _ref_window_labels(calls, idx, marker_w[idx], haplotypes, W)
         occ_w, n_c, mm = eval_identity._component_window_mismatches(calls, idx, marker_w[idx], prepared)
         part = np.partition(mm, 1, axis=1)
         max_err = np.maximum(eval_identity.LABEL_MIN_ERRORS, np.floor(eval_identity.LABEL_ERROR_FRACTION * n_c))
@@ -654,8 +699,8 @@ def test_b115b_identity_fast_path_matches_reference_exact():
         got = np.full((len(calls), W), -1, dtype=np.int32)
         got[:, occ_w] = np.where(ok, np.argmin(mm, axis=1), -1)
         assert_array_equal(got, ref_lbl)
-        # Verify set labels match legacy _row_window_label_sets exactly.
-        ref_sets = np.stack([eval_identity._row_window_label_sets(row, idx, marker_w[idx], haplotypes, W) for row in calls])
+        # Verify set labels match reference exactly.
+        ref_sets = np.stack([_ref_row_window_label_sets(row, idx, marker_w[idx], haplotypes, W) for row in calls])
         got_sets = np.zeros((len(calls), founders, W), dtype=bool)
         base_ok = (n_c >= eval_identity.LABEL_MIN_CALLS) & (part[:, 0, :] <= max_err)
         got_sets[:, :, occ_w] = (mm - part[:, 0:1, :] < eval_identity.LABEL_MARGIN) & base_ok[:, None, :]
@@ -903,7 +948,7 @@ def test_b116_chunked_phase_counts_and_single_project_truth(monkeypatch):
     )
     task = EvaluationTask("chr1", names, (), ("available",))
     evaluate_task(task, reader)
-    assert len(project_calls) == 1  # Previously 2!
+    assert len(project_calls) == 0  # Zero-copy evaluation avoids deep-copying full ContigTruth!
 
 
 # ---------------------------------------------------------------------------

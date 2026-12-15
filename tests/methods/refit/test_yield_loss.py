@@ -13,8 +13,9 @@ Covers:
   synthetic deletion & haplotype-local bias recovery, uncarried/low-exposure founder preservation,
   out-of-bin flanking site skipping, clean Poisson / overdispersed NB / multi-library null FPR control,
   K = 30 linear scaling, thread-count invariance, and edge cases (N=0, K=0, K=1, m=0, N<=K, all-zero counts).
-- Loss-only founder refit: synchronous Jacobi sweeps (founder-row permutation & 0/1 swap invariance with >= 2
-  simultaneously depressed founders), one-sided -1 partner bounds guard, posterior-mass expected supporter
+- Loss-only founder refit: steepest-gain coordinate ascent with co-painted tie withholding (A24-01, 4.45; founder-row
+  permutation & 0/1 swap invariance with >= 2 simultaneously depressed founders), 0-carrier preservation (A24-05),
+  one-sided -1 partner bounds guard, posterior-mass expected supporter
   counts with REFIT_TIE_QUANTUM gating, intact-founder preservation in released & inference, strict Front-1A
   gated site_miss skipping & filtering from persisted ComponentRefit.yield_sites/yield_rho, PairArray counts
   in refit_chromosome, and QC-A corrected_rows exclusion.
@@ -79,11 +80,24 @@ from haplotype_reconstruction.science.shared.observation import misread_ordered,
 from haplotype_reconstruction.science.shared.parameters import YIELD_DIFF_TOLERANCE, YIELD_LOG_FLOOR
 from haplotype_reconstruction.science.shared.yield_loss import (
     build_state_yield_table,
-    ordered_yield_gl,
     patch_allele_evidence_yield,
     patch_site_posteriors_yield,
     sample_yield_carrier_terms,
 )
+
+
+def ordered_yield_gl(ref, alt, error, het, inverse, rx, ry, m0, m2):
+    """Local scalar wrapper around live ordered_yield_gl_hoisted (A38-D09 retired unused ordered_yield_gl)."""
+    dp = ref + alt
+    if dp <= 0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0
+    e_c = min(max(error, 1e-12), 1.0 - 1e-12)
+    l00 = alt * math.log(e_c) + ref * math.log1p(-e_c)
+    l11 = ref * math.log(e_c) + alt * math.log1p(-e_c)
+    b_alt, b_ref = shared_yl.library_allele_balance(e_c, het)
+    conc = (1.0 / inverse) if inverse > 1e-12 else 0.0
+    bb_d = (math.lgamma(conc) - math.lgamma(dp + conc)) if inverse > 1e-12 else 0.0
+    return shared_yl.ordered_yield_gl_hoisted(ref, alt, e_c, b_alt, b_ref, inverse, conc, l00, l11, bb_d, rx, ry, m0, m2)
 from haplotype_reconstruction.stages.graph import stage_kernel_modules
 from haplotype_reconstruction.stages.refit import records as refit_records
 from haplotype_reconstruction.store.container import CheckpointFile
@@ -94,6 +108,8 @@ pytestmark = pytest.mark.method_unit("fr10")
 
 # AGENTS 2.6: well above last-bit rounding drift and well below any meaningful scientific scale.
 RTOL, ATOL = 1e-9, 1e-10
+# The panel's kept-site mask of the one-site loss-only refit fixtures (every site kept).
+KEPT1 = np.ones(1, dtype=np.bool_)
 
 
 def _synthetic_cross(
@@ -210,14 +226,19 @@ def _py_ordered_yield_gl(ref: int, alt: int, err: float, het: float, inv: float,
         elif b_ref <= 0.0:
             b_alt, b_ref = 1.0, 0.0
 
+    # A08-B01 (v4.45.0): heterozygote Beta-Binomial overdispersion scales by the haplotype-mixing variance factor
+    # 4 * rx * ry / (rx + ry)^2 (1 at equal yields, 0 at a hemizygous deletion); the pre-4.45 reference used inv.
+    r_sum = rx + ry
+    inv_eff = (4.0 * rx * ry / (r_sum * r_sum)) * inv if r_sum > 1e-30 else 0.0
+
     def _log_pmf(p, q):
         if p < 1e-12:
             p, q = 1e-12, 1.0 - 1e-12
         elif q < 1e-12:
             q, p = 1e-12, 1.0 - 1e-12
-        if inv <= 1e-12:
+        if inv_eff <= 1e-12:
             return alt * math.log(p) + ref * math.log(q)
-        conc = 1.0 / inv
+        conc = 1.0 / inv_eff
         a, b = p * conc, q * conc
         return (
             (math.lgamma(alt + a) - math.lgamma(a))
@@ -387,7 +408,7 @@ def test_em_and_refit_exact_swap_equivariance_and_deletion_recovery():
     truth = syn["alleles"]
     released_base = truth.copy()
     inference_base = truth.copy()
-    panel_inference = truth.copy()
+    panel_kept = np.ones(n_sites, dtype=np.bool_)
     released_base[0, 55:85] = 1 - truth[0, 55:85]
     inference_base[0, 55:85] = 1 - truth[0, 55:85]
     released_base[2, 60] = -1
@@ -400,7 +421,7 @@ def test_em_and_refit_exact_swap_equivariance_and_deletion_recovery():
     cohort = syn["laws"]
 
     new_rel, new_inf = refit_yield_loss(
-        released_base, inference_base, panel_inference, labels, pair_mass, observed,
+        released_base, inference_base, panel_kept, labels, pair_mass, observed,
         counts, site_indices, cohort, est.active_sites, est.rho_loss,
         syn["error"], syn["het"], 0.02, 0.005, 0.001, 2,
         excluded_rows=corrected_rows, skip_ev_sites=skip_sites,
@@ -414,14 +435,22 @@ def test_em_and_refit_exact_swap_equivariance_and_deletion_recovery():
     assert_array_equal(new_rel[:, 65], released_base[:, 65])
     assert_array_equal(new_inf[:, 65], inference_base[:, 65])
     assert_array_equal(new_rel[2:, :], released_base[2:, :])
-    assert_array_equal(new_inf[2:, :], inference_base[2:, :])
-    assert new_rel[2, 60] == -1 and new_inf[2, 60] == truth[2, 60]
+    # M-B12 (4.45): at every re-evaluated column the inference is the released call at the kept sites (a withheld
+    # cell such as [2, 60] leaves the inference there); other columns keep the inference input untouched.
+    flagged = sorted(
+        int(s) for s, low in zip(est.active_sites, est.rho_loss.min(axis=0), strict=True)
+        if low < YIELD_LOSS_THRESHOLD and s != 65
+    )
+    expected_inf = inference_base.copy()
+    expected_inf[:, flagged] = new_rel[:, flagged]
+    assert_array_equal(new_inf, expected_inf)
+    assert new_rel[2, 60] == -1 and new_inf[2, 60] == (-1 if 60 in flagged else truth[2, 60])
 
     def _flip(arr):
         return np.where(arr >= 0, 1 - arr, -1).astype(np.int8)
 
     new_rel_s, new_inf_s = refit_yield_loss(
-        _flip(released_base), _flip(inference_base), _flip(panel_inference), labels, pair_mass, observed,
+        _flip(released_base), _flip(inference_base), panel_kept, labels, pair_mass, observed,
         counts_swap, site_indices, cohort[..., ::-1].copy(), est_s.active_sites, est_s.rho_loss,
         syn["error"], 1.0 - syn["het"], 0.02, 0.005, 0.001, 2,
         excluded_rows=corrected_rows, skip_ev_sites=skip_sites,
@@ -443,7 +472,7 @@ def test_em_and_refit_exact_swap_equivariance_and_deletion_recovery():
     assert_array_equal(est_c.active_sites, est.active_sites)
     assert_array_equal(est_c.rho_loss, est.rho_loss)
     rel_c, inf_c = refit_yield_loss(
-        released_base, inference_base, panel_inference, labels, pair_mass, observed,
+        released_base, inference_base, panel_kept, labels, pair_mass, observed,
         counts_corrupt, site_indices, cohort, est_c.active_sites, est_c.rho_loss,
         syn["error"], syn["het"], 0.02, 0.005, 0.001, 2,
         excluded_rows=corrected_rows, skip_ev_sites=skip_sites,
@@ -494,7 +523,7 @@ def test_uncarried_founder_keeps_unit_yield_and_untouched_alleles():
     observed = counts.sum(axis=2) > 0
     laws = np.full((n_samples, n_sites, 2), 0.25, dtype=np.float64)
     new_rel, new_inf = refit_yield_loss(
-        base, base, base, labels, pair_mass, observed, counts, site_indices, laws,
+        base, base, np.ones(n_sites, dtype=np.bool_), labels, pair_mass, observed, counts, site_indices, laws,
         est.active_sites, est.rho_loss, np.full(n_samples, 0.005), np.full(n_samples, 0.5),
         0.0, 0.01, 0.0, 2,
     )
@@ -504,7 +533,7 @@ def test_uncarried_founder_keeps_unit_yield_and_untouched_alleles():
 
 def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses():
     """BLOCKER-2 regression: >=2 simultaneously depressed founders are strictly invariant to founder-row
-    permutations and 0/1 swap (synchronous Jacobi sweeps), one-sided -1 partner cells are safely skipped,
+    permutations and 0/1 swap (coordinate ascent, A24-01), one-sided -1 partner cells are safely skipped,
     and supporters use REFIT_TIE_QUANTUM + rounded posterior-mass expected counts."""
     K = 4
     n_sites = 1
@@ -537,8 +566,8 @@ def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses
     ys = np.array([0], dtype=np.int64)
 
     rel_ref, inf_ref = refit_yield_loss(
-        base, base, base, labels, pm, obs, counts, sidx, laws, ys, rho,
-        err, het, 0.02, 0.01, 0.001, 2, mass_first=mf, mass_second=ms, sweeps=3,
+        base, base, KEPT1, labels, pm, obs, counts, sidx, laws, ys, rho,
+        err, het, 0.02, 0.01, 0.001, 2, mass_first=mf, mass_second=ms,
     )
 
     # 1. Exact permutation invariance across all 24 permutations of the 4 founder rows!
@@ -553,8 +582,8 @@ def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses
                 if 0 <= v < K:
                     lab_p[idx_n, t, 0] = int(inv_p[v])
         rel_p, inf_p = refit_yield_loss(
-            base[p], base[p], base[p], lab_p, pm, obs, counts, sidx, laws, ys, rho[p],
-            err, het, 0.02, 0.01, 0.001, 2, mass_first=mf, mass_second=ms, sweeps=3,
+            base[p], base[p], KEPT1, lab_p, pm, obs, counts, sidx, laws, ys, rho[p],
+            err, het, 0.02, 0.01, 0.001, 2, mass_first=mf, mass_second=ms,
         )
         assert_array_equal(rel_p[inv_p], rel_ref)
         assert_array_equal(inf_p[inv_p], inf_ref)
@@ -562,9 +591,9 @@ def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses
     # 2. Exact 0/1 swap equivariance with >= 2 depressed founders
     flip_base = np.where(base >= 0, 1 - base, -1).astype(np.int8)
     rel_s, inf_s = refit_yield_loss(
-        flip_base, flip_base, flip_base, labels, pm, obs, counts[..., ::-1].copy(), sidx,
+        flip_base, flip_base, KEPT1, labels, pm, obs, counts[..., ::-1].copy(), sidx,
         laws[..., ::-1].copy(), ys, rho, err, 1.0 - het, 0.02, 0.01, 0.001, 2,
-        mass_first=mf, mass_second=ms, sweeps=3,
+        mass_first=mf, mass_second=ms,
     )
     assert_array_equal(np.where(rel_s >= 0, 1 - rel_s, -1), rel_ref)
     assert_array_equal(np.where(inf_s >= 0, 1 - inf_s, -1), inf_ref)
@@ -575,11 +604,13 @@ def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses
     labels_only_onesided = np.array([[[0], [-1]], [[0], [-1]], [[0], [-1]]], dtype=np.int16)
     counts_huge = np.array([[[0, 40]], [[0, 40]], [[0, 40]]], dtype=np.int32)
     rel_os, _ = refit_yield_loss(
-        base, base, base, labels_only_onesided, np.ones((3, 1)), np.ones((3, 1), dtype=np.bool_),
+        base, base, KEPT1, labels_only_onesided, np.ones((3, 1)), np.ones((3, 1), dtype=np.bool_),
         counts_huge, sidx, np.full((3, 1, 2), 0.25), ys, rho,
         np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2,
     )
-    assert rel_os[0, 0] == -1  # all carriers had -1 partner -> zero valid evidence -> withheld
+    # A24-05 (4.45): every carrier has a -1 partner, so depressed founder 0 has no observed carrier at the site and
+    # keeps its upstream call (4.44 wiped it to -1); the bogus counts never enter.
+    assert rel_os[0, 0] == base[0, 0]
 
     # 4. Posterior-mass expected supporter counts + REFIT_TIE_QUANTUM gating
     # Two strong homozygous carriers of depressed founder 0 (each gives ev1 >> RELEASE_LOG_ODDS)
@@ -593,21 +624,21 @@ def test_refit_jacobi_permutation_invariance_partner_bounds_and_supporter_masses
     # Row masses [1.0, 0.3, 1.0]: 3rd sample has diff=0 (not counted!), active mass = 1.3 -> floor(1.8)=1 < 2 -> -1
     mf_low = np.array([[1.0], [0.3], [1.0]], dtype=np.float64)
     rel_low, _ = refit_yield_loss(
-        base_2, base_2, base_2, lab_2, pm_2, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
+        base_2, base_2, KEPT1, lab_2, pm_2, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
         np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2, mass_first=mf_low, mass_second=mf_low,
     )
     assert rel_low[0, 0] == -1
     # Row masses [1.0, 0.7, 1.0]: active mass = 1.7 -> floor(2.2)=2 >= 2 -> called 1!
     mf_hi = np.array([[1.0], [0.7], [1.0]], dtype=np.float64)
     rel_hi, _ = refit_yield_loss(
-        base_2, base_2, base_2, lab_2, pm_2, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
+        base_2, base_2, KEPT1, lab_2, pm_2, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
         np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2, mass_first=mf_hi, mass_second=mf_hi,
     )
     assert rel_hi[0, 0] == 1
     # Sub-quantum carrier check: a carrier with pair_mass=1e-10 gives |diff| < REFIT_TIE_QUANTUM and cannot support
     pm_tiny = np.array([[1.0], [1e-10], [0.0]], dtype=np.float64)
     rel_q, _ = refit_yield_loss(
-        base_2, base_2, base_2, lab_2, pm_tiny, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
+        base_2, base_2, KEPT1, lab_2, pm_tiny, obs_2, cnt_2, sidx, laws_2, ys, rho_2,
         np.full(3, 0.005), np.full(3, 0.5), 0.0, 0.01, 0.0, 2, mass_first=np.ones((3, 1)), mass_second=np.ones((3, 1)),
     )
     assert rel_q[0, 0] == -1
@@ -1057,11 +1088,13 @@ def test_refit_chromosome_pair_array_and_site_miss_persistence_filter():
         released: np.ndarray
         inference: np.ndarray
         positions: np.ndarray
+        kept: np.ndarray
 
         def site_indices(self) -> np.ndarray:
             return np.arange(n_sites, dtype=np.int64)
 
-    panel = _Panel(released=syn["alleles"].copy(), inference=syn["alleles"].copy(), positions=positions)
+    panel = _Panel(released=syn["alleles"].copy(), inference=syn["alleles"].copy(), positions=positions,
+                   kept=np.ones(n_sites, dtype=np.bool_))
     comp = SimpleNamespace(
         panel=panel,
         labels=paths,
@@ -1336,7 +1369,7 @@ def test_yield_kernels_compile_only_declared_overloads():
     explicit_sites = np.array([2, 5, 10], dtype=np.int64)
     explicit_rho = np.array([[0.1, 0.2, 0.05], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], dtype=np.float64)
     refit_yield_loss(
-        syn["alleles"], syn["alleles"], syn["alleles"], labels, np.ones((16, 40)), obs,
+        syn["alleles"], syn["alleles"], np.ones(40, dtype=np.bool_), labels, np.ones((16, 40)), obs,
         counts_ro, sidx, syn["laws"], explicit_sites, explicit_rho,
         syn["error"], syn["het"], 0.0, 0.01, 0.001, 2,
     )
@@ -1372,18 +1405,16 @@ def test_yield_kernels_compile_only_declared_overloads():
     shared_yl.library_allele_balance(0.01, 0.5)
     shared_yl.betabinom_log_pq(3, 5, 0.4, 0.6, 0.05, 20.0, -1.0)
     shared_yl.ordered_yield_gl_hoisted(5, 3, 0.01, 0.5, 0.5, 0.05, 20.0, -10.0, -12.0, -1.0, 0.2, 1.0, 0.0, 0.0)
-    ordered_yield_gl(5, 3, 0.01, 0.5, 0.05, 0.2, 1.0, 0.0, 0.0)
     shared_yl.ordered_yield_mixed_logs(5, 3, 0.01, 0.5, 0.5, 0.05, 20.0, -10.0, -12.0, -1.0, 0.2, 1.0, 0.0, 0.0, 0.25, 0.25, 0.01, 0.001, 1.0)
 
     for kern in (
         refit_yl._sample_site_depths,
         refit_yl._windowed_dp_from_counts,
-        refit_yl._founder_yield_em,
+        refit_yl._founder_yield_core,
         refit_yl._refit_yield_loss_kernel,
         shared_yl.library_allele_balance,
         shared_yl.betabinom_log_pq,
         shared_yl.ordered_yield_gl_hoisted,
-        shared_yl.ordered_yield_gl,
         shared_yl.ordered_yield_mixed_logs,
         shared_yl._patch_allele_evidence_yield,
         shared_yl._sample_yield_carrier_terms,
@@ -1693,9 +1724,19 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
             excluded, 4, mu_id, sdp_id, den_id,
         )
         hits = (est_id.active_sites >= 105) & (est_id.active_sites < 135)
-        assert int(np.count_nonzero(hits)) >= 25
+        region_rho = est_id.rho_loss[:, hits]
+        if label == "partial_loss":
+            assert int(np.count_nonzero(hits)) >= 25
+        else:
+            # A24-06 (4.45): the window-depth cap on the reference scale keeps intact founders at unit yield under a
+            # 4x duplication, so the loss channel no longer flags the region (4.44 flagged it with depressed intact
+            # founders); the duplication is reported by the copy-gain channel instead.
+            assert est_id.gain_sites is not None and est_id.gain_rho is not None
+            gain_hits = (est_id.gain_sites >= 105) & (est_id.gain_sites < 135)
+            assert int(np.count_nonzero(gain_hits)) >= 25
+            assert float(np.median(est_id.gain_rho[1, gain_hits])) >= 1.40
         # Intact founders 1..3 remain above YIELD_LOSS_THRESHOLD under both partial loss and 4x duplication.
-        assert float(np.median(est_id.rho_loss[1:, hits])) >= YIELD_LOSS_THRESHOLD
+        assert region_rho.size == 0 or float(np.median(region_rho[1:])) >= YIELD_LOSS_THRESHOLD
 
         labels_id = np.stack([np.repeat(x0_id, n_sites, axis=1), np.repeat(x1_id, n_sites, axis=1)], axis=1).astype(np.int16)
         act_cols = est_id.active_sites[hits]
@@ -1705,7 +1746,7 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
             base_wrong = truth_f1.copy()
             base_wrong[0, 105:135] = 1 - truth_f1[0, 105:135]
             rel_pl, _ = refit_yield_loss(
-                base_wrong, base_wrong, base_wrong, labels_id, np.ones((N, n_sites)), cnt_id.sum(2) > 0,
+                base_wrong, base_wrong, np.ones(n_sites, dtype=np.bool_), labels_id, np.ones((N, n_sites)), cnt_id.sum(2) > 0,
                 cnt_id, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
                 est_id.active_sites, est_id.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
                 0.0, 0.01, 0.0, 2,
@@ -1716,7 +1757,7 @@ def test_c11_astra_isolated_pair_fixture_and_k22_paired_controls():
         else:
             # 4x duplication control: intact founder alleles suffer zero false flips on any founder!
             rel_dup, _ = refit_yield_loss(
-                truth_f1, truth_f1, truth_f1, labels_id, np.ones((N, n_sites)), cnt_id.sum(2) > 0,
+                truth_f1, truth_f1, np.ones(n_sites, dtype=np.bool_), labels_id, np.ones((N, n_sites)), cnt_id.sum(2) > 0,
                 cnt_id, np.arange(n_sites, dtype=np.int64), np.full((N, n_sites, 2), 0.25),
                 est_id.active_sites, est_id.rho_loss, np.full(N, 0.005), np.full(N, 0.5),
                 0.0, 0.01, 0.0, 2,
@@ -1866,11 +1907,13 @@ def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
         released: np.ndarray
         inference: np.ndarray
         positions: np.ndarray
+        kept: np.ndarray
 
         def site_indices(self) -> np.ndarray:
             return np.arange(L, dtype=np.int64)
 
-    panel = _Panel(released=base_rel.copy(), inference=base_rel.copy(), positions=positions)
+    panel = _Panel(released=base_rel.copy(), inference=base_rel.copy(), positions=positions,
+                   kept=np.ones(L, dtype=np.bool_))
     comp = SimpleNamespace(
         panel=panel,
         labels=paths,
@@ -1955,6 +1998,13 @@ def test_c14b_all_five_move_regimes_provenance_and_summary(monkeypatch):
     monkeypatch.setattr(refit_run, "refit_alleles", _fake_refit_alleles)
     monkeypatch.setattr(refit_run, "estimate_component_yields", _fake_estimate_yields)
     monkeypatch.setattr(refit_run, "refit_yield_loss", _fake_refit_yield_loss)
+
+    def _no_artefacts(released, panel_kept, *args, **kwargs):
+        # The provenance regimes are FR10's; the M-B16 artefact withholding is exercised in test_artefact_withholding.
+        rel = np.asarray(released, dtype=np.int8)
+        return rel, np.where(np.asarray(panel_kept)[None, :], rel, -1).astype(np.int8), np.zeros(rel.shape, bool)
+
+    monkeypatch.setattr(refit_run, "withhold_artefact_alleles", _no_artefacts)
 
     rf = refit_chromosome(painting, ev, RefitParameters(), priors=priors, read_model=read_model)
     assert rf.schema == 7
@@ -2063,10 +2113,9 @@ def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_p
     enc = adapter.encode(rf)
     assert enc["schema"] == 7 and enc["refit"]["schema"] == 7
 
-    # Legacy 4.42.0 checkpoint compatibility: outer schema=7 with inner FounderRefit schema=2 decodes cleanly,
-    # while non-int schemas (e.g. float 2.0) must still be rejected.
-    decoded_legacy = adapter.decode({"schema": 7, "refit": {**enc["refit"], "schema": 2}})
-    assert decoded_legacy.schema == 7 and decoded_legacy.contig == "c1"
+    # Retired 4.42.0 inner schema=2 shim is removed (A24-20): both int 2 and float 2.0 are rejected.
+    with pytest.raises(InputError, match="schema"):
+        adapter.decode({"schema": 7, "refit": {**enc["refit"], "schema": 2}})
     with pytest.raises(InputError, match="schema"):
         adapter.decode({"schema": 7, "refit": {**enc["refit"], "schema": 2.0}})
 
@@ -2098,3 +2147,236 @@ def test_c14b_schema_7_round_trip_schema_6_rejection_and_validation_errors(tmp_p
         adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "move_source": np.array([0, 1, 3], dtype=np.uint8)}]}})
     with pytest.raises(InvariantError, match="yield_reversed_alleles"):
         adapter.decode({"schema": 7, "refit": {**enc["refit"], "components": [{**base_c, "yield_reversed_alleles": -1}]}})
+
+
+def test_a24_01_asymmetric_depressed_pair_converges():
+    """A24-01: asymmetric identifiable depressed pair (rho=[0.25, 0.60, 1.0], 8 (0,1) carriers with 6R/14A, start
+    [0,0,0]) converges cleanly to [0, 1, 0] instead of 2-cycling, and is equivariant under 0/1 swap and 0<->1 swap."""
+    K, N = 3, 8
+    base = np.array([[0], [0], [0]], dtype=np.int8)
+    labels = np.zeros((N, 2, 1), dtype=np.int16)
+    labels[:, 0, 0] = 0
+    labels[:, 1, 0] = 1
+    pm = np.ones((N, 1), dtype=np.float64)
+    obs = np.ones((N, 1), dtype=np.bool_)
+    counts = np.tile(np.array([6, 14], dtype=np.int32), (N, 1, 1))
+    laws = np.full((N, 1, 2), 0.25, dtype=np.float64)
+    rho = np.array([[0.25], [0.60], [1.0]], dtype=np.float64)
+    err = np.full(N, 0.005)
+    het = np.full(N, 0.5)
+
+    rel, inf = refit_yield_loss(
+        base, base, KEPT1, labels, pm, obs, counts, np.array([0], dtype=np.int64), laws,
+        np.array([0], dtype=np.int64), rho, err, het, 0.0, 0.005, 0.0, 2,
+    )
+    assert_array_equal(rel[:, 0], [0, 1, 0])
+    assert_array_equal(inf[:, 0], [0, 1, 0])
+
+    # 0/1 REF/ALT swap equivariance -> [1, 0, 1]
+    base_sw = (1 - base).astype(np.int8)
+    rel_sw, _ = refit_yield_loss(
+        base_sw, base_sw, KEPT1, labels, pm, obs, counts[..., ::-1].copy(), np.array([0], dtype=np.int64),
+        laws[..., ::-1].copy(), np.array([0], dtype=np.int64), rho, err, 1.0 - het, 0.0, 0.005, 0.0, 2,
+    )
+    assert_array_equal(rel_sw[:, 0], [1, 0, 1])
+
+    # Row-swap 0 <-> 1 equivariance -> [1, 0, 0]
+    perm = np.array([1, 0, 2], dtype=np.int64)
+    labels_p = labels.copy()
+    labels_p[:, 0, 0] = 1
+    labels_p[:, 1, 0] = 0
+    rel_p, _ = refit_yield_loss(
+        base[perm], base[perm], KEPT1, labels_p, pm, obs, counts, np.array([0], dtype=np.int64), laws,
+        np.array([0], dtype=np.int64), rho[perm], err, het, 0.0, 0.005, 0.0, 2,
+    )
+    assert_array_equal(rel_p[:, 0], [1, 0, 0])
+
+
+def test_a24_01_symmetric_depressed_pair_withholds():
+    """A24-01: symmetric unidentifiable depressed pair (rho=[0.40, 0.40, 1.0], 8 (0,1) carriers with 10R/10A, start
+    [0,0,0]) withholds both depressed rows [-1, -1, 0] rather than releasing a false homozygote."""
+    N = 8
+    base = np.array([[0], [0], [0]], dtype=np.int8)
+    labels = np.zeros((N, 2, 1), dtype=np.int16)
+    labels[:, 0, 0] = 0
+    labels[:, 1, 0] = 1
+    pm = np.ones((N, 1), dtype=np.float64)
+    obs = np.ones((N, 1), dtype=np.bool_)
+    counts = np.tile(np.array([10, 10], dtype=np.int32), (N, 1, 1))
+    laws = np.full((N, 1, 2), 0.25, dtype=np.float64)
+    rho = np.array([[0.40], [0.40], [1.0]], dtype=np.float64)
+    err = np.full(N, 0.005)
+    het = np.full(N, 0.5)
+
+    rel, inf = refit_yield_loss(
+        base, base, KEPT1, labels, pm, obs, counts, np.array([0], dtype=np.int64), laws,
+        np.array([0], dtype=np.int64), rho, err, het, 0.0, 0.005, 0.0, 2,
+    )
+    assert_array_equal(rel[:, 0], [-1, -1, 0])
+    assert_array_equal(inf[:, 0], [-1, -1, 0])
+
+
+def test_a24_05_zero_carrier_depressed_preserved():
+    """A24-05 + A24-11: depressed founder with 0 observed focal carriers (either uncarried or excluded via bool mask)
+    preserves upstream released and inference calls instead of wiping to -1."""
+    N = 6
+    base = np.array([[1], [0]], dtype=np.int8)
+    labels = np.ones((N, 2, 1), dtype=np.int16)  # all samples carry (1, 1), 0 carriers of depressed row 0
+    pm = np.ones((N, 1), dtype=np.float64)
+    obs = np.ones((N, 1), dtype=np.bool_)
+    counts = np.tile(np.array([12, 0], dtype=np.int32), (N, 1, 1))
+    laws = np.full((N, 1, 2), 0.25, dtype=np.float64)
+    rho = np.array([[0.20], [1.0]], dtype=np.float64)
+    err = np.full(N, 0.005)
+    het = np.full(N, 0.5)
+
+    rel, inf = refit_yield_loss(
+        base, base, KEPT1, labels, pm, obs, counts, np.array([0], dtype=np.int64), laws,
+        np.array([0], dtype=np.int64), rho, err, het, 0.0, 0.005, 0.0, 2,
+    )
+    assert_array_equal(rel[:, 0], [1, 0])
+    assert_array_equal(inf[:, 0], [1, 0])
+
+    # Also when row 0's sole carrier is masked by a boolean excluded_rows mask (A24-11).
+    labels2 = labels.copy()
+    labels2[0, 0, 0] = 0
+    excl_bool = np.array([True, False, False, False, False, False], dtype=np.bool_)
+    rel2, inf2 = refit_yield_loss(
+        base, base, KEPT1, labels2, pm, obs, counts, np.array([0], dtype=np.int64), laws,
+        np.array([0], dtype=np.int64), rho, err, het, 0.0, 0.005, 0.0, 2,
+        excluded_rows=excl_bool,
+    )
+    assert_array_equal(rel2[:, 0], [1, 0])
+    assert_array_equal(inf2[:, 0], [1, 0])
+
+
+def test_a24_06_duplication_does_not_trigger_false_deletion():
+    """A24-06: window-depth anchored ref_scale prevents false deletion calls on intact founders at small K
+    (K=2 [2.0, 1.0], K=3 [3.0, 1.0, 1.0]) and high-frequency collapsed paralogs (K=6 [1.0, 1.6x5]) while preserving
+    true deletion detection (K=6 [0.0, 1.0x5]) and capturing copy gains in gain_sites/gain_rho."""
+    # Realistic locus fraction (~8% of contig) so contig-wide sample mean depth mu[n] reflects baseline diploid depth.
+    n_sites = 600
+    positions = np.arange(1, n_sites + 1, dtype=np.int64) * 50
+    bin_edges = np.array([positions[0], positions[-1] + 1], dtype=np.int64)
+    site_indices = np.arange(n_sites, dtype=np.int64)
+    reg = slice(250, 300)
+
+    def _run_regime(seed: int, K: int, true_rho: list[float]):
+        rng = np.random.default_rng(seed)
+        # Balanced homozygote + heterozygote panel across all K founders
+        pairs = [(f, f) for f in range(K) for _ in range(4)]
+        pairs += [(a, b) for a in range(K) for b in range(a + 1, K) for _ in range(2)]
+        N = len(pairs)
+        x0 = np.array([[p[0]] for p in pairs], dtype=np.int64)
+        x1 = np.array([[p[1]] for p in pairs], dtype=np.int64)
+        ymap = np.ones((K, n_sites), dtype=np.float64)
+        for f, rv in enumerate(true_rho):
+            ymap[f, reg] = rv
+        r0 = ymap[x0[:, 0]]
+        r1 = ymap[x1[:, 0]]
+        dp = rng.poisson(16.0 * 0.5 * (r0 + r1)).astype(np.int32)
+        counts = np.ascontiguousarray(np.stack([dp, np.zeros_like(dp)], axis=-1), dtype=np.int32)
+        excl = np.zeros(N, dtype=np.bool_)
+        mu, site_dp, denom = contig_depth_profile(counts, excl)
+        return estimate_component_yields(
+            counts, site_indices, positions, x0, x1, bin_edges, excl, K, mu, site_dp, denom,
+        )
+
+    # 1. Duplication regimes: intact founders stay >= 0.85 in rho_loss (never false deletion < 0.70); gained >= 1.40.
+    # Evaluate inside [260, 290) (>= 500 bp inside the 2500 bp locus, clear of 1000 bp window boundary flanks).
+    for seed, K, true_rho, intact_rows, dup_rows in (
+        (101, 2, [2.0, 1.0], [1], [0]),
+        (102, 3, [3.0, 1.0, 1.0], [1, 2], [0]),
+        (103, 6, [1.0, 1.6, 1.6, 1.6, 1.6, 1.6], [0], [1, 2, 3, 4, 5]),
+    ):
+        est = _run_regime(seed, K, true_rho)
+        act_reg = (est.active_sites >= 260) & (est.active_sites < 290)
+        if np.any(act_reg):
+            assert float(np.median(est.rho_loss[intact_rows][:, act_reg])) >= 0.85
+            assert float(est.rho_loss[intact_rows][:, act_reg].min()) >= YIELD_LOSS_THRESHOLD
+        assert est.gain_sites is not None and est.gain_rho is not None
+        g_reg = (est.gain_sites >= 260) & (est.gain_sites < 290)
+        assert int(np.count_nonzero(g_reg)) >= 25
+        assert float(np.median(est.gain_rho[dup_rows][:, g_reg])) >= 1.40
+
+    # 2. Deletion regime (K=6, founder 0 deleted): rho_loss[0] <= 0.25, intact >= 0.85.
+    est_del = _run_regime(104, 6, [0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    del_reg = (est_del.active_sites >= 260) & (est_del.active_sites < 290)
+    assert int(np.count_nonzero(del_reg)) >= 25
+    assert float(np.median(est_del.rho_loss[0, del_reg])) <= 0.25
+    assert float(np.median(est_del.rho_loss[1:, del_reg])) >= 0.85
+
+
+def test_adv3_02_three_way_tie_freezes_only_copainted_rows():
+    """ADV3-02: in a >=3-way gain tie, only rows sharing an observed carrier with another tied row are frozen;
+    an innocent disjoint tied founder still flips cleanly and matches solving its component alone."""
+    K, M, N = 4, 1, 11
+    base = np.zeros((K, M), dtype=np.int8)
+    kept = np.ones(M, dtype=np.bool_)
+    # Founders 0 & 1 co-painted in 3 het samples (5,5) -> exact tie;
+    # Founder 2 co-painted ONLY with founder 3 in 3 het samples (5,5);
+    # Founder 3 pinned to 0 by 5 hom (3,3) samples (10,0) -> gain(0) == gain(1) == gain(2), gain(3) == 0.
+    labels = np.array(
+        [
+            [[0], [1]],
+            [[0], [1]],
+            [[0], [1]],
+            [[2], [3]],
+            [[2], [3]],
+            [[2], [3]],
+            [[3], [3]],
+            [[3], [3]],
+            [[3], [3]],
+            [[3], [3]],
+            [[3], [3]],
+        ],
+        dtype=np.int64,
+    )
+    pm = np.ones((N, M), dtype=np.float64)
+    obs = np.ones((N, M), dtype=np.bool_)
+    counts = np.zeros((N, M, 2), dtype=np.int32)
+    counts[:6, 0, :] = [5, 5]
+    counts[6:, 0, :] = [10, 0]
+    laws = np.full((N, M, 2), 0.25, dtype=np.float64)
+    rho = np.full((K, M), 0.25, dtype=np.float64)
+    err = np.full(N, 0.01, dtype=np.float64)
+    het = np.full(N, 0.5, dtype=np.float64)
+
+    rel, inf = refit_yield_loss(
+        base, base, kept, labels, pm, obs, counts, np.array([0], dtype=np.int64), laws,
+        np.array([0], dtype=np.int64), rho, err, het, 0.0, 0.01, 0.0, 2,
+    )
+    rel_alone, _ = refit_yield_loss(
+        base[2:], base[2:], kept, labels[3:] - 2, pm[3:], obs[3:], counts[3:], np.array([0], dtype=np.int64),
+        laws[3:], np.array([0], dtype=np.int64), rho[2:], err[3:], het[3:], 0.0, 0.01, 0.0, 2,
+    )
+    assert_array_equal(rel[:, 0], [-1, -1, 1, 0])
+    assert_array_equal(inf[:, 0], [-1, -1, 1, 0])
+    assert int(rel[2, 0]) == int(rel_alone[0, 0]) == 1
+
+    # Chain conflict: (0, 1) co-painted and (1, 2) co-painted, (0, 2) never co-painted, with equal gain on {0, 1, 2}:
+    # all three tied founders must be frozen regardless of founder ordering (no early break on pair (0, 1)).
+    K3 = 4
+    labels_c = np.array(
+        [
+            [[0], [1]], [[0], [1]], [[0], [1]],
+            [[1], [2]], [[1], [2]], [[1], [2]],
+            [[0], [3]], [[0], [3]], [[0], [3]],
+            [[2], [3]], [[2], [3]], [[2], [3]],
+            [[3], [3]], [[3], [3]], [[3], [3]], [[3], [3]], [[3], [3]], [[3], [3]],
+        ],
+        dtype=np.int64,
+    )
+    N3 = len(labels_c)
+    counts_c = np.zeros((N3, 1, 2), dtype=np.int32)
+    counts_c[:12, 0, :] = [5, 5]
+    counts_c[12:, 0, :] = [10, 0]
+    rel_c, _ = refit_yield_loss(
+        np.zeros((K3, 1), dtype=np.int8), np.zeros((K3, 1), dtype=np.int8), kept, labels_c,
+        np.ones((N3, 1)), np.ones((N3, 1), dtype=np.bool_), counts_c, np.array([0], dtype=np.int64),
+        np.full((N3, 1, 2), 0.25), np.array([0], dtype=np.int64), np.full((K3, 1), 0.25),
+        np.full(N3, 0.01), np.full(N3, 0.5), 0.0, 0.01, 0.0, 2,
+    )
+    # 0 has 6 het carriers (3 w/1, 3 w/3), 1 has 6 het carriers (3 w/0, 3 w/2), 2 has 6 het carriers (3 w/1, 3 w/3)
+    # -> exact 3-way gain tie among {0, 1, 2} with chain edges (0,1) and (1,2) -> all three frozen!
+    assert_array_equal(rel_c[:, 0], [-1, -1, -1, 0])

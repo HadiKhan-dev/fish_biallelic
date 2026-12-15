@@ -11,6 +11,7 @@ import dataclasses
 import enum
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from pathlib import PurePath
 
@@ -36,9 +37,14 @@ def jsonable(value):
     if isinstance(value, Mapping):
         result = {}
         for key, item in value.items():
+            if isinstance(key, enum.Enum):
+                key = key.value
             if not isinstance(key, (str, int, bool)):
                 raise TypeError(f"identity mapping keys must be strings or integers, not {type(key).__name__}")
-            result[str(key)] = jsonable(item)
+            name = str(key)
+            if name in result:
+                raise ValueError(f"identity mapping key collision on {name!r}")
+            result[name] = jsonable(item)
         return result
     if isinstance(value, (list, tuple)):
         return [jsonable(item) for item in value]
@@ -68,9 +74,27 @@ def array_digest(array) -> str:
     """SHA-256 (hex) of an array's dtype, shape and C-order bytes."""
     import numpy as np
 
-    contiguous = np.ascontiguousarray(array)
+    arr = np.asarray(array)
+    dtype = arr.dtype
+    if dtype.hasobject or dtype.fields is not None or dtype.subdtype is not None or dtype.metadata is not None:
+        raise TypeError(f"array_digest requires a plain array dtype, not {dtype!r}")
     digest = hashlib.sha256()
-    digest.update(contiguous.dtype.str.encode() + b"\0" + repr(contiguous.shape).encode() + b"\0")
-    if contiguous.size:  # an empty array (e.g. an empty M2 panel) has no bytes to add
-        digest.update(memoryview(contiguous).cast("B"))
+    digest.update(dtype.str.encode() + b"\0" + repr(arr.shape).encode() + b"\0")
+    if arr.size == 0:  # an empty array (e.g. an empty M2 panel) has no bytes to add
+        return digest.hexdigest()
+    if arr.ndim == 0:
+        digest.update(arr.tobytes())
+    elif arr.flags.c_contiguous:
+        digest.update(memoryview(arr).cast("B"))
+    elif arr.ndim >= 2:
+        row_bytes = math.prod(arr.shape[1:]) * dtype.itemsize
+        step = max(1, (4 << 20) // max(1, row_bytes))
+        for start in range(0, arr.shape[0], step):
+            chunk = np.ascontiguousarray(arr[start : start + step])
+            digest.update(memoryview(chunk).cast("B"))
+    else:
+        step = max(1, (4 << 20) // max(1, dtype.itemsize))
+        for start in range(0, arr.shape[0], step):
+            chunk = np.ascontiguousarray(arr[start : start + step])
+            digest.update(memoryview(chunk).cast("B"))
     return digest.hexdigest()

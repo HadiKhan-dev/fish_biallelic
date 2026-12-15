@@ -27,7 +27,6 @@ import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
-import numba
 import numpy as np
 
 from .kernels import kernel
@@ -41,8 +40,11 @@ NOISE_SCALE = 2.0**10
 
 
 def _power_of_two_ceiling(target: float) -> float:
-    """Round a positive finite target up to a power of two; math errors propagate."""
-    return math.ldexp(1.0, int(math.ceil(math.log2(target))))
+    """Round a positive finite target up to a power of two; domain/overflow errors propagate."""
+    if not math.isfinite(target) or target <= 0.0:
+        raise ValueError("power-of-two ceiling requires a positive finite value")
+    mantissa, exponent = math.frexp(target)
+    return target if mantissa == 0.5 else math.ldexp(1.0, exponent)
 
 
 def noise_quantum(motion: float) -> float:
@@ -85,7 +87,10 @@ def tie_quantum(scale: float, kind: str) -> float:
     No mutation. Unknown kind raises KeyError; numeric conversion/domain errors propagate.
     """
     floor, factor = QUANTUM_KINDS[kind]
-    target = max(floor, factor * abs(float(scale)))
+    scale_value = abs(float(scale))
+    if not math.isfinite(scale_value):
+        raise ValueError("tie quantum scale must be finite")
+    target = max(floor, factor * scale_value)
     return _power_of_two_ceiling(target)
 
 
@@ -105,6 +110,8 @@ class BlockQuanta:
     def for_scale(cls, scale: float) -> BlockQuanta:
         """Build frozen quanta without mutation; float conversion/domain errors propagate."""
         scale = abs(float(scale))
+        if not math.isfinite(scale):
+            raise ValueError("block quanta scale must be finite")
         return cls(scale=scale, **{kind: tie_quantum(scale, kind) for kind in QUANTUM_KINDS})
 
     @classmethod
@@ -123,6 +130,20 @@ def block_scale(likelihood: np.ndarray, observed: np.ndarray, cohort: np.ndarray
     likelihood = np.asarray(likelihood, dtype=np.float64)
     observed = np.asarray(observed, dtype=bool)
     cohort = np.asarray(cohort, dtype=np.float64)
+    if (
+        likelihood.ndim == 3
+        and observed.ndim == 2
+        and cohort.ndim == 3
+        and likelihood.shape == (observed.shape[0], observed.shape[1], 3)
+        and cohort.shape == (observed.shape[0], observed.shape[1], 2)
+    ):
+        total, certified = _fused_block_scale(
+            np.ascontiguousarray(likelihood),
+            np.ascontiguousarray(observed),
+            np.ascontiguousarray(cohort),
+        )
+        if certified:
+            return float(total)
     q0, q2 = cohort[..., 0], cohort[..., 1]
     q1 = np.maximum(0.0, 1.0 - q0 - q2)
     # the fit's floors (science.discovery.fixed_k.workspace._observed_log_emissions): each genotype likelihood at
@@ -130,34 +151,68 @@ def block_scale(likelihood: np.ndarray, observed: np.ndarray, cohort: np.ndarray
     floored = np.maximum(likelihood, 1e-300)
     mixture = q0 * floored[..., 0] + q1 * floored[..., 1] + q2 * floored[..., 2]
     maximum = np.maximum(mixture, 1e-300)
-    # -log through scalar libm (a Numba kernel calling math.log; NumPy's vectorised log takes CPU-dependent SIMD
-    # paths that can differ by an ulp), so the block scale, hence its quanta, is the same on every machine
-    oracle = _negative_log_where(np.ascontiguousarray(maximum), np.ascontiguousarray(observed))
-    return math.fsum(oracle.tolist())
+    # -log through scalar libm so the block scale, hence its quanta, is the same on every machine
+    return math.fsum(-math.log(value) for value in maximum[observed].tolist())
 
 
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.float64, 2, "C", readonly=readonly),
-            numba.types.Array(numba.boolean, 2, "C", readonly=mask_readonly),
-        )
-        for readonly in (False, True)
-        for mask_readonly in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
-def _negative_log_where(values, mask):
-    """float64[count of mask]: -log(values) at the masked cells (row-major order), by scalar libm."""
-    out = np.empty(int(mask.sum()), dtype=np.float64)
-    k = 0
-    for i in range(values.shape[0]):
-        for j in range(values.shape[1]):
-            if mask[i, j]:
-                out[k] = -math.log(values[i, j])
-                k += 1
-    return out
+@kernel(overloads="f64[3]:?, b[2]:?, f64[3]:?", cache=True, nogil=True)
+def _fused_block_scale(likelihood, observed, cohort):
+    """Certified TwoSum accumulation of block_scale over observed cells via scalar libm log."""
+    n_samples = likelihood.shape[0]
+    n_sites = likelihood.shape[1]
+    running = 0.0
+    errors = 0.0
+    inexact = 0.0
+    magnitude = 0.0
+    for i in range(n_samples):
+        for j in range(n_sites):
+            if not observed[i, j]:
+                continue
+            q0 = cohort[i, j, 0]
+            q2 = cohort[i, j, 1]
+            q1 = 1.0 - q0 - q2
+            if q1 < 0.0:
+                q1 = 0.0
+            g0 = likelihood[i, j, 0]
+            if g0 < 1e-300:
+                g0 = 1e-300
+            g1 = likelihood[i, j, 1]
+            if g1 < 1e-300:
+                g1 = 1e-300
+            g2 = likelihood[i, j, 2]
+            if g2 < 1e-300:
+                g2 = 1e-300
+            mix = q0 * g0 + q1 * g1 + q2 * g2
+            if mix < 1e-300:
+                mix = 1e-300
+            term = -math.log(mix)
+            before = running
+            total = before + term
+            virtual = total - before
+            err = (before - (total - virtual)) + (term - virtual)
+            running = total
+            low = errors
+            low_total = low + err
+            low_virtual = low_total - low
+            inexact += abs((low - (low_total - low_virtual)) + (err - low_virtual))
+            errors = low_total
+            magnitude += abs(term)
+    if magnitude == 0.0:
+        return 0.0, True
+    if magnitude <= 2.0**1000:
+        rounded = running + errors
+        if inexact == 0.0:
+            if rounded != 0.0:
+                return rounded, True
+        elif abs(rounded) >= 2.0**-500:
+            virtual = rounded - running
+            residual = (running - (rounded - virtual)) + (errors - virtual)
+            mantissa, exponent = math.frexp(abs(rounded))
+            half_spacing = math.ldexp(1.0, exponent - (55 if mantissa == 0.5 else 54))
+            bound = 2.0 * inexact
+            if bound < 0.5 * half_spacing and half_spacing - abs(residual) > bound:
+                return rounded, True
+    return 0.0, False
 
 
 @dataclass(frozen=True)
@@ -207,27 +262,14 @@ def _exact_key(value):
         if value.dtype.kind not in "biuSU":
             raise TypeError("content keys must be exact discrete data, not floats")
         return (value.shape, np.ascontiguousarray(value).tobytes())
-    if isinstance(value, float):
+    if isinstance(value, (float, np.floating)):
         raise TypeError("content keys must be exact discrete data, not floats")
+    if isinstance(value, tuple):
+        return tuple(_exact_key(item) for item in value)
     return value
 
 
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.float64, 1, layout, readonly=readonly),
-            numba.int64[::1],
-            numba.float64,
-            numba.float64,
-            numba.float64,
-            numba.boolean,
-        )
-        for layout in ("C", "A")
-        for readonly in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]:?|f64[1]:A|f64[1]:A:ro, i64[1], f64*3, b", cache=True, nogil=True)
 def _class_membership(x, exact_order, sign, quantum, guard, with_guard):
     """Scan consecutive float64 gaps with explicit non-finite and boundary guards."""
     n = len(x)
@@ -247,15 +289,13 @@ def _class_membership(x, exact_order, sign, quantum, guard, with_guard):
                 boundary_count += 1
         if position == 0 or (value != previous and not (value - previous <= quantum)):
             if position:
-                span = 0.0 if previous == start_value else previous - start_value
-                spans[current] = span if np.isfinite(span) else 0.0
+                spans[current] = 0.0 if previous == start_value else previous - start_value
             current += 1
             start_value = value
         classes[i] = current
         previous = value
     if n:
-        span = 0.0 if previous == start_value else previous - start_value
-        spans[current] = span if np.isfinite(span) else 0.0
+        spans[current] = 0.0 if previous == start_value else previous - start_value
     return classes, spans[: current + 1], boundary[:boundary_count]
 
 
@@ -288,30 +328,47 @@ def tie_classes(
     n = len(x)
     if np.isnan(x).any():
         raise ValueError("tie classes of NaN are undefined")
-    if quantum <= 0.0:
-        raise ValueError("the tie quantum must be positive")
+    if not math.isfinite(quantum) or quantum <= 0.0:
+        raise ValueError("the tie quantum must be positive and finite")
     keys = [(_exact_key(content[i]) if content is not None else i) for i in range(n)]
     sign = -1.0 if descending else 1.0
-    exact_order = sorted(range(n), key=lambda i: (sign * x[i], keys[i]))
+    xs = x.tolist()
+    sx = [-v for v in xs] if descending else xs
+    exact_order = sorted(range(n), key=lambda i: (sx[i], keys[i]))
+    exact_arr = np.asarray(exact_order, dtype=np.int64)
     classes, spans_array, boundary = _class_membership(
         x,
-        np.asarray(exact_order, dtype=np.int64),
+        exact_arr,
         sign,
         float(quantum),
         0.0 if motion is None else BOUNDARY_GUARD * float(motion),
         motion is not None,
     )
     wide = spans_array > WIDE_CLASS_QUANTA * quantum
+    if len(spans_array) == n:
+        if secondary is not None:
+            for i in range(n):
+                _exact_key(secondary[i])
+        return TieClasses(
+            order=exact_arr,
+            classes=classes,
+            spans=spans_array,
+            quantum=float(quantum),
+            wide_classes=int(np.count_nonzero(wide)),
+            boundary_gaps=tuple(boundary.tolist()),
+        )
     second = [(_exact_key(secondary[i]) if secondary is not None else ()) for i in range(n)]
 
     last = (
         [conv_key(key, reverse=reverse) for key in keys] if reverse_conventions(reverse) else keys
     )  # the arbitrary component
+    cls_list = classes.tolist()
+    wide_list = wide.tolist()
 
     def decision_key(i):
-        c = classes[i]
-        if wide[c]:
-            return (c, sign * x[i], second[i], last[i])
+        c = cls_list[i]
+        if wide_list[c]:
+            return (c, sx[i], second[i], last[i])
         return (c, 0.0, second[i], last[i])
 
     order = np.asarray(sorted(range(n), key=decision_key), dtype=np.int64)
@@ -680,10 +737,7 @@ def motion(kind: str, scale: float = 0.0) -> float | None:
 
     No mutation; an unknown kind raises KeyError and numeric conversion errors propagate.
     """
-    value = ASSEMBLY_MOTION.get(kind)
-    if value is None:
-        return None
-    absolute, relative = value
+    absolute, relative = ASSEMBLY_MOTION[kind]
     scale = abs(float(scale)) if math.isfinite(scale) else 0.0
     return max(absolute, relative * scale) or None
 
@@ -698,9 +752,9 @@ def relevant_boundaries(
     cut: int | None = None,
 ) -> int:
     """Boundary-guard events of one decision: the gaps that decide it lying within BOUNDARY_GUARD noise motions of
-    q -- for a winner the gap between the best class and the next, for a truncation that keeps ``cut`` items the
-    gaps entering and leaving the class the cut falls in. Gaps elsewhere in the list
-    do not decide the winner or truncation.
+    q -- for a winner the gap between the best class and the next plus consecutive gaps inside the best class, for a
+    truncation that keeps ``cut`` items the gaps entering, inside and leaving the class the cut falls in. Gaps
+    elsewhere in the list do not decide the winner or truncation.
 
     Inputs are unchanged; values and classes must share one element axis. NumPy/index errors propagate.
     """
@@ -714,12 +768,13 @@ def relevant_boundaries(
     np.minimum.at(low, classes, signed)
     np.maximum.at(high, classes, signed)
     if cut is None:
-        targets = [0]
+        focus_class = 0
+        targets = (0,)
     else:
         if cut <= 0 or cut >= len(ties_value.order):
             return 0
-        cut_class = int(classes[ties_value.order[cut - 1]])
-        targets = [cut_class - 1, cut_class]
+        focus_class = int(classes[ties_value.order[cut - 1]])
+        targets = (focus_class - 1, focus_class)
     guard = BOUNDARY_GUARD * float(motion_value)
     events = 0
     for c in targets:
@@ -727,6 +782,14 @@ def relevant_boundaries(
             gap = low[c + 1] - high[c]
             if np.isfinite(gap) and abs(gap - quantum_value) <= guard:
                 events += 1
+    members = signed[classes == focus_class]
+    if len(members) >= 2:
+        members.sort()
+        for i in range(1, len(members)):
+            if members[i] != members[i - 1]:
+                gap = float(members[i] - members[i - 1])
+                if math.isfinite(gap) and abs(gap - quantum_value) <= guard:
+                    events += 1
     return events
 
 
@@ -781,6 +844,8 @@ def truncate(items: list, ties_value: TieClasses, limit: int, cap: int | None = 
         Does not mutate items or tie arrays. Nonempty inputs require a positive limit and matching element axes;
     index errors propagate.
     """
+    if limit <= 0:
+        return []
     order = [int(i) for i in ties_value.order]
     if len(order) <= limit:
         return [items[i] for i in order]

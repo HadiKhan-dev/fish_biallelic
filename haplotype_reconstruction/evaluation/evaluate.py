@@ -121,13 +121,16 @@ def pedigree_counts(
     known = set(names)
     if tuple(edges.sample_ids) != sample_ids:
         raise InputError("pedigree edges and calls differ in sample order")
+    n_samples = len(sample_ids)
     parent_sets = [set() for _ in sample_ids]
     for parent, child in zip(edges.parents, edges.children, strict=True):
-        parent_sets[child].add(sample_ids[parent])
+        parent_idx, child_idx = int(parent), int(child)
+        if not (0 <= parent_idx < n_samples and 0 <= child_idx < n_samples):
+            raise InputError(f"pedigree edge index out of range: parent={parent_idx}, child={child_idx}")
+        parent_sets[child_idx].add(sample_ids[parent_idx])
     issued = dict.fromkeys(PARENT_STATES, 0)
     correct = dict.fromkeys(PARENT_STATES, 0)
     partial = correct_partial = unresolved = 0
-    n_samples = len(sample_ids)
     groups: dict[str, SecondParentSet] = {}
     for group in second_parent_sets:
         sample_idx = int(group.sample)
@@ -380,6 +383,9 @@ def collect(report: dict, results) -> tuple[list, list]:
     if removed:
         # Site QC ran on the simulation: the totals' denominators are the kept sites only (SITE_QC_INTERPRETATION).
         report["totals"]["site_qc_removed_sites"] = removed
+    absent = sum(row.get("structurally_absent_cells", 0) for row in report["chromosomes"])
+    if absent:
+        report["totals"]["structurally_absent_cells"] = absent
     _phase_shares(report["totals"])
     report["totals"]["phase_set_n50_bp"] = totals.get("all", {}).get("phase_set_n50_bp", 0)
     report["totals"]["released_phase_set_n50_bp"] = totals.get("all", {}).get("released_phase_set_n50_bp", 0)
@@ -399,8 +405,12 @@ def write_evaluation(
     destination.mkdir(parents=True, exist_ok=True)
     with atomic_path(destination / "summary.json") as temporary:
         temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    chromosome_rows = [
+        {key: value for key, value in row.items() if key != "qc_removed_positions"}
+        for row in report["chromosomes"]
+    ]
     for filename, rows in (
-        ("chromosomes.csv", report["chromosomes"]),
+        ("chromosomes.csv", chromosome_rows),
         ("phase_groups.csv", report["phase_groups"]),
         ("founders.csv", report["founders"]),
         ("founder_components.csv", component_rows),
@@ -430,6 +440,8 @@ def phase_scores(
     true_alleles = np.asarray(truth.alleles, dtype=np.int8)
     positions = np.asarray(truth.positions)
     final_positions = np.asarray(product["positions"])
+    if len(final_positions) > 1 and not bool(np.all(final_positions[1:] > final_positions[:-1])):
+        raise InputError(f"{contig}: final positions must be strictly increasing")
     removed_sites = 0
     truth_columns = None
     if len(final_positions) < len(positions):
@@ -447,22 +459,21 @@ def phase_scores(
     if not np.array_equal(final_positions, positions):
         raise InputError(f"{contig}: final positions differ from truth")
     absent_intervals = None
-    absent_cells: int | None = None
     if truth.structure is not None:
         # A haplotype inside a deletion it carries has no allele there: such cells are scored as uncalled,
         # while truth-free released phase sets and spans continue to read the unmodified released calls.
-        absent_cells = 0
         del_starts, del_ends, del_carries = truth.structure.deletion_intervals(positions)
         if len(del_starts):
             absent_intervals = (del_starts, del_ends, del_carries)
     undetermined = product.get("frame_undetermined")
+    undetermined_bit = None if undetermined is not None and np.asarray(undetermined).dtype == np.bool_ else 2
     breaks, offsets = product.get("phase_breaks"), product.get("phase_break_offsets")
     sample_breaks = (
         None
         if breaks is None or offsets is None
         else [np.asarray(breaks)[offsets[i] : offsets[i + 1]] for i in range(len(names))]
     )
-    counts, spans, released = released_phase_counts(
+    counts, spans, released, called_alleles, raw_absent_cells = released_phase_counts(
         calls,
         true_alleles,
         np.asarray(product["component_ids"]),
@@ -470,37 +481,13 @@ def phase_scores(
         positions,
         sample_breaks,
         sample_order=order,
-        undetermined_bit=2,
+        undetermined_bit=undetermined_bit,
         truth_columns=truth_columns,
         absent_intervals=absent_intervals,
+        return_allele_counts=True,
     )
     total_alleles = int(calls.size)
-    called_alleles = 0
-    chunk = 65_536
-    absent_scratch = np.empty(min(chunk, len(positions)), dtype=np.bool_) if absent_intervals is not None else None
-    for sample in range(len(names)):
-        source = int(order[sample])
-        sample_dels = np.flatnonzero(absent_intervals[2][sample]) if absent_intervals is not None else ()
-        for left in range(0, len(positions), chunk):
-            right = min(len(positions), left + chunk)
-            sub = calls[source, left:right]
-            if len(sample_dels):
-                assert absent_scratch is not None and absent_intervals is not None and absent_cells is not None
-                mask = absent_scratch[: right - left]
-                mask[:] = False
-                for d in sample_dels:
-                    a_lo = max(left, int(absent_intervals[0][d]))
-                    a_hi = min(right, int(absent_intervals[1][d]))
-                    if a_lo < a_hi:
-                        mask[a_lo - left : a_hi - left] = True
-                n_abs = int(np.count_nonzero(mask))
-                if n_abs:
-                    absent_cells += n_abs
-                    called_alleles += int(np.count_nonzero(sub[~mask] >= 0))
-                else:
-                    called_alleles += int(np.count_nonzero(sub >= 0))
-            else:
-                called_alleles += int(np.count_nonzero(sub >= 0))
+    absent_cells: int | None = raw_absent_cells if truth.structure is not None else None
     columns: MetricRow = dict(total_alleles=total_alleles, called_alleles=called_alleles)
     if removed_sites:
         columns["site_qc_removed_sites"] = removed_sites
@@ -552,6 +539,7 @@ class _PreparedFounderTruth:
 
     positions: np.ndarray
     founder_truth: np.ndarray
+    founder_truth_t: np.ndarray
     represented: np.ndarray
     counts: Any
     grid: dict[str, np.ndarray]
@@ -561,22 +549,20 @@ class _PreparedFounderTruth:
 
 def prepare_founder_truth(truth: ContigTruth) -> _PreparedFounderTruth:
     """Precompute founder truth tables once per contig for reuse across all evaluated founder stages."""
-    from .founders import represented_ancestry
     from .identity import copy_counts, identity_window_diversity, prepare_identity_truth
 
     positions = np.asarray(truth.positions)
     founder_truth = np.asarray(truth.founder_haplotypes, dtype=np.int8)
-    represented = represented_ancestry(truth.painting, positions, len(founder_truth))
-    founder_absent = None
-    if truth.structure is not None:
-        # A founder haplotype's alleles inside a deletion it carries were never sequenced anywhere.
-        founder_absent = truth.structure.founder_absent(positions)
-        represented = represented & ~founder_absent
+    founder_absent = None if truth.structure is None else truth.structure.founder_absent(positions)
+    # A founder haplotype's alleles inside a deletion it carries were never sequenced anywhere:
+    # copy_counts zeroes them directly and represented = counts > 0 stays consistent with strata.
     counts = copy_counts(truth.painting, positions, len(founder_truth), absent=founder_absent)
+    represented = counts > 0
     grid = {"haplotypes": founder_truth, "positions": positions}
     return _PreparedFounderTruth(
         positions=positions,
         founder_truth=founder_truth,
+        founder_truth_t=np.ascontiguousarray(founder_truth.T, dtype=np.int8),
         represented=represented,
         counts=counts,
         grid=grid,
@@ -600,6 +586,7 @@ def score_founder_stage(
         prepared_truth.represented,
         contig=contig,
         stage=stage,
+        truth_t=prepared_truth.founder_truth_t,
     )
     for name, values in stratum_counts(panels, matches, prepared_truth.grid, prepared_truth.counts).items():
         summary.update({f"{name}_copy_{key}": value for key, value in values.items()})
@@ -612,6 +599,98 @@ def score_founder_stage(
     return summary, components, matches
 
 
+def _score_founder_stages(
+    contig: str,
+    truth: ContigTruth,
+    stages: Sequence[str],
+    load_panels,
+) -> tuple[list[MetricRow], list[MetricRow], list[MetricRow]]:
+    """Score founder stages one at a time, releasing each stage's panels immediately after scoring."""
+    founders: list[MetricRow] = []
+    component_rows: list[MetricRow] = []
+    matching_rows: list[MetricRow] = []
+    if not stages:
+        return founders, component_rows, matching_rows
+    prepared_truth = prepare_founder_truth(truth)
+    for stage in stages:
+        stage_panels = load_panels(stage)
+        summary, components, matches = score_founder_stage(
+            stage, stage_panels, contig=contig, prepared_truth=prepared_truth
+        )
+        del stage_panels
+        founders.append(summary)
+        component_rows.extend(components)
+        matching_rows.extend(matches)
+    return founders, component_rows, matching_rows
+
+
+def _score_recombination(
+    recombination: Recombination,
+    truth: ContigTruth,
+    names: Sequence[str],
+    *,
+    filter_children: set[str] | None = None,
+) -> tuple[MetricRow, MetricRow]:
+    """Score one contig's recombination map, returning (map_metrics, reported_interval_metrics)."""
+    events = true_crossover_events(truth.crossovers)
+    switches = None if truth.structure is None else true_switch_events(truth.crossovers, truth.structure)
+    if filter_children is not None:
+        events = {key: val for key, val in events.items() if key[1] in filter_children}
+        if switches is not None:
+            switches = {key: val for key, val in switches.items() if key[1] in filter_children}
+    map_metrics = map_counts(recombination, events, names, switches)
+    reported = {key: map_metrics.pop(key) for key in REPORTED_INTERVAL_COLUMNS}
+    return map_metrics, reported
+
+
+def _score_contig_products(
+    contig: str,
+    truth: ContigTruth,
+    names: Sequence[str],
+    requested: Sequence[str],
+    founder_stages: Sequence[str],
+    *,
+    load_panels,
+    load_phase,
+    load_recombination,
+    parent_counts: np.ndarray | None = None,
+) -> ChromosomeEvaluation:
+    """Shared per-contig orchestration for both preloaded ChromosomeInput and streaming EvaluationTask."""
+    from .tasks import ChromosomeEvaluation
+
+    automatic = tuple(requested) in (("available",), ("all",))
+    if tuple(truth.sample_ids) != tuple(names):
+        raise InputError(f"{contig}: simulation truth sample axis differs")
+    founders, component_rows, matching_rows = _score_founder_stages(contig, truth, founder_stages, load_panels)
+    row: MetricRow = dict(contig=contig, sites=len(truth.positions))
+    phase_groups: list[MetricRow] = []
+    skipped: list[str] = []
+    reported: MetricRow = {}
+    if automatic or "family_phase" in requested:
+        phase = load_phase()
+        if phase is not None:
+            columns, phase_groups = phase_scores(phase, truth, names, parent_counts, contig=contig)
+            del phase
+            row.update(columns)
+            _phase_shares(row)
+        elif not automatic:
+            raise InputError(f"{contig}: no completed family phase")
+        else:
+            skipped.append(f"{contig}/family_phase")
+    if automatic or "recombination" in requested:
+        recombination = load_recombination()
+        if recombination is not None:
+            map_metrics, reported = _score_recombination(recombination, truth, names)
+            del recombination
+            row.update(map_metrics)
+        elif not automatic:
+            raise InputError(f"{contig}: no completed recombination map")
+        else:
+            skipped.append(f"{contig}/recombination")
+    row.update(reported)
+    return ChromosomeEvaluation(row, founders, component_rows, matching_rows, phase_groups, skipped)
+
+
 def evaluate_chromosome(
     inputs: ChromosomeInput, names: Sequence[str], requested: Sequence[str], *, parent_counts: np.ndarray | None = None
 ) -> ChromosomeEvaluation:
@@ -620,50 +699,17 @@ def evaluate_chromosome(
     No I/O, clock, logging or thread-state changes occur here. All inputs are borrowed;
     output row dictionaries are new. Invalid sample/position axes raise InputError.
     """
-    from .tasks import ChromosomeEvaluation
-
-    contig, truth = inputs.contig, inputs.truth
-    automatic = tuple(requested) in (("available",), ("all",))
-    founders: list[MetricRow] = []
-    component_rows: list[MetricRow] = []
-    matching_rows: list[MetricRow] = []
-    phase_groups: list[MetricRow] = []
-    skipped: list[str] = []
-    if tuple(truth.sample_ids) != tuple(names):
-        raise InputError(f"{contig}: simulation truth sample axis differs")
-    positions = np.asarray(truth.positions)
-    if inputs.founders:
-        prepared_truth = prepare_founder_truth(truth)
-        for stage, stage_panels in inputs.founders.items():
-            summary, components, matches = score_founder_stage(
-                stage, stage_panels, contig=contig, prepared_truth=prepared_truth
-            )
-            founders.append(summary)
-            component_rows.extend(components)
-            matching_rows.extend(matches)
-    row: MetricRow = dict(contig=contig, sites=len(positions))
-    reported = {}
-    if automatic or "family_phase" in requested:
-        if inputs.phase is not None:
-            columns, phase_groups = phase_scores(inputs.phase, truth, names, parent_counts, contig=contig)
-            row.update(columns)
-            _phase_shares(row)
-        elif not automatic:
-            raise InputError(f"{contig}: no completed family phase")
-        else:
-            skipped.append(f"{contig}/family_phase")
-    if automatic or "recombination" in requested:
-        if inputs.recombination is not None:
-            switches = None if truth.structure is None else true_switch_events(truth.crossovers, truth.structure)
-            map_metrics = map_counts(inputs.recombination, true_crossover_events(truth.crossovers), names, switches)
-            reported = {key: map_metrics.pop(key) for key in REPORTED_INTERVAL_COLUMNS}
-            row.update(map_metrics)
-        elif not automatic:
-            raise InputError(f"{contig}: no completed recombination map")
-        else:
-            skipped.append(f"{contig}/recombination")
-    row.update(reported)
-    return ChromosomeEvaluation(row, founders, component_rows, matching_rows, phase_groups, skipped)
+    return _score_contig_products(
+        inputs.contig,
+        inputs.truth,
+        names,
+        requested,
+        tuple(inputs.founders),
+        load_panels=lambda stage: inputs.founders[stage],
+        load_phase=lambda: inputs.phase,
+        load_recombination=lambda: inputs.recombination,
+        parent_counts=parent_counts,
+    )
 
 
 def parent_counts_of(edges: ParentEdges | None, names: Sequence[str]) -> np.ndarray | None:
@@ -695,6 +741,8 @@ def plan_evaluation(
     names, requested = tuple(manifest.sample_ids), tuple(stages)
     if not requested or set(requested) - set((*EVALUATION_STAGES, "available", "all")):
         raise InputError("unrecognized evaluation stages")
+    if len(set(requested)) != len(requested):
+        raise InputError("evaluation stages must be unique")
     automatic = requested in (("available",), ("all",))
     if not automatic and {"all", "available"} & set(requested):
         raise InputError("all/available cannot be mixed with explicit stages")
@@ -704,7 +752,8 @@ def plan_evaluation(
             raise InputError("evaluation contigs must be unique names in this simulation")
         selected = tuple(c for c in selected if c in contigs)
     report = new_report(manifest.seed, names, requested, reader.checkpoints)
-    pedigree = reader.pedigree()
+    need_pedigree = automatic or "pedigree" in requested or "family_phase" in requested
+    pedigree = reader.pedigree() if need_pedigree else None
     if automatic or "pedigree" in requested:
         if pedigree is not None:
             report["pedigree"] = pedigree_counts(
@@ -714,22 +763,22 @@ def plan_evaluation(
         elif not automatic:
             raise InputError("no completed genome-wide pedigree")
     parent_counts = parent_counts_of(None if pedigree is None else pedigree.edges, names)
+    explicit_founders = () if automatic else tuple(stage for stage in requested if stage in FOUNDER_STAGES)
+    explicit_downstream = () if automatic else tuple(stage for stage in ("family_phase", "recombination") if stage in requested)
     tasks = []
     for contig in selected:
-        found = [stage for stage in FOUNDER_STAGES if reader.stage_present(contig, stage)]
-        chosen = (
-            found[-1:]
-            if requested == ("available",)
-            else found
-            if requested == ("all",)
-            else [stage for stage in requested if stage in FOUNDER_STAGES]
-        )
-        for stage in chosen:
-            if stage not in found:
-                raise InputError(f"{contig}: no completed {stage} product")
-        if not automatic:
-            for stage in ("family_phase", "recombination"):
-                if stage in requested and not reader.stage_present(contig, stage):
+        if requested == ("available",):
+            latest = next((stage for stage in reversed(FOUNDER_STAGES) if reader.stage_present(contig, stage)), None)
+            chosen: tuple[str, ...] = () if latest is None else (latest,)
+        elif requested == ("all",):
+            chosen = tuple(stage for stage in FOUNDER_STAGES if reader.stage_present(contig, stage))
+        else:
+            for stage in explicit_founders:
+                if not reader.stage_present(contig, stage):
                     raise InputError(f"{contig}: no completed {stage} product")
-        tasks.append(EvaluationTask(contig, names, tuple(chosen), requested, parent_counts))
+            for stage in explicit_downstream:
+                if not reader.stage_present(contig, stage):
+                    raise InputError(f"{contig}: no completed {stage} product")
+            chosen = explicit_founders
+        tasks.append(EvaluationTask(contig, names, chosen, requested, parent_counts))
     return report, tuple(tasks)

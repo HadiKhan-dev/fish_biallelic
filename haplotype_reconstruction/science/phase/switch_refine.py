@@ -27,11 +27,11 @@ import math
 from typing import Any
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from scipy.optimize import brentq
 
-from ...core.errors import InvariantError
-from ...core.kernels import bounded_team, kernel
+from ...core.kernels import bounded_team, kernel, overload_table
+from ...core.numerics import log_add
 from ..shared.cohort import dosage_window
 from ..shared.observation import misread_ordered, misread_unordered
 from ..shared.parameters import YIELD_DIFF_TOLERANCE
@@ -45,6 +45,7 @@ from ..shared.yield_loss import (
     library_allele_balance,
 )
 from .kernels import slot_init
+from .model import pedigree_depths
 from .parameters import (
     CAL_REF_MAX_CELLS,
     CAL_REF_MIN_CELLS,
@@ -77,25 +78,7 @@ _ONE_MINUS_EPS = float(np.nextafter(1.0, 0.0))
 # kernel transparently dispatches to the exact O(W * n0 * n1) log-space fallback.
 _LINEAR_TAU_FLOOR = 1e-80
 _LINEAR_Z_FLOOR = 1e-250
-_CHECKPOINT_STRIDE = 128
-
-_F = types.float64
-_I = types.int64
-_B = types.boolean
-_I8 = types.int8
-_F1 = types.Array(_F, 1, "C", False, aligned=True)
-_F2 = types.Array(_F, 2, "C", False, aligned=True)
-_F2_RO = types.Array(_F, 2, "C", True, aligned=True)
-_F3 = types.Array(_F, 3, "C", False, aligned=True)
-_F4 = types.Array(_F, 4, "C", False, aligned=True)
-_F32_2 = types.Array(types.float32, 2, "C", False, aligned=True)
-_I1 = types.Array(_I, 1, "C", False, aligned=True)
-_I1_RO = types.Array(_I, 1, "C", True, aligned=True)
-_I32_1_RO = types.Array(types.int32, 1, "C", True, aligned=True)
-_I32_2_RO = types.Array(types.int32, 2, "C", True, aligned=True)
-_I2 = types.Array(_I, 2, "C", False, aligned=True)
-_I8_2 = types.Array(_I8, 2, "C", False, aligned=True)
-_B2 = types.Array(_B, 2, "C", False, aligned=True)
+_CHECKPOINT_STRIDE = 512
 
 _EMPTY_F2 = np.empty((0, 0), dtype=np.float64)
 _EMPTY_F2.setflags(write=False)
@@ -103,119 +86,55 @@ _EMPTY_F2_W = np.empty((0, 0), dtype=np.float64)
 _EMPTY_F3_W = np.empty((0, 0, 0), dtype=np.float64)
 _EMPTY_F4_W = np.empty((0, 0, 0, 0), dtype=np.float64)
 _EMPTY_I1_W = np.empty(0, dtype=np.int64)
-_EMPTY_I2 = np.empty((0, 0), dtype=np.int64)
 _EMPTY_I32_RO = np.empty(0, dtype=np.int32)
 _EMPTY_I32_RO.setflags(write=False)
 _EMPTY_I32_2_RO = np.empty((0, 2), dtype=np.int32)
 _EMPTY_I32_2_RO.setflags(write=False)
 
-_OVERLOADS = {
-    "_count_interior_cells": ((_I1_RO, _I32_1_RO, _I, _I1, _B2),),
-    "_gather_strided_interior_cells": ((_F2_RO, _I1_RO, _I32_1_RO, _I, _I1, _B2, _I, _I1),),
-    "_interior_epsilon_score": ((_F2, _I1, _F, _F),),
-    "contract_bin_b1": tuple(
-        (
-            _F3,
-            _I,
-            _I,
-            types.Array(_F, 2, "C", readonly=ro0, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro0, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro1, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro1, aligned=True),
-            _I,
-        )
-        for ro0 in (False, True)
-        for ro1 in (False, True)
-    ),
-    "_unlinked_parent_bin_marginals": ((_F4, _F4),),
-    "contract_site_zone_bin_const": tuple(
-        (
-            _F3,
-            _I,
-            _F2,
-            _I,
-            _I,
-            types.Array(_F, 2, "C", readonly=ro0, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro0, aligned=True),
-            _B,
-            types.Array(_F, 2, "C", readonly=ro1, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro1, aligned=True),
-            _B,
-            _I,
-            _I,
-        )
-        for ro0 in (False, True)
-        for ro1 in (False, True)
-    ),
-    "contract_site_zone_meiosis": tuple(
-        (
-            _F3,
-            _I,
-            _F3,
-            _I,
-            _I,
-            types.Array(_F, 2, "C", readonly=ro0, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro0, aligned=True),
-            _B,
-            types.Array(_F, 2, "C", readonly=ro1, aligned=True),
-            types.Array(_F, 2, "C", readonly=ro1, aligned=True),
-            _B,
-            _I,
-        )
-        for ro0 in (False, True)
-        for ro1 in (False, True)
-    ),
-    "_is_flat_gl": ((_F, _F, _F),),
-    "read_sharing_temper": ((_I1, _F32_2, _F, _F),),
-    "_log_label_pair_message": ((_F2, _I1, _I1, _I),),
-    "_lse2": ((_F, _F),),
-    "_failure_edge_params": ((_F, _F, _F),),
-    "_step_log_fwd_2d": ((_F2, _I, _I, _F, _F, _F, _F, _F, _F1),),
-    "_step_log_bwd_2d": ((_F2, _I, _I, _F, _F, _F, _F, _F, _F1),),
-    "_step_lin_fwd_2d": ((_F2, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F, _F, _F1),),
-    "_step_lin_bwd_2d": ((_F2, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F, _F, _F1),),
-    "_boundary_step_log_dense": (
-        (_F2, _I, _I, _F, _F, _F, _F, _F1, _B, types.Omitted(-1.0)),
-        (_F2, _I, _I, _F, _F, _F, _F, _F1, _B, _F),
-    ),
-    "_site_pair_ratio": ((_I8, _I8, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F, _F),),
-    "_site_em_tile_inplace": (
-        (
-            _F2, _F2, _F1, _F1, _I, _I, _I,
-            _F2, _F2, _F2, _F2,
-            _I8_2, _F2, _I2, _F2, _F32_2, _F2, _F1, _F, _F, _F, _F1,
-            _I32_1_RO, _F2_RO, _I32_2_RO, _F, _F, _F, _F, _F, _F,
+_SITE_EM_TAIL = "i8[2], f64[2], i64[2], f64[2], f32[2], f64[2]"
+_CAL_TAIL = "i32[1]:ro, f64[2]:ro, i32[2]:ro, f64*6"
+_SITE_ZONE_FB_SPEC = (
+    f"i64, i64, f64[2]*4, {_SITE_EM_TAIL}, f64[1], f64, f64,"
+    f" f64[3], f64[3], f64[1]*3, f64, f64, f64[1], f64[4], i64[1], f64[3], {_CAL_TAIL}, omit(False)|b"
+)
+_OVERLOADS = overload_table(
+    {
+        "_interior_epsilon_score_stream": "f64[2]:ro, i64[1]:ro, i32[1]:ro, i64, i64[1], b[2], f64, f64",
+        "_contract_sparse_core": (
+            "f64[3], i64, f64[3], b, i64, i64, f64[2]:ro, f64[2]:ro, b, f64[2]:ro, f64[2]:ro, b, i64, i64"
         ),
-    ),
-    "_site_zone_fb_log_dense": (
-        (_F3, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F1, types.Omitted(None)),
-        (_F3, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F1, types.none),
-        (_F3, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F1, _F1),
-    ),
-    "_site_zone_fb_dense": (
-        (_F3, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F1, types.Omitted(None)),
-        (_F3, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F1, types.none),
-        (_F3, _F2, _F2, _F1, _F1, _I, _I, _F, _F, _F1, _F1),
-    ),
-    "_site_zone_fb_gauge_onthefly_log": (
-        (
-            _I, _I, _F2, _F2, _F2, _F2,
-            _I8_2, _F2, _I2, _F2, _F32_2, _F2, _F1, _F, _F,
-            _F3, _F3, _F1, _F1, _F1, _F, _F, _F1,
-            _F4, _I1, _F3,
-            _I32_1_RO, _F2_RO, _I32_2_RO, _F, _F, _F, _F, _F, _F,
+        "_unlinked_parent_bin_marginals": "f64[4], f64[4]",
+        "_joint_bin_posteriors_g": "f64[4], f64[4]",
+        "_is_flat_gl": "f64*3",
+        "read_sharing_temper": "i64[1], f32[2], f64, f64",
+        "_failure_edge_params": "f64*3",
+        "_log_edge_params": "i64, i64, f64*5",
+        "_step_log_fwd_2d": "f64[2], i64, i64, f64*5, f64[1]",
+        "_step_log_bwd_2d": "f64[2], i64, i64, f64*5, f64[1]",
+        "_step_lin_fwd_2d": "f64[2]*3, f64[1], f64[1], i64, i64, f64*4, f64[1]",
+        "_step_lin_bwd_2d": "f64[2]*3, f64[1], f64[1], i64, i64, f64*4, f64[1]",
+        "_boundary_step_log_dense": "f64[2], i64, i64, f64*4, f64[1], b, omit(-1.0)|f64",
+        "_site_pair_ratio": "i8, i8, f64*14",
+        "_site_em_ratios": f"f64[2], i64, {_SITE_EM_TAIL}, f64*3, f64[1], {_CAL_TAIL}",
+        "_site_em_tile_inplace": (
+            f"f64[2], f64[2], f64[1], f64[1], i64*3, f64[2]*4, {_SITE_EM_TAIL}, f64[1], f64*3, f64[1], {_CAL_TAIL}"
         ),
-    ),
-    "_site_zone_fb_gauge_onthefly": (
-        (
-            _I, _I, _F2, _F2, _F2, _F2,
-            _I8_2, _F2, _I2, _F2, _F32_2, _F2, _F1, _F, _F,
-            _F3, _F3, _F1, _F1, _F1, _F, _F, _F1,
-            _F4, _I1, _F3,
-            _I32_1_RO, _F2_RO, _I32_2_RO, _F, _F, _F, _F, _F, _F,
+        "_site_em_lin_tile_inplace": (
+            f"f64[2], f64[2], f64[1], f64[1], i64*3, f64[2]*4, {_SITE_EM_TAIL}, f64[1], f64*3, f64[1], {_CAL_TAIL}"
         ),
-    ),
-}
+        "_check_linear_safe": "f64[1]*3, i64, i64, f64, f64, f64[1], f64[1]",
+        "_lin_fwd_step_gauge": (
+            "f64[3], f64[1], f64[2], f64[3], f64[3], f64[1]*4, i64, i64, f64*5, f64[1], b, f64[3], i64"
+        ),
+        "_lin_bwd_step_gauge": (
+            "f64[3], f64[1], f64[2], f64[3], f64[3], f64[1]*4, i64, i64, f64*5, f64[1], b, f64[3], i64"
+        ),
+        "_lin_apply_em_gauge": "f64[3], f64[1], f64[3], f64[1], f64[2], f64, b*3, f64[4], i64",
+        "_combine_log_post_gauge": "f64[4], f64[1], i64, f64[3], f64[1], i64, f64[3], f64[1], i64, b, f64[4], i64",
+        "_site_zone_fb_gauge_onthefly_log": _SITE_ZONE_FB_SPEC,
+        "_site_zone_fb_gauge_onthefly": _SITE_ZONE_FB_SPEC,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -292,23 +211,7 @@ def topological_waves(par: np.ndarray) -> list[list[int]]:
     n_samples = len(par)
     if n_samples == 0:
         return []
-    depth = np.zeros(n_samples, dtype=np.int64)
-    changed = True
-    passes = 0
-    while changed:
-        passes += 1
-        if passes > n_samples:
-            raise InvariantError("pedigree parent graph contains a directed cycle")
-        changed = False
-        for n in range(n_samples):
-            d = 0
-            for k in range(2):
-                p = int(par[n, k])
-                if p >= 0 and depth[p] + 1 > d:
-                    d = int(depth[p]) + 1
-            if d > depth[n]:
-                depth[n] = d
-                changed = True
+    depth = pedigree_depths(par)
     waves: dict[int, list[int]] = {}
     for n in range(n_samples):
         waves.setdefault(int(depth[n]), []).append(n)
@@ -483,72 +386,38 @@ def interior_bin_mask(
     return np.ascontiguousarray(interior, dtype=np.bool_)
 
 
-@kernel(overloads=_OVERLOADS["_count_interior_cells"], parallel=True, cache=True, nogil=True)
-def _count_interior_cells(offsets, markers, abs_lo, obs_bins, interior):
-    """Per-sample count of cal_ref cells landing on interior (sw >= 2) bins of this component."""
-    n_samples = len(offsets) - 1
-    span = len(obs_bins)
-    counts = np.zeros(n_samples, dtype=np.int64)
-    for n in prange(n_samples):
-        c = 0
-        for i in range(offsets[n], offsets[n + 1]):
-            rel = int(markers[i]) - abs_lo
-            if 0 <= rel < span:
-                b = obs_bins[rel]
-                if b >= 0 and interior[n, b]:
-                    c += 1
-        counts[n] = c
-    return counts
+@kernel(overloads=_OVERLOADS["_interior_epsilon_score_stream"], parallel=True, cache=True, nogil=True)
+def _interior_epsilon_score_stream(coefficients, offsets, markers, abs_lo, obs_bins, interior, d, eps):
+    """Exact zero-copy streaming derivative of negative log likelihood w.r.t. common eps over ALL interior cells.
 
-
-@kernel(overloads=_OVERLOADS["_gather_strided_interior_cells"], parallel=True, cache=True, nogil=True)
-def _gather_strided_interior_cells(coefficients, offsets, markers, abs_lo, obs_bins, interior, step, new_offsets):
-    """Gather every ``step``-th interior cell per sample with sample-staggered phase ``(seen + n) % step == 0``.
-
-    Staggering the starting residue by sample index ``n`` keeps the subset strictly deterministic, thread-invariant,
-    and 0/1-swap invariant while distributing sampling evenly across all genomic sites rather than aliasing every
-    sample onto the same 1/step subset of sites.
+    Evaluates every interior cell directly in place without striding or copy buffers, so the objective is strictly
+    invariant under chromosome mirror, sample permutation, 0/1 allele swap, and periodic site patterns (M-H20, A37-04).
     """
     n_samples = len(offsets) - 1
     span = len(obs_bins)
-    out = np.empty((new_offsets[n_samples], 4), dtype=np.float64)
+    rows = np.empty(n_samples, dtype=np.float64)
+    valid_counts = np.empty(n_samples, dtype=np.int64)
+    keep = 1.0 - eps
     for n in prange(n_samples):
-        dst = new_offsets[n]
-        seen = 0
+        score = 0.0
+        n_valid = 0
         for i in range(offsets[n], offsets[n + 1]):
             rel = int(markers[i]) - abs_lo
             if 0 <= rel < span:
                 b = obs_bins[rel]
                 if b >= 0 and interior[n, b]:
-                    if (seen + n) % step == 0:
-                        out[dst, 0] = coefficients[i, 0]
-                        out[dst, 1] = coefficients[i, 1]
-                        out[dst, 2] = coefficients[i, 2]
-                        out[dst, 3] = coefficients[i, 3]
-                        dst += 1
-                    seen += 1
-    return out
-
-
-@kernel(overloads=_OVERLOADS["_interior_epsilon_score"], parallel=True, cache=True, nogil=True)
-def _interior_epsilon_score(coefficients, offsets, d, eps):
-    """Per-sample derivative of negative log likelihood w.r.t. common eps at fixed allele_misread d."""
-    n_samples = len(offsets) - 1
-    rows = np.empty(n_samples, dtype=np.float64)
-    keep = 1.0 - eps
-    for n in prange(n_samples):
-        score = 0.0
-        for i in range(offsets[n], offsets[n + 1]):
-            a0 = coefficients[i, 0]
-            a1 = coefficients[i, 1]
-            a2 = coefficients[i, 2]
-            bg = coefficients[i, 3]
-            a = a0 + d * (a1 + d * a2)
-            q = keep * a + eps * bg
-            if q > 0.0:
-                score -= (bg - a) / q
+                    a0 = coefficients[i, 0]
+                    a1 = coefficients[i, 1]
+                    a2 = coefficients[i, 2]
+                    bg = coefficients[i, 3]
+                    a = a0 + d * (a1 + d * a2)
+                    q = keep * a + eps * bg
+                    if q > 0.0:
+                        score -= (bg - a) / q
+                        n_valid += 1
         rows[n] = score
-    return rows
+        valid_counts[n] = n_valid
+    return rows, valid_counts
 
 
 def _readonly_contiguous(arr: np.ndarray, dtype) -> np.ndarray:
@@ -569,11 +438,14 @@ def interior_release_epsilon(
     max_cells: int = CAL_REF_MAX_CELLS,
     min_cells: int = CAL_REF_MIN_CELLS,
 ) -> float:
-    """Fit 1-D strictly concave common outlier rate on strided interior cal_ref cells; return min(saved, eps_int).
+    """Fit 1-D strictly concave common outlier rate on all interior cal_ref cells in place; return min(saved, eps_int).
 
     Falls back cleanly to ``saved_epsilon`` when ``cal_ref`` is absent, ``saved_epsilon`` is already at the floor,
-    or fewer than ``min_cells`` interior cells exist. Strictly deterministic and 0/1-swap invariant.
+    or fewer than ``min_cells`` valid interior cells exist. ``max_cells`` is retained for signature compatibility;
+    streaming in place uses zero copy RAM and is strictly invariant under chromosome mirror, sample permutation,
+    and 0/1 allele swap (M-H20 / A37-04).
     """
+    _ = max_cells
     saved = float(saved_epsilon)
     if cal_ref is None or saved <= CAL_REF_RATE_FLOOR or len(obs_bins) == 0 or interior.size == 0:
         return saved
@@ -585,93 +457,129 @@ def interior_release_epsilon(
     coefficients = _readonly_contiguous(cal_ref.coefficients, np.float64)
     obs_bins_w = np.require(obs_bins, dtype=np.int64, requirements=("C", "W"))
     interior_w = np.require(interior, dtype=np.bool_, requirements=("C", "W"))
-
-    with bounded_team(n_samples):
-        raw_counts = _count_interior_cells(offsets, markers, int(abs_lo), obs_bins_w, interior_w)
-    total_int = int(raw_counts.sum())
-    if total_int < int(min_cells):
-        return saved
-
-    step = max(1, (total_int + int(max_cells) - 1) // int(max_cells))
-    first = (-np.arange(n_samples, dtype=np.int64)) % step
-    kept = np.where(raw_counts > first, (raw_counts - first + step - 1) // step, 0).astype(np.int64)
-    new_offsets = np.empty(n_samples + 1, dtype=np.int64)
-    new_offsets[0] = 0
-    np.cumsum(kept, out=new_offsets[1:])
-    if int(new_offsets[n_samples]) < int(min_cells):
-        return saved
-
-    with bounded_team(n_samples):
-        new_coeffs = _gather_strided_interior_cells(
-            coefficients, offsets, markers, int(abs_lo), obs_bins_w, interior_w, int(step), new_offsets
-        )
-
+    abs_lo_i = int(abs_lo)
     d = float(allele_misread)
 
-    def slope(eps: float) -> float:
+    def slope_and_count(eps: float) -> tuple[float, int]:
         with bounded_team(n_samples):
-            rows = _interior_epsilon_score(new_coeffs, new_offsets, d, float(eps))
-        return float(rows.sum())
+            rows, vcounts = _interior_epsilon_score_stream(
+                coefficients, offsets, markers, abs_lo_i, obs_bins_w, interior_w, d, float(eps)
+            )
+        return float(np.sort(rows).sum()), int(vcounts.sum())
 
-    if slope(CAL_REF_RATE_FLOOR) >= 0.0:
+    s_lo, n_lo = slope_and_count(CAL_REF_RATE_FLOOR)
+    if n_lo < int(min_cells) or not math.isfinite(s_lo):
+        return saved
+    if s_lo >= 0.0:
         eps_int = CAL_REF_RATE_FLOOR
-    elif slope(CAL_REF_RATE_LIMIT) <= 0.0:
-        eps_int = CAL_REF_RATE_LIMIT
     else:
-        eps_int = float(brentq(slope, CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT, xtol=CAL_REF_RATE_FLOOR))
+        s_hi, n_hi = slope_and_count(CAL_REF_RATE_LIMIT)
+        if n_hi < int(min_cells) or not math.isfinite(s_hi):
+            return saved
+        if s_hi <= 0.0:
+            eps_int = CAL_REF_RATE_LIMIT
+        else:
+            eps_int = float(
+                brentq(lambda e: slope_and_count(e)[0], CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT, xtol=CAL_REF_RATE_FLOOR)
+            )
     return min(saved, eps_int)
 
 
-@kernel(overloads=_OVERLOADS["contract_bin_b1"], cache=True, nogil=True)
-def contract_bin_b1(post, kind0, kind1, p0_hom0, p0_hom1, p1_hom0, p1_hom1, S):
-    """Exact O(B * S^2) sparse contraction of post[B, n0, n1] with parent homologue marginals -> float64[B, S, S].
+@kernel(overloads=_OVERLOADS["_contract_sparse_core"], cache=True, nogil=True)
+def _contract_sparse_core(
+    out, out_offset, post_3d, post_is_const, kind0, kind1,
+    p0_h0, p0_h1, p0_is_site, p1_h0, p1_h1, p1_is_site, n_rows, S,
+):
+    """Unified O(n_rows * S^2) sparse contraction of post_3d with parent homologue marginals into out[out_offset:].
 
-    Exploits Q_k[b, 2 + s, s] = 1 (identity on non-copy/free states) and Q_k[b, 0..1, :] = parent homologue marginals:
+    Exploits Q_k[i, 2 + s, s] = 1 (identity on non-copy/free states) and Q_k[i, 0..1, :] = parent homologue marginals:
     four exact additive cases (free, free), (copy, free), (free, copy), (copy, copy) with zero Q allocations.
     """
-    B = post.shape[0]
-    out = np.zeros((B, S, S), dtype=np.float64)
     off0 = 2 if kind0 == 1 else 0
     off1 = 2 if kind1 == 1 else 0
-    for b in range(B):
+    for i in range(n_rows):
+        dst = out_offset + i
+        pi = 0 if post_is_const else i
+        r0 = i if p0_is_site else 0
+        r1 = i if p1_is_site else 0
         # Case 1: (free/non-copy, free/non-copy)
         for l0 in range(S):
-            i = off0 + l0
+            s0 = off0 + l0
             for l1 in range(S):
-                out[b, l0, l1] = post[b, i, off1 + l1]
+                out[dst, l0, l1] = post_3d[pi, s0, off1 + l1]
         # Case 2: (copy, free/non-copy)
         if kind0 == 1:
             for l0 in range(S):
-                h0 = p0_hom0[b, l0]
-                h1 = p0_hom1[b, l0]
+                h0 = p0_h0[r0, l0]
+                h1 = p0_h1[r0, l0]
                 if h0 != 0.0 or h1 != 0.0:
                     for l1 in range(S):
                         j = off1 + l1
-                        out[b, l0, l1] += post[b, 0, j] * h0 + post[b, 1, j] * h1
+                        out[dst, l0, l1] += post_3d[pi, 0, j] * h0 + post_3d[pi, 1, j] * h1
         # Case 3: (free/non-copy, copy)
         if kind1 == 1:
             for l0 in range(S):
-                i = off0 + l0
-                p0 = post[b, i, 0]
-                p1 = post[b, i, 1]
+                s0 = off0 + l0
+                p0 = post_3d[pi, s0, 0]
+                p1 = post_3d[pi, s0, 1]
                 if p0 != 0.0 or p1 != 0.0:
                     for l1 in range(S):
-                        out[b, l0, l1] += p0 * p1_hom0[b, l1] + p1 * p1_hom1[b, l1]
+                        out[dst, l0, l1] += p0 * p1_h0[r1, l1] + p1 * p1_h1[r1, l1]
         # Case 4: (copy, copy)
         if kind0 == 1 and kind1 == 1:
-            c00 = post[b, 0, 0]
-            c01 = post[b, 0, 1]
-            c10 = post[b, 1, 0]
-            c11 = post[b, 1, 1]
+            c00 = post_3d[pi, 0, 0]
+            c01 = post_3d[pi, 0, 1]
+            c10 = post_3d[pi, 1, 0]
+            c11 = post_3d[pi, 1, 1]
             for l0 in range(S):
-                a0 = p0_hom0[b, l0]
-                a1 = p0_hom1[b, l0]
+                a0 = p0_h0[r0, l0]
+                a1 = p0_h1[r0, l0]
                 w0 = c00 * a0 + c10 * a1
                 w1 = c01 * a0 + c11 * a1
                 if w0 != 0.0 or w1 != 0.0:
                     for l1 in range(S):
-                        out[b, l0, l1] += w0 * p1_hom0[b, l1] + w1 * p1_hom1[b, l1]
+                        out[dst, l0, l1] += w0 * p1_h0[r1, l1] + w1 * p1_h1[r1, l1]
+
+
+def contract_bin_b1(post, kind0, kind1, p0_hom0, p0_hom1, p1_hom0, p1_hom1, S):
+    """Exact O(B * S^2) sparse contraction of post[B, n0, n1] with parent homologue marginals -> float64[B, S, S]."""
+    post_w = np.require(post, dtype=np.float64, requirements=("C", "W"))
+    B = post_w.shape[0]
+    S_i = int(S)
+    out = np.zeros((B, S_i, S_i), dtype=np.float64)
+    _contract_sparse_core(
+        out, 0, post_w, False, int(kind0), int(kind1),
+        _readonly_contiguous(p0_hom0, np.float64), _readonly_contiguous(p0_hom1, np.float64), True,
+        _readonly_contiguous(p1_hom0, np.float64), _readonly_contiguous(p1_hom1, np.float64), True,
+        B, S_i,
+    )
     return out
+
+
+def contract_site_zone_bin_const(
+    z_gp, out_offset, post_b, kind0, kind1, p0_h0, p0_h1, p0_is_site, p1_h0, p1_h1, p1_is_site, wb, S
+):
+    """Exact O(wb * S^2) contraction of constant bin-level meiosis posterior post_b[n0, n1] with site-level parent Q."""
+    post_3d = np.require(post_b, dtype=np.float64, requirements=("C", "W"))[None, :, :]
+    _contract_sparse_core(
+        z_gp, int(out_offset), post_3d, True, int(kind0), int(kind1),
+        _readonly_contiguous(p0_h0, np.float64), _readonly_contiguous(p0_h1, np.float64), bool(p0_is_site),
+        _readonly_contiguous(p1_h0, np.float64), _readonly_contiguous(p1_h1, np.float64), bool(p1_is_site),
+        int(wb), int(S),
+    )
+
+
+def contract_site_zone_meiosis(
+    z_gp, out_offset, post_w, kind0, kind1, p0_h0, p0_h1, p0_is_site, p1_h0, p1_h1, p1_is_site, S
+):
+    """Exact O(wb * S^2) contraction of dense site-level posterior post_w[wb, n0, n1] with parent marginals."""
+    post_3d = np.require(post_w, dtype=np.float64, requirements=("C", "W"))
+    _contract_sparse_core(
+        z_gp, int(out_offset), post_3d, False, int(kind0), int(kind1),
+        _readonly_contiguous(p0_h0, np.float64), _readonly_contiguous(p0_h1, np.float64), bool(p0_is_site),
+        _readonly_contiguous(p1_h0, np.float64), _readonly_contiguous(p1_h1, np.float64), bool(p1_is_site),
+        post_3d.shape[0], int(S),
+    )
 
 
 @kernel(overloads=_OVERLOADS["_unlinked_parent_bin_marginals"], cache=True, nogil=True)
@@ -727,105 +635,43 @@ def _unlinked_parent_bin_marginals(alpha, beta):
     return hom0, hom1
 
 
-@kernel(overloads=_OVERLOADS["contract_site_zone_bin_const"], cache=True, nogil=True)
-def contract_site_zone_bin_const(
-    z_gp, out_offset, post_b, kind0, kind1, p0_h0, p0_h1, p0_is_site, p1_h0, p1_h1, p1_is_site, wb, S
-):
-    """Exact O(wb * S^2) contraction of constant bin-level meiosis posterior post_b[n0, n1] with site-level parent Q."""
-    off0 = 2 if kind0 == 1 else 0
-    off1 = 2 if kind1 == 1 else 0
-    c00 = post_b[0, 0] if (kind0 == 1 and kind1 == 1) else 0.0
-    c01 = post_b[0, 1] if (kind0 == 1 and kind1 == 1) else 0.0
-    c10 = post_b[1, 0] if (kind0 == 1 and kind1 == 1) else 0.0
-    c11 = post_b[1, 1] if (kind0 == 1 and kind1 == 1) else 0.0
-    for i in range(wb):
-        dst = out_offset + i
-        r0 = i if p0_is_site else 0
-        r1 = i if p1_is_site else 0
-        # Case 1: (free, free)
-        for l0 in range(S):
-            s0 = off0 + l0
-            for l1 in range(S):
-                z_gp[dst, l0, l1] = post_b[s0, off1 + l1]
-        # Case 2: (copy, free)
-        if kind0 == 1:
-            for l0 in range(S):
-                h0 = p0_h0[r0, l0]
-                h1 = p0_h1[r0, l0]
-                if h0 != 0.0 or h1 != 0.0:
-                    for l1 in range(S):
-                        j = off1 + l1
-                        z_gp[dst, l0, l1] += post_b[0, j] * h0 + post_b[1, j] * h1
-        # Case 3: (free, copy)
-        if kind1 == 1:
-            for l0 in range(S):
-                s0 = off0 + l0
-                p0 = post_b[s0, 0]
-                p1 = post_b[s0, 1]
-                if p0 != 0.0 or p1 != 0.0:
-                    for l1 in range(S):
-                        z_gp[dst, l0, l1] += p0 * p1_h0[r1, l1] + p1 * p1_h1[r1, l1]
-        # Case 4: (copy, copy)
-        if kind0 == 1 and kind1 == 1:
-            for l0 in range(S):
-                a0 = p0_h0[r0, l0]
-                a1 = p0_h1[r0, l0]
-                w0 = c00 * a0 + c10 * a1
-                w1 = c01 * a0 + c11 * a1
-                if w0 != 0.0 or w1 != 0.0:
-                    for l1 in range(S):
-                        z_gp[dst, l0, l1] += w0 * p1_h0[r1, l1] + w1 * p1_h1[r1, l1]
-
-
-@kernel(overloads=_OVERLOADS["contract_site_zone_meiosis"], cache=True, nogil=True)
-def contract_site_zone_meiosis(
-    z_gp, out_offset, post_w, kind0, kind1, p0_h0, p0_h1, p0_is_site, p1_h0, p1_h1, p1_is_site, S
-):
-    """Exact O(wb * S^2) contraction of dense site-level posterior post_w[wb, n0, n1] with parent marginals."""
-    wb = post_w.shape[0]
-    off0 = 2 if kind0 == 1 else 0
-    off1 = 2 if kind1 == 1 else 0
-    for i in range(wb):
-        dst = out_offset + i
-        r0 = i if p0_is_site else 0
-        r1 = i if p1_is_site else 0
-        # Case 1: (free/non-copy, free/non-copy)
-        for l0 in range(S):
-            s0 = off0 + l0
-            for l1 in range(S):
-                z_gp[dst, l0, l1] = post_w[i, s0, off1 + l1]
-        # Case 2: (copy, free/non-copy)
-        if kind0 == 1:
-            for l0 in range(S):
-                h0 = p0_h0[r0, l0]
-                h1 = p0_h1[r0, l0]
-                if h0 != 0.0 or h1 != 0.0:
-                    for l1 in range(S):
-                        j = off1 + l1
-                        z_gp[dst, l0, l1] += post_w[i, 0, j] * h0 + post_w[i, 1, j] * h1
-        # Case 3: (free/non-copy, copy)
-        if kind1 == 1:
-            for l0 in range(S):
-                s0 = off0 + l0
-                p0 = post_w[i, s0, 0]
-                p1 = post_w[i, s0, 1]
-                if p0 != 0.0 or p1 != 0.0:
-                    for l1 in range(S):
-                        z_gp[dst, l0, l1] += p0 * p1_h0[r1, l1] + p1 * p1_h1[r1, l1]
-        # Case 4: (copy, copy)
-        if kind0 == 1 and kind1 == 1:
-            c00 = post_w[i, 0, 0]
-            c01 = post_w[i, 0, 1]
-            c10 = post_w[i, 1, 0]
-            c11 = post_w[i, 1, 1]
-            for l0 in range(S):
-                a0 = p0_h0[r0, l0]
-                a1 = p0_h1[r0, l0]
-                w0 = c00 * a0 + c10 * a1
-                w1 = c01 * a0 + c11 * a1
-                if w0 != 0.0 or w1 != 0.0:
-                    for l1 in range(S):
-                        z_gp[dst, l0, l1] += w0 * p1_h0[r1, l1] + w1 * p1_h1[r1, l1]
+@kernel(overloads=_OVERLOADS["_joint_bin_posteriors_g"], cache=True, nogil=True)
+def _joint_bin_posteriors_g(alpha, beta):
+    """Exact normalized per-gauge bin posteriors float64[B, n0, n1, G] from alpha, beta [B, n0, n1, G]."""
+    B, n0, n1, G = alpha.shape
+    out = np.zeros((B, n0, n1, G), dtype=np.float64)
+    for b in range(B):
+        top = NEG
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    a = alpha[b, s0, s1, g]
+                    bt = beta[b, s0, s1, g]
+                    if a > _NEG_GUARD and bt > _NEG_GUARD:
+                        val = a + bt
+                        if val > top:
+                            top = val
+        if top <= _NEG_GUARD:
+            continue
+        z = 0.0
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    a = alpha[b, s0, s1, g]
+                    bt = beta[b, s0, s1, g]
+                    if a > _NEG_GUARD and bt > _NEG_GUARD:
+                        d = (a + bt) - top
+                        if d > -745.0:
+                            w = math.exp(d)
+                            out[b, s0, s1, g] = w
+                            z += w
+        if z > 0.0:
+            inv_z = 1.0 / z
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        out[b, s0, s1, g] *= inv_z
+    return out
 
 
 @kernel(overloads=_OVERLOADS["_is_flat_gl"], cache=True, inline="always", nogil=True)
@@ -842,9 +688,11 @@ def _is_flat_gl(g0, g1, g2):
 
 @kernel(overloads=_OVERLOADS["read_sharing_temper"], cache=True, nogil=True)
 def read_sharing_temper(pos_z, gl_z, carry_bp, cutoff_mult):
-    """Local Kish read-sharing design effect float64[W] from exponential survival exp(-d / carry_bp).
+    """Exact O(W) Kish read-sharing design effect float64[W] via forward+backward Laplace recurrence.
 
-    Returns >= 1.0 everywhere; equals 1.0 exactly when carry_bp <= 0.0, non-finite, or markers are widely spaced.
+    Computes ``1 + sum_{j != i, obs[j]} exp(-|pos[i] - pos[j]| / carry_bp)`` in exact O(W) time (eliminating the
+    O(W * D) inner loop; ``cutoff_mult`` is retained for signature compatibility). Returns >= 1.0 everywhere; equals
+    1.0 exactly when carry_bp <= 0.0, non-finite, or a site is unobserved. Strictly mirror-symmetric.
     """
     W = len(pos_z)
     out = np.ones(W, dtype=np.float64)
@@ -854,62 +702,29 @@ def read_sharing_temper(pos_z, gl_z, carry_bp, cutoff_mult):
     for i in range(W):
         obs[i] = not _is_flat_gl(float(gl_z[i, 0]), float(gl_z[i, 1]), float(gl_z[i, 2]))
     inv_c = 1.0 / carry_bp
-    cutoff = cutoff_mult * carry_bp
+    acc = 0.0
+    prev = pos_z[0]
     for i in range(W):
-        if not obs[i]:
-            continue
-        acc = 1.0
-        j = i - 1
-        while j >= 0:
-            d = float(pos_z[i] - pos_z[j])
-            if d > cutoff:
-                break
-            if obs[j]:
-                acc += math.exp(-d * inv_c)
-            j -= 1
-        j = i + 1
-        while j < W:
-            d = float(pos_z[j] - pos_z[i])
-            if d > cutoff:
-                break
-            if obs[j]:
-                acc += math.exp(-d * inv_c)
-            j += 1
-        out[i] = acc
+        d = float(pos_z[i] - prev)
+        if d > 0.0:
+            x = d * inv_c
+            acc = acc * math.exp(-x) if x < 700.0 else 0.0
+            prev = pos_z[i]
+        if obs[i]:
+            out[i] += acc
+            acc += 1.0
+    acc = 0.0
+    prev = pos_z[W - 1]
+    for i in range(W - 1, -1, -1):
+        d = float(prev - pos_z[i])
+        if d > 0.0:
+            x = d * inv_c
+            acc = acc * math.exp(-x) if x < 700.0 else 0.0
+            prev = pos_z[i]
+        if obs[i]:
+            out[i] += acc
+            acc += 1.0
     return out
-
-
-@kernel(overloads=_OVERLOADS["_log_label_pair_message"], cache=True, nogil=True)
-def _log_label_pair_message(msg_bin, labs0_b, labs1_b, S):
-    """Log-sum-exp projection of a single-gauge block message [n0, n1] onto ordered label pairs [S, S]."""
-    n0, n1 = msg_bin.shape
-    out = np.full((S, S), NEG, dtype=np.float64)
-    for s0 in range(n0):
-        l0 = labs0_b[s0]
-        for s1 in range(n1):
-            l1 = labs1_b[s1]
-            v = msg_bin[s0, s1]
-            cur = out[l0, l1]
-            if v > cur:
-                if cur > _NEG_GUARD:
-                    out[l0, l1] = v + math.log1p(math.exp(cur - v))
-                else:
-                    out[l0, l1] = v
-            elif v > _NEG_GUARD:
-                out[l0, l1] = cur + math.log1p(math.exp(v - cur))
-    return out
-
-
-@kernel(overloads=_OVERLOADS["_lse2"], cache=True, inline="always", nogil=True)
-def _lse2(a, b):
-    """Exact log(exp(a) + exp(b)) with NEG impossible-weight sentinel."""
-    if a >= b:
-        if b <= _NEG_GUARD:
-            return a
-        return a + math.log1p(math.exp(b - a))
-    if a <= _NEG_GUARD:
-        return b
-    return b + math.log1p(math.exp(a - b))
 
 
 @kernel(overloads=_OVERLOADS["_failure_edge_params"], cache=True, inline="always", nogil=True)
@@ -931,19 +746,13 @@ def _failure_edge_params(d_edge, failure_rate, failure_length):
     return alpha_e, beta_e
 
 
-@kernel(overloads=_OVERLOADS["_step_log_fwd_2d"], cache=True, nogil=True)
-def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rate, failure_length, ldest):
-    """Exact O(n0 * n1) log-space forward transition: dst[t0, t1] = logsumexp_{s0,s1} (src[s0,s1] + log T0 + log T1)."""
-    n0, n1 = src.shape
-    S = len(ldest)
-    tmp = np.full((n0, n1), NEG, dtype=np.float64)
-    dst = np.full((n0, n1), NEG, dtype=np.float64)
-
+@kernel(overloads=_OVERLOADS["_log_edge_params"], cache=True, inline="always", nogil=True)
+def _log_edge_params(kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rate, failure_length):
+    """Precompute scalar log-transition parameters for one edge."""
     mstay = math.log1p(-r_meiosis) if r_meiosis < 1.0 else NEG
     mmove = math.log(r_meiosis) if r_meiosis > 0.0 else NEG
     cstay = math.log1p(-rho_copy) if rho_copy < 1.0 else NEG
     cmove = math.log(rho_copy) if rho_copy > 0.0 else NEG
-
     ain = NEG
     l_cstay = NEG
     l_cswap = NEG
@@ -961,6 +770,19 @@ def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
         l_half_b = bout + _LOG_HALF if bout > _NEG_GUARD else NEG
         l_nc_stay = bstay + cstay if (bstay > _NEG_GUARD and cstay > _NEG_GUARD) else NEG
         l_nc_move = bstay + cmove if (bstay > _NEG_GUARD and cmove > _NEG_GUARD) else NEG
+    return cstay, cmove, ain, l_cstay, l_cswap, l_half_b, l_nc_stay, l_nc_move
+
+
+@kernel(overloads=_OVERLOADS["_step_log_fwd_2d"], cache=True, nogil=True)
+def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rate, failure_length, ldest):
+    """Exact O(n0 * n1) log-space forward transition: dst[t0, t1] = logsumexp_{s0,s1} (src[s0,s1] + log T0 + log T1)."""
+    n0, n1 = src.shape
+    S = len(ldest)
+    tmp = np.full((n0, n1), NEG, dtype=np.float64)
+    dst = np.full((n0, n1), NEG, dtype=np.float64)
+    cstay, cmove, ain, l_cstay, l_cswap, l_half_b, l_nc_stay, l_nc_move = _log_edge_params(
+        kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rate, failure_length
+    )
 
     # Pass 1: Axis 0 (s0 -> t0) for each s1
     if kind0 == 0:
@@ -969,7 +791,7 @@ def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
             for s0 in range(n0):
                 v = src[s0, s1]
                 if v > _NEG_GUARD:
-                    l_all = _lse2(l_all, v)
+                    l_all = log_add(l_all, v)
             if l_all <= _NEG_GUARD:
                 continue
             l_base = l_all + cmove if cmove > _NEG_GUARD else NEG
@@ -978,36 +800,36 @@ def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
                 stay_v = sv + cstay if (sv > _NEG_GUARD and cstay > _NEG_GUARD) else NEG
                 lt = ldest[t0]
                 move_v = l_base + lt if (l_base > _NEG_GUARD and lt > _NEG_GUARD) else NEG
-                tmp[t0, s1] = _lse2(stay_v, move_v)
+                tmp[t0, s1] = log_add(stay_v, move_v)
     else:
         for s1 in range(n1):
             a0 = src[0, s1]
             a1 = src[1, s1]
-            l_c = _lse2(a0, a1)
+            l_c = log_add(a0, a1)
             l_f = NEG
             for s0 in range(2, n0):
                 v = src[s0, s1]
                 if v > _NEG_GUARD:
-                    l_f = _lse2(l_f, v)
+                    l_f = log_add(l_f, v)
             if l_c <= _NEG_GUARD and l_f <= _NEG_GUARD:
                 continue
             from_f = l_f + l_half_b if (l_f > _NEG_GUARD and l_half_b > _NEG_GUARD) else NEG
             t00 = a0 + l_cstay if (a0 > _NEG_GUARD and l_cstay > _NEG_GUARD) else NEG
             t10 = a1 + l_cswap if (a1 > _NEG_GUARD and l_cswap > _NEG_GUARD) else NEG
-            tmp[0, s1] = _lse2(_lse2(t00, t10), from_f)
+            tmp[0, s1] = log_add(log_add(t00, t10), from_f)
             t01 = a0 + l_cswap if (a0 > _NEG_GUARD and l_cswap > _NEG_GUARD) else NEG
             t11 = a1 + l_cstay if (a1 > _NEG_GUARD and l_cstay > _NEG_GUARD) else NEG
-            tmp[1, s1] = _lse2(_lse2(t01, t11), from_f)
+            tmp[1, s1] = log_add(log_add(t01, t11), from_f)
             m_c = ain + l_c if (ain > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
             m_f = l_nc_move + l_f if (l_nc_move > _NEG_GUARD and l_f > _NEG_GUARD) else NEG
-            l_m = _lse2(m_c, m_f)
+            l_m = log_add(m_c, m_f)
             for l in range(S):
                 t0 = 2 + l
                 sv = src[t0, s1]
                 stay_v = sv + l_nc_stay if (sv > _NEG_GUARD and l_nc_stay > _NEG_GUARD) else NEG
                 lt = ldest[l]
                 move_v = l_m + lt if (l_m > _NEG_GUARD and lt > _NEG_GUARD) else NEG
-                tmp[t0, s1] = _lse2(stay_v, move_v)
+                tmp[t0, s1] = log_add(stay_v, move_v)
 
     # Pass 2: Axis 1 (s1 -> t1) for each t0
     if kind1 == 0:
@@ -1016,7 +838,7 @@ def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
             for s1 in range(n1):
                 v = tmp[t0, s1]
                 if v > _NEG_GUARD:
-                    l_all = _lse2(l_all, v)
+                    l_all = log_add(l_all, v)
             if l_all <= _NEG_GUARD:
                 continue
             l_base = l_all + cmove if cmove > _NEG_GUARD else NEG
@@ -1025,36 +847,36 @@ def _step_log_fwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
                 stay_v = sv + cstay if (sv > _NEG_GUARD and cstay > _NEG_GUARD) else NEG
                 lt = ldest[t1]
                 move_v = l_base + lt if (l_base > _NEG_GUARD and lt > _NEG_GUARD) else NEG
-                dst[t0, t1] = _lse2(stay_v, move_v)
+                dst[t0, t1] = log_add(stay_v, move_v)
     else:
         for t0 in range(n0):
             a0 = tmp[t0, 0]
             a1 = tmp[t0, 1]
-            l_c = _lse2(a0, a1)
+            l_c = log_add(a0, a1)
             l_f = NEG
             for s1 in range(2, n1):
                 v = tmp[t0, s1]
                 if v > _NEG_GUARD:
-                    l_f = _lse2(l_f, v)
+                    l_f = log_add(l_f, v)
             if l_c <= _NEG_GUARD and l_f <= _NEG_GUARD:
                 continue
             from_f = l_f + l_half_b if (l_f > _NEG_GUARD and l_half_b > _NEG_GUARD) else NEG
             t00 = a0 + l_cstay if (a0 > _NEG_GUARD and l_cstay > _NEG_GUARD) else NEG
             t10 = a1 + l_cswap if (a1 > _NEG_GUARD and l_cswap > _NEG_GUARD) else NEG
-            dst[t0, 0] = _lse2(_lse2(t00, t10), from_f)
+            dst[t0, 0] = log_add(log_add(t00, t10), from_f)
             t01 = a0 + l_cswap if (a0 > _NEG_GUARD and l_cswap > _NEG_GUARD) else NEG
             t11 = a1 + l_cstay if (a1 > _NEG_GUARD and l_cstay > _NEG_GUARD) else NEG
-            dst[t0, 1] = _lse2(_lse2(t01, t11), from_f)
+            dst[t0, 1] = log_add(log_add(t01, t11), from_f)
             m_c = ain + l_c if (ain > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
             m_f = l_nc_move + l_f if (l_nc_move > _NEG_GUARD and l_f > _NEG_GUARD) else NEG
-            l_m = _lse2(m_c, m_f)
+            l_m = log_add(m_c, m_f)
             for l in range(S):
                 t1 = 2 + l
                 sv = tmp[t0, t1]
                 stay_v = sv + l_nc_stay if (sv > _NEG_GUARD and l_nc_stay > _NEG_GUARD) else NEG
                 lt = ldest[l]
                 move_v = l_m + lt if (l_m > _NEG_GUARD and lt > _NEG_GUARD) else NEG
-                dst[t0, t1] = _lse2(stay_v, move_v)
+                dst[t0, t1] = log_add(stay_v, move_v)
 
     return dst
 
@@ -1066,29 +888,9 @@ def _step_log_bwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
     S = len(ldest)
     tmp = np.full((n0, n1), NEG, dtype=np.float64)
     dst = np.full((n0, n1), NEG, dtype=np.float64)
-
-    mstay = math.log1p(-r_meiosis) if r_meiosis < 1.0 else NEG
-    mmove = math.log(r_meiosis) if r_meiosis > 0.0 else NEG
-    cstay = math.log1p(-rho_copy) if rho_copy < 1.0 else NEG
-    cmove = math.log(rho_copy) if rho_copy > 0.0 else NEG
-
-    ain = NEG
-    l_cstay = NEG
-    l_cswap = NEG
-    l_half_b = NEG
-    l_nc_stay = NEG
-    l_nc_move = NEG
-    if kind0 == 1 or kind1 == 1:
-        alpha_e, beta_e = _failure_edge_params(d_edge, failure_rate, failure_length)
-        ain = math.log(alpha_e) if alpha_e > 0.0 else NEG
-        astay = math.log1p(-alpha_e) if alpha_e > 0.0 else 0.0
-        bout = math.log(beta_e) if beta_e > 0.0 else NEG
-        bstay = math.log1p(-beta_e) if beta_e > 0.0 else 0.0
-        l_cstay = astay + mstay if (astay > _NEG_GUARD and mstay > _NEG_GUARD) else NEG
-        l_cswap = astay + mmove if (astay > _NEG_GUARD and mmove > _NEG_GUARD) else NEG
-        l_half_b = bout + _LOG_HALF if bout > _NEG_GUARD else NEG
-        l_nc_stay = bstay + cstay if (bstay > _NEG_GUARD and cstay > _NEG_GUARD) else NEG
-        l_nc_move = bstay + cmove if (bstay > _NEG_GUARD and cmove > _NEG_GUARD) else NEG
+    cstay, cmove, ain, l_cstay, l_cswap, l_half_b, l_nc_stay, l_nc_move = _log_edge_params(
+        kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rate, failure_length
+    )
 
     # Pass 1: Axis 1 adjoint (t1 -> s1) for each t0
     if kind1 == 0:
@@ -1098,38 +900,38 @@ def _step_log_bwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
                 v = src[t0, t1]
                 lt = ldest[t1]
                 if v > _NEG_GUARD and lt > _NEG_GUARD:
-                    l_pi = _lse2(l_pi, lt + v)
+                    l_pi = log_add(l_pi, lt + v)
             move_v = cmove + l_pi if (cmove > _NEG_GUARD and l_pi > _NEG_GUARD) else NEG
             for s1 in range(n1):
                 sv = src[t0, s1]
                 stay_v = cstay + sv if (cstay > _NEG_GUARD and sv > _NEG_GUARD) else NEG
-                tmp[t0, s1] = _lse2(stay_v, move_v)
+                tmp[t0, s1] = log_add(stay_v, move_v)
     else:
         for t0 in range(n0):
             b0 = src[t0, 0]
             b1 = src[t0, 1]
-            l_c = _lse2(b0, b1)
+            l_c = log_add(b0, b1)
             l_pi = NEG
             for l in range(S):
                 v = src[t0, 2 + l]
                 lt = ldest[l]
                 if v > _NEG_GUARD and lt > _NEG_GUARD:
-                    l_pi = _lse2(l_pi, lt + v)
+                    l_pi = log_add(l_pi, lt + v)
             to_f = ain + l_pi if (ain > _NEG_GUARD and l_pi > _NEG_GUARD) else NEG
             t00 = l_cstay + b0 if (l_cstay > _NEG_GUARD and b0 > _NEG_GUARD) else NEG
             t01 = l_cswap + b1 if (l_cswap > _NEG_GUARD and b1 > _NEG_GUARD) else NEG
-            tmp[t0, 0] = _lse2(_lse2(t00, t01), to_f)
+            tmp[t0, 0] = log_add(log_add(t00, t01), to_f)
             t10 = l_cswap + b0 if (l_cswap > _NEG_GUARD and b0 > _NEG_GUARD) else NEG
             t11 = l_cstay + b1 if (l_cstay > _NEG_GUARD and b1 > _NEG_GUARD) else NEG
-            tmp[t0, 1] = _lse2(_lse2(t10, t11), to_f)
+            tmp[t0, 1] = log_add(log_add(t10, t11), to_f)
             m_c = l_half_b + l_c if (l_half_b > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
             m_f = l_nc_move + l_pi if (l_nc_move > _NEG_GUARD and l_pi > _NEG_GUARD) else NEG
-            l_m = _lse2(m_c, m_f)
+            l_m = log_add(m_c, m_f)
             for l in range(S):
                 s1 = 2 + l
                 sv = src[t0, s1]
                 stay_v = l_nc_stay + sv if (l_nc_stay > _NEG_GUARD and sv > _NEG_GUARD) else NEG
-                tmp[t0, s1] = _lse2(stay_v, l_m)
+                tmp[t0, s1] = log_add(stay_v, l_m)
 
     # Pass 2: Axis 0 adjoint (t0 -> s0) for each s1
     if kind0 == 0:
@@ -1139,38 +941,38 @@ def _step_log_bwd_2d(src, kind0, kind1, r_meiosis, rho_copy, d_edge, failure_rat
                 v = tmp[t0, s1]
                 lt = ldest[t0]
                 if v > _NEG_GUARD and lt > _NEG_GUARD:
-                    l_pi = _lse2(l_pi, lt + v)
+                    l_pi = log_add(l_pi, lt + v)
             move_v = cmove + l_pi if (cmove > _NEG_GUARD and l_pi > _NEG_GUARD) else NEG
             for s0 in range(n0):
                 sv = tmp[s0, s1]
                 stay_v = cstay + sv if (cstay > _NEG_GUARD and sv > _NEG_GUARD) else NEG
-                dst[s0, s1] = _lse2(stay_v, move_v)
+                dst[s0, s1] = log_add(stay_v, move_v)
     else:
         for s1 in range(n1):
             b0 = tmp[0, s1]
             b1 = tmp[1, s1]
-            l_c = _lse2(b0, b1)
+            l_c = log_add(b0, b1)
             l_pi = NEG
             for l in range(S):
                 v = tmp[2 + l, s1]
                 lt = ldest[l]
                 if v > _NEG_GUARD and lt > _NEG_GUARD:
-                    l_pi = _lse2(l_pi, lt + v)
+                    l_pi = log_add(l_pi, lt + v)
             to_f = ain + l_pi if (ain > _NEG_GUARD and l_pi > _NEG_GUARD) else NEG
             t00 = l_cstay + b0 if (l_cstay > _NEG_GUARD and b0 > _NEG_GUARD) else NEG
             t01 = l_cswap + b1 if (l_cswap > _NEG_GUARD and b1 > _NEG_GUARD) else NEG
-            dst[0, s1] = _lse2(_lse2(t00, t01), to_f)
+            dst[0, s1] = log_add(log_add(t00, t01), to_f)
             t10 = l_cswap + b0 if (l_cswap > _NEG_GUARD and b0 > _NEG_GUARD) else NEG
             t11 = l_cstay + b1 if (l_cstay > _NEG_GUARD and b1 > _NEG_GUARD) else NEG
-            dst[1, s1] = _lse2(_lse2(t10, t11), to_f)
+            dst[1, s1] = log_add(log_add(t10, t11), to_f)
             m_c = l_half_b + l_c if (l_half_b > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
             m_f = l_nc_move + l_pi if (l_nc_move > _NEG_GUARD and l_pi > _NEG_GUARD) else NEG
-            l_m = _lse2(m_c, m_f)
+            l_m = log_add(m_c, m_f)
             for l in range(S):
                 s0 = 2 + l
                 sv = tmp[s0, s1]
                 stay_v = l_nc_stay + sv if (l_nc_stay > _NEG_GUARD and sv > _NEG_GUARD) else NEG
-                dst[s0, s1] = _lse2(stay_v, l_m)
+                dst[s0, s1] = log_add(stay_v, l_m)
 
     return dst
 
@@ -1353,18 +1155,13 @@ def _site_pair_ratio(
     return val / bg_s if val > 0.0 else 0.0
 
 
-@kernel(overloads=_OVERLOADS["_site_em_tile_inplace"], cache=True, nogil=True)
-def _site_em_tile_inplace(
-    em_out, rat_scratch, row0, row1, i, kind0, kind1,
-    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-    alleles_z, flips_z, own_state_z, own_flip_z,
-    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+@kernel(overloads=_OVERLOADS["_site_em_ratios"], cache=True, nogil=True)
+def _site_em_ratios(
+    rat_scratch, i, alleles_z, flips_z, own_state_z, own_flip_z,
+    gl_z, cohort_z, a_keep, e_dep, allele_misread, flip_loc,
     y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
 ):
-    """Fill em_out[n0, n1] for site i via exact O(S^2) soft-parent marginalization and sparse FR10 yield.
-
-    Returns True iff the site is completely flat/unobserved (all zeros).
-    """
+    """Fill rat_scratch[S, S] with centred linear site likelihood ratios and return (flat, use_yield, r00, r01, r11)."""
     slot = y_slot_z[i] if len(y_slot_z) > 0 else np.int32(-1)
     ref = np.int64(0)
     alt = np.int64(0)
@@ -1381,7 +1178,7 @@ def _site_em_tile_inplace(
     g1 = float(gl_z[i, 1])
     g2 = float(gl_z[i, 2])
     if not use_yield and _is_flat_gl(g0, g1, g2):
-        return True
+        return True, False, 1.0, 1.0, 1.0
 
     S = alleles_z.shape[0]
     n_uniq = 0
@@ -1403,7 +1200,7 @@ def _site_em_tile_inplace(
         if n_uniq <= 1:
             use_yield = False
             if _is_flat_gl(g0, g1, g2):
-                return True
+                return True, False, 1.0, 1.0, 1.0
 
     q0 = cohort_z[i, 0]
     q1 = cohort_z[i, 1]
@@ -1435,18 +1232,42 @@ def _site_em_tile_inplace(
         if os_k >= 0:
             flip_loc[os_k] = own_flip_z[k, i]
 
+    r_00 = 1.0
+    r_01 = 1.0
+    r_11 = 1.0
     if not use_yield:
+        # Precompute the 3 zero-flip allele-pair ratios once per site (covers >95% of founder pairs with zero FLOPs).
+        r_00 = _site_pair_ratio(
+            np.int8(0), np.int8(0), 0.0, 0.0, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
+        )
+        r_01 = _site_pair_ratio(
+            np.int8(0), np.int8(1), 0.0, 0.0, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
+        )
+        r_11 = _site_pair_ratio(
+            np.int8(1), np.int8(1), 0.0, 0.0, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
+        )
         for x in range(S):
             ax = alleles_z[x, i]
             dx = flip_loc[x]
-            rat_scratch[x, x] = _site_pair_ratio(
-                ax, ax, dx, dx, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
-            )
-            for y in range(x + 1, S):
-                r_xy = _site_pair_ratio(
-                    ax, alleles_z[y, i], dx, flip_loc[y],
-                    g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread,
+            if ax < 0:
+                rat_scratch[x, x] = 1.0
+            elif dx == 0.0:
+                rat_scratch[x, x] = r_00 if ax == 0 else r_11
+            else:
+                rat_scratch[x, x] = _site_pair_ratio(
+                    ax, ax, dx, dx, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
                 )
+            for y in range(x + 1, S):
+                ay = alleles_z[y, i]
+                dy = flip_loc[y]
+                if ax < 0 or ay < 0:
+                    r_xy = 1.0
+                elif dx == 0.0 and dy == 0.0:
+                    r_xy = r_00 if (ax == 0 and ay == 0) else (r_11 if (ax == 1 and ay == 1) else r_01)
+                else:
+                    r_xy = _site_pair_ratio(
+                        ax, ay, dx, dy, g0s, g1s, g2s, t0s, t1s, t2s, pi0, pi1, bg_s, a_keep, e_dep, allele_misread
+                    )
                 rat_scratch[x, y] = r_xy
                 rat_scratch[y, x] = r_xy
     else:
@@ -1558,15 +1379,65 @@ def _site_em_tile_inplace(
                     w11 = l11_p * c11 + (h01 * h11 - l11_p) * g11_c
                     val_xy = (w00 + w11) + (w01 + w10)
                 rat_scratch[x, y] = val_xy * inv_bg_c if val_xy > 0.0 else 0.0
+    return False, use_yield, r_00, r_01, r_11
 
+
+@kernel(overloads=_OVERLOADS["_site_em_tile_inplace"], cache=True, nogil=True)
+def _site_em_tile_inplace(
+    em_out, rat_scratch, row0, row1, i, kind0, kind1,
+    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+    alleles_z, flips_z, own_state_z, own_flip_z,
+    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+):
+    """Fill em_out[n0, n1] for site i via exact O(S^2) soft-parent marginalization and sparse FR10 yield.
+
+    Returns True iff the site is completely flat/unobserved (all zeros).
+    """
+    flat, use_yield, r_00, r_01, r_11 = _site_em_ratios(
+        rat_scratch, i, alleles_z, flips_z, own_state_z, own_flip_z,
+        gl_z, cohort_z, a_keep, e_dep, allele_misread, flip_loc,
+        y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+    )
+    if flat:
+        return True
+
+    S = alleles_z.shape[0]
     inv_t = 1.0 / max(1.0, temper_z[i])
     off0 = 2 if kind0 == 1 else 0
     off1 = 2 if kind1 == 1 else 0
-    for x in range(S):
-        s0 = off0 + x
-        for y in range(S):
-            r = rat_scratch[x, y]
-            em_out[s0, off1 + y] = math.log(r if r > 1e-300 else 1e-300) * inv_t
+    if not use_yield:
+        l_00 = math.log(r_00 if r_00 > 1e-300 else 1e-300) * inv_t
+        l_01 = math.log(r_01 if r_01 > 1e-300 else 1e-300) * inv_t
+        l_11 = math.log(r_11 if r_11 > 1e-300 else 1e-300) * inv_t
+        for x in range(S):
+            ax = alleles_z[x, i]
+            dx = flip_loc[x]
+            if ax < 0:
+                em_out[off0 + x, off1 + x] = 0.0
+            elif dx == 0.0:
+                em_out[off0 + x, off1 + x] = l_00 if ax == 0 else l_11
+            else:
+                r = rat_scratch[x, x]
+                em_out[off0 + x, off1 + x] = math.log(r if r > 1e-300 else 1e-300) * inv_t
+            for y in range(x + 1, S):
+                ay = alleles_z[y, i]
+                dy = flip_loc[y]
+                if ax < 0 or ay < 0:
+                    lv = 0.0
+                elif dx == 0.0 and dy == 0.0:
+                    lv = l_00 if (ax == 0 and ay == 0) else (l_11 if (ax == 1 and ay == 1) else l_01)
+                else:
+                    r = rat_scratch[x, y]
+                    lv = math.log(r if r > 1e-300 else 1e-300) * inv_t
+                em_out[off0 + x, off1 + y] = lv
+                em_out[off0 + y, off1 + x] = lv
+    else:
+        for x in range(S):
+            s0 = off0 + x
+            for y in range(S):
+                r = rat_scratch[x, y]
+                em_out[s0, off1 + y] = math.log(r if r > 1e-300 else 1e-300) * inv_t
     if kind0 == 1:
         for y in range(S):
             row0[y] = 0.0
@@ -1615,540 +1486,149 @@ def _site_em_tile_inplace(
     return False
 
 
-@kernel(overloads=_OVERLOADS["_site_zone_fb_log_dense"], cache=True, nogil=True)
-def _site_zone_fb_log_dense(
-    em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_site=None
+@kernel(overloads=_OVERLOADS["_site_em_lin_tile_inplace"], cache=True, nogil=True)
+def _site_em_lin_tile_inplace(
+    w_out, rat_scratch, row0, row1, i, kind0, kind1,
+    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+    alleles_z, flips_z, own_state_z, own_flip_z,
+    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
 ):
-    """Exact log-space checkpointed O(W * n0 * n1) LOSO forward-backward on precomputed em[W, n0, n1]."""
-    W, n0, n1 = em.shape
-    post_loso = np.zeros((W, n0, n1), dtype=np.float64)
-    log_z_loso = np.full(W, NEG, dtype=np.float64)
-    if W == 0 or n0 == 0 or n1 == 0:
-        return post_loso, log_z_loso
-    rho_arr = r_site if rho_site is None else rho_site
+    """Fill w_out[n0, n1] directly with peak-normalized linear weights ``(max(R, 1e-300) / R_max) ** inv_t``.
 
-    stride = _CHECKPOINT_STRIDE
-    n_chk = (W + stride - 1) // stride
-    chk_ap = np.full((n_chk, n0, n1), NEG, dtype=np.float64)
-    alpha_cur = np.full((n0, n1), NEG, dtype=np.float64)
-    for s0 in range(n0):
-        for s1 in range(n1):
-            iv = init_log[s0, s1]
-            chk_ap[0, s0, s1] = iv
-            alpha_cur[s0, s1] = iv + em[0, s0, s1] if iv > _NEG_GUARD else NEG
-    for i in range(1, W):
-        ap = _step_log_fwd_2d(
-            alpha_cur, kind0, kind1, r_site[i - 1], rho_arr[i - 1], d_site[i - 1], failure_rate, failure_length, ldest
-        )
-        if i % stride == 0:
-            chk_ap[i // stride] = ap
+    Returns ``(flat, math.log(R_max) * inv_t)``; avoids per-state ``log``/``exp`` on interior sites (A28-09).
+    """
+    flat, use_yield, r_00, r_01, r_11 = _site_em_ratios(
+        rat_scratch, i, alleles_z, flips_z, own_state_z, own_flip_z,
+        gl_z, cohort_z, a_keep, e_dep, allele_misread, flip_loc,
+        y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+    )
+    if flat:
+        return True, 0.0
+
+    S = alleles_z.shape[0]
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    inv_t = 1.0 / max(1.0, temper_z[i])
+    off0 = 2 if kind0 == 1 else 0
+    off1 = 2 if kind1 == 1 else 0
+
+    r_max = 1e-300
+    for x in range(S):
+        s0 = off0 + x
+        for y in range(S):
+            r = rat_scratch[x, y]
+            if r < 1e-300:
+                r = 1e-300
+            w_out[s0, off1 + y] = r
+            if r > r_max:
+                r_max = r
+    if kind0 == 1:
+        for y in range(S):
+            row0[y] = 0.0
+            row1[y] = 0.0
+        for x in range(S):
+            w0 = p0_h0_z[i, x]
+            w1 = p0_h1_z[i, x]
+            if w0 != 0.0 or w1 != 0.0:
+                for y in range(S):
+                    rxy = rat_scratch[x, y]
+                    row0[y] += w0 * rxy
+                    row1[y] += w1 * rxy
+        for y in range(S):
+            v0 = row0[y] if row0[y] > 1e-300 else 1e-300
+            v1 = row1[y] if row1[y] > 1e-300 else 1e-300
+            w_out[0, off1 + y] = v0
+            w_out[1, off1 + y] = v1
+            if v0 > r_max:
+                r_max = v0
+            if v1 > r_max:
+                r_max = v1
+    if kind1 == 1:
+        for x in range(S):
+            c0 = 0.0
+            c1 = 0.0
+            for y in range(S):
+                rxy = rat_scratch[x, y]
+                c0 += rxy * p1_h0_z[i, y]
+                c1 += rxy * p1_h1_z[i, y]
+            v0 = c0 if c0 > 1e-300 else 1e-300
+            v1 = c1 if c1 > 1e-300 else 1e-300
+            w_out[off0 + x, 0] = v0
+            w_out[off0 + x, 1] = v1
+            if v0 > r_max:
+                r_max = v0
+            if v1 > r_max:
+                r_max = v1
+    if kind0 == 1 and kind1 == 1:
+        m00 = 0.0
+        m01 = 0.0
+        m10 = 0.0
+        m11 = 0.0
+        for y in range(S):
+            r0y = row0[y]
+            r1y = row1[y]
+            q0y = p1_h0_z[i, y]
+            q1y = p1_h1_z[i, y]
+            m00 += r0y * q0y
+            m01 += r0y * q1y
+            m10 += r1y * q0y
+            m11 += r1y * q1y
+        for idx0 in range(2):
+            for idx1 in range(2):
+                mv = m00 if (idx0 == 0 and idx1 == 0) else (m01 if idx0 == 0 else (m10 if idx1 == 0 else m11))
+                if mv < 1e-300:
+                    mv = 1e-300
+                w_out[idx0, idx1] = mv
+                if mv > r_max:
+                    r_max = mv
+
+    if not math.isfinite(r_max) or r_max <= 0.0:
+        return False, NEG
+    inv_rmax = 1.0 / r_max
+    if inv_t == 1.0:
         for s0 in range(n0):
             for s1 in range(n1):
-                v = ap[s0, s1]
-                alpha_cur[s0, s1] = v + em[i, s0, s1] if v > _NEG_GUARD else NEG
-
-    chunk_ap = np.full((min(stride, W), n0, n1), NEG, dtype=np.float64)
-    beta_cur = np.empty((n0, n1), dtype=np.float64)
-    for s0 in range(n0):
-        for s1 in range(n1):
-            beta_cur[s0, s1] = end_log[s0, s1]
-    b_em = np.full((n0, n1), NEG, dtype=np.float64)
-
-    for c in range(n_chk - 1, -1, -1):
-        c_lo = c * stride
-        c_hi = min(W, c_lo + stride)
-        c_len = c_hi - c_lo
-        for s0 in range(n0):
-            for s1 in range(n1):
-                v = chk_ap[c, s0, s1]
-                chunk_ap[0, s0, s1] = v
-                alpha_cur[s0, s1] = v + em[c_lo, s0, s1] if v > _NEG_GUARD else NEG
-        for k in range(1, c_len):
-            gi = c_lo + k
-            ap = _step_log_fwd_2d(
-                alpha_cur, kind0, kind1, r_site[gi - 1], rho_arr[gi - 1], d_site[gi - 1], failure_rate, failure_length, ldest
-            )
-            chunk_ap[k] = ap
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    v = ap[s0, s1]
-                    alpha_cur[s0, s1] = v + em[gi, s0, s1] if v > _NEG_GUARD else NEG
-
-        for k in range(c_len - 1, -1, -1):
-            gi = c_lo + k
-            top = NEG
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    av = chunk_ap[k, s0, s1]
-                    bv = beta_cur[s0, s1]
-                    if av > _NEG_GUARD and bv > _NEG_GUARD:
-                        vl = av + bv
-                        if vl > top:
-                            top = vl
-            if top > _NEG_GUARD:
-                z_acc = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        av = chunk_ap[k, s0, s1]
-                        bv = beta_cur[s0, s1]
-                        if av > _NEG_GUARD and bv > _NEG_GUARD:
-                            wl = math.exp((av + bv) - top)
-                            post_loso[gi, s0, s1] = wl
-                            z_acc += wl
-                if z_acc > 0.0:
-                    log_z_loso[gi] = top + math.log(z_acc)
-                    inv_z = 1.0 / z_acc
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            post_loso[gi, s0, s1] *= inv_z
-            if gi > 0:
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        bv = beta_cur[s0, s1]
-                        b_em[s0, s1] = bv + em[gi, s0, s1] if bv > _NEG_GUARD else NEG
-                beta_cur = _step_log_bwd_2d(
-                    b_em, kind0, kind1, r_site[gi - 1], rho_arr[gi - 1], d_site[gi - 1], failure_rate, failure_length, ldest
-                )
-
-    return post_loso, log_z_loso
-
-
-@kernel(overloads=_OVERLOADS["_site_zone_fb_dense"], cache=True, nogil=True)
-def _site_zone_fb_dense(
-    em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_site=None
-):
-    """Exact cap-free O(W * n0 * n1) checkpointed linear-space LOSO FB with automatic exact log-space fallback."""
-    W, n0, n1 = em.shape
-    S = len(ldest)
-    post_loso = np.zeros((W, n0, n1), dtype=np.float64)
-    log_z_loso = np.full(W, NEG, dtype=np.float64)
-    if W == 0 or n0 == 0 or n1 == 0:
-        return post_loso, log_z_loso
-    rho_arr = r_site if rho_site is None else rho_site
-    if W == 1:
-        top = NEG
-        for s0 in range(n0):
-            for s1 in range(n1):
-                av = init_log[s0, s1]
-                bv = end_log[s0, s1]
-                if av > _NEG_GUARD and bv > _NEG_GUARD:
-                    vl = av + bv
-                    if vl > top:
-                        top = vl
-        if top > _NEG_GUARD:
-            z_acc = 0.0
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    av = init_log[s0, s1]
-                    bv = end_log[s0, s1]
-                    if av > _NEG_GUARD and bv > _NEG_GUARD:
-                        wl = math.exp((av + bv) - top)
-                        post_loso[0, s0, s1] = wl
-                        z_acc += wl
-            if z_acc > 0.0:
-                log_z_loso[0] = top + math.log(z_acc)
-                inv_z = 1.0 / z_acc
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        post_loso[0, s0, s1] *= inv_z
-        return post_loso, log_z_loso
-
-    pi = np.zeros(S, dtype=np.float64)
-    min_pi = 1.0
-    has_zero_pi = False
-    for l in range(S):
-        if ldest[l] > _NEG_GUARD:
-            p = math.exp(ldest[l])
-            pi[l] = p
-            if p < min_pi:
-                min_pi = p
-        else:
-            has_zero_pi = True
-
-    safe_linear = not has_zero_pi and math.isfinite(min_pi) and min_pi > 0.0
-    if safe_linear:
-        for e in range(W - 1):
-            r_e = r_site[e]
-            rho_e = rho_arr[e]
-            if not (0.0 < rho_e <= 1.0):
-                safe_linear = False
-                break
-            if (kind0 == 1 or kind1 == 1) and not (0.0 < r_e <= 1.0):
-                safe_linear = False
-                break
-            a_e = 0.0
-            b_e = 0.0
-            if kind0 == 1 or kind1 == 1:
-                a_e, b_e = _failure_edge_params(d_site[e], failure_rate, failure_length)
-            t0_min = 1.0
-            if kind0 == 0:
-                if S > 1:
-                    t0_min = min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi)
+                w_out[s0, s1] *= inv_rmax
+    elif not use_yield:
+        # Cache the 4 zero-flip powered ratios once per site so >95% of free-block entries do zero pow().
+        w_unk = math.pow(inv_rmax, inv_t)
+        w_00 = math.pow((r_00 if r_00 > 1e-300 else 1e-300) * inv_rmax, inv_t)
+        w_01 = math.pow((r_01 if r_01 > 1e-300 else 1e-300) * inv_rmax, inv_t)
+        w_11 = math.pow((r_11 if r_11 > 1e-300 else 1e-300) * inv_rmax, inv_t)
+        for x in range(S):
+            ax = alleles_z[x, i]
+            dx = flip_loc[x]
+            if ax < 0:
+                w_out[off0 + x, off1 + x] = w_unk
+            elif dx == 0.0:
+                w_out[off0 + x, off1 + x] = w_00 if ax == 0 else w_11
             else:
-                t0_min = min(
-                    (1.0 - a_e) * min(1.0 - r_e, r_e),
-                    a_e * min_pi,
-                    0.5 * b_e,
-                    (1.0 - b_e) * min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi),
-                )
-            t1_min = 1.0
-            if kind1 == 0:
-                if S > 1:
-                    t1_min = min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi)
-            else:
-                t1_min = min(
-                    (1.0 - a_e) * min(1.0 - r_e, r_e),
-                    a_e * min_pi,
-                    0.5 * b_e,
-                    (1.0 - b_e) * min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi),
-                )
-            if not math.isfinite(t0_min * t1_min) or t0_min * t1_min < _LINEAR_TAU_FLOOR:
-                safe_linear = False
-                break
-
-    if not safe_linear:
-        return _site_zone_fb_log_dense(
-            em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-        )
-
-    stride = _CHECKPOINT_STRIDE
-    n_chk = (W + stride - 1) // stride
-    chk_ap = np.empty((n_chk, n0, n1), dtype=np.float64)
-    chk_scale = np.zeros(n_chk, dtype=np.float64)
-
-    alpha_cur = np.zeros((n0, n1), dtype=np.float64)
-    ap_buf = np.empty((n0, n1), dtype=np.float64)
-    tmp_2d = np.empty((n0, n1), dtype=np.float64)
-    col_a = np.empty(n1, dtype=np.float64)
-    col_b = np.empty(n1, dtype=np.float64)
-
-    # Site 0: exact log-space combine init_log + em[0]
-    m0 = NEG
-    for s0 in range(n0):
-        for s1 in range(n1):
-            iv = init_log[s0, s1]
-            if iv > _NEG_GUARD:
-                v = iv + em[0, s0, s1]
-                if v > m0:
-                    m0 = v
-    if not math.isfinite(m0) or m0 <= _NEG_GUARD:
-        return _site_zone_fb_log_dense(
-            em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-        )
-    z0 = 0.0
-    for s0 in range(n0):
-        for s1 in range(n1):
-            iv = init_log[s0, s1]
-            if iv > _NEG_GUARD:
-                w = math.exp((iv + em[0, s0, s1]) - m0)
-                alpha_cur[s0, s1] = w
-                z0 += w
-            else:
-                alpha_cur[s0, s1] = 0.0
-    if not math.isfinite(z0) or z0 <= _LINEAR_Z_FLOOR:
-        return _site_zone_fb_log_dense(
-            em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-        )
-    inv_z = 1.0 / z0
-    for s0 in range(n0):
-        for s1 in range(n1):
-            alpha_cur[s0, s1] *= inv_z
-    c_alpha = m0 + math.log(z0)
-
-    chunk_ap = np.empty((min(stride, W), n0, n1), dtype=np.float64)
-    chunk_scale = np.zeros(min(stride, W), dtype=np.float64)
-
-    for i in range(1, W):
-        r_e = r_site[i - 1]
-        rho_e = rho_arr[i - 1]
-        a_e = 0.0
-        b_e = 0.0
-        if kind0 == 1 or kind1 == 1:
-            a_e, b_e = _failure_edge_params(d_site[i - 1], failure_rate, failure_length)
-        _step_lin_fwd_2d(alpha_cur, tmp_2d, ap_buf, col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-        c_pred = c_alpha
-        if n_chk == 1:
-            chunk_ap[i] = ap_buf
-            chunk_scale[i] = c_pred
-        elif i % stride == 0:
-            ci = i // stride
-            chk_ap[ci] = ap_buf
-            chk_scale[ci] = c_pred
-
-        mi = NEG
+                w_out[off0 + x, off1 + x] = math.pow(w_out[off0 + x, off1 + x] * inv_rmax, inv_t)
+            for y in range(x + 1, S):
+                ay = alleles_z[y, i]
+                dy = flip_loc[y]
+                if ax < 0 or ay < 0:
+                    wv = w_unk
+                elif dx == 0.0 and dy == 0.0:
+                    wv = w_00 if (ax == 0 and ay == 0) else (w_11 if (ax == 1 and ay == 1) else w_01)
+                else:
+                    wv = math.pow(w_out[off0 + x, off1 + y] * inv_rmax, inv_t)
+                w_out[off0 + x, off1 + y] = wv
+                w_out[off0 + y, off1 + x] = wv
+        if kind0 == 1:
+            for s1 in range(n1):
+                w_out[0, s1] = math.pow(w_out[0, s1] * inv_rmax, inv_t)
+                w_out[1, s1] = math.pow(w_out[1, s1] * inv_rmax, inv_t)
+        if kind1 == 1:
+            for s0 in range(off0, n0):
+                w_out[s0, 0] = math.pow(w_out[s0, 0] * inv_rmax, inv_t)
+                w_out[s0, 1] = math.pow(w_out[s0, 1] * inv_rmax, inv_t)
+    else:
         for s0 in range(n0):
             for s1 in range(n1):
-                ev = em[i, s0, s1]
-                if ev > mi:
-                    mi = ev
-        if not math.isfinite(mi) or mi <= _NEG_GUARD:
-            return _site_zone_fb_log_dense(
-                em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-            )
-        zi = 0.0
-        for s0 in range(n0):
-            for s1 in range(n1):
-                w = ap_buf[s0, s1] * math.exp(em[i, s0, s1] - mi)
-                alpha_cur[s0, s1] = w
-                zi += w
-        if not math.isfinite(zi) or zi <= _LINEAR_Z_FLOOR:
-            return _site_zone_fb_log_dense(
-                em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-            )
-        inv_z = 1.0 / zi
-        for s0 in range(n0):
-            for s1 in range(n1):
-                alpha_cur[s0, s1] *= inv_z
-        c_alpha = c_pred + mi + math.log(zi)
-
-    beta_cur = np.zeros((n0, n1), dtype=np.float64)
-    b_em = np.empty((n0, n1), dtype=np.float64)
-    c_beta = 0.0
-
-    for c in range(n_chk - 1, -1, -1):
-        c_lo = c * stride
-        c_hi = min(W, c_lo + stride)
-        c_len = c_hi - c_lo
-
-        if n_chk > 1:
-            if c_lo == 0:
-                z0 = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        iv = init_log[s0, s1]
-                        if iv > _NEG_GUARD:
-                            w = math.exp((iv + em[0, s0, s1]) - m0)
-                            alpha_cur[s0, s1] = w
-                            z0 += w
-                        else:
-                            alpha_cur[s0, s1] = 0.0
-                inv_z = 1.0 / z0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        alpha_cur[s0, s1] *= inv_z
-                c_alpha = m0 + math.log(z0)
-            else:
-                chunk_ap[0] = chk_ap[c]
-                chunk_scale[0] = chk_scale[c]
-                mi = NEG
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        ev = em[c_lo, s0, s1]
-                        if ev > mi:
-                            mi = ev
-                zi = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        w = chunk_ap[0, s0, s1] * math.exp(em[c_lo, s0, s1] - mi)
-                        alpha_cur[s0, s1] = w
-                        zi += w
-                inv_z = 1.0 / zi
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        alpha_cur[s0, s1] *= inv_z
-                c_alpha = chunk_scale[0] + mi + math.log(zi)
-
-            for k in range(1, c_len):
-                gi = c_lo + k
-                r_e = r_site[gi - 1]
-                rho_e = rho_arr[gi - 1]
-                a_e = 0.0
-                b_e = 0.0
-                if kind0 == 1 or kind1 == 1:
-                    a_e, b_e = _failure_edge_params(d_site[gi - 1], failure_rate, failure_length)
-                _step_lin_fwd_2d(alpha_cur, tmp_2d, ap_buf, col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-                chunk_ap[k] = ap_buf
-                chunk_scale[k] = c_alpha
-                if k + 1 < c_len:
-                    mi = NEG
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            ev = em[gi, s0, s1]
-                            if ev > mi:
-                                mi = ev
-                    zi = 0.0
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            w = ap_buf[s0, s1] * math.exp(em[gi, s0, s1] - mi)
-                            alpha_cur[s0, s1] = w
-                            zi += w
-                    inv_z = 1.0 / zi
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            alpha_cur[s0, s1] *= inv_z
-                    c_alpha = c_alpha + mi + math.log(zi)
-
-        for k in range(c_len - 1, -1, -1):
-            gi = c_lo + k
-            if gi == W - 1:
-                top = NEG
-                c_ap = chunk_scale[k]
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        apv = chunk_ap[k, s0, s1]
-                        ev = end_log[s0, s1]
-                        if apv > 0.0 and ev > _NEG_GUARD:
-                            vl = c_ap + math.log(apv) + ev
-                            if vl > top:
-                                top = vl
-                if top > _NEG_GUARD:
-                    z_acc = 0.0
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            apv = chunk_ap[k, s0, s1]
-                            ev = end_log[s0, s1]
-                            if apv > 0.0 and ev > _NEG_GUARD:
-                                wl = math.exp((c_ap + math.log(apv) + ev) - top)
-                                post_loso[gi, s0, s1] = wl
-                                z_acc += wl
-                    if z_acc > 0.0:
-                        log_z_loso[gi] = top + math.log(z_acc)
-                        inv_z = 1.0 / z_acc
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                post_loso[gi, s0, s1] *= inv_z
-
-                me = NEG
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        ev = end_log[s0, s1]
-                        if ev > _NEG_GUARD:
-                            v = ev + em[gi, s0, s1]
-                            if v > me:
-                                me = v
-                if not math.isfinite(me) or me <= _NEG_GUARD:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                ze = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        ev = end_log[s0, s1]
-                        if ev > _NEG_GUARD:
-                            w = math.exp((ev + em[gi, s0, s1]) - me)
-                            b_em[s0, s1] = w
-                            ze += w
-                        else:
-                            b_em[s0, s1] = 0.0
-                if not math.isfinite(ze) or ze <= _LINEAR_Z_FLOOR:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                inv_z = 1.0 / ze
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        b_em[s0, s1] *= inv_z
-                d_b = me + math.log(ze)
-                r_e = r_site[gi - 1]
-                rho_e = rho_arr[gi - 1]
-                a_e = 0.0
-                b_e = 0.0
-                if kind0 == 1 or kind1 == 1:
-                    a_e, b_e = _failure_edge_params(d_site[gi - 1], failure_rate, failure_length)
-                _step_lin_bwd_2d(b_em, tmp_2d, beta_cur, col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-                sb = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        sb += beta_cur[s0, s1]
-                if not math.isfinite(sb) or sb <= _LINEAR_Z_FLOOR:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                inv_s = 1.0 / sb
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        beta_cur[s0, s1] *= inv_s
-                c_beta = d_b + math.log(sb)
-            elif gi == 0:
-                top = NEG
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        iv = init_log[s0, s1]
-                        bv = beta_cur[s0, s1]
-                        if iv > _NEG_GUARD and bv > 0.0:
-                            vl = iv + c_beta + math.log(bv)
-                            if vl > top:
-                                top = vl
-                if top > _NEG_GUARD:
-                    z_acc = 0.0
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            iv = init_log[s0, s1]
-                            bv = beta_cur[s0, s1]
-                            if iv > _NEG_GUARD and bv > 0.0:
-                                wl = math.exp((iv + c_beta + math.log(bv)) - top)
-                                post_loso[0, s0, s1] = wl
-                                z_acc += wl
-                    if z_acc > 0.0:
-                        log_z_loso[0] = top + math.log(z_acc)
-                        inv_z = 1.0 / z_acc
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                post_loso[0, s0, s1] *= inv_z
-            else:
-                z_acc = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        wl = chunk_ap[k, s0, s1] * beta_cur[s0, s1]
-                        post_loso[gi, s0, s1] = wl
-                        z_acc += wl
-                if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                log_z_loso[gi] = chunk_scale[k] + c_beta + math.log(z_acc)
-                inv_z = 1.0 / z_acc
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        post_loso[gi, s0, s1] *= inv_z
-
-                mi = NEG
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        ev = em[gi, s0, s1]
-                        if ev > mi:
-                            mi = ev
-                if not math.isfinite(mi) or mi <= _NEG_GUARD:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                ze = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        w = beta_cur[s0, s1] * math.exp(em[gi, s0, s1] - mi)
-                        b_em[s0, s1] = w
-                        ze += w
-                if not math.isfinite(ze) or ze <= _LINEAR_Z_FLOOR:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                inv_z = 1.0 / ze
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        b_em[s0, s1] *= inv_z
-                d_b = c_beta + mi + math.log(ze)
-                r_e = r_site[gi - 1]
-                rho_e = rho_arr[gi - 1]
-                a_e = 0.0
-                b_e = 0.0
-                if kind0 == 1 or kind1 == 1:
-                    a_e, b_e = _failure_edge_params(d_site[gi - 1], failure_rate, failure_length)
-                _step_lin_bwd_2d(b_em, tmp_2d, beta_cur, col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-                sb = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        sb += beta_cur[s0, s1]
-                if not math.isfinite(sb) or sb <= _LINEAR_Z_FLOOR:
-                    return _site_zone_fb_log_dense(
-                        em, init_log, end_log, r_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, rho_arr
-                    )
-                inv_s = 1.0 / sb
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        beta_cur[s0, s1] *= inv_s
-                c_beta = d_b + math.log(sb)
-
-    return post_loso, log_z_loso
+                w_out[s0, s1] = math.pow(w_out[s0, s1] * inv_rmax, inv_t)
+    return False, math.log(r_max) * inv_t
 
 
 @kernel(overloads=_OVERLOADS["_site_zone_fb_gauge_onthefly_log"], cache=True, nogil=True)
@@ -2159,6 +1639,7 @@ def _site_zone_fb_gauge_onthefly_log(
     init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
     child_em_site, sb_local, tg_site,
     y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+    collapse_gauge=False,
 ):
     """Exact log-space checkpointed on-the-fly O(W * n0 * n1 * G) LOSO FB with descendant emissions and gauge coupling."""
     W = gl_z.shape[0]
@@ -2166,7 +1647,8 @@ def _site_zone_fb_gauge_onthefly_log(
     n0 = S + 2 if kind0 == 1 else S
     n1 = S + 2 if kind1 == 1 else S
     G = init_log_g.shape[2]
-    post_loso_g = np.zeros((W, n0, n1, G), dtype=np.float64)
+    out_g = 1 if collapse_gauge else G
+    post_loso_g = np.zeros((W, n0, n1, out_g), dtype=np.float64)
     log_z_loso = np.full(W, NEG, dtype=np.float64)
     if W == 0 or n0 == 0 or n1 == 0 or G == 0:
         return post_loso_g, log_z_loso
@@ -2234,10 +1716,10 @@ def _site_zone_fb_gauge_onthefly_log(
                         a1 = ap_tmp[1, s0, s1]
                         v00 = a0 + t00 if (a0 > _NEG_GUARD and t00 > _NEG_GUARD) else NEG
                         v10 = a1 + t10 if (a1 > _NEG_GUARD and t10 > _NEG_GUARD) else NEG
-                        ap_mix[0, s0, s1] = _lse2(v00, v10)
+                        ap_mix[0, s0, s1] = log_add(v00, v10)
                         v01 = a0 + t01 if (a0 > _NEG_GUARD and t01 > _NEG_GUARD) else NEG
                         v11 = a1 + t11 if (a1 > _NEG_GUARD and t11 > _NEG_GUARD) else NEG
-                        ap_mix[1, s0, s1] = _lse2(v01, v11)
+                        ap_mix[1, s0, s1] = log_add(v01, v11)
         ap_src = ap_mix if use_mix else ap_tmp
         if i % stride == 0:
             chk_ap[i // stride] = ap_src
@@ -2312,10 +1794,10 @@ def _site_zone_fb_gauge_onthefly_log(
                                 a1 = ap_tmp[1, s0, s1]
                                 v00 = a0 + t00 if (a0 > _NEG_GUARD and t00 > _NEG_GUARD) else NEG
                                 v10 = a1 + t10 if (a1 > _NEG_GUARD and t10 > _NEG_GUARD) else NEG
-                                ap_mix[0, s0, s1] = _lse2(v00, v10)
+                                ap_mix[0, s0, s1] = log_add(v00, v10)
                                 v01 = a0 + t01 if (a0 > _NEG_GUARD and t01 > _NEG_GUARD) else NEG
                                 v11 = a1 + t11 if (a1 > _NEG_GUARD and t11 > _NEG_GUARD) else NEG
-                                ap_mix[1, s0, s1] = _lse2(v01, v11)
+                                ap_mix[1, s0, s1] = log_add(v01, v11)
                 chunk_ap[k] = ap_mix if use_mix else ap_tmp
             if k + 1 < c_len:
                 lbg = sb_local[gi] if has_child else np.int64(0)
@@ -2354,6 +1836,7 @@ def _site_zone_fb_gauge_onthefly_log(
             if top > _NEG_GUARD:
                 z_acc = 0.0
                 for g in range(G):
+                    og = 0 if out_g == 1 else g
                     for s0 in range(n0):
                         for s1 in range(n1):
                             av = chunk_ap[k, g, s0, s1]
@@ -2366,15 +1849,15 @@ def _site_zone_fb_gauge_onthefly_log(
                                         continue
                                     vl += ce
                                 wl = math.exp(vl - top)
-                                post_loso_g[gi, s0, s1, g] = wl
+                                post_loso_g[gi, s0, s1, og] += wl
                                 z_acc += wl
                 if z_acc > 0.0:
                     log_z_loso[gi] = top + math.log(z_acc)
                     inv_z = 1.0 / z_acc
-                    for g in range(G):
+                    for og in range(out_g):
                         for s0 in range(n0):
                             for s1 in range(n1):
-                                post_loso_g[gi, s0, s1, g] *= inv_z
+                                post_loso_g[gi, s0, s1, og] *= inv_z
             if gi > 0:
                 fl_k = chunk_flat[k]
                 for g in range(G):
@@ -2414,10 +1897,10 @@ def _site_zone_fb_gauge_onthefly_log(
                                 b1 = ap_tmp[1, s0, s1]
                                 u00 = t00 + b0 if (t00 > _NEG_GUARD and b0 > _NEG_GUARD) else NEG
                                 u01 = t01 + b1 if (t01 > _NEG_GUARD and b1 > _NEG_GUARD) else NEG
-                                beta_cur[0, s0, s1] = _lse2(u00, u01)
+                                beta_cur[0, s0, s1] = log_add(u00, u01)
                                 u10 = t10 + b0 if (t10 > _NEG_GUARD and b0 > _NEG_GUARD) else NEG
                                 u11 = t11 + b1 if (t11 > _NEG_GUARD and b1 > _NEG_GUARD) else NEG
-                                beta_cur[1, s0, s1] = _lse2(u10, u11)
+                                beta_cur[1, s0, s1] = log_add(u10, u11)
                 else:
                     for g in range(G):
                         for s0 in range(n0):
@@ -2425,6 +1908,407 @@ def _site_zone_fb_gauge_onthefly_log(
                                 beta_cur[g, s0, s1] = ap_tmp[g, s0, s1]
 
     return post_loso_g, log_z_loso
+
+
+@kernel(overloads=_OVERLOADS["_check_linear_safe"], cache=True, nogil=True)
+def _check_linear_safe(r_site, rho_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, pi):
+    """Fill destination probabilities ``pi`` and verify every edge stays safely above ``_LINEAR_TAU_FLOOR``."""
+    S = len(ldest)
+    W_edges = len(r_site)
+    min_pi = 1.0
+    for l in range(S):
+        if ldest[l] > _NEG_GUARD:
+            p = math.exp(ldest[l])
+            pi[l] = p
+            if p < min_pi:
+                min_pi = p
+        else:
+            pi[l] = 0.0
+            return False
+    if not math.isfinite(min_pi) or min_pi <= 0.0:
+        return False
+    for e in range(W_edges):
+        r_e = r_site[e]
+        rho_e = rho_site[e]
+        if not (0.0 < rho_e <= 1.0):
+            return False
+        if (kind0 == 1 or kind1 == 1) and not (0.0 < r_e <= 1.0):
+            return False
+        a_e = 0.0
+        b_e = 0.0
+        if kind0 == 1 or kind1 == 1:
+            a_e, b_e = _failure_edge_params(d_site[e], failure_rate, failure_length)
+        t0_min = 1.0
+        if kind0 == 0:
+            if S > 1:
+                t0_min = min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi)
+        else:
+            t0_min = min(
+                (1.0 - a_e) * min(1.0 - r_e, r_e),
+                a_e * min_pi,
+                0.5 * b_e,
+                (1.0 - b_e) * min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi),
+            )
+        t1_min = 1.0
+        if kind1 == 0:
+            if S > 1:
+                t1_min = min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi)
+        else:
+            t1_min = min(
+                (1.0 - a_e) * min(1.0 - r_e, r_e),
+                a_e * min_pi,
+                0.5 * b_e,
+                (1.0 - b_e) * min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi),
+            )
+        if not math.isfinite(t0_min * t1_min) or t0_min * t1_min < _LINEAR_TAU_FLOOR:
+            return False
+    return True
+
+
+@kernel(overloads=_OVERLOADS["_lin_fwd_step_gauge"], cache=True, nogil=True)
+def _lin_fwd_step_gauge(
+    alpha_cur, c_alpha, tmp_2d, ap_tmp, ap_buf, c_step, c_pred, col_a, col_b,
+    kind0, kind1, r_e, rho_e, d_e, failure_rate, failure_length, pi, has_tg, tg_site, e,
+):
+    """One linear-space forward slot + gauge transition step; returns False if log-space fallback is needed."""
+    G, n0, n1 = alpha_cur.shape
+    a_e = 0.0
+    b_e = 0.0
+    if kind0 == 1 or kind1 == 1:
+        a_e, b_e = _failure_edge_params(d_e, failure_rate, failure_length)
+    for h in range(G):
+        if c_alpha[h] > _NEG_GUARD:
+            _step_lin_fwd_2d(alpha_cur[h], tmp_2d, ap_tmp[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
+            sa = 0.0
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    sa += ap_tmp[h, s0, s1]
+            if not math.isfinite(sa) or sa <= _LINEAR_Z_FLOOR:
+                return False
+            inv_sa = 1.0 / sa
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    ap_tmp[h, s0, s1] *= inv_sa
+            c_step[h] = c_alpha[h] + math.log(sa)
+        else:
+            c_step[h] = NEG
+
+    if has_tg:
+        t00 = tg_site[e, 0, 0]
+        t01 = tg_site[e, 0, 1]
+        t10 = tg_site[e, 1, 0]
+        t11 = tg_site[e, 1, 1]
+        if not (t01 <= _NEG_GUARD and t10 <= _NEG_GUARD and t00 == 0.0 and t11 == 0.0):
+            for g in range(2):
+                tg0 = t00 if g == 0 else t01
+                tg1 = t10 if g == 0 else t11
+                l0 = c_step[0] + tg0 if (c_step[0] > _NEG_GUARD and tg0 > _NEG_GUARD) else NEG
+                l1 = c_step[1] + tg1 if (c_step[1] > _NEG_GUARD and tg1 > _NEG_GUARD) else NEG
+                lm = l0 if l0 >= l1 else l1
+                if lm <= _NEG_GUARD:
+                    c_pred[g] = NEG
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            ap_buf[g, s0, s1] = 0.0
+                else:
+                    w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
+                    w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
+                    wsum = w0 + w1
+                    if not math.isfinite(wsum) or wsum <= _LINEAR_Z_FLOOR:
+                        return False
+                    inv_w = 1.0 / wsum
+                    w0 *= inv_w
+                    w1 *= inv_w
+                    c_pred[g] = lm + math.log(wsum)
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            val = 0.0
+                            if w0 > 0.0:
+                                val += w0 * ap_tmp[0, s0, s1]
+                            if w1 > 0.0:
+                                val += w1 * ap_tmp[1, s0, s1]
+                            ap_buf[g, s0, s1] = val
+            return True
+
+    for g in range(G):
+        c_pred[g] = c_step[g]
+        if c_step[g] > _NEG_GUARD:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    ap_buf[g, s0, s1] = ap_tmp[g, s0, s1]
+        else:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    ap_buf[g, s0, s1] = 0.0
+    return True
+
+
+@kernel(overloads=_OVERLOADS["_lin_bwd_step_gauge"], cache=True, nogil=True)
+def _lin_bwd_step_gauge(
+    b_em, d_b, tmp_2d, ap_tmp, beta_cur, c_beta, d_step, col_a, col_b,
+    kind0, kind1, r_e, rho_e, d_e, failure_rate, failure_length, pi, has_tg, tg_site, e,
+):
+    """One linear-space backward slot + gauge transition step; returns False if log-space fallback is needed."""
+    G, n0, n1 = b_em.shape
+    a_e = 0.0
+    b_e = 0.0
+    if kind0 == 1 or kind1 == 1:
+        a_e, b_e = _failure_edge_params(d_e, failure_rate, failure_length)
+    for gp in range(G):
+        if d_b[gp] > _NEG_GUARD:
+            _step_lin_bwd_2d(b_em[gp], tmp_2d, ap_tmp[gp], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
+            sb = 0.0
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    sb += ap_tmp[gp, s0, s1]
+            if not math.isfinite(sb) or sb <= _LINEAR_Z_FLOOR:
+                return False
+            inv_s = 1.0 / sb
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    ap_tmp[gp, s0, s1] *= inv_s
+            d_step[gp] = d_b[gp] + math.log(sb)
+        else:
+            d_step[gp] = NEG
+
+    if has_tg:
+        t00 = tg_site[e, 0, 0]
+        t01 = tg_site[e, 0, 1]
+        t10 = tg_site[e, 1, 0]
+        t11 = tg_site[e, 1, 1]
+        if not (t01 <= _NEG_GUARD and t10 <= _NEG_GUARD and t00 == 0.0 and t11 == 0.0):
+            for h in range(2):
+                tg0 = t00 if h == 0 else t10
+                tg1 = t01 if h == 0 else t11
+                l0 = d_step[0] + tg0 if (d_step[0] > _NEG_GUARD and tg0 > _NEG_GUARD) else NEG
+                l1 = d_step[1] + tg1 if (d_step[1] > _NEG_GUARD and tg1 > _NEG_GUARD) else NEG
+                lm = l0 if l0 >= l1 else l1
+                if lm <= _NEG_GUARD:
+                    c_beta[h] = NEG
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            beta_cur[h, s0, s1] = 0.0
+                else:
+                    w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
+                    w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
+                    wsum = w0 + w1
+                    if not math.isfinite(wsum) or wsum <= _LINEAR_Z_FLOOR:
+                        return False
+                    inv_w = 1.0 / wsum
+                    w0 *= inv_w
+                    w1 *= inv_w
+                    c_beta[h] = lm + math.log(wsum)
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            val = 0.0
+                            if w0 > 0.0:
+                                val += w0 * ap_tmp[0, s0, s1]
+                            if w1 > 0.0:
+                                val += w1 * ap_tmp[1, s0, s1]
+                            beta_cur[h, s0, s1] = val
+            return True
+
+    for g in range(G):
+        c_beta[g] = d_step[g]
+        if d_step[g] > _NEG_GUARD:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    beta_cur[g, s0, s1] = ap_tmp[g, s0, s1]
+        else:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    beta_cur[g, s0, s1] = 0.0
+    return True
+
+
+@kernel(overloads=_OVERLOADS["_lin_apply_em_gauge"], cache=True, nogil=True)
+def _lin_apply_em_gauge(
+    src, c_src, dst, c_dst, em_mat, em_max, flat_i, is_linear_em, has_child, child_em_site, lbi,
+):
+    """Multiply normalized linear message ``src[G, n0, n1]`` by site emission (linear or log + child); False on fallback."""
+    G, n0, n1 = src.shape
+    if flat_i and not has_child:
+        any_alive = False
+        for g in range(G):
+            c_dst[g] = c_src[g]
+            if c_src[g] > _NEG_GUARD:
+                any_alive = True
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        dst[g, s0, s1] = src[g, s0, s1]
+            else:
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        dst[g, s0, s1] = 0.0
+        return any_alive
+
+    if is_linear_em and not has_child:
+        if not math.isfinite(em_max) or em_max <= _NEG_GUARD:
+            return False
+        any_alive = False
+        for g in range(G):
+            if c_src[g] <= _NEG_GUARD:
+                c_dst[g] = NEG
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        dst[g, s0, s1] = 0.0
+                continue
+            zg = 0.0
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    w = src[g, s0, s1] * em_mat[s0, s1]
+                    dst[g, s0, s1] = w
+                    zg += w
+            if not math.isfinite(zg) or (zg > 0.0 and zg <= _LINEAR_Z_FLOOR):
+                return False
+            if zg == 0.0:
+                c_dst[g] = NEG
+                continue
+            inv_z = 1.0 / zg
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    dst[g, s0, s1] *= inv_z
+            c_dst[g] = c_src[g] + em_max + math.log(zg)
+            any_alive = True
+        return any_alive
+
+    any_alive = False
+    for g in range(G):
+        if c_src[g] <= _NEG_GUARD:
+            c_dst[g] = NEG
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    dst[g, s0, s1] = 0.0
+            continue
+        mg = NEG
+        for s0 in range(n0):
+            for s1 in range(n1):
+                ev = 0.0 if flat_i else em_mat[s0, s1]
+                if has_child:
+                    ce = child_em_site[lbi, s0, s1, g]
+                    if ce <= _NEG_GUARD:
+                        continue
+                    ev += ce
+                if ev > mg:
+                    mg = ev
+        if not math.isfinite(mg) or mg <= _NEG_GUARD:
+            c_dst[g] = NEG
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    dst[g, s0, s1] = 0.0
+            continue
+        zg = 0.0
+        for s0 in range(n0):
+            for s1 in range(n1):
+                ev = 0.0 if flat_i else em_mat[s0, s1]
+                if has_child:
+                    ce = child_em_site[lbi, s0, s1, g]
+                    if ce <= _NEG_GUARD:
+                        dst[g, s0, s1] = 0.0
+                        continue
+                    ev += ce
+                w = src[g, s0, s1] * math.exp(ev - mg)
+                dst[g, s0, s1] = w
+                zg += w
+        if not math.isfinite(zg) or (zg > 0.0 and zg <= _LINEAR_Z_FLOOR):
+            return False
+        if zg == 0.0:
+            c_dst[g] = NEG
+            continue
+        inv_z = 1.0 / zg
+        for s0 in range(n0):
+            for s1 in range(n1):
+                dst[g, s0, s1] *= inv_z
+        c_dst[g] = c_src[g] + mg + math.log(zg)
+        any_alive = True
+    return any_alive
+
+
+@kernel(overloads=_OVERLOADS["_combine_log_post_gauge"], cache=True, nogil=True)
+def _combine_log_post_gauge(
+    post_loso_g, log_z_loso, gi, a_mat, a_scale, a_is_log, b_mat, b_scale, b_is_log, has_child, child_em_site, lbi,
+):
+    """Exact log-space combination of boundary/log messages at site ``gi`` into ``post_loso_g[gi]`` and ``log_z_loso[gi]``."""
+    G, n0, n1 = a_mat.shape
+    out_g = post_loso_g.shape[3]
+    top = NEG
+    for g in range(G):
+        if (a_is_log == 0 and a_scale[g] <= _NEG_GUARD) or (b_is_log == 0 and b_scale[g] <= _NEG_GUARD):
+            continue
+        sa = 0.0 if a_is_log != 0 else a_scale[g]
+        sb = 0.0 if b_is_log != 0 else b_scale[g]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                av = a_mat[g, s0, s1]
+                bv = b_mat[g, s0, s1]
+                if a_is_log != 0:
+                    if av <= _NEG_GUARD:
+                        continue
+                    la = av
+                else:
+                    if av <= 0.0:
+                        continue
+                    la = sa + math.log(av)
+                if b_is_log != 0:
+                    if bv <= _NEG_GUARD:
+                        continue
+                    lb = bv
+                else:
+                    if bv <= 0.0:
+                        continue
+                    lb = sb + math.log(bv)
+                vl = la + lb
+                if has_child:
+                    ce = child_em_site[lbi, s0, s1, g]
+                    if ce <= _NEG_GUARD:
+                        continue
+                    vl += ce
+                if vl > top:
+                    top = vl
+    if top > _NEG_GUARD:
+        z_acc = 0.0
+        for g in range(G):
+            if (a_is_log == 0 and a_scale[g] <= _NEG_GUARD) or (b_is_log == 0 and b_scale[g] <= _NEG_GUARD):
+                continue
+            sa = 0.0 if a_is_log != 0 else a_scale[g]
+            sb = 0.0 if b_is_log != 0 else b_scale[g]
+            og = 0 if out_g == 1 else g
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    av = a_mat[g, s0, s1]
+                    bv = b_mat[g, s0, s1]
+                    if a_is_log != 0:
+                        if av <= _NEG_GUARD:
+                            continue
+                        la = av
+                    else:
+                        if av <= 0.0:
+                            continue
+                        la = sa + math.log(av)
+                    if b_is_log != 0:
+                        if bv <= _NEG_GUARD:
+                            continue
+                        lb = bv
+                    else:
+                        if bv <= 0.0:
+                            continue
+                        lb = sb + math.log(bv)
+                    vl = la + lb
+                    if has_child:
+                        ce = child_em_site[lbi, s0, s1, g]
+                        if ce <= _NEG_GUARD:
+                            continue
+                        vl += ce
+                    wl = math.exp(vl - top)
+                    post_loso_g[gi, s0, s1, og] += wl
+                    z_acc += wl
+        if z_acc > 0.0:
+            log_z_loso[gi] = top + math.log(z_acc)
+            inv_z = 1.0 / z_acc
+            for og in range(out_g):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        post_loso_g[gi, s0, s1, og] *= inv_z
 
 
 @kernel(overloads=_OVERLOADS["_site_zone_fb_gauge_onthefly"], cache=True, nogil=True)
@@ -2435,6 +2319,7 @@ def _site_zone_fb_gauge_onthefly(
     init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
     child_em_site, sb_local, tg_site,
     y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+    collapse_gauge=False,
 ):
     """Exact cap-free O(W * n0 * n1 * G) checkpointed on-the-fly LOSO FB with per-gauge scaling & automatic log fallback."""
     W = gl_z.shape[0]
@@ -2442,945 +2327,304 @@ def _site_zone_fb_gauge_onthefly(
     n0 = S + 2 if kind0 == 1 else S
     n1 = S + 2 if kind1 == 1 else S
     G = init_log_g.shape[2]
-    post_loso_g = np.zeros((W, n0, n1, G), dtype=np.float64)
+    out_g = 1 if collapse_gauge else G
+    post_loso_g = np.zeros((W, n0, n1, out_g), dtype=np.float64)
     log_z_loso = np.full(W, NEG, dtype=np.float64)
     if W == 0 or n0 == 0 or n1 == 0 or G == 0:
         return post_loso_g, log_z_loso
 
     has_child = child_em_site.shape[0] > 0
     has_tg = G == 2 and tg_site.shape[0] > 0
+    init_g_t = np.empty((G, n0, n1), dtype=np.float64)
+    end_g_t = np.empty((G, n0, n1), dtype=np.float64)
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                init_g_t[g, s0, s1] = init_log_g[s0, s1, g]
+                end_g_t[g, s0, s1] = end_log_g[s0, s1, g]
+    zero_scale = np.zeros(G, dtype=np.float64)
+
     if W == 1:
         lb0 = sb_local[0] if has_child else np.int64(0)
-        top = NEG
-        for g in range(G):
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    av = init_log_g[s0, s1, g]
-                    bv = end_log_g[s0, s1, g]
-                    if av > _NEG_GUARD and bv > _NEG_GUARD:
-                        vl = av + bv
-                        if has_child:
-                            ce = child_em_site[lb0, s0, s1, g]
-                            if ce <= _NEG_GUARD:
-                                continue
-                            vl += ce
-                        if vl > top:
-                            top = vl
-        if top > _NEG_GUARD:
-            z_acc = 0.0
-            for g in range(G):
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        av = init_log_g[s0, s1, g]
-                        bv = end_log_g[s0, s1, g]
-                        if av > _NEG_GUARD and bv > _NEG_GUARD:
-                            vl = av + bv
-                            if has_child:
-                                ce = child_em_site[lb0, s0, s1, g]
-                                if ce <= _NEG_GUARD:
-                                    continue
-                                vl += ce
-                            wl = math.exp(vl - top)
-                            post_loso_g[0, s0, s1, g] = wl
-                            z_acc += wl
-            if z_acc > 0.0:
-                log_z_loso[0] = top + math.log(z_acc)
-                inv_z = 1.0 / z_acc
-                for g in range(G):
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            post_loso_g[0, s0, s1, g] *= inv_z
+        _combine_log_post_gauge(
+            post_loso_g, log_z_loso, np.int64(0),
+            init_g_t, zero_scale, np.int64(1), end_g_t, zero_scale, np.int64(1), has_child, child_em_site, lb0,
+        )
         return post_loso_g, log_z_loso
 
     pi = np.zeros(S, dtype=np.float64)
-    min_pi = 1.0
-    has_zero_pi = False
-    for l in range(S):
-        if ldest[l] > _NEG_GUARD:
-            p = math.exp(ldest[l])
-            pi[l] = p
-            if p < min_pi:
-                min_pi = p
-        else:
-            has_zero_pi = True
+    fallback = not _check_linear_safe(r_site, rho_site, d_site, kind0, kind1, failure_rate, failure_length, ldest, pi)
+    if not fallback:
+        e_dep = 1.0 - math.sqrt(1.0 - eps_em) if eps_em > 0.0 else 0.0
+        a_keep = 1.0 - e_dep
+        stride = _CHECKPOINT_STRIDE
+        n_chk = (W + stride - 1) // stride
+        c_buf = min(stride, W)
 
-    safe_linear = not has_zero_pi and math.isfinite(min_pi) and min_pi > 0.0
-    if safe_linear:
-        for e in range(W - 1):
-            r_e = r_site[e]
-            rho_e = rho_site[e]
-            if not (0.0 < rho_e <= 1.0):
-                safe_linear = False
-                break
-            if (kind0 == 1 or kind1 == 1) and not (0.0 < r_e <= 1.0):
-                safe_linear = False
-                break
-            a_e = 0.0
-            b_e = 0.0
-            if kind0 == 1 or kind1 == 1:
-                a_e, b_e = _failure_edge_params(d_site[e], failure_rate, failure_length)
-            t0_min = 1.0
-            if kind0 == 0:
-                if S > 1:
-                    t0_min = min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi)
-            else:
-                t0_min = min(
-                    (1.0 - a_e) * min(1.0 - r_e, r_e),
-                    a_e * min_pi,
-                    0.5 * b_e,
-                    (1.0 - b_e) * min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi),
-                )
-            t1_min = 1.0
-            if kind1 == 0:
-                if S > 1:
-                    t1_min = min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi)
-            else:
-                t1_min = min(
-                    (1.0 - a_e) * min(1.0 - r_e, r_e),
-                    a_e * min_pi,
-                    0.5 * b_e,
-                    (1.0 - b_e) * min(1.0 - rho_e + rho_e * min_pi, rho_e * min_pi),
-                )
-            if not math.isfinite(t0_min * t1_min) or t0_min * t1_min < _LINEAR_TAU_FLOOR:
-                safe_linear = False
-                break
+        chk_ap = np.empty((n_chk if n_chk > 1 else 1, G, n0, n1), dtype=np.float64)
+        chk_scale = np.full((n_chk if n_chk > 1 else 1, G), NEG, dtype=np.float64)
+        chunk_ap = np.empty((c_buf, G, n0, n1), dtype=np.float64)
+        chunk_scale = np.full((c_buf, G), NEG, dtype=np.float64)
+        chunk_em = np.zeros((c_buf, n0, n1), dtype=np.float64)
+        chunk_m = np.zeros(c_buf, dtype=np.float64)
+        chunk_flat = np.zeros(c_buf, dtype=np.bool_)
 
-    if not safe_linear:
-        return _site_zone_fb_gauge_onthefly_log(
-            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-            alleles_z, flips_z, own_state_z, own_flip_z,
-            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-            child_em_site, sb_local, tg_site,
-            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-        )
+        alpha_cur = np.zeros((G, n0, n1), dtype=np.float64)
+        ap_tmp = np.zeros((G, n0, n1), dtype=np.float64)
+        ap_buf = np.zeros((G, n0, n1), dtype=np.float64)
+        c_alpha = np.full(G, NEG, dtype=np.float64)
+        c_step = np.full(G, NEG, dtype=np.float64)
+        c_pred = np.full(G, NEG, dtype=np.float64)
+        em_tile = np.zeros((n0, n1), dtype=np.float64)
+        tmp_2d = np.empty((n0, n1), dtype=np.float64)
+        rat_scratch = np.empty((S, S), dtype=np.float64)
+        row0 = np.empty(S, dtype=np.float64)
+        row1 = np.empty(S, dtype=np.float64)
+        flip_loc = np.empty(S, dtype=np.float64)
+        col_a = np.empty(n1, dtype=np.float64)
+        col_b = np.empty(n1, dtype=np.float64)
 
-    e_dep = 1.0 - math.sqrt(1.0 - eps_em) if eps_em > 0.0 else 0.0
-    a_keep = 1.0 - e_dep
-    stride = _CHECKPOINT_STRIDE
-    n_chk = (W + stride - 1) // stride
-    c_buf = min(stride, W)
-
-    chk_ap = np.empty((n_chk, G, n0, n1), dtype=np.float64)
-    chk_scale = np.full((n_chk, G), NEG, dtype=np.float64)
-    chunk_ap = np.empty((c_buf, G, n0, n1), dtype=np.float64)
-    chunk_scale = np.full((c_buf, G), NEG, dtype=np.float64)
-    chunk_em = np.zeros((c_buf, n0, n1), dtype=np.float64)
-    chunk_flat = np.zeros(c_buf, dtype=np.bool_)
-
-    alpha_cur = np.zeros((G, n0, n1), dtype=np.float64)
-    ap_tmp = np.zeros((G, n0, n1), dtype=np.float64)
-    ap_buf = np.zeros((G, n0, n1), dtype=np.float64)
-    c_alpha = np.full(G, NEG, dtype=np.float64)
-    c_step = np.full(G, NEG, dtype=np.float64)
-    c_pred = np.full(G, NEG, dtype=np.float64)
-    em_tile = np.zeros((n0, n1), dtype=np.float64)
-    tmp_2d = np.empty((n0, n1), dtype=np.float64)
-    rat_scratch = np.empty((S, S), dtype=np.float64)
-    row0 = np.empty(S, dtype=np.float64)
-    row1 = np.empty(S, dtype=np.float64)
-    flip_loc = np.empty(S, dtype=np.float64)
-    col_a = np.empty(n1, dtype=np.float64)
-    col_b = np.empty(n1, dtype=np.float64)
-
-    em0_ref = chunk_em[0] if n_chk == 1 else em_tile
-    flat0 = _site_em_tile_inplace(
-        em0_ref, rat_scratch, row0, row1, np.int64(0), kind0, kind1,
-        p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-        alleles_z, flips_z, own_state_z, own_flip_z,
-        gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
-        y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-    )
-    if n_chk == 1:
-        chunk_flat[0] = flat0
-    lb0 = sb_local[0] if has_child else np.int64(0)
-    any_alive0 = False
-    for g in range(G):
-        m0 = NEG
-        for s0 in range(n0):
-            for s1 in range(n1):
-                iv = init_log_g[s0, s1, g]
-                if iv > _NEG_GUARD:
-                    v = iv if flat0 else iv + em0_ref[s0, s1]
-                    if has_child:
-                        ce = child_em_site[lb0, s0, s1, g]
-                        if ce <= _NEG_GUARD:
-                            continue
-                        v += ce
-                    if v > m0:
-                        m0 = v
-        if not math.isfinite(m0) or m0 <= _NEG_GUARD:
-            c_alpha[g] = NEG
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    alpha_cur[g, s0, s1] = 0.0
-            continue
-        z0 = 0.0
-        for s0 in range(n0):
-            for s1 in range(n1):
-                iv = init_log_g[s0, s1, g]
-                if iv > _NEG_GUARD:
-                    v = iv if flat0 else iv + em0_ref[s0, s1]
-                    if has_child:
-                        ce = child_em_site[lb0, s0, s1, g]
-                        if ce <= _NEG_GUARD:
-                            alpha_cur[g, s0, s1] = 0.0
-                            continue
-                        v += ce
-                    w = math.exp(v - m0)
-                    alpha_cur[g, s0, s1] = w
-                    z0 += w
-                else:
-                    alpha_cur[g, s0, s1] = 0.0
-        if not math.isfinite(z0) or z0 <= _LINEAR_Z_FLOOR:
-            return _site_zone_fb_gauge_onthefly_log(
-                kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                alleles_z, flips_z, own_state_z, own_flip_z,
-                gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                child_em_site, sb_local, tg_site,
-                y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-            )
-        inv_z = 1.0 / z0
-        for s0 in range(n0):
-            for s1 in range(n1):
-                alpha_cur[g, s0, s1] *= inv_z
-        c_alpha[g] = m0 + math.log(z0)
-        any_alive0 = True
-    if not any_alive0:
-        return _site_zone_fb_gauge_onthefly_log(
-            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-            alleles_z, flips_z, own_state_z, own_flip_z,
-            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-            child_em_site, sb_local, tg_site,
-            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-        )
-    alpha0_saved = alpha_cur.copy() if n_chk > 1 else alpha_cur
-    c_alpha0_saved = c_alpha.copy()
-
-    for i in range(1, W):
-        e = i - 1
-        r_e = r_site[e]
-        rho_e = rho_site[e]
-        a_e = 0.0
-        b_e = 0.0
-        if kind0 == 1 or kind1 == 1:
-            a_e, b_e = _failure_edge_params(d_site[e], failure_rate, failure_length)
-        for h in range(G):
-            if c_alpha[h] > _NEG_GUARD:
-                _step_lin_fwd_2d(alpha_cur[h], tmp_2d, ap_tmp[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-                sa = 0.0
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        sa += ap_tmp[h, s0, s1]
-                if not math.isfinite(sa) or sa <= _LINEAR_Z_FLOOR:
-                    return _site_zone_fb_gauge_onthefly_log(
-                        kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                        alleles_z, flips_z, own_state_z, own_flip_z,
-                        gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                        init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                        child_em_site, sb_local, tg_site,
-                        y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                    )
-                inv_sa = 1.0 / sa
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        ap_tmp[h, s0, s1] *= inv_sa
-                c_step[h] = c_alpha[h] + math.log(sa)
-            else:
-                c_step[h] = NEG
-
-        if not has_tg:
-            for g in range(G):
-                c_pred[g] = c_step[g]
-                if c_step[g] > _NEG_GUARD:
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            ap_buf[g, s0, s1] = ap_tmp[g, s0, s1]
-                else:
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            ap_buf[g, s0, s1] = 0.0
-        else:
-            t00 = tg_site[e, 0, 0]
-            t01 = tg_site[e, 0, 1]
-            t10 = tg_site[e, 1, 0]
-            t11 = tg_site[e, 1, 1]
-            if t01 <= _NEG_GUARD and t10 <= _NEG_GUARD and t00 == 0.0 and t11 == 0.0:
-                for g in range(2):
-                    c_pred[g] = c_step[g]
-                    if c_step[g] > _NEG_GUARD:
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                ap_buf[g, s0, s1] = ap_tmp[g, s0, s1]
-                    else:
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                ap_buf[g, s0, s1] = 0.0
-            else:
-                for g in range(2):
-                    tg0 = t00 if g == 0 else t01
-                    tg1 = t10 if g == 0 else t11
-                    l0 = c_step[0] + tg0 if (c_step[0] > _NEG_GUARD and tg0 > _NEG_GUARD) else NEG
-                    l1 = c_step[1] + tg1 if (c_step[1] > _NEG_GUARD and tg1 > _NEG_GUARD) else NEG
-                    lm = l0 if l0 >= l1 else l1
-                    if lm <= _NEG_GUARD:
-                        c_pred[g] = NEG
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                ap_buf[g, s0, s1] = 0.0
-                    else:
-                        w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
-                        w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
-                        wsum = w0 + w1
-                        if not math.isfinite(wsum) or wsum <= _LINEAR_Z_FLOOR:
-                            return _site_zone_fb_gauge_onthefly_log(
-                                kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                                alleles_z, flips_z, own_state_z, own_flip_z,
-                                gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                                init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                                child_em_site, sb_local, tg_site,
-                                y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                            )
-                        inv_w = 1.0 / wsum
-                        w0 *= inv_w
-                        w1 *= inv_w
-                        c_pred[g] = lm + math.log(wsum)
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                val = 0.0
-                                if w0 > 0.0:
-                                    val += w0 * ap_tmp[0, s0, s1]
-                                if w1 > 0.0:
-                                    val += w1 * ap_tmp[1, s0, s1]
-                                ap_buf[g, s0, s1] = val
-
-        if n_chk == 1:
-            chunk_ap[i] = ap_buf
-            for g in range(G):
-                chunk_scale[i, g] = c_pred[g]
-        elif i % stride == 0:
-            ci = i // stride
-            chk_ap[ci] = ap_buf
-            for g in range(G):
-                chk_scale[ci, g] = c_pred[g]
-
-        em_dst = chunk_em[i] if n_chk == 1 else em_tile
-        flat_i = _site_em_tile_inplace(
-            em_dst, rat_scratch, row0, row1, i, kind0, kind1,
+        # Site 0: log-space combine init_g_t + em[0] (+ child_em[0])
+        em0_ref = chunk_em[0] if n_chk == 1 else em_tile
+        flat0 = _site_em_tile_inplace(
+            em0_ref, rat_scratch, row0, row1, np.int64(0), kind0, kind1,
             p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
             alleles_z, flips_z, own_state_z, own_flip_z,
             gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
             y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
         )
         if n_chk == 1:
-            chunk_flat[i] = flat_i
-        if flat_i and not has_child:
-            for g in range(G):
-                c_alpha[g] = c_pred[g]
-                if c_pred[g] > _NEG_GUARD:
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            alpha_cur[g, s0, s1] = ap_buf[g, s0, s1]
-                else:
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            alpha_cur[g, s0, s1] = 0.0
-        else:
-            lbi = sb_local[i] if has_child else np.int64(0)
-            any_alive = False
-            for g in range(G):
-                if c_pred[g] <= _NEG_GUARD:
-                    c_alpha[g] = NEG
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            alpha_cur[g, s0, s1] = 0.0
-                    continue
-                mg = NEG
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        ev = 0.0 if flat_i else em_dst[s0, s1]
+            chunk_flat[0] = flat0
+        lb0 = sb_local[0] if has_child else np.int64(0)
+        any_alive0 = False
+        for g in range(G):
+            m0 = NEG
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    iv = init_g_t[g, s0, s1]
+                    if iv > _NEG_GUARD:
+                        v = iv if flat0 else iv + em0_ref[s0, s1]
                         if has_child:
-                            ce = child_em_site[lbi, s0, s1, g]
+                            ce = child_em_site[lb0, s0, s1, g]
                             if ce <= _NEG_GUARD:
                                 continue
-                            ev += ce
-                        if ev > mg:
-                            mg = ev
-                if not math.isfinite(mg) or mg <= _NEG_GUARD:
-                    c_alpha[g] = NEG
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            alpha_cur[g, s0, s1] = 0.0
-                    continue
-                zg = 0.0
+                            v += ce
+                        if v > m0:
+                            m0 = v
+            if not math.isfinite(m0) or m0 <= _NEG_GUARD:
+                c_alpha[g] = NEG
                 for s0 in range(n0):
                     for s1 in range(n1):
-                        ev = 0.0 if flat_i else em_dst[s0, s1]
+                        alpha_cur[g, s0, s1] = 0.0
+                continue
+            z0 = 0.0
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    iv = init_g_t[g, s0, s1]
+                    if iv > _NEG_GUARD:
+                        v = iv if flat0 else iv + em0_ref[s0, s1]
                         if has_child:
-                            ce = child_em_site[lbi, s0, s1, g]
+                            ce = child_em_site[lb0, s0, s1, g]
                             if ce <= _NEG_GUARD:
                                 alpha_cur[g, s0, s1] = 0.0
                                 continue
-                            ev += ce
-                        w = ap_buf[g, s0, s1] * math.exp(ev - mg)
+                            v += ce
+                        w = math.exp(v - m0)
                         alpha_cur[g, s0, s1] = w
-                        zg += w
-                if not math.isfinite(zg) or (zg > 0.0 and zg <= _LINEAR_Z_FLOOR):
-                    return _site_zone_fb_gauge_onthefly_log(
-                        kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                        alleles_z, flips_z, own_state_z, own_flip_z,
-                        gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                        init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                        child_em_site, sb_local, tg_site,
-                        y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                    )
-                if zg == 0.0:
-                    c_alpha[g] = NEG
-                    continue
-                inv_z = 1.0 / zg
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        alpha_cur[g, s0, s1] *= inv_z
-                c_alpha[g] = c_pred[g] + mg + math.log(zg)
-                any_alive = True
-            if not any_alive:
-                return _site_zone_fb_gauge_onthefly_log(
-                    kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                    alleles_z, flips_z, own_state_z, own_flip_z,
-                    gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                    init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                    child_em_site, sb_local, tg_site,
-                    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                )
-
-    beta_cur = np.zeros((G, n0, n1), dtype=np.float64)
-    b_em = np.zeros((G, n0, n1), dtype=np.float64)
-    c_beta = np.full(G, NEG, dtype=np.float64)
-    d_b = np.full(G, NEG, dtype=np.float64)
-    d_step = np.full(G, NEG, dtype=np.float64)
-    mc_g = np.full(G, NEG, dtype=np.float64)
-    lg_g = np.full(G, NEG, dtype=np.float64)
-
-    for c in range(n_chk - 1, -1, -1):
-        c_lo = c * stride
-        c_hi = min(W, c_lo + stride)
-        c_len = c_hi - c_lo
-
-        if n_chk > 1:
-            if c_lo == 0:
-                chunk_flat[0] = flat0
-                for g in range(G):
-                    c_alpha[g] = c_alpha0_saved[g]
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            alpha_cur[g, s0, s1] = alpha0_saved[g, s0, s1]
-            else:
-                chunk_ap[0] = chk_ap[c]
-                for g in range(G):
-                    chunk_scale[0, g] = chk_scale[c, g]
-                fl0 = _site_em_tile_inplace(
-                    chunk_em[0], rat_scratch, row0, row1, c_lo, kind0, kind1,
-                    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                    alleles_z, flips_z, own_state_z, own_flip_z,
-                    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
-                    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                )
-                chunk_flat[0] = fl0
-                if fl0 and not has_child:
-                    for g in range(G):
-                        c_alpha[g] = chunk_scale[0, g]
-                        if c_alpha[g] > _NEG_GUARD:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    alpha_cur[g, s0, s1] = chunk_ap[0, g, s0, s1]
-                        else:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    alpha_cur[g, s0, s1] = 0.0
-                else:
-                    lb_c = sb_local[c_lo] if has_child else np.int64(0)
-                    for g in range(G):
-                        if chunk_scale[0, g] <= _NEG_GUARD:
-                            c_alpha[g] = NEG
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    alpha_cur[g, s0, s1] = 0.0
-                            continue
-                        mg = NEG
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                ev = 0.0 if fl0 else chunk_em[0, s0, s1]
-                                if has_child:
-                                    ce = child_em_site[lb_c, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        continue
-                                    ev += ce
-                                if ev > mg:
-                                    mg = ev
-                        if mg <= _NEG_GUARD:
-                            c_alpha[g] = NEG
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    alpha_cur[g, s0, s1] = 0.0
-                            continue
-                        zg = 0.0
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                ev = 0.0 if fl0 else chunk_em[0, s0, s1]
-                                if has_child:
-                                    ce = child_em_site[lb_c, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        alpha_cur[g, s0, s1] = 0.0
-                                        continue
-                                    ev += ce
-                                w = chunk_ap[0, g, s0, s1] * math.exp(ev - mg)
-                                alpha_cur[g, s0, s1] = w
-                                zg += w
-                        if zg <= 0.0:
-                            c_alpha[g] = NEG
-                            continue
-                        inv_z = 1.0 / zg
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                alpha_cur[g, s0, s1] *= inv_z
-                        c_alpha[g] = chunk_scale[0, g] + mg + math.log(zg)
-
-            for k in range(1, c_len):
-                gi = c_lo + k
-                e = gi - 1
-                r_e = r_site[e]
-                rho_e = rho_site[e]
-                a_e = 0.0
-                b_e = 0.0
-                if kind0 == 1 or kind1 == 1:
-                    a_e, b_e = _failure_edge_params(d_site[e], failure_rate, failure_length)
-                for h in range(G):
-                    if c_alpha[h] > _NEG_GUARD:
-                        _step_lin_fwd_2d(alpha_cur[h], tmp_2d, ap_tmp[h], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-                        sa = 0.0
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                sa += ap_tmp[h, s0, s1]
-                        inv_sa = 1.0 / sa
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                ap_tmp[h, s0, s1] *= inv_sa
-                        c_step[h] = c_alpha[h] + math.log(sa)
+                        z0 += w
                     else:
-                        c_step[h] = NEG
-                if not has_tg:
-                    for g in range(G):
-                        c_pred[g] = c_step[g]
-                        if c_step[g] > _NEG_GUARD:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    ap_buf[g, s0, s1] = ap_tmp[g, s0, s1]
-                        else:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    ap_buf[g, s0, s1] = 0.0
-                else:
-                    t00 = tg_site[e, 0, 0]
-                    t01 = tg_site[e, 0, 1]
-                    t10 = tg_site[e, 1, 0]
-                    t11 = tg_site[e, 1, 1]
-                    if t01 <= _NEG_GUARD and t10 <= _NEG_GUARD and t00 == 0.0 and t11 == 0.0:
-                        for g in range(2):
-                            c_pred[g] = c_step[g]
-                            if c_step[g] > _NEG_GUARD:
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        ap_buf[g, s0, s1] = ap_tmp[g, s0, s1]
-                            else:
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        ap_buf[g, s0, s1] = 0.0
-                    else:
-                        for g in range(2):
-                            tg0 = t00 if g == 0 else t01
-                            tg1 = t10 if g == 0 else t11
-                            l0 = c_step[0] + tg0 if (c_step[0] > _NEG_GUARD and tg0 > _NEG_GUARD) else NEG
-                            l1 = c_step[1] + tg1 if (c_step[1] > _NEG_GUARD and tg1 > _NEG_GUARD) else NEG
-                            lm = l0 if l0 >= l1 else l1
-                            if lm <= _NEG_GUARD:
-                                c_pred[g] = NEG
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        ap_buf[g, s0, s1] = 0.0
-                            else:
-                                w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
-                                w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
-                                wsum = w0 + w1
-                                inv_w = 1.0 / wsum
-                                w0 *= inv_w
-                                w1 *= inv_w
-                                c_pred[g] = lm + math.log(wsum)
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        val = 0.0
-                                        if w0 > 0.0:
-                                            val += w0 * ap_tmp[0, s0, s1]
-                                        if w1 > 0.0:
-                                            val += w1 * ap_tmp[1, s0, s1]
-                                        ap_buf[g, s0, s1] = val
-                chunk_ap[k] = ap_buf
-                for g in range(G):
-                    chunk_scale[k, g] = c_pred[g]
-                fl_k = _site_em_tile_inplace(
-                    chunk_em[k], rat_scratch, row0, row1, gi, kind0, kind1,
-                    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                    alleles_z, flips_z, own_state_z, own_flip_z,
-                    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
-                    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                )
-                chunk_flat[k] = fl_k
-                if k + 1 < c_len:
-                    if fl_k and not has_child:
-                        for g in range(G):
-                            c_alpha[g] = c_pred[g]
-                            if c_pred[g] > _NEG_GUARD:
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        alpha_cur[g, s0, s1] = ap_buf[g, s0, s1]
-                            else:
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        alpha_cur[g, s0, s1] = 0.0
-                    else:
-                        lbg = sb_local[gi] if has_child else np.int64(0)
-                        for g in range(G):
-                            if c_pred[g] <= _NEG_GUARD:
-                                c_alpha[g] = NEG
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        alpha_cur[g, s0, s1] = 0.0
-                                continue
-                            mg = NEG
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    ev = 0.0 if fl_k else chunk_em[k, s0, s1]
-                                    if has_child:
-                                        ce = child_em_site[lbg, s0, s1, g]
-                                        if ce <= _NEG_GUARD:
-                                            continue
-                                        ev += ce
-                                    if ev > mg:
-                                        mg = ev
-                            if mg <= _NEG_GUARD:
-                                c_alpha[g] = NEG
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        alpha_cur[g, s0, s1] = 0.0
-                                continue
-                            zg = 0.0
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    ev = 0.0 if fl_k else chunk_em[k, s0, s1]
-                                    if has_child:
-                                        ce = child_em_site[lbg, s0, s1, g]
-                                        if ce <= _NEG_GUARD:
-                                            alpha_cur[g, s0, s1] = 0.0
-                                            continue
-                                        ev += ce
-                                    w = ap_buf[g, s0, s1] * math.exp(ev - mg)
-                                    alpha_cur[g, s0, s1] = w
-                                    zg += w
-                            if zg <= 0.0:
-                                c_alpha[g] = NEG
-                                continue
-                            inv_z = 1.0 / zg
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    alpha_cur[g, s0, s1] *= inv_z
-                            c_alpha[g] = c_pred[g] + mg + math.log(zg)
+                        alpha_cur[g, s0, s1] = 0.0
+            if not math.isfinite(z0) or z0 <= _LINEAR_Z_FLOOR:
+                fallback = True
+                break
+            inv_z = 1.0 / z0
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    alpha_cur[g, s0, s1] *= inv_z
+            c_alpha[g] = m0 + math.log(z0)
+            any_alive0 = True
+        if not any_alive0:
+            fallback = True
 
-        for k in range(c_len - 1, -1, -1):
-            gi = c_lo + k
-            lbg = sb_local[gi] if has_child else np.int64(0)
-            if gi == W - 1:
-                top = NEG
-                for g in range(G):
-                    c_ap = chunk_scale[k, g]
-                    if c_ap <= _NEG_GUARD:
-                        continue
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            apv = chunk_ap[k, g, s0, s1]
-                            ev = end_log_g[s0, s1, g]
-                            if apv > 0.0 and ev > _NEG_GUARD:
-                                vl = c_ap + math.log(apv) + ev
-                                if has_child:
-                                    ce = child_em_site[lbg, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        continue
-                                    vl += ce
-                                if vl > top:
-                                    top = vl
-                if top > _NEG_GUARD:
-                    z_acc = 0.0
-                    for g in range(G):
-                        c_ap = chunk_scale[k, g]
-                        if c_ap <= _NEG_GUARD:
-                            continue
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                apv = chunk_ap[k, g, s0, s1]
-                                ev = end_log_g[s0, s1, g]
-                                if apv > 0.0 and ev > _NEG_GUARD:
-                                    vl = c_ap + math.log(apv) + ev
-                                    if has_child:
-                                        ce = child_em_site[lbg, s0, s1, g]
-                                        if ce <= _NEG_GUARD:
-                                            continue
-                                        vl += ce
-                                    wl = math.exp(vl - top)
-                                    post_loso_g[gi, s0, s1, g] = wl
-                                    z_acc += wl
-                    if z_acc > 0.0:
-                        log_z_loso[gi] = top + math.log(z_acc)
-                        inv_z = 1.0 / z_acc
-                        for g in range(G):
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    post_loso_g[gi, s0, s1, g] *= inv_z
+    if not fallback:
+        alpha0_saved = alpha_cur.copy() if n_chk > 1 else alpha_cur
+        c_alpha0_saved = c_alpha.copy()
 
-                fl_k = chunk_flat[k]
-                any_b = False
+        # Pass 1: forward sweep
+        for i in range(1, W):
+            e = i - 1
+            if not _lin_fwd_step_gauge(
+                alpha_cur, c_alpha, tmp_2d, ap_tmp, ap_buf, c_step, c_pred, col_a, col_b,
+                kind0, kind1, r_site[e], rho_site[e], d_site[e], failure_rate, failure_length, pi, has_tg, tg_site, e,
+            ):
+                fallback = True
+                break
+            if n_chk == 1:
+                chunk_ap[i] = ap_buf
                 for g in range(G):
-                    me = NEG
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            ev = end_log_g[s0, s1, g]
-                            if ev > _NEG_GUARD:
-                                v = ev if fl_k else ev + chunk_em[k, s0, s1]
-                                if has_child:
-                                    ce = child_em_site[lbg, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        continue
-                                    v += ce
-                                if v > me:
-                                    me = v
-                    if not math.isfinite(me) or me <= _NEG_GUARD:
-                        d_b[g] = NEG
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                b_em[g, s0, s1] = 0.0
-                        continue
-                    ze = 0.0
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            ev = end_log_g[s0, s1, g]
-                            if ev > _NEG_GUARD:
-                                v = ev if fl_k else ev + chunk_em[k, s0, s1]
-                                if has_child:
-                                    ce = child_em_site[lbg, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        b_em[g, s0, s1] = 0.0
-                                        continue
-                                    v += ce
-                                w = math.exp(v - me)
-                                b_em[g, s0, s1] = w
-                                ze += w
-                            else:
-                                b_em[g, s0, s1] = 0.0
-                    if not math.isfinite(ze) or (ze > 0.0 and ze <= _LINEAR_Z_FLOOR):
-                        return _site_zone_fb_gauge_onthefly_log(
-                            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                            alleles_z, flips_z, own_state_z, own_flip_z,
-                            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                            child_em_site, sb_local, tg_site,
-                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                        )
-                    if ze == 0.0:
-                        d_b[g] = NEG
-                        continue
-                    inv_z = 1.0 / ze
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            b_em[g, s0, s1] *= inv_z
-                    d_b[g] = me + math.log(ze)
-                    any_b = True
-                if not any_b:
-                    return _site_zone_fb_gauge_onthefly_log(
-                        kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                        alleles_z, flips_z, own_state_z, own_flip_z,
-                        gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                        init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                        child_em_site, sb_local, tg_site,
-                        y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                    )
-            elif gi == 0:
-                top = NEG
+                    chunk_scale[i, g] = c_pred[g]
+            elif i % stride == 0:
+                ci = i // stride
+                chk_ap[ci] = ap_buf
                 for g in range(G):
-                    cb = c_beta[g]
-                    if cb <= _NEG_GUARD:
-                        continue
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            iv = init_log_g[s0, s1, g]
-                            bv = beta_cur[g, s0, s1]
-                            if iv > _NEG_GUARD and bv > 0.0:
-                                vl = iv + cb + math.log(bv)
-                                if has_child:
-                                    ce = child_em_site[lbg, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        continue
-                                    vl += ce
-                                if vl > top:
-                                    top = vl
-                if top > _NEG_GUARD:
-                    z_acc = 0.0
-                    for g in range(G):
-                        cb = c_beta[g]
-                        if cb <= _NEG_GUARD:
-                            continue
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                iv = init_log_g[s0, s1, g]
-                                bv = beta_cur[g, s0, s1]
-                                if iv > _NEG_GUARD and bv > 0.0:
-                                    vl = iv + cb + math.log(bv)
-                                    if has_child:
-                                        ce = child_em_site[lbg, s0, s1, g]
-                                        if ce <= _NEG_GUARD:
-                                            continue
-                                        vl += ce
-                                    wl = math.exp(vl - top)
-                                    post_loso_g[0, s0, s1, g] = wl
-                                    z_acc += wl
-                    if z_acc > 0.0:
-                        log_z_loso[0] = top + math.log(z_acc)
-                        inv_z = 1.0 / z_acc
-                        for g in range(G):
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    post_loso_g[0, s0, s1, g] *= inv_z
+                    chk_scale[ci, g] = c_pred[g]
+
+            if i == W - 1 and n_chk > 1:
                 continue
+            em_dst = chunk_em[i] if n_chk == 1 else em_tile
+            use_lin_i = (not has_child) and (i < W - 1)
+            if use_lin_i:
+                flat_i, m_i = _site_em_lin_tile_inplace(
+                    em_dst, rat_scratch, row0, row1, i, kind0, kind1,
+                    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+                    alleles_z, flips_z, own_state_z, own_flip_z,
+                    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+                    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+                )
             else:
-                if not has_child and G == 1:
-                    z_acc = 0.0
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            wl = chunk_ap[k, 0, s0, s1] * beta_cur[0, s0, s1]
-                            post_loso_g[gi, s0, s1, 0] = wl
-                            z_acc += wl
-                    if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
-                        return _site_zone_fb_gauge_onthefly_log(
-                            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                            alleles_z, flips_z, own_state_z, own_flip_z,
-                            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                            child_em_site, sb_local, tg_site,
-                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                        )
-                    log_z_loso[gi] = chunk_scale[k, 0] + c_beta[0] + math.log(z_acc)
-                    inv_z = 1.0 / z_acc
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            post_loso_g[gi, s0, s1, 0] *= inv_z
-                else:
-                    lm = NEG
+                flat_i = _site_em_tile_inplace(
+                    em_dst, rat_scratch, row0, row1, i, kind0, kind1,
+                    p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+                    alleles_z, flips_z, own_state_z, own_flip_z,
+                    gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+                    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+                )
+                m_i = 0.0
+            if n_chk == 1:
+                chunk_flat[i] = flat_i
+                chunk_m[i] = m_i
+            if i + 1 < W:
+                lbi = sb_local[i] if has_child else np.int64(0)
+                if not _lin_apply_em_gauge(
+                    ap_buf, c_pred, alpha_cur, c_alpha, em_dst, m_i, flat_i, use_lin_i, has_child, child_em_site, lbi,
+                ):
+                    fallback = True
+                    break
+
+    if not fallback:
+        beta_cur = np.zeros((G, n0, n1), dtype=np.float64)
+        b_em = np.zeros((G, n0, n1), dtype=np.float64)
+        c_beta = np.full(G, NEG, dtype=np.float64)
+        d_b = np.full(G, NEG, dtype=np.float64)
+        d_step = np.full(G, NEG, dtype=np.float64)
+        mc_g = np.full(G, NEG, dtype=np.float64)
+        lg_g = np.full(G, NEG, dtype=np.float64)
+
+        # Pass 2: backward sweep by chunks
+        for c in range(n_chk - 1, -1, -1):
+            c_lo = c * stride
+            c_hi = min(W, c_lo + stride)
+            c_len = c_hi - c_lo
+
+            if n_chk > 1:
+                if c_lo == 0:
+                    chunk_flat[0] = flat0
                     for g in range(G):
-                        if chunk_scale[k, g] > _NEG_GUARD and c_beta[g] > _NEG_GUARD:
-                            if has_child:
-                                m_c = NEG
-                                for s0 in range(n0):
-                                    for s1 in range(n1):
-                                        ce = child_em_site[lbg, s0, s1, g]
-                                        if ce > m_c:
-                                            m_c = ce
-                                mc_g[g] = m_c
-                                lg_g[g] = chunk_scale[k, g] + c_beta[g] + m_c if m_c > _NEG_GUARD else NEG
-                            else:
-                                mc_g[g] = 0.0
-                                lg_g[g] = chunk_scale[k, g] + c_beta[g]
-                            if lg_g[g] > lm:
-                                lm = lg_g[g]
-                        else:
-                            mc_g[g] = NEG
-                            lg_g[g] = NEG
-                    if lm <= _NEG_GUARD:
-                        return _site_zone_fb_gauge_onthefly_log(
-                            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                            alleles_z, flips_z, own_state_z, own_flip_z,
-                            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                            child_em_site, sb_local, tg_site,
-                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                        )
-                    z_acc = 0.0
-                    for g in range(G):
-                        if lg_g[g] > _NEG_GUARD and (lg_g[g] - lm) > -745.0:
-                            wg = math.exp(lg_g[g] - lm)
-                            m_c = mc_g[g]
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    if has_child:
-                                        ce = child_em_site[lbg, s0, s1, g]
-                                        if ce <= _NEG_GUARD:
-                                            post_loso_g[gi, s0, s1, g] = 0.0
-                                            continue
-                                        wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1] * math.exp(ce - m_c)
-                                    else:
-                                        wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1]
-                                    post_loso_g[gi, s0, s1, g] = wl
-                                    z_acc += wl
-                        else:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    post_loso_g[gi, s0, s1, g] = 0.0
-                    if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
-                        return _site_zone_fb_gauge_onthefly_log(
-                            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                            alleles_z, flips_z, own_state_z, own_flip_z,
-                            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                            child_em_site, sb_local, tg_site,
-                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                        )
-                    log_z_loso[gi] = lm + math.log(z_acc)
-                    inv_z = 1.0 / z_acc
-                    for g in range(G):
+                        c_alpha[g] = c_alpha0_saved[g]
                         for s0 in range(n0):
                             for s1 in range(n1):
-                                post_loso_g[gi, s0, s1, g] *= inv_z
-
-                fl_k = chunk_flat[k]
-                if fl_k and not has_child:
-                    for g in range(G):
-                        d_b[g] = c_beta[g]
-                        if c_beta[g] > _NEG_GUARD:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    b_em[g, s0, s1] = beta_cur[g, s0, s1]
-                        else:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    b_em[g, s0, s1] = 0.0
+                                alpha_cur[g, s0, s1] = alpha0_saved[g, s0, s1]
                 else:
+                    chunk_ap[0] = chk_ap[c]
+                    for g in range(G):
+                        chunk_scale[0, g] = chk_scale[c, g]
+                    use_lin_0 = (not has_child) and (c_lo < W - 1)
+                    if use_lin_0:
+                        fl0, m0_c = _site_em_lin_tile_inplace(
+                            chunk_em[0], rat_scratch, row0, row1, c_lo, kind0, kind1,
+                            p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+                            alleles_z, flips_z, own_state_z, own_flip_z,
+                            gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+                        )
+                    else:
+                        fl0 = _site_em_tile_inplace(
+                            chunk_em[0], rat_scratch, row0, row1, c_lo, kind0, kind1,
+                            p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+                            alleles_z, flips_z, own_state_z, own_flip_z,
+                            gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+                        )
+                        m0_c = 0.0
+                    chunk_flat[0] = fl0
+                    chunk_m[0] = m0_c
+                    if c_len > 1:
+                        lb_c = sb_local[c_lo] if has_child else np.int64(0)
+                        if not _lin_apply_em_gauge(
+                            chunk_ap[0], chunk_scale[0], alpha_cur, c_alpha,
+                            chunk_em[0], m0_c, fl0, use_lin_0, has_child, child_em_site, lb_c,
+                        ):
+                            fallback = True
+                            break
+
+                for k in range(1, c_len):
+                    gi = c_lo + k
+                    e = gi - 1
+                    if not _lin_fwd_step_gauge(
+                        alpha_cur, c_alpha, tmp_2d, ap_tmp, ap_buf, c_step, c_pred, col_a, col_b,
+                        kind0, kind1, r_site[e], rho_site[e], d_site[e], failure_rate, failure_length, pi, has_tg, tg_site, e,
+                    ):
+                        fallback = True
+                        break
+                    chunk_ap[k] = ap_buf
+                    for g in range(G):
+                        chunk_scale[k, g] = c_pred[g]
+                    use_lin_k = (not has_child) and (gi < W - 1)
+                    if use_lin_k:
+                        fl_k, m_k = _site_em_lin_tile_inplace(
+                            chunk_em[k], rat_scratch, row0, row1, gi, kind0, kind1,
+                            p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+                            alleles_z, flips_z, own_state_z, own_flip_z,
+                            gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+                        )
+                    else:
+                        fl_k = _site_em_tile_inplace(
+                            chunk_em[k], rat_scratch, row0, row1, gi, kind0, kind1,
+                            p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+                            alleles_z, flips_z, own_state_z, own_flip_z,
+                            gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, flip_loc,
+                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+                        )
+                        m_k = 0.0
+                    chunk_flat[k] = fl_k
+                    chunk_m[k] = m_k
+                    if k + 1 < c_len:
+                        lbg = sb_local[gi] if has_child else np.int64(0)
+                        if not _lin_apply_em_gauge(
+                            ap_buf, c_pred, alpha_cur, c_alpha,
+                            chunk_em[k], m_k, fl_k, use_lin_k, has_child, child_em_site, lbg,
+                        ):
+                            fallback = True
+                            break
+                if fallback:
+                    break
+
+            for k in range(c_len - 1, -1, -1):
+                gi = c_lo + k
+                lbg = sb_local[gi] if has_child else np.int64(0)
+                if gi == W - 1:
+                    _combine_log_post_gauge(
+                        post_loso_g, log_z_loso, gi,
+                        chunk_ap[k], chunk_scale[k], np.int64(0), end_g_t, zero_scale, np.int64(1), has_child, child_em_site, lbg,
+                    )
+                    fl_k = chunk_flat[k]
                     any_b = False
                     for g in range(G):
-                        if c_beta[g] <= _NEG_GUARD:
-                            d_b[g] = NEG
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    b_em[g, s0, s1] = 0.0
-                            continue
-                        mg = NEG
+                        me = NEG
                         for s0 in range(n0):
                             for s1 in range(n1):
-                                ev = 0.0 if fl_k else chunk_em[k, s0, s1]
-                                if has_child:
-                                    ce = child_em_site[lbg, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        continue
-                                    ev += ce
-                                if ev > mg:
-                                    mg = ev
-                        if not math.isfinite(mg) or mg <= _NEG_GUARD:
+                                ev = end_g_t[g, s0, s1]
+                                if ev > _NEG_GUARD:
+                                    v = ev if fl_k else ev + chunk_em[k, s0, s1]
+                                    if has_child:
+                                        ce = child_em_site[lbg, s0, s1, g]
+                                        if ce <= _NEG_GUARD:
+                                            continue
+                                        v += ce
+                                    if v > me:
+                                        me = v
+                        if not math.isfinite(me) or me <= _NEG_GUARD:
                             d_b[g] = NEG
                             for s0 in range(n0):
                                 for s1 in range(n1):
@@ -3389,25 +2633,23 @@ def _site_zone_fb_gauge_onthefly(
                         ze = 0.0
                         for s0 in range(n0):
                             for s1 in range(n1):
-                                ev = 0.0 if fl_k else chunk_em[k, s0, s1]
-                                if has_child:
-                                    ce = child_em_site[lbg, s0, s1, g]
-                                    if ce <= _NEG_GUARD:
-                                        b_em[g, s0, s1] = 0.0
-                                        continue
-                                    ev += ce
-                                w = beta_cur[g, s0, s1] * math.exp(ev - mg)
-                                b_em[g, s0, s1] = w
-                                ze += w
+                                ev = end_g_t[g, s0, s1]
+                                if ev > _NEG_GUARD:
+                                    v = ev if fl_k else ev + chunk_em[k, s0, s1]
+                                    if has_child:
+                                        ce = child_em_site[lbg, s0, s1, g]
+                                        if ce <= _NEG_GUARD:
+                                            b_em[g, s0, s1] = 0.0
+                                            continue
+                                        v += ce
+                                    w = math.exp(v - me)
+                                    b_em[g, s0, s1] = w
+                                    ze += w
+                                else:
+                                    b_em[g, s0, s1] = 0.0
                         if not math.isfinite(ze) or (ze > 0.0 and ze <= _LINEAR_Z_FLOOR):
-                            return _site_zone_fb_gauge_onthefly_log(
-                                kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                                alleles_z, flips_z, own_state_z, own_flip_z,
-                                gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                                init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                                child_em_site, sb_local, tg_site,
-                                y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                            )
+                            fallback = True
+                            break
                         if ze == 0.0:
                             d_b[g] = NEG
                             continue
@@ -3415,174 +2657,112 @@ def _site_zone_fb_gauge_onthefly(
                         for s0 in range(n0):
                             for s1 in range(n1):
                                 b_em[g, s0, s1] *= inv_z
-                        d_b[g] = c_beta[g] + mg + math.log(ze)
+                        d_b[g] = me + math.log(ze)
                         any_b = True
-                    if not any_b:
-                        return _site_zone_fb_gauge_onthefly_log(
-                            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                            alleles_z, flips_z, own_state_z, own_flip_z,
-                            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                            child_em_site, sb_local, tg_site,
-                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                        )
-
-            # Backward slot + gauge transition across edge e = gi - 1
-            e = gi - 1
-            r_e = r_site[e]
-            rho_e = rho_site[e]
-            a_e = 0.0
-            b_e = 0.0
-            if kind0 == 1 or kind1 == 1:
-                a_e, b_e = _failure_edge_params(d_site[e], failure_rate, failure_length)
-            for gp in range(G):
-                if d_b[gp] > _NEG_GUARD:
-                    _step_lin_bwd_2d(b_em[gp], tmp_2d, ap_tmp[gp], col_a, col_b, kind0, kind1, r_e, rho_e, a_e, b_e, pi)
-                    sb = 0.0
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            sb += ap_tmp[gp, s0, s1]
-                    if not math.isfinite(sb) or sb <= _LINEAR_Z_FLOOR:
-                        return _site_zone_fb_gauge_onthefly_log(
-                            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                            alleles_z, flips_z, own_state_z, own_flip_z,
-                            gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                            child_em_site, sb_local, tg_site,
-                            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                        )
-                    inv_s = 1.0 / sb
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            ap_tmp[gp, s0, s1] *= inv_s
-                    d_step[gp] = d_b[gp] + math.log(sb)
+                    if fallback or not any_b:
+                        fallback = True
+                        break
+                elif gi == 0:
+                    _combine_log_post_gauge(
+                        post_loso_g, log_z_loso, np.int64(0),
+                        init_g_t, zero_scale, np.int64(1), beta_cur, c_beta, np.int64(0), has_child, child_em_site, lbg,
+                    )
+                    continue
                 else:
-                    d_step[gp] = NEG
-
-            if not has_tg:
-                for g in range(G):
-                    c_beta[g] = d_step[g]
-                    if d_step[g] > _NEG_GUARD:
+                    if not has_child and G == 1:
+                        z_acc = 0.0
                         for s0 in range(n0):
                             for s1 in range(n1):
-                                beta_cur[g, s0, s1] = ap_tmp[g, s0, s1]
+                                wl = chunk_ap[k, 0, s0, s1] * beta_cur[0, s0, s1]
+                                post_loso_g[gi, s0, s1, 0] = wl
+                                z_acc += wl
+                        if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
+                            fallback = True
+                            break
+                        log_z_loso[gi] = chunk_scale[k, 0] + c_beta[0] + math.log(z_acc)
+                        inv_z = 1.0 / z_acc
+                        for s0 in range(n0):
+                            for s1 in range(n1):
+                                post_loso_g[gi, s0, s1, 0] *= inv_z
                     else:
-                        for s0 in range(n0):
-                            for s1 in range(n1):
-                                beta_cur[g, s0, s1] = 0.0
-            else:
-                t00 = tg_site[e, 0, 0]
-                t01 = tg_site[e, 0, 1]
-                t10 = tg_site[e, 1, 0]
-                t11 = tg_site[e, 1, 1]
-                if t01 <= _NEG_GUARD and t10 <= _NEG_GUARD and t00 == 0.0 and t11 == 0.0:
-                    for h in range(2):
-                        c_beta[h] = d_step[h]
-                        if d_step[h] > _NEG_GUARD:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    beta_cur[h, s0, s1] = ap_tmp[h, s0, s1]
-                        else:
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    beta_cur[h, s0, s1] = 0.0
-                else:
-                    for h in range(2):
-                        tg0 = t00 if h == 0 else t10
-                        tg1 = t01 if h == 0 else t11
-                        l0 = d_step[0] + tg0 if (d_step[0] > _NEG_GUARD and tg0 > _NEG_GUARD) else NEG
-                        l1 = d_step[1] + tg1 if (d_step[1] > _NEG_GUARD and tg1 > _NEG_GUARD) else NEG
-                        lm = l0 if l0 >= l1 else l1
+                        lm = NEG
+                        for g in range(G):
+                            if chunk_scale[k, g] > _NEG_GUARD and c_beta[g] > _NEG_GUARD:
+                                if has_child:
+                                    m_c = NEG
+                                    for s0 in range(n0):
+                                        for s1 in range(n1):
+                                            ce = child_em_site[lbg, s0, s1, g]
+                                            if ce > m_c:
+                                                m_c = ce
+                                    mc_g[g] = m_c
+                                    lg_g[g] = chunk_scale[k, g] + c_beta[g] + m_c if m_c > _NEG_GUARD else NEG
+                                else:
+                                    mc_g[g] = 0.0
+                                    lg_g[g] = chunk_scale[k, g] + c_beta[g]
+                                if lg_g[g] > lm:
+                                    lm = lg_g[g]
+                            else:
+                                mc_g[g] = NEG
+                                lg_g[g] = NEG
                         if lm <= _NEG_GUARD:
-                            c_beta[h] = NEG
+                            fallback = True
+                            break
+                        z_acc = 0.0
+                        for g in range(G):
+                            og = 0 if out_g == 1 else g
+                            if lg_g[g] > _NEG_GUARD and (lg_g[g] - lm) > -745.0:
+                                wg = math.exp(lg_g[g] - lm)
+                                m_c = mc_g[g]
+                                for s0 in range(n0):
+                                    for s1 in range(n1):
+                                        if has_child:
+                                            ce = child_em_site[lbg, s0, s1, g]
+                                            if ce <= _NEG_GUARD:
+                                                continue
+                                            wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1] * math.exp(ce - m_c)
+                                        else:
+                                            wl = wg * chunk_ap[k, g, s0, s1] * beta_cur[g, s0, s1]
+                                        post_loso_g[gi, s0, s1, og] += wl
+                                        z_acc += wl
+                        if not math.isfinite(z_acc) or z_acc <= _LINEAR_Z_FLOOR:
+                            fallback = True
+                            break
+                        log_z_loso[gi] = lm + math.log(z_acc)
+                        inv_z = 1.0 / z_acc
+                        for og in range(out_g):
                             for s0 in range(n0):
                                 for s1 in range(n1):
-                                    beta_cur[h, s0, s1] = 0.0
-                        else:
-                            w0 = math.exp(l0 - lm) if (l0 > _NEG_GUARD and (l0 - lm) > -745.0) else 0.0
-                            w1 = math.exp(l1 - lm) if (l1 > _NEG_GUARD and (l1 - lm) > -745.0) else 0.0
-                            wsum = w0 + w1
-                            if not math.isfinite(wsum) or wsum <= _LINEAR_Z_FLOOR:
-                                return _site_zone_fb_gauge_onthefly_log(
-                                    kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                                    alleles_z, flips_z, own_state_z, own_flip_z,
-                                    gl_z, cohort_z, temper_z, eps_em, allele_misread,
-                                    init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
-                                    child_em_site, sb_local, tg_site,
-                                    y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                                )
-                            inv_w = 1.0 / wsum
-                            w0 *= inv_w
-                            w1 *= inv_w
-                            c_beta[h] = lm + math.log(wsum)
-                            for s0 in range(n0):
-                                for s1 in range(n1):
-                                    val = 0.0
-                                    if w0 > 0.0:
-                                        val += w0 * ap_tmp[0, s0, s1]
-                                    if w1 > 0.0:
-                                        val += w1 * ap_tmp[1, s0, s1]
-                                    beta_cur[h, s0, s1] = val
+                                    post_loso_g[gi, s0, s1, og] *= inv_z
 
+                    if not _lin_apply_em_gauge(
+                        beta_cur, c_beta, b_em, d_b,
+                        chunk_em[k], chunk_m[k], chunk_flat[k], not has_child, has_child, child_em_site, lbg,
+                    ):
+                        fallback = True
+                        break
+
+                e = gi - 1
+                if not _lin_bwd_step_gauge(
+                    b_em, d_b, tmp_2d, ap_tmp, beta_cur, c_beta, d_step, col_a, col_b,
+                    kind0, kind1, r_site[e], rho_site[e], d_site[e], failure_rate, failure_length, pi, has_tg, tg_site, e,
+                ):
+                    fallback = True
+                    break
+            if fallback:
+                break
+
+    if fallback:
+        return _site_zone_fb_gauge_onthefly_log(
+            kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+            alleles_z, flips_z, own_state_z, own_flip_z,
+            gl_z, cohort_z, temper_z, eps_em, allele_misread,
+            init_log_g, end_log_g, r_site, rho_site, d_site, failure_rate, failure_length, ldest,
+            child_em_site, sb_local, tg_site,
+            y_slot_z, y_rho, y_counts, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+            out_g == 1,
+        )
     return post_loso_g, log_z_loso
-
-
-def _onehot_parent_marginals(lab_site: np.ndarray, S: int) -> tuple[np.ndarray, np.ndarray]:
-    """Convert legacy integer parent label indices [W, n] into one-hot soft marginal matrices [W, S]."""
-    W = lab_site.shape[0]
-    h0 = np.zeros((W, S), dtype=np.float64)
-    h1 = np.zeros((W, S), dtype=np.float64)
-    if W > 0:
-        rows = np.arange(W, dtype=np.int64)
-        h0[rows, lab_site[:, 0]] = 1.0
-        h1[rows, lab_site[:, 1]] = 1.0
-    return h0, h1
-
-
-def _site_zone_fb_onthefly_log(
-    kind0, kind1, lab0_site, lab1_site, alleles_z, flips_z, own_state_z, own_flip_z,
-    gl_z, cohort_z, temper_z, eps_em, allele_misread,
-    init_log, end_log, r_site, d_site, failure_rate, failure_length, ldest,
-):
-    """Single-gauge compatibility adapter delegating to ``_site_zone_fb_gauge_onthefly_log``."""
-    S = alleles_z.shape[0]
-    p0_h0, p0_h1 = _onehot_parent_marginals(lab0_site, S) if kind0 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
-    p1_h0, p1_h1 = _onehot_parent_marginals(lab1_site, S) if kind1 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
-    init_g = np.require(init_log[:, :, None], dtype=np.float64, requirements=("C", "W"))
-    end_g = np.require(end_log[:, :, None], dtype=np.float64, requirements=("C", "W"))
-    r_w = np.require(r_site, dtype=np.float64, requirements=("C", "W"))
-    post_g, lz = _site_zone_fb_gauge_onthefly_log(
-        kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1,
-        alleles_z, flips_z, own_state_z, own_flip_z,
-        gl_z, cohort_z, temper_z, eps_em, allele_misread,
-        init_g, end_g, r_w, r_w, d_site, failure_rate, failure_length, ldest,
-        _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
-        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
-    )
-    return np.ascontiguousarray(post_g[:, :, :, 0], dtype=np.float64), lz
-
-
-def _site_zone_fb_onthefly(
-    kind0, kind1, lab0_site, lab1_site, alleles_z, flips_z, own_state_z, own_flip_z,
-    gl_z, cohort_z, temper_z, eps_em, allele_misread,
-    init_log, end_log, r_site, d_site, failure_rate, failure_length, ldest,
-):
-    """Single-gauge compatibility adapter delegating to ``_site_zone_fb_gauge_onthefly``."""
-    S = alleles_z.shape[0]
-    p0_h0, p0_h1 = _onehot_parent_marginals(lab0_site, S) if kind0 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
-    p1_h0, p1_h1 = _onehot_parent_marginals(lab1_site, S) if kind1 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
-    init_g = np.require(init_log[:, :, None], dtype=np.float64, requirements=("C", "W"))
-    end_g = np.require(end_log[:, :, None], dtype=np.float64, requirements=("C", "W"))
-    r_w = np.require(r_site, dtype=np.float64, requirements=("C", "W"))
-    post_g, lz = _site_zone_fb_gauge_onthefly(
-        kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1,
-        alleles_z, flips_z, own_state_z, own_flip_z,
-        gl_z, cohort_z, temper_z, eps_em, allele_misread,
-        init_g, end_g, r_w, r_w, d_site, failure_rate, failure_length, ldest,
-        _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W,
-        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
-    )
-    return np.ascontiguousarray(post_g[:, :, :, 0], dtype=np.float64), lz
 
 
 def _interval_recomb(left_bp: float, right_bp: float, d_morgans: float, protected: Sequence[tuple[int, int]]) -> float:
@@ -3604,24 +2784,48 @@ def _site_recomb_vector(
     return np.ascontiguousarray(r_site, dtype=np.float64)
 
 
-def _resolve_copy_switch_rate(model, refine: SwitchRefineContext) -> float:
-    """Resolve painting's copying switch rate (Morgan^-1) from context or model.lmove / bin_distance_morgans."""
-    if refine.copy_switch_rate is not None:
-        rate = float(refine.copy_switch_rate)
+def copy_switch_rate_from_reset(
+    reset: np.ndarray | None,
+    bin_distance_morgans: np.ndarray,
+    *,
+    explicit: float | None = None,
+) -> float:
+    """Resolve copying-process switch rate (Morgan^-1): explicit positive finite rate, else median
+    ``-log1p(-reset) / d_m`` over valid interior edges, fallback ``1.0`` (A28-15)."""
+    if explicit is not None:
+        rate = float(explicit)
         if math.isfinite(rate) and rate > 0.0:
             return rate
-    d_m = np.asarray(refine.bin_distance_morgans, dtype=np.float64)
-    if len(d_m) > 0 and model.lmove.shape[0] == len(d_m) and model.ldest.shape[0] > 0:
-        best_l = int(np.argmax(model.ldest))
-        if float(model.ldest[best_l]) > _NEG_GUARD:
-            reset = np.exp(model.lmove[:, best_l] - model.ldest[best_l])
-            valid = (d_m > 0.0) & np.isfinite(reset) & (reset > 0.0) & (reset < 1.0)
+    if reset is not None:
+        r_arr = np.asarray(reset, dtype=np.float64)
+        d_m = np.asarray(bin_distance_morgans, dtype=np.float64)
+        n = min(len(r_arr), len(d_m))
+        if n > 0:
+            r = r_arr[:n]
+            d = d_m[:n]
+            valid = np.isfinite(r) & np.isfinite(d) & (d > 0.0) & (r > 0.0) & (r < 1.0)
             if np.any(valid):
-                rates = -np.log1p(-reset[valid]) / d_m[valid]
+                rates = -np.log1p(-r[valid]) / d[valid]
                 rates = rates[np.isfinite(rates) & (rates > 0.0)]
                 if len(rates) > 0:
                     return float(np.median(rates))
     return 1.0
+
+
+def _resolve_copy_switch_rate(model, refine: SwitchRefineContext) -> float:
+    """Resolve painting's copying switch rate (Morgan^-1) from context or model.lmove / bin_distance_morgans."""
+    reset = None
+    d_m = np.asarray(refine.bin_distance_morgans, dtype=np.float64)
+    if (
+        refine.copy_switch_rate is None
+        and len(d_m) > 0
+        and model.lmove.shape[0] == len(d_m)
+        and model.ldest.shape[0] > 0
+    ):
+        best_l = int(np.argmax(model.ldest))
+        if float(model.ldest[best_l]) > _NEG_GUARD:
+            reset = np.exp(model.lmove[:, best_l] - model.ldest[best_l])
+    return copy_switch_rate_from_reset(reset, d_m, explicit=refine.copy_switch_rate)
 
 
 def _interval_copy_reset(d_morgans: float, copy_rate: float) -> float:
@@ -3719,6 +2923,7 @@ def _extract_zone_child_factors(
         l0 = tables.labels0[b]
         l1 = tables.labels1[b]
         own_e = np.ascontiguousarray(model.E[n, :, :, b][np.ix_(l0, l1)], dtype=np.float64)
+        own_e = np.where(own_e <= -1e29, NEG, own_e)
         if b == 0 and init_prior is not None:
             own_e = np.where((own_e > _NEG_GUARD) & (init_prior > _NEG_GUARD), own_e + init_prior, NEG)
         inv_w = 1.0 / float(w_b)
@@ -3784,10 +2989,6 @@ def _zone_gauge_boundaries(
     end_log_g = np.full((n0, n1, G), NEG, dtype=np.float64)
 
     if lo_b > 0:
-        labs0_l = labs1_l = None
-        if labels0 is not None and labels1 is not None:
-            labs0_l = np.require(labels0[lo_b - 1], dtype=np.int64, requirements=("C", "W"))
-            labs1_l = np.require(labels1[lo_b - 1], dtype=np.int64, requirements=("C", "W"))
         if s_lo > 0:
             d_l = max(0.0, float(refine.site_cum_morgans[s_lo] - refine.site_cum_morgans[s_lo - 1]))
             r_l = _interval_recomb(
@@ -3798,20 +2999,19 @@ def _zone_gauge_boundaries(
             )
         else:
             if refine.bin_centers is not None:
-                l_bp, r_bp = float(refine.bin_centers[lo_b - 1]), float(refine.bin_centers[lo_b])
+                l_bp, r_bp = float(refine.bin_centers[lo_b - 1]), float(refine.bin_centers[bf])
             else:
                 l_bp = r_bp = float(refine.site_pos[0])
-            d_l = max(0.0, float(refine.bin_distance_morgans[lo_b - 1]))
+            d_l = max(0.0, float(np.sum(refine.bin_distance_morgans[lo_b - 1 : bf])))
             r_l = _interval_recomb(l_bp, r_bp, d_l, refine.protected)
         rho_l = _interval_copy_reset(d_l, copy_rate) if copy_rate is not None else r_l
 
         steps_l = []
         for h in range(G):
             a_slice = np.ascontiguousarray(alpha[lo_b - 1, :, :, h], dtype=np.float64)
-            init_raw = _log_label_pair_message(a_slice, labs0_l, labs1_l, S) if labs0_l is not None and labs1_l is not None else a_slice
             steps_l.append(
                 _boundary_step_log_dense(
-                    init_raw, kind0, kind1, r_l, d_l, failure_rate, failure_length, ldest_w, False, rho_l
+                    a_slice, kind0, kind1, r_l, d_l, failure_rate, failure_length, ldest_w, False, rho_l
                 )
             )
         if G == 1:
@@ -3842,10 +3042,6 @@ def _zone_gauge_boundaries(
 
     if hi_b + 1 < B:
         r_tot = np.ascontiguousarray(beta[hi_b + 1] + emissions[hi_b + 1], dtype=np.float64)
-        labs0_r = labs1_r = None
-        if labels0 is not None and labels1 is not None:
-            labs0_r = np.require(labels0[hi_b + 1], dtype=np.int64, requirements=("C", "W"))
-            labs1_r = np.require(labels1[hi_b + 1], dtype=np.int64, requirements=("C", "W"))
         if s_hi < m:
             d_r = max(0.0, float(refine.site_cum_morgans[s_hi] - refine.site_cum_morgans[s_hi - 1]))
             r_r = _interval_recomb(
@@ -3856,20 +3052,19 @@ def _zone_gauge_boundaries(
             )
         else:
             if refine.bin_centers is not None:
-                l_bp, r_bp = float(refine.bin_centers[hi_b]), float(refine.bin_centers[hi_b + 1])
+                l_bp, r_bp = float(refine.bin_centers[bl]), float(refine.bin_centers[hi_b + 1])
             else:
                 l_bp = r_bp = float(refine.site_pos[m - 1])
-            d_r = max(0.0, float(refine.bin_distance_morgans[hi_b]))
+            d_r = max(0.0, float(np.sum(refine.bin_distance_morgans[bl : hi_b + 1])))
             r_r = _interval_recomb(l_bp, r_bp, d_r, refine.protected)
         rho_r = _interval_copy_reset(d_r, copy_rate) if copy_rate is not None else r_r
 
         steps_r = []
         for gp in range(G):
             r_slice = np.ascontiguousarray(r_tot[:, :, gp], dtype=np.float64)
-            end_raw = _log_label_pair_message(r_slice, labs0_r, labs1_r, S) if labs0_r is not None and labs1_r is not None else r_slice
             steps_r.append(
                 _boundary_step_log_dense(
-                    end_raw, kind0, kind1, r_r, d_r, failure_rate, failure_length, ldest_w, True, rho_r
+                    r_slice, kind0, kind1, r_r, d_r, failure_rate, failure_length, ldest_w, True, rho_r
                 )
             )
         if G == 1:
@@ -3900,40 +3095,6 @@ def _zone_gauge_boundaries(
         end_log_g = np.zeros((n0, n1, G), dtype=np.float64)
 
     return np.ascontiguousarray(init_log_g, dtype=np.float64), np.ascontiguousarray(end_log_g, dtype=np.float64)
-
-
-def _zone_sector_boundaries(
-    lo_b: int,
-    hi_b: int,
-    s_lo: int,
-    s_hi: int,
-    B: int,
-    m: int,
-    alpha: np.ndarray,
-    beta: np.ndarray,
-    emissions: np.ndarray,
-    tg: np.ndarray,
-    labels0: np.ndarray | None,
-    labels1: np.ndarray | None,
-    kind0: int,
-    kind1: int,
-    S: int,
-    refine: SwitchRefineContext,
-    failure_rate: float,
-    failure_length: float,
-    ldest: np.ndarray,
-    init_prior: np.ndarray | None = None,
-) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Single-gauge compatibility adapter delegating to ``_zone_gauge_boundaries``."""
-    init_g, end_g = _zone_gauge_boundaries(
-        lo_b, hi_b, s_lo, s_hi, B, m, alpha, beta, emissions, tg, labels0, labels1,
-        kind0, kind1, S, refine, failure_rate, failure_length, ldest,
-        init_prior=init_prior, copy_rate=None,
-    )
-    return [
-        (np.ascontiguousarray(init_g[:, :, g], dtype=np.float64), np.ascontiguousarray(end_g[:, :, g], dtype=np.float64))
-        for g in range(init_g.shape[2])
-    ]
 
 
 def _map_parent_homologues(model, parent_idx: int) -> ParentHomologues:
@@ -4055,21 +3216,39 @@ def refine_sample_posteriors(
         p1_state = _map_parent_homologues(model, int(model.par[n, 1]))
 
     # Step 1: Bin-level parent-uncertainty propagation (B1) in exact O(B * S^2)
+    need_gauge_cf = bool(refine.return_parent_state and G == 2)
+    joint_g_bin: np.ndarray | None = None
+    my_bin_h0 = my_bin_h1 = None
     if linked:
         p0_h0 = p0_state.bin_hom0 if kind0 == 1 else _EMPTY_F2
         p0_h1 = p0_state.bin_hom1 if kind0 == 1 else _EMPTY_F2
         p1_h0 = p1_state.bin_hom0 if kind1 == 1 else _EMPTY_F2
         p1_h1 = p1_state.bin_hom1 if kind1 == 1 else _EMPTY_F2
-        prop_bin = contract_bin_b1(post_bin, kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1, S)
+        if need_gauge_cf:
+            # Linked parent with children (G == 2, M-B05 / A28-01): gauge g=1 swaps F1's two homologues in its
+            # children's V_c coordinate frame, so contract g=0 and g=1 separately. Own release stays in F1's
+            # parental slot frame (Q_0 + Q_1), while ParentHomologues uses child frame Q_cf = Q_0 + Q_1^T.
+            joint_g_bin = _joint_bin_posteriors_g(
+                np.require(alpha, dtype=np.float64, requirements=("C", "W")),
+                np.require(beta, dtype=np.float64, requirements=("C", "W")),
+            )
+            prop_g0 = contract_bin_b1(
+                np.ascontiguousarray(joint_g_bin[:, :, :, 0]), kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1, S
+            )
+            prop_g1 = contract_bin_b1(
+                np.ascontiguousarray(joint_g_bin[:, :, :, 1]), kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1, S
+            )
+            prop_bin = prop_g0 + prop_g1
+            my_bin_h0 = np.ascontiguousarray(prop_g0.sum(axis=2) + prop_g1.sum(axis=1), dtype=np.float64)
+            my_bin_h1 = np.ascontiguousarray(prop_g0.sum(axis=1) + prop_g1.sum(axis=2), dtype=np.float64)
+        else:
+            prop_bin = contract_bin_b1(post_bin, kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1, S)
+            if refine.return_parent_state:
+                my_bin_h0 = np.ascontiguousarray(prop_bin.sum(axis=2), dtype=np.float64)
+                my_bin_h1 = np.ascontiguousarray(prop_bin.sum(axis=1), dtype=np.float64)
     else:
         prop_bin = gposts
-
-    my_bin_h0 = my_bin_h1 = None
-    if refine.return_parent_state:
-        if linked:
-            my_bin_h0 = np.ascontiguousarray(prop_bin.sum(axis=2), dtype=np.float64)
-            my_bin_h1 = np.ascontiguousarray(prop_bin.sum(axis=1), dtype=np.float64)
-        else:
+        if refine.return_parent_state:
             my_bin_h0, my_bin_h1 = _unlinked_parent_bin_marginals(
                 np.require(alpha, dtype=np.float64, requirements=("C", "W")),
                 np.require(beta, dtype=np.float64, requirements=("C", "W")),
@@ -4110,6 +3289,65 @@ def refine_sample_posteriors(
         y_b_alt = y_b_ref = 0.5
         y_inv = 0.0
 
+    def _run_site_zone(
+        lo_b: int,
+        hi_b: int,
+        s_lo: int,
+        s_hi: int,
+        k0_z: int,
+        k1_z: int,
+        init_prior_z: np.ndarray | None,
+        p0_h0_z: np.ndarray,
+        p0_h1_z: np.ndarray,
+        p1_h0_z: np.ndarray,
+        p1_h1_z: np.ndarray,
+    ) -> np.ndarray:
+        sb_z = site_bin[s_lo:s_hi]
+        b_first_z, b_last_z = int(sb_z[0]), int(sb_z[-1])
+        init_g, end_g = _zone_gauge_boundaries(
+            lo_b, hi_b, s_lo, s_hi, B, m, alpha, beta,
+            tables.emissions, tables.gauge_transition, None, None,
+            k0_z, k1_z, S, refine, f_rate, f_len, ldest_w,
+            init_prior=init_prior_z if lo_b == 0 else None,
+            copy_rate=copy_rate,
+            b_first=b_first_z,
+            b_last=b_last_z,
+        )
+        if G == 2:
+            child_em_site, sb_local, tg_site = _extract_zone_child_factors(
+                model, n, tables, lo_b, hi_b, s_lo, s_hi, site_bin, bin_first, bin_last,
+                init_prior_z if lo_b == 0 else None,
+            )
+        else:
+            child_em_site, sb_local, tg_site = _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W
+        pos_z = np.require(refine.site_pos[s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
+        gl_z = np.require(site_gl[s_lo:s_hi], dtype=np.float32, requirements=("C", "W"))
+        coh_z = np.require(dosage_window(site_cohort, s_lo, s_hi), dtype=np.float64, requirements=("C", "W"))
+        al_z = np.require(site_alleles[:, s_lo:s_hi], dtype=np.int8, requirements=("C", "W"))
+        fl_z = np.require(flips_all[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+        os_z = np.require(own_state_n[:, s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
+        of_z = np.require(own_flip_n[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+        temper_z = _temper_vector(pos_z, gl_z, sb_z, refine.bin_de, refine.carry_bp)
+        cum_m_z = refine.site_cum_morgans[s_lo:s_hi]
+        r_site = _site_recomb_vector(pos_z, cum_m_z, refine.protected)
+        rho_site = _site_copy_reset_vector(cum_m_z, copy_rate)
+        d_site = np.ascontiguousarray(np.maximum(0.0, np.diff(cum_m_z)), dtype=np.float64)
+        y_slot_z = (
+            _readonly_contiguous(y_slot_all[s_lo:s_hi], np.int32)
+            if y_active and bool(np.any(y_slot_all[s_lo:s_hi] >= 0))
+            else _EMPTY_I32_RO
+        )
+        post_g, _ = _site_zone_fb_gauge_onthefly(
+            k0_z, k1_z, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
+            al_z, fl_z, os_z, of_z, gl_z, coh_z, temper_z,
+            float(eps_em), float(allele_misread),
+            init_g, end_g, r_site, rho_site, d_site, f_rate, f_len, ldest_w,
+            child_em_site, sb_local, tg_site,
+            y_slot_z, y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
+            not need_gauge_cf,
+        )
+        return post_g
+
     if not linked:
         # Unlinked sample: trigger on MAP unordered switch or total-variation jump in symmetrised gposts
         sym_gp = 0.5 * (gposts + gposts.transpose(0, 2, 1))
@@ -4146,59 +3384,23 @@ def refine_sample_posteriors(
                 W = s_hi - s_lo
                 if W <= 0:
                     continue
-                sb_z = site_bin[s_lo:s_hi]
-                b_first_z, b_last_z = int(sb_z[0]), int(sb_z[-1])
-                init_g, end_g = _zone_gauge_boundaries(
-                    lo_b, hi_b, s_lo, s_hi, B, m, alpha, beta,
-                    tables.emissions, tables.gauge_transition, tables.labels0, tables.labels1,
-                    0, 0, S, refine, f_rate, f_len, ldest_w,
-                    init_prior=init_prior_u if lo_b == 0 else None,
-                    copy_rate=copy_rate,
-                    b_first=b_first_z,
-                    b_last=b_last_z,
+                post_g = _run_site_zone(
+                    lo_b, hi_b, s_lo, s_hi, 0, 0, init_prior_u,
+                    _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
                 )
-                if G == 2:
-                    child_em_site, sb_local, tg_site = _extract_zone_child_factors(
-                        model, n, tables, lo_b, hi_b, s_lo, s_hi, site_bin, bin_first, bin_last,
-                        init_prior_u if lo_b == 0 else None,
-                    )
-                else:
-                    child_em_site, sb_local, tg_site = _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W
-                pos_z = np.require(refine.site_pos[s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
-                gl_z = np.require(site_gl[s_lo:s_hi], dtype=np.float32, requirements=("C", "W"))
-                coh_z = np.require(dosage_window(site_cohort, s_lo, s_hi), dtype=np.float64, requirements=("C", "W"))
-                al_z = np.require(site_alleles[:, s_lo:s_hi], dtype=np.int8, requirements=("C", "W"))
-                fl_z = np.require(flips_all[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
-                os_z = np.require(own_state_n[:, s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
-                of_z = np.require(own_flip_n[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
-                temper_z = _temper_vector(pos_z, gl_z, sb_z, refine.bin_de, refine.carry_bp)
-                cum_m_z = refine.site_cum_morgans[s_lo:s_hi]
-                r_site = _site_recomb_vector(pos_z, cum_m_z, refine.protected)
-                rho_site = _site_copy_reset_vector(cum_m_z, copy_rate)
-                d_site = np.ascontiguousarray(np.maximum(0.0, np.diff(cum_m_z)), dtype=np.float64)
-                y_slot_z = (
-                    _readonly_contiguous(y_slot_all[s_lo:s_hi], np.int32)
-                    if y_active and bool(np.any(y_slot_all[s_lo:s_hi] >= 0))
-                    else _EMPTY_I32_RO
+                z_gp = (
+                    post_g.reshape(W, S, S)
+                    if post_g.shape[3] == 1
+                    else np.ascontiguousarray(post_g.sum(axis=3), dtype=np.float64)
                 )
-                post_g, _ = _site_zone_fb_gauge_onthefly(
-                    0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
-                    al_z, fl_z, os_z, of_z, gl_z, coh_z, temper_z,
-                    float(eps_em), float(allele_misread),
-                    init_g, end_g, r_site, rho_site, d_site, f_rate, f_len, ldest_w,
-                    child_em_site, sb_local, tg_site,
-                    y_slot_z, y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-                )
-                z_gp = np.ascontiguousarray(post_g.sum(axis=3), dtype=np.float64)
                 zones.append((s_lo, s_hi, z_gp))
                 if refine.return_parent_state:
-                    q_cf = (
-                        post_g[:, :, :, 0] + post_g[:, :, :, 1].transpose(0, 2, 1)
-                        if G == 2
-                        else post_g[:, :, :, 0]
-                    )
-                    h0 = q_cf.sum(axis=2)
-                    h1 = q_cf.sum(axis=1)
+                    if G == 2:
+                        h0 = post_g[:, :, :, 0].sum(axis=2) + post_g[:, :, :, 1].sum(axis=1)
+                        h1 = post_g[:, :, :, 0].sum(axis=1) + post_g[:, :, :, 1].sum(axis=2)
+                    else:
+                        h0 = z_gp.sum(axis=2)
+                        h1 = z_gp.sum(axis=1)
                     for b in range(lo_b, hi_b + 1):
                         b_lo_i = int(bin_first[b]) - s_lo
                         b_hi_i = int(bin_last[b]) - s_lo
@@ -4241,6 +3443,7 @@ def refine_sample_posteriors(
         return prop_bin, zones, parent_out
 
     own_post_by_bin: dict[int, np.ndarray] = {}
+    own_post_g_by_bin: dict[int, np.ndarray] = {}
     if own_zone.any():
         init_prior_l = None
         if own_zone[0]:
@@ -4266,33 +3469,6 @@ def refine_sample_posteriors(
             W = s_hi - s_lo
             if W <= 0:
                 continue
-            sb_z = site_bin[s_lo:s_hi]
-            b_first_z, b_last_z = int(sb_z[0]), int(sb_z[-1])
-            init_g, end_g = _zone_gauge_boundaries(
-                lo_b, hi_b, s_lo, s_hi, B, m, alpha, beta,
-                tables.emissions, tables.gauge_transition, None, None,
-                kind0, kind1, S, refine, f_rate, f_len, ldest_w,
-                init_prior=init_prior_l if lo_b == 0 else None,
-                copy_rate=copy_rate,
-                b_first=b_first_z,
-                b_last=b_last_z,
-            )
-            if G == 2:
-                child_em_site, sb_local, tg_site = _extract_zone_child_factors(
-                    model, n, tables, lo_b, hi_b, s_lo, s_hi, site_bin, bin_first, bin_last,
-                    init_prior_l if lo_b == 0 else None,
-                )
-            else:
-                child_em_site, sb_local, tg_site = _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W
-            pos_z = np.require(refine.site_pos[s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
-            gl_z = np.require(site_gl[s_lo:s_hi], dtype=np.float32, requirements=("C", "W"))
-            coh_z = np.require(dosage_window(site_cohort, s_lo, s_hi), dtype=np.float64, requirements=("C", "W"))
-            al_z = np.require(site_alleles[:, s_lo:s_hi], dtype=np.int8, requirements=("C", "W"))
-            fl_z = np.require(flips_all[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
-            os_z = np.require(own_state_n[:, s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
-            of_z = np.require(own_flip_n[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
-            temper_z = _temper_vector(pos_z, gl_z, sb_z, refine.bin_de, refine.carry_bp)
-
             p0_h0_z = np.empty((W, S), dtype=np.float64) if kind0 == 1 else _EMPTY_F2_W
             p0_h1_z = np.empty((W, S), dtype=np.float64) if kind0 == 1 else _EMPTY_F2_W
             p1_h0_z = np.empty((W, S), dtype=np.float64) if kind1 == 1 else _EMPTY_F2_W
@@ -4319,29 +3495,22 @@ def refine_sample_posteriors(
                         p1_h0_z[b_lo_i:b_hi_i] = p1_state.bin_hom0[b][None, :]
                         p1_h1_z[b_lo_i:b_hi_i] = p1_state.bin_hom1[b][None, :]
 
-            cum_m_z = refine.site_cum_morgans[s_lo:s_hi]
-            r_site = _site_recomb_vector(pos_z, cum_m_z, refine.protected)
-            rho_site = _site_copy_reset_vector(cum_m_z, copy_rate)
-            d_site = np.ascontiguousarray(np.maximum(0.0, np.diff(cum_m_z)), dtype=np.float64)
-            y_slot_z = (
-                _readonly_contiguous(y_slot_all[s_lo:s_hi], np.int32)
-                if y_active and bool(np.any(y_slot_all[s_lo:s_hi] >= 0))
-                else _EMPTY_I32_RO
+            post_s_g = _run_site_zone(
+                lo_b, hi_b, s_lo, s_hi, kind0, kind1, init_prior_l, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z
             )
-            post_s_g, _ = _site_zone_fb_gauge_onthefly(
-                kind0, kind1, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z,
-                al_z, fl_z, os_z, of_z, gl_z, coh_z, temper_z,
-                float(eps_em), float(allele_misread),
-                init_g, end_g, r_site, rho_site, d_site, f_rate, f_len, ldest_w,
-                child_em_site, sb_local, tg_site,
-                y_slot_z, y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv,
-            )
-            post_s_loso = np.ascontiguousarray(post_s_g.sum(axis=3), dtype=np.float64)
-            for b in range(lo_b, hi_b + 1):
-                b_lo_i = int(bin_first[b]) - s_lo
-                b_hi_i = int(bin_last[b]) - s_lo
-                if b_hi_i > b_lo_i:
-                    own_post_by_bin[b] = np.ascontiguousarray(post_s_loso[b_lo_i:b_hi_i], dtype=np.float64)
+            if need_gauge_cf:
+                for b in range(lo_b, hi_b + 1):
+                    b_lo_i = int(bin_first[b]) - s_lo
+                    b_hi_i = int(bin_last[b]) - s_lo
+                    if b_hi_i > b_lo_i:
+                        own_post_g_by_bin[b] = post_s_g[b_lo_i:b_hi_i]
+            else:
+                post_s_loso = post_s_g.reshape(W, n0, n1)
+                for b in range(lo_b, hi_b + 1):
+                    b_lo_i = int(bin_first[b]) - s_lo
+                    b_hi_i = int(bin_last[b]) - s_lo
+                    if b_hi_i > b_lo_i:
+                        own_post_by_bin[b] = post_s_loso[b_lo_i:b_hi_i]
 
     for lo_b, hi_b_excl in _contiguous_runs(comb_zone):
         hi_b = hi_b_excl - 1
@@ -4378,7 +3547,35 @@ def refine_sample_posteriors(
             else:
                 q1_h0, q1_h1, q1_site = _EMPTY_F2, _EMPTY_F2, False
 
-            if b in own_post_by_bin:
+            if need_gauge_cf:
+                z_g0 = np.zeros((wb, S, S), dtype=np.float64)
+                z_g1 = np.zeros((wb, S, S), dtype=np.float64)
+                if b in own_post_g_by_bin:
+                    pg = own_post_g_by_bin[b]
+                    contract_site_zone_meiosis(
+                        z_g0, 0, np.ascontiguousarray(pg[:, :, :, 0]), kind0, kind1,
+                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                    )
+                    contract_site_zone_meiosis(
+                        z_g1, 0, np.ascontiguousarray(pg[:, :, :, 1]), kind0, kind1,
+                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                    )
+                else:
+                    assert joint_g_bin is not None
+                    contract_site_zone_bin_const(
+                        z_g0, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 0]), kind0, kind1,
+                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                    )
+                    contract_site_zone_bin_const(
+                        z_g1, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 1]), kind0, kind1,
+                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                    )
+                z_gp[b_lo_i:b_hi_i] = z_g0 + z_g1
+                my_site_hom[b] = (
+                    np.ascontiguousarray(z_g0.sum(axis=2) + z_g1.sum(axis=1), dtype=np.float64),
+                    np.ascontiguousarray(z_g0.sum(axis=1) + z_g1.sum(axis=2), dtype=np.float64),
+                )
+            elif b in own_post_by_bin:
                 contract_site_zone_meiosis(
                     z_gp, b_lo_i, own_post_by_bin[b], kind0, kind1,
                     q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
@@ -4389,7 +3586,7 @@ def refine_sample_posteriors(
                     q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
                 )
         zones.append((s_lo, s_hi, z_gp))
-        if refine.return_parent_state:
+        if refine.return_parent_state and not need_gauge_cf:
             h0 = z_gp.sum(axis=2)
             h1 = z_gp.sum(axis=1)
             for b in range(lo_b, hi_b + 1):

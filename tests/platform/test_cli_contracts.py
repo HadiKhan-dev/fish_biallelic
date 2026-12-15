@@ -44,8 +44,8 @@ def workflow_settings(tmp_path, monkeypatch):
         ),
         pytest.param(
             "pedigree",
-            ["--contig", "chr2", "--stage", "map-inputs"],
-            {"contig": "chr2", "pedigree_stage": "map-inputs"},
+            ["--contig", "chr2", "--stage", "prepare"],
+            {"contig": "chr2", "pedigree_stage": "prepare"},
             marks=pytest.mark.cli_command("pedigree"),
         ),
         pytest.param("phase", ["--contig", "chr1"], {"contig": "chr1"}, marks=pytest.mark.cli_command("phase")),

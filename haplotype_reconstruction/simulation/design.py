@@ -6,6 +6,7 @@ model and recombination rate are deliberately independent of the inference read 
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ from .parameters import MUTATION_RATE_PER_BP, PROFILE_MASKED_FRACTION, PROFILE_M
 from .sites import Profile, SiteMode
 from .structure import StructuralVariant as StructuralVariant
 from .structure import StructureModel
+from .validation import validate_read_model
 
 
 @dataclass(frozen=True)
@@ -198,146 +200,10 @@ class ReadModel:
     )
 
     def __post_init__(self):
-        if not 0 <= self.injected_outlier_rate < 0.5:
-            raise SettingsError("injected_outlier_rate must be in [0, 0.5)")
-        if not 0 <= self.allele_misread < 0.5:
-            raise SettingsError("allele_misread must be in [0, 0.5)")
-        if self.injected_outlier_pattern not in ("uniform", "heterogeneous", "clustered", "misspecified", "stretch"):
-            raise SettingsError(
-                "injected_outlier_pattern must be uniform, heterogeneous, clustered, misspecified or stretch"
-            )
-        if self.injected_outlier_pattern == "heterogeneous" and self.injected_outlier_rate > 0.19:
-            raise SettingsError("heterogeneous injected_outlier_rate must be at most 0.19 (heavy samples at 10 r / 1.9)")
-        if not 0 < self.error_rate < 0.5:
-            raise SettingsError("generating error_rate must be between zero and 0.5")
-        if not 0 <= self.uncalled_base_probability <= 1:
-            raise SettingsError("uncalled_base_probability must be in [0, 1]")
-        if not math.isfinite(self.depth_cv) or self.depth_cv < 0:
-            raise SettingsError("depth_cv must be finite and nonnegative")
-        if not math.isfinite(self.site_depth_cv) or self.site_depth_cv < 0:
-            raise SettingsError("site_depth_cv must be finite and nonnegative")
-        if not math.isfinite(self.site_depth_window_bp) or (
-            int(self.site_depth_window_bp) != self.site_depth_window_bp or self.site_depth_window_bp < 0
-        ):
-            raise SettingsError("site_depth_window_bp must be a nonnegative integer")
-        if not 0 <= self.site_loss_fraction < 1:
-            raise SettingsError("site_loss_fraction must be in [0, 1)")
-        if not 0 <= self.site_loss_fine_fraction < 1:
-            raise SettingsError("site_loss_fine_fraction must be in [0, 1)")
-        if not math.isfinite(self.site_loss_fine_window_bp) or (
-            int(self.site_loss_fine_window_bp) != self.site_loss_fine_window_bp or self.site_loss_fine_window_bp < 0
-        ):
-            raise SettingsError("site_loss_fine_window_bp must be a nonnegative integer")
-        if self.site_loss_fine_fraction and not self.site_loss_fine_window_bp:
-            raise SettingsError("positive site_loss_fine_fraction requires positive site_loss_fine_window_bp")
-        if not math.isfinite(self.region_depth_cv) or self.region_depth_cv < 0:
-            raise SettingsError("region_depth_cv must be finite and nonnegative")
-        if not math.isfinite(self.region_depth_window_bp) or (
-            int(self.region_depth_window_bp) != self.region_depth_window_bp or self.region_depth_window_bp < 0
-        ):
-            raise SettingsError("region_depth_window_bp must be a nonnegative integer")
-        if self.region_depth_cv and not self.region_depth_window_bp:
-            raise SettingsError("positive region_depth_cv requires positive region_depth_window_bp")
-        if not math.isfinite(self.count_dispersion) or self.count_dispersion < 0:
-            raise SettingsError("count_dispersion must be finite and nonnegative")
-        if not 0 < self.heterozygote_alt_probability < 1:
-            raise SettingsError("heterozygote_alt_probability must be in (0, 1)")
-        reads = bool(self.read_length_bp or self.long_read_mean_bp)
-        if reads and self.heterozygote_alt_probability != 0.5:
-            raise SettingsError(generating.HETEROZYGOTE_BALANCE_WITH_READS)
-        if not 0 <= self.dropout_fraction < 1:
-            raise SettingsError("dropout_fraction must be in [0, 1)")
-        if int(self.read_length_bp) != self.read_length_bp or self.read_length_bp < 0:
-            raise SettingsError("read_length_bp must be a nonnegative integer")
-        if self.read_length_bp and not (
-            math.isfinite(self.fragment_mean_bp)
-            and self.fragment_mean_bp > 0
-            and math.isfinite(self.fragment_sd_bp)
-            and self.fragment_sd_bp >= 0
-        ):
-            raise SettingsError("fragment length mean must be positive and its sd nonnegative")
-        if not math.isfinite(self.long_read_mean_bp) or self.long_read_mean_bp < 0:
-            raise SettingsError("long_read_mean_bp must be finite and nonnegative")
-        if self.long_read_mean_bp and self.read_length_bp:
-            raise SettingsError("long_read_mean_bp and read_length_bp select different samplers; set one")
-        if self.long_read_mean_bp and self.uncalled_base_probability:
-            raise SettingsError("uncalled_base_probability applies only to the paired-end and independent-site samplers")
-        if self.long_read_mean_bp and self.long_read_mean_bp < generating.LONG_READ_MIN_BP:
-            raise SettingsError(f"long_read_mean_bp must be at least {generating.LONG_READ_MIN_BP} bp")
-        for name in ("long_read_length_sigma", "read_quality_sd", "context_factor"):
-            if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
-                raise SettingsError(f"{name} must be finite and nonnegative")
-        if not generating.READ_QUALITY_MIN <= self.read_quality_mean <= generating.READ_QUALITY_MAX:
-            raise SettingsError(
-                f"read_quality_mean must be between {generating.READ_QUALITY_MIN} and {generating.READ_QUALITY_MAX}"
-            )
-        for name in ("substitution_share", "context_sites", "context_convert"):
-            if not 0 <= getattr(self, name) <= 1:
-                raise SettingsError(f"{name} must be between zero and one")
-        if not math.isfinite(self.reference_bias) or self.reference_bias < 0:
-            raise SettingsError("reference_bias must be finite and nonnegative")
-        if not math.isfinite(self.reference_bias_power) or self.reference_bias_power <= 0:
-            raise SettingsError("reference_bias_power must be finite and positive")
-        if not 0 <= self.reference_pull <= 1:
-            raise SettingsError("reference_pull must be between zero and one")
-        if not 0 <= self.foreign_read_share < 1:
-            raise SettingsError("foreign_read_share must be in [0, 1)")
-        if self.foreign_read_share and not (self.read_length_bp or self.long_read_mean_bp):
-            raise SettingsError("foreign_read_share needs reads (read_length_bp or long_read_mean_bp): independent "
-                                "sites have no molecules to misassign; use contamination_* for a contaminated library")
         for name in ("contamination_samples", "contamination_donors"):
             object.__setattr__(self, name, tuple(str(s) for s in getattr(self, name)))
         object.__setattr__(self, "contamination_shares", tuple(float(s) for s in self.contamination_shares))
-        if not 0 <= self.contamination_share <= generating.CONTAMINATION_SHARE_LIMIT:
-            raise SettingsError("contamination_share must be in [0, 1]")
-        if not 0 <= self.contamination_sample_fraction <= 1:
-            raise SettingsError("contamination_sample_fraction must be between zero and one")
-        if len(self.contamination_shares) != len(self.contamination_samples) or (
-            self.contamination_donors and len(self.contamination_donors) != len(self.contamination_samples)
-        ):
-            raise SettingsError("contamination_shares (and contamination_donors, when given) must list one value per "
-                                "contamination_samples entry")
-        if any(not 0 < s <= 1 for s in self.contamination_shares):
-            raise SettingsError("contamination_shares must be in (0, 1]")
-        if len(set(self.contamination_samples)) != len(self.contamination_samples):
-            raise SettingsError("contamination_samples must not repeat a sample")
-        if any(d == s for s, d in zip(self.contamination_samples, self.contamination_donors, strict=False)):
-            raise SettingsError("a contaminated sample cannot be its own donor")
-        if self.contamination_samples and self.contamination_share:
-            raise SettingsError("set either contamination_samples (an explicit list) or contamination_share (a law)")
-        if not (math.isfinite(self.library_error_sigma) and 0 <= self.library_error_sigma <= 3):
-            raise SettingsError("library_error_sigma must be in [0, 3]")
-        if not 0 <= self.duplicate_rate < generating.DUPLICATE_RATE_LIMIT:
-            raise SettingsError("duplicate_rate must be in [0, 0.9)")
-        if self.duplicate_rate and not self.read_length_bp:
-            raise SettingsError("duplicate_rate needs paired-end reads (read_length_bp): PCR-free long-read libraries "
-                                "carry few duplicates, and independent sites have no molecules")
-        if not 0 <= self.chimera_share < 1 or not 0 <= self.chimera_mismap_share <= 1:
-            raise SettingsError("chimera_share must be in [0, 1) and chimera_mismap_share in [0, 1]")
-        if int(self.chimera_min_segment_bp) != self.chimera_min_segment_bp or self.chimera_min_segment_bp < 0:
-            raise SettingsError("chimera_min_segment_bp must be a nonnegative integer")
-        if self.chimera_share and not self.long_read_mean_bp:
-            raise SettingsError("chimera_share applies to long reads (long_read_mean_bp)")
-        if not 0 <= self.exogenous_read_share < 0.5:
-            raise SettingsError("exogenous_read_share must be in [0, 0.5)")
-        for name in ("exogenous_sample_fraction", "exogenous_window_fraction", "exogenous_alt_probability"):
-            if not 0 <= getattr(self, name) <= 1:
-                raise SettingsError(f"{name} must be between zero and one")
-        if int(self.exogenous_window_bp) != self.exogenous_window_bp or self.exogenous_window_bp < 0:
-            raise SettingsError("exogenous_window_bp must be a nonnegative integer")
-        if self.exogenous_read_share and not (self.exogenous_window_fraction and self.exogenous_window_bp):
-            raise SettingsError("exogenous_read_share needs positive exogenous_window_fraction and exogenous_window_bp")
-        if int(self.reference_bias_window_bp) != self.reference_bias_window_bp or self.reference_bias_window_bp < 0:
-            raise SettingsError("reference_bias_window_bp must be a nonnegative integer")
-        if self.reference_bias and not (self.read_length_bp or self.long_read_mean_bp):
-            raise SettingsError("reference_bias needs reads: set read_length_bp or long_read_mean_bp")
-        if self.long_read_mean_bp and self.reference_bias and not self.reference_bias_window_bp:
-            raise SettingsError("positive reference_bias with long reads requires positive reference_bias_window_bp")
-        if self.read_length_bp and self.reference_bias_window_bp:
-            raise SettingsError(
-                "reference_bias_window_bp applies to long reads only: a paired-end mate's ALT count is taken over "
-                "the mate itself"
-            )
+        validate_read_model(self)
 
 
 @dataclass(frozen=True)
@@ -433,6 +299,16 @@ class ProfileSpec:
         return Profile(self.kind, self.sigmas, self.masked_fraction, self.masked_mean_bp)
 
 
+@functools.lru_cache(maxsize=32)
+def _load_positions_file(resolved_path: str, mtime_ns: int, size_bytes: int) -> np.ndarray:
+    """Parse an integer bp positions file once per (path, mtime, size) and return a read-only int64 array."""
+    del mtime_ns, size_bytes
+    text = Path(resolved_path).read_text().split()
+    values = np.array([int(v) for v in text], np.int64)
+    values.setflags(write=False)
+    return values
+
+
 @dataclass(frozen=True)
 class SiteSpec:
     """Exactly one site-selection mode and a spatial intensity profile."""
@@ -458,8 +334,9 @@ class SiteSpec:
             if self.count is not None or self.per_mb is not None or self.profile.kind != "none":
                 raise SettingsError("positions requires profile = none and no count or per_mb")
             try:
-                text = Path(self.positions).read_text().split()
-                values = np.array([int(v) for v in text], np.int64)
+                resolved = Path(self.positions).resolve()
+                st = resolved.stat()
+                values = _load_positions_file(str(resolved), st.st_mtime_ns, st.st_size)
             except (OSError, ValueError, OverflowError) as error:
                 raise SettingsError(f"cannot read integer site positions: {error}") from error
             mode = SiteMode(positions=values)
@@ -518,8 +395,8 @@ class SimulationConfig:
             raise SettingsError("each generated cohort must have at least two individuals")
         if not math.isfinite(self.depth) or self.depth <= 0:
             raise SettingsError("depth must be finite and positive")
-        if self.seed is not None and int(self.seed) != self.seed:
-            raise SettingsError("seed must be an integer or None (random)")
+        if self.seed is not None and (isinstance(self.seed, bool) or int(self.seed) != self.seed or self.seed < 0):
+            raise SettingsError("seed must be a nonnegative integer or None (random)")
         if not math.isfinite(self.generating_rate_cm_per_mb) or self.generating_rate_cm_per_mb < 0:
             raise SettingsError("generating_rate_cm_per_mb must be finite and nonnegative")
         if (

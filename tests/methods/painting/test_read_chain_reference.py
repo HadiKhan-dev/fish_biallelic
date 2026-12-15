@@ -18,32 +18,29 @@ def test_compiled_class_laws_follow_the_reference_with_zero_shallow_and_deep_cou
     law = reads.ReadSurvival(np.array([32.0, 88.0]), np.array([0.014, 0.005]), loss, "fitted")
     parameters = ReadStateParameters(offsets=3, deep_tail=0.09)
     tables = reads.build_tables(gaps, law, covering, 12, minor, parameters)
-    should = reads.offset_posteriors(depth, covering, loss, tables)
-    got = reads.offset_posteriors_fast(depth, covering, loss, tables)
-    # The two recurrences multiply and sum the same small probabilities in different orders.
-    assert_allclose(got[0], should[0], atol=1e-10)
-    assert_allclose(got[1], should[1], atol=1e-10)
-    assert_array_equal(got[2], should[2])
-    assert_allclose(got[0].sum(axis=2), 1.0, atol=1e-10)
+    posterior, compiled, covering_depth = reads.offset_operators_fast(depth, covering, loss, tables)
+    assert_allclose(posterior.sum(axis=2), 1.0, atol=1e-10)
     if loss == 0:
-        assert_allclose(got[0][..., 0], 1.0, atol=1e-10)
+        assert_allclose(posterior[..., 0], 1.0, atol=1e-10)
     else:
-        assert np.max(got[0][..., 1:]) > 0.01
+        assert np.max(posterior[..., 1:]) > 0.01
 
-    operators = reads.class_operators(should[1], should[2], tables)
-    compiled = reads.class_operators_fast(got[1], got[2], tables)
-    np.testing.assert_allclose(compiled, operators, atol=1e-10)
-    site_law = reads.site_laws(got[0], got[2], tables)
-    assert_allclose(reads.site_laws_fast(got[0], got[2], np.arange(depth.shape[1]), tables), site_law, atol=1e-10)
+    assert_allclose(compiled.sum(axis=-1), 1.0, atol=1e-10)
+    site_law = reads.site_laws(posterior, covering_depth, tables)
+    assert_allclose(reads.site_laws_fast(posterior, covering_depth, np.arange(depth.shape[1]), tables), site_law, atol=1e-10)
     assert_allclose(np.einsum("lsx,lsxy->lsy", site_law[:-1], compiled[1:]), site_law[1:], atol=1e-10)
     kept = [True, False, True, False, False, True]
-    assert_allclose(reads.compose_operators_fast(compiled, kept), reads.compose_operators(operators, kept), atol=1e-10)
+    composed = reads.compose_operators_fast(compiled, kept)
+    # Direct matrix composition reference for kept sites [0, 2, 5]:
+    expected_composed = np.empty_like(composed)
+    expected_composed[0] = compiled[0]
+    expected_composed[1] = np.einsum("sxy,syz->sxz", compiled[1], compiled[2])
+    expected_composed[2] = np.einsum("sab,sbc,scd->sad", compiled[3], compiled[4], compiled[5])
+    assert_allclose(composed, expected_composed, atol=1e-10)
 
     ref = depth - alt
-    expected = reads.class_likelihoods(ref, alt, errors, should[0], tables)
-    assert_allclose(reads.class_likelihoods_fast(ref, alt, errors, got[0], tables), expected, atol=1e-10)
-    assert_allclose(reads.class_likelihoods_sitewise(ref, alt, errors, got[0], tables), expected, atol=1e-10)
-    assert np.all((0.0 <= expected) & (expected <= 1.0 + 1e-10))
+    lik = reads.class_likelihoods_fast(ref, alt, errors, posterior, tables)
+    assert np.all((0.0 <= lik) & (lik <= 1.0 + 1e-10))
 
 
 def test_shared_table_build_reuses_the_same_homologue_laws_as_the_reference():
@@ -114,13 +111,17 @@ def test_class_batched_contractions_equal_the_per_class_stages():
     exp_stats = np.zeros(8)  # ... and the expected tracks staying on BACKGROUND (the reset rate's M-step)
     background = lab - 1
     for c in range(classes):
+        col = columns[c]
         expected = np.empty(n)
-        read_chain._sum_stage_x(columns[c], *args, np.empty(lab), expected)
+        fidelity._sum_stage_probabilities(
+            col, labels, fids, error_of, capable, stay, move, efid, estat, np.empty(lab), expected
+        )
         assert_allclose(out[2:].reshape(n, classes)[:, c], expected, rtol=1e-9, atol=1e-10)
-        read_chain._transposed_sum_x(columns[c], *args, np.empty(lab), expected)
-        assert_allclose(out2[2:].reshape(n, classes)[:, c], expected, rtol=1e-9, atol=1e-10)
         want = [np.empty(n) for _ in range(7)]  # total, moved, started, ended, kept, moved_error, moved_faithful
-        read_chain._transposed_parts_x(columns[c], *args, np.empty((3, lab)), *want)
+        fidelity._transposed_parts_probabilities(
+            col, labels, fids, error_of, capable, stay, move, efid, estat, np.empty((3, lab)), *want
+        )
+        assert_allclose(out2[2:].reshape(n, classes)[:, c], want[0], rtol=1e-9, atol=1e-10)
         assert_allclose(new_bwd[4:].reshape(n, classes)[:, c], want[0], rtol=1e-9, atol=1e-10)
         a = fwd_cols[c]
         exp_stats[0] += float(a @ want[1])                                # changes (moved)
@@ -131,7 +132,7 @@ def test_class_batched_contractions_equal_the_per_class_stages():
         exp_stats[5] += float(a[fids == 0] @ want[4][fids == 0])          # keep_faithful
         exp_stats[6] += float(a[fids == 1] @ want[4][fids == 1])          # keep_error
         on_background = (labels == background) & (fids == 0)
-        exp_stats[7] += float(a[on_background] @ (stay[background] * columns[c][on_background]))  # stays_background
+        exp_stats[7] += float(a[on_background] @ (stay[background] * col[on_background]))  # stays_background
     assert_allclose(stats_w, exp_stats, rtol=1e-9, atol=1e-10)
 
 

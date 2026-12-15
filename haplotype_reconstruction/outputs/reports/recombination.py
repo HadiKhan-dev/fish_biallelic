@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
+from ...core.errors import InvariantError
 from ...core.files import atomic_path
 from .tables import contig_part, record_mapping, write_contig_tables
 
@@ -128,12 +129,18 @@ def map_figure(contig: str, curve: RecombinationMap):
     bins = np.asarray(curve.edges_bp)
     figure = Figure(figsize=(9, 6))
     axes = figure.subplots(2, 1, sharex=True)
-    centres = (bins[:-1] + bins[1:]) / 2e6
-    axes[0].plot(centres, curve.rate_cM_per_Mb, color="#24557b", label="Expected (called endpoints)")
-    axes[0].plot(centres, curve.called_rate_cM_per_Mb, color="#777777", linestyle="--", label="High-confidence calls")
-    axes[0].legend()
+    if len(bins) >= 2:
+        centres = (bins[:-1] + bins[1:]) / 2e6
+        axes[0].plot(centres, curve.rate_cM_per_Mb, color="#24557b", label="Expected (called endpoints)")
+        axes[0].plot(
+            centres, curve.called_rate_cM_per_Mb, color="#777777", linestyle="--", label="High-confidence calls"
+        )
+        axes[0].legend()
+        axes[1].stairs(curve.effective_meioses, bins / 1e6, color="#3d7e55")
+    else:
+        axes[0].text(0.5, 0.5, "No recombination bins", ha="center", va="center", transform=axes[0].transAxes)
+        axes[1].text(0.5, 0.5, "No recombination bins", ha="center", va="center", transform=axes[1].transAxes)
     axes[0].set_ylabel("Conditional rate (cM/Mb)")
-    axes[1].stairs(curve.effective_meioses, bins / 1e6, color="#3d7e55")
     axes[1].set_ylabel("Effective meioses")
     axes[1].set_xlabel("Position (Mb)")
     axes[0].set_title(f"{contig}: missing-aware recombination and exposure")
@@ -146,7 +153,8 @@ def contig_recombination(output: str | Path, results: Results, contig: str, *, e
     import pandas as pd
 
     product = results.recombination(contig)
-    assert product is not None
+    if product is None:
+        raise InvariantError(f"{contig}: recombination report requires a published recombination product")
     crossovers, coverage, meioses = meiosis_tables(product)
     junctions, members = junction_tables(product.junctions)
     frames = {

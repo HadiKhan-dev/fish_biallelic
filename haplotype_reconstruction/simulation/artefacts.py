@@ -12,8 +12,6 @@ partition/order of the sample axis gives identical results when stable sample id
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -24,6 +22,7 @@ from numpy.typing import NDArray
 from ..contracts.roles import freeze_record_arrays, record_field, schema_field
 from ..core.errors import InputError, SettingsError
 from . import parameters as p
+from .haplotypes import keyed_stream
 
 __all__ = [
     "ArtefactRegion", "ArtefactModel", "ArtefactSites", "ArtefactResult", "artefact_stream",
@@ -81,30 +80,9 @@ class ArtefactModel:
     schema: int = schema_field(2)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.enabled, bool):
-            raise SettingsError("artefact enabled must be a boolean")
-        for name in (
-            "hard_sites", "hard_miss", "stretch_cover", "stretch_miss", "miss",
-            "systematic_sites", "systematic_lo", "systematic_hi",
-        ):
-            if not 0 <= getattr(self, name) <= 1:
-                raise SettingsError(f"artefact {name} must be between zero and one")
-        if not 0 <= self.balance_dispersion < 1:
-            raise SettingsError("artefact balance_dispersion must be in [0, 1)")
-        if not math.isfinite(self.miss_sample_cv) or self.miss_sample_cv < 0:
-            raise SettingsError("artefact miss_sample_cv must be finite and nonnegative")
-        if not 0 <= self.hom_alt_miss_factor <= 1:
-            raise SettingsError("artefact hom_alt_miss_factor must be between zero and one")
-        if not math.isfinite(self.block_band) or self.block_band <= 0:
-            raise SettingsError("artefact block_band must be finite and positive")
-        if not math.isfinite(self.stretch_sites) or self.stretch_sites < 1:
-            raise SettingsError("artefact stretch_sites must be a finite mean of at least one site")
-        if self.stretch_cover and (
-            self.stretch_cover == 1 or self.stretch_sites * (1 - self.stretch_cover) / self.stretch_cover < 1
-        ):
-            raise SettingsError("artefact stretch_cover and stretch_sites require a geometric gap mean >= 1")
-        if self.systematic_lo > self.systematic_hi:
-            raise SettingsError("artefact systematic_lo must not exceed systematic_hi")
+        from .validation import validate_artefact_model
+
+        validate_artefact_model(self, validate_regions=False)
         regions = tuple(r if isinstance(r, ArtefactRegion) else ArtefactRegion(*r) for r in self.regions)
         ordered = sorted(regions, key=lambda r: (r.contig, r.start))
         if any(a.contig == b.contig and a.end > b.start for a, b in zip(ordered, ordered[1:])):
@@ -163,14 +141,10 @@ def artefact_stream(name: str, seed: int, contig: str, sample: str | None = None
     if name == p.ARTEFACT_SAMPLE_STREAM:
         if not isinstance(sample, str) or not sample:
             raise InputError("artefact sample stream requires a nonempty sample identifier")
-        key = [name, sample, contig]
-    else:
-        if sample is not None:
-            raise InputError("artefact site stream does not take a sample identifier")
-        key = [name, contig]
-    digest = hashlib.sha256(json.dumps(key, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).digest()
-    entropy = [int(seed), *[int.from_bytes(digest[i:i + 4], "little") for i in range(0, len(digest), 4)]]
-    return np.random.default_rng(np.random.SeedSequence(entropy))
+        return keyed_stream(name, seed, sample, contig)
+    if sample is not None:
+        raise InputError("artefact site stream does not take a sample identifier")
+    return keyed_stream(name, seed, contig)
 
 
 def draw_site_artefacts(positions: NDArray[np.int64], seed: int, contig: str, model: ArtefactModel) -> ArtefactSites:
@@ -338,11 +312,14 @@ def apply_artefacts(
         result[s, cells, 0] -= converted
         sample_factor = 1.0
         if model.miss_sample_cv:
+            # Genome-wide library propensity keyed by (seed, sample) so a sample keeps consistent miss
+            # rate across chromosomes rather than redrawing independently per contig.
             cv = float(model.miss_sample_cv)
             sigma2 = math.log1p(cv * cv)
             if not math.isfinite(sigma2):
                 sigma2 = 2 * math.log(cv)
-            sample_factor = float(rng.lognormal(-sigma2 / 2, math.sqrt(sigma2)))
+            lib_rng = keyed_stream(p.ARTEFACT_SAMPLE_STREAM, seed, sample)
+            sample_factor = float(lib_rng.lognormal(-sigma2 / 2, math.sqrt(sigma2)))
         stretch = draw_stretches(sites, model, rng)
         probability = miss_probabilities(shared.hard, stretch, shared.region_factor, model, sample_factor)
         # A caller misses a homozygous-ALT (or hemizygous-ALT 1/-) genotype far less often than a heterozygote

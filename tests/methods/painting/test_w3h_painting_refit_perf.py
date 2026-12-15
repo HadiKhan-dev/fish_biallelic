@@ -94,7 +94,14 @@ def test_b069_fused_link_transposition_matches_dense_reference():
             else:
                 ref_right[lk] += part_emissions[:, state_maps[seg], part]
     ref_gains = np.zeros((n_links, len(pairs)), dtype=np.float64)
-    label_continuity._add_transposition_gains(ref_gains, ref_left, ref_right, eligible, pairs, n_states)
+    base_max = np.max(ref_left[:, eligible] + ref_right[:, eligible], axis=-1)
+    for p_idx, (a, b) in enumerate(pairs):
+        order = np.arange(n_states, dtype=np.int64)
+        order[[a, b]] = order[[b, a]]
+        diplotypes = (n_states * order[:, None] + order).ravel()
+        ref_gains[:, p_idx] = (
+            np.max(ref_left[:, eligible] + ref_right[:, eligible][..., diplotypes], axis=-1) - base_max
+        ).sum(axis=1)
 
     got_gains = np.zeros((n_links, len(pairs)), dtype=np.float64)
     label_continuity._add_link_transposition_gains(
@@ -1152,31 +1159,48 @@ def test_b203_count_profiles_pair_gauss_seidel_matches_brute_force():
                 w = float(weight[n, s])
                 for g, yg in enumerate((y0, y1, y2)):
                     tbl[ci, g] = top + math.log(max(w * (0.99 * yg + 0.01 * drawn) + (1.0 - w) * drawn, refit_miss.MISS_LOG_FLOOR))
+            # v4.45.0 A24-09: founder-row permutation-invariant steepest ascent. Each sweep scores every active row
+            # against the sweep's start state, then flips a non-interacting independent set in decreasing gain,
+            # ties (within 1e-12) broken by the row's ascending carrier-pair ids (ids in scored-sample scan order).
+            pair_ids: dict[tuple[int, int], int] = {}
+            for n in idx:
+                a, b = sorted((int(first[n, s]), int(second[n, s])))
+                pair_ids.setdefault((a, b), len(pair_ids))
+            row_pids = {r: sorted(pid for (a, b), pid in pair_ids.items() if r in (a, b)) for r in range(n_rows)}
+            neighbours = {r: {a if b == r else b for (a, b) in pair_ids if r in (a, b)} for r in range(n_rows)}
             best = -math.inf
             for att in range(2 if balanced[s] else 1):
                 al = (start[:, s] if att == 0 else alternate[:, s]).astype(np.int64).copy()
                 for _ in range(8):
-                    changed = False
+                    gains = {}
                     for row in range(n_rows):
+                        if not row_pids[row]:
+                            continue
                         delta = 0.0
-                        inv = False
                         for ci, n in enumerate(idx):
                             a, b = int(first[n, s]), int(second[n, s])
                             if a != row and b != row:
                                 continue
-                            inv = True
                             old = al[a] + al[b]
-                            flip = 1 - 2 * al[row]
-                            new = old + flip * ((a == row) + (b == row))
+                            new = old + (1 - 2 * al[row]) * ((a == row) + (b == row))
                             delta += tbl[ci, new] - tbl[ci, old]
-                        if inv and delta > 0.0:
-                            al[row] = 1 - al[row]
-                            changed = True
-                    if not changed:
+                        if delta > 1e-12:
+                            gains[row] = delta
+                    if not gains:
                         break
+                    touched: set[int] = set()
+                    while True:
+                        free = [r for r in gains if r not in touched]
+                        if not free:
+                            break
+                        top_gain = max(gains[r] for r in free)
+                        pick = min((r for r in free if gains[r] >= top_gain - 1e-12), key=lambda r: row_pids[r])
+                        al[pick] = 1 - al[pick]
+                        touched.add(pick)
+                        touched |= neighbours[pick]
                 tot = sum(tbl[ci, al[int(first[n, s])] + al[int(second[n, s])]] for ci, n in enumerate(idx))
                 best = max(best, tot)
-            # Pair-grouped Gauss-Seidel computes identical ascent trajectory; rtol=1e-9/atol=1e-10 covers ULP drift.
+            # Pair-grouped ascent follows the identical trajectory; rtol=1e-9/atol=1e-10 covers ULP drift.
             assert_allclose(got_val, best, rtol=1e-9, atol=1e-10)
 
 

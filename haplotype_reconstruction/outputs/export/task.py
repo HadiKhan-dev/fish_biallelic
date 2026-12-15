@@ -7,12 +7,15 @@ no scientific identity, record or inference is changed by this task.
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+from urllib.parse import quote
 
 from ...engine.graph import RecordKey, ResourceRequest, Task, TaskKey
 from .records import ExportConfig, ExportRecord, complete, contig_files
 from .run import export_records
+from .vcf import suffix
 
 if TYPE_CHECKING:
     from ...contracts.assembly import FounderRelease
@@ -36,6 +39,36 @@ class ExportResults(Protocol):
     def phase(self, contig: str) -> PhasedSamples | None: ...
 
 
+def _existing_contamination_header(path: Path, file_format: str) -> str | None:
+    """Extract existing ##contamination= header lines from a published sample VCF/BCF; None if unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        if file_format == "bcf":
+            from cyvcf2 import VCF
+
+            reader = VCF(str(path))
+            try:
+                lines = [
+                    line + "\n"
+                    for line in reader.raw_header.splitlines()
+                    if line.startswith("##contamination=")
+                ]
+                return "".join(lines)
+            finally:
+                reader.close()
+        lines = []
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("##contamination="):
+                    lines.append(line)
+                elif not line.startswith("#"):
+                    break
+        return "".join(lines)
+    except (OSError, ValueError):
+        return None
+
+
 def write(
     results: ExportResults,
     destination: Path,
@@ -52,8 +85,6 @@ def write(
     placement precedes the caller's publication of the returned record.
     """
     destination = Path(destination)
-    if previous is not None and complete(previous, identity, destination):
-        return previous
     products = set(settings.products)
     sample_header = ""
     if "samples" in products:
@@ -62,6 +93,13 @@ def write(
         reader = getattr(results, "contamination", None)
         decision = reader() if reader is not None else None
         sample_header = "" if decision is None else contamination_header(decision)
+    if previous is not None and complete(previous, identity, destination):
+        if "samples" not in products:
+            return previous
+        sample_path = destination / (quote(contig, safe="") + ".samples" + suffix(settings.file_format))
+        existing = _existing_contamination_header(sample_path, settings.file_format)
+        if existing == sample_header:
+            return previous
     entry = export_records(
         destination,
         contig,
@@ -77,8 +115,8 @@ def write(
     if previous is not None:
         kept = set(entry["files"])
         for name in contig_files(previous.entry) - kept:
-            # The other index of a data file this render kept was retired by its placement, under the file's lock
-            #; removing it here, after the lock, could remove a later writer's current index.
+            # The other index of a data file this render kept was retired by its placement, under the file's lock;
+            # removing it here, after the lock, could remove a later writer's current index.
             if any(str(name) == f"{data}{index}" for data in kept for index in (".tbi", ".csi")):
                 continue
             (destination / str(name)).unlink(missing_ok=True)
@@ -107,6 +145,7 @@ def make_task(
         inputs.append(RecordKey(contig, "release"))
     if "samples" in products:
         inputs.append(RecordKey(contig, "phase"))
+        inputs.append(RecordKey("run", "painting/contamination"))
     return Task(
         TaskKey("export", "contig", scope=contig),
         write,

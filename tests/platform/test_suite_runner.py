@@ -557,16 +557,16 @@ def _synthetic_truth_summary(
 def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions():
     floors = {row[0]: row[1:] for row in test_truth.TRUTH_FLOORS}
 
-    # Perfect 54/54 structure recall (missing_edges == 0, extra_edges == 0) must pass.
+    # Perfect 40/40 structure recall (missing_edges == 0, extra_edges == 0) must pass.
     perfect_structure = _synthetic_truth_summary(
         called_fraction=0.97,
         genotype_error=0.00003,
         founder_error=0.0005,
         phased_share=0.94,
-        correct_edges=54,
-        true_edges=54,
+        correct_edges=40,
+        true_edges=40,
         extra_edges=0,
-        one_observed_parent=18,
+        one_observed_parent=12,
         correct_parent_states=34,
         exact_configurations=33,
     )
@@ -578,10 +578,10 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         genotype_error=0.00003,
         founder_error=0.0005,
         phased_share=0.94,
-        correct_edges=40,
-        true_edges=54,
+        correct_edges=32,
+        true_edges=40,
         extra_edges=0,
-        one_observed_parent=18,
+        one_observed_parent=12,
         correct_parent_states=20,
         exact_configurations=18,
     )
@@ -594,10 +594,10 @@ def test_truth_summary_helper_accepts_perfect_structure_and_rejects_regressions(
         genotype_error=0.00003,
         founder_error=0.0005,
         phased_share=0.94,
-        correct_edges=54,
-        true_edges=54,
+        correct_edges=40,
+        true_edges=40,
         extra_edges=1,
-        one_observed_parent=18,
+        one_observed_parent=12,
         correct_parent_states=34,
         exact_configurations=33,
     )

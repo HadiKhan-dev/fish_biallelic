@@ -49,8 +49,8 @@ the alternatives.
   orientation is uncertain beside it: where the orientation certainty above, under its children-anchored posterior,
   is below ``set_posterior`` at the nearest bin with a witness site on either side (``_bridged_ties``). Each solve
   decides for itself, and the agreement keeps a break that either solve keeps.
-- A child with two fitted incoming parents breaks at the right anchor of a tied transmission passage when the
-  relative-order odds fall below the usual set-continuation odds (FP20). The test only adds break bins.
+- A child with two fitted incoming parents breaks symmetrically at `(left + 1, right)` of a tied transmission passage
+  when the relative-order odds fall below the usual set-continuation odds (FP20). The test only adds break bins.
 - A heterozygous call is released phased where its ordered posterior reaches ``phase_posterior``; otherwise it is
   released unphased (frame_undetermined bits 0 and 1).
 """
@@ -145,6 +145,7 @@ def release_tables(model: LabelModel, n: int) -> ReleaseTables:
         model.init_copy,
         model.init_bottom,
         model.ldest,
+        model.bstay,
     )
     emissions, transition0, transition1, gauge_transition, labels0, labels1 = values
     return ReleaseTables(emissions, transition0, transition1, gauge_transition, labels0, labels1, kinds)
@@ -164,25 +165,9 @@ def bin_orientation(ordered, site_bin, tau_g, B):
     return kernels.orientation(ordered, site_bin, float(tau_g), int(B))
 
 
-def anchor_mask(pair_posterior, labels0, labels1, alleles):
-    """The anchor mask bool [n0, n1] of a gauge partition: homologue 0 carries the label ranked first.
-
-    pair_posterior float64 [S, S]: the anchor bin's unanchored ordered label-pair posterior; labels0 [n0], labels1
-    [n1]: the block states' labels there; alleles int8 [S, k]: the panel alleles at the bin's k sites (-1 unknown).
-    Labels are ranked by how closely their alleles match homologue 0 of the bin's most probable pair (x, y) taken in
-    label order (x < y): over the bin's sites where a_x and a_y are known and differ, the number of sites at which a
-    label carries a_x minus the number at which it carries a_y (an unknown allele counts for neither). Equal scores
-    keep x first among the labels that score as x and y last among those that score as y (a label carrying a_x at
-    every such site is not put before x, which would split x across homologues), otherwise label index. The ranking
-    is a strict total order, so the mask keeps one ordering of every unordered pair of distinct labels: a gauge, which
-    leaves unordered posteriors and genotype calls unchanged, and (x, y) keeps its label order. Ranking by the panel
-    alleles fixes the allele frame where the bin's posterior splits between pairs that share a label in swapped
-    sorted positions, which label order would put on opposite homologues. Where a_x and a_y never differ in the bin
-    the alleles give no frame and the mask is label order, "homologue 0 carries the smaller label"; where no
-    posterior mass sits on pairs that the ranking orders against label order, it selects the same mass as that mask.
-    """
-    S = pair_posterior.shape[0]
-    x, y = divmod(int(np.argmax(np.triu(pair_posterior, 1))), S)
+def _allele_rank_mask(x, y, S, labels0, labels1, alleles):
+    """Strict total-order mask putting label ``x`` first (homologue 0) and ``y`` last (homologue 1) by allele
+    resemblance over informative sites where ``alleles[x] != alleles[y]``, falling back to label index."""
     first, second = alleles[x], alleles[y]
     informative = (first >= 0) & (second >= 0) & (first != second)
     if not informative.any():
@@ -196,18 +181,56 @@ def anchor_mask(pair_posterior, labels0, labels1, alleles):
     return rank[labels0][:, None] < rank[labels1][None, :]
 
 
+def anchor_mask(pair_posterior, labels0, labels1, alleles):
+    """The anchor mask bool [n0, n1] of a gauge partition: homologue 0 carries the label ranked first.
+
+    pair_posterior float64 [S, S]: the anchor bin's unanchored ordered label-pair posterior; labels0 [n0], labels1
+    [n1]: the block states' labels there; alleles int8 [S, k]: the panel alleles at the bin's k sites (-1 unknown).
+    Labels are ranked by how closely their alleles match homologue 0 of the bin's most probable unordered pair {x, y}
+    taken in label order (x < y): over the bin's sites where a_x and a_y are known and differ, the number of sites at
+    which a label carries a_x minus the number at which it carries a_y (an unknown allele counts for neither). Equal
+    scores keep x first among the labels that score as x and y last among those that score as y (a label carrying a_x
+    at every such site is not put before x, which would split x across homologues), otherwise label index. The ranking
+    is a strict total order, so the mask keeps one ordering of every unordered pair of distinct labels: a gauge, which
+    leaves unordered posteriors and genotype calls unchanged, and (x, y) keeps its label order. Ranking by the panel
+    alleles fixes the allele frame where the bin's posterior splits between pairs that share a label in swapped
+    sorted positions, which label order would put on opposite homologues. Where a_x and a_y never differ in the bin
+    the alleles give no frame and the mask is label order, "homologue 0 carries the smaller label"; where no
+    posterior mass sits on pairs that the ranking orders against label order, it selects the same mass as that mask.
+    """
+    S = pair_posterior.shape[0]
+    if S < 2:
+        return labels0[:, None] < labels1[None, :]
+    sym = pair_posterior + pair_posterior.T
+    x, y = divmod(int(np.argmax(np.triu(sym, 1))), S)
+    if x == y:
+        return labels0[:, None] < labels1[None, :]
+    return _allele_rank_mask(x, y, S, labels0, labels1, alleles)
+
+
 def frame_mask(pair_posterior, labels0, labels1, alleles):
     """The frame mask bool [n0, n1] of a sample anchored by its children, at its anchor bin.
 
     pair_posterior float64 [S, S]: the bin's unconditioned ordered label-pair posterior, which its children's chains
     orient; labels0 [n0], labels1 [n1]: the block states' labels there; alleles int8 [S, k]: the panel alleles at the
     bin's k sites. Each pair of distinct labels keeps its more probable orientation, P(x, y) > P(y, x); a pair whose
-    two orientations are exactly equally probable (its children give it no frame) keeps the gauge's (``anchor_mask``),
-    as a sample without children would. Homozygous pairs are always allowed. One ordering of every unordered pair is
-    kept; the complement holds the other orderings, the other frame M' of the release's mixture."""
+    two orientations are exactly equally probable (its children give it no frame) is aligned with the dominant
+    oriented pair's allele frame (or ``anchor_mask`` when the dominant pair itself is symmetric). Homozygous pairs are
+    always allowed. One ordering of every unordered pair is kept; the complement holds the other orderings, the other
+    frame M' of the release's mixture."""
+    S = pair_posterior.shape[0]
     forward = pair_posterior[labels0[:, None], labels1[None, :]]
     backward = pair_posterior[labels1[None, :], labels0[:, None]]
-    gauge = anchor_mask(pair_posterior, labels0, labels1, alleles)
+    if S < 2:
+        gauge = labels0[:, None] < labels1[None, :]
+    else:
+        off = pair_posterior.copy()
+        np.fill_diagonal(off, -1.0)
+        x_dom, y_dom = divmod(int(np.argmax(off)), S)
+        if x_dom != y_dom and pair_posterior[x_dom, y_dom] > pair_posterior[y_dom, x_dom]:
+            gauge = _allele_rank_mask(x_dom, y_dom, S, labels0, labels1, alleles)
+        else:
+            gauge = anchor_mask(pair_posterior, labels0, labels1, alleles)
     homozygous = labels0[:, None] == labels1[None, :]
     return (forward > backward) | ((forward == backward) & (gauge | homozygous))
 
@@ -436,8 +459,9 @@ def release_sample_with_refine(
     cuts = sorted({int(b) for b in forced if 0 < b < B})
     set_breaks: list[int] = []
     frame_breaks: tuple[int, ...] = ()
-    if partitioned:
-        posts = np.zeros((B, S, S))  # bins of a partition without an anchor: no phase
+    framed_orientation: np.ndarray | None = None
+    framed_pieces: list[tuple[int, int]] = []
+    if partitioned or framed:
         het_conf = 1.0 - np.einsum("bxx->b", gposts)  # P(the label pair is heterozygous)
         candidates = het_bins[het_conf[het_bins] >= tau_p]  # ascending
         n_het_sites = np.zeros(B, dtype=np.int64)
@@ -499,6 +523,9 @@ def release_sample_with_refine(
                     ),
                 )
             )
+
+    if partitioned:
+        posts = np.zeros((B, S, S))  # bins of a partition without an anchor: no phase
 
         def partition(bounds):
             # Hard cuts fix independent release intervals. Within each sub-interval [lo, hi), anchor from the
@@ -590,68 +617,151 @@ def release_sample_with_refine(
         set_breaks = [edge for interval in released for edge in interval]
         frame_breaks = tuple(set_breaks)
     elif framed:
-        # Relative to the frame at each interval's anchor; ties do not bound an interval (the children's chains
-        # orient the sample across them, and _bridged_ties decides which ties stay breaks).
+        # Relative to the frame at each sub-interval's strongest anchor; ties do not bound an interval (the children's
+        # chains orient the sample across them, and _bridged_ties decides which ties stay breaks). Bidirectional stack
+        # re-anchoring matches ``partitioned`` so chromosome reversal is symmetric and an uncertain interior region
+        # (e.g. across a protected interval or weak-child flank) starts a fresh phase set instead of collapsing the
+        # remainder of the interval (M-B14, A29-B01, A37-03).
         posts = gposts.copy()  # an interval without an anchor keeps the unconditioned posterior
-        het_conf = 1.0 - np.einsum("bxx->b", gposts)
-        candidates = het_bins[het_conf[het_bins] >= tau_p]
+        framed_orientation = np.full(B, np.nan)
         tie_cuts = {int(b) for b in ctx.tie_bins}
         non_tie = [c for c in cuts if c not in tie_cuts]
         boundaries = [0, *non_tie, B]
 
-        def conditioned(start, hard, anchor, mask):
-            """Label-pair posteriors [hard - start, S, S] of the complete chain restricted to ``mask`` at the anchor,
-            and the log partition function of that restriction."""
-            out = np.empty((hard - start, S, S))
-            if anchor > start:
-                before = kernels.backward_to(beta[anchor], em, T0, T1, TG, start, anchor, mask)
-                out[: anchor - start] = label_pair_posterior(
-                    kernels.posterior_bins(alpha[start:anchor], before), labs0[start:anchor], labs1[start:anchor], S
-                )
-            last = kernels.restricted(alpha[anchor], mask)
-            out[anchor - start] = label_pair_posterior(
-                kernels.posterior_bins(last[None], beta[anchor : anchor + 1]), labs0[anchor : anchor + 1],
-                labs1[anchor : anchor + 1], S,
-            )[0]
-            if anchor + 1 < hard:
-                forward = kernels.forward_from(last, em, T0, T1, TG, anchor + 1, hard)
-                out[anchor + 1 - start :] = label_pair_posterior(
-                    kernels.posterior_bins(forward, beta[anchor + 1 : hard]), labs0[anchor + 1 : hard],
-                    labs1[anchor + 1 : hard], S,
-                )
-            return out, float(np.logaddexp.reduce((last + beta[anchor]).ravel()))
-
         def framed_interval(bounds):
-            # Writes only the interval's own bins: the posterior relative to the frame at its anchor,
-            # P(M) post(. | M) + P(M') swap(post(. | M')), with M the anchor's more probable orientation of every label
-            # pair (frame_mask), M' the other one and swap exchanging the homologues.
-            start, hard = bounds
-            following = int(np.searchsorted(candidates, start))
-            if following == len(candidates) or candidates[following] >= hard:
-                return
-            anchor = int(candidates[following])
-            first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
-            mask = frame_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
-            major, z_major = conditioned(start, hard, anchor, mask)
-            minority = np.ascontiguousarray(~mask)
-            if not minority.any():
-                posts[start:hard] = major
-                return
-            minor, z_minor = conditioned(start, hard, anchor, minority)
-            if not np.isfinite(z_minor):  # the other orientation carries no mass
-                posts[start:hard] = major
-                return
-            weight = 1.0 / (1.0 + np.exp(min(700.0, z_minor - z_major)))  # P(M)
-            posts[start:hard] = weight * major + (1.0 - weight) * minor.transpose(0, 2, 1)
+            start0, hard0 = bounds
+            breaks = [start0] if start0 > 0 else []
+            pieces: list[tuple[int, int]] = []
+            stack = [(start0, hard0)]
+            while stack:
+                lo_iv, hi_iv = stack.pop()
+                if lo_iv >= hi_iv:
+                    continue
+                anchor = _best_anchor(lo_iv, hi_iv)
+                if anchor < 0:
+                    continue
+                first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
+                mask = frame_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
+                last_maj = kernels.restricted(alpha[anchor], mask)
+                z_maj = float(np.logaddexp.reduce((last_maj + beta[anchor]).ravel()))
+                minority = np.ascontiguousarray(~mask)
+                has_minor = bool(minority.any())
+                last_min = None
+                weight = 1.0
+                if has_minor:
+                    last_min = kernels.restricted(alpha[anchor], minority)
+                    z_min = float(np.logaddexp.reduce((last_min + beta[anchor]).ravel()))
+                    if not np.isfinite(z_min):
+                        has_minor = False
+                    elif not np.isfinite(z_maj):
+                        weight = 0.0
+                    else:
+                        weight = 1.0 / (1.0 + np.exp(min(700.0, z_min - z_maj)))
+
+                def _mix(maj_p, min_p):
+                    return weight * maj_p + (1.0 - weight) * min_p.transpose(0, 2, 1)
+
+                anc_p = anchored(last_maj[None], beta[anchor : anchor + 1], anchor, anchor + 1)
+                if has_minor:
+                    anc_min = anchored(last_min[None], beta[anchor : anchor + 1], anchor, anchor + 1)
+                    anc_p = _mix(anc_p, anc_min)
+                posts[anchor] = anc_p[0]
+                framed_orientation[anchor : anchor + 1] = _piece_orientation(
+                    anc_p, site_bin, alleles, gl, flips, tau_g, anchor, anchor + 1, windowed, ctx.allele_misread,
+                    yield_ctx=yctx, sample=n,
+                )
+
+                # Expand RIGHT from anchor + 1 up to hi_iv
+                right_stop = hi_iv
+                cur_lo = anchor + 1
+                fwd_maj_prev = last_maj
+                fwd_min_prev = last_min
+                width = 1
+                while cur_lo < hi_iv:
+                    cur_hi = min(hi_iv, cur_lo + width)
+                    fwd_maj = kernels.forward_from(fwd_maj_prev, em, T0, T1, TG, cur_lo, cur_hi)
+                    lp = anchored(fwd_maj, beta[cur_lo:cur_hi], cur_lo, cur_hi)
+                    if has_minor:
+                        fwd_min = kernels.forward_from(fwd_min_prev, em, T0, T1, TG, cur_lo, cur_hi)
+                        lp = _mix(lp, anchored(fwd_min, beta[cur_lo:cur_hi], cur_lo, cur_hi))
+                    orient_chunk = _piece_orientation(
+                        lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
+                        yield_ctx=yctx, sample=n,
+                    )
+                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    failing = next(
+                        (int(b) for b in tested if het_conf[b] >= tau_g and orient_chunk[b - cur_lo] < tau_s), None
+                    )
+                    if failing is not None:
+                        posts[cur_lo:failing] = lp[: failing - cur_lo]
+                        framed_orientation[cur_lo:failing] = orient_chunk[: failing - cur_lo]
+                        right_stop = failing
+                        break
+                    posts[cur_lo:cur_hi] = lp
+                    framed_orientation[cur_lo:cur_hi] = orient_chunk
+                    cur_lo = cur_hi
+                    fwd_maj_prev = fwd_maj[-1]
+                    if has_minor:
+                        fwd_min_prev = fwd_min[-1]
+                    width = min(advance, 2 * width)
+
+                # Expand LEFT from anchor down to lo_iv
+                left_stop = lo_iv
+                cur_hi = anchor
+                bwd_maj_prev = beta[anchor]
+                bwd_min_prev = beta[anchor]
+                cur_mask_maj = mask
+                cur_mask_min = minority
+                width = 1
+                while cur_hi > lo_iv:
+                    cur_lo = max(lo_iv, cur_hi - width)
+                    bwd_maj = kernels.backward_to(bwd_maj_prev, em, T0, T1, TG, cur_lo, cur_hi, cur_mask_maj)
+                    lp = anchored(alpha[cur_lo:cur_hi], bwd_maj, cur_lo, cur_hi)
+                    if has_minor:
+                        bwd_min = kernels.backward_to(bwd_min_prev, em, T0, T1, TG, cur_lo, cur_hi, cur_mask_min)
+                        lp = _mix(lp, anchored(alpha[cur_lo:cur_hi], bwd_min, cur_lo, cur_hi))
+                    orient_chunk = _piece_orientation(
+                        lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
+                        yield_ctx=yctx, sample=n,
+                    )
+                    tested = het_bins[np.searchsorted(het_bins, cur_lo) : np.searchsorted(het_bins, cur_hi)]
+                    failing = next(
+                        (int(b) for b in tested[::-1] if het_conf[b] >= tau_g and orient_chunk[b - cur_lo] < tau_s),
+                        None,
+                    )
+                    if failing is not None:
+                        posts[failing + 1 : cur_hi] = lp[failing + 1 - cur_lo :]
+                        framed_orientation[failing + 1 : cur_hi] = orient_chunk[failing + 1 - cur_lo :]
+                        left_stop = failing + 1
+                        break
+                    posts[cur_lo:cur_hi] = lp
+                    framed_orientation[cur_lo:cur_hi] = orient_chunk
+                    cur_hi = cur_lo
+                    bwd_maj_prev = bwd_maj[0]
+                    cur_mask_maj = all_true
+                    if has_minor:
+                        bwd_min_prev = bwd_min[0]
+                        cur_mask_min = all_true
+                    width = min(advance, 2 * width)
+
+                pieces.append((left_stop, right_stop))
+                if right_stop < hi_iv:
+                    breaks.append(right_stop)
+                    stack.append((right_stop, hi_iv))
+                if left_stop > lo_iv:
+                    breaks.append(left_stop)
+                    stack.append((lo_iv, left_stop))
+            return sorted(breaks), pieces
 
         intervals = list(zip(boundaries[:-1], boundaries[1:], strict=True))
-        if map_work is not None and len(intervals) > 1:
+        released = (
             map_work(framed_interval, intervals)
-        else:
-            for bounds in intervals:
-                framed_interval(bounds)
-        set_breaks = cuts
-        frame_breaks = tuple(non_tie)
+            if map_work is not None and len(intervals) > 1
+            else [framed_interval(bounds) for bounds in intervals]
+        )
+        set_breaks = [edge for br, _ in released for edge in br]
+        framed_pieces = [piece for _, pcs in released for piece in pcs]
+        frame_breaks = tuple(set_breaks)
     else:
         posts = gposts
         set_breaks = cuts
@@ -671,9 +781,25 @@ def release_sample_with_refine(
     alpha = beta = None  # the chain messages are not read below
 
     ties = ctx.tie_bins
-    if framed or (children and not anchored_by_parent and len(ties)):
-        # Compute bin orientation before site release so unbridged painting tie cuts and framed unoriented-stretch
-        # transitions enter set_breaks / frame_breaks and switch-zone orientation projection never borrows across them.
+    if framed and len(ties):
+        assert framed_orientation is not None
+        cut_set = set(cuts)
+        piece_breaks = set(set_breaks)
+        bridged: set[int] = set()
+        for p_lo, p_hi in framed_pieces:
+            piece_ties = tuple(
+                int(c) for c in ties if p_lo < int(c) < p_hi and int(c) in cut_set and int(c) not in piece_breaks
+            )
+            if piece_ties:
+                shifted = tuple(c - p_lo for c in piece_ties)
+                for c_rel in _bridged_ties(shifted, framed_orientation[p_lo:p_hi], tau_s):
+                    bridged.add(p_lo + c_rel)
+        unbridged_ties = [int(c) for c in ties if int(c) in cut_set and int(c) not in bridged]
+        if unbridged_ties:
+            set_breaks = sorted(piece_breaks | set(unbridged_ties))
+            frame_breaks = tuple(set_breaks)
+    elif children and not anchored_by_parent and len(ties):
+        # Compute bin orientation before site release so unbridged painting tie cuts enter set_breaks.
         orientation = np.full(B, np.nan)
 
         def orient_window(bounds):
@@ -698,16 +824,8 @@ def release_sample_with_refine(
         else:
             for bounds in windows:
                 orient_window(bounds)
-        if children and not anchored_by_parent and len(ties):
-            bridged = _bridged_ties(ties, orientation, tau_s)
-            set_breaks = [c for c in cuts if c not in bridged]
-        if framed:
-            unoriented = orientation < tau_s
-            if B > 1:
-                trans = np.flatnonzero(unoriented[1:] != unoriented[:-1]) + 1
-                if len(trans):
-                    set_breaks = sorted(set(set_breaks) | {int(b) for b in trans})
-            frame_breaks = tuple(set_breaks)
+        bridged = _bridged_ties(ties, orientation, tau_s)
+        set_breaks = [c for c in cuts if c not in bridged]
 
     calls = np.full((len(site_bin), 2), -1, dtype=np.int8)
     undetermined = np.zeros(len(site_bin), dtype=bool)

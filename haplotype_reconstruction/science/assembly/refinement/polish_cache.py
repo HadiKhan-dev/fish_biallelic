@@ -13,17 +13,12 @@ import threading
 from collections import OrderedDict
 
 import numpy as np
-from numba import prange, types
 
 from haplotype_reconstruction.core.kernels import kernel
 
 from .objective import pair_founders, transition
 from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
-from .window import switch_cost
 
-_F64 = types.float64
-_F64_1 = types.Array(_F64, 1, "C", readonly=False)
-_F64_2 = types.Array(_F64, 2, "C", readonly=False)
 
 # Snap finite effective flanks to a 1e-11 nat grid so 1-4 ULP block-normalisation subtraction noise
 # does not defeat cache reuse across near-identical alternatives, while preserving every difference
@@ -41,14 +36,15 @@ def _snap_flank(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr + 0.0, np.float64)
 
 
-@kernel(overloads=((_F64_2, _F64_1),), cache=True, parallel=True, nogil=True)
+@kernel(overloads="f64[2], f64[1]", cache=True, parallel=False, nogil=True)
 def clamp_entering(msg, costs):
     """Apply exact idempotent per-homologue transition T_c to msg[s] for each sample s
     with finite switch cost c = costs[s] (max-0 normalized, +0.0 canonicalized). O(S Q)."""
     samples, states = msg.shape
     K = pair_founders(states)
     out = np.empty((samples, states), np.float64)
-    for s in prange(samples):
+    R = np.empty(K, np.float64)
+    for s in range(samples):
         row = out[s]
         top = msg[s, 0]
         for q in range(1, states):
@@ -59,7 +55,6 @@ def clamp_entering(msg, costs):
             row[q] = (msg[s, q] - top) + 0.0
         c = costs[s]
         if c < np.inf:
-            R = np.empty(K, np.float64)
             transition(row, c, R)
             for q in range(states):
                 row[q] = row[q] + 0.0
@@ -246,13 +241,23 @@ class PolishStores:
             groups = wb.coarse[0]
             A, C = int(groups[int(a)][0]), int(groups[int(c) - 1][1])
         lo, hi = int(wb.bin_offsets[A]), int(wb.bin_offsets[C])
-        sub_inf = wb.logs[:, lo:hi, 0] != 0.0
+        sub_inf = wb.informative[:, lo:hi]
         active = np.flatnonzero(sub_inf.any(axis=1)).astype(np.int64)
-        c_first = np.empty(len(active), np.float64)
         q = int(states)
-        for idx, s in enumerate(active):
-            j0 = lo + int(np.argmax(sub_inf[int(s)]))
-            c_first[idx] = switch_cost(float(wb.rho[int(s), j0]), q)
+        if len(active):
+            j0 = lo + np.argmax(sub_inf[active], axis=1)
+            rhos = np.asarray(wb.rho[active, j0], dtype=np.float64)
+            c_first = np.empty(len(active), np.float64)
+            zero = rhos == 0.0
+            one = rhos == 1.0
+            mid = ~(zero | one)
+            c_first[zero] = np.inf
+            c_first[one] = 0.0
+            if np.any(mid):
+                rm = rhos[mid]
+                c_first[mid] = np.log1p(-rm * (1.0 - 1.0 / q)) - np.log(rm) + np.log(q)
+        else:
+            c_first = np.empty(0, np.float64)
         entry = (active, c_first)
         if self.share is not None:
             with self.share.lock:
@@ -273,7 +278,7 @@ class PolishStores:
         - Snaps 1-4 ULP block-normalisation noise and uses flank-aware label_frame for IBD ties.
         """
         wb = self._beam_source
-        if wb is not None and left.shape[0] == wb.logs.shape[0]:
+        if wb is not None and left.shape[0] == wb.n_samples:
             active, c_first = self._beam_window(kind, a, c, left.shape[1])
             l_sub = left[active]
             r_sub = right[active]

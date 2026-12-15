@@ -94,26 +94,41 @@ def paint_parity(painted, sample, calls, undetermined, site_bin, panel_cols, sta
     """
     g0, g1 = np.asarray(calls).T
     phased = (g0 >= 0) & (g1 >= 0) & (g0 != g1) & ~np.asarray(undetermined)
+    out = np.full(len(site_bin), -1, dtype=np.int8)
+    idx = np.flatnonzero(phased)
+    if not len(idx):
+        return out
     if getattr(painted, "paths", None) is None or getattr(painted, "pair_masses", None) is None:
         singleton = np.asarray([rows[0] if len(rows) == 1 else -1 for rows in painted.member_sets], dtype=np.intp)
-        a, b = singleton[np.asarray(painted.member_ids[sample])][:, site_bin]
-        a0, a1 = painted.panel_inference[a, panel_cols], painted.panel_inference[b, panel_cols]
-        comparable = phased & (a >= 0) & (b >= 0) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
-        return np.where(comparable, (a0 != g0).astype(np.int8), np.int8(-1))
-    d0, d1 = (np.asarray(painted.paths[sample, track], dtype=np.int64)[site_bin][:, None] for track in (0, 1))
-    pairs = np.asarray(painted.pair_states[sample], dtype=np.int64)[site_bin]
-    masses = np.asarray(painted.pair_masses[sample], dtype=np.float64)[site_bin]
+        a, b = singleton[np.asarray(painted.member_ids[sample])][:, site_bin[idx]]
+        cols = np.asarray(panel_cols, dtype=np.int64)[idx]
+        a0, a1 = painted.panel_inference[a, cols], painted.panel_inference[b, cols]
+        comparable = (a >= 0) & (b >= 0) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
+        out[idx] = np.where(comparable, (a0 != g0[idx]).astype(np.int8), np.int8(-1))
+        return out
+    # Place top pairs once per bin [B, P], then gather only phased heterozygote sites (A29-P07: ~7x faster, bit-identical).
+    d0 = np.asarray(painted.paths[sample, 0], dtype=np.int64)[:, None]
+    d1 = np.asarray(painted.paths[sample, 1], dtype=np.int64)[:, None]
+    pairs = np.asarray(painted.pair_states[sample], dtype=np.int64)
     x, y = pairs[..., 0], pairs[..., 1]
     direct = (x == d0).astype(np.int8) + (y == d1)
     swapped = (y == d0).astype(np.int8) + (x == d1)
-    first, second = np.where(direct > swapped, x, y), np.where(direct > swapped, y, x)
-    columns = np.asarray(panel_cols, dtype=np.int64)[:, None]
+    first_b = np.where(direct > swapped, x, y)
+    second_b = np.where(direct > swapped, y, x)
+    placed_b = direct != swapped
+    sb = np.asarray(site_bin, dtype=np.int64)[idx]
+    first = first_b[sb]
+    second = second_b[sb]
+    placed = placed_b[sb]
+    masses = np.asarray(painted.pair_masses[sample], dtype=np.float64)[sb]
+    columns = np.asarray(panel_cols, dtype=np.int64)[idx, None]
     a0, a1 = state_alleles[first, columns], state_alleles[second, columns]
-    comparable = (direct != swapped) & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
-    second_first = np.where(comparable & (a0 != g0[:, None]), masses, 0.0).sum(axis=1)
-    first_first = np.where(comparable & (a0 == g0[:, None]), masses, 0.0).sum(axis=1)
-    parity = np.where(second_first > 0.5, np.int8(1), np.where(first_first > 0.5, np.int8(0), np.int8(-1)))
-    return np.where(phased, parity, np.int8(-1)).astype(np.int8)
+    comparable = placed & (a0 >= 0) & (a1 >= 0) & (a0 != a1)
+    g0_s = g0[idx, None]
+    second_first = np.where(comparable & (a0 != g0_s), masses, 0.0).sum(axis=1)
+    first_first = np.where(comparable & (a0 == g0_s), masses, 0.0).sum(axis=1)
+    out[idx] = np.where(second_first > 0.5, np.int8(1), np.where(first_first > 0.5, np.int8(0), np.int8(-1)))
+    return out
 
 
 def _require_solves(painted, solves):

@@ -53,11 +53,9 @@ reads, simulated as reads inside the segment by the sample's sampler (simulation
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from bisect import bisect_left, bisect_right, insort
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import NDArray
@@ -65,7 +63,7 @@ from numpy.typing import NDArray
 from ..contracts.roles import freeze_record_arrays, record_field, schema_field
 from ..core.errors import InputError, SettingsError
 from . import parameters as p
-from .haplotypes import Mosaic, source_at
+from .haplotypes import Mosaic, keyed_stream, source_at
 
 __all__ = [
     "KINDS", "StructuralVariant", "StructureModel", "ContigStructure", "StructureTruth", "sv_stream",
@@ -85,9 +83,7 @@ def sv_stream(name: str, seed: int, *key) -> np.random.Generator:
     """PCG64 stream keyed by the realised seed and a JSON key (SHA-256 entropy words), never by row order."""
     if name not in STREAMS:
         raise ValueError(f"unknown structure stream {name!r}")
-    digest = hashlib.sha256(json.dumps([name, *key], ensure_ascii=True, separators=(",", ":")).encode()).digest()
-    words = [int.from_bytes(digest[i : i + 4], "little") for i in range(0, len(digest), 4)]
-    return np.random.default_rng(np.random.SeedSequence([int(seed), *words]))
+    return keyed_stream(name, seed, *key)
 
 
 @dataclass(frozen=True)
@@ -257,6 +253,14 @@ class ContigStructure:
     seed: int = record_field("obs", dtype="int")
     paralog_divergence: float = record_field("obs", dtype="float64")
     schema: int = schema_field(1)
+    last_bp: int | None = field(default=None, repr=False, compare=False)
+    _anchor: NDArray[np.int64] = field(init=False, repr=False, compare=False)
+    _del_idx: NDArray[np.int64] = field(init=False, repr=False, compare=False)
+    _del_starts: NDArray[np.int64] = field(init=False, repr=False, compare=False)
+    _del_ends: NDArray[np.int64] = field(init=False, repr=False, compare=False)
+    _inv_idx: NDArray[np.int64] = field(init=False, repr=False, compare=False)
+    _ord_idx: NDArray[np.int64] = field(init=False, repr=False, compare=False)
+    _unlinked_idx: NDArray[np.int64] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for name, dtype in (("kind", np.int8), ("start", np.int64), ("end", np.int64), ("target", np.int64)):
@@ -267,6 +271,25 @@ class ContigStructure:
             self.carriers.shape[1] != V
         ):
             raise InputError("contig structure axes do not agree")
+        # Tandem duplications (target == end) anchor at end - 1 so they stay inside an enclosing
+        # order variant [S, end) and within [first_bp, last_bp] even when end == last_bp + 1.
+        dup_anchor = np.where(self.target == self.end, self.end - 1, self.target)
+        anchor = np.where(self.kind == DUPLICATION, dup_anchor, self.start).astype(np.int64)
+        del_idx = np.flatnonzero(self.kind == DELETION).astype(np.int64)
+        inv_idx = np.flatnonzero(self.kind == INVERSION).astype(np.int64)
+        ord_idx = np.flatnonzero(np.isin(self.kind, ORDER)).astype(np.int64)
+        unlinked_idx = np.flatnonzero(self.kind == UNLINKED).astype(np.int64)
+        for name, arr in (
+            ("_anchor", anchor),
+            ("_del_idx", del_idx),
+            ("_del_starts", self.start[del_idx].copy()),
+            ("_del_ends", self.end[del_idx].copy()),
+            ("_inv_idx", inv_idx),
+            ("_ord_idx", ord_idx),
+            ("_unlinked_idx", unlinked_idx),
+        ):
+            arr.setflags(write=False)
+            object.__setattr__(self, name, arr)
         freeze_record_arrays(self)
 
     def __len__(self) -> int:
@@ -275,11 +298,11 @@ class ContigStructure:
     @property
     def anchor(self) -> NDArray[np.int64]:
         """The reference bp whose source haplotype says who carries each variant."""
-        return np.where(self.kind == DUPLICATION, self.target, self.start)
+        return self._anchor
 
     @property
     def unlinked(self) -> NDArray[np.int64]:
-        return np.flatnonzero(self.kind == UNLINKED)
+        return self._unlinked_idx
 
 
 @dataclass(frozen=True)
@@ -471,10 +494,11 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
 
 
 def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int, last_bp: int, total_sources: int,
-                   genealogy=None) -> ContigStructure:
+                   genealogy=None, *, copy_genealogy=None) -> ContigStructure:
     """Realise a contig's variants on the extent [first_bp, last_bp] and their carriers among ``total_sources`` stable
     source haplotypes. ``genealogy(anchors_bp, uniforms) -> bool [total_sources + 1, V]`` (the reference leaf last)
-    gives derived states on the source genealogy; None: independent carriers with ``carrier_frequency``."""
+    gives derived states on the source genealogy; optional ``copy_genealogy`` places deletion/duplication mutations
+    on non-reference branches; None: independent carriers with ``carrier_frequency``."""
     rng = sv_stream("simulation.sv", seed, contig)
     explicit = [v for v in model.variants if v.contig == contig]
     kinds = [KINDS.index(v.kind) for v in explicit]
@@ -497,20 +521,35 @@ def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int,
     target = np.asarray(targets, np.int64)[order] if targets else np.empty(0, np.int64)
     listed = [explicit[i].carriers for i in order] if explicit else [()] * len(kind)
     carriers = np.zeros((total_sources, len(kind)), dtype=bool)
-    anchors = np.where(kind == DUPLICATION, target, start).astype(np.int64)
+    dup_anchor = np.where(target == end, end - 1, target)
+    anchors = np.where(kind == DUPLICATION, dup_anchor, start).astype(np.int64)
     uniforms = rng.random(len(kind))
     frequency = rng.random((total_sources, len(kind)))
     drawn = [v for v in range(len(kind)) if kind[v] in POLYMORPHIC and not listed[v]]
     if genealogy is not None and drawn:
-        derived = np.asarray(genealogy(anchors[drawn], uniforms[drawn]), dtype=bool)
-        reference = derived[-1]
-        for column, v in enumerate(drawn):
-            if kind[v] == INVERSION:
-                carriers[:, v] = derived[:-1, column] ^ reference[column]
-            else:
-                # A deletion or duplication carried by the reference is sequence the other haplotypes lack or the
-                # reference holds: neither changes reference-axis calls, so only non-reference carriers count.
-                carriers[:, v] = derived[:-1, column] & ~reference[column]
+        if copy_genealogy is not None:
+            inv_drawn = [v for v in drawn if kind[v] == INVERSION]
+            cn_drawn = [v for v in drawn if kind[v] != INVERSION]
+            if inv_drawn:
+                derived = np.asarray(genealogy(anchors[inv_drawn], uniforms[inv_drawn]), dtype=bool)
+                reference = derived[-1]
+                for column, v in enumerate(inv_drawn):
+                    carriers[:, v] = derived[:-1, column] ^ reference[column]
+            if cn_drawn:
+                derived = np.asarray(copy_genealogy(anchors[cn_drawn], uniforms[cn_drawn]), dtype=bool)
+                reference = derived[-1]
+                for column, v in enumerate(cn_drawn):
+                    carriers[:, v] = derived[:-1, column] & ~reference[column]
+        else:
+            derived = np.asarray(genealogy(anchors[drawn], uniforms[drawn]), dtype=bool)
+            reference = derived[-1]
+            for column, v in enumerate(drawn):
+                if kind[v] == INVERSION:
+                    carriers[:, v] = derived[:-1, column] ^ reference[column]
+                else:
+                    # A deletion or duplication carried by the reference is sequence the other haplotypes lack or the
+                    # reference holds: neither changes reference-axis calls, so only non-reference carriers count.
+                    carriers[:, v] = derived[:-1, column] & ~reference[column]
     else:
         for v in drawn:
             carriers[:, v] = frequency[:, v] < model.carrier_frequency
@@ -519,7 +558,9 @@ def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int,
             carriers[list(listed_carriers), v] = True
         if kind[v] not in POLYMORPHIC:
             carriers[:, v] = True
-    return ContigStructure(contig, kind, start, end, target, carriers, int(seed), float(model.paralog_divergence))
+    return ContigStructure(
+        contig, kind, start, end, target, carriers, int(seed), float(model.paralog_divergence), last_bp=int(last_bp)
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -547,14 +588,17 @@ def filter_crossovers(events, structure: ContigStructure, states: NDArray[np.boo
     if not len(events) or not len(structure):
         return events
     keep = np.ones(len(events), dtype=bool)
-    for v in range(len(structure)):
-        inside = (events > structure.start[v]) & (events < structure.end[v])
-        if not inside.any():
-            continue
-        if structure.kind[v] == DELETION and (states[0, v] or states[1, v]):
-            keep &= ~inside
-    for v in range(len(structure)):
-        if structure.kind[v] == INVERSION and states[0, v] != states[1, v]:
+    del_idx = structure._del_idx
+    if len(del_idx):
+        # Deletions are sorted and pairwise disjoint, so one binary search locates the unique enclosing deletion.
+        pos = np.searchsorted(structure._del_starts, events, side="left") - 1
+        in_del = (pos >= 0) & (events < structure._del_ends[np.maximum(pos, 0)])
+        if in_del.any():
+            v = del_idx[pos[in_del]]
+            carried = states[0, v] | states[1, v]
+            keep[np.flatnonzero(in_del)[carried]] = False
+    for v in structure._inv_idx.tolist():
+        if states[0, v] != states[1, v]:
             inside = keep & (events > structure.start[v]) & (events < structure.end[v])
             if inside.sum() % 2:
                 keep &= ~inside
@@ -567,12 +611,19 @@ def _blocks(structure: ContigStructure, states: NDArray[np.bool_]):
     Returns (lo float64[B] sorted, component int64[B], rank int64[B], reversed bool[B]); block b covers
     [lo[b], lo[b + 1]) and the first block starts at -inf. Component 0 is the contig; unlinked segment k is component
     k + 1 (its own chromosome)."""
+    ord_idx = structure._ord_idx
+    if not len(ord_idx):
+        return (
+            np.array([-np.inf], dtype=np.float64),
+            np.zeros(1, dtype=np.int64),
+            np.zeros(1, dtype=np.int64),
+            np.zeros(1, dtype=bool),
+        )
     cuts = {-np.inf}
-    for v in range(len(structure)):
-        k = structure.kind[v]
-        if k in ORDER:
-            cuts.update((float(structure.start[v]), float(structure.end[v])))
-        if k == MOVED:
+    for v in ord_idx.tolist():
+        cuts.add(float(structure.start[v]))
+        cuts.add(float(structure.end[v]))
+        if structure.kind[v] == MOVED:
             cuts.add(float(structure.target[v]))
     lo = np.asarray(sorted(cuts), dtype=np.float64)
     hi = np.r_[lo[1:], np.inf]
@@ -580,10 +631,8 @@ def _blocks(structure: ContigStructure, states: NDArray[np.bool_]):
     reverse = np.zeros(len(lo), bool)
     anchor = lo.copy()
     unlinked = 0
-    for v in range(len(structure)):
+    for v in ord_idx.tolist():
         k = structure.kind[v]
-        if k not in ORDER:
-            continue
         inside = (lo >= structure.start[v]) & (hi <= structure.end[v])
         if k == INVERSION:
             reverse[inside] = bool(states[0, v] and states[1, v])
@@ -633,9 +682,18 @@ def structured_transmit(parent, first: int, crossovers, new_flips, positions, st
     kept = filter_crossovers(crossovers, structure, states)
     layout = _blocks(structure, states)
     extent_start = float(min(parent[0].starts[0], parent[1].starts[0]))
+    extent_end = (
+        float(structure.last_bp)
+        if structure.last_bp is not None
+        else (float(positions[-1]) if positions is not None and len(positions) else None)
+    )
     interior = layout[0][(layout[0] > extent_start) & np.isfinite(layout[0])]
+    if extent_end is not None:
+        interior = interior[interior <= extent_end]
     boundaries = np.unique(np.concatenate((parent[0].starts, parent[1].starts, kept, interior)))
     boundaries = boundaries[boundaries >= extent_start]
+    if extent_end is not None:
+        boundaries = boundaries[boundaries <= extent_end]
     owner = _owners(boundaries, kept, layout, first, coins)
     sources = np.empty(len(boundaries), dtype=np.int32)
     founders = np.empty(len(boundaries), dtype=np.int32)
@@ -694,8 +752,21 @@ def copy_alleles(offspring, structure: ContigStructure, positions, panel_alleles
     N, L = len(offspring), len(positions)
     present = np.ones((N, 2, L), dtype=bool)
     copies = np.full((N, 2, L), -1, dtype=np.int8)
+    if not len(structure) or N == 0 or L == 0:
+        return present, copies
     offsets, sites = paralog
-    carries = haplotype_carriers(offspring, structure)
+    anchors_f = structure.anchor.astype(np.float64)
+    n_sources = structure.carriers.shape[0]
+    cols = np.arange(len(structure))
+    anchor_sources = np.empty((N, 2, len(structure)), dtype=np.int32)
+    carries = np.empty((N, 2, len(structure)), dtype=bool)
+    for i, pair in enumerate(offspring):
+        for h, mosaic in enumerate(pair):
+            sources = source_at(mosaic, anchors_f)
+            if np.any(sources < 0) or np.any(sources >= n_sources):
+                raise InputError("a haplotype names a source outside the structure's carrier table")
+            anchor_sources[i, h] = sources
+            carries[i, h] = structure.carriers[sources, cols]
     for v in range(len(structure)):
         lo, hi = np.searchsorted(positions, [structure.start[v], structure.end[v]])
         if hi <= lo:
@@ -705,20 +776,17 @@ def copy_alleles(offspring, structure: ContigStructure, positions, panel_alleles
         elif structure.kind[v] == DUPLICATION:
             flips = np.zeros(hi - lo, dtype=np.int8)
             flips[sites[offsets[v]:offsets[v + 1]] - lo] = 1
-            for i, pair in enumerate(offspring):
-                for h, mosaic in enumerate(pair):
-                    if not carries[i, h, v]:
-                        continue
-                    source = int(source_at(mosaic, np.array([float(structure.target[v])]))[0])
-                    row = np.searchsorted(panel_ids, source)
+            for i, h in np.argwhere(carries[:, :, v]).tolist():
+                source = int(anchor_sources[i, h, v])
+                row = int(np.searchsorted(panel_ids, source))
+                if row >= len(panel_ids) or panel_ids[row] != source:
+                    # A source carried only between markers has no panel row: the copy then takes the source the
+                    # homologue carries at the segment's first marker (always a panel row).
+                    source = int(source_at(offspring[i][h], np.array([float(positions[lo])]))[0])
+                    row = int(np.searchsorted(panel_ids, source))
                     if row >= len(panel_ids) or panel_ids[row] != source:
-                        # A source carried only between markers has no panel row: the copy then takes the source the
-                        # homologue carries at the segment's first marker (always a panel row).
-                        source = int(source_at(mosaic, np.array([float(positions[lo])]))[0])
-                        row = np.searchsorted(panel_ids, source)
-                        if row >= len(panel_ids) or panel_ids[row] != source:
-                            raise InputError("a duplication's copy names a source absent from the panel")
-                    copies[i, h, lo:hi] = panel_alleles[row, lo:hi] ^ flips
+                        raise InputError("a duplication's copy names a source absent from the panel")
+                copies[i, h, lo:hi] = panel_alleles[row, lo:hi] ^ flips
     return present, copies
 
 

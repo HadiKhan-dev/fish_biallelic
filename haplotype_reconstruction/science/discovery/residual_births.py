@@ -34,7 +34,7 @@ from hashlib import blake2b
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import bounded_team, kernel
 from haplotype_reconstruction.core.numerics import expansion_sum as _accurate_sum
@@ -49,6 +49,8 @@ if TYPE_CHECKING:
 
     from haplotype_reconstruction.core.ties import TieCounter
 
+    from .fixed_k.workspace import FixedKWorkspace
+
 __all__ = [
     "ResidualInputs",
     "soft_candidates",
@@ -60,24 +62,13 @@ __all__ = [
     "hardening_fallback",
     "hardening_fallbacks",
     "note_band",
-    "exact_hdbscan_labels",
-    "level_hdbscan",
+    "exact_density_labels",
+    "level_density_cluster",
     "level_hierarchy",
-    "level_hdbscan_labels",
+    "level_density_labels",
 ]
 
 # Supported lazy overloads for the declared kernel routes.
-_FLOAT64_1C = types.Array(types.float64, 1, "C", readonly=False)
-_FLOAT64_2C = types.Array(types.float64, 2, "C", readonly=False)
-_INT64_1C = types.Array(types.int64, 1, "C", readonly=False)
-_INT64_1C_RO = types.Array(types.int64, 1, "C", readonly=True)
-_FLOAT64_3C = types.Array(types.float64, 3, "C", readonly=False)
-_FLOAT64_3C_RO = types.Array(types.float64, 3, "C", readonly=True)
-_INT64_2C_RO = types.Array(types.int64, 2, "C", readonly=True)
-_INT8_2C = types.Array(types.int8, 2, "C", readonly=False)
-_BOOLEAN_1C = types.Array(types.boolean, 1, "C", readonly=False)
-_BOOLEAN_2C = types.Array(types.boolean, 2, "C", readonly=False)
-_BOOLEAN_2C_RO = types.Array(types.boolean, 2, "C", readonly=True)
 
 
 def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
@@ -150,7 +141,7 @@ def alt_fraction_families(
     return first, second
 
 
-@kernel(overloads=((_FLOAT64_2C,),), cache=True, nogil=True)
+@kernel(overloads="f64[2]", cache=True, nogil=True)
 def _sample_sum_2d(values):
     result = np.empty(values.shape[1], dtype=np.float64)
     for column in range(values.shape[1]):
@@ -182,24 +173,7 @@ def hardening_fallbacks(
 # Residual kernels use scalar math.log / math.exp, element-wise arithmetic and fixed-order sums. NumPy can
 # select CPU-dependent SIMD ufunc paths with different rounding; scalar evaluation keeps residual candidates
 # independent of those paths. Discovery makes no BLAS calls.
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_1C,
-            types.float64,
-        ),
-        (
-            _FLOAT64_2C,
-            types.float64,
-        ),
-        (
-            _FLOAT64_3C,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]|f64[2]|f64[3], f64", cache=True, nogil=True)
 def scalar_log_floored(values, floor):
     """float64 array of log(max(value, floor)) for a C-contiguous float64 array (C library scalar log)."""
     flat = values.reshape(-1)
@@ -210,81 +184,111 @@ def scalar_log_floored(values, floor):
     return out.reshape(values.shape)
 
 
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_1C,
-            _BOOLEAN_1C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _logistic_where(total, observed):
-    """ALT probability 1 / (1 + exp(-total)) where observed (0.5 elsewhere), evaluated on the stable side of 0 with
-    the C library scalar exp."""
-    out = np.full(total.shape[0], 0.5, dtype=np.float64)
-    for site in range(total.shape[0]):
+@kernel(overloads="f64[1], b[1], f64", cache=True, nogil=True)
+def _logistic_confident_where(total, observed, call_probability):
+    """ALT probability 1 / (1 + exp(-total)) where observed (0.5 elsewhere) and 0/1-swap-symmetric
+    confidence indicator ``1 / (1 + exp(-|total|)) >= call_probability`` (C library scalar exp)."""
+    n_sites = total.shape[0]
+    out = np.full(n_sites, 0.5, dtype=np.float64)
+    confident = 0
+    for site in range(n_sites):
         if observed[site]:
             value = total[site]
             if value >= 0.0:
-                out[site] = 1.0 / (1.0 + math.exp(-value))
+                p_major = 1.0 / (1.0 + math.exp(-value))
+                out[site] = p_major
             else:
+                p_major = 1.0 / (1.0 + math.exp(value))
                 exponential = math.exp(value)
                 out[site] = exponential / (1.0 + exponential)
-    return out
+            if p_major >= call_probability:
+                confident += 1
+    return out, (confident / float(n_sites) if n_sites > 0 else 0.0)
 
 
-def exact_hdbscan_labels(
+@kernel(overloads="f64[2]:?, f64[1]", cache=True, nogil=True)
+def _prim_mst(distance, core):
+    """Exact O(n^2) Prim's MST on mutual reachability max(distance[i, j], core[i], core[j])."""
+    n = distance.shape[0]
+    first = np.empty(n - 1, dtype=np.int64)
+    second = np.empty(n - 1, dtype=np.int64)
+    weight = np.empty(n - 1, dtype=np.float64)
+    in_tree = np.zeros(n, dtype=np.bool_)
+    cur_dist = np.full(n, np.inf, dtype=np.float64)
+    cur_src = np.zeros(n, dtype=np.int64)
+    current = 0
+    in_tree[0] = True
+    for step in range(n - 1):
+        ci = core[current]
+        best_node = -1
+        best_dist = np.inf
+        fallback_node = -1
+        for j in range(n):
+            if in_tree[j]:
+                continue
+            if fallback_node < 0:
+                fallback_node = j
+            d = distance[current, j]
+            if ci > d:
+                d = ci
+            cj = core[j]
+            if cj > d:
+                d = cj
+            if d < cur_dist[j]:
+                cur_dist[j] = d
+                cur_src[j] = current
+            dj = cur_dist[j]
+            if dj < best_dist:
+                best_dist = dj
+                best_node = j
+        if best_node < 0:
+            best_node = fallback_node
+            best_dist = cur_dist[best_node]
+        first[step] = cur_src[best_node]
+        second[step] = best_node
+        weight[step] = best_dist
+        in_tree[best_node] = True
+        current = best_node
+    return first, second, weight
+
+
+def exact_density_labels(
     distance: np.ndarray, min_cluster_size: int, min_samples: int, allow_single_cluster: bool
 ) -> np.ndarray:
-    """int64 HDBSCAN labels (-1 = noise) of a precomputed float64 distance matrix that depend neither on the order of
-    the records nor on the order of equal-weight links: :func:`level_hdbscan`."""
-    return level_hdbscan(distance, min_cluster_size, min_samples, allow_single_cluster)[0]
+    """int64 density-cluster labels (-1 = noise) of a precomputed float64 distance matrix that depend neither on
+    the order of the records nor on the order of equal-weight links: :func:`level_density_cluster`."""
+    return level_density_cluster(distance, min_cluster_size, min_samples, allow_single_cluster)[0]
 
 
-def level_hdbscan(
+def level_density_cluster(
     distance: np.ndarray, min_cluster_size: int, min_samples: int, allow_single_cluster: bool
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, ...]]]:
-    """(labels int64[n], stragglers bool[n], tree_groups) of HDBSCAN* on a precomputed float64 distance matrix.
+    """(labels int64[n], stragglers bool[n], tree_groups) of level-wise HDBSCAN* on a precomputed float64 distance matrix.
 
     Mutual reachability uses the distance to the min_samples-th nearest record and a minimum spanning tree
-    (precomputed metric, alpha 1). The hierarchy merges all links of one weight simultaneously, as in HDBSCAN*
-    (Campello, Moulavi and Sander 2013; Campello et al. 2015). Thus each level is the connected components of
-    links up to that weight, independent of binary merge order (:func:`level_hdbscan_labels`). Stragglers are
-    points whose grouping a binary merge order would decide; :func:`_cluster` offers them as alternative
-    groups.
+    (precomputed metric, alpha 1) computed directly by exact Prim's algorithm (:func:`_prim_mst`). The hierarchy
+    merges all links of one weight simultaneously, as in HDBSCAN* (Campello, Moulavi and Sander 2013; Campello
+    et al. 2015). Thus each level is the connected components of links up to that weight, independent of binary
+    merge order (:func:`level_density_labels`). Stragglers are points whose grouping a binary merge order would
+    decide; :func:`_cluster` offers them as alternative groups.
     """
-    from hdbscan._hdbscan_linkage import mst_linkage_core
-
+    mcs = int(min_cluster_size)
+    if mcs < 2:
+        raise ValueError(f"min_cluster_size must be at least 2; got {min_cluster_size}")
     distance = np.ascontiguousarray(distance, dtype=np.float64)
     n = distance.shape[0]
     if n < 2:
         return np.full(n, -1, dtype=np.int64), np.zeros(n, dtype=np.bool_), []
     neighbours = max(1, min(n - 1, int(min_samples)))
     if neighbours == 1:
-        # Symmetric nonnegative distances, zero diagonal: each endpoint's nearest
-        # other distance is <= their mutual distance. Mutual reachability therefore
-        # leaves every off-diagonal entry unchanged. Prim never reads the diagonal
-        # or writes its input (hdbscan._hdbscan_linkage.mst_linkage_core).
-        reachability = distance
+        # Symmetric nonnegative distances, zero diagonal: each endpoint's nearest other distance is <= their
+        # mutual distance, so mutual reachability leaves every off-diagonal entry unchanged.
+        core = np.full(n, -np.inf, dtype=np.float64)
     else:
-        # Copy just the core vector so the partition's dense backing array dies
-        # before allocating reachability. These are the same alpha=1 operations
-        # as HDBSCAN, with memory bounded independently of its implementation.
-        core = np.partition(distance, neighbours, axis=0)[neighbours].copy()
-        reachability = np.array(distance, copy=True)
-        np.maximum(reachability, core, out=reachability)
-        np.maximum(reachability, core[:, None], out=reachability)
-    tree = mst_linkage_core(reachability)
-    return level_hdbscan_labels(
-        n,
-        tree[:, 0].astype(np.int64),
-        tree[:, 1].astype(np.int64),
-        np.asarray(tree[:, 2], dtype=np.float64),
-        int(min_cluster_size),
-        bool(allow_single_cluster),
-    )
+        # Copy just the core vector so the partition's dense backing array dies before Prim's MST.
+        core = np.ascontiguousarray(np.partition(distance, neighbours, axis=0)[neighbours], dtype=np.float64)
+    first, second, weight = _prim_mst(distance, core)
+    return level_density_labels(n, first, second, weight, mcs, bool(allow_single_cluster))
 
 
 def level_hierarchy(
@@ -343,7 +347,7 @@ def level_hierarchy(
     return children, level, members
 
 
-def level_hdbscan_labels(
+def level_density_labels(
     n: int,
     first: np.ndarray,
     second: np.ndarray,
@@ -351,23 +355,25 @@ def level_hdbscan_labels(
     min_cluster_size: int,
     allow_single_cluster: bool,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, ...]]]:
-    """HDBSCAN labels on the non-binary hierarchy of a spanning tree (:func:`level_hierarchy`).
+    """HDBSCAN* labels on the non-binary hierarchy of a spanning tree (:func:`level_hierarchy`).
 
     Condensed tree, top down: a cluster that splits at lambda = 1/weight (inf at weight 0) into components makes
     those with at least min_cluster_size points child clusters (born at lambda) when at least two qualify; otherwise
     it persists as its qualifying component, if any, and the points of the other components fall out at lambda. With
-    two components this is the hdbscan package's binary rule. Stability of a cluster: sum over its rows of
+    two components this is the standard binary HDBSCAN* rule. Stability of a cluster: sum over its rows of
     (lambda - lambda_birth) x size (points and child clusters; the root is born at 0), summed exactly (math.fsum), so
-    no order enters. Excess of mass bottom up as in the package: a cluster whose children's (updated) stabilities sum
-    to more than its own is replaced by them; otherwise its descendants are dropped; the root takes part only with
+    no order enters. Excess of mass bottom up: a cluster whose children's (updated) stabilities sum to more than its
+    own is replaced by them; otherwise its descendants are dropped; the root takes part only with
     allow_single_cluster, and then labels only its points that fall out at its largest lambda. A point takes the
     selected cluster nearest above where it falls out (-1 if none). Clusters are numbered by their smallest member.
     Returns (labels int64[n], stragglers bool[n], tree_groups): tree_groups are the member sets (sorted tuples, at
     least two points) of every cluster of the condensed tree, selected or not; stragglers are the points of the small
-    components of a node where
-    at least three components merge at one weight, at least one of them big and at least two small, i.e. the points
-    whose grouping a binary merge order would decide (pair-ups of tied small components).
+    components of a node where at least three components merge at one weight, at least one of them big and at least
+    two small, i.e. the points whose grouping a binary merge order would decide (pair-ups of tied small components).
     """
+    mcs = int(min_cluster_size)
+    if mcs < 2:
+        raise ValueError(f"min_cluster_size must be at least 2; got {min_cluster_size}")
     children, level, members = level_hierarchy(n, first, second, weight)
     stragglers = np.zeros(n, dtype=np.bool_)
     if not children:
@@ -391,8 +397,8 @@ def level_hdbscan_labels(
         value = level[node - n]
         lam = math.inf if value <= 0.0 else 1.0 / value
         components = children[node - n]
-        big = [c for c in components if size(c) >= min_cluster_size]
-        small = [c for c in components if size(c) < min_cluster_size]
+        big = [c for c in components if c >= n and size(c) >= mcs]
+        small = [c for c in components if c < n or size(c) < mcs]
         if len(big) >= 2:
             for component in big:
                 child = len(birth)
@@ -478,9 +484,9 @@ _MAX_CLUSTER_CACHE_ENTRIES = 256
 
 
 class ResidualInputs:
-    """Evidence-only inputs of one block: likelihood (unobserved cells exactly 1/3), its floored
-    logarithm, the observation mask, and an exact cache of residual clusterings (identical
-    distance matrices recur across proposals of one block search)."""
+    """Evidence-only inputs of one block: likelihood (unobserved cells exactly 1/3), optional shared
+    ``FixedKWorkspace`` (for fast chunk-table diplotype responsibilities without duplicating the
+    3-D log-likelihood array), the observation mask, and exact caches of residual clusterings."""
 
     def __init__(
         self,
@@ -490,30 +496,29 @@ class ResidualInputs:
         reverse: bool = False,
         keep: tuple[str, ...] = (),
         diagnostics: BlockDiagnostics | None = None,
+        workspace: FixedKWorkspace | None = None,
     ) -> None:
         self.reverse = reverse
         self.keep = tuple(keep)
         self.diagnostics = diagnostics
+        self.workspace = workspace
         self.likelihood = np.ascontiguousarray(likelihood, dtype=np.float64)
-        self.log_likelihood = scalar_log_floored(self.likelihood, np.finfo(np.float64).tiny)
+        self._log_likelihood: np.ndarray | None = None
         self.observed = np.ascontiguousarray(observed, dtype=np.bool_)
         self.cluster_cache: OrderedDict[Any, Any] = OrderedDict()
         self.landmark_cache: dict = {}
 
+    @property
+    def log_likelihood(self) -> np.ndarray:
+        if self._log_likelihood is None:
+            if self.workspace is not None:
+                self._log_likelihood = self.workspace.log_probs
+            else:
+                self._log_likelihood = scalar_log_floored(self.likelihood, np.finfo(np.float64).tiny)
+        return self._log_likelihood
 
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_3C_RO,
-            _INT64_2C_RO,
-            _INT64_1C_RO,
-            _INT64_1C_RO,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+
+@kernel(overloads="f64[3]:ro, i64[2]:ro, i64[1]:ro, i64[1]:ro", cache=True, parallel=True, nogil=True)
 def _diplotype_responsibility_kernel(log_likelihood, haplotypes, pair_i, pair_j):
     """Fused C-contiguous sample-parallel diplotype responsibility without 3D temporaries."""
     n_samples = log_likelihood.shape[0]
@@ -542,17 +547,108 @@ def _diplotype_responsibility_kernel(log_likelihood, haplotypes, pair_i, pair_j)
     return responsibility
 
 
-def _diplotype_responsibility(log_likelihood, haplotypes, pair_i, pair_j):
+@kernel(
+    overloads="f64[2]:ro, f64[2], f64[2], i32[2], i32[2], i64[1]:ro, i64[1]:ro, i64",
+    cache=True, parallel=True, nogil=True,
+)
+def _diplotype_responsibility_tiled(c0b, d_tab, w_tab, row_slots_t, pair_slots_t, pair_i, pair_j, k):
+    """Sample-tiled (TILE=32) diplotype responsibility contracting via shared PatternTables."""
+    n_samples = c0b.shape[0]
+    n_bins = c0b.shape[1]
+    n_chunks = row_slots_t.shape[0]
+    n_pairs = pair_i.shape[0]
+    resp = np.empty((n_samples, n_pairs), dtype=np.float64)
+    tile_size = 32
+    n_tiles = (n_samples + tile_size - 1) // tile_size
+
+    for tile in prange(n_tiles):
+        s0 = tile * tile_size
+        s_len = tile_size if s0 + tile_size <= n_samples else n_samples - s0
+        f_d1 = np.empty((k, tile_size), dtype=np.float64)
+        acc_p = np.empty((n_pairs, tile_size), dtype=np.float64)
+        base = np.empty(tile_size, dtype=np.float64)
+        for u in range(s_len):
+            b_acc = 0.0
+            s = s0 + u
+            for b in range(n_bins):
+                b_acc += c0b[s, b]
+            base[u] = b_acc
+        for r in range(k):
+            for u in range(s_len):
+                f_d1[r, u] = 0.0
+        for c in range(n_chunks):
+            r_sl = row_slots_t[c]
+            for r in range(k):
+                sl = r_sl[r]
+                if sl != 0:
+                    d_row = d_tab[sl]
+                    for u in range(s_len):
+                        f_d1[r, u] += d_row[s0 + u]
+        for p in range(n_pairs):
+            fi = pair_i[p]
+            fj = pair_j[p]
+            for u in range(s_len):
+                acc_p[p, u] = base[u] + f_d1[fi, u] + f_d1[fj, u]
+        for c in range(n_chunks):
+            p_sl = pair_slots_t[c]
+            for p in range(n_pairs):
+                sl = p_sl[p]
+                if sl != 0:
+                    w_row = w_tab[sl]
+                    for u in range(s_len):
+                        acc_p[p, u] += w_row[s0 + u]
+        for u in range(s_len):
+            s = s0 + u
+            row_max = -np.inf
+            for p in range(n_pairs):
+                v = acc_p[p, u]
+                if v > row_max:
+                    row_max = v
+            total = 0.0
+            for p in range(n_pairs):
+                v = math.exp(acc_p[p, u] - row_max)
+                resp[s, p] = v
+                total += v
+            inv_total = 1.0 / total
+            for p in range(n_pairs):
+                resp[s, p] *= inv_total
+    return resp
+
+
+def _diplotype_responsibility(log_likelihood, haplotypes, pair_i, pair_j, workspace: FixedKWorkspace | None = None):
     """float64[N, pairs] posterior of each sample over the unordered row pairs (uniform prior)."""
-    n_samples = log_likelihood.shape[0]
+    n_samples = workspace.samples if workspace is not None else log_likelihood.shape[0]
     n_pairs = len(pair_i)
     if n_pairs == 1:
         return np.ones((n_samples, 1), dtype=np.float64)
     if n_samples == 0:
         return np.empty((0, n_pairs), dtype=np.float64)
+    if workspace is not None and not workspace.all_unit and workspace.n_chunks > 0:
+        from .fixed_k.assign import chunk_patterns
+
+        h = _ro_view(haplotypes, np.int64)
+        pi_ro = _ro_view(pair_i, np.int64)
+        pj_ro = _ro_view(pair_j, np.int64)
+        row_pat, pair_pat = chunk_patterns(h, pi_ro, pj_ro, workspace.chunk_starts, workspace.chunk_stops)
+        tables = workspace.patterns
+        row_slots_t = np.ascontiguousarray(tables.slots(row_pat).T, dtype=np.int32)
+        pair_slots_t = np.ascontiguousarray(tables.slots(pair_pat).T, dtype=np.int32)
+        n_tiles = (n_samples + 31) // 32
+        with bounded_team(n_tiles):
+            return _diplotype_responsibility_tiled(
+                workspace.c0b,
+                tables.diff1_table,
+                tables.w_table,
+                row_slots_t,
+                pair_slots_t,
+                pi_ro,
+                pj_ro,
+                int(haplotypes.shape[0]),
+            )
+    ll = workspace.log_probs if workspace is not None else log_likelihood
     with bounded_team(n_samples):
         return _diplotype_responsibility_kernel(
-            _ro_view(log_likelihood, np.float64),
+            _ro_view(ll, np.float64),
             _ro_view(haplotypes, np.int64),
             _ro_view(pair_i, np.int64),
             _ro_view(pair_j, np.int64),
@@ -560,25 +656,11 @@ def _diplotype_responsibility(log_likelihood, haplotypes, pair_i, pair_j):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            _FLOAT64_2C,
-            _INT64_1C,
-            _INT64_1C,
-            types.int64,
-            types.Array(types.float64, 3, "C", readonly=ro),
-            types.Array(types.boolean, 2, "C", readonly=ro),
-            types.Array(types.int64, 2, "C", readonly=ro),
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.boolean,
-        )
-        for ro in (False, True)
+    overloads=(
+        "f64[2], i64[1], i64[1], i64, f64[3], b[2], i64[2], f64*4",
+        "f64[2], i64[1], i64[1], i64, f64[3]:ro, b[2]:ro, i64[2]:ro, f64*4",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _residual_records(
     responsibility,
@@ -592,24 +674,20 @@ def _residual_records(
     minimum_responsibility,
     partner_band,
     mass_band,
-    reverse,
 ):
     """Residual strands of every (sample, subtracted row) with enough expected copies.
 
-    Returns sample, subtracted row, reporting-only partner label, weight min(1, expected copies), residual ALT
-    probabilities (0.5 where unobserved), hard calls (-1 uncalled), the compatible mask (observed sites with
-    positive residual mass), residual log odds log(r1) - log(r0) within [_LOG_ODDS_MIN, _LOG_ODDS_MAX] (zero
-    elsewhere), and the full dominant-partner membership mask. A record needs weight + mass_band >=
-    minimum_responsibility. Every partner within partner_band * max(1, global maximum mass) receives the same
-    record. The reverse argument cannot change this class; its lower member is a reporting label, never a
-    routing decision.
+    Returns sample, subtracted row, weight min(1, expected copies), residual ALT probabilities (0.5 where unobserved),
+    hard calls (-1 uncalled), the compatible mask (observed sites with positive residual mass), residual log odds
+    log(r1) - log(r0) within [_LOG_ODDS_MIN, _LOG_ODDS_MAX] (zero elsewhere), and the full dominant-partner membership
+    mask. A record needs weight + mass_band >= minimum_responsibility. Every partner within
+    partner_band * max(1, global maximum mass) receives the same record (A12-19: retired unused reverse & partners).
     """
     n_samples, n_states = responsibility.shape
     n_sites = haplotypes.shape[1]
     maximum_records = n_samples * n_rows
     sample_indices = np.empty(maximum_records, dtype=np.int64)
     subtracted = np.empty(maximum_records, dtype=np.int64)
-    partners = np.empty(maximum_records, dtype=np.int64)
     partner_membership = np.zeros((maximum_records, n_rows), dtype=np.uint8)
     weights = np.empty(maximum_records, dtype=np.float64)
     copy_mass = np.zeros(n_rows, dtype=np.float64)
@@ -637,15 +715,11 @@ def _residual_records(
                 continue
             best = np.max(partner_mass[row])
             band = partner_band * max(1.0, best)
-            partner = -1
             for other in range(n_rows):
                 if best - partner_mass[row, other] <= band:
                     partner_membership[count, other] = 1
-                    if partner < 0:
-                        partner = other
             sample_indices[count] = sample
             subtracted[count] = row
-            partners[count] = partner
             weights[count] = weight
             count += 1
     soft_alt = np.full((count, n_sites), 0.5, dtype=np.float64)
@@ -675,14 +749,14 @@ def _residual_records(
                     elif odds < _LOG_ODDS_MIN:
                         odds = _LOG_ODDS_MIN
                 log_odds[record, site] = odds
-                if value >= call_probability:
+                threshold = call_probability * denominator
+                if residual_one >= threshold and residual_one > residual_zero:
                     hard_calls[record, site] = 1
-                if value <= 1.0 - call_probability:
+                elif residual_zero >= threshold and residual_zero > residual_one:
                     hard_calls[record, site] = 0
     return (
         sample_indices[:count],
         subtracted[:count],
-        partners[:count],
         weights[:count],
         soft_alt,
         hard_calls,
@@ -692,7 +766,7 @@ def _residual_records(
     )
 
 
-@kernel(overloads=((types.uint64,),), cache=True, inline="always", nogil=True)
+@kernel(overloads="u64", cache=True, inline="always", nogil=True)
 def _popcount(value):
     """64-bit population count (SWAR reduction)."""
     value = value - ((value >> np.uint64(1)) & np.uint64(0x5555555555555555))
@@ -701,16 +775,7 @@ def _popcount(value):
     return int((value * np.uint64(0x0101010101010101)) >> np.uint64(56))
 
 
-@kernel(
-    overloads=(
-        (
-            _INT8_2C,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i8[2], i64", cache=True, nogil=True)
 def _hamming_distances(hard_calls, minimum_joint):
     """Missing-aware Hamming distance of every record pair: mismatches over jointly called
     sites, 1 when fewer than ``minimum_joint`` sites are called in both (bit-packed)."""
@@ -743,17 +808,7 @@ def _hamming_distances(hard_calls, minimum_joint):
     return distance
 
 
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_2C,
-            _INT64_1C,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], i64[1], f64", cache=True, nogil=True)
 def _diameter_within(distance, members, bound):
     """The dense submatrix maximum test, without allocating that submatrix."""
     for i in range(len(members)):
@@ -794,7 +849,7 @@ def _cluster(
         if lifted is not None:
             groups = tuple(lift_groups(groups, lifted[0]))
         return groups, False
-    labels, stragglers, tree_groups = level_hdbscan(distance, 2, 1, True)
+    labels, stragglers, tree_groups = level_density_cluster(distance, 2, 1, True)
     # Every cluster of the condensed tree (all density levels, selected or not) within the bound is a group: the
     # excess of mass picks one level per branch, a binary merge order can shift that pick, and the block score can
     # decide instead.
@@ -912,19 +967,7 @@ def _cluster_cached(
     return result[:2]
 
 
-@kernel(
-    overloads=(
-        (
-            _INT64_1C,
-            _INT64_1C,
-            _FLOAT64_1C,
-            _BOOLEAN_2C,
-            _FLOAT64_2C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[1], i64[1], f64[1], b[2], f64[2]", cache=True, nogil=True)
 def _pooled_log_odds(members, sample_indices, weights, compatible, log_odds):
     """Per site, the sum over samples of min(1, w_s) x (the sample's responsibility-weighted
     mean log odds over its records), with the number of contributing samples. ``members`` are
@@ -976,17 +1019,7 @@ def _pooled_log_odds(members, sample_indices, weights, compatible, log_odds):
     return total, contributing
 
 
-@kernel(
-    overloads=(
-        (
-            _INT64_1C,
-            _INT64_1C,
-            _FLOAT64_1C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[1], i64[1], f64[1]", cache=True, nogil=True)
 def _sample_support(ordered, sample_indices, weights):
     """(distinct samples, each sample's capped support min(1, running sum of its records' weights) in member
     order). ``ordered`` is sorted by sample, so each sample is one run (the per-record loop of
@@ -1009,95 +1042,51 @@ def _consensus(members, sample_indices, weights, compatible, log_odds, call_prob
         np.ascontiguousarray(members, dtype=np.int64), sample_indices, weights, compatible, log_odds
     )
     observed = contributing > 0
-    posterior = _logistic_where(total, observed)
-    confident = observed & ((posterior >= call_probability) | (posterior <= 1.0 - call_probability))
-    return np.ascontiguousarray(posterior), float(np.mean(confident))
+    posterior, known_fraction = _logistic_confident_where(total, observed, float(call_probability))
+    return np.ascontiguousarray(posterior), float(known_fraction)
 
 
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_1C,
-            _FLOAT64_2C,
-            types.int64,
-            types.int64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _closest(candidate, existing, minimum_joint, n_sites, known_probability):
-    """Nearest existing row by missing-aware Hamming distance over sites called in both
-    (rounded ALT probabilities beyond ``known_probability``); ties within 1e-12 prefer the
-    larger joint-called fraction (a stated preference: more shared evidence). Returns (found, distance, joint
-    fraction, coverage, coverage), the coverage being the smaller of the candidate's and the row's call coverage,
-    maximised over the rows tied at the nearest (distance, joint fraction): no row order decides."""
-    lower = 1.0 - known_probability + RESIDUAL_GEOMETRY_SLACK
-    upper = known_probability - RESIDUAL_GEOMETRY_SLACK
-    candidate_known = np.zeros(n_sites, dtype=np.bool_)
-    candidate_calls = np.empty(n_sites, dtype=np.float64)
-    n_candidate_known = 0
-    for site in range(n_sites):
-        value = candidate[site]
-        known = value <= lower or value >= upper
-        candidate_known[site] = known
-        if known:
-            candidate_calls[site] = np.rint(value)
-            n_candidate_known += 1
-    found = False
-    closest_distance = 0.0
-    closest_joint = 0.0
-    closest_candidate_coverage = 0.0
-    for other in range(existing.shape[0]):
-        n_other_known = 0
+@kernel(overloads="b[1], i8[1], i64, b[2], i8[2], i64[1], i64, f64, f64", cache=True, nogil=True)
+def _has_near_duplicate_precomp(
+    cand_known,
+    cand_calls,
+    n_cand_known,
+    exist_known,
+    exist_calls,
+    exist_n_known,
+    minimum_joint,
+    max_distance,
+    min_coverage,
+):
+    """Precomputed-mask near-duplicate check with O(1) overlap upper-bound pruning."""
+    dist_bound = max_distance + RESIDUAL_GEOMETRY_SLACK
+    n_exist, n_sites = exist_known.shape
+    denom_cand = n_cand_known if n_cand_known > 1 else 1
+    for other in range(n_exist):
+        n_other = exist_n_known[other]
+        upper_j = n_cand_known if n_cand_known < n_other else n_other
+        if upper_j < minimum_joint:
+            continue
+        denom_other = n_other if n_other > 1 else 1
+        if upper_j / denom_cand < min_coverage or upper_j / denom_other < min_coverage:
+            continue
         n_joint = 0
         n_mismatch = 0
         for site in range(n_sites):
-            other_value = existing[other, site]
-            if not (other_value <= lower or other_value >= upper):
-                continue
-            n_other_known += 1
-            if candidate_known[site]:
+            if cand_known[site] and exist_known[other, site]:
                 n_joint += 1
-                if candidate_calls[site] != np.rint(other_value):
+                if cand_calls[site] != exist_calls[other, site]:
                     n_mismatch += 1
         if n_joint < minimum_joint:
             continue
-        distance = n_mismatch / n_joint
-        joint_fraction = n_joint / n_sites
-        coverage = min(n_joint / max(1, n_candidate_known), n_joint / max(1, n_other_known))
-        if (
-            not found
-            or distance < closest_distance - RESIDUAL_GEOMETRY_SLACK
-            or (abs(distance - closest_distance) <= RESIDUAL_GEOMETRY_SLACK and joint_fraction > closest_joint)
-        ):
-            found = True
-            closest_distance = distance
-            closest_joint = joint_fraction
-            closest_candidate_coverage = coverage
-        elif abs(distance - closest_distance) <= RESIDUAL_GEOMETRY_SLACK and joint_fraction == closest_joint:
-            closest_candidate_coverage = max(closest_candidate_coverage, coverage)
-    return (found, closest_distance, closest_joint, closest_candidate_coverage, closest_candidate_coverage)
+        if (n_mismatch / n_joint) <= dist_bound:
+            cov = min(n_joint / denom_cand, n_joint / denom_other)
+            if cov >= min_coverage:
+                return True
+    return False
 
 
-@kernel(
-    overloads=tuple(
-        (
-            types.Array(types.float64, 1, "C", readonly=c_ro),
-            types.Array(types.float64, 2, "C", readonly=e_ro),
-            types.int64,
-            types.int64,
-            types.float64,
-            types.float64,
-            types.float64,
-        )
-        for c_ro in (False, True)
-        for e_ro in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]:?, f64[2]:?, i64, i64, f64*3", cache=True, nogil=True)
 def _has_near_duplicate(
     candidate,
     existing,
@@ -1271,8 +1260,14 @@ def soft_candidates(
     pair_i, pair_j = np.triu_indices(k)
     pair_i = np.ascontiguousarray(pair_i, dtype=np.int64)
     pair_j = np.ascontiguousarray(pair_j, dtype=np.int64)
-    responsibility = _diplotype_responsibility(inputs.log_likelihood, rows, pair_i, pair_j)
-    (sample_indices, subtracted, partners, weights, soft_alt, hard_calls, compatible, log_odds, partner_membership) = (
+    responsibility = _diplotype_responsibility(
+        inputs.log_likelihood if inputs.workspace is None else None,
+        rows,
+        pair_i,
+        pair_j,
+        workspace=inputs.workspace,
+    )
+    (sample_indices, subtracted, weights, soft_alt, hard_calls, compatible, log_odds, partner_membership) = (
         _residual_records(
             responsibility,
             pair_i,
@@ -1285,7 +1280,6 @@ def soft_candidates(
             float(config.min_soft_responsibility),
             float(PARTNER_BAND),
             float(MASS_BAND),
-            False,
         )
     )
     n_records = len(sample_indices)
@@ -1359,8 +1353,16 @@ def soft_candidates(
     # or a MORE supported candidate class; equally supported near-duplicates all remain, and exact duplicates
     # are one candidate. A straddling class fits through 2*limit; larger classes are omitted whole. Lower
     # support classes are counted as ranked truncation, separately from tie-class omissions.
-    panel_rows = [np.asarray(row, dtype=np.float64) for row in rows]
+    known_prob = float(config.candidate_call_probability)
+    lower_bound = 1.0 - known_prob + RESIDUAL_GEOMETRY_SLACK
+    upper_bound = known_prob - RESIDUAL_GEOMETRY_SLACK
+    panel_known = np.ones((k, n_sites), dtype=np.bool_)
+    panel_calls = np.ascontiguousarray(rows, dtype=np.int8)
+    panel_n_known = np.full(k, n_sites, dtype=np.int64)
     emitted: list[np.ndarray] = []
+    emitted_known: list[np.ndarray] = []
+    emitted_calls: list[np.ndarray] = []
+    emitted_n_known: list[int] = []
     emitted_bytes: set[bytes] = set()
     minimum_dedup_joint = max(1, int(math.ceil(config.min_dedup_joint_known_fraction * n_sites)))
     overflow = False
@@ -1373,8 +1375,19 @@ def soft_candidates(
             stop += 1
         if support < config.min_unique_sample_support:
             break
-        reference = np.ascontiguousarray(np.stack(panel_rows + emitted))
-        accepted, accepted_bytes = [], set()
+        if emitted:
+            ref_known = np.ascontiguousarray(np.vstack([panel_known, np.stack(emitted_known)]), dtype=np.bool_)
+            ref_calls = np.ascontiguousarray(np.vstack([panel_calls, np.stack(emitted_calls)]), dtype=np.int8)
+            ref_n_known = np.concatenate([panel_n_known, np.asarray(emitted_n_known, dtype=np.int64)])
+        else:
+            ref_known = panel_known
+            ref_calls = panel_calls
+            ref_n_known = panel_n_known
+        accepted: list[np.ndarray] = []
+        accepted_known: list[np.ndarray] = []
+        accepted_calls: list[np.ndarray] = []
+        accepted_n_known: list[int] = []
+        accepted_bytes: set[bytes] = set()
         for (_digest, _unique_support, effective_support, candidate, known_fraction), _ in prepared[index:stop]:
             if effective_support + MASS_BAND < config.min_effective_sample_support:
                 continue
@@ -1383,17 +1396,25 @@ def soft_candidates(
             exact = np.ascontiguousarray(candidate).tobytes()
             if exact in emitted_bytes or exact in accepted_bytes:
                 continue
-            if _has_near_duplicate(
-                candidate,
-                reference,
+            cand_known = np.ascontiguousarray((candidate <= lower_bound) | (candidate >= upper_bound), dtype=np.bool_)
+            cand_calls = np.ascontiguousarray(candidate >= 0.5, dtype=np.int8)
+            n_cand_known = int(np.count_nonzero(cand_known))
+            if _has_near_duplicate_precomp(
+                cand_known,
+                cand_calls,
+                n_cand_known,
+                ref_known,
+                ref_calls,
+                ref_n_known,
                 minimum_dedup_joint,
-                n_sites,
-                float(config.candidate_call_probability),
                 float(config.dedup_hamming_fraction),
                 float(config.min_dedup_bidirectional_coverage),
             ):
                 continue
             accepted.append(candidate)
+            accepted_known.append(cand_known)
+            accepted_calls.append(cand_calls)
+            accepted_n_known.append(n_cand_known)
             accepted_bytes.add(exact)
         if limit is not None and (stopped or (len(emitted) > 0 and len(emitted) >= int(limit))):
             if accepted and omissions is not None:
@@ -1412,12 +1433,23 @@ def soft_candidates(
         if limit is not None and len(emitted) + len(accepted) > 2 * int(limit):
             overflow = True
             stopped = True
-            if omissions is not None:
+            if not emitted and int(limit) > 0:
+                cap = 2 * int(limit)
+                admitted = accepted[:cap]
+                emitted.extend(admitted)
+                emitted_known.extend(accepted_known[:cap])
+                emitted_calls.extend(accepted_calls[:cap])
+                emitted_n_known.extend(accepted_n_known[:cap])
+                emitted_bytes.update(np.ascontiguousarray(cand).tobytes() for cand in admitted)
+                dropped = len(accepted) - len(admitted)
+            else:
+                dropped = len(accepted)
+            if omissions is not None and dropped > 0:
                 omissions.append(
                     dict(
                         cause="soft_residual_proposal_tie_class_at_budget",
                         kind="tie_class_at_budget",
-                        count=len(accepted),
+                        count=dropped,
                         scope=f"residual support={support} class",
                         count_kind="exact",
                     )
@@ -1425,6 +1457,9 @@ def soft_candidates(
             index = stop
             continue
         emitted.extend(accepted)
+        emitted_known.extend(accepted_known)
+        emitted_calls.extend(accepted_calls)
+        emitted_n_known.extend(accepted_n_known)
         emitted_bytes |= accepted_bytes
         index = stop
     if counter is not None and limit is not None:

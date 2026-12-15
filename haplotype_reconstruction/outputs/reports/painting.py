@@ -27,8 +27,9 @@ here is filtered, reweighted or fed back.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ...results.reader import Results
@@ -45,11 +46,6 @@ TABLES = ("founder_support", "founder_support_windows", "assembly_search", "samp
 
 
 # ------------------------------------------------------------------------------------- assembly searches
-def feedback_searches(results, contig: str):
-    """Read the typed local-selection context join summaries for this contig."""
-    return results.painting_report(contig).feedback_searches
-
-
 def _count_calls(searches, first: int, last: int):
     """(count cycles, undecided cycles, band-straddling count decisions) of the join searches overlapping
     [first, last]; (None, None, None) when no join search covers the span. Each search counts once,
@@ -187,36 +183,80 @@ def founder_support_tables(painting, sites, observed, searches, *, window_sites=
         if np.any(index >= len(sites)) or not np.array_equal(sites[index], positions):
             raise InvariantError("founder support and observation axes do not match")
         calls = np.asarray(panel.released)
+        k_founders, n_sites = calls.shape
         # One count per sample/site, even if both homologues have this label (or this candidate row).
         support = np.zeros(calls.shape, dtype=np.int32)
         pooled = np.zeros(calls.shape, dtype=np.int32)
-        carriers = np.zeros((len(calls), samples), dtype=bool)
+        carriers = np.zeros((k_founders, samples), dtype=bool)
         candidates = np.zeros_like(carriers)
-        for sample in range(samples):
-            for chunk in component.chunks(sample):
-                lo, hi = np.searchsorted(positions, [chunk.start, chunk.end])
-                depth = observed[sample, index[lo:hi]]
-                named = {rows[0] for rows in chunk.members if len(rows) == 1}
-                pooled_rows = {row for rows in chunk.members if len(rows) >= 2 for row in rows}
-                for rows, counts, flags in ((named, support, carriers), (pooled_rows, pooled, candidates)):
-                    for founder in rows:
-                        usable = depth & (calls[founder, lo:hi] >= 0)
-                        counts[founder, lo:hi] += usable
-                        flags[founder, sample] |= np.any(usable)
-        for founder in range(len(calls)):
-            called = calls[founder] >= 0
-            base = dict(
-                Component=component_index,
-                Founder=str(founder),
-                FirstVariant1Based=int(positions[0]),
-                LastVariant1Based=int(positions[-1]),
-                BreakBefore=panel.break_before is not None,
-                BreakAfter=panel.break_after is not None,
-            )
+        called_mask = calls >= 0
+        if hasattr(component, "bins") and hasattr(component, "member_ids") and hasattr(component, "member_sets"):
+            n_bins = component.bins.n_bins
+            if n_bins > 0 and n_sites > 0 and k_founders > 0:
+                obs_sub = observed[:, index]
+                bins = np.searchsorted(component.bins.edges, positions, side="right") - 1
+                in_bins = (bins >= 0) & (bins < n_bins)
+                valid_bins = bins[in_bins]
+                n_sets = len(component.member_sets)
+                named_lut = np.zeros((n_sets, k_founders), dtype=bool)
+                pooled_lut = np.zeros((n_sets, k_founders), dtype=bool)
+                for mid, rows in enumerate(component.member_sets):
+                    if len(rows) == 1:
+                        named_lut[mid, rows[0]] = True
+                    elif len(rows) >= 2:
+                        for r in rows:
+                            pooled_lut[mid, r] = True
+                for sample in range(samples):
+                    if not component.eligible[sample]:
+                        continue
+                    m0 = component.member_ids[sample, 0]
+                    m1 = component.member_ids[sample, 1]
+                    s_named = named_lut[m0] | named_lut[m1]
+                    s_pooled = pooled_lut[m0] | pooled_lut[m1]
+                    depth = obs_sub[sample, in_bins]
+                    for founder in range(k_founders):
+                        if np.any(s_named[:, founder]):
+                            usable = depth & called_mask[founder, in_bins] & s_named[valid_bins, founder]
+                            support[founder, in_bins] += usable
+                            if np.any(usable):
+                                carriers[founder, sample] = True
+                        if np.any(s_pooled[:, founder]):
+                            usable = depth & called_mask[founder, in_bins] & s_pooled[valid_bins, founder]
+                            pooled[founder, in_bins] += usable
+                            if np.any(usable):
+                                candidates[founder, sample] = True
+        else:
+            for sample in range(samples):
+                for chunk in component.chunks(sample):
+                    lo, hi = np.searchsorted(positions, [chunk.start, chunk.end])
+                    depth = observed[sample, index[lo:hi]]
+                    named = {rows[0] for rows in chunk.members if len(rows) == 1}
+                    pooled_rows = {row for rows in chunk.members if len(rows) >= 2 for row in rows}
+                    for rows, counts, flags in ((named, support, carriers), (pooled_rows, pooled, candidates)):
+                        for founder in rows:
+                            usable = depth & called_mask[founder, lo:hi]
+                            counts[founder, lo:hi] += usable
+                            flags[founder, sample] |= np.any(usable)
+
+        starts = np.arange(0, n_sites, window_sites)
+        stops = np.minimum(n_sites, starts + window_sites)
+        first_pos = int(positions[0])
+        last_pos = int(positions[-1])
+        w_first = positions[starts].tolist() if len(starts) else []
+        w_last = positions[stops - 1].tolist() if len(starts) else []
+        w_len = (stops - starts).tolist() if len(starts) else []
+        for founder in range(k_founders):
+            called = called_mask[founder]
+            f_str = str(founder)
             summaries.append(
                 dict(
-                    **base,
-                    MarkerCount=len(positions),
+                    Component=component_index,
+                    Founder=f_str,
+                    FirstVariant1Based=first_pos,
+                    LastVariant1Based=last_pos,
+                    BreakBefore=panel.break_before is not None,
+                    BreakAfter=panel.break_after is not None,
+                    MarkerCount=n_sites,
                     **_support_statistics(
                         called,
                         support[founder],
@@ -227,18 +267,35 @@ def founder_support_tables(painting, sites, observed, searches, *, window_sites=
                     SupportBasis=SUPPORT_BASIS,
                 )
             )
-            for start in range(0, len(positions), window_sites):
-                stop = min(len(positions), start + window_sites)
+            if not len(starts):
+                continue
+            sup_f = support[founder]
+            pool_f = pooled[founder]
+            c_ps = np.r_[0, np.cumsum(called, dtype=np.int64)]
+            n_ps = np.r_[0, np.cumsum(np.where(called, sup_f, 0), dtype=np.int64)]
+            p_ps = np.r_[0, np.cumsum(np.where(called, pool_f, 0), dtype=np.int64)]
+            z0_ps = np.r_[0, np.cumsum(called & (sup_f == 0), dtype=np.int64)]
+            z1_ps = np.r_[0, np.cumsum(called & ((sup_f + pool_f) == 0), dtype=np.int64)]
+            c_cnt = (c_ps[stops] - c_ps[starts]).tolist()
+            n_sum = (n_ps[stops] - n_ps[starts]).tolist()
+            p_sum = (p_ps[stops] - p_ps[starts]).tolist()
+            z0_cnt = (z0_ps[stops] - z0_ps[starts]).tolist()
+            z1_cnt = (z1_ps[stops] - z1_ps[starts]).tolist()
+            for w in range(len(starts)):
+                cc = c_cnt[w]
                 windows.append(
                     dict(
                         Component=component_index,
-                        Founder=str(founder),
-                        FirstVariant1Based=int(positions[start]),
-                        LastVariant1Based=int(positions[stop - 1]),
-                        MarkerCount=stop - start,
-                        **_support_statistics(
-                            called[start:stop], support[founder, start:stop], pooled[founder, start:stop]
-                        ),
+                        Founder=f_str,
+                        FirstVariant1Based=w_first[w],
+                        LastVariant1Based=w_last[w],
+                        MarkerCount=w_len[w],
+                        CalledAlleles=cc,
+                        MissingAlleles=w_len[w] - cc,
+                        CalledSitesWithoutObservedNamedCarrier=z0_cnt[w],
+                        MeanObservedCarriers=None if cc == 0 else float(n_sum[w] / cc),
+                        MeanObservedPooledCandidates=None if cc == 0 else float(p_sum[w] / cc),
+                        CalledSitesWithoutObservedNamedOrPooledCandidate=z1_cnt[w],
                     )
                 )
     search_rows = [
@@ -359,7 +416,8 @@ def contig_painting(output: str | Path, results: Results, contig: str):
     """Publish all painting tables from the typed results report view: the published calls (at the shared release
     posterior, Painting.published), not the evidence release later stages read."""
     view = results.painting_report(contig)
-    assert view is not None  # the writer runs after the contig's painting task published it
+    if view is None:
+        raise InvariantError(f"{contig}: painting report requires a published painting product")
     return contig_part(
         output,
         "painting",
@@ -411,18 +469,25 @@ def write_painting(output, parts, *, results=None) -> list[Path]:
     paths = write_contig_tables(output, "painting", parts)
     decision = None if results is None else results.contamination()
     if decision is not None:
-        import pandas as pd
+        import csv
 
         from ...core.files import atomic_path
-        from .quality import contamination_rows
+        from .quality import contamination_tiers
 
-        tiers = {row[0]: row[-1] for row in contamination_rows(decision)}
+        tiers = contamination_tiers(decision)
         for path in paths:
             if Path(path).name == "sample_switches.csv" and Path(path).exists():
-                frame = pd.read_csv(path, dtype=str, keep_default_na=False)
-                frame["contamination_tier"] = [tiers.get(str(name), "clean") for name in frame["sample"]]
-                with atomic_path(path) as temporary:
-                    frame.to_csv(temporary, index=False)
+                with Path(path).open(newline="") as source, atomic_path(path) as temporary:
+                    reader = csv.reader(source)
+                    header = next(reader, None)
+                    if header is None:
+                        continue
+                    sample_col = header.index("sample")
+                    with temporary.open("w", newline="") as target:
+                        writer = csv.writer(target, lineterminator="\n")
+                        writer.writerow([*header, "contamination_tier"])
+                        for row in reader:
+                            writer.writerow([*row, tiers.get(row[sample_col], "clean")])
     return paths
 
 
@@ -728,18 +793,37 @@ CALIBRATION_DIVISOR_COLUMNS = (
 
 def _sharing_diagnostic(directory, identity, compute):
     """Publish the run-level diagnostic once per checked derivation; repeated reports reuse its record."""
-    import json
-
     from .tables import write_json
 
     path = directory / "read_sharing_diagnostic.json"
     if path.is_file():
-        record = json.loads(path.read_text())
-        if record["derivation"] == identity:
-            return path, record["payload"]
+        try:
+            record = json.loads(path.read_text())
+            if isinstance(record, dict) and record.get("derivation") == identity and "payload" in record:
+                return path, record["payload"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     value = compute()
     write_json(path, dict(derivation=identity, payload=value))
     return path, value
+
+
+def _diagnostic_summary(record: Path, diagnostic: Mapping[str, Any]) -> dict[str, Any]:
+    """Concise summary referencing read_sharing_diagnostic.json without duplicating its full payload (A32-20)."""
+    libraries = diagnostic.get("libraries", ())
+    return dict(
+        file=record.name,
+        schema=diagnostic.get("schema"),
+        libraries=[
+            {
+                key: row[key]
+                for key in ("library", "status", "reach_bp", "max_z", "p_value")
+                if key in row
+            }
+            for row in libraries
+            if isinstance(row, Mapping)
+        ],
+    )
 
 
 def write_calibration(output, results):
@@ -755,13 +839,28 @@ def write_calibration(output, results):
     value, identity, compute = inputs
     directory = Path(output) / "painting"
     divisor, path = value["confidence_divisor"], value["path_divisor"]
-    divisors = [(c["contig"], d, f, score, path_score, cells, d == divisor, d == path)
-                for c in value["divisor_contigs"] for d, f, score, cells, path_score in c["rows"]]
-    divisors.extend(("RUN", d, -1, score, path_score, cells, d == divisor, d == path)
-                    for d, score, cells, path_score in value["divisor_pooled"])
+    divisors = [
+        (c["contig"], d, f, score, path_score, cells, d == divisor, d == path)
+        for c in value["divisor_contigs"]
+        for d, f, score, cells, path_score in c["rows"]
+    ]
+    divisors.extend(
+        ("RUN", d, -1, score, path_score, cells, d == divisor, d == path)
+        for d, score, cells, path_score in value["divisor_pooled"]
+    )
     record, diagnostic = _sharing_diagnostic(directory, identity, compute)
-    return [
-        write_json(directory / "calibration.json", {**value, diagnostic["label"]: diagnostic}),
-        write_frame(directory / "calibration_divisor.csv", pd.DataFrame(divisors, columns=CALIBRATION_DIVISOR_COLUMNS)),
+    written = [
+        write_json(
+            directory / "calibration.json",
+            {**value, diagnostic["label"]: _diagnostic_summary(record, diagnostic)},
+        ),
         record,
     ]
+    if divisors:
+        written.append(
+            write_frame(
+                directory / "calibration_divisor.csv",
+                pd.DataFrame(divisors, columns=CALIBRATION_DIVISOR_COLUMNS),
+            )
+        )
+    return written

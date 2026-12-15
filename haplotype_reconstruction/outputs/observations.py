@@ -24,59 +24,30 @@ from ..results.truth import (
     observation_binding,
     write_truth,
 )
-from .export.vcf import FILEFORMAT, RecordWriter, build_index, contig_line
+from .export.vcf import FILEFORMAT, BCFWriter, bcf_header_blocks, build_index, contig_line
 
-_AD_LIMIT = 128
 _AD_CHUNK_SITES = 4096
-_AD_TABLE: list[str] | None = None
 
 
-def _ad_table() -> list[str]:
-    """Cached 'ref,alt' string lookup table for small nonnegative read counts (< _AD_LIMIT)."""
-    global _AD_TABLE
-    if _AD_TABLE is None:
-        _AD_TABLE = [f"{r},{a}" for r in range(_AD_LIMIT) for a in range(_AD_LIMIT)]
-    return _AD_TABLE
+def _observation_header(names: tuple[str, ...], contig_specs: list[tuple[str, int | None]]) -> str:
+    return (
+        FILEFORMAT
+        + "##source=synthetic-observations\n"
+        + "".join(contig_line(contig, length) for contig, length in contig_specs)
+        + '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="REF and ALT read counts">\n'
+        + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(names)
+        + "\n"
+    )
 
 
-def _write_ad_records(handle, contig: str, positions: np.ndarray, counts: np.ndarray) -> None:
-    """Write AD VCF text records for one contig in vectorized chunks without per-cell Python formatting."""
-    table = _ad_table()
-    getter = table.__getitem__
-    join = "\t".join
-    prefix = f"{contig}\t"
-    mid = "\t.\tA\tC\t.\tPASS\t.\tAD\t"
+def _write_ad_bcf_contig(writer: BCFWriter, rid: int, positions: np.ndarray, counts: np.ndarray) -> None:
+    """Stream one contig's FORMAT/AD records directly to binary BCF without text formatting or parsing."""
     n_sites = len(positions)
     for start in range(0, n_sites, _AD_CHUNK_SITES):
         stop = min(n_sites, start + _AD_CHUNK_SITES)
-        ref = counts[:, start:stop, 0].T  # (M, N)
-        alt = counts[:, start:stop, 1].T  # (M, N)
-        pos_list = positions[start:stop].tolist()
-        big_rows = np.any((ref >= _AD_LIMIT) | (alt >= _AD_LIMIT), axis=1)
-        if not np.any(big_rows):
-            codes = (ref.astype(np.int64) * _AD_LIMIT + alt).tolist()
-            handle.writelines(
-                f"{prefix}{pos}{mid}{join(map(getter, row))}\n"
-                for pos, row in zip(pos_list, codes, strict=True)
-            )
-            continue
-        lines: list[str] = []
-        small_mask = ~big_rows
-        codes_small = (ref[small_mask].astype(np.int64) * _AD_LIMIT + alt[small_mask]).tolist() if np.any(small_mask) else []
-        small_idx = 0
-        for row_i, (pos, is_big) in enumerate(zip(pos_list, big_rows.tolist(), strict=True)):
-            if not is_big:
-                ad = join(map(getter, codes_small[small_idx]))
-                small_idx += 1
-            else:
-                r_row = ref[row_i].tolist()
-                a_row = alt[row_i].tolist()
-                ad = join(
-                    table[r * _AD_LIMIT + a] if r < _AD_LIMIT and a < _AD_LIMIT else f"{r},{a}"
-                    for r, a in zip(r_row, a_row, strict=True)
-                )
-            lines.append(f"{prefix}{pos}{mid}{ad}\n")
-        handle.writelines(lines)
+        ad_chunk = np.ascontiguousarray(counts[:, start:stop, :].transpose(1, 0, 2), dtype=np.int32)
+        writer.write_ad_chunk(rid, positions[start:stop], ad_chunk)
 
 
 @dataclass(frozen=True)
@@ -94,6 +65,31 @@ def _check_names(names, *, samples=False) -> None:
     bad = "\t\r\n " if samples else "\t\r\n ,=<>:"
     if not names or len(set(names)) != len(names) or any(not name or any(c in name for c in bad) for name in names):
         raise InputError("observation package needs unique VCF-compatible identifiers")
+
+
+def _validate_contig(contig: str, names: tuple[str, ...], item: ObservationContig) -> tuple[np.ndarray, np.ndarray]:
+    reads, truth = item.reads, item.truth
+    positions, counts = np.asarray(reads.positions), np.asarray(reads.counts)
+    if (
+        reads.contig != contig
+        or reads.sample_ids != names
+        or tuple(truth.sample_ids) != names
+        or not np.array_equal(positions, truth.positions)
+    ):
+        raise InputError(f"{contig}: observation and truth axes differ")
+    if (
+        positions.ndim != 1
+        or positions.dtype != np.int64
+        or not len(positions)
+        or positions[0] < 1
+        or np.any(positions[1:] <= positions[:-1])
+    ):
+        raise InputError(f"{contig}: observation package needs populated, positive, increasing sites")
+    if counts.dtype != np.int32 or counts.shape != (len(names), len(positions), 2) or np.any(counts < 0):
+        raise InputError(f"{contig}: FORMAT/AD must be nonnegative int32 REF, ALT counts")
+    if not isinstance(item.length_bp, (int, np.integer)) or not positions[-1] <= item.length_bp <= 2147483647:
+        raise InputError(f"{contig}: invalid BCF contig length")
+    return positions, counts
 
 
 def write_package(
@@ -126,73 +122,73 @@ def write_package(
         stage = Path(temporary) / "package"
         truth_dir = stage / "truth"
         truth_dir.mkdir(parents=True)
-        # Header lengths must be known before the first BCF record. The caller
-        # supplies them without retaining every contig's counts at once.
-        entries = []
-        # Stage a small header-free text spool while discovering contig lengths.
-        # This bounds memory independently of the number of selected contigs.
-        spool = stage / ".records.vcf"
-        with spool.open("w", buffering=1 << 20) as records:
-            for index, contig in enumerate(contigs):
-                item = load_contig(contig)
-                reads, truth = item.reads, item.truth
-                positions, counts = np.asarray(reads.positions), np.asarray(reads.counts)
-                if (
-                    reads.contig != contig
-                    or reads.sample_ids != names
-                    or tuple(truth.sample_ids) != names
-                    or not np.array_equal(positions, truth.positions)
-                ):
-                    raise InputError(f"{contig}: observation and truth axes differ")
-                if (
-                    positions.ndim != 1
-                    or positions.dtype != np.int64
-                    or not len(positions)
-                    or positions[0] < 1
-                    or np.any(positions[1:] <= positions[:-1])
-                ):
-                    raise InputError(f"{contig}: observation package needs populated, positive, increasing sites")
-                if counts.dtype != np.int32 or counts.shape != (len(names), len(positions), 2) or np.any(counts < 0):
-                    raise InputError(f"{contig}: FORMAT/AD must be nonnegative int32 REF, ALT counts")
-                if (
-                    not isinstance(item.length_bp, (int, np.integer))
-                    or not positions[-1] <= item.length_bp <= 2147483647
-                ):
-                    raise InputError(f"{contig}: invalid BCF contig length")
-                _write_ad_records(records, contig, positions, counts)
-                filename = f"contig_{index:06d}.npz"
-                write_truth(truth_dir / filename, truth)
-                entries.append(
-                    dict(
-                        contig=contig,
-                        file=filename,
-                        sha256=file_digest(truth_dir / filename),
-                        sites=len(positions),
-                        positions=array_digest(positions),
-                        length_bp=int(item.length_bp),
-                        payloads=observation_binding(reads, item.length_bp),
-                    )
-                )
-                del item, reads, truth, positions, counts
-        header = (
-            FILEFORMAT
-            + "##source=synthetic-observations\n"
-            + "".join(contig_line(entry["contig"], entry["length_bp"]) for entry in entries)
-            + '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="REF and ALT read counts">\n'
-            + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
-            + "\t".join(names)
-            + "\n"
-        )
         bcf = stage / "observations.bcf"
-        writer = RecordWriter(bcf, header, "bcf", threads=worker_threads)
-        try:
-            write_line = writer.write
-            with spool.open(buffering=1 << 20) as records:
-                for line in records:
-                    write_line(line[:-1] if line.endswith("\n") else line)
-        finally:
-            writer.close()
-        spool.unlink()
+        entries = []
+        if len(contigs) == 1:
+            # Single contig: length_bp is known before the first record, so stream directly to observations.bcf.
+            contig = contigs[0]
+            item = load_contig(contig)
+            positions, counts = _validate_contig(contig, names, item)
+            header = _observation_header(names, [(contig, int(item.length_bp))])
+            writer = BCFWriter(bcf, header, threads=worker_threads)
+            try:
+                _write_ad_bcf_contig(writer, writer.contig_id(contig), positions, counts)
+            finally:
+                writer.close()
+            index = 0
+            filename = f"contig_{index:06d}.npz"
+            write_truth(truth_dir / filename, item.truth)
+            entries.append(
+                dict(
+                    contig=contig,
+                    file=filename,
+                    sha256=file_digest(truth_dir / filename),
+                    sites=len(positions),
+                    positions=array_digest(positions),
+                    length_bp=int(item.length_bp),
+                    payloads=observation_binding(item.reads, item.length_bp),
+                )
+            )
+            del item, positions, counts
+        else:
+            # Multi-contig: stream compressed binary BCF records directly with a header flushed on a BGZF block
+            # boundary, then prepend the final header carrying every discovered length_bp (zero text spool/parse).
+            placeholder_header = _observation_header(names, [(contig, None) for contig in contigs])
+            placeholder_prefix = bcf_header_blocks(stage, placeholder_header)
+            body_bcf = stage / ".body.bcf.part"  # unpublished scratch: hts_open "wb" writes BCF whatever the name
+            writer = BCFWriter(body_bcf, placeholder_header, threads=worker_threads, flush_header=True)
+            try:
+                for index, contig in enumerate(contigs):
+                    item = load_contig(contig)
+                    positions, counts = _validate_contig(contig, names, item)
+                    _write_ad_bcf_contig(writer, writer.contig_id(contig), positions, counts)
+                    filename = f"contig_{index:06d}.npz"
+                    write_truth(truth_dir / filename, item.truth)
+                    entries.append(
+                        dict(
+                            contig=contig,
+                            file=filename,
+                            sha256=file_digest(truth_dir / filename),
+                            sites=len(positions),
+                            positions=array_digest(positions),
+                            length_bp=int(item.length_bp),
+                            payloads=observation_binding(item.reads, item.length_bp),
+                        )
+                    )
+                    del item, positions, counts
+            finally:
+                writer.close()
+            final_header = _observation_header(
+                names, [(entry["contig"], int(entry["length_bp"])) for entry in entries]
+            )
+            final_prefix = bcf_header_blocks(stage, final_header)
+            with body_bcf.open("rb") as src, bcf.open("wb") as dst:
+                leading = src.read(len(placeholder_prefix))
+                if leading != placeholder_prefix:
+                    raise OSError("BGZF header boundary mismatch while finalising observations.bcf")
+                dst.write(final_prefix)
+                shutil.copyfileobj(src, dst, length=1 << 20)
+            body_bcf.unlink()
         bcf_index = Path(str(bcf) + ".csi")
         build_index(bcf, bcf_index, csi=True, threads=worker_threads)
         (stage / "inference.toml").write_text(inference_text)

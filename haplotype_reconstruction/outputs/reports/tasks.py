@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...engine.graph import ResourceRequest, ResultRef, Task, TaskKey
-from .painting import contig_painting, write_painting, write_calibration
+from .painting import contig_painting, write_calibration, write_painting
 from .pair_sharing import contig_pair_sharing, write_pair_sharing
 from .pedigree import write_pedigree
-from .quality import contig_quality, write_contamination, write_quality
+from .quality import contamination_tiers, contig_quality, write_contamination, write_quality
 from .recombination import contig_recombination, write_recombination
 from .relatedness import write_relatedness
 from .tables import write_family_phase, write_founder_refit, write_site_miss, write_truth_pedigree
@@ -59,11 +59,7 @@ def _pedigree(output: Path, results: Results, *, map_work=None):
     if product is None:
         return []
     decision = results.contamination()
-    tiers = None
-    if decision is not None:
-        from .quality import contamination_rows
-
-        tiers = {row[0]: row[-1] for row in contamination_rows(decision)}
+    tiers = None if decision is None else contamination_tiers(decision)
     return write_pedigree(output, product, results.input_sample_ids, map_work=map_work, contamination=tiers)
 
 
@@ -78,6 +74,32 @@ def _phase(output: Path, results: Results):
 
 def _truth(output: Path, results: Results):
     return write_truth_pedigree(output, results.simulation_manifest())
+
+
+def _contig_working_set_bytes(results: Results, contig: str, family: str) -> int:
+    """Estimate transient decoded bytes for heavy per-contig report collectors without opening payloads."""
+    store = getattr(results, "_store", None)
+    if store is None:
+        return 0
+    file = store.contig(contig)
+    if family == "painting":
+        total = 0
+        for key in ("painting", "assembly/final"):
+            info = file.info(key)
+            if info is not None:
+                # genotype_laws (~77% of painting) is omitted by Results.painting_report; count conservative 50%.
+                total += int(info.decoded_bytes // 2) if key == "painting" else int(info.decoded_bytes)
+        return total
+    if family == "pair_sharing":
+        info = file.info("painting")
+        manifest = getattr(results, "_manifest", None)
+        n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
+        pair_bytes = n_samples * max(0, n_samples - 1) * 64
+        return (int(info.decoded_bytes // 3) if info is not None else 0) + pair_bytes
+    if family == "ties":
+        info = file.info("assembly/final")
+        return int(info.decoded_bytes) if info is not None else 0
+    return 0
 
 
 def _calibration_working_set_bytes(results: Results) -> int:
@@ -140,19 +162,25 @@ def run_tasks(
                 kwargs={"elapsed_seconds": (recombination_seconds or {}).get(contig)}
                 if family == "recombination"
                 else {},
+                working_set_bytes=_contig_working_set_bytes(results, contig, family) if family == "painting" else 0,
             )
             for contig, dependency in zip(results.contigs, dependencies[family], strict=True)
         )
         tasks.extend(readers)
+        writer_kwargs: dict[str, object] = {}
+        if family == "painting":
+            writer_kwargs["results"] = results
+        elif family == "quality":
+            writer_kwargs["input_ids"] = getattr(results, "input_sample_ids", None)
         tasks.append(
             make_task(
                 family,
                 writer,
                 (output, tuple(ResultRef(task.key) for task in readers)),
-                kwargs={"results": results} if family == "painting" else {},
-                # the painting writer marks each library's contamination tier (4.22 QC A): after the run's decision
-                depends_on=tuple(task.key for task in readers)
-                + (tuple(dependencies.get("contamination", ())) if family == "painting" else ()),
+                kwargs=writer_kwargs,
+                # Painting tables publish as soon as all contigs are painted without blocking partial/reconstruct
+                # cuts on contamination; full runs order painting after contamination when both are in the cut.
+                depends_on=tuple(task.key for task in readers),
                 working_set_bytes=recombination_bytes if family == "recombination" else 0,
             )
         )
@@ -165,6 +193,7 @@ def run_tasks(
                 contig=contig,
                 depends_on=(dependency,),
                 kwargs={"genetic_maps": pair_sharing},
+                working_set_bytes=_contig_working_set_bytes(results, contig, "pair_sharing"),
             )
             for contig, dependency in zip(results.contigs, dependencies["painting"], strict=True)
         )
@@ -194,11 +223,8 @@ def run_tasks(
         if name == "pedigree":
             after += tuple(dependencies.get("contamination", ()))
         if name == "complete":
-            # A contig's tie sources run through painting and founder refit (results.tie_sources reads both, and
-            # skips a stage not yet published). Refit depends on painting, so waiting for painting alone could
-            # collect before refit publishes and silently drop its tie events.
-            sources = (*dependencies.get("painting", ()), *dependencies.get("refit", ()))
-            sources = sources or dependencies.get("science", after)
+            # founder_refit emits no shared tie events; per-contig tie sources finish once painting publishes.
+            sources = tuple(dependencies.get("painting", ())) or dependencies.get("science", after)
             readers = tuple(
                 make_task(
                     "ties",
@@ -206,6 +232,7 @@ def run_tasks(
                     (results, contig),
                     contig=contig,
                     depends_on=tuple(dict.fromkeys(key for key in sources if key.scope in {contig, "run"})),
+                    working_set_bytes=_contig_working_set_bytes(results, contig, "ties"),
                 )
                 for contig in results.contigs
             )

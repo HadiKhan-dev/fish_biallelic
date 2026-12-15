@@ -80,13 +80,13 @@ def render():
                 f"Source: [{path.relative_to(ROOT).as_posix()}](../../{path.relative_to(ROOT).as_posix()}).",
                 "",
             ]
-            if node.name in ("RelatednessFamilies", "GenomeScores"):
+            if node.name == "RelatednessFamilies":
                 out += [cell(ast.get_docstring(node)), ""]
             if node.bases:
                 out += ["Extends " + ", ".join(f"`{ast.unparse(base)}`" for base in node.bases) + ".", ""]
             out += [
-                "| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |",
-                "|---|---|---|---|---|---|---|---|",
+                "| Field | Type | Role | Units | Stored | Default/schema |",
+                "|---|---|---|---|---|---|",
             ]
             for field in fields:
                 metadata = {}
@@ -99,15 +99,19 @@ def render():
                         if value.args:
                             metadata["role"] = text(value.args[0])
                         metadata.update(
-                            {k: text(v) for k, v in kw.items() if k in ("role", "axes", "units", "dtype", "stored")}
+                            {k: text(v) for k, v in kw.items() if k in ("role", "units", "stored")}
                         )
                     if "metadata" in kw and isinstance(kw["metadata"], ast.Dict):
                         metadata.update(
-                            {text(k): text(v) for k, v in zip(kw["metadata"].keys, kw["metadata"].values, strict=True)}
+                            {
+                                text(k): text(v)
+                                for k, v in zip(kw["metadata"].keys, kw["metadata"].values, strict=True)
+                                if text(k) in ("role", "units", "stored")
+                            }
                         )
                     if kind == "schema_field":
                         default = text(value.args[0]) if value.args else "1"
-                        metadata.update(role="diagnostic", axes="()", units="1", dtype="int")
+                        metadata.update(role="diagnostic", units="1")
                     elif "default" in kw:
                         default = ast.unparse(kw["default"])
                     elif "default_factory" in kw:
@@ -118,9 +122,7 @@ def render():
                     f"`{field.target.id}`",
                     f"`{cell(ast.unparse(field.annotation))}`",
                     metadata.get("role", "—"),
-                    metadata.get("axes", "()"),
                     metadata.get("units", "1"),
-                    metadata.get("dtype", "See type"),
                     metadata.get("stored", "True"),
                     f"`{cell(default)}`",
                 )

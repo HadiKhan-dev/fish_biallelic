@@ -200,7 +200,8 @@ def test_b030_retained_incumbent_preserves_withheld_consensus_panel_when_reuse_f
         support=consensus_sup,
     )
 
-    # Supply context witness so release reuse is False, while incumbent is retained.
+    # Supply context witness: v4.45 P3 reuses direct incumbent_release (context_cells == 0) via
+    # release_with_witness while still preserving the tie-withheld incumbent_panel.
     follow = replace(
         base_task,
         incumbent=first.outcome,
@@ -213,13 +214,25 @@ def test_b030_retained_incumbent_preserves_withheld_consensus_panel_when_reuse_f
     )
     next_round = rounds.select_block(follow, gl, observed, settings, reverse=False)
     assert next_round.summary.incumbent_retained is True
-    assert next_round.summary.release_reused is False
+    assert next_round.summary.release_reused is True
     assert next_round.summary.withheld_by_ties == 1
     assert next_round.summary.context_witnessed == 0
     assert_array_equal(next_round.panel.calls, tied_panel.calls)
     assert_allclose(next_round.panel.alt_probability, tied_panel.alt_probability, rtol=1e-9, atol=1e-10)
     assert_allclose(next_round.panel.support, tied_panel.support, rtol=1e-9, atol=1e-10)
     assert int(next_round.panel.calls[0, 2]) == -1
+
+    # Also verify genuine release_reused=False (incumbent_release=None) preserves the tie-withheld panel.
+    no_rel_round = rounds.select_block(
+        replace(follow, incumbent_release=None), gl, observed, settings, reverse=False
+    )
+    assert no_rel_round.summary.incumbent_retained is True
+    assert no_rel_round.summary.release_reused is False
+    assert no_rel_round.summary.withheld_by_ties == 1
+    assert no_rel_round.summary.context_witnessed == 0
+    assert_array_equal(no_rel_round.panel.calls, tied_panel.calls)
+    assert_allclose(no_rel_round.panel.alt_probability, tied_panel.alt_probability, rtol=1e-9, atol=1e-10)
+    assert_allclose(no_rel_round.panel.support, tied_panel.support, rtol=1e-9, atol=1e-10)
 
     # REF/ALT swap equivariance via select_task with search_alleles_reversed=True (same cohort=None model).
     rev_round = rounds.select_task(
@@ -233,7 +246,7 @@ def test_b030_retained_incumbent_preserves_withheld_consensus_panel_when_reuse_f
         search_alleles_reversed=True,
     )
     assert rev_round.summary.incumbent_retained is True
-    assert rev_round.summary.release_reused is False
+    assert rev_round.summary.release_reused is True
     assert rev_round.summary.withheld_by_ties == 1
     assert rev_round.summary.context_witnessed == 0
     assert_array_equal(rev_round.panel.calls, tied_panel.calls)
@@ -371,7 +384,7 @@ def test_b030_retained_not_reuse_witness_and_tie_mask_consistency():
     )
     res_a = rounds.select_block(follow_a, gl, observed, settings, reverse=False)
     assert res_a.summary.incumbent_retained is True
-    assert res_a.summary.release_reused is False
+    assert res_a.summary.release_reused is True
     assert res_a.summary.withheld_by_ties == 1
     assert res_a.summary.context_witnessed == 1
     assert int(res_a.panel.calls[0, 5]) == 0
@@ -490,7 +503,7 @@ def test_b030_retained_not_reuse_witness_and_tie_mask_consistency():
     )
     res_low = rounds.select_block(follow_low, gl_low, obs_low, settings_low, reverse=False)
     assert res_low.summary.incumbent_retained is True
-    assert res_low.summary.release_reused is False
+    assert res_low.summary.release_reused is True
     assert res_low.summary.withheld_by_ties == 1
     assert res_low.summary.context_witnessed == 1
     assert int(res_low.panel.calls[r0_idx, 5]) == 0

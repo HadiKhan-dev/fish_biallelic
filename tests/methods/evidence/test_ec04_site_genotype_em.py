@@ -17,11 +17,20 @@ from haplotype_reconstruction.science.evidence.quality.parameters import (
 from haplotype_reconstruction.science.evidence.quality.site_quality import (
     _depth_binomial,
     _genotype_expectations_counts,
-    _leakage_terms,
-    _site_genotype_fit,
+    _leakage_terms_into,
+    _site_genotype_fit_into,
 )
 
 pytestmark = pytest.mark.method_unit("ec04")
+
+
+def _site_genotype_fit(a, n, eps, h, iters, f, ll):
+    return _site_genotype_fit_into(a, n, eps, h, iters, f, ll, np.empty(len(n), np.float64))
+
+
+def _leakage_terms(n, f, eps, h, binomial):
+    dmax = int(np.max(n)) if len(n) else 0
+    return _leakage_terms_into(n, f, eps, h, binomial, np.full(dmax + 1, -1.0), np.zeros(dmax + 1))
 
 EPS, H = 0.01, 0.5
 

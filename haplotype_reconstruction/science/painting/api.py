@@ -12,15 +12,17 @@ from .emissions import (
     gather_sites,
     informative_sites,
     mix_window,
+    read_design_effect,
     state_alt_probabilities,
     unpack_emissions,
     window_bin_starts,
     window_design_effect,
+    window_read_de_symmetric,
 )
 from .fidelity import fidelity_table
 from .read_factor import configuration_weights, donor_ratio, swap_classes
 from .read_inputs import design_weights
-from .read_operator import apply_bin, donor_arrival_weights
+from .read_operator import apply_bin
 from .states import (
     background_alt_frequency,
     build_bins,
@@ -35,6 +37,8 @@ __all__ = [
     "design_effect",
     "window_bin_starts",
     "window_design_effect",
+    "window_read_de_symmetric",
+    "read_design_effect",
     "gather_sites",
     "mix_window",
     "informative_sites",
@@ -48,7 +52,6 @@ __all__ = [
     "swap_classes",
     "configuration_weights",
     "donor_ratio",
-    "donor_arrival_weights",
     "design_weights",
     "apply_bin",
     "fidelity_table",

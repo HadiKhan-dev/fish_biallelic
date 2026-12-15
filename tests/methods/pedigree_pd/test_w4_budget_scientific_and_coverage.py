@@ -32,33 +32,15 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.core.errors import InputError
 from haplotype_reconstruction.science.pedigree import budget, prepare
 from haplotype_reconstruction.science.pedigree.budget import (
-    absence,
-    ancestry,
     cluster,
-    competition,
-    complement,
-    decide,
     directional,
-    individual,
-    lineage,
-    occupancy,
-    pair_features,
-    pair_model,
-    panel,
+    graph_release,
+    nonpair_scoring,
+    pair_scoring,
     parameters,
-    postgraph,
-    propose,
-    resolution,
-    risk,
-    second,
-    secondary,
-    secondary_model,
-    single,
-    single_rank,
-    strength,
-    transmission,
-    uncertainty,
-    whole,
+    preprocessing,
+    scan,
+    second_set,
 )
 from haplotype_reconstruction.stages.pedigree import model_data
 
@@ -174,33 +156,15 @@ def test_budget_module_inventory_and_parameters_immutability():
     disk_modules = sorted(p.stem for p in budget_dir.glob("*.py") if p.stem != "__init__")
     covered = sorted(
         [
-            "absence",
-            "ancestry",
             "cluster",
-            "competition",
-            "complement",
-            "decide",
             "directional",
-            "individual",
-            "lineage",
-            "occupancy",
-            "pair_features",
-            "pair_model",
-            "panel",
+            "graph_release",
+            "nonpair_scoring",
+            "pair_scoring",
             "parameters",
-            "postgraph",
-            "propose",
-            "resolution",
-            "risk",
-            "second",
-            "secondary",
-            "secondary_model",
-            "single",
-            "single_rank",
-            "strength",
-            "transmission",
-            "uncertainty",
-            "whole",
+            "preprocessing",
+            "scan",
+            "second_set",
         ]
     )
     assert disk_modules == covered
@@ -235,10 +199,10 @@ def test_budget_module_inventory_and_parameters_immutability():
         assert binding == field_val  # exact: direct attribute copy from frozen BUDGET_CONSTANTS
 
     # Re-exports in consuming modules match parameters.py identically.
-    assert competition.GENERATION_SCALE == parameters.GENERATION_SCALE
-    assert uncertainty.PANEL_MASS_SCALE == parameters.PANEL_MASS_SCALE
-    assert second.SET_UNEXPLAINED_SCALE == parameters.SET_UNEXPLAINED_SCALE
-    assert second.SET_UNEXPLAINED_WEIGHT == parameters.SET_UNEXPLAINED_WEIGHT
+    assert graph_release.GENERATION_SCALE == parameters.GENERATION_SCALE
+    assert preprocessing.PANEL_MASS_SCALE == parameters.PANEL_MASS_SCALE
+    assert second_set.SET_UNEXPLAINED_SCALE == parameters.SET_UNEXPLAINED_SCALE
+    assert second_set.SET_UNEXPLAINED_WEIGHT == parameters.SET_UNEXPLAINED_WEIGHT
     assert parameters.MODEL_SCHEMA_VERSION == 2
 
     # Dyad, complement, error-rate, kind, and observed-panel index invariants.
@@ -305,11 +269,11 @@ def test_resolution_boundaries_and_reduced_multi_component_and_edge_cases():
     # Bin 5: comp 1 start (even though identical to bin 4) -> KEEP
     # Bin 6: identical to bin 5 -> DROP
     # Bin 7: raw changed -> KEEP
-    pos, lens = resolution.boundaries(local, raw, np.array([5, 3], dtype=np.int64))
+    pos, lens = preprocessing.boundaries(local, raw, np.array([5, 3], dtype=np.int64))
     assert_array_equal(pos, [True, False, True, True, False, True, False, True])
     assert_array_equal(lens, [3, 2])
 
-    z_red, raw_red, sizes_red = resolution.reduced(local, raw, [0, 5, 0, 3, 0])
+    z_red, raw_red, sizes_red = preprocessing.reduced(local, raw, [0, 5, 0, 3, 0])
     assert_array_equal(sizes_red, [3, 2])
     assert z_red.shape == (3, 5, 2) and raw_red.shape == (3, 5, 2)
     assert_array_equal(raw_red, raw[:, pos])
@@ -317,15 +281,15 @@ def test_resolution_boundaries_and_reduced_multi_component_and_edge_cases():
 
     # n == 0 guard.
     empty_n = np.empty((0, 8, 2), dtype=np.int16)
-    z0, r0, s0 = resolution.reduced(empty_n, empty_n, [0, 5, 3])
+    z0, r0, s0 = preprocessing.reduced(empty_n, empty_n, [0, 5, 3])
     assert z0.shape == (0, 0, 2) and r0.shape == (0, 0, 2) and len(s0) == 0
 
 
-# --------------------------------------------------------------------------- panel.py (B-002, B-003, B-212)
+# --------------------------------------------------------------------------- scan.py (B-002, B-003, B-212)
 
 
 def test_panel_popcount_exact_bit_counts():
-    """panel.popcount computes exact 64-bit Hamming weights."""
+    """scan.popcount computes exact 64-bit Hamming weights."""
     cases = [
         (np.uint64(0), 0),
         (np.uint64(1), 1),
@@ -335,7 +299,7 @@ def test_panel_popcount_exact_bit_counts():
         (np.uint64(0xFFFFFFFFFFFFFFFF), 64),
     ]
     for val, expected in cases:
-        assert int(panel.popcount(val)) == expected
+        assert int(scan.popcount(val)) == expected
 
 
 def test_panel_b002_tied_best_pairs_keep_cohort_features_and_downstream_scores(fitted_assets):
@@ -377,7 +341,7 @@ def test_panel_b002_tied_best_pairs_keep_cohort_features_and_downstream_scores(f
     idx_orphan = n_base - 1
 
     # Also clone the orphan's best-pair mate by verifying child_tied has an exact pair tie.
-    stats = panel.scan(local_ext, raw_ext, ends)
+    stats = scan.scan(local_ext, raw_ext, ends)
     pair, dyad, best, second_best, containing, mismatch, overlap, residual, callable_bins = stats
 
     assert_array_equal(pair[idx_child], [-1, -1])
@@ -392,7 +356,7 @@ def test_panel_b002_tied_best_pairs_keep_cohort_features_and_downstream_scores(f
     er = directional.error_rates(raw_ext, ends)
     own_cov = np.ascontiguousarray(er[:, parameters.ER_COVERAGE])
     h = len(comp_sizes)
-    x = panel.observed(pair, dyad, best, second_best, containing, mismatch, overlap, b, h, own_cov)
+    x = scan.observed(pair, dyad, best, second_best, containing, mismatch, overlap, b, h, own_cov)
 
     # B-002 core assertions: all cohort summary columns populated nonzero for tied-pair child.
     for col in (
@@ -406,7 +370,7 @@ def test_panel_b002_tied_best_pairs_keep_cohort_features_and_downstream_scores(f
         assert x[idx_child, col] > 0.0, f"tied-pair child collapsed column {col} to {x[idx_child, col]}"
 
     # Fallback own_coverage=None also populates X_OPPORTUNITY cleanly.
-    x_fallback = panel.observed(pair, dyad, best, second_best, containing, mismatch, overlap, b, h)
+    x_fallback = scan.observed(pair, dyad, best, second_best, containing, mismatch, overlap, b, h)
     assert_allclose(
         x_fallback[idx_child, parameters.X_OPPORTUNITY],
         x[idx_child, parameters.X_OPPORTUNITY],
@@ -418,8 +382,8 @@ def test_panel_b002_tied_best_pairs_keep_cohort_features_and_downstream_scores(f
     assert int(x[idx_child, parameters.X_SINGLE_DONOR]) == 4
     assert x[idx_child, parameters.X_SINGLE_IN_BEST_PAIR] == 1.0  # exact binary indicator
 
-    # Downstream single_rank.rank, postgraph.linkscore, and absence.rank0 do NOT collapse on tied-pair rows.
-    sr = single_rank.rank(
+    # Downstream pair_scoring.rank, graph_release._linkscore_core, and nonpair_scoring.rank0 do NOT collapse on ties.
+    sr = pair_scoring.rank(
         x[idx_child],
         h,
         0.15,
@@ -429,20 +393,42 @@ def test_panel_b002_tied_best_pairs_keep_cohort_features_and_downstream_scores(f
     )
     assert np.isfinite(sr) and sr > 0.0
 
-    flat, reuse = occupancy.occupancy(raw_ext, ends)
-    row = np.arange(len(raw_ext))
+    flat, reuse = preprocessing.occupancy(raw_ext, ends)
+    n_ext = len(raw_ext)
+    row = np.arange(n_ext)
     donor = x[:, parameters.X_SINGLE_DONOR].astype(int)
     co = np.column_stack([residual[row, donor], callable_bins[row, donor]]) / b
     co[donor < 0] = 0.0
-    edges = np.full((len(raw_ext), 2), -1, dtype=np.int32)
-    scores = np.zeros((len(raw_ext), 4))
-    link = postgraph.linkscore(x, pair, dyad, h, b, flat, reuse, raw_ext, ends, co, scores, edges, b1, t1)
+    edges = np.full((n_ext, 2), -1, dtype=np.int32)
+    scores = np.zeros((n_ext, 4))
+    lp_ext = graph_release.paths(x, pair)
+    link = graph_release._linkscore_core(
+        x,
+        pair,
+        dyad,
+        h,
+        b,
+        flat,
+        reuse,
+        raw_ext,
+        ends,
+        co,
+        scores,
+        edges,
+        b1,
+        t1,
+        lp_ext,
+        er,
+        np.zeros((n_ext, 28)),
+        np.zeros(n_ext, dtype=np.bool_),
+        np.full(n_ext, -1, dtype=np.int64),
+    )
     assert np.isfinite(link[idx_child]) and link[idx_child] > 0.0
 
-    # For an orphan with tied best pairs (pair[idx_orphan] == [-1, -1] because clones tie), absence.rank0 stays > 0.
+    # For an orphan with tied best pairs (pair == [-1, -1] because clones tie), nonpair_scoring.rank0 stays > 0.
     assert_array_equal(pair[idx_orphan], [-1, -1])
-    ev0 = absence.evidence0(x, dyad, b, h, edges)
-    r0 = absence.rank0(ev0[idx_orphan])
+    ev0 = nonpair_scoring.evidence0(x, dyad, b, h, edges)
+    r0 = nonpair_scoring.rank0(ev0[idx_orphan])
     assert np.isfinite(r0) and r0 > 0.0
 
 
@@ -460,9 +446,9 @@ def test_panel_b003_all_missing_sample_preserves_partial_while_blocking_m0_m1(fi
     h = len(sizes)
 
     # Clean panel baseline.
-    stats_clean = panel.scan(local, raw, ends)
+    stats_clean = scan.scan(local, raw, ends)
     er_clean = directional.error_rates(raw, ends)
-    x_clean = panel.observed(*stats_clean[:7], b, h, np.ascontiguousarray(er_clean[:, parameters.ER_COVERAGE]))
+    x_clean = scan.observed(*stats_clean[:7], b, h, np.ascontiguousarray(er_clean[:, parameters.ER_COVERAGE]))
     donor_clean = x_clean[:, parameters.X_SINGLE_DONOR].astype(int)
     rows0 = np.arange(n0)
     co_clean = np.column_stack([stats_clean[7][rows0, donor_clean], stats_clean[8][rows0, donor_clean]]) / b
@@ -472,9 +458,9 @@ def test_panel_b003_all_missing_sample_preserves_partial_while_blocking_m0_m1(fi
     missing_row = np.full((1, b, 2), -1, dtype=np.int16)
     local_m = np.ascontiguousarray(np.concatenate([local, missing_row], axis=0))
     raw_m = np.ascontiguousarray(np.concatenate([raw, missing_row], axis=0))
-    stats_m = panel.scan(local_m, raw_m, ends)
+    stats_m = scan.scan(local_m, raw_m, ends)
     er_m = directional.error_rates(raw_m, ends)
-    x_m = panel.observed(*stats_m[:7], b, h, np.ascontiguousarray(er_m[:, parameters.ER_COVERAGE]))
+    x_m = scan.observed(*stats_m[:7], b, h, np.ascontiguousarray(er_m[:, parameters.ER_COVERAGE]))
     donor_m = x_m[:, parameters.X_SINGLE_DONOR].astype(int)
     rows_m = np.arange(n0 + 1)
     co_m = np.column_stack([stats_m[7][rows_m, donor_m], stats_m[8][rows_m, donor_m]]) / b
@@ -492,20 +478,57 @@ def test_panel_b003_all_missing_sample_preserves_partial_while_blocking_m0_m1(fi
     assert np.all(co_m[has_donor, parameters.CO_CALLABLE] > 0.0)
     assert_allclose(co_m[has_donor], co_clean[has_donor], rtol=1e-9, atol=1e-10)  # exact fractions; above ULP drift.
 
-    flat_m, reuse_m = occupancy.occupancy(raw_m, ends)
+    flat_m, reuse_m = preprocessing.occupancy(raw_m, ends)
     edges_m = np.full((n0 + 1, 2), -1, dtype=np.int32)
     scores_m = np.zeros((n0 + 1, 4))
-    w_m, avail_m = individual.descriptors(
-        x_m, stats_m[0], stats_m[1], h, b, flat_m, reuse_m, raw_m, ends, co_m, scores_m, edges_m
+    lp_m = graph_release.paths(x_m, stats_m[0])
+    tr_m = np.zeros((n0 + 1, 28))
+    has_tr_m = np.zeros(n0 + 1, dtype=np.bool_)
+    cspread_m = np.full(n0 + 1, -1, dtype=np.int64)
+    w_m, avail_m = graph_release._descriptors_cached(
+        x_m,
+        stats_m[0],
+        stats_m[1],
+        h,
+        b,
+        flat_m,
+        reuse_m,
+        raw_m,
+        ends,
+        co_m,
+        scores_m,
+        edges_m,
+        lp_m,
+        tr_m,
+        has_tr_m,
+        cspread_m,
     )
     assert np.all(avail_m[has_donor])
-    link_m = postgraph.linkscore(
-        x_m, stats_m[0], stats_m[1], h, b, flat_m, reuse_m, raw_m, ends, co_m, scores_m, edges_m, b1, t1
+    link_m = graph_release._linkscore_core(
+        x_m,
+        stats_m[0],
+        stats_m[1],
+        h,
+        b,
+        flat_m,
+        reuse_m,
+        raw_m,
+        ends,
+        co_m,
+        scores_m,
+        edges_m,
+        b1,
+        t1,
+        lp_m,
+        er_m,
+        tr_m,
+        has_tr_m,
+        cspread_m,
     )
     assert np.all(link_m[has_donor] > 0.0)
 
     # Meanwhile M0 and M1 MUST remain conservatively blocked because sample n0 is unobserved.
-    _, allowed_m = secondary.nonpair(
+    _, allowed_m = nonpair_scoring.nonpair(
         x_m,
         stats_m[0],
         stats_m[1],
@@ -519,9 +542,10 @@ def test_panel_b003_all_missing_sample_preserves_partial_while_blocking_m0_m1(fi
         np.zeros(n0 + 1),
     )
     assert not np.any(allowed_m)
-    z_m = cluster.describe(stats_m[1], raw_m, ends, edges_m, h)
+    sig_m = cluster.signatures(raw_m)
+    z_m = cluster._describe_core(stats_m[1], sig_m, h, b)
     assert_array_equal(z_m[:, 98], np.zeros(n0 + 1))
-    abs_m = directional.absence(stats_m[1], raw_m, ends, edges_m, b2, t2, er_m)
+    abs_m = directional._absence_core(stats_m[1], raw_m, ends, edges_m, b2, t2, er_m)
     assert_array_equal(abs_m, np.full(n0 + 1, -100.0))
 
 
@@ -544,18 +568,18 @@ def test_panel_b212_exact_single_donor_tie_leaves_minus_one():
     err = np.zeros(n)
     cov = np.zeros(n)
 
-    x_tied = panel.observed(pair, d, best, second_best, containing, err, cov, 30, 2)
+    x_tied = scan.observed(pair, d, best, second_best, containing, err, cov, 30, 2)
     assert x_tied[0, parameters.X_SINGLE_DONOR] == -1.0  # exact sentinel
     assert_array_equal(x_tied[0, 80:99], np.zeros(19))
 
     # Break tie in favor of donor 2.
     d[0, 2, parameters.D_FORCED_EXCHANGES] = 7
-    x_broken = panel.observed(pair, d, best, second_best, containing, err, cov, 30, 2)
+    x_broken = scan.observed(pair, d, best, second_best, containing, err, cov, 30, 2)
     assert int(x_broken[0, parameters.X_SINGLE_DONOR]) == 2
     assert x_broken[0, parameters.X_SINGLE_SCORE] > x_broken[0, parameters.X_SINGLE_RUNNER]
 
 
-# --------------------------------------------------------------------------- occupancy.py (B-077)
+# --------------------------------------------------------------------------- preprocessing.occupancy (B-077)
 
 
 def test_occupancy_b077_per_donor_reuse_isolates_homozygous_contaminant():
@@ -576,7 +600,7 @@ def test_occupancy_b077_per_donor_reuse_isolates_homozygous_contaminant():
     raw[contam, :, 0] = 9
     raw[contam, :, 1] = 9
 
-    flat, reuse = occupancy.occupancy(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends)
     assert flat.shape == (n_outbred + 1,) and reuse.shape == (n_outbred + 1,)
     # All samples are flat (constant per component -> dev == 0, flat == 1.0).
     assert_allclose(flat, np.ones(n_outbred + 1), rtol=1e-9, atol=1e-10)
@@ -587,7 +611,7 @@ def test_occupancy_b077_per_donor_reuse_isolates_homozygous_contaminant():
     # Also verify pairwise sharing between two flat donors only affects those two donors.
     raw_pair = raw.copy()
     raw_pair[1, :, 0] = 0  # donor 1 now shares allele 0 with donor 0
-    _, reuse_pair = occupancy.occupancy(raw_pair, ends)
+    _, reuse_pair = preprocessing.occupancy(raw_pair, ends)
     assert_allclose(reuse_pair[0], 1.0, rtol=1e-9, atol=1e-10)
     assert_allclose(reuse_pair[1], 1.0, rtol=1e-9, atol=1e-10)
     assert_array_equal(reuse_pair[2:n_outbred], np.zeros(n_outbred - 2))
@@ -712,7 +736,6 @@ def test_directional_b004_b078_b208_b209_symmetry_private_median_and_bounds():
     e1 = np.full((1, 2), -1, dtype=np.int32)
     er1 = directional.error_rates(r1, np.array([5], dtype=np.int64))
     assert_array_equal(directional._absence_core(d1, r1, np.array([5], dtype=np.int64), e1, 0.0, _stump(41, 0.5, 0.0, 1.0), er1), [-100.0])
-    assert_array_equal(directional.absence(d1, r1, np.array([5], dtype=np.int64), e1, 0.0, _stump(41, 0.5, 0.0, 1.0)), [-100.0])
 
     # Direct directional.predict_one sanity check.
     feat_vec = np.zeros(47)
@@ -730,7 +753,7 @@ def test_directional_b004_b078_b208_b209_symmetry_private_median_and_bounds():
     counts_big = directional.observations(r_big)
     er_big = directional.error_rates(r_big, ends_big)
     stats_big = er_big.mean(axis=0)
-    _, dyad_big = panel.scan(r_big, r_big, ends_big)[:2]
+    _, dyad_big = scan.scan(r_big, r_big, ends_big)[:2]
     obs_vec = directional.observe(dyad_big, r_big, ends_big, er_big, counts_big, stats_big, 0, 1)
     assert obs_vec.shape == (47,) and np.all(np.isfinite(obs_vec))
     bounded_indices = [4, 11, 12, 13, 14, 15, 16, 17, 45, 46]
@@ -744,7 +767,7 @@ def test_directional_b004_b078_b208_b209_symmetry_private_median_and_bounds():
 
 
 def test_cluster_signatures_het_factor_and_describe_scaling():
-    """cluster.signatures uses het factor 2.0 in m0[16]; cluster.describe scales z[:, 60] = h / (h + H_SCALE)."""
+    """cluster.signatures uses het factor 2.0 in m0[16]; cluster._describe_core scales z[:, 60] = h / (h + H_SCALE)."""
     assert len(cluster.NAMES) == 98 and len(set(cluster.NAMES)) == 98
 
     # Exact Hardy-Weinberg equilibrium panel: m = 41 samples at every bin.
@@ -758,9 +781,8 @@ def test_cluster_signatures_het_factor_and_describe_scaling():
     r_hw[1:11, :] = [0, 0]
     r_hw[11:31, :] = [0, 1]
     r_hw[31:41, :] = [1, 1]
-    ends_hw = np.array([b], dtype=np.int64)
 
-    sig = cluster.signatures(r_hw, ends_hw)
+    sig = cluster.signatures(r_hw)
     assert sig.shape == (41, 18) and np.all(np.isfinite(sig))
     # Exact HWE ratio for het sample 0 gives log(1.0) = 0.0; tolerance well above float ULP drift per AGENTS.md §2.6.
     assert_allclose(sig[0, 16], 0.0, rtol=1e-9, atol=1e-10)
@@ -769,12 +791,12 @@ def test_cluster_signatures_het_factor_and_describe_scaling():
     exp_hom = 40.0 * (39.0 / 80.0) ** 2
     assert_allclose(sig[1, 16], np.log(10.0 / (1.0 + exp_hom)), rtol=1e-9, atol=1e-10)
 
-    # describe: z[:, 60] == h / (h + H_SCALE) across multiple h values on non-empty multi-sample panel.
+    # _describe_core: z[:, 60] == h / (h + H_SCALE) across multiple h values on non-empty multi-sample panel.
     local, raw, sizes, ends = _build_three_gen_panel(seed=505, comp_sizes=(16, 16, 16))
-    _, dyad = panel.scan(local, raw, ends)[:2]
-    edges = np.full((len(raw), 2), -1, dtype=np.int32)
+    _, dyad = scan.scan(local, raw, ends)[:2]
+    sig_panel = cluster.signatures(raw)
     for h_val in (1, 10, 22, 100):
-        z = cluster.describe(dyad, raw, ends, edges, h_val)
+        z = cluster._describe_core(dyad, sig_panel, h_val, raw.shape[1])
         assert z.shape == (len(raw), 99) and np.all(np.isfinite(z))
         expected_h = h_val / (h_val + parameters.H_SCALE)
         assert_allclose(z[:, 60], np.full(len(raw), expected_h), rtol=1e-9, atol=1e-10)
@@ -782,11 +804,11 @@ def test_cluster_signatures_het_factor_and_describe_scaling():
         assert np.all(z[:, 98] == 1.0)
 
 
-# --------------------------------------------------------------------------- complement.py (B-213)
+# --------------------------------------------------------------------------- pair_scoring.spread (B-213)
 
 
 def test_complement_b213_spread_excludes_confirmed_children_and_degenerate_cases():
-    """B-213: complement.spread excludes confirmed children (slot 0 & slot 1), returns 0 on 1 comp or no rivals."""
+    """B-213: pair_scoring.spread excludes confirmed children (slot 0 & slot 1), returns 0 on 1 comp or no rivals."""
     # 5 samples, 3 components of 4 bins each (b = 12).
     # c = 0 carries (0, 2) everywhere; anchor a = 1 carries (0, 1) everywhere (so c needs allele 2).
     # Sample 2 is a perfect complement (2, 3) everywhere (0 mismatches) — represents a confirmed child of c!
@@ -804,27 +826,27 @@ def test_complement_b213_spread_excludes_confirmed_children_and_degenerate_cases
 
     # Without edges: sample 2 is unchecked child -> perfect complement -> spread == 0.
     edges_none = np.full((5, 2), -1, dtype=np.int32)
-    assert complement.spread(raw, ends, 0, 1, edges_none) == 0
+    assert pair_scoring.spread(raw, ends, 0, 1, edges_none) == 0
 
     # Mark sample 2 as confirmed child of c=0 in slot 0 -> excluded -> min(8, 4) = 4.
     edges_slot0 = edges_none.copy()
     edges_slot0[2, 0] = 0
-    assert complement.spread(raw, ends, 0, 1, edges_slot0) == 4
+    assert pair_scoring.spread(raw, ends, 0, 1, edges_slot0) == 4
 
     # Mark sample 2 as confirmed child of c=0 in slot 1 -> equally excluded -> 4.
     edges_slot1 = edges_none.copy()
     edges_slot1[2, 1] = 0
-    assert complement.spread(raw, ends, 0, 1, edges_slot1) == 4
+    assert pair_scoring.spread(raw, ends, 0, 1, edges_slot1) == 4
 
     # 1-component (len(ends) == 1) always yields 0 because total - worst == 0.
-    assert complement.spread(raw, np.array([b], dtype=np.int64), 0, 1, edges_slot0) == 0
+    assert pair_scoring.spread(raw, np.array([b], dtype=np.int64), 0, 1, edges_slot0) == 0
 
     # No non-child rivals left (all j not in {c, a} are children of c) -> checked == 0 -> returns 0.
     edges_all_kids = edges_none.copy()
     edges_all_kids[2, 0] = 0
     edges_all_kids[3, 0] = 0
     edges_all_kids[4, 1] = 0
-    assert complement.spread(raw, ends, 0, 1, edges_all_kids) == 0
+    assert pair_scoring.spread(raw, ends, 0, 1, edges_all_kids) == 0
 
 
 # --------------------------------------------------------------------------- second.py (B-005, B-003, B-076)
@@ -852,8 +874,8 @@ def test_second_b005_b003_b076_one_component_guard_descendants_and_batch_paths(f
     raw[7, 6:] = [8, 9]  # 32 mismatching bins (32/38 = 84.21% discordant!)
 
     # Verify profile and _profile_par exact agreement.
-    prof_s = second.profile(raw, ends, 4, 0)
-    prof_p = second._profile_par(raw, ends, 4, 0)
+    prof_s = second_set.profile(raw, ends, 4, np.int32(0))
+    prof_p = second_set._profile_par(raw, ends, 4, np.int32(0))
     for arr_s, arr_p in zip(prof_s, prof_p, strict=True):
         assert_array_equal(arr_s, arr_p)
     assert prof_s[0][7] == 38 and prof_s[1][7] == 32 and prof_s[2][7] == 32 and prof_s[3][7] == 38
@@ -879,16 +901,16 @@ def test_second_b005_b003_b076_one_component_guard_descendants_and_batch_paths(f
     clean_exp = (0.0, 0.0, 0.0, np.zeros(n))
 
     # B-005: on 1-component, unrelated 84.2%-discordant sample 7 is NEVER admitted; true tied parents 5 & 6 ARE.
-    members, scale = second.propose(x, p_prop, d, 1, b, raw, ends, kind, edges, clean_exp)
+    members, scale = second_set.propose(x, p_prop, d, b, raw, ends, kind, edges, clean_exp)
     assert members[4, 5] and members[4, 6]
     assert not members[4, 7], "B-005 regression: 84.2%-discordant unrelated sample admitted on 1-component!"
     assert int(members[4].sum()) == 2
     assert np.isfinite(scale[4]) and scale[4] > 0.0
 
-    # Exercise second.release with real curves[7].
-    rel_members, rel_risk = second.release(x, p_prop, d, 1, b, raw, ends, kind, edges, curves[7], clean_exp)
+    # Exercise second_set.release with real curves[7].
+    rel_members, rel_risk = second_set.release(x, p_prop, d, b, raw, ends, kind, edges, curves[7], clean_exp)
     assert rel_risk.shape == (n,) and np.all(np.isfinite(rel_risk))
-    if rel_risk[4] > risk.RELEASE_ERROR:
+    if rel_risk[4] > graph_release.RELEASE_ERROR:
         assert not np.any(rel_members[4])
     else:
         assert_array_equal(rel_members[4], members[4])
@@ -905,7 +927,7 @@ def test_second_b005_b003_b076_one_component_guard_descendants_and_batch_paths(f
     edges_desc = np.vstack([edges, [[4, -1], [8, -1]]]).astype(np.int32)  # 8 is child of 4, 9 is grandchild of 4
     exp_desc = (0.0, 0.0, 0.0, np.zeros(n_desc))
 
-    members_d, scale_d = second.propose(x_desc, p_desc, d_desc, 1, b, raw_desc, ends, kind_desc, edges_desc, exp_desc)
+    members_d, scale_d = second_set.propose(x_desc, p_desc, d_desc, b, raw_desc, ends, kind_desc, edges_desc, exp_desc)
     assert members_d[4, 5] and members_d[4, 6]
     assert not members_d[4, 7] and not members_d[4, 8] and not members_d[4, 9]
     assert np.isfinite(scale_d[4]) and scale_d[4] > 0.0
@@ -913,29 +935,8 @@ def test_second_b005_b003_b076_one_component_guard_descendants_and_batch_paths(f
     # Detach sample 8 so 8 & 9 are NO LONGER descendants of 4 -> 0-coverage non-descendant blocks conservatively.
     edges_unrel = edges_desc.copy()
     edges_unrel[8, 0] = -1
-    members_u, scale_u = second.propose(x_desc, p_desc, d_desc, 1, b, raw_desc, ends, kind_desc, edges_unrel, exp_desc)
+    members_u, scale_u = second_set.propose(x_desc, p_desc, d_desc, b, raw_desc, ends, kind_desc, edges_unrel, exp_desc)
     assert not np.any(members_u[4]) and scale_u[4] == 0.0
-
-    # Verify feasible vs _feasible_csr parity on child & grandchild edges.
-    child_off = np.zeros(n_desc + 1, dtype=np.int32)
-    kids_per_node = [[] for _ in range(n_desc)]
-    for i in range(n_desc):
-        for slot in range(2):
-            par = int(edges_desc[i, slot])
-            if par >= 0:
-                kids_per_node[par].append(i)
-    flat_kids = []
-    for i in range(n_desc):
-        flat_kids.extend(kids_per_node[i])
-        child_off[i + 1] = len(flat_kids)
-    child_idx = np.asarray(flat_kids, dtype=np.int32)
-    for cand_set in ([5, 6], [5, 8], [5, 9], [4, 5]):
-        mem = np.zeros(n_desc, dtype=np.bool_)
-        mem[cand_set] = True
-        assert second.feasible(edges_desc, 4, mem) == second._feasible_csr(child_off, child_idx, 4, mem)
-    assert second.feasible(edges_desc, 4, np.isin(np.arange(n_desc), [5, 6]))
-    assert not second.feasible(edges_desc, 4, np.isin(np.arange(n_desc), [5, 8]))
-    assert not second.feasible(edges_desc, 4, np.isin(np.arange(n_desc), [5, 9]))
 
     # Exercise the m_targets >= 16 parallel batch path (_propose_batch_par) and confirm parity with single target.
     extra_targets = 16
@@ -955,13 +956,10 @@ def test_second_b005_b003_b076_one_component_guard_descendants_and_batch_paths(f
     p_b = np.vstack([p_prop, np.full((extra_targets, 2), -1, dtype=np.int32)])
     kind_b = np.concatenate([kind, np.full(extra_targets, 3, dtype=np.int32)])
     edges_b = np.vstack([edges, np.tile([0, -1], (extra_targets, 1)).astype(np.int32)])
-    # Ensure replicated partial targets carry allele [0, 9] on bins 6..37? No, keep identical to target 4
-    # except mark them discordant for each other so only 5 & 6 tie at rank 0.
     for t in range(n, n_batch):
         raw_b[t, :, 0] = 0
         raw_b[t, :, 1] = 2
-    # Wait: clones of target 4 also carry allele 2 so they tie with 5 & 6; verify width < eligible & unrelated 7 excluded!
-    mem_b, sc_b = second.propose(x_b, p_b, d_b, 1, b, raw_b, ends, kind_b, edges_b, (0.0, 0.0, 0.0, np.zeros(n_batch)))
+    mem_b, sc_b = second_set.propose(x_b, p_b, d_b, b, raw_b, ends, kind_b, edges_b, (0.0, 0.0, 0.0, np.zeros(n_batch)))
     assert not np.any(mem_b[:, 7]) and np.all(np.isfinite(sc_b))
 
     # B-076: SET_UNEXPLAINED_SCALE & SET_UNEXPLAINED_WEIGHT are N-invariant anchors at N_ref=20 (19 peers).
@@ -973,12 +971,12 @@ def test_second_b005_b003_b076_one_component_guard_descendants_and_batch_paths(f
     )
 
 
-# --------------------------------------------------------------------------- competition, lineage, ancestry, whole (B-076, B-209)
+# --------------------------------------------------------------------------- graph_release & whole_score (B-076, B-209)
 
 
 def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
     """B-076/B-209: exposure residual is O(1) under 5x replication (N=40 vs N=200), peer in [0, 1],
-    flat_eff O(1) at K=30, N=300, and lineage.exposure_from_tables matches competition.exposure."""
+    flat_eff O(1) at K=30, N=300."""
     # Build an N=40 panel and replicate it 5x to N=200 (preserving per-sample sharing fraction and pair structure).
     local40, raw40, sizes40, ends40 = _build_three_gen_panel(
         seed=606, comp_sizes=(16, 16), n_founders=8, n_f1=12, n_f2=16, n_orphan=4, p_xo=0.15
@@ -988,27 +986,22 @@ def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
     h = len(sizes40)
 
     def _run_exposure(loc, r_arr, e_arr):
-        st = panel.scan(loc, r_arr, e_arr)
+        st = scan.scan(loc, r_arr, e_arr)
         er = directional.error_rates(r_arr, e_arr)
-        x = panel.observed(*st[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
-        sig = cluster.signatures(r_arr, e_arr)
-        lp = lineage.paths(x, st[0], st[1], h, b)
-        exp_direct = competition.exposure(x, st[0], st[1], h, b, r_arr, e_arr)
-        exp_tables = lineage.exposure_from_tables(x, st[0], st[1], b, lp, er, sig)
-        return x, st, er, sig, lp, exp_direct, exp_tables
+        x = scan.observed(*st[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
+        sig = cluster.signatures(r_arr)
+        lp = graph_release.paths(x, st[0])
+        exp_tables = graph_release.exposure_from_tables(x, st[0], st[1], b, lp, er, sig)
+        return x, st, er, sig, lp, exp_tables
 
-    x40, st40, er40, sig40, lp40, exp40, exp40_t = _run_exposure(local40, raw40, ends40)
-    # Streaming exposure_from_tables must match competition.exposure on all 4 returned fields.
-    for a_val, b_val in zip(exp40[:3], exp40_t[:3], strict=True):
-        assert_allclose(a_val, b_val, rtol=1e-9, atol=1e-10)
-    assert_allclose(exp40[3], exp40_t[3], rtol=1e-9, atol=1e-10)
+    x40, st40, er40, sig40, lp40, exp40 = _run_exposure(local40, raw40, ends40)
 
     # B-076 check 1: replicate the 40-sample family 5x with disjoint founder blocks (N=200).
     # Mean-pair normalization divides by N*(N-1), so unexplained residual decreases (~1/5) instead of blowing up.
     max_a = int(raw40.max()) + 1
     raw_disj = np.ascontiguousarray(np.concatenate([raw40 + rep * max_a for rep in range(5)], axis=0))
     loc_disj = raw_disj.copy()
-    x_disj, st_disj, _, _, _, exp_disj, _ = _run_exposure(loc_disj, raw_disj, ends40)
+    x_disj, st_disj, _, _, _, exp_disj = _run_exposure(loc_disj, raw_disj, ends40)
     assert exp40[1] > 0.0 and exp_disj[1] > 0.0
     assert exp_disj[1] <= exp40[1], f"5x disjoint replication inflated unexplained exposure: {exp_disj[1]} > {exp40[1]}"
 
@@ -1019,7 +1012,6 @@ def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
         x_cd = np.zeros((n_size, parameters.X_WIDTH))
         x_cd[:, parameters.X_SINGLE_DONOR] = -1.0
         p_cd = np.full((n_size, 2), -1, dtype=np.int32)
-        # First 4 samples are founders; samples 4..n_size//2 are F1 of (0,1); rest are F2 of (0, 4) -> nonzero depth gap!
         mid = n_size // 2
         for i in range(4, mid):
             p_cd[i, 0], p_cd[i, 1] = 0, 1
@@ -1035,7 +1027,10 @@ def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
         for i in range(n_size):
             d_cd[i, i, :] = 0
         raw_cd = np.zeros((n_size, b, 2), dtype=np.int16)
-        return competition.exposure(x_cd, p_cd, d_cd, h, b, raw_cd, ends40)
+        lp_cd = graph_release.paths(x_cd, p_cd)
+        er_cd = directional.error_rates(raw_cd, ends40)
+        sig_cd = cluster.signatures(raw_cd)
+        return graph_release.exposure_from_tables(x_cd, p_cd, d_cd, b, lp_cd, er_cd, sig_cd)
 
     exp_cd40 = _constant_density_exposure(40)
     exp_cd200 = _constant_density_exposure(200)
@@ -1043,24 +1038,23 @@ def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
     ratio = exp_cd200[1] / exp_cd40[1]
     assert 0.85 <= ratio <= 1.15, f"B-076 N-invariance violated: N=200/N=40 unexplained ratio = {ratio}"
 
-    # Verify ancestry.paths, ancestry.threat (peer in [0, 1]), and ancestry.discount on N=200.
+    # Verify graph_release.ancestry_paths, threat (peer in [0, 1]), and discount on N=200.
     n200 = len(raw_disj)
     flat200 = np.full(n200, 0.25)
-    ap200 = ancestry.paths(x_disj, st_disj[0])
+    ap200 = graph_release.ancestry_paths(x_disj, st_disj[0])
     assert ap200.shape == (n200,) and np.all(np.isfinite(ap200)) and np.all(ap200 >= 0.0)
-    amb200 = ancestry.threat(x_disj, st_disj[0], st_disj[1], flat200, b)
+    amb200 = graph_release.threat(x_disj, st_disj[0], st_disj[1], flat200, b)
     assert amb200.shape == (n200, 8) and np.all(np.isfinite(amb200))
     assert np.all((amb200[:, 6] >= 0.0) & (amb200[:, 6] <= 1.0)), f"peer out of [0,1]: max={amb200[:, 6].max()}"
     for c in range(n200):
         if st_disj[0][c, 0] >= 0:
-            disc = ancestry.discount(amb200[c])
+            disc = graph_release.discount(amb200[c])
             assert np.isfinite(disc) and disc > 0.0
 
-    # Verify flat_eff is O(1) and N-invariant at K=30, N=300 across ancestry.threat, lineage.context, whole.score.
+    # Verify flat_eff is O(1) and N-invariant at K=30, N=300 across threat, context, whole_score.
     n300 = 300
     f30 = np.full(30, 0.2)
     f300 = np.full(n300, 0.2)
-    # Build minimal proposed pair rows at N=30 and N=300 with identical per-sample stats.
     x30_m = np.zeros((30, parameters.X_WIDTH))
     x30_m[:, parameters.X_SINGLE_DONOR] = -1.0
     x30_m[2:, parameters.X_PAIR_GAP] = 0.2
@@ -1083,24 +1077,26 @@ def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
         d300_m[i, i, :] = 0
     feat300 = np.tile(feat30, (10, 1))
 
-    amb30 = ancestry.threat(x30_m, p30_m, d30_m, f30, 20)
-    amb300 = ancestry.threat(x300_m, p300_m, d300_m, f300, 20)
+    amb30 = graph_release.threat(x30_m, p30_m, d30_m, f30, 20)
+    amb300 = graph_release.threat(x300_m, p300_m, d300_m, f300, 20)
     # flat_eff = FLAT_REFERENCE_SAMPLES * 0.2 = 3.2 -> amb[:, 0] = -expm1(-0.25 * 3.2^2) identically at N=30 & N=300.
     assert_allclose(amb30[2, 0], amb300[2, 0], rtol=1e-9, atol=1e-10)
     assert np.all((amb300[:, 6] >= 0.0) & (amb300[:, 6] <= 1.0))
 
-    ctx30 = lineage.context(x30_m, p30_m, d30_m, 4, 20, f30, amb30, feat30)
-    ctx300 = lineage.context(x300_m, p300_m, d300_m, 4, 20, f300, amb300, feat300)
+    lp30 = graph_release.paths(x30_m, p30_m)
+    lp300 = graph_release.paths(x300_m, p300_m)
+    ctx30 = graph_release.context(x30_m, p30_m, f30, amb30, feat30, lp30)
+    ctx300 = graph_release.context(x300_m, p300_m, f300, amb300, feat300, lp300)
     assert np.all(np.isfinite(ctx300)) and np.all(ctx300 >= 0.0)
     assert_allclose(ctx30[2], ctx300[2], rtol=1e-9, atol=1e-10)
 
-    wh30 = whole.score(x30_m, p30_m, d30_m, 4, 20, f30, amb30, feat30)
-    wh300 = whole.score(x300_m, p300_m, d300_m, 4, 20, f300, amb300, feat300)
+    wh30 = scan.whole_score(x30_m, p30_m, f30, amb30, feat30, lp30)
+    wh300 = scan.whole_score(x300_m, p300_m, f300, amb300, feat300, lp300)
     assert np.all(np.isfinite(wh300)) and wh300[2] > 0.0
     # Whole score is N-invariant at constant mean flatness (flat_eff = 3.2, not 60.0 -> no exp(-144) underflow!).
     assert_allclose(wh30[2], wh300[2], rtol=1e-9, atol=1e-10)
 
-    # Direct competition.withhold exercise: high unexplained exposure withdraws uncorroborated pair & dependent M1/M0.
+    # Direct graph_release.withhold exercise: high unexplained exposure withdraws uncorroborated pair & dependent M1/M0.
     w_kind = np.array([0, 2, 1, 0, 1], dtype=np.int32)
     w_edges = np.array([[1, 4], [2, -1], [-1, -1], [2, 4], [-1, -1]], dtype=np.int32)
     w_props = np.where((w_kind == 0)[:, None], w_edges, -1).astype(np.int32)
@@ -1108,16 +1104,16 @@ def test_competition_lineage_ancestry_whole_b076_n_invariance_and_k30_scale():
     w_x[3, parameters.X_PAIR_REPEAT] = 8.0  # corroborated pair stays protected
     w_risk = np.ones((5, 4))
     for i in range(5):
-        w_risk[i, w_kind[i]] = risk.RELEASE_ERROR / 4.0
-    competition.withhold(
+        w_risk[i, w_kind[i]] = graph_release.RELEASE_ERROR / 4.0
+    graph_release.withhold(
         w_x,
         w_props,
         np.zeros((5, 2)),
         w_kind,
         w_edges,
         w_risk,
-        risk.RELEASE_ERROR,
-        (0.0, 2.0 * competition.GENERATION_SCALE, 0.0, np.zeros(5)),
+        graph_release.RELEASE_ERROR,
+        (0.0, 2.0 * graph_release.GENERATION_SCALE, 0.0, np.zeros(5)),
     )
     assert_array_equal(w_kind, [-1, -1, -1, 0, -1])
     assert_array_equal(w_edges[3], [2, 4])
@@ -1138,76 +1134,75 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
     )
     n, b, _ = raw.shape
     h = len(sizes)
-    stats = panel.scan(local, raw, ends)
+    stats = scan.scan(local, raw, ends)
     pair, dyad = stats[0], stats[1]
-    flat, reuse = occupancy.occupancy(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends)
     er = directional.error_rates(raw, ends)
-    x = panel.observed(*stats[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
+    x = scan.observed(*stats[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
     row = np.arange(n)
     donor = x[:, parameters.X_SINGLE_DONOR].astype(int)
     co = np.column_stack([stats[7][row, donor], stats[8][row, donor]]) / b
     co[donor < 0] = 0.0
 
-    # 1. strength.py
-    comp_arr = strength.components(x, pair, flat, reuse)
+    # 1. pair_scoring.py: components, ranks, strength, pairview, pair_evidence
+    comp_arr = pair_scoring.components(x, pair, flat, reuse)
     assert comp_arr.shape == (n, 16) and np.all(np.isfinite(comp_arr))
-    rk = strength.ranks(comp_arr)
+    rk = pair_scoring.ranks(comp_arr)
     assert rk.shape == (n,) and np.all(np.isfinite(rk))
     has_pair = np.flatnonzero(pair[:, 0] >= 0)
     assert len(has_pair) > 0
     c_p = int(has_pair[0])
-    s_low_reuse = strength.strength(comp_arr[c_p, :14], 0.5, 0.0)
-    s_high_reuse = strength.strength(comp_arr[c_p, :14], 0.5, 1.0)
+    s_low_reuse = pair_scoring.strength(comp_arr[c_p, :14], 0.5, 0.0)
+    s_high_reuse = pair_scoring.strength(comp_arr[c_p, :14], 0.5, 1.0)
     assert s_low_reuse >= s_high_reuse and np.isfinite(s_low_reuse) and np.isfinite(s_high_reuse)
 
-    # 2. pair_features.py & pair_model.py
-    pv = pair_features.pairview(x, pair, dyad, h, b, flat, reuse)
-    assert pv.shape == (n, len(pair_features.NAMES)) == (n, 39)
+    pv = pair_scoring.pairview(x, pair, dyad, h, b, flat, reuse)
+    assert pv.shape == (n, len(pair_scoring.NAMES)) == (n, 39)
     assert np.all(np.isfinite(pv))
     assert_allclose(pv[c_p, 20], h / (h + parameters.H_SCALE), rtol=1e-9, atol=1e-10)
     assert 0.0 <= pv[c_p, 11] < 1.0 and 0.0 <= pv[c_p, 12] < 1.0
 
-    pe = pair_model.pair_evidence(x, pair, dyad, h, b, flat, reuse, pair_base, pair_trees)
+    pe = pair_scoring.pair_evidence(x, pair, dyad, h, b, flat, reuse, pair_base, pair_trees)
     assert pe.shape == (n, 5) and np.all(np.isfinite(pe))
     assert pe[c_p, 1] > 0.0
     no_pair = np.flatnonzero(pair[:, 0] < 0)
     if len(no_pair):
         assert_array_equal(pe[no_pair[0]], np.zeros(5))
 
-    # 3. secondary.py & secondary_model.py
+    # 2. nonpair_scoring.py: nonpair, odds, predictors, evidence, combine
     edges_empty = np.full((n, 2), -1, dtype=np.int32)
     blocked = np.zeros(n, dtype=np.bool_)
-    sec_v, sec_mask = secondary.nonpair(x, pair, dyad, h, b, flat, reuse, co, edges_empty, blocked, pe[:, 0])
-    assert sec_v.shape == (n, len(secondary.COLUMNS)) == (n, 68)
+    sec_v, sec_mask = nonpair_scoring.nonpair(x, pair, dyad, h, b, flat, reuse, co, edges_empty, blocked, pe[:, 0])
+    assert sec_v.shape == (n, len(nonpair_scoring.COLUMNS)) == (n, 68)
     assert sec_mask.shape == (n, 2) and np.any(sec_mask[:, 0]) and np.all(np.isfinite(sec_v))
     active_zero = np.flatnonzero(sec_mask[:, 0])
     assert_allclose(sec_v[active_zero[0], 4], h / (h + parameters.H_SCALE), rtol=1e-9, atol=1e-10)
     assert 0.0 <= sec_v[active_zero[0], 28] < 1.0
 
-    sec_odds = secondary_model.odds(sec_v, sec_mask, h_intercept, h_nodes)
+    sec_odds = nonpair_scoring.odds(sec_v, sec_mask, h_intercept, h_nodes)
     assert sec_odds.shape == (n, 2) and np.all(np.isfinite(sec_odds))
     assert np.all(sec_odds[sec_mask] > 0.0)
     assert np.all(sec_odds[~sec_mask] == 0.0)
 
-    # 4. transmission.py
-    assert len(transmission.EXTRA) == 28 and len(set(transmission.EXTRA)) == 28
+    # 3. scan.py: EXTRA & metrics
+    assert len(scan.EXTRA) == 28 and len(set(scan.EXTRA)) == 28
     # Pick an F2 child (idx 8) and its F1 parent (idx 4) so both parent and child switch across components.
-    tr_vec = transmission.metrics(x, dyad, raw, ends, 8, 4)
+    tr_vec = scan.metrics(x, dyad, raw, ends, 8, 4)
     assert tr_vec.shape == (28,) and np.all(np.isfinite(tr_vec))
     assert tr_vec[0] > 0.0  # positive support fraction
 
-    # 5. propose.py & single.py
-    prop_scores, prop_edges, prop_tr, prop_amb, prop_aux = propose.evaluate(
+    # 4. graph_release.evaluate & nonpair_scoring.predictors / evidence / combine
+    prop_scores, prop_edges, prop_tr, prop_amb, prop_aux = graph_release.evaluate(
         x, pair, dyad, h, b, flat, reuse, co, raw, ends, curves[0], upstream
     )
     assert prop_scores.shape == (n, 3) and prop_edges.shape == (n, 2)
     assert prop_tr.shape == (n, 28) and prop_amb.shape == (n, 8) and prop_aux.shape == (n, 2)
-    pred = propose.predictors(x, prop_scores, prop_tr, co, h, prop_aux)
-    assert pred.shape == (n, len(propose.PREDICTOR_NAMES)) == (n, 26)
+    pred = nonpair_scoring.predictors(x, prop_scores, prop_tr, co, h, prop_aux)
+    assert pred.shape == (n, len(nonpair_scoring.PREDICTOR_NAMES)) == (n, 26)
     assert np.all(np.isfinite(pred))
     assert_allclose(pred[:, 18], np.full(n, h / (h + parameters.H_SCALE)), rtol=1e-9, atol=1e-10)
 
-    # Exercise single.evidence & single.combine on a positive-support row.
+    # Exercise nonpair_scoring.evidence & combine on a positive-support row.
     a_single = pred[0].copy()
     a_single[1] = 0.8  # single_score > 0
     a_single[2] = 4.0  # inherited
@@ -1217,31 +1212,31 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
     a_single[9] = 6.0  # donor_change
     a_single[14] = 0.9  # support
     a_single[19] = 0.6  # panel_mass
-    rep_s, log_odds_s = single.evidence(a_single, h, t_base, t_nodes)
+    rep_s, log_odds_s = nonpair_scoring.evidence(a_single, h, t_base, t_nodes)
     assert np.isfinite(rep_s) and rep_s > 0.0 and np.isfinite(log_odds_s)
-    comb_pos = single.combine(rep_s, log_odds_s, 10, b, h, a_single)
-    comb_zero = single.combine(rep_s, log_odds_s, 0, b, h, a_single)
+    comb_pos = nonpair_scoring.combine(rep_s, log_odds_s, 10, b, h, a_single)
+    comb_zero = nonpair_scoring.combine(rep_s, log_odds_s, 0, b, h, a_single)
     assert np.isfinite(comb_pos) and comb_pos > 0.0
     assert comb_zero == 0.0  # remaining == 0 withholds single claim
 
-    # 6. risk.py (monotone interpolation, clamping, and cycle detection including upstream tail)
+    # 5. graph_release.estimate & loops (monotone interpolation, clamping, and cycle detection)
     knots = np.array([[-2.0, 0.5], [0.0, 0.1], [2.0, 0.01]], dtype=np.float64)
     # z=0.125 (log2=-3 -> clamp 0.5), z=1.0 (log2=0 -> 0.1), z=2.0 (log2=1 -> geom mean sqrt(0.1*0.01)), z=16 (clamp 0.01)
-    est = risk.estimate(np.array([0.125, 1.0, 2.0, 16.0]), knots)
+    est = graph_release.estimate(np.array([0.125, 1.0, 2.0, 16.0]), knots)
     assert_allclose(est, [0.5, 0.1, np.sqrt(0.001), 0.01], rtol=1e-9, atol=1e-10)
 
     # 3-cycle (0->1->2->0) plus non-cycle child 3->0 and independent root 4: only {0,1,2} are in a cycle.
     edges_cyc = np.array([[1, -1], [2, -1], [0, -1], [0, -1], [-1, -1]], dtype=np.int32)
-    assert_array_equal(risk.loops(edges_cyc), [True, True, True, False, False])
+    assert_array_equal(graph_release.loops(edges_cyc), [True, True, True, False, False])
     edges_dag = np.array([[-1, -1], [0, -1], [0, 1], [1, 2]], dtype=np.int32)
-    assert_array_equal(risk.loops(edges_dag), [False, False, False, False])
+    assert_array_equal(graph_release.loops(edges_dag), [False, False, False, False])
 
-    # 7. All 6 model NAMES tuples are unique and match model_data._MODEL_SCHEMAS and actual feature column widths.
+    # 6. All 6 model NAMES tuples are unique and match model_data._MODEL_SCHEMAS and actual feature column widths.
     schema_checks = [
-        ("j_pair.npz", tuple(pair_features.NAMES), pv.shape[1]),
-        ("h_models.npz", tuple(secondary.COLUMNS), sec_v.shape[1]),
-        ("transmit.npz", tuple(propose.PREDICTOR_NAMES), pred.shape[1]),
-        ("edge.npz", tuple(individual.NAMES), 81),
+        ("j_pair.npz", tuple(pair_scoring.NAMES), pv.shape[1]),
+        ("h_models.npz", tuple(nonpair_scoring.COLUMNS), sec_v.shape[1]),
+        ("transmit.npz", tuple(nonpair_scoring.PREDICTOR_NAMES), pred.shape[1]),
+        ("edge.npz", tuple(cluster.EDGE_NAMES), 81),
         ("directional.npz", tuple(directional.NAMES), 47),
         ("sib.npz", tuple(cluster.NAMES), 98),
     ]
@@ -1253,28 +1248,31 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
 
 def test_b213_individual_descriptors_and_postgraph_cached_spread_invalidation_parity():
     """B-213: invalidating cached_spread[edges[j, 0]] = -1 after new M1 edges preserves exact parity
-    between individual.descriptors and postgraph._descriptors_cached."""
+    between uncached and cached graph_release._descriptors_cached."""
     local, raw, sizes, ends = _build_three_gen_panel(
         seed=909, comp_sizes=(20, 20, 20), n_founders=4, n_f1=4, n_f2=4, n_orphan=1
     )
     n, b, _ = raw.shape
     h = len(sizes)
-    stats = panel.scan(local, raw, ends)
+    stats = scan.scan(local, raw, ends)
     pair, dyad = stats[0], stats[1]
-    flat, reuse = occupancy.occupancy(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends)
     er = directional.error_rates(raw, ends)
-    x = panel.observed(*stats[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
+    x = scan.observed(*stats[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
     row = np.arange(n)
     donor = x[:, parameters.X_SINGLE_DONOR].astype(int)
     co = np.column_stack([stats[7][row, donor], stats[8][row, donor]]) / b
     co[donor < 0] = 0.0
-    lp = lineage.paths(x, pair, dyad, h, b)
+    lp = graph_release.paths(x, pair)
     scores = np.zeros((n, 4))
+    tr_empty = np.zeros((n, 28))
+    has_tr = np.zeros(n, dtype=np.bool_)
+    uncached = np.full(n, -1, dtype=np.int64)
 
     # Find an eligible sample c (has unique donor a and co[c, CO_CALLABLE] > 0) and a non-donor rival j != c, a.
     edges_before = np.full((n, 2), -1, dtype=np.int32)
-    w_before, avail_before = individual.descriptors(
-        x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_before
+    w_before, avail_before = graph_release._descriptors_cached(
+        x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_before, lp, tr_empty, has_tr, uncached
     )
     elig = np.flatnonzero(avail_before)
     assert len(elig) > 0
@@ -1285,26 +1283,23 @@ def test_b213_individual_descriptors_and_postgraph_cached_spread_invalidation_pa
     cached_spread = np.full(n, -1, dtype=np.int64)
     for c in range(n):
         if avail_before[c]:
-            cached_spread[c] = complement.spread(raw, ends, c, int(x[c, parameters.X_SINGLE_DONOR]), edges_before)
+            cached_spread[c] = pair_scoring.spread(raw, ends, c, int(x[c, parameters.X_SINGLE_DONOR]), edges_before)
 
-    # Now add a confirmed M1 child edge j -> c_target (same pattern as decide._assessment_core lines 66-68).
-    # Pick a sample j != c_target, a_donor whose spread against (c_target, a_donor) is smallest (e.g. an F2 child).
+    # Now add a confirmed M1 child edge j -> c_target (same pattern as _assessment_core).
     rivals = [j for j in range(n) if j != c_target and j != a_donor]
     j_child = rivals[0]
     edges_after = edges_before.copy()
     edges_after[j_child, 0] = c_target
 
-    # Exact reference from individual.descriptors with updated edges_after.
-    w_ref, avail_ref = individual.descriptors(
-        x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_after
+    # Exact uncached reference with updated edges_after.
+    w_ref, avail_ref = graph_release._descriptors_cached(
+        x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_after, lp, tr_empty, has_tr, uncached
     )
 
     # With B-213 invalidation (cached_spread[edges_after[j_child, 0]] = -1): exact parity across all 81 columns!
     cached_invalidated = cached_spread.copy()
     cached_invalidated[c_target] = -1
-    tr_empty = np.zeros((n, 28))
-    has_tr = np.zeros(n, dtype=np.bool_)
-    w_cached, avail_cached = postgraph._descriptors_cached(
+    w_cached, avail_cached = graph_release._descriptors_cached(
         x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_after, lp, tr_empty, has_tr, cached_invalidated
     )
     assert_array_equal(avail_cached, avail_ref)
@@ -1313,7 +1308,7 @@ def test_b213_individual_descriptors_and_postgraph_cached_spread_invalidation_pa
     # Verify that a deliberately stale cached_spread entry differs when the newly confirmed child changed spread.
     cached_stale = cached_spread.copy()
     cached_stale[c_target] = 999  # stale sentinel different from true spread
-    w_stale, _ = postgraph._descriptors_cached(
+    w_stale, _ = graph_release._descriptors_cached(
         x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_after, lp, tr_empty, has_tr, cached_stale
     )
     assert abs(w_stale[c_target, 80] - w_ref[c_target, 80]) > 1.0
@@ -1321,7 +1316,7 @@ def test_b213_individual_descriptors_and_postgraph_cached_spread_invalidation_pa
 
 def test_b079_cycle_rejected_m1_never_resurrected_as_partial(fitted_assets):
     """B-079: a cycle-rejected M1 (kind reset to -1, edges reset to -1, risk[:, KIND_SINGLE] <= RELEASE_ERROR)
-    must NEVER be resurrected as KIND_PARTIAL by postgraph.assemble."""
+    must NEVER be resurrected as KIND_PARTIAL by graph_release._assemble_core."""
     curves, models = fitted_assets
     _, _, _, extras = models
 
@@ -1330,11 +1325,11 @@ def test_b079_cycle_rejected_m1_never_resurrected_as_partial(fitted_assets):
     )
     n, b, _ = raw.shape
     h = len(sizes)
-    stats = panel.scan(local, raw, ends)
+    stats = scan.scan(local, raw, ends)
     pair, dyad = stats[0], stats[1]
-    flat, reuse = occupancy.occupancy(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends)
     er = directional.error_rates(raw, ends)
-    x = panel.observed(*stats[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
+    x = scan.observed(*stats[:7], b, h, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
     row = np.arange(n)
     donor = x[:, parameters.X_SINGLE_DONOR].astype(int)
     co = np.column_stack([stats[7][row, donor], stats[8][row, donor]]) / b
@@ -1349,38 +1344,55 @@ def test_b079_cycle_rejected_m1_never_resurrected_as_partial(fitted_assets):
     # Craft curves where partial risk (curves[3]) is ALWAYS <= RELEASE_ERROR/4 for any positive linkscore,
     # proving c_normal becomes KIND_PARTIAL while cycle-rejected c_rejected is strictly blocked!
     curves_easy_partial = curves.copy()
-    curves_easy_partial[3, :, 1] = risk.RELEASE_ERROR / 4.0
+    curves_easy_partial[3, :, 1] = graph_release.RELEASE_ERROR / 4.0
 
     kind = np.full(n, parameters.KIND_UNRESOLVED, dtype=np.int32)
     edges = np.full((n, 2), -1, dtype=np.int32)
     scores = np.zeros((n, 4))
     risks = np.ones((n, 4))
     # Simulate B-079 post-cycle-rejection state for c_rejected: M1 risk <= RELEASE_ERROR, kind/edge cleared!
-    risks[c_rejected, parameters.KIND_SINGLE] = risk.RELEASE_ERROR / 2.0
+    risks[c_rejected, parameters.KIND_SINGLE] = graph_release.RELEASE_ERROR / 2.0
 
-    postgraph.assemble(
-        x, pair, dyad, h, b, flat, reuse, co, raw, ends, kind, edges, scores, risks, curves_easy_partial, extras
+    lp = graph_release.paths(x, pair)
+    sig = cluster.signatures(raw)
+    graph_release._assemble_core(
+        x,
+        pair,
+        dyad,
+        h,
+        b,
+        flat,
+        reuse,
+        co,
+        raw,
+        ends,
+        kind,
+        edges,
+        scores,
+        risks,
+        curves_easy_partial,
+        extras,
+        lp,
+        er,
+        sig,
+        np.zeros((n, 28)),
+        np.zeros(n, dtype=np.bool_),
+        np.full(n, -1, dtype=np.int64),
     )
-    assert scores[c_rejected, 3] > 0.0 and risks[c_rejected, 3] <= risk.RELEASE_ERROR
+    assert scores[c_rejected, 3] > 0.0 and risks[c_rejected, 3] <= graph_release.RELEASE_ERROR
     assert kind[c_rejected] != parameters.KIND_PARTIAL, "B-079 regression: cycle-rejected M1 resurrected as partial!"
     assert edges[c_rejected, 0] == -1
     # Control row (risk[:, KIND_SINGLE] == 1.0 > RELEASE_ERROR) IS permitted to become KIND_PARTIAL (unless cyclic).
-    assert scores[c_normal, 3] > 0.0 and risks[c_normal, 3] <= risk.RELEASE_ERROR
+    assert scores[c_normal, 3] > 0.0 and risks[c_normal, 3] <= graph_release.RELEASE_ERROR
 
 
 def test_b215_account_for_noise_after_assemble_and_cascade_withdraws_m0(fitted_assets):
-    """B-215: uncertainty.account_for_noise runs after postgraph._assemble_core in decide._assessment_core
+    """B-215: preprocessing.account_for_noise runs after _assemble_core in _assessment_core
     and cascade-withdraws any dependent M0 on the withdrawn singleton's parent without touching M2."""
-    # --- Part 1: Direct unit test on uncertainty.account_for_noise.
+    # --- Part 1: Direct unit test on preprocessing.account_for_noise.
     n = 6
     x = np.zeros((n, parameters.X_WIDTH))
     scores = np.zeros((n, 4))
-    # Sample 0: M0 (parent of noisy singleton 1) -> MUST cascade-withdraw!
-    # Sample 1: M1 -> 0 with high X_SINGLE_ERROR -> MUST withdraw!
-    # Sample 2: M0 (independent parentless founder, NOT parent of 1) -> MUST stay M0!
-    # Sample 3: M1 -> 2 with zero error and strong peer support -> MUST stay M1!
-    # Sample 4: M2 -> (0, 2) with high error -> MUST NEVER be touched by account_for_noise!
-    # Sample 5: unresolved.
     kind = np.array(
         [
             parameters.KIND_ZERO,
@@ -1394,26 +1406,23 @@ def test_b215_account_for_noise_after_assemble_and_cascade_withdraws_m0(fitted_a
     )
     edges = np.array([[-1, -1], [0, -1], [-1, -1], [2, -1], [0, 2], [-1, -1]], dtype=np.int32)
     risks = np.ones((n, 4))
-    risks[0, parameters.KIND_ZERO] = risk.RELEASE_ERROR / 5.0
-    risks[1, parameters.KIND_SINGLE] = risk.RELEASE_ERROR / 5.0
-    risks[2, parameters.KIND_ZERO] = risk.RELEASE_ERROR / 5.0
-    risks[3, parameters.KIND_SINGLE] = risk.RELEASE_ERROR / 5.0
-    risks[4, parameters.KIND_PAIR] = risk.RELEASE_ERROR / 5.0
+    risks[0, parameters.KIND_ZERO] = graph_release.RELEASE_ERROR / 5.0
+    risks[1, parameters.KIND_SINGLE] = graph_release.RELEASE_ERROR / 5.0
+    risks[2, parameters.KIND_ZERO] = graph_release.RELEASE_ERROR / 5.0
+    risks[3, parameters.KIND_SINGLE] = graph_release.RELEASE_ERROR / 5.0
+    risks[4, parameters.KIND_PAIR] = graph_release.RELEASE_ERROR / 5.0
     x[1, parameters.X_SINGLE_ERROR] = 0.05  # exp(300 * 0.05) = exp(15) -> risk -> 1.0 > RELEASE_ERROR
     x[4, parameters.X_SINGLE_ERROR] = 0.50  # M2 must be untouched
 
-    uncertainty.account_for_noise(x, scores, kind, edges, risks, risk.RELEASE_ERROR)
+    preprocessing.account_for_noise(x, scores, kind, edges, risks, graph_release.RELEASE_ERROR)
     assert kind[1] == parameters.KIND_UNRESOLVED and edges[1, 0] == -1
-    assert risks[1, parameters.KIND_SINGLE] > risk.RELEASE_ERROR
+    assert risks[1, parameters.KIND_SINGLE] > graph_release.RELEASE_ERROR
     assert kind[0] == parameters.KIND_UNRESOLVED, "B-215: dependent M0 on withdrawn M1's parent must cascade-withdraw!"
     assert kind[2] == parameters.KIND_ZERO
     assert kind[3] == parameters.KIND_SINGLE and edges[3, 0] == 2
     assert kind[4] == parameters.KIND_PAIR and list(edges[4]) == [0, 2]
 
-    # --- Part 2: End-to-end ordering proof through decide.assessment & decide.decide.
-    # Append a mosaic parent p0 (with unsampled parents) and its genuine half-sampled M1 child c_m1 (mate unsampled).
-    # Curves block M2 and initial M0 so p0's M0 can ONLY come from _assemble_core (using c_m1's reverse exclusion),
-    # then injecting X_SINGLE_ERROR on c_m1 triggers account_for_noise AFTER _assemble_core to withdraw BOTH c_m1 & p0.
+    # --- Part 2: End-to-end ordering proof through graph_release.assessment & decide.
     curves, models = fitted_assets
     comp_sizes = (20, 20, 20)
     _, raw_base, sizes, ends = _build_three_gen_panel(
@@ -1440,37 +1449,37 @@ def test_b215_account_for_noise_after_assemble_and_cascade_withdraws_m0(fitted_a
     p0_idx, cm1_idx = len(raw_base), len(raw_base) + 1
     n_p = len(raw)
     h_p = len(sizes)
-    st = panel.scan(local, raw, ends)
+    st = scan.scan(local, raw, ends)
     pair, dyad = st[0], st[1]
-    flat, reuse = occupancy.occupancy(raw, ends)
+    flat, reuse = preprocessing.occupancy(raw, ends)
     er = directional.error_rates(raw, ends)
-    x_p = panel.observed(*st[:7], b_p, h_p, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
+    x_p = scan.observed(*st[:7], b_p, h_p, np.ascontiguousarray(er[:, parameters.ER_COVERAGE]))
     r_idx = np.arange(n_p)
     don = x_p[:, parameters.X_SINGLE_DONOR].astype(int)
     co_p = np.column_stack([st[7][r_idx, don], st[8][r_idx, don]]) / b_p
     co_p[don < 0] = 0.0
 
-    # Baseline direct call to decide.decide on normal curves.
-    kind_d, edges_d, scores_d, risk_d, amb_d = decide.decide(
+    # Baseline direct call to graph_release.decide on normal curves.
+    kind_d, edges_d, scores_d, risk_d, amb_d = graph_release.decide(
         x_p, pair, dyad, h_p, b_p, flat, reuse, co_p, raw, ends, curves, models
     )
     assert kind_d.shape == (n_p,) and edges_d.shape == (n_p, 2)
     assert np.all(np.isfinite(scores_d)) and np.all(np.isfinite(risk_d)) and np.all(np.isfinite(amb_d))
-    assert not np.any(risk.loops(edges_d))
+    assert not np.any(graph_release.loops(edges_d))
 
     # Controlled curves: block M2, initial M0, and partial; pass forward M1 (log2 >= -5) and postgraph M0.
     curves_b215 = curves.copy()
     curves_b215[0, :, 1] = 1.0
     curves_b215[1, :, 1] = 1.0
-    curves_b215[2, :, 1] = np.where(curves_b215[2, :, 0] >= -5.0, risk.RELEASE_ERROR / 4.0, 1.0)
+    curves_b215[2, :, 1] = np.where(curves_b215[2, :, 0] >= -5.0, graph_release.RELEASE_ERROR / 4.0, 1.0)
     curves_b215[3, :, 1] = 1.0
-    curves_b215[4, :, 1] = risk.RELEASE_ERROR / 4.0
-    curves_b215[6, :, 1] = risk.RELEASE_ERROR / 4.0
+    curves_b215[4, :, 1] = graph_release.RELEASE_ERROR / 4.0
+    curves_b215[6, :, 1] = graph_release.RELEASE_ERROR / 4.0
 
     x_clean_err = x_p.copy()
     x_clean_err[:, parameters.X_SINGLE_ERROR] = 0.0
     x_clean_err[:, parameters.X_PANEL_ERROR] = 0.0
-    k_clean, e_clean, _, _, _, _, _ = decide.assessment(
+    k_clean, e_clean, _, _, _, _, _ = graph_release.assessment(
         x_clean_err, pair, dyad, h_p, b_p, flat, reuse, co_p, raw, ends, curves_b215, models
     )
     assert k_clean[cm1_idx] == parameters.KIND_SINGLE and e_clean[cm1_idx, 0] == p0_idx
@@ -1479,7 +1488,7 @@ def test_b215_account_for_noise_after_assemble_and_cascade_withdraws_m0(fitted_a
     # Inject single-donor noise on cm1_idx -> account_for_noise runs AFTER _assemble_core and withdraws BOTH!
     x_noisy = x_clean_err.copy()
     x_noisy[cm1_idx, parameters.X_SINGLE_ERROR] = 0.05
-    k_noisy, e_noisy, _, _, _, _, _ = decide.assessment(
+    k_noisy, e_noisy, _, _, _, _, _ = graph_release.assessment(
         x_noisy, pair, dyad, h_p, b_p, flat, reuse, co_p, raw, ends, curves_b215, models
     )
     assert k_noisy[cm1_idx] == parameters.KIND_UNRESOLVED and e_noisy[cm1_idx, 0] == -1
@@ -1503,7 +1512,7 @@ def test_budget_predict_k30_founders_and_zero_cm_flat_panels(fitted_assets):
     assert np.all(np.isin(claims_k30.kind, [-1, 0, 1, 2, 3]))
     assert np.all(np.isfinite(claims_k30.scores)) and np.all(np.isfinite(claims_k30.risks))
     assert np.all(np.isfinite(claims_k30.set_risk))
-    assert not np.any(risk.loops(claims_k30.edges))
+    assert not np.any(graph_release.loops(claims_k30.edges))
 
     # 0-cM / completely flat panel (zero recombination: constant genotype per sample across each component).
     n_flat, b_flat = 10, 30
@@ -1520,12 +1529,12 @@ def test_budget_predict_k30_founders_and_zero_cm_flat_panels(fitted_assets):
         raw_flat[4 + k, :, 1] = c
     local_flat = raw_flat.copy()
 
-    flat_occ, _ = occupancy.occupancy(raw_flat, np.cumsum(sizes_flat, dtype=np.int64))
+    flat_occ, _ = preprocessing.occupancy(raw_flat, np.cumsum(sizes_flat, dtype=np.int64))
     assert_allclose(flat_occ, np.ones(n_flat), rtol=1e-9, atol=1e-10)
     claims_flat = budget.predict(local_flat, raw_flat, sizes_flat, 2, curves=curves, model=models)
     assert np.all(np.isin(claims_flat.kind, [-1, 0, 1, 2, 3]))
     assert np.all(np.isfinite(claims_flat.scores)) and np.all(np.isfinite(claims_flat.risks))
-    assert not np.any(risk.loops(claims_flat.edges))
+    assert not np.any(graph_release.loops(claims_flat.edges))
 
 
 # --------------------------------------------------------------------------- prepare.py (B-222)
@@ -1748,17 +1757,43 @@ def test_4a_postgraph_b215_partial_cycle_and_second_b005_coverage_matched_loco()
     # Single-leaf tree emitting +2.0 so exp2(2.0 - 3.0) > 0 for link/direct/sib.
     leaf = np.array([[[-1.0, 2.0, 0.0, 0.0]]], dtype=np.float64)
     extras = (0.0, leaf, 0.0, leaf, 0.0, leaf)
-    postgraph.assemble(x, p_prop, d, 2, b, f_arr, r_arr, co, raw, ends, kind, edges, scores, risks, curves, extras)
-    assert risks[0, parameters.KIND_PARTIAL] <= risk.RELEASE_ERROR
-    assert risks[2, parameters.KIND_PARTIAL] <= risk.RELEASE_ERROR
-    assert risks[3, parameters.KIND_PARTIAL] <= risk.RELEASE_ERROR
+    lp_4a = graph_release.paths(x, p_prop)
+    er_4a = directional.error_rates(raw, ends)
+    sig_4a = cluster.signatures(raw)
+    graph_release._assemble_core(
+        x,
+        p_prop,
+        d,
+        2,
+        b,
+        f_arr,
+        r_arr,
+        co,
+        raw,
+        ends,
+        kind,
+        edges,
+        scores,
+        risks,
+        curves,
+        extras,
+        lp_4a,
+        er_4a,
+        sig_4a,
+        np.zeros((n, 28)),
+        np.zeros(n, dtype=np.bool_),
+        np.full(n, -1, dtype=np.int64),
+    )
+    assert risks[0, parameters.KIND_PARTIAL] <= graph_release.RELEASE_ERROR
+    assert risks[2, parameters.KIND_PARTIAL] <= graph_release.RELEASE_ERROR
+    assert risks[3, parameters.KIND_PARTIAL] <= graph_release.RELEASE_ERROR
     assert edges[0, 0] == -1 and edges[2, 0] == -1 and edges[3, 0] == -1
     assert kind[1] == parameters.KIND_ZERO, "Positive control: unconflicted sample 1 must release KIND_ZERO"
     assert kind[0] == parameters.KIND_UNRESOLVED, "Contradictory M0 + partial must abstain instead of releasing KIND_ZERO!"
     assert kind[2] == parameters.KIND_UNRESOLVED, "Cycle-rejected KIND_PARTIAL must not fall through to KIND_ZERO!"
     assert kind[3] == parameters.KIND_UNRESOLVED, "Cycle-rejected KIND_PARTIAL must not fall through to KIND_ZERO!"
 
-    # 4-T2A regression: b == 0 synthetic direct calls to directional.observe and panel.observed never ZeroDivisionError.
+    # 4-T2A regression: b == 0 synthetic direct calls to directional.observe and scan.observed never ZeroDivisionError.
     r0 = np.empty((2, 0, 2), dtype=np.int16)
     ends0 = np.empty(0, dtype=np.int64)
     d0 = np.zeros((2, 2, 8), dtype=np.int32)
@@ -1769,17 +1804,12 @@ def test_4a_postgraph_b215_partial_cycle_and_second_b005_coverage_matched_loco()
     obs0 = directional.observe(d0, r0, ends0, er0, cnt0, np.zeros(5, dtype=np.float64), 0, 1)
     assert obs0.shape == (47,) and np.all(np.isfinite(obs0))
     p0_arr = np.full((2, 2), -1, dtype=np.int32)
-    x0 = panel.observed(
+    x0 = scan.observed(
         p0_arr, d0, np.ones(2) * 2.0, np.ones(2) * 2.0, np.ones((2, 2)) * 2.0, np.zeros(2), np.zeros(2), 0, 0, np.zeros(2)
     )
     assert x0.shape == (2, parameters.X_WIDTH) and np.all(np.isfinite(x0))
 
-    # --- 2. second.py:229-232 B-005 coverage-matched localized-error rescue.
-    # 20 components x 5 bins = 100 bins. Target c=4 (anchor a=0) needs allele 2.
-    # Tied leaders 5 & 6 have 0/100 mismatches.
-    # Candidate 7 has 1 localized error on comp 0 (5 bins, rem_cov=95 -> rem_cov*2 >= 100) and 0 elsewhere -> RESCUED!
-    # Candidate 8 is clean on comp 0 (5 bins) and discordant on comps 1..19? No, put 1 giant comp + 1 tiny comp:
-    # verify separately that a mostly-discordant decoy (rem_cov*2 < cov) is REJECTED!
+    # --- 2. second_set.py B-005 coverage-matched localized-error rescue.
     n_comp = 20
     comp_b = 5
     b2 = n_comp * comp_b
@@ -1806,7 +1836,7 @@ def test_4a_postgraph_b215_partial_cycle_and_second_b005_coverage_matched_loco()
     p2 = np.array([[-1, -1], [-1, -1], [0, 1], [0, 1], [-1, -1], [-1, -1], [-1, -1], [-1, -1]], dtype=np.int32)
     k2 = np.array([1, 1, 0, 0, 3, -1, -1, -1], dtype=np.int32)
     e2 = np.array([[-1, -1], [-1, -1], [0, 1], [0, 1], [0, -1], [-1, -1], [-1, -1], [-1, -1]], dtype=np.int32)
-    mem2, _ = second.propose(x2, p2, d2, n_comp, b2, raw2, ends2, k2, e2, (0.0, 0.0, 0.0, np.zeros(n2)))
+    mem2, _ = second_set.propose(x2, p2, d2, b2, raw2, ends2, k2, e2, (0.0, 0.0, 0.0, np.zeros(n2)))
     assert mem2[4, 5] and mem2[4, 6] and mem2[4, 7], "3rd-ranked parent with 1 localized error on 1/20 comps must be rescued"
 
     # Now test a 2-component asymmetric decoy: comp 0 has 90 bins (all discordant for candidate 7), comp 1 has 10 bins
@@ -1817,5 +1847,5 @@ def test_4a_postgraph_b215_partial_cycle_and_second_b005_coverage_matched_loco()
     raw_asym[7, 90:] = [2, 5]
     d_asym = d2.copy()
     d_asym[4, 7, parameters.D_INCOMPATIBLE] = 90
-    mem_asym, _ = second.propose(x2, p2, d_asym, 2, b2, raw_asym, ends_asym, k2, e2, (0.0, 0.0, 0.0, np.zeros(n2)))
+    mem_asym, _ = second_set.propose(x2, p2, d_asym, b2, raw_asym, ends_asym, k2, e2, (0.0, 0.0, 0.0, np.zeros(n2)))
     assert mem_asym[4, 5] and mem_asym[4, 6] and not mem_asym[4, 7], "Decoy with rem_cov*2 < cov must be rejected"

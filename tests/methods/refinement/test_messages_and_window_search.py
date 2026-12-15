@@ -76,7 +76,28 @@ def test_shared_boundary_messages_score_every_restriction_and_single_unit_move()
     offsets = np.array([0, 3, 6, 9], dtype=np.int64)
     first, second = np.array([0, 0, 1]), np.array([0, 1, 1])
     fz, bg = np.array([0, 1]), np.array([2])
-    focal, bkg, unit, bins = seeded_search.prepare(solver.emissions, cols, cands, offsets, 0, first, second, fz, bg)
+    from haplotype_reconstruction.science.assembly.refinement.emissions import pair_index
+
+    w = len(solver.emissions)
+    bins = np.zeros(w + 1, dtype=np.int64)
+    for u in range(w):
+        bins[u + 1] = bins[u] + solver.emissions[u].shape[2]
+    total_bins = int(bins[w])
+    focal = np.zeros((3, total_bins, 3, len(fz)), dtype=np.float64)
+    bkg = np.zeros((3, total_bins, len(bg)), dtype=np.float64)
+    unit = np.empty(total_bins, dtype=np.int64)
+    for u in range(w):
+        lo, hi = int(bins[u]), int(bins[u + 1])
+        unit[lo:hi] = u
+        arr = solver.emissions[u]
+        for zi, z in enumerate(bg):
+            bkg[:, lo:hi, zi] = arr[:, int(pair_index(int(cols[u, int(first[z])]), int(cols[u, int(second[z])]))), :]
+        for r in range(3):
+            for fi, z in enumerate(fz):
+                a, b_f = int(first[z]), int(second[z])
+                ra = r if a == 0 else int(cols[u, a])
+                rb = r if b_f == 0 else int(cols[u, b_f])
+                focal[:, lo:hi, r, fi] = arr[:, int(pair_index(ra, rb)), :]
     start = np.array([[0.0, -0.2, -0.4], [0.0, -0.4, -0.8], [0.0, -0.9, -0.3]])
     end = np.array([[-0.7, 0.0, -0.3], [-0.1, -0.3, 0.0], [-0.2, 0.0, -0.4]])
     context = seeded_search.context(bkg, start, end, fz, bg, 1.1)

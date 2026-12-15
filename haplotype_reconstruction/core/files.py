@@ -44,7 +44,7 @@ def placement_lock(path: Path):
     """
     import fcntl
 
-    with placement_lock_path(path).open("a+b") as handle:
+    with _placement_lock_path(path).open("a+b") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -52,7 +52,7 @@ def placement_lock(path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def placement_lock_path(path: Path) -> Path:
+def _placement_lock_path(path: Path) -> Path:
     """The lock file placement_lock uses for ``path``."""
     path = Path(path)
     return path.with_name(f".{path.name}.lock")

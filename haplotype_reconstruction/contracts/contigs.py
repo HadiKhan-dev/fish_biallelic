@@ -20,16 +20,29 @@ class AnalysisContigs:
     excluded: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        unknown = set(self.excluded) - set(self.configured)
+        if isinstance(self.configured, (str, bytes)):
+            raise SettingsError("configured contigs must be a sequence of contig names, not a string")
+        configured = tuple(self.configured)
+        if not configured:
+            raise SettingsError("configured contigs must be non-empty")
+        if any(not isinstance(c, str) or not c.strip() for c in configured):
+            raise SettingsError("configured contig names must be non-empty strings")
+        if len(set(configured)) != len(configured):
+            raise SettingsError("configured contigs must not contain duplicates")
+        object.__setattr__(self, "configured", configured)
+        if isinstance(self.excluded, (str, bytes)):
+            raise SettingsError("excluded contigs must be a sequence of contig names, not a string")
+        excluded = tuple(self.excluded)
+        unknown = set(excluded) - set(configured)
         if unknown:
             raise SettingsError(
                 f"unknown excluded contigs: {', '.join(sorted(unknown))}; "
-                f"configured contigs: {', '.join(self.configured)}"
+                f"configured contigs: {', '.join(configured)}"
             )
-        if self.configured and set(self.excluded) == set(self.configured):
+        if set(excluded) == set(configured):
             raise SettingsError("exclude_contigs excludes every configured contig; at least one contig must remain")
         # Exclusion is a set; retain the configured order for axes and identities.
-        object.__setattr__(self, "excluded", tuple(c for c in self.configured if c in self.excluded))
+        object.__setattr__(self, "excluded", tuple(c for c in configured if c in excluded))
 
     @property
     def included(self) -> tuple[str, ...]:

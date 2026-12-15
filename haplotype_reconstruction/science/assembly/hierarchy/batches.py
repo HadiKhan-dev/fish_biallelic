@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, cast
 
 import numba
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numba.typed import List
 
 from haplotype_reconstruction.contracts.panels import FounderComponent
@@ -74,16 +74,7 @@ def informative_sites(
     return np.ascontiguousarray(sites[proxy[usable[proxy]]])
 
 
-@kernel(
-    overloads=tuple(
-        (types.Array(dtype, 3, "C", readonly=r), types.ListType(types.int64[::1]))
-        for dtype in (types.float32, types.float64)
-        for r in (False, True)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f32[3]:?|f64[3]|f64[3]:ro, list(i64[1])", cache=True, parallel=True, nogil=True)
 def _informative_samples(neutral, site_sets):
     """bool[n, N]: sample s is informative for component c when its (neutral) evidence is
     non-uniform and non-zero at one of c's sites. One task per component: its site indices are read

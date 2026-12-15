@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import traceback
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -112,25 +113,41 @@ def _inactive_file_bytes(directory: Path, version1: bool) -> int:
     return 0
 
 
-def resident_bytes() -> int:
-    """This process's current resident set size in bytes (0 where /proc is unavailable)."""
+def _process_pss_bytes(pid: int, page_size: int) -> int | None:
+    """Proportional Set Size (PSS) in bytes from /proc/<pid>/smaps_rollup, falling back to statm VmRSS."""
     try:
-        with open("/proc/self/statm", encoding="ascii") as handle:
-            return int(handle.readline().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        with open(f"/proc/{pid}/smaps_rollup", "rb") as handle:
+            for line in handle:
+                if line.startswith(b"Pss:"):
+                    return int(line.split()[1]) << 10
     except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open(f"/proc/{pid}/statm", encoding="ascii") as handle:
+            return int(handle.readline().split()[1]) * page_size
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def resident_bytes() -> int:
+    """This process's current proportional resident set size in bytes (0 where /proc is unavailable)."""
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
         return 0
+    return _process_pss_bytes(os.getpid(), page_size) or 0
 
 
 def _process_tree_rss_bytes(root: int | None = None) -> int:
-    """Sum resident set size in bytes across this run's process tree from /proc."""
+    """Sum Proportional Set Size (PSS, fallback VmRSS) in bytes across this run's process tree from /proc."""
     if root is None:
         root = os.getpid()
-        from .memory import current_governor
+        from .memory import current_governor, process_alive
 
         governor = current_governor()
         if governor is not None and not governor._owner:
-            owner_pid = governor.owner[0]
-            if Path(f"/proc/{owner_pid}/statm").exists():
+            owner_pid, owner_started = governor.owner
+            if process_alive(owner_pid, owner_started):
                 root = owner_pid
     try:
         page_size = os.sysconf("SC_PAGE_SIZE")
@@ -142,11 +159,10 @@ def _process_tree_rss_bytes(root: int | None = None) -> int:
         if pid in seen:
             continue
         seen.add(pid)
-        try:
-            with open(f"/proc/{pid}/statm", encoding="ascii") as handle:
-                total += int(handle.readline().split()[1]) * page_size
-        except (OSError, ValueError, IndexError):
+        used = _process_pss_bytes(pid, page_size)
+        if used is None:
             continue
+        total += used
         try:
             for task in Path(f"/proc/{pid}/task").iterdir():
                 try:
@@ -228,6 +244,7 @@ class RunSettings:
     # Minimum seconds between two snapshots of one long unit's partial progress (store.progress; 0: every boundary;
     # None: store.progress.PROGRESS_SECONDS).
     progress_seconds: float | None = None
+    cache_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -326,18 +343,61 @@ def start(
             )
         )
     )
-    from ..store.identity import code_dependency_identity, fix_installed_sources
+    from ..store.identity import PACKAGE_ROOT, fix_installed_sources
+    from .kernels import _package_modules, package_cache_key
     from .kernels import cache_directory as make_cache_directory
-    from .kernels import package_cache_key
 
-    # From here this process runs one code snapshot (its forkserver keeps the modules imported now): its identities,
-    # this closure first, are computed once.
+    # From here this process runs one code snapshot (its forkserver keeps the modules imported now).
+    # Because kernel caches are keyed by package_cache_key() (the entire package tree), every module
+    # under PACKAGE_ROOT is covered by construction without AST-parsing 400+ files at startup.
     fix_installed_sources()
-    closure = code_dependency_identity(package_roots, pinned=False) if package_roots else None
+    package_modules = _package_modules(PACKAGE_ROOT) if package_roots else frozenset()
+    if package_roots:
+        pkg_prefix = PACKAGE_ROOT.name + "."
+        for name in package_roots:
+            qualified = name if name == PACKAGE_ROOT.name or name.startswith(pkg_prefix) else pkg_prefix + name
+            if qualified not in package_modules:
+                raise ValueError(f"no source module {qualified}")
+    closure_modules = tuple(sorted(package_modules))
+    key = package_cache_key() if package_roots else None
     if cache_directory is None and _RUN is not None and _RUN.cache_directory is not None:
         cache_directory = _RUN.cache_directory
-    if cache_directory is None and package_roots:
-        key = package_cache_key()
+    resolved_cache = None if cache_directory is None else str(Path(cache_directory).resolve())
+
+    import multiprocessing.forkserver
+
+    server = multiprocessing.forkserver._forkserver
+    base_preload = tuple(dict.fromkeys((*BASE_PRELOAD, "haplotype_reconstruction.engine.workers", *roots)))
+    candidate = RunSettings(
+        cores,
+        profile,
+        base_preload,
+        tuple(worker_hooks),
+        resolved_cache,
+        package_roots,
+        closure_modules,
+        None if progress_seconds is None else float(progress_seconds),
+        key,
+    )
+    if cast(Any, server)._forkserver_pid is not None:
+        # Validate against the live forkserver BEFORE mutating NUMBA_CACHE_DIR, importing modules, or enabling caches.
+        matches = False
+        if _RUN is not None:
+            same_core = (
+                replace(_RUN, preload=(), cache_key=None) == replace(candidate, preload=(), cache_key=None)
+                and set(candidate.preload) <= set(_RUN.preload)
+            )
+            if same_core:
+                from ..core.kernels import declarations
+
+                declared = tuple(dict.fromkeys(entry.module for entry in declarations()))
+                expected = replace(candidate, preload=tuple(dict.fromkeys((*candidate.preload, *declared))))
+                matches = replace(expected, cache_key=_RUN.cache_key) == _RUN
+        if not matches:
+            raise SettingsError("forkserver already started with different settings; use isolated execution")
+
+    if resolved_cache is None and package_roots:
+        assert key is not None
         base = os.environ.get("NUMBA_CACHE_DIR")
         try:
             cache_directory = make_cache_directory(key, base=base)
@@ -346,23 +406,14 @@ def start(
             # time, never abort scientific work or select a source-tree cache.
             cache_directory = error.filename or str(Path(base or tempfile.gettempdir()) / "unavailable-cache" / key)
             logging.getLogger(__name__).warning("kernel cache unavailable; compiling lazily: %s", error)
-    if cache_directory is not None:
-        cache_directory = str(Path(cache_directory).resolve())
+        resolved_cache = str(Path(cache_directory).resolve())
+    if resolved_cache is not None:
         try:
-            Path(cache_directory).mkdir(parents=True, exist_ok=True)
+            Path(resolved_cache).mkdir(parents=True, exist_ok=True)
         except OSError as error:
             logging.getLogger(__name__).warning("kernel cache unavailable; compiling lazily: %s", error)
-        os.environ["NUMBA_CACHE_DIR"] = cache_directory
-    settings = RunSettings(
-        cores,
-        profile,
-        tuple(dict.fromkeys((*BASE_PRELOAD, "haplotype_reconstruction.engine.workers", *roots))),
-        tuple(worker_hooks),
-        cache_directory,
-        package_roots,
-        () if closure is None else closure.modules,
-        None if progress_seconds is None else float(progress_seconds),
-    )
+        os.environ["NUMBA_CACHE_DIR"] = resolved_cache
+    settings = replace(candidate, cache_directory=resolved_cache)
     _preload(settings, hooks=False)
     from ..core.kernels import declarations
 
@@ -371,9 +422,6 @@ def start(
     # discover new science modules or enlarge the keyed dependency closure.
     declared_modules = tuple(dict.fromkeys(entry.module for entry in declarations()))
     settings = replace(settings, preload=tuple(dict.fromkeys((*settings.preload, *declared_modules))))
-    import multiprocessing.forkserver
-
-    server = multiprocessing.forkserver._forkserver
     if cast(Any, server)._forkserver_pid is not None and _RUN != settings:
         raise SettingsError("forkserver already started with different settings; use isolated execution")
     if _BOOTSTRAP_DIRECTORY is None:
@@ -430,8 +478,12 @@ def worker_settings() -> WorkerSettings:
 
 def apply_worker_settings(settings: WorkerSettings) -> None:
     global _RUN
+    inherited = _RUN == settings.run
     _RUN = settings.run
-    _preload(_RUN, hooks=True)
+    if not inherited:
+        _preload(_RUN, hooks=True)
+    else:
+        _check_declarations(_RUN)
     from .cpu import install_runtime_hooks
     from .memory import attach_governor
 
@@ -498,12 +550,14 @@ def warm_kernels(requests: Any = None, *, store: str | Path | None = None, defer
     from .kernels import package_cache_key, plan_warm_up, warm_up
 
     assert _RUN.cache_directory is not None
-    cache, key = Path(_RUN.cache_directory), package_cache_key()
+    cache = Path(_RUN.cache_directory)
+    key = _RUN.cache_key or package_cache_key()
     seeds = None if store is None else Path(store)
     requests = {} if requests is None else requests
+    closure = _RUN.closure_modules or None
     if defer:
-        return plan_warm_up(_RUN.code_roots, requests, cache=cache, store=seeds, key=key)
-    return warm_up(_RUN.code_roots, requests, _RUN.cores, cache=cache, store=seeds, key=key)
+        return plan_warm_up(_RUN.code_roots, requests, cache=cache, store=seeds, key=key, key_closure=closure)
+    return warm_up(_RUN.code_roots, requests, _RUN.cores, cache=cache, store=seeds, key=key, key_closure=closure)
 
 
 @contextmanager
@@ -663,6 +717,14 @@ def _isolated_entry() -> None:
         raise SystemExit(130) from None
     except BaseException as error:
         failure = task_failure(error)
-        result.write_bytes(pickle.dumps(("error", failure)))
+        try:
+            payload = pickle.dumps(("error", failure))
+        except Exception:
+            fallback = RuntimeError(f"{type(error).__name__}: {error}\n{traceback.format_exc()}")
+            for attr in ("publish_lock_wait_seconds", "publish_fsync_seconds"):
+                if hasattr(failure, attr):
+                    setattr(fallback, attr, getattr(failure, attr))
+            payload = pickle.dumps(("error", fallback))
+        result.write_bytes(payload)
         raise failure from error
     result.write_bytes(pickle.dumps(("result", value)))

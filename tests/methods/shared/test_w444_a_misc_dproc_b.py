@@ -7,7 +7,7 @@ Verifies:
 4. Generated parameter reference catalog captures direct quantitative provenance for every updated parameter (never
    falling back to a module docstring for TRACT_LENGTH_BP, FAILURE_LENGTH, or PRIOR_BOUNDS).
 5. Numba kernels using UNKNOWN_ALLELE_PRIOR (emissions.predictive_likelihood, founder_gate._site_emissions via
-   mosaic_evidence_components, observation.pilot.decode_units, painting.read_pairs.ordered_pair_terms) compile cleanly
+   mosaic_evidence_components, observation.pilot.decode_units) compile cleanly
    with zero undeclared overloads and exact numerical agreement.
 """
 
@@ -26,8 +26,6 @@ from haplotype_reconstruction.science.assembly.count_rule import founder_gate
 from haplotype_reconstruction.science.observation.parameters import ObservationParameters
 from haplotype_reconstruction.science.observation.pilot import _decode as pilot_decode_kernel
 from haplotype_reconstruction.science.observation.pilot import decode_units
-from haplotype_reconstruction.science.painting.read_pairs import ORDERED_CODES, ordered_pair_terms
-from haplotype_reconstruction.science.pedigree.relationship_parameters import RelationshipParameters
 from haplotype_reconstruction.science.phase.parameters import PRIOR_BOUNDS, PhaseParameters
 from haplotype_reconstruction.science.shared import emissions, misfit
 from haplotype_reconstruction.science.shared import parameters as shared_params
@@ -94,13 +92,6 @@ def test_phase_prior_bounds_release_budget_invariant_and_validation():
             PhaseParameters(prior_bounds=bad)  # type: ignore[arg-type]
 
 
-def test_relationship_parameters_dead_failure_fields_removed():
-    rel = RelationshipParameters()
-    assert not hasattr(rel, "failure_region_rate")
-    assert not hasattr(rel, "failure_region_length")
-    assert from_payload(RelationshipParameters, to_payload(rel)) == rel
-
-
 def test_parameter_catalog_has_direct_quantitative_provenance():
     docs_dir = Path(__file__).resolve().parents[3] / "docs"
     if str(docs_dir) not in sys.path:
@@ -137,9 +128,8 @@ def test_parameter_catalog_has_direct_quantitative_provenance():
         assert "RELEASE_ERROR" in row["provenance"]
         assert "RELEASE_LOG_ODDS" in row["provenance"]
 
-    # Dead fields must not appear in RelationshipParameters catalog rows.
-    assert ("science.pedigree.relationship_parameters", "RelationshipParameters", "failure_region_rate") not in by_key
-    assert ("science.pedigree.relationship_parameters", "RelationshipParameters", "failure_region_length") not in by_key
+    # Retired relationship_parameters module must not appear in the catalog.
+    assert not any(mod == "science.pedigree.relationship_parameters" for mod, _, _ in by_key)
 
     # ObservationParameters carries lab444 A-misc provenance on strict_outlier_rate and grid fields.
     obs = ObservationParameters()
@@ -320,44 +310,3 @@ def test_pilot_decode_units_handles_uncalled_founder_allele_with_unknown_prior()
     assert int(cells_u1[0]) == 0
     assert int(cells_k0[0]) == 1
     assert set(pilot_decode_kernel.overloads).issubset(set(pilot_decode_kernel.kernel_declaration.overloads))
-
-
-def test_read_pairs_ordered_pair_terms_matches_unknown_allele_prior():
-    rng = np.random.default_rng(44403)
-    n, sites, classes = 2, 4, 2
-    active = np.ones((n, sites), dtype=np.bool_)
-    bypass = np.array([True, False], dtype=np.bool_)
-    operators = np.broadcast_to(np.eye(classes, dtype=np.float64), (sites, n, classes, classes)).copy()
-    laws = np.full((sites, n, classes), 1.0 / classes, dtype=np.float64)
-    likelihoods = rng.uniform(0.3, 1.5, size=(n, sites, 4, classes)).astype(np.float64)
-    gl = rng.uniform(0.05, 1.0, size=(n, sites, 3)).astype(np.float64)
-    loo = np.full((n, sites, 2), 0.25, dtype=np.float32)
-    eps = 0.01
-
-    terms = np.zeros((n, sites, ORDERED_CODES, classes), dtype=np.float64)
-    edges = np.zeros((n, sites, classes, classes), dtype=np.float64)
-    initial = np.zeros((n, classes), dtype=np.float64)
-    site_laws = np.zeros((n, sites, classes), dtype=np.float64)
-    ordered_pair_terms(
-        active, bypass, operators, laws, likelihoods, gl, loo, eps, 0.0, terms, edges, initial, site_laws
-    )
-
-    # Verify bypassed sample (sample 0, class 0) for uncalled codes: 2=(0,unk), 5=(1,unk), 8=(unk,unk diff), 9=(unk same).
-    p = UNKNOWN_ALLELE_PRIOR
-    for s in range(sites):
-        g0, g1, g2 = gl[0, s]
-        bg = 0.25 * g0 + 0.5 * g1 + 0.25 * g2
-        expected_pairs = {
-            2: (1.0 - p) * g0 + p * g1,
-            5: (1.0 - p) * g1 + p * g2,
-            6: (1.0 - p) * g0 + p * g1,
-            7: (1.0 - p) * g1 + p * g2,
-            8: (1.0 - p) * (1.0 - p) * g0 + 2.0 * p * (1.0 - p) * g1 + p * p * g2,
-            9: (1.0 - p) * g0 + p * g2,
-        }
-        for code, pair_prob in expected_pairs.items():
-            want = math.log(((1.0 - eps) * pair_prob + eps * bg) / bg)
-            np.testing.assert_allclose(terms[0, s, code, 0], want, rtol=RTOL, atol=ATOL)
-
-    assert np.all(np.isfinite(terms[1]))
-    assert set(ordered_pair_terms.overloads).issubset(set(ordered_pair_terms.kernel_declaration.overloads))

@@ -144,9 +144,6 @@ def test_b275_copying_model_has_no_upward_selection_import():
         {"site_error_rates": (float("nan"),)},
         {"site_error_rates": (float("inf"),)},
         {"site_error_rates": (0.01, 0.5)},
-        {"site_error_bic_penalty": -0.1},
-        {"site_error_bic_penalty": float("nan")},
-        {"site_error_bic_penalty": float("inf")},
         {"site_error_direction_posterior": 0.49},
         {"site_error_direction_posterior": 0.0},
         {"site_error_direction_posterior": 1.0},
@@ -163,12 +160,12 @@ def test_b292_phase_parameters_rejects_invalid_site_error_settings(kwargs):
 def test_b292_phase_parameters_accepts_valid_site_error_boundaries():
     default = PhaseParameters()
     assert default.site_error_direction_posterior == 0.5
+    assert not hasattr(default, "site_error_bic_penalty")
     custom = PhaseParameters(
         site_error_rates=(1e-4, 0.25),
-        site_error_bic_penalty=0.0,
         site_error_direction_posterior=0.5,
     )
-    assert custom.site_error_bic_penalty == 0.0
+    assert custom.site_error_rates == (1e-4, 0.25)
     assert PhaseParameters(site_error_direction_posterior=0.95).site_error_direction_posterior == 0.95
 
 
@@ -265,11 +262,11 @@ def test_b271_painting_report_reuses_contracts_segment_rows_and_drops_orphan_doc
 
 def test_b297_pedigree_report_removes_dead_dropped_members_and_collection_guard_branches():
     sentinel = [(0, "reason")]
-    # DroppedMembers branch was removed; unknown column passes through unchanged.
-    assert pedigree_report._value("DroppedMembers", sentinel, ("s0",), "sibling_guard") is sentinel
+    # DroppedMembers and legacy pre-budget tables (including sibling_guard) are removed.
+    assert pedigree_report._value("DroppedMembers", sentinel, ("s0",), "relationships") is sentinel
     assert "sibling_guard" not in pedigree_report.COLLECTION_COLUMNS
-    # Live sibling_guard table rendering columns remain intact.
-    assert "sibling_guard" in pedigree_report.COLUMNS
+    assert "sibling_guard" not in pedigree_report.COLUMNS
+    assert "relationships" in pedigree_report.COLUMNS
 
 
 # ---------------------------------------------------------------------------

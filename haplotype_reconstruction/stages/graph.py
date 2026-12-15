@@ -18,8 +18,6 @@ from ..contracts.contigs import AnalysisContigs
 from .catalog import STAGES
 from ..engine.graph import RecordKey, Task, TaskKey
 from ..store.container import CheckpointFile
-from ..store.identity import code_dependency_identity
-from ..store.protocol import Derivation, NumericalPolicy
 
 __all__ = [
     "Node",
@@ -28,7 +26,6 @@ __all__ = [
     "build_graph",
     "workflow_cut",
     "bind_tasks",
-    "derivation",
     "preload_modules",
     "execution_options",
     "complete_cut",
@@ -203,7 +200,7 @@ def build_graph(
             pedigree,
             (relatedness,) + tuple(_key("repaint", c) for c in analysis.included)
             + tuple(_key("evidence", c) for c in analysis.included),
-            ("maps", "relatedness/families"),
+            ("maps",),
         )
     )
     for c in analysis.included:
@@ -273,6 +270,10 @@ def workflow_cut(
     if max_contigs is not None:
         if step != "run" or max_contigs < 0:
             raise SettingsError("max_contigs is a nonnegative run limit")
+        if stop_after is not None and stop_after != "painting":
+            raise SettingsError(
+                f"max_contigs stops after painting; it cannot be combined with stop_after = {stop_after!r}"
+            )
         pending = [c for c in scatter if c not in set(painted)]
         scatter = tuple(pending[:max_contigs])
         serial = True
@@ -286,7 +287,7 @@ def workflow_cut(
             targets = [_key(stop_after, c) for c in scatter]
         else:
             targets = [n.key for n in graph.nodes if n.key.scope == "run" or n.key.scope in scatter]
-        if graph.analysis is not None:
+        if graph.analysis is not None and not (max_contigs is not None and not scatter):
             targets.extend(_key("evidence", c) for c in requested if c in graph.analysis.excluded)
         selected = set(graph.closure(targets))
         # A restricted run never schedules scattered work outside its selection;
@@ -401,23 +402,6 @@ def preload_modules(tasks: Sequence[Task]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(task.function.__module__ for task in tasks))
 
 
-def derivation(
-    node: Node,
-    parameters: Any,
-    inputs: Mapping[str, str],
-    *,
-    numerical_policy: NumericalPolicy,
-    tie_reverse: bool = False,
-    tie_keep: tuple[str, ...] = (),
-) -> Derivation:
-    """Bind science entry, adapter, input construction and codec code roots."""
-    if not node.code_roots:
-        raise SettingsError(f"{node.key}: derivation requires declared code roots")
-    return Derivation(
-        code_dependency_identity(node.code_roots), parameters, numerical_policy, dict(inputs), tie_reverse, tie_keep
-    )
-
-
 def execution_options(
     graph: RunGraph,
     cut: Cut,
@@ -463,14 +447,20 @@ def execution_options(
         for key in cut.nodes
     }
     chain_stages = {name for name, stage in STAGES.items() if "reconstruct" in stage.steps} - {
-        "painting", "refit", "refit_histogram", "contamination_cells", "miss_profile"
+        "painting", "contamination_cells", "miss_profile"
     }
     chains = tuple(
         ChainPlan(c, costs[c], tuple(key for key in cut.nodes if key.scope == c and key.stage in chain_stages))
         for c in graph.contigs
         if any(key.scope == c and key.stage in chain_stages for key in cut.nodes)
     )
-    return dict(priorities=priorities, chains=chains, serial_order=cut.serial_order)
+    serial_order = cut.serial_order
+    if serial_order:
+        # Include barrier-pulled chain contigs after the selected serial contigs so they do not tie and interleave.
+        serial_order = serial_order + tuple(
+            chain.affinity for chain in chains if chain.affinity not in serial_order
+        )
+    return dict(priorities=priorities, chains=chains, serial_order=serial_order)
 
 
 def complete_cut(
@@ -626,7 +616,23 @@ def _needs_kernel_warmup(task: Task) -> bool:
         elif stage == "selection":
             name = f"selection/selected/{scope}/{round_name}"
         elif stage == "assembly":
-            name = f"local_selection/{round_name.removeprefix('context.')}/assembly/completion" if round_name else "assembly/final"
+            if round_name:
+                ctx = round_name.removeprefix("context.")
+                file = CheckpointStore(root).contig(scope)
+                target = f"local_selection/{ctx}/assembly/{ctx}/join"
+                if file.has(target):
+                    return False
+                if ctx == "l2":
+                    l1_join = "local_selection/l2/assembly/l1/join"
+                    if file.has(l1_join):
+                        try:
+                            stopped = file.get(l1_join, items=("stopped",), path=("payload",)).get("stopped")
+                            if stopped is True:
+                                return False
+                        except (OSError, ValueError, KeyError, TypeError):
+                            pass
+                return True
+            name = "assembly/final"
         elif stage == "pedigree":
             name = "pedigree"
         else:
@@ -703,30 +709,30 @@ def with_kernel_tasks(
     return (*gated, *(compile for name in order for compile in compiles[name])), dict(scheduling, priorities=priorities)
 
 
+_PEDIGREE_CONTIG_STEPS = ("prepare",)
+_PEDIGREE_RUN_STEPS = ("contamination", "refit-priors", "gather")
+
+
 def pedigree_scatter_cut(graph, step, contig):
     """Add only the requested pedigree cut's nodes to the common workflow graph (orchestration: kept out of the
     pedigree stage modules so their code identity does not hold the graph, 4.20 closures)."""
-    from .pedigree.tasks import CONTIG_STEPS, RUN_STEPS
-
-    if step in CONTIG_STEPS:
+    if step in _PEDIGREE_CONTIG_STEPS:
         if contig not in graph.analysis.included:
             raise SettingsError(f"pedigree --stage {step} requires --contig from the included analysis")
-    elif step not in RUN_STEPS or contig is not None:
+    elif step not in _PEDIGREE_RUN_STEPS:
+        raise SettingsError(f"unknown pedigree stage: {step}")
+    elif contig is not None:
         raise SettingsError(f"pedigree stage {step} is run-wide and does not accept --contig")
 
     if step == "prepare":
         refit = TaskKey("refit", "contig", contig)
         repaint = TaskKey("repaint", "contig", contig)
         prepared = TaskKey("pedigree", step, contig)
-        graph = replace(graph, nodes=(*graph.nodes, Node(prepared, (repaint,))))
+        deps: tuple[TaskKey, ...] = (repaint, TaskKey("evidence", "contig", contig))
+        if TaskKey("relatedness", "run") in graph.node(TaskKey("discovery", "contig", contig)).dependencies:
+            deps += (TaskKey("relatedness", "run"),)
+        graph = replace(graph, nodes=(*graph.nodes, Node(prepared, deps)))
         selected = (refit, repaint, prepared)
-    elif step in ("map-inputs", "map-pairs", "map-frames"):
-        key = TaskKey("pedigree", step, contig or "run")
-        dependencies = (TaskKey("relatedness", "run"),)
-        if step == "map-inputs":
-            dependencies += (TaskKey("repaint", "contig", contig),)
-        graph = replace(graph, nodes=(*graph.nodes, Node(key, dependencies)))
-        selected = (key,)
     elif step == "refit-priors":
         # 4.34: the run's site allele-loss fit, then every analysed contig's gain histogram under it, then the priors
         histograms = tuple(TaskKey("refit_histogram", "contig", c) for c in graph.contigs

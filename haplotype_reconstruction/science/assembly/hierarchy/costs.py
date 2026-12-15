@@ -66,7 +66,7 @@ def batch_work(task: JoinTask) -> int:
     return len(task.samples) * sites * sum(max(c.founders for c in branch) ** 3 for branch in branches)
 
 
-def batch_memory_bytes(task: JoinTask) -> int:
+def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     """Upper estimate of one batch join's peak bytes over its informative samples S.
 
     The batch keeps a float32 evidence slice of its samples over its sites; as much again covers
@@ -75,10 +75,12 @@ def batch_memory_bytes(task: JoinTask) -> int:
     proxy site; its concurrent gap fits keep forward and backward pair messages (2 x 8 S K_b^2 per
     block and gap). The search keeps float64 Morgan-binned emissions (S, K_b * (K_b + 1) // 2, m_b)
     with their static totals (counted 1.25 times: the batch's peak is close to it when it dominates),
-    an int32 painting (S, sum m_b), painting back pointers bounded by tensor_budget_mb, its exclusion
-    forwards (S, sum m_b) per excluded row (at most K + 1), one chunk of per-sample bounds, and move
-    arrays and beam lists of O(B q K^2) entries up to the saturation ladder's normal top (quota
-    16 x 2^4); a search whose ladder climbs on to the backstop, and its concurrent seed refits,
+    an int32 painting (S, sum m_b), painting back pointers bounded by tensor_budget_mb, up to
+    FORWARDS_KEPT cached exclusion-forward entries (S, sum m_b) per excluded row (at most K + 1),
+    certify per-thread structural-bound scratch (prefix/suffix, capped S_cov_block/sp_prefix,
+    pair_regions/scores_q) plus bounded replace_bounds chunk/scratch, one chunk of per-sample bounds,
+    and move arrays and beam lists of O(B q K^2) entries up to the saturation ladder's normal top
+    (quota 16 x 2^4); a search whose ladder climbs on to the backstop, and its concurrent seed refits,
     reserve their own bytes (join.search). The linker's concurrent steps reserve nothing beyond this
     estimate. With equal-Morgan bins (no 2,000-bin coarsening cap), ``m_b`` scales linearly with each
     component's genetic span (and collapses to 1 bin on 0 cM coldspots), keeping the memory governor
@@ -87,9 +89,14 @@ def batch_memory_bytes(task: JoinTask) -> int:
     Worker private residence is held separately for the pool lifetime.
     """
     if task.branches:
-        return max(batch_memory_bytes(replace(task, components=branch, branches=())) for branch in task.branches)
+        return max(
+            batch_memory_bytes(replace(task, components=branch, branches=()), max_cores=max_cores)
+            for branch in task.branches
+        )
     from ..count_rule.founder_gate import working_bytes as founder_gate_bytes
+    from ..join import certify as join_certify
     from ..join import moves as join_moves
+    from ..join.search import FORWARDS_KEPT
     from ..parameters import POOL_QUOTA_DOUBLINGS
 
     samples = len(task.samples)
@@ -118,14 +125,53 @@ def batch_memory_bytes(task: JoinTask) -> int:
         )
     rows = max(founders)
     quota = config.paths_per_endpoint * 2**POOL_QUOTA_DOUBLINGS
-    fits = (len(task.components) - 1) * 16 * samples * sum(k * k for k in founders)
+    blocks = len(task.components)
+    fits = (blocks - 1) * 16 * samples * sum(k * k for k in founders)
+    useful_threads = batch_threads(task)
+    threads = max(
+        1,
+        min(samples, useful_threads)
+        if max_cores is None
+        else min(samples, useful_threads, max(1, int(max_cores))),
+    )
+    b_slots = max(1, blocks - 1)
+    n_pairs = rows * (rows + 1) // 2
+    queries = rows * (rows - 1) // 2
+    # Certify per-thread scratch in _structural_bounds_sample + bounded replace_bounds chunk/scratch (A36-16).
+    scov_bytes = (
+        min(rows * b_slots * n_pairs * 8, max(b_slots * n_pairs * 8, join_certify._STRUCTURAL_SCOV_BYTES))
+        if rows > 1
+        else 0
+    )
+    sp_bytes = (
+        min(
+            queries * b_slots * (2 * rows + 1) * 8,
+            max(b_slots * (2 * rows + 1) * 8, join_certify._STRUCTURAL_SP_BYTES),
+        )
+        if queries > 0
+        else 0
+    )
+    pair_region_bytes = 8 * queries * (total_bins + n_pairs)
+    dp_tables_bytes = 8 * blocks * (rows * rows + 2 * rows * (rows + 1))
+    certify_per_thread = dp_tables_bytes + scov_bytes + sp_bytes + pair_region_bytes
+    replace_chunk_bytes = (
+        min(8 * samples * quota * rows, join_certify._REPLACE_CHUNK_BYTES) if blocks > 1 else 0
+    )
+    bins_per_block = max(1, total_bins // max(1, blocks))
+    replace_scratch_bytes = (
+        min(threads * 8 * (blocks + 2) * (rows + 2) * bins_per_block, join_certify._REPLACE_SCRATCH_BYTES)
+        if blocks > 1
+        else 0
+    )
+    certify_bytes = threads * certify_per_thread + replace_chunk_bytes + replace_scratch_bytes
     total += (
-        8 * samples * total_bins * (rows + 2)
+        FORWARDS_KEPT * 8 * samples * total_bins * (rows + 2)
+        + certify_bytes
         + 8 * samples * join_moves.MOVES_PER_CHUNK
-        + POOL_BYTES_PER_PATH_PAIR * len(task.components) * quota * rows * rows
+        + POOL_BYTES_PER_PATH_PAIR * blocks * quota * rows * rows
         + fits
         # The count rule's founder gate: one max-path traceback over the span per batch thread for a panel of up to
         # K + 1 rows (count_rule.founder_gate.working_bytes).
-        + founder_gate_bytes(span, rows + 1, batch_threads(task))
+        + founder_gate_bytes(span, rows + 1, threads)
     )
     return int(total)

@@ -411,155 +411,6 @@ Source: [`PARENT_STATE_CALLS_COLUMNS`](../../haplotype_reconstruction/outputs/re
 | 13 | `final_state_call` | final state call (1). |
 | 14 | `release_evidence` | release evidence (1). |
 
-## pedigree/diagnostics.csv
-
-Source: [`DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `sample` | sample identifier (text). |
-| 2 | `structure_child_evaluable` | structure child evaluable (1). |
-| 3 | `structure_selected_row_exposure_testable` | structure selected row exposure testable (1). |
-| 4 | `structure_selected_row_cx_compatible` | structure selected row cx compatible (1). |
-| 5 | `structure_parent1_coverage` | structure parent1 coverage (1). |
-| 6 | `structure_parent2_coverage` | structure parent2 coverage (1). |
-| 7 | `structure_pair_explainability` | structure pair explainability (1). |
-| 8 | `structure_parent1_direction_probability` | structure parent1 direction probability (1). |
-| 9 | `structure_parent2_direction_probability` | structure parent2 direction probability (1). |
-| 10 | `best_m1_parent` | best m1 parent (1). |
-| 11 | `best_m1_conditional_identity_margin` | best m1 conditional identity margin (nats). |
-| 12 | `best_m2_parent1` | best m2 parent1 (1). |
-| 13 | `best_m2_parent2` | best m2 parent2 (1). |
-| 14 | `best_m2_conditional_identity_margin` | best m2 conditional identity margin (nats). |
-| 15 | `local_parent1` | local parent1 (1). |
-| 16 | `local_parent2` | local parent2 (1). |
-| 17 | `eligible_child` | eligible child (1). |
-| 18 | `eligible_parent_count` | eligible parent count (1). |
-| 19 | `eligible_parent_pair_count` | eligible parent pair count (1). |
-| 20 | `complete_parent1` | complete parent1 (1). |
-| 21 | `complete_parent2` | complete parent2 (1). |
-| 22 | `selected_parent_state` | selected M0/M1/M2 state label (text). |
-| 23 | `local_winner_parent_state` | local winning M0/M1/M2 state label (text). |
-| 24 | `observed_parent_count` | released sequenced-parent count; unresolved values remain NaN (1). |
-| 25 | `local_observed_parent_count` | local observed parent count (1). |
-| 26 | `identifiable` | identifiable (1). |
-| 27 | `dag_displaced` | dag displaced (1). |
-| 28 | `graph_conflict` | graph conflict (1). |
-| 29 | `order_restricted` | the joint read restricted this child to the consensus birth order (1). |
-| 30 | `graph_direction_resolved_alternative` | graph direction resolved alternative (1). |
-| 31 | `local_parent_role_probability` | local parent role probability (1). |
-| 32 | `selected_parent_role_probability` | selected parent role probability (1). |
-| 33 | `raw_ancestry_junction_count` | raw ancestry junction count (1). |
-| 34 | `callable_ancestry_haplotype_bin_count` | callable bin count of the repaint's evidence-level release, not published (1). |
-| 35 | `painted_junctions_per_morgan` | painted founder switches per homologue per Morgan, evidence-level release (1/Morgan). |
-| 36 | `adjusted_ancestry_junction_burden` | adjusted ancestry junction burden (1). |
-| 37 | `ancestry_painting_callability_fraction` | callable fraction of the repaint's evidence-level release, not published (1). |
-| 38 | `informative_unit_count` | material units (1-Morgan units of the working map) on which the child's own evidence picks a |
-| 39 | `informative_morgans` | working Morgans of those units; reported only (Morgans). |
-| 40 | `local_state_bootstrap_fraction` | local state bootstrap fraction (1). |
-| 41 | `local_configuration_bootstrap_fraction` | local configuration bootstrap fraction (1). |
-| 42 | `graph_configuration_bootstrap_fraction` | graph configuration bootstrap fraction (1). |
-| 43 | `selected_graph_configuration_bootstrap_fraction` | selected graph configuration bootstrap fraction (1). |
-| 44 | `selected_graph_parent1_bootstrap_fraction` | selected graph parent1 bootstrap fraction (1). |
-| 45 | `selected_graph_parent2_bootstrap_fraction` | selected graph parent2 bootstrap fraction (1). |
-| 46 | `parent1_bootstrap_fraction` | parent1 bootstrap fraction (1). |
-| 47 | `parent2_bootstrap_fraction` | parent2 bootstrap fraction (1). |
-| 48 | `local_state_lobo_fraction` | local state leave-one-unit-out (LOBO) fraction (1). |
-| 49 | `local_configuration_lobo_fraction` | local configuration leave-one-unit-out (LOBO) fraction (1). |
-| 50 | `graph_configuration_lobo_fraction` | graph configuration leave-one-unit-out (LOBO) fraction (1). |
-| 51 | `selected_graph_configuration_lobo_fraction` | selected graph configuration leave-one-unit-out (LOBO) fraction (1). |
-| 52 | `selected_graph_parent1_lobo_fraction` | selected graph parent1 leave-one-unit-out (LOBO) fraction (1). |
-| 53 | `selected_graph_parent2_lobo_fraction` | selected graph parent2 leave-one-unit-out (LOBO) fraction (1). |
-| 54 | `parent1_lobo_fraction` | parent1 leave-one-unit-out (LOBO) fraction (1). |
-| 55 | `parent2_lobo_fraction` | parent2 leave-one-unit-out (LOBO) fraction (1). |
-| 56 | `state_winner_margin` | state winner margin (nats). |
-| 57 | `conditional_identity_margin` | conditional identity margin (nats). |
-| 58 | `unconstrained_winner_margin` | unconstrained winner margin (nats). |
-| 59 | `selected_aggregate_utility` | selected aggregate utility (nats). |
-| 60 | `selected_minus_unconstrained_best` | selected minus unconstrained best (1). |
-| 61 | `state_log_evidence0` | state log evidence0 (nats). |
-| 62 | `state_log_evidence1` | state log evidence1 (nats). |
-| 63 | `state_log_evidence2` | state log evidence2 (nats). |
-| 64 | `state_support0` | state support0 (1). |
-| 65 | `state_support1` | state support1 (1). |
-| 66 | `state_support2` | state support2 (1). |
-| 67 | `scored_candidate_count2` | scored candidate count2 (1). |
-| 68 | `m2_candidate_screen_incomplete` | m2 candidate screen incomplete (1). |
-| 69 | `inference_status` | inference status (1). |
-| 70 | `released_state_call` | released state call (1). |
-| 71 | `released_exact_configuration` | released exact configuration (1). |
-| 72 | `released_exact_pair` | released exact pair (1). |
-| 73 | `released_parent1` | released parent1 (1). |
-| 74 | `released_parent2` | released parent2 (1). |
-| 75 | `configuration_support_set` | number of ordered items in pedigree/cell_items.csv (count). |
-| 76 | `parent1_candidate_set` | number of ordered items in pedigree/cell_items.csv (count). |
-| 77 | `parent2_candidate_set` | number of ordered items in pedigree/cell_items.csv (count). |
-| 78 | `evidence_configuration_set` | number of ordered items in pedigree/cell_items.csv (count). |
-| 79 | `final_state_call` | final state call (1). |
-| 80 | `release_evidence` | release evidence (1). |
-
-## pedigree/call_explanations.csv
-
-Source: [`CALL_EXPLANATIONS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `sample` | sample identifier (text). |
-| 2 | `parent_state` | released M0/M1/M2 state label (text). |
-| 3 | `observed_parent_count` | released sequenced-parent count; unresolved values remain NaN (1). |
-| 4 | `parent1` | first parent identifier, blank if this view releases no identity for that slot (text). |
-| 5 | `parent2` | second parent identifier, blank if this view releases no identity for that slot (text). |
-| 6 | `parent1_candidates` | number of ordered items in pedigree/cell_items.csv (count). |
-| 7 | `parent2_candidates` | number of ordered items in pedigree/cell_items.csv (count). |
-| 8 | `configuration_candidates` | number of ordered items in pedigree/cell_items.csv (count). |
-| 9 | `exact_configuration_resolved` | exact configuration resolved (1). |
-| 10 | `inference_status` | inference status (1). |
-| 11 | `parent1_supported` | parent1 supported (1). |
-| 12 | `parent2_supported` | parent2 supported (1). |
-| 13 | `observed_parent_count_minimum` | observed parent count minimum (1). |
-| 14 | `observed_parent_count_maximum` | observed parent count maximum (1). |
-| 15 | `local_winner_parent_state` | local winning M0/M1/M2 state label (text). |
-| 16 | `selected_parent_state` | selected M0/M1/M2 state label (text). |
-| 17 | `local_parent1` | local parent1 (1). |
-| 18 | `local_parent2` | local parent2 (1). |
-| 19 | `graph_conflict` | graph conflict (1). |
-| 20 | `state_winner_margin` | state winner margin (nats). |
-| 21 | `conditional_identity_margin` | conditional identity margin (nats). |
-| 22 | `local_state_bootstrap_fraction` | local state bootstrap fraction (1). |
-| 23 | `local_state_lobo_fraction` | local state leave-one-unit-out (LOBO) fraction (1). |
-| 24 | `eligible_m2_pairs` | eligible m2 pairs (1). |
-| 25 | `scored_m2_pairs` | scored m2 pairs (1). |
-| 26 | `incomplete_m2_search` | incomplete m2 search (1). |
-| 27 | `graph_changed_local_configuration` | graph changed local configuration (1). |
-| 28 | `interpretation` | interpretation (1). |
-| 29 | `final_state_call` | final state call (1). |
-| 30 | `release_evidence` | release evidence (1). |
-
-## pedigree/alternative_explanations.csv
-
-Source: [`ALTERNATIVE_EXPLANATIONS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `sample` | sample identifier (text). |
-| 2 | `parent_state` | released M0/M1/M2 state label (text). |
-| 3 | `parent1` | first parent identifier, blank if this view releases no identity for that slot (text). |
-| 4 | `parent2` | second parent identifier, blank if this view releases no identity for that slot (text). |
-| 5 | `local_winner` | local winner (1). |
-| 6 | `graph_winner` | graph winner (1). |
-| 7 | `within_state_rank` | within state rank (1). |
-| 8 | `genetic_log_evidence` | genetic log evidence (nats). |
-| 9 | `structural_state_log_evidence` | structural state log evidence (nats). |
-| 10 | `structural_identity_eligible` | structural identity eligible (1). |
-| 11 | `direction_log_contribution` | direction log contribution (nats). |
-| 12 | `birth_order_log_contribution` | log P_hat + log multiplicity - input weight; includes normalizer, multiplicity (nats). |
-| 13 | `adjusted_state_log_evidence` | adjusted state log evidence (nats). |
-| 14 | `adjusted_identity_log_evidence` | adjusted identity log evidence (nats). |
-| 15 | `parent_state_log_prior` | parent state log prior (nats). |
-| 16 | `log_eligible_identity_multiplicity` | log eligible identity multiplicity (nats). |
-| 17 | `marginal_state_log_evidence` | marginal state log evidence (nats). |
-| 18 | `graph_decision_utility` | graph decision utility (nats). |
-
 ## pedigree/search_diagnostics.csv
 
 Source: [`SEARCH_DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
@@ -579,50 +430,6 @@ Source: [`SEARCH_DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/re
 | 11 | `selected_parent_at_screen_boundary` | selected parent at screen boundary (1). |
 | 12 | `m2_panel_capped` | the child's admitted M2 pairs exceeded the per-child cap, so its panel is incomplete (1). |
 
-## pedigree/exclusion_evidence.csv
-
-Source: [`EXCLUSION_EVIDENCE_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `sample` | sample identifier (text). |
-| 2 | `candidate_parent` | candidate parent (1). |
-| 3 | `log_e` | scalar exclusion log score (nats). |
-| 4 | `observed_sites` | observed sites (1). |
-| 5 | `certifiable` | whether the score can certify exclusion (1). |
-
-Interval-bearing products append `log_e_lower`, `log_e_upper`, `log_e_exact`, in that order. `log_e` is empty when the interval is not exact.
-
-## pedigree/exclusion_diagnostics.csv
-
-Source: [`EXCLUSION_DIAGNOSTICS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `sample` | sample identifier (text). |
-| 2 | `eligible_candidates` | eligible candidates (count). |
-| 3 | `compatible_candidates` | number of ordered items in pedigree/cell_items.csv (count). |
-| 4 | `supported_reverse_candidates` | number of ordered items in pedigree/cell_items.csv (count). |
-| 5 | `remaining_candidates` | number of ordered items in pedigree/cell_items.csv (count). |
-| 6 | `weakest_exclusion_log_e` | weakest exclusion log-evidence used for the released count (nats). |
-| 7 | `threshold_log_e` | required exclusion log-evidence threshold (nats). |
-| 8 | `complete_candidate_evidence` | complete candidate evidence (1). |
-| 9 | `released` | released (1). |
-| 10 | `release_conditional_on_supported_directions` | release conditional on supported directions (1). |
-
-Interval-bearing products append `weakest_exclusion_log_e_lower`, `weakest_exclusion_log_e_upper`, `weakest_exclusion_log_e_exact`, in that order.
-
-## pedigree/evidence_summary.csv
-
-Source: [`EVIDENCE_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `contig` | contig identifier (text). |
-| 2 | `informative_markers` | informative markers (1). |
-| 3 | `mean_minimum_ancestry_junctions` | mean minimum ancestry junctions, repaint's evidence-level release (painting bins). |
-| 4 | `mean_callable_haplotype_bins` | mean callable haplotype bins (1). |
-
 ## pedigree/chromosome_summary.csv
 
 Source: [`CHROMOSOME_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
@@ -635,68 +442,6 @@ Source: [`CHROMOSOME_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/re
 | 4 | `informative_markers` | informative markers (1). |
 | 5 | `omitted_reason` | omitted reason (1). |
 | 6 | `configured_morgans` | configured working-map Morgans of [0, the contig's last evidence position]: its fixed weight in |
-
-## pedigree/relative_contrasts.csv
-
-Source: [`RELATIVE_CONTRASTS_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `sample` | sample identifier (text). |
-| 2 | `candidate_parent` | candidate parent (1). |
-| 3 | `views` | views (1). |
-| 4 | `proxy_model` | proxy model (1). |
-| 5 | `m1_minus_second_degree_proxy_nats` | m1 minus second degree proxy nats (nats). |
-| 6 | `m1_minus_full_sib_proxy_nats` | m1 minus full sib proxy nats (nats). |
-| 7 | `usable_chromosomes` | usable chromosomes (1). |
-| 8 | `negative_chromosomes_second_degree` | negative chromosomes second degree (1). |
-| 9 | `negative_chromosomes_full_sib` | negative chromosomes full sib (1). |
-| 10 | `min_chromosome_contrast_second_degree` | min chromosome contrast second degree (1). |
-
-## pedigree/sibling_guard.csv
-
-Source: [`SIBLING_GUARD_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `parent` | proposed sequenced parent identifier (text). |
-| 2 | `child` | child identifier (text). |
-| 3 | `witnesses` | final family members after linked cleaning, excluding child and proposed parent (count). |
-| 4 | `set_aside` | witnesses at their prior-odds price under both hypotheses (count). |
-| 5 | `against` | witnesses contributing less than minus one nat (count). |
-| 6 | `supporting` | witnesses contributing more than one nat (count). |
-| 7 | `pair_score` | feasible minus best four-process pair log likelihood (nats). |
-| 8 | `family_score` | sum of priced witness contributions (nats). |
-| 9 | `score` | pair plus family score Lambda (nats). |
-| 10 | `call` | withheld, kept or untested; withdrawals are irreversible (text). |
-| 11 | `evidence_call` | call under final retained-edge premises (text). |
-| 12 | `withdrawal_iteration` | first withdrawal pass, zero when retained (count). |
-| 13 | `withholding_basis` | pair, family, transmission (PD29) or none; first-withdrawal basis is retained (text). |
-| 14 | `transmission_call` | PD29 family transmission vote on guard-retained edges: kept, withheld or untested (fewer than |
-| 15 | `transmission_witnesses` | witnesses retained for the PD29 test, after its cap (count). |
-| 16 | `transmission_segments` | scored 1-Morgan component segments (count). |
-| 17 | `transmission_score` | PD29 robust statistic, sum of capped segment log odds of PAR against the alternative; empty |
-| 18 | `transmission_alternative` | REL (one more full sib) or UNR (not in the family), the better alternative (text). |
-
-## exclusion interval columns
-
-Source: [`EXCLUSION_INTERVAL_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `log_e_lower` | lower exclusion log-evidence bound (nats). |
-| 2 | `log_e_upper` | upper exclusion log-evidence bound (nats). |
-| 3 | `log_e_exact` | whether exclusion log-evidence is exact (1). |
-
-## count interval columns
-
-Source: [`COUNT_INTERVAL_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `weakest_exclusion_log_e_lower` | weakest exclusion log e lower (nats). |
-| 2 | `weakest_exclusion_log_e_upper` | weakest exclusion log e upper (nats). |
-| 3 | `weakest_exclusion_log_e_exact` | weakest exclusion log e exact (1). |
 
 ## parent slot columns
 
@@ -713,28 +458,12 @@ Source: [`CELL_ITEM_COLUMNS`](../../haplotype_reconstruction/outputs/reports/ped
 | Position | Column | Meaning and unit |
 |---|---|---|
 | 1 | `source_table` | parent pedigree table basename, without .csv (text). |
-| 2 | `sample` | parent row's sample key; empty for sibling_guard (text). |
-| 3 | `parent` | sibling_guard parent key; empty for per-sample tables (text). |
-| 4 | `child` | sibling_guard child key; empty for per-sample tables (text). |
+| 2 | `sample` | parent row's sample key (text). |
+| 3 | `parent` | unused legacy parent key, empty (text). |
+| 4 | `child` | unused legacy child key, empty (text). |
 | 5 | `column` | original collection column in snake_case (text). |
 | 6 | `item` | zero-based item position in the original collection (1). |
 | 7 | `value` | JSON string or parent-configuration list of at most two sample names (text). |
-
-## pedigree/block_summary.csv
-
-Source: [`BLOCK_SUMMARY_COLUMNS`](../../haplotype_reconstruction/outputs/reports/pedigree.py).
-
-| Position | Column | Meaning and unit |
-|---|---|---|
-| 1 | `contig` | original informative chromosome identifier (text). |
-| 2 | `block` | zero-based block on the decision axis (1). |
-| 3 | `component` | original painting component index (1). |
-| 4 | `first_bin` | first bin in the original component, zero-based inclusive (1). |
-| 5 | `last_bin` | last bin in the original component, zero-based inclusive (1). |
-| 6 | `nominal_index` | occupied one-Morgan grid index in its component (1). |
-| 7 | `working_morgans` | configured map length assigned to the block, including its entering boundary (Morgans). |
-| 8 | `bins` | scored painting bins in the block (1). |
-| 9 | `informative_markers` | selected markers in the block (1). |
 
 ## quality/flagged_libraries.csv
 

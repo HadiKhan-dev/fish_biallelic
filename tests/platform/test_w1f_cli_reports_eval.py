@@ -61,9 +61,20 @@ def test_b084_budget_pedigree_empty_legacy_tables_column_order_and_strict_json(t
     )
     by_name = {path.name: path for path in written}
 
-    # Empty legacy row-dict tables stay cleanly headerless (no partial stubs, no stray regime column).
-    for empty_name in ("diagnostics.csv", "call_explanations.csv", "alternative_explanations.csv"):
-        assert by_name[empty_name].read_text() == "\n", empty_name
+    # Permanently empty pre-budget legacy tables are no longer emitted (A32-17 / A38-D03).
+    for retired in (
+        "diagnostics.csv",
+        "call_explanations.csv",
+        "alternative_explanations.csv",
+        "exclusion_evidence.csv",
+        "exclusion_diagnostics.csv",
+        "evidence_summary.csv",
+        "block_summary.csv",
+        "relative_contrasts.csv",
+        "sibling_guard.csv",
+    ):
+        assert retired not in by_name
+        assert not (tmp_path / "pedigree" / retired).exists()
 
     # Relationship tables place contamination_tier BEFORE regime.
     for rel_name in ("relationships.csv", "partial_relationships.csv", "complete_relationships.csv"):
@@ -71,19 +82,21 @@ def test_b084_budget_pedigree_empty_legacy_tables_column_order_and_strict_json(t
             header = next(csv.reader(handle))
         assert header[-2:] == ["contamination_tier", "regime"], (rel_name, header[-3:])
 
-    # Fixed-header empty tables retain their full header + regime.
-    for fixed_name in ("exclusion_evidence.csv", "exclusion_diagnostics.csv", "evidence_summary.csv"):
-        with by_name[fixed_name].open(newline="") as handle:
-            header = next(csv.reader(handle))
-        assert len(header) >= 5 and header[-1] == "regime", (fixed_name, header)
-
     # pedigree/summary.json is strictly valid RFC 8259 JSON (no bare NaN/Infinity tokens).
     raw = by_name["summary.json"].read_text()
     parsed = _strict_json_loads(raw)
     assert json.dumps(parsed, allow_nan=False)
     assert parsed["regime"] == "budget"
-    pj = parsed["painted_junctions_per_morgan"]
-    assert pj["median"] is None and pj["minimum"] is None and pj["maximum"] is None
+    for retired_key in (
+        "painted_junctions_per_morgan",
+        "map_scale",
+        "material",
+        "birth_order",
+        "exclusion",
+        "sibling_guard",
+        "label_allowances",
+    ):
+        assert retired_key not in parsed
 
 
 def test_b084_tables_write_json_and_record_mapping_sanitize_non_finite_floats(tmp_path):

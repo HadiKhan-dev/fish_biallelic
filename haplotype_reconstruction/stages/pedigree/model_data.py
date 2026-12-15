@@ -10,8 +10,15 @@ from typing import Any
 import numpy as np
 
 from ...core.errors import InputError
-from ...science.pedigree.budget import cluster, directional, individual, pair_features, propose, secondary
-from ...science.pedigree.budget.parameters import MODEL_SCHEMA_VERSION
+from ...science.pedigree.budget import (
+    DIRECTIONAL_NAMES,
+    EDGE_NAMES,
+    MODEL_SCHEMA_VERSION,
+    PAIR_NAMES,
+    SECONDARY_COLUMNS,
+    SIB_NAMES,
+    TRANSMIT_NAMES,
+)
 from ...store.identity import PACKAGED_ASSET_NAMES
 
 ASSET_PACKAGE = "haplotype_reconstruction.science.pedigree.budget"
@@ -22,17 +29,65 @@ CURVE_NAMES: tuple[str, ...] = ("npair", "nnone", "nsingle", "partial", "other",
 REQUIRED_ASSETS: tuple[str, ...] = PACKAGED_ASSET_NAMES
 
 _MODEL_SCHEMAS: dict[str, tuple[str, int, tuple[str, ...]]] = {
-    "j_pair.npz": ("trees", len(pair_features.NAMES), tuple(pair_features.NAMES)),
-    "h_models.npz": ("nodes", len(secondary.COLUMNS), tuple(secondary.COLUMNS)),
-    "transmit.npz": ("nodes", len(propose.PREDICTOR_NAMES), tuple(propose.PREDICTOR_NAMES)),
-    "edge.npz": ("nodes", len(individual.NAMES), tuple(individual.NAMES)),
-    "directional.npz": ("trees", len(directional.NAMES), tuple(directional.NAMES)),
-    "sib.npz": ("nodes", len(cluster.NAMES), tuple(cluster.NAMES)),
+    "j_pair.npz": ("trees", len(PAIR_NAMES), tuple(PAIR_NAMES)),
+    "h_models.npz": ("nodes", len(SECONDARY_COLUMNS), tuple(SECONDARY_COLUMNS)),
+    "transmit.npz": ("nodes", len(TRANSMIT_NAMES), tuple(TRANSMIT_NAMES)),
+    "edge.npz": ("nodes", len(EDGE_NAMES), tuple(EDGE_NAMES)),
+    "directional.npz": ("trees", len(DIRECTIONAL_NAMES), tuple(DIRECTIONAL_NAMES)),
+    "sib.npz": ("nodes", len(SIB_NAMES), tuple(SIB_NAMES)),
 }
 
 
+def _check_trees_acyclic(name: str, tree_arr: np.ndarray) -> None:
+    """Reject cyclic decision trees that would hang inside @njit evaluators."""
+    n_nodes = tree_arr.shape[-2]
+    flat = tree_arr.reshape(-1, n_nodes, 4)
+    feat = flat[..., 0]
+    internal = feat >= 0.0
+    if not np.any(internal):
+        return
+    node_idx = np.arange(n_nodes, dtype=np.float64)[None, :]
+    if np.all(flat[..., 2][internal] > np.broadcast_to(node_idx, feat.shape)[internal]) and np.all(
+        flat[..., 3][internal] > np.broadcast_to(node_idx, feat.shape)[internal]
+    ):
+        return
+    # Exact 3-color iterative DFS for any non-topologically numbered tree.
+    for tree in flat:
+        color = [0] * n_nodes  # 0=unvisited, 1=visiting, 2=done
+        for start in range(n_nodes):
+            if color[start] != 0 or tree[start, 0] < 0.0:
+                continue
+            stack: list[tuple[int, bool]] = [(start, False)]
+            while stack:
+                node, expanded = stack.pop()
+                if expanded:
+                    color[node] = 2
+                    continue
+                if color[node] == 2:
+                    continue
+                if color[node] == 1:
+                    raise InputError(f"{name}: tree contains a cycle")
+                color[node] = 1
+                stack.append((node, True))
+                if tree[node, 0] >= 0.0:
+                    for child in (int(tree[node, 2]), int(tree[node, 3])):
+                        if color[child] == 1:
+                            raise InputError(f"{name}: tree contains a cycle")
+                        if color[child] == 0:
+                            stack.append((child, False))
+
+
+def _require_int_scalar(name: str, key: str, raw: Any) -> int:
+    arr = np.asarray(raw)
+    if arr.size != 1 or arr.ndim > 1:
+        raise InputError(f"{name}: malformed model schema metadata '{key}'")
+    if arr.dtype.kind not in "iu":
+        raise InputError(f"{name}: model schema metadata '{key}' must be an integer")
+    return int(arr.item())
+
+
 def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
-    """Validate structure, finiteness, tree indices, and (when present or strict) v2 feature schema of a model npz."""
+    """Validate structure, finiteness, tree indices, acyclicity, and (when present or strict) v2 feature schema."""
     if name not in _MODEL_SCHEMAS:
         raise InputError(f"unknown fitted pedigree model asset: {name}")
     tree_key, expected_n, expected_names = _MODEL_SCHEMAS[name]
@@ -51,7 +106,13 @@ def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
     if name == "h_models.npz":
         if base_arr.shape != (2,):
             raise InputError(f"{name}: 'intercept' must have shape (2,), got {base_arr.shape}")
-        if tree_arr.ndim != 4 or tree_arr.shape[0] != 2 or tree_arr.shape[1] < 1 or tree_arr.shape[2] < 1 or tree_arr.shape[3] != 4:
+        if (
+            tree_arr.ndim != 4
+            or tree_arr.shape[0] != 2
+            or tree_arr.shape[1] < 1
+            or tree_arr.shape[2] < 1
+            or tree_arr.shape[3] != 4
+        ):
             raise InputError(f"{name}: '{tree_key}' must have shape (2, T, N, 4), got {tree_arr.shape}")
     elif name == "transmit.npz":
         if base_arr.size != 1 or base_arr.ndim > 1:
@@ -81,18 +142,16 @@ def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
             or not np.all((right >= 0.0) & (right < n_nodes))
         ):
             raise InputError(f"{name}: tree child indices must be integers in [0, {n_nodes - 1}]")
+        _check_trees_acyclic(name, tree_arr)
     schema_keys = ("schema_version", "n_features", "feature_names")
     present = [k for k in schema_keys if k in fp]
     if strict_schema or present:
         missing_meta = [k for k in schema_keys if k not in fp]
         if missing_meta:
             raise InputError(f"{name}: missing model schema metadata: {', '.join(missing_meta)}")
-        try:
-            version = int(np.asarray(fp["schema_version"]).item())
-            n_feat = int(np.asarray(fp["n_features"]).item())
-            names_raw = np.asarray(fp["feature_names"])
-        except (TypeError, ValueError) as exc:
-            raise InputError(f"{name}: malformed model schema metadata") from exc
+        version = _require_int_scalar(name, "schema_version", fp["schema_version"])
+        n_feat = _require_int_scalar(name, "n_features", fp["n_features"])
+        names_raw = np.asarray(fp["feature_names"])
         if version != MODEL_SCHEMA_VERSION:
             raise InputError(f"{name}: model schema_version {version} != expected {MODEL_SCHEMA_VERSION}")
         if n_feat != expected_n:
@@ -231,16 +290,6 @@ def _load_tables(root: Any) -> np.ndarray:
 
 
 @functools.cache
-def _cached_pair_table() -> tuple[float, np.ndarray]:
-    return _load_pair_table(_asset_root())
-
-
-@functools.cache
-def _cached_forests() -> tuple[np.ndarray, np.ndarray]:
-    return _load_forests(_asset_root())
-
-
-@functools.cache
 def _cached_models() -> tuple[
     tuple[float, np.ndarray, np.ndarray, np.ndarray],
     float,
@@ -253,22 +302,6 @@ def _cached_models() -> tuple[
 @functools.cache
 def _cached_tables() -> np.ndarray:
     return _load_tables(_asset_root())
-
-
-def pair_table(folder: Path | None = None) -> tuple[float, np.ndarray]:
-    base, trees = _cached_pair_table() if _use_packaged(folder) else _load_pair_table(_asset_root(folder))
-    return base, _writable_f64(trees)
-
-
-def forests(folder: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
-    intercept, nodes = _cached_forests() if _use_packaged(folder) else _load_forests(_asset_root(folder))
-    return _writable_f64(intercept), _writable_f64(nodes)
-
-
-def upstream(folder: Path | None = None) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-    base, trees = pair_table(folder)
-    intercept, nodes = forests(folder)
-    return base, trees, intercept, nodes
 
 
 def models(

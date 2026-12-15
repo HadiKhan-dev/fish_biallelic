@@ -71,7 +71,6 @@ pass restored a best-F panel run their own complete pass.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import itertools
 import math
@@ -86,7 +85,7 @@ import numpy as np
 from numba import prange
 from numpy.typing import NDArray
 
-from haplotype_reconstruction.contracts.assembly import BestFReplacement, CountDecisionRecord, CountPass
+from haplotype_reconstruction.contracts.assembly import CountDecisionRecord, CountPass
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel
@@ -102,13 +101,11 @@ from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 _FOUNDER_GATE_ADMITS = FounderGate.admits
 from .acceptance import TOL
 from .capabilities import RefinementExecution
-from .ledger import FitLedger
 
 if TYPE_CHECKING:
     from .fit import SweepEngine
 
 from .objective import (
-    CENTER,
     SCORE_DOSAGE_BYTES,
     centred,
     forward_sites,
@@ -127,36 +124,11 @@ from .parameters import (
     FAMILY_BYTES,
 )
 from .reductions import panel_objective
-from .window import capacity, cover, locate, samples_of, site_cost, site_logs, stretch
-from .work_limit import WindowWorkState
+from .window import capacity, cover, locate, samples_of, site_cost, site_logs
 from .workspace import sample_ranges, sample_threads
 
 
 # ------------------------------------------------------------------ optimistic count bound
-@kernel(overloads=overloads_for(__name__, "_block_sample_scores"), cache=True, nogil=True)
-def _block_sample_scores(haps, win, start, stop, removed):
-    """Per-sample optimistic scores of one block: its rows (minus row `removed` if >= 0) as a free
-    panel with the target K's switch costs (the window's), every sample's chain started fresh at the
-    block (the transition into the block's first informative site is free: switch costs are >= 0)."""
-    rows = np.arange(len(haps))
-    if removed >= 0:
-        rows = rows[rows != removed]
-    first, second = unordered_pairs(len(rows))
-    dos = np.empty((stop - start, len(first)), np.int8)
-    for j in range(stop - start):
-        for q in range(len(first)):
-            dos[j, q] = pair_code7(haps[rows[first[q]], j], haps[rows[second[q]], j])
-    samples = samples_of(win)
-    result = np.empty(samples, np.float64)
-    R = np.empty(len(rows))
-    e = np.empty(7)
-    for s in range(samples):
-        row = np.zeros(len(first), np.float64)
-        forward_sites(row, dos, start, win, s, start, stop, R, e)
-        result[s] = row_max(row)
-    return result
-
-
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _fused_step_mapped(row, c, R, Rn, ec, flat_dos, row_off, col_map, use_map, scanned):
     """Fused transition + emission + founder-maxima scan reading a flat block dosage row (optionally column-mapped)."""
@@ -343,6 +315,575 @@ def option_scores(leaves, offsets, win, target):
                 sigma[opt, s] = row_max(row)
         b0 = b1
     return sigma, option_offsets
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _block_endpoints(leaves, offsets, win):
+    """Per-block forward-end and backward-start allele summaries (minus block max M_blk) plus boundary
+    switch costs for the coupled super-block deletion bound (A20-03).
+
+    For each block b (with R_b local rows) and sample s:
+      - M_blk[b, s] = max_q F_end[b](s, q) = max_q B_start[b](s, q)
+      - f1[row_off[b] + u, s]    = max_v F_end[b](s, (u, v)) - M_blk[b, s] <= 0
+      - f_hom[row_off[b] + u, s] = F_end[b](s, (u, u)) - M_blk[b, s] <= 0
+      - b1[row_off[b] + u, s]    = max_v B_start[b](s, (u, v)) - M_blk[b, s] <= 0
+      - b_hom[row_off[b] + u, s] = B_start[b](s, (u, u)) - M_blk[b, s] <= 0
+      - c_cross[b, s] (b < B-1)  = finite switch cost entering first informative site of block b+1
+                                   when block b also has an informative site for sample s, else 0.0.
+    """
+    samples = samples_of(win)
+    blocks = len(leaves)
+    row_off = np.zeros(blocks + 1, np.int64)
+    block_rows = np.empty(blocks, np.int64)
+    for b in range(blocks):
+        r_b = len(leaves[b])
+        block_rows[b] = r_b
+        row_off[b + 1] = row_off[b] + r_b
+    total_rows = row_off[blocks]
+    m_blk = np.zeros((blocks, samples), np.float64)
+    f1 = np.zeros((total_rows, samples), np.float64)
+    f_hom = np.zeros((total_rows, samples), np.float64)
+    b1 = np.zeros((total_rows, samples), np.float64)
+    b_hom = np.zeros((total_rows, samples), np.float64)
+    has_inf = np.zeros((blocks, samples), np.bool_)
+    first_cost = np.zeros((blocks, samples), np.float64)
+    win_cap = capacity(win)
+    b0 = 0
+    while b0 < blocks:
+        b1_blk = b0 + 1
+        dos_total = (offsets[b1_blk] - offsets[b0]) * (block_rows[b0] * (block_rows[b0] + 1) // 2)
+        while b1_blk < blocks:
+            next_sites = offsets[b1_blk + 1] - offsets[b0]
+            next_dos = (offsets[b1_blk + 1] - offsets[b1_blk]) * (
+                block_rows[b1_blk] * (block_rows[b1_blk] + 1) // 2
+            )
+            if next_sites > win_cap or dos_total + next_dos > SCORE_DOSAGE_BYTES:
+                break
+            dos_total += next_dos
+            b1_blk += 1
+        cover(win, offsets[b0], offsets[b1_blk], 0, samples, False)
+        n_blk = b1_blk - b0
+        dos_base = np.empty(n_blk, np.int64)
+        dos_stride = np.empty(n_blk, np.int64)
+        pos = 0
+        for bi in range(n_blk):
+            blk = b0 + bi
+            r_b = block_rows[blk]
+            q_b = r_b * (r_b + 1) // 2
+            dos_base[bi] = pos
+            dos_stride[bi] = q_b
+            pos += (offsets[blk + 1] - offsets[blk]) * q_b
+        flat_dos = np.empty(pos, np.int8)
+        for bi in range(n_blk):
+            blk = b0 + bi
+            haps = leaves[blk]
+            r_b = block_rows[blk]
+            q_b = dos_stride[bi]
+            base_b = dos_base[bi]
+            length = offsets[blk + 1] - offsets[blk]
+            p1, p2 = unordered_pairs(r_b)
+            for j in prange(length):
+                roff = base_b + j * q_b
+                for q in range(q_b):
+                    flat_dos[roff + q] = pair_code7(haps[p1[q], j], haps[p2[q], j])
+        for task in prange(n_blk * samples):
+            bi = task // samples
+            s = task % samples
+            blk = b0 + bi
+            r_b = block_rows[blk]
+            q_b = dos_stride[bi]
+            base_b = dos_base[bi]
+            lo = offsets[blk]
+            hi = offsets[blk + 1]
+            ro = row_off[blk]
+            row = np.zeros(q_b, np.float64)
+            R = np.empty(r_b, np.float64)
+            e = np.empty(7)
+            ec = np.empty(7)
+            first_j = -1
+            seen = False
+            for j in range(lo, hi):
+                fj, kj, rj = locate(win, s, j)
+                if not site_logs(win, s, fj, kj, rj, e):
+                    continue
+                if not seen:
+                    first_j = j
+                    cv = site_cost(win, s, fj, kj, rj)
+                    first_cost[blk, s] = cv if cv < np.inf else 0.0
+                    has_inf[blk, s] = True
+                    seen = True
+                else:
+                    cv = site_cost(win, s, fj, kj, rj)
+                    if cv < np.inf:
+                        transition(row, cv, R)
+                centred(e, ec)
+                roff = base_b + (j - lo) * q_b
+                for q in range(q_b):
+                    row[q] += ec[flat_dos[roff + q]]
+            mb = row_max(row)
+            m_blk[blk, s] = mb
+            for u in range(r_b):
+                f1[ro + u, s] = -np.inf
+            q = 0
+            for u in range(r_b):
+                for t in range(r_b - u):
+                    v = row[q + t] - mb
+                    if v > f1[ro + u, s]:
+                        f1[ro + u, s] = v
+                    if v > f1[ro + u + t, s]:
+                        f1[ro + u + t, s] = v
+                    if t == 0:
+                        f_hom[ro + u, s] = v
+                q += r_b - u
+            # Exact backward pass through block blk with no transition before first_j.
+            if first_j >= 0:
+                for q in range(q_b):
+                    row[q] = 0.0
+                owed = False
+                owed_c = 0.0
+                for j in range(hi - 1, first_j - 1, -1):
+                    fj, kj, rj = locate(win, s, j)
+                    if not site_logs(win, s, fj, kj, rj, e):
+                        continue
+                    if owed:
+                        transition(row, owed_c, R)
+                    centred(e, ec)
+                    roff = base_b + (j - lo) * q_b
+                    for q in range(q_b):
+                        row[q] += ec[flat_dos[roff + q]]
+                    if j > first_j:
+                        cv = site_cost(win, s, fj, kj, rj)
+                        owed = cv < np.inf
+                        owed_c = cv
+                    else:
+                        owed = False
+                mb_b = row_max(row)
+                for u in range(r_b):
+                    b1[ro + u, s] = -np.inf
+                q = 0
+                for u in range(r_b):
+                    for t in range(r_b - u):
+                        v = row[q + t] - mb_b
+                        if v > b1[ro + u, s]:
+                            b1[ro + u, s] = v
+                        if v > b1[ro + u + t, s]:
+                            b1[ro + u + t, s] = v
+                        if t == 0:
+                            b_hom[ro + u, s] = v
+                    q += r_b - u
+            else:
+                for u in range(r_b):
+                    b1[ro + u, s] = 0.0
+                    b_hom[ro + u, s] = 0.0
+        b0 = b1_blk
+    c_cross = np.zeros((max(0, blocks - 1), samples), np.float64)
+    for b in range(blocks - 1):
+        for s in range(samples):
+            if has_inf[b, s] and has_inf[b + 1, s]:
+                c_cross[b, s] = first_cost[b + 1, s]
+    return row_off, m_blk, f1, f_hom, b1, b_hom, c_cross
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _pigeonhole_block_scores(leaves, offsets, win, blocks_idx, omit_rows):
+    """Exact single-block omission scores for blocks with R_b > target + 1 (pigeonhole subset A_b of
+    size target + 1): every Y in P_{target} must omit at least one row rem in A_b."""
+    samples = samples_of(win)
+    n_p = len(blocks_idx)
+    k_opts = omit_rows.shape[1]
+    out = np.empty((n_p * k_opts, samples), np.float64)
+    for pi in range(n_p):
+        blk = blocks_idx[pi]
+        lo = offsets[blk]
+        hi = offsets[blk + 1]
+        haps = leaves[blk]
+        r_b = len(haps)
+        r_sub = r_b - 1
+        q_b = r_b * (r_b + 1) // 2
+        q_sub = r_sub * (r_sub + 1) // 2
+        cover(win, lo, hi, 0, samples, False)
+        p1, p2 = unordered_pairs(r_b)
+        length = hi - lo
+        flat_dos = np.empty(length * q_b, np.int8)
+        for j in prange(length):
+            roff = j * q_b
+            for q in range(q_b):
+                flat_dos[roff + q] = pair_code7(haps[p1[q], j], haps[p2[q], j])
+        full_pair = np.empty((r_b, r_b), np.int64)
+        qi = 0
+        for a in range(r_b):
+            for c in range(a, r_b):
+                full_pair[a, c] = qi
+                full_pair[c, a] = qi
+                qi += 1
+        maps = np.empty((k_opts, q_sub), np.int64)
+        for oi in range(k_opts):
+            rem = omit_rows[pi, oi]
+            qo = 0
+            for a in range(r_b):
+                if a == rem:
+                    continue
+                for c in range(a, r_b):
+                    if c == rem:
+                        continue
+                    maps[oi, qo] = full_pair[a, c]
+                    qo += 1
+        for task in prange(k_opts * samples):
+            oi = task // samples
+            s = task % samples
+            row = np.zeros(q_sub, np.float64)
+            R = np.empty(r_sub, np.float64)
+            e = np.empty(7)
+            _forward_sites_mapped(row, flat_dos, 0, q_b, maps[oi], True, win, s, lo, hi, R, e)
+            out[pi * k_opts + oi, s] = row_max(row)
+    return out
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _dual_boundary_savings(row_off, f1, f_hom, b1, b_hom, c_cross, target, n_iter):
+    """Exact Lagrangian dual upper-bound tightening across every adjacent boundary b -> b+1.
+
+    For any Y in P_{target}, Y has at most `target` edges E_b subset R_b x R_{b+1} across b -> b+1.
+    For any tau[s] >= 0 and sample weights alpha >= 0:
+      sum_s alpha_s * (score_s(Y; [b, b+2)) - M_b[s] - M_{b+1}[s])
+        <= sum_s alpha_s * (-2*cs[s] + 2*tau[s]) + sum_{top target e} sum_s alpha_s * excess[s, e],
+    where excess[s, e] = max(0, w_e[s, e] - tau[s], hom_e[s, e] - 2*tau[s]).
+    Optimizes tau[b, s] >= 0 per boundary via subgradient descent to minimize the point upper bound.
+    """
+    n_bounds = len(row_off) - 2
+    samples = c_cross.shape[1]
+    savings = np.zeros(n_bounds, np.float64)
+    best_tau = np.zeros((n_bounds, samples), np.float64)
+    for b in prange(n_bounds):
+        ra0 = row_off[b]
+        ra = row_off[b + 1] - ra0
+        rb0 = row_off[b + 1]
+        rb = row_off[b + 2] - rb0
+        n_edges = ra * rb
+        if n_edges <= target or samples == 0:
+            continue
+        w_e = np.empty((samples, n_edges), np.float64)
+        hom_e = np.empty((samples, n_edges), np.float64)
+        cs = c_cross[b]
+        for s in range(samples):
+            c_val = cs[s]
+            c2 = 2.0 * c_val
+            e_idx = 0
+            for u in range(ra):
+                do = f1[ra0 + u, s]
+                dho = f_hom[ra0 + u, s]
+                for v in range(rb):
+                    wv = 0.5 * (do + b1[rb0 + v, s]) + c_val
+                    w_e[s, e_idx] = wv if wv > 0.0 else 0.0
+                    hv = dho + b_hom[rb0 + v, s] + c2
+                    hom_e[s, e_idx] = hv if hv > 0.0 else 0.0
+                    e_idx += 1
+        tau = np.zeros(samples, np.float64)
+        tot_e = np.empty(n_edges, np.float64)
+        top_idx = np.empty(target, np.int64)
+        top_val = np.empty(target, np.float64)
+        best_val = 0.0
+        for it in range(n_iter):
+            for e_idx in range(n_edges):
+                tot_e[e_idx] = 0.0
+            base_sum = 0.0
+            for s in range(samples):
+                t_s = tau[s]
+                t2 = 2.0 * t_s
+                base_sum += -2.0 * cs[s] + t2
+                for e_idx in range(n_edges):
+                    ex1 = w_e[s, e_idx] - t_s
+                    ex2 = hom_e[s, e_idx] - t2
+                    ex = ex1 if ex1 > ex2 else ex2
+                    if ex > 0.0:
+                        tot_e[e_idx] += ex
+            # Find top `target` edges by tot_e[e_idx].
+            for k_i in range(target):
+                top_val[k_i] = -1.0
+                top_idx[k_i] = -1
+            for e_idx in range(n_edges):
+                val = tot_e[e_idx]
+                if val > top_val[target - 1]:
+                    pos = target - 1
+                    while pos > 0 and val > top_val[pos - 1]:
+                        top_val[pos] = top_val[pos - 1]
+                        top_idx[pos] = top_idx[pos - 1]
+                        pos -= 1
+                    top_val[pos] = val
+                    top_idx[pos] = e_idx
+            edge_sum = 0.0
+            for k_i in range(target):
+                if top_idx[k_i] >= 0:
+                    edge_sum += top_val[k_i]
+            cur_val = base_sum + edge_sum
+            if cur_val < best_val:
+                best_val = cur_val
+                for s in range(samples):
+                    best_tau[b, s] = tau[s]
+            step = 1.5 / (1.0 + 0.15 * it)
+            for s in range(samples):
+                t_s = tau[s]
+                t2 = 2.0 * t_s
+                grad = 2.0
+                for k_i in range(target):
+                    e_idx = top_idx[k_i]
+                    if e_idx < 0:
+                        continue
+                    ex1 = w_e[s, e_idx] - t_s
+                    ex2 = hom_e[s, e_idx] - t2
+                    if ex2 > 0.0 and ex2 > ex1:
+                        grad -= 2.0
+                    elif ex1 > 0.0:
+                        grad -= 1.0
+                nt = t_s - step * grad
+                tau[s] = nt if nt > 0.0 else 0.0
+        savings[b] = best_val
+    return savings, best_tau
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _pair_replicates_upper(weights, m_a, m_b, f1_a, fh_a, b1_b, bh_b, cs, tau, target):
+    """Exact replicate-wise upper bound on [b, b+2) for all bootstrap weight rows `weights[r, s] >= 0`."""
+    replicates, samples = weights.shape
+    ra = f1_a.shape[0]
+    rb = b1_b.shape[0]
+    n_edges = ra * rb
+    k_top = target if target < n_edges else n_edges
+    base_s = np.empty(samples, np.float64)
+    excess = np.empty((samples, n_edges), np.float64)
+    for s in range(samples):
+        c_val = cs[s]
+        c2 = 2.0 * c_val
+        t_s = tau[s]
+        t2 = 2.0 * t_s
+        base_s[s] = m_a[s] + m_b[s] - c2 + t2
+        e_idx = 0
+        for u in range(ra):
+            do = f1_a[u, s]
+            dho = fh_a[u, s]
+            for v in range(rb):
+                wv = 0.5 * (do + b1_b[v, s]) + c_val
+                if wv < 0.0:
+                    wv = 0.0
+                hv = dho + bh_b[v, s] + c2
+                if hv < 0.0:
+                    hv = 0.0
+                ex1 = wv - t_s
+                ex2 = hv - t2
+                ex = ex1 if ex1 > ex2 else ex2
+                excess[s, e_idx] = ex if ex > 0.0 else 0.0
+                e_idx += 1
+    out = np.empty(replicates, np.float64)
+    for r in prange(replicates):
+        b_tot = 0.0
+        for s in range(samples):
+            w_rs = weights[r, s]
+            if w_rs != 0.0:
+                b_tot += w_rs * base_s[s]
+        top_val = np.empty(k_top, np.float64)
+        for k_i in range(k_top):
+            top_val[k_i] = -1.0
+        for e_idx in range(n_edges):
+            ev = 0.0
+            for s in range(samples):
+                w_rs = weights[r, s]
+                if w_rs != 0.0:
+                    ev += w_rs * excess[s, e_idx]
+            if k_top > 0 and ev > top_val[k_top - 1]:
+                pos = k_top - 1
+                while pos > 0 and ev > top_val[pos - 1]:
+                    top_val[pos] = top_val[pos - 1]
+                    pos -= 1
+                top_val[pos] = ev
+        for k_i in range(k_top):
+            if top_val[k_i] > 0.0:
+                b_tot += top_val[k_i]
+        out[r] = b_tot
+    return out
+
+
+def _coupled_deletion_bound_excludes(
+    ws,
+    X,
+    scores_all,
+    sigma_old,
+    option_offsets,
+    normalisers_all,
+    terms,
+    rule,
+    seed_key,
+    view,
+    budget,
+):
+    """Coupled 2-block Lagrangian dual + R_b > K pigeonhole deletion bound (A20-03).
+
+    Eliminates the O(K^4)-O(K^5) cliff on IBD chromosomes (where R_b < K or R_b > K defeats single-block
+    option_scores). Returns (excluded, band_bound, optimistic_score) using the exact same point test,
+    canonical sample order, tie checks, and bootstrap seed stream as count_criterion.deletion_bound_excludes.
+    """
+    blocks = ws.blocks
+    target = len(X) - 1
+    if blocks < 2 or target < 1:
+        return False, None, None
+    win = ws.windows.view(target)
+    with budget.scope(sample_threads(ws.samples, budget)):
+        row_off, m_blk_all, f1_all, fh_all, b1_all, bh_all, c_cross_all = _block_endpoints(ws.leaves, ws.offsets, win)
+    # Score R_b > target + 1 blocks via exact pigeonhole subset A_b of size target + 1 (preferring X's rows).
+    pigeon_blocks = [b for b in range(blocks) if len(ws.leaves[b]) > target + 1]
+    pigeon_map: dict[int, NDArray[np.float64]] = {}
+    if pigeon_blocks:
+        k_opts = target + 1
+        omit_rows = np.empty((len(pigeon_blocks), k_opts), np.int64)
+        for pi, b in enumerate(pigeon_blocks):
+            r_b = len(ws.leaves[b])
+            seen_r: list[int] = []
+            for v in X[:, b].tolist():
+                iv = int(v)
+                if 0 <= iv < r_b and iv not in seen_r:
+                    seen_r.append(iv)
+                    if len(seen_r) == k_opts:
+                        break
+            for iv in range(r_b):
+                if len(seen_r) == k_opts:
+                    break
+                if iv not in seen_r:
+                    seen_r.append(iv)
+            omit_rows[pi] = seen_r
+        with budget.scope(sample_threads(ws.samples, budget)):
+            p_sigma = _pigeonhole_block_scores(
+                ws.leaves, ws.offsets, win, np.asarray(pigeon_blocks, np.int64), omit_rows
+            )
+        for pi, b in enumerate(pigeon_blocks):
+            pigeon_map[b] = p_sigma[pi * k_opts : (pi + 1) * k_opts]
+
+    # Restrict sample axis to the informative samples (`view`) matching count_criterion.deletion_bound_excludes.
+    score_v = np.asarray(view(scores_all), np.float64)
+    norm_v = np.asarray(view(normalisers_all), np.float64)
+    samples = len(score_v)
+    if samples == 0:
+        return False, None, None
+    if view.rows is None:
+        m_blk = m_blk_all
+        f1, fh, b1, bh, c_cross = f1_all, fh_all, b1_all, bh_all, c_cross_all
+        sigma_v = sigma_old
+        pigeon_v = pigeon_map
+    else:
+        idx = view.rows
+        m_blk = np.ascontiguousarray(m_blk_all[:, idx])
+        f1 = np.ascontiguousarray(f1_all[:, idx])
+        fh = np.ascontiguousarray(fh_all[:, idx])
+        b1 = np.ascontiguousarray(b1_all[:, idx])
+        bh = np.ascontiguousarray(bh_all[:, idx])
+        c_cross = np.ascontiguousarray(c_cross_all[:, idx])
+        sigma_v = np.ascontiguousarray(sigma_old[:, idx])
+        pigeon_v = {b: np.ascontiguousarray(arr[:, idx]) for b, arr in pigeon_map.items()}
+
+    with budget.scope(sample_threads(max(1, blocks - 1), budget)):
+        savings, best_tau = _dual_boundary_savings(row_off, f1, fh, b1, bh, c_cross, target, 25)
+
+    # Optimal disjoint partition of 0..blocks-1 into singletons {b} and adjacent pairs {(b, b+1)}.
+    single_opts: list[NDArray[np.float64]] = []
+    single_pt = np.empty(blocks, np.float64)
+    for b in range(blocks):
+        if b in pigeon_v:
+            blk_sig = pigeon_v[b]
+        else:
+            blk_sig = sigma_v[int(option_offsets[b]) : int(option_offsets[b + 1])]
+        single_opts.append(blk_sig)
+        single_pt[b] = float(blk_sig.sum(axis=1).max())
+    pair_pt = np.empty(blocks - 1, np.float64)
+    m_sums = m_blk.sum(axis=1)
+    for b in range(blocks - 1):
+        pair_pt[b] = float(m_sums[b] + m_sums[b + 1] + savings[b])
+
+    dp = np.empty(blocks + 1, np.float64)
+    take_pair = np.zeros(blocks + 1, np.bool_)
+    dp[0] = 0.0
+    for b in range(1, blocks + 1):
+        v_single = dp[b - 1] + single_pt[b - 1]
+        if b >= 2:
+            v_pair = dp[b - 2] + pair_pt[b - 2]
+            if v_pair < v_single:
+                dp[b] = v_pair
+                take_pair[b] = True
+                continue
+        dp[b] = v_single
+
+    optimistic = float(dp[blocks] + norm_v.sum())
+    F = panel_objective(scores_all)
+    charge = terms.threshold + samples * terms.start
+    tolerance = COUNT_BOUND_RELATIVE * max(1.0, abs(F), abs(optimistic), abs(charge))
+    whole = float(score_v.sum()) - optimistic
+    if not whole - samples * terms.start - terms.threshold > tolerance:
+        return False, None, optimistic
+
+    # Reconstruct chosen partition: disjoint singletons and adjacent pairs.
+    chosen_singles: list[int] = []
+    chosen_pairs: list[int] = []
+    cur = blocks
+    while cur > 0:
+        if take_pair[cur]:
+            chosen_pairs.append(cur - 2)
+            cur -= 2
+        else:
+            chosen_singles.append(cur - 1)
+            cur -= 1
+
+    # Match count_criterion.deletion_bound_excludes' canonical sample ordering and unresolved-tie guard.
+    if not np.all(np.isfinite(score_v)):
+        return False, None, optimistic
+    if not count_criterion._has_ties(score_v):
+        order = np.argsort(score_v, kind="stable")
+    else:
+        keys = count_criterion._resolve_sample_keys(view.sample_keys, samples)
+        if keys is None:
+            return False, None, optimistic
+        order = np.lexsort((keys, score_v))
+        score_ord = score_v[order]
+        keys_ord = keys[order]
+        for idx_s in range(samples - 1):
+            if score_ord[idx_s] == score_ord[idx_s + 1] and keys_ord[idx_s] == keys_ord[idx_s + 1]:
+                return False, None, optimistic
+
+    score_o = np.ascontiguousarray(score_v[order])
+    norm_o = np.ascontiguousarray(norm_v[order])
+    index = count_criterion._resampled_individuals(
+        count_criterion.bootstrap_seed(seed_key), int(rule.bootstrap_resamples), samples
+    )
+    replicates = len(index)
+    rep_off = np.repeat(np.arange(replicates) * samples, index.shape[1])
+    weights = np.bincount(rep_off + index.ravel(), minlength=replicates * samples).reshape(replicates, samples)
+    weights = np.ascontiguousarray(weights, np.float64)
+
+    u_rep = np.zeros(replicates, np.float64)
+    if chosen_singles:
+        sing_sig = np.vstack([single_opts[b][:, order] for b in chosen_singles])
+        sing_starts = np.zeros(len(chosen_singles), np.int64)
+        pos = 0
+        for idx_b, b in enumerate(chosen_singles):
+            sing_starts[idx_b] = pos
+            pos += len(single_opts[b])
+        u_rep += count_criterion._summed_optimum(sing_sig, sing_starts, weights)
+    if chosen_pairs:
+        with budget.scope(sample_threads(replicates, budget)):
+            for b in chosen_pairs:
+                ra0, ra1 = int(row_off[b]), int(row_off[b + 1])
+                rb0, rb1 = ra1, int(row_off[b + 2])
+                u_rep += _pair_replicates_upper(
+                    weights,
+                    np.ascontiguousarray(m_blk[b, order]),
+                    np.ascontiguousarray(m_blk[b + 1, order]),
+                    np.ascontiguousarray(f1[ra0:ra1, order]),
+                    np.ascontiguousarray(fh[ra0:ra1, order]),
+                    np.ascontiguousarray(b1[rb0:rb1, order]),
+                    np.ascontiguousarray(bh[rb0:rb1, order]),
+                    np.ascontiguousarray(c_cross[b, order]),
+                    np.ascontiguousarray(best_tau[b, order]),
+                    target,
+                )
+    replicate_bounds = weights @ score_o - u_rep - weights @ norm_o - samples * terms.start - terms.threshold
+    band_bound = float(np.quantile(replicate_bounds, (1.0 - float(rule.bootstrap_level)) / 2.0))
+    return bool(band_bound > tolerance), band_bound, optimistic
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -533,49 +1074,48 @@ def _family_scores(engine, choices, shape, budget):
     )
     if nbytes > FAMILY_BYTES:
         return None
-    with budget.reserve(nbytes, label="founder_refinement count family"):
-        slabs = np.zeros((int(offsets[-1]), founders, width), np.int16)
-        for u, (b, (cells, unit)) in enumerate(zip(unit_blocks, combos, strict=False)):
-            leaf = ws.leaves[b]
-            for c, picks in enumerate(unit):
-                rows = base_rows[:, b].copy()
-                for i, pick in zip(cells, picks, strict=False):
-                    rows[i // blocks] = choices[i][pick]
-                slabs[offsets[u] + c, :, : unit_stop[u] - unit_start[u]] = leaf[rows]
-        with budget.scope(sample_threads(ws.samples, budget)):
-            base = selected_alleles(ws.leaves, ws.offsets, np.ascontiguousarray(base_rows))
-        raw = np.empty((ws.samples, members))
-        for s0, s1, _ in sample_ranges(ws.samples, budget):
-            # A streaming component reads each sample range through windows that hold every site of a
-            # bounded slice of its samples (stages.assembly.storage.Windows.samples_view).
-            for c0, c1 in ws.windows.sample_slices(s0, s1):
-                with budget.scope(sample_threads(c1 - c0, budget)):
-                    _family_forward(
-                        base,
-                        ws.windows.samples_view(founders, c0, c1),
-                        c0,
-                        c1,
-                        unit_start,
-                        unit_stop,
-                        offsets,
-                        slabs,
-                        raw[c0:c1],
-                    )
-        del slabs, base
-        # Depth-first leaf -> product index (cells in founder-major order, the last cell fastest).
-        radix = [len(choices[i]) for i in varying]
-        position = {cell: k for k, cell in enumerate(varying)}
-        normalisers = engine.normalisers(founders, budget)
-        for leaf, picks in enumerate(itertools.product(*[unit for _, unit in combos])):
-            digits = [0] * len(varying)
-            for (cells, _), unit_picks in zip(combos, picks, strict=False):
-                for cell, pick in zip(cells, unit_picks, strict=False):
-                    digits[position[cell]] = pick
-            index = 0
-            for digit, base_count in zip(digits, radix, strict=False):
-                index = index * base_count + digit
-            if result[index] is None:
-                result[index] = raw[:, leaf] + normalisers
+    slabs = np.zeros((int(offsets[-1]), founders, width), np.int16)
+    for u, (b, (cells, unit)) in enumerate(zip(unit_blocks, combos, strict=False)):
+        leaf = ws.leaves[b]
+        for c, picks in enumerate(unit):
+            rows = base_rows[:, b].copy()
+            for i, pick in zip(cells, picks, strict=False):
+                rows[i // blocks] = choices[i][pick]
+            slabs[offsets[u] + c, :, : unit_stop[u] - unit_start[u]] = leaf[rows]
+    with budget.scope(sample_threads(ws.samples, budget)):
+        base = selected_alleles(ws.leaves, ws.offsets, np.ascontiguousarray(base_rows))
+    raw = np.empty((ws.samples, members))
+    for s0, s1, _ in sample_ranges(ws.samples, budget):
+        # A streaming component reads each sample range through windows that hold every site of a
+        # bounded slice of its samples (stages.assembly.storage.Windows.samples_view).
+        for c0, c1 in ws.windows.sample_slices(s0, s1):
+            with budget.scope(sample_threads(c1 - c0, budget)):
+                _family_forward(
+                    base,
+                    ws.windows.samples_view(founders, c0, c1),
+                    c0,
+                    c1,
+                    unit_start,
+                    unit_stop,
+                    offsets,
+                    slabs,
+                    raw[c0:c1],
+                )
+    del slabs, base
+    # Depth-first leaf -> product index (cells in founder-major order, the last cell fastest).
+    radix = [len(choices[i]) for i in varying]
+    position = {cell: k for k, cell in enumerate(varying)}
+    normalisers = engine.normalisers(founders, budget)
+    for leaf, picks in enumerate(itertools.product(*[unit for _, unit in combos])):
+        digits = [0] * len(varying)
+        for (cells, _), unit_picks in zip(combos, picks, strict=False):
+            for cell, pick in zip(cells, unit_picks, strict=False):
+                digits[position[cell]] = pick
+        index = 0
+        for digit, base_count in zip(digits, radix, strict=False):
+            index = index * base_count + digit
+        if result[index] is None:
+            result[index] = raw[:, leaf] + normalisers
     # Only the shared shadow rule's admitted complete families reach this pass.
     # Reuse their immutable vectors across endpoint tests; each test still owns
     # its total differences, bootstrap band and conventional reduction order.
@@ -681,22 +1221,6 @@ def _shadow(geometry, larger, reference):
 def _own_sequence(rows):
     """owns[f]: founder f has a private cell (a row at some block that no other founder uses)."""
     return count_geometry.private_mask(np.asarray(rows, np.int64)).any(axis=1)
-
-
-def _sequence_scores(engine, geometry, larger, larger_scores, reference, budget):
-    """Per-sample scores of the shadow of `larger` against `reference` (q = larger - shadow).
-
-    q = 0 when a founder of the larger panel has no private cell or when every cell of the larger
-    panel is used by the reference; otherwise the shadow is scored exactly. Returns (shadow scores,
-    founders without sequence, replaced cells)."""
-    owns = _own_sequence(larger)
-    without = tuple(int(f) for f in np.flatnonzero(~owns))
-    if not owns.all():
-        return larger_scores, without, 0
-    shadow, replaced = _shadow(geometry, larger, reference)
-    if not replaced:
-        return larger_scores, without, 0
-    return engine.per_sample(shadow, budget), without, int(replaced)
 
 
 def _shadow_decision(
@@ -810,7 +1334,6 @@ def _shadow_decision(
         rule,
         evaluate,
         reverse=geometry.reverse,
-        withhold=lambda d: replace(d, accept_larger=False),
         decision_options=decision_options,
     )
     details.pop("incumbent_shadow")  # join-only path diagnostic; preserve refinement record shape
@@ -857,11 +1380,9 @@ def _death_class(engine, rows, budget):
     F(rows minus f) by the refine_F quantum. Cached per panel on the engine."""
     rows = np.ascontiguousarray(rows, np.int64)
     token = (rows.shape, rows.tobytes())
-    cache = engine.ledger.death_classes
-    if len(cache) > 64:
-        cache.clear()
-    if token in cache:
-        return cache[token]
+    cached = engine.ledger.get_death_class(token)
+    if cached is not None:
+        return cached
     owns = _own_sequence(rows)
     pool = np.flatnonzero(~owns) if not owns.all() else np.arange(len(rows))
     totals = [
@@ -875,8 +1396,7 @@ def _death_class(engine, rows, budget):
         totals, scale=scale, content=[tie_rules.path_key(rows[f]) for f in pool.tolist()], descending=True
     )
     members = [int(pool[int(i)]) for i in result.members(int(result.classes[result.winner]))]
-    cache[token] = members
-    return members
+    return engine.ledger.remember_death_class(token, members)
 
 
 @_gated
@@ -937,7 +1457,6 @@ def _symmetric_decision(
         for wave in _waves([member_bytes] * len(members)):
             for offset, outcome in budget.concurrent(
                 [lambda child, founder=members[i]: member(child, founder) for i in wave],
-                member_bytes,
                 label="founder_refinement death class decisions",
             ):
                 outcomes[wave[offset]] = outcome
@@ -951,33 +1470,11 @@ def _symmetric_decision(
         ),
     )
     detail = dict(detail)
-    disagree = len({x[1].accept_larger for x in outcomes}) > 1
-    # Reference disagreement is ambiguous; member shadows preserve their bootstrap band.
-    member_unresolved = any(bool(x[4].get("unresolved")) for x in outcomes)
-    if disagree or member_unresolved:
-        decision = replace(decision, accept_larger=False, ambiguous=decision.ambiguous or disagree)
-    detail.update(
-        unresolved=bool(disagree or member_unresolved),
-        sequence_null="larger_minus_death_class",
-        member_unresolved=tuple(bool(x[4].get("unresolved")) for x in outcomes),
-        member_details=tuple(
-            dict(
-                founder=int(x[0]),
-                accept_larger=bool(x[1].accept_larger),
-                margin=float(x[1].margin),
-                unresolved=bool(x[4].get("unresolved")),
-                evaluated=int(x[4].get("evaluated", 0)),
-            )
-            for x in outcomes
-        ),
-        sequence_founder=int(founder),
-        death_class=tuple(members),
-        death_class_verdicts=tuple(bool(x[1].accept_larger) for x in outcomes),
-    )
-    if decision_options is not None:
-        for x in outcomes:
-            decision_options.extend(x[5] or [x[1]])
-    if decision.accept_larger and gate is not None:
+    raw_options = [opt for x in outcomes for opt in (x[5] or [x[1]])]
+    any_larger = bool(decision.accept_larger or any(opt.accept_larger for opt in raw_options))
+    gate_rejected = False
+    if any_larger and gate is not None:
+        gate_stats: dict = {}
         with budget.scope(sample_threads(engine.workspace.samples, budget)):
             admitted, tested = _gate_admits(
                 gate,
@@ -986,12 +1483,71 @@ def _symmetric_decision(
                 decision.cost.threshold,
                 smaller_rows,
                 preserve_self_gate=preserve_self_gate,
+                diagnostics=gate_stats,
             )
         detail["gate_rows"] = tested
         if not admitted:
-            # A row the larger panel holds and the smaller lacks is no founder against it (the gate): the smaller
-            # panel stands.
-            decision = replace(decision, accept_larger=False, ambiguous=False)
+            gate_rejected = True
+        detail.update(
+            gate_rejected=gate_rejected,
+            gate_g_free=gate_stats.get("g_free"),
+            gate_sw1=gate_stats.get("sw1"),
+            gate_total_g=gate_stats.get("total_g"),
+            gate_mean_sw1=gate_stats.get("mean_sw1"),
+        )
+    if gate_rejected:
+        # A row the larger panel holds and the smaller lacks is no founder against it (the gate): the smaller
+        # panel stands, and no opposed shadow or death-class member may leak an un-gated accept_larger verdict.
+        decision = replace(decision, accept_larger=False, ambiguous=False)
+        detail.update(
+            unresolved=False,
+            sequence_null="larger_minus_death_class",
+            member_unresolved=(False,) * len(outcomes),
+            member_details=tuple(
+                dict(
+                    founder=int(x[0]),
+                    accept_larger=False,
+                    margin=float(x[1].margin),
+                    unresolved=False,
+                    evaluated=int(x[4].get("evaluated", 0)),
+                )
+                for x in outcomes
+            ),
+            sequence_founder=int(founder),
+            death_class=tuple(members),
+            death_class_verdicts=(False,) * len(outcomes),
+        )
+        if decision_options is not None:
+            decision_options.extend(
+                replace(opt, accept_larger=False, ambiguous=False) if (opt.accept_larger or opt.ambiguous) else opt
+                for opt in raw_options
+            )
+    else:
+        disagree = len({x[1].accept_larger for x in outcomes}) > 1
+        # Reference disagreement is ambiguous; member shadows preserve their bootstrap band.
+        member_unresolved = any(bool(x[4].get("unresolved")) for x in outcomes)
+        if disagree or member_unresolved:
+            decision = replace(decision, accept_larger=False, ambiguous=decision.ambiguous or disagree)
+        detail.update(
+            unresolved=bool(disagree or member_unresolved),
+            sequence_null="larger_minus_death_class",
+            member_unresolved=tuple(bool(x[4].get("unresolved")) for x in outcomes),
+            member_details=tuple(
+                dict(
+                    founder=int(x[0]),
+                    accept_larger=bool(x[1].accept_larger),
+                    margin=float(x[1].margin),
+                    unresolved=bool(x[4].get("unresolved")),
+                    evaluated=int(x[4].get("evaluated", 0)),
+                )
+                for x in outcomes
+            ),
+            sequence_founder=int(founder),
+            death_class=tuple(members),
+            death_class_verdicts=tuple(bool(x[1].accept_larger) for x in outcomes),
+        )
+        if decision_options is not None:
+            decision_options.extend(raw_options)
     return decision, without, cells, detail
 
 
@@ -1010,7 +1566,9 @@ def _absent_rows(larger, smaller) -> tuple[int, ...]:
     return tuple(absent)
 
 
-def _gate_admits(gate, larger, founder, threshold, smaller_rows, *, preserve_self_gate: bool = False):
+def _gate_admits(
+    gate, larger, founder, threshold, smaller_rows, *, preserve_self_gate: bool = False, diagnostics: dict | None = None
+):
     """(admitted, tested rows) of the refinement's founder gate on a count decision that keeps ``larger``.
 
     Against a refit smaller panel ``smaller_rows``, every row of ``larger`` that ``smaller_rows`` does not repeat
@@ -1028,7 +1586,10 @@ def _gate_admits(gate, larger, founder, threshold, smaller_rows, *, preserve_sel
       (``sum(G_free(r | smaller_rows)) + mean(sw1(r | smaller_rows)) > threshold``), rejecting low-switch
       tangled-split untanglings and preventing O(|absent|) switch-cost inflation at large K while preserving true
       founders that a chimeric refit could only mimic via high-frequency multi-founder mosaic switching.
-    When ``smaller_rows`` is None or empty (or repeats every row of ``larger``), ``founder`` is tested alone."""
+    When ``smaller_rows`` is None or empty (or repeats every row of ``larger``), ``founder`` is tested alone.
+    ``diagnostics`` (optional dict) receives the summed path's per-row ``g_free`` and ``sw1`` tuples (absent-row
+    order; ``sw1`` empty when switch costs are not needed), ``total_g`` and ``mean_sw1``; it is left empty on the
+    single-founder, threshold-free and custom-gate paths, which evaluate no summed statistic."""
     absent = () if smaller_rows is None or len(smaller_rows) == 0 else _absent_rows(larger, smaller_rows)
     if not absent:
         return gate.admits(larger, founder, "refinement", threshold, smaller_rows), (founder,)
@@ -1063,10 +1624,12 @@ def _gate_admits(gate, larger, founder, threshold, smaller_rows, *, preserve_sel
                 sw = exact_val - g_val
                 sw_vals.append(sw if sw > 0.0 else 0.0)
     total_g = math.fsum(g_vals)
+    mean_sw1 = math.fsum(sw_vals) / len(absent) if sw_vals else 0.0
+    if diagnostics is not None:
+        diagnostics.update(g_free=tuple(g_vals), sw1=tuple(sw_vals), total_g=total_g, mean_sw1=mean_sw1)
     if total_g > thr:
         return True, absent
     if len(absent) >= 2 and hasattr(gate, "bound_skips"):
-        mean_sw1 = math.fsum(sw_vals) / len(absent) if sw_vals else 0.0
         if preserve_self_gate or (total_g + mean_sw1 > thr):
             if gate.bound_skips(larger, threshold):
                 return True, absent
@@ -1112,7 +1675,6 @@ def _scores_many(engine, panels, budget, label):
     for wave in _waves(sizes):
         for offset, scores in budget.concurrent(
             [lambda child, panel=panels[i]: engine.per_sample(panel, child) for i in wave],
-            [sizes[i] for i in wave],
             label=label,
         ):
             results[wave[offset]] = scores
@@ -1137,7 +1699,7 @@ def _fit_many(engine, starts, labels, budget, companions=()):
     failures = []
     try:
         for index, fit in budget.concurrent(
-            [*functions, *_companion_children(engine, companions, failures)], 0, label="founder_refinement fits"
+            [*functions, *_companion_children(engine, companions, failures)], label="founder_refinement fits"
         ):
             if index < len(starts):
                 results[index] = fit
@@ -1469,135 +2031,6 @@ def _decision(
             if item.get("count_unverified")
         ),
         **extra,
-    )
-
-
-def _restored_comparisons(
-    engine,
-    geometry,
-    budget,
-    rows,
-    scores,
-    best_at,
-    decisions,
-    panels,
-    cost,
-    rule,
-    seed_key,
-    view,
-    gate=None,
-    *,
-    preserve_self_gate: bool = False,
-):
-    """Adjacent-K comparisons of a best-F restored panel from fits already computed (diagnostics,
-    except the ambiguity flag): the recorded decisions with the restored panel on one side, and the
-    count rule between the restored panel and the best-F fit at K - 1 (deletion; the sequence part
-    of the restored panel's death candidate) and at K + 1 (addition; the shadow taken against the
-    restored panel). The restored panel fails its own deletion test when its recorded deletion
-    round accepted a deletion or, without a recorded round, when the best-F K - 1 fit is preferred
-    to it; the call is then flagged ambiguous. panels[i]: (larger rows, smaller rows) of
-    decisions[i] (None for a round skipped by a bound); view: the count rule's _CountSamples."""
-    # The larger fit can come from an earlier deletion round even without any
-    # founder additions. Its shadow comparison feeds default release ambiguity;
-    # retaining this already-evaluated panel never offers a new founder.
-    K = len(rows)
-    recorded = []
-    for entry, pair in zip(decisions, panels, strict=False):
-        if pair is None:
-            continue
-        role = "larger" if np.array_equal(pair[0], rows) else "smaller" if np.array_equal(pair[1], rows) else None
-        if role is not None:
-            recorded.append(
-                dict(
-                    kind=entry.kind,
-                    round=entry.round,
-                    role=role,
-                    accept_larger=entry.accept_larger,
-                    margin=entry.margin,
-                    loso_margin=_loso_margin(entry.criterion),
-                    band=list(entry.band),
-                    ambiguous=entry.ambiguous,
-                )
-            )
-
-    def replay(kind, other):
-        held = best_at.get(other)
-        if held is None:
-            return None
-        if kind == "deletion":
-            larger, larger_scores, smaller, smaller_rows = rows, scores, held[3], held[1]
-        else:
-            larger, larger_scores, smaller, smaller_rows = held[1], held[3], scores, rows
-        decision, _, _, shadow_details = _symmetric_decision(
-            engine,
-            geometry,
-            larger,
-            larger_scores,
-            smaller,
-            budget,
-            cost,
-            rule,
-            [*seed_key, "best_f", kind],
-            kind,
-            view,
-            gate=gate,
-            smaller_rows=smaller_rows,
-            preserve_self_gate=preserve_self_gate,
-        )
-        return dict(
-            fit=held[2],
-            founders=int(other),
-            F=float(held[0]),
-            accept_larger=bool(decision.accept_larger),
-            margin=float(decision.margin),
-            loso_margin=_loso_margin(decision.record()),
-            sequence_margin=float(decision.sequence.margin),
-            shadow=shadow_details,
-            panels=tuple(sorted({tie_rules.panel_key(rows), tie_rules.panel_key(held[1])})),
-            band=[float(x) for x in decision.band],
-            ambiguous=bool(decision.ambiguous),
-        )
-
-    deletion = replay("deletion", K - 1) if K > 2 else None
-    addition = replay("addition", K + 1)
-    own = next((item for item in recorded if item["kind"] == "deletion" and item["role"] == "larger"), None)
-    test = own if own is not None else deletion
-    fails = None if test is None else not test["accept_larger"]
-    return dict(
-        recorded=tuple(recorded),
-        deletion_vs_best_smaller=deletion,
-        addition_vs_best_larger=addition,
-        own_deletion_test=(
-            None if test is None else dict(source="recorded_round" if own is not None else "best_f_smaller_fit", **test)
-        ),
-        fails_own_deletion_test=fails,
-        ambiguous=bool(fails),
-    )
-
-
-def _competitive_families(entry, candidate_fits):
-    """Direction families of refits in the actual best-F/best-margin class.
-
-    A candidate whose primary coincides with another candidate is still part of
-    that class. Its tied direction must face its own count shadow/margin before
-    selection; replaying from the original input performs that comparison. This
-    does not admit lower-F or margin-rejected historical fits.
-    """
-    if getattr(entry, "fit_family_evaluations", ()):
-        # Complete endpoint comparison has applied the count-margin criterion;
-        # its surviving alternatives are now count-choice histories.
-        return ()
-    labels = set(entry.competitive_fits)
-    return tuple(
-        dict(
-            panels=tuple(fit.summary.tied_panels),
-            source_fit=fit.summary.label,
-            source_count_round=entry.round,
-            source_role="competitive_refit",
-            representative_prior="fewest_switches",
-        )
-        for fit in candidate_fits
-        if fit.summary.label in labels and len(fit.summary.tied_panels) > 1
     )
 
 
@@ -1992,6 +2425,7 @@ def _count_pass_point(
     gate=None,
     *,
     preserve_self_gate: bool = False,
+    record_hidden_failures: bool = True,
 ):
     """Converged fixed-K fit and converged count decisions for one component (module docstring).
 
@@ -2031,7 +2465,6 @@ def _count_pass_point(
             )
 
     def decided(entry):
-        ancestry.extend(_competitive_families(entry, candidate_fits))
         source = engine.ledger.count_families.get(entry.continuation_key)
         if source is not None:
             ancestry.append(dict(source, shadow_alternatives=entry.shadow_alternatives))
@@ -2101,53 +2534,6 @@ def _count_pass_point(
         agree = len({item["accept_larger"] for item in records}) == 1
         return tuple(int(chosen[p]) for p in members), tuple(records), bool(agree), outcomes
 
-    # A deletion round that a bound skipped computed no K - 1 refits. A restored panel's adjacent comparisons read the
-    # best-F K - 1 fit (_restored_comparisons), so before them the skipped round's refits run under its own label:
-    # the same fits and bootstrap keys as an unskipped round, whose decision the bound already proved.
-    skipped_rounds = {}
-
-    def deferred_refits(K):
-        held = skipped_rounds.pop(K, None)
-        if held is None:
-            return
-        held_X, held_scores, _larger_fit, held_label = held
-        # Run only the K - 1 refits needed to populate best_at[K - 1] for _restored_comparisons
-        # on an isolated scratch copy of engine so counter, census, ledger, fits, ordinals and window
-        # work state are never polluted.
-        scratch = copy.copy(engine)
-        scratch.ledger = FitLedger()
-        scratch.counter = None
-        scratch.census = None
-        scratch.census_prefix = None
-        scratch.records = None
-        scratch._fit_order = [0]
-        scratch._ordinal_lock = threading.Lock()
-        scratch.windows = copy.copy(engine.windows)
-        scratch.windows.work = WindowWorkState(engine.windows.work.source_start)
-        scratch._window_store = None
-        scratch._polish_share = None
-        if hasattr(scratch, "_work_counters"):
-            scratch._work_counters = {}
-        if hasattr(scratch, "_profile_lock"):
-            scratch._profile_lock = threading.Lock()
-        chosen = list(range(len(held_X)))
-        starts = [np.delete(held_X, d, axis=0) for d in chosen]
-        labels = [f"{held_label}.del{d}" for d in chosen]
-        refits = _fit_many(scratch, starts, labels, budget)
-        chosen, refits, _ = _count_refit_endpoints(scratch, chosen, refits)
-        pick, _ = _refit_choice(
-            [refit.summary.F for refit in refits],
-            [tie_rules.path_key(held_X[d]) for d in chosen],
-            panel_objective(held_scores),
-            None,
-            None,
-            reverse=engine.reverse,
-            sink=None,
-        )
-        smaller = refits[pick]
-        smaller_scores = scratch.fit_scores(smaller.summary.label, smaller.rows, budget)
-        remember(smaller.rows, smaller, smaller_scores)
-
     def deletion_round(X, scores, larger_fit, label=None, use_bound=True):
         nonlocal round_index
         K = len(X)
@@ -2180,9 +2566,9 @@ def _count_pass_point(
                         sigma, option_offsets = option_scores(ws.leaves, ws.offsets, ws.windows.view(K - 1), K - 1)
                     normalisers = engine.normalisers(K - 1, budget)
                     starts = option_offsets[:-1]
-                    # Each option's samples are summed in order before taking the best block total.
+                    # Each option's samples are summed before taking the best block total.
                     optimistic = float(
-                        panel_objective(np.maximum.reduceat(sigma.cumsum(axis=1)[:, -1], starts))
+                        panel_objective(np.maximum.reduceat(sigma.sum(axis=1), starts))
                         + panel_objective(normalisers)
                     )
                     charge = terms.threshold + len(view(scores)) * terms.start
@@ -2198,8 +2584,30 @@ def _count_pass_point(
                         seed_key=[*seed_key, label, "deletion"],
                         sample_keys=view.sample_keys,
                     )
+                    bound_kind = "deletion_summed"
+                    if not excluded and ws.blocks >= 2:
+                        # Coupled 2-block Lagrangian dual + R_b > K pigeonhole bound (A20-03): tightens
+                        # IBD / R_b != K blocks where single-block option_scores suffers boundary slack.
+                        c_excluded, c_band, c_opt = _coupled_deletion_bound_excludes(
+                            ws,
+                            X,
+                            scores,
+                            sigma,
+                            option_offsets,
+                            normalisers,
+                            terms,
+                            rule,
+                            [*seed_key, label, "deletion"],
+                            view,
+                            budget,
+                        )
+                        if c_opt is not None and c_opt < optimistic:
+                            optimistic = c_opt
+                        if c_excluded:
+                            excluded = True
+                            band_bound = c_band
+                            bound_kind = "deletion_coupled"
             if excluded:
-                skipped_rounds[K] = (X, scores, larger_fit, label)
                 return (
                     CountDecisionRecord(
                         kind="deletion",
@@ -2208,7 +2616,7 @@ def _count_pass_point(
                         skipped_by_bound=True,
                         accept_larger=True,
                         ambiguous=False,
-                        bound="deletion_summed",
+                        bound=bound_kind,
                         optimistic_score=optimistic,
                         band_bound=band_bound,
                         larger_fit=larger_fit,
@@ -2241,7 +2649,6 @@ def _count_pass_point(
             sink=engine.census,
         )
         smaller = refits[pick]
-        founder = chosen[pick]
         smaller_scores = engine.fit_scores(smaller.summary.label, smaller.rows, budget)
         observed = []
         decision, _, shadow_cells, detail = _symmetric_decision(
@@ -2315,12 +2722,11 @@ def _count_pass_point(
         if resolved != pick or selected_decision is not decision:
             pick = resolved
             smaller = refits[pick]
-            founder = chosen[pick]
             decision = selected_decision
             smaller_scores = engine.fit_scores(smaller.summary.label, smaller.rows, budget)
             shadow_cells = shadow_cells_map[pick]
         seq_founder = int(shadow_details[pick]["sequence_founder"])
-        hidden = hidden_failures(X, scores, seq_founder) if decision.accept_larger else None
+        hidden = hidden_failures(X, scores, seq_founder) if (record_hidden_failures and decision.accept_larger) else None
         entry = _decision(
             "deletion",
             label,
@@ -2407,7 +2813,6 @@ def _count_pass_point(
                 for wave in _waves(sizes):
                     for offset, vec in budget.concurrent(
                         [lambda child, panel=unique_panels[i]: engine.per_sample(panel, child) for i in wave],
-                        [sizes[i] for i in wave],
                         label="founder_refinement hidden failures",
                     ):
                         scored[wave[offset]] = vec
@@ -2435,85 +2840,15 @@ def _count_pass_point(
         adopt(final)
         if path is not None:
             path.steps.append((entry.round, int(cast(str, entry.smaller_fit).rsplit(".del", 1)[1]), X))
-    replaced = None
-    held = best_at[len(X)]
-    if held[0] > panel_objective(scores) + keep_margin(panel_objective(scores)):
-        # The pass returned to a K it had held with a better converged panel: the count decisions
-        # chose K, the fixed-K objective chooses the panel within K.
-        gain = float(held[0] - panel_objective(scores))
-        from_fit = final.summary.label
-        final, X, scores = held[4], held[1], held[3]
-        adopt(final)
-        deferred_refits(len(X))
-        comparisons = _restored_comparisons(
-            engine,
-            geometry,
-            budget,
-            X,
-            scores,
-            best_at,
-            decisions,
-            panels,
-            cost,
-            rule,
-            seed_key,
-            view,
-            gate,
-            preserve_self_gate=preserve_self_gate,
-        )
-        replaced = BestFReplacement(from_fit=from_fit, to_fit=final.summary.label, gain=gain, **comparisons)
-    # A count-margin gap is data resolution. Only the selected search ancestry,
-    # its actual symmetric count outcomes, and the normal best-F restoration
-    # candidate may re-enter the final comparison; an unrelated discarded fit's
-    # own direction tie is not a live alternative of this component.
+    # A count-margin gap is data resolution. Only the selected search ancestry and
+    # its actual symmetric count outcomes may re-enter the final comparison; an
+    # unrelated discarded fit's own direction tie is not a live alternative of this component.
     eligible_fits = _terminal_candidates(candidate_fits, ancestry, ancestry_labels, best_at[len(X)][4])
     prior_fit, prior_scores, live = _terminal_family(engine, eligible_fits, final, scores, budget)
     if not np.array_equal(prior_fit.rows, X):
-        from_fit, old_F = final.summary.label, panel_objective(scores)
         final, X, scores = prior_fit, prior_fit.rows, prior_scores
         adopt(final)
-        deferred_refits(len(X))
-        comparisons = _restored_comparisons(
-            engine,
-            geometry,
-            budget,
-            X,
-            scores,
-            best_at,
-            decisions,
-            panels,
-            cost,
-            rule,
-            seed_key,
-            view,
-            gate,
-            preserve_self_gate=preserve_self_gate,
-        )
-        replaced = BestFReplacement(
-            from_fit=from_fit, to_fit=final.summary.label, gain=panel_objective(scores) - old_F, **comparisons
-        )
-    if replaced is not None:
-        for comparison in (replaced.deletion_vs_best_smaller, replaced.addition_vs_best_larger):
-            if comparison is not None and comparison.get("shadow", {}).get("unresolved"):
-                ancestry.append(
-                    dict(
-                        panels=comparison["panels"],
-                        source_decision="best_f",
-                        source_reason="nearest_shadow_count",
-                        representative_prior=SHADOW_PRIOR,
-                        shadow_alternatives=(comparison["shadow"],),
-                    )
-                )
     count_unverified = [item for entry in decisions for item in entry.count_unverified]
-    if replaced is not None:
-        for kind, comparison in (
-            ("deletion", replaced.deletion_vs_best_smaller),
-            ("addition", replaced.addition_vs_best_larger),
-        ):
-            if comparison is not None and comparison.get("shadow", {}).get("count_unverified"):
-                count_unverified.append(
-                    _unverified_shadow(comparison["shadow"], dict(kind=kind, round="best_f", founders=len(X)))
-                )
     live_panels = {tie_rules.panel_key(X)}
     live_panels.update(panel for family in live for panel in family["panels"])
     unresolved = _uncontinued_families(ancestry, len(X), live_panels)
@@ -2526,8 +2861,8 @@ def _count_pass_point(
         decisions=tuple(decisions),
         final_fit=final.summary.label,
         weak_junctions=final.weak_junctions,
-        ambiguous=(any(d.ambiguous for d in decisions) or bool(replaced is not None and replaced.ambiguous)),
-        best_f_replacement=replaced,
+        ambiguous=any(d.ambiguous for d in decisions),
+        best_f_replacement=None,
         live_alternatives=live,
         unresolved_alternatives=unresolved,
         continuation_families=tuple(ancestry),
@@ -2559,7 +2894,7 @@ def _concurrently(budget, functions, concurrent, engine):
     results = [None] * len(functions)
     try:
         for index, value in budget.concurrent(
-            [partial(guarded, function) for function in functions], 0, label="founder_refinement count histories"
+            [partial(guarded, function) for function in functions], label="founder_refinement count histories"
         ):
             results[index] = value
     except BaseException:
@@ -2599,6 +2934,7 @@ def count_pass(
     concurrent: bool = True,
     gate=None,
     preserve_self_gate: bool = False,
+    record_hidden_failures: bool = True,
 ) -> CountPass:
     """Joint input/fit-direction/count-choice continuations within the configured leaf budget.
 
@@ -2633,6 +2969,7 @@ def count_pass(
             path=path,
             gate=gate,
             preserve_self_gate=preserve_self_gate,
+            record_hidden_failures=record_hidden_failures,
         )
 
     def branch_worker(fit_choices, count_choices, input_key):

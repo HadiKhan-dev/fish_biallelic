@@ -3,218 +3,49 @@
 import math
 
 import numpy as np
-from numba import types
 
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from ..shared.observation import misread_unordered
 from ...core.numerics import log_add
-from .kernels import gauge_children_terms, slot_init, slot_label, subtree_terms
+from .kernels import _read_E, gauge_children_terms, slot_init, slot_label, subtree_terms
 from .parameters import IMPOSSIBLE_LOG_WEIGHT, POSTERIOR_LOG_FLOOR
 
 NEG = IMPOSSIBLE_LOG_WEIGHT
 _NEG_GUARD = NEG * 0.5
 _LINEAR_LOG_FLOOR = -250.0  # exp(-250) * exp(-250) = exp(-500) ≈ 7.1e-218 >> float64 subnormal 2.2e-308
 
-_F1 = types.Array(types.float64, 1, "C", False, aligned=True)
-_F2 = types.Array(types.float64, 2, "C", False, aligned=True)
-_F3 = types.Array(types.float64, 3, "C", False, aligned=True)
-_F4 = types.Array(types.float64, 4, "C", False, aligned=True)
-_I64_1 = types.Array(types.int64, 1, "C", False, aligned=True)
-_I64_2 = types.Array(types.int64, 2, "C", False, aligned=True)
-_I64_3 = types.Array(types.int64, 3, "C", False, aligned=True)
-_I8_1 = types.Array(types.int8, 1, "C", False, aligned=True)
-_I8_2_C = types.Array(types.int8, 2, "C", False, aligned=True)
-_I8_2_F = types.Array(types.int8, 2, "F", False, aligned=True)
-_I8_3 = types.Array(types.int8, 3, "C", False, aligned=True)
-_F32_2 = types.Array(types.float32, 2, "C", False, aligned=True)
-_B2 = types.Array(types.boolean, 2, "C", False, aligned=True)
-
-_OVERLOADS = {
-    "_lse": ((types.float64, types.float64),),
-    "_pack_slot_transitions": (
-        (types.int64, types.int64, types.int64, _F2, _F2, _F1, _F1, _F1, _F1, _F1, _F1),
-    ),
-    "block_tables": (
-        (
-            types.int64,
-            _I64_1,
-            _I64_1,
-            _F4,
-            _I64_3,
-            _I8_3,
-            _I64_2,
-            _I64_1,
-            _I64_1,
-            _I8_1,
-            types.int64,
-            _F2,
-            _F2,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            types.float64,
-            types.float64,
-            _F1,
+_OVERLOADS = overload_table(
+    {
+        "_pack_slot_transitions": "i64*3, f64[2], f64[2], f64[1]*6, omit(None)|none|f64[1]",
+        "block_tables": (
+            "i64, i64[1], i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i64[1], i8[1],"
+            " i64, f64[2], f64[2], f64[1]*5, f64, f64, f64[1], omit(None)|none|f64[1]"
         ),
-    ),
-    "_extract_linear_slot": ((_F2, types.int64, _F1, _F1, _F1),),
-    "_step_lin_fwd_2d": (
-        (
-            _F2,
-            _F2,
-            _F2,
-            _F1,
-            _F1,
-            types.int64,
-            types.int64,
-            types.int64,
-            types.float64,
-            types.float64,
-            types.float64,
-            _F1,
-            _F1,
-            _F1,
-            types.float64,
-            types.float64,
-            types.float64,
-            _F1,
-            _F1,
-            _F1,
-        ),
-    ),
-    "_step_lin_bwd_2d": (
-        (
-            _F2,
-            _F2,
-            _F2,
-            _F1,
-            _F1,
-            types.int64,
-            types.int64,
-            types.int64,
-            types.float64,
-            types.float64,
-            types.float64,
-            _F1,
-            _F1,
-            _F1,
-            types.float64,
-            types.float64,
-            types.float64,
-            _F1,
-            _F1,
-            _F1,
-        ),
-    ),
-    "_step_log_fwd_2d": ((_F2, _F2, _F2, _F1, _F2, _F2, types.int64, types.int64, types.int64, types.int64),),
-    "_step_log_bwd_2d": ((_F2, _F2, _F2, _F1, _F1, _F2, _F2, types.int64, types.int64, types.int64, types.int64),),
-    "_step_fwd_into": (
-        (
-            _F3,
-            _F2,
-            _F2,
-            _F2,
-            types.int64,
-            types.int64,
-            _F3,
-            _F3,
-            _F2,
-            _F2,
-            _F2,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-        ),
-    ),
-    "_step_bwd_into": (
-        (
-            _F3,
-            _F2,
-            _F2,
-            _F2,
-            types.int64,
-            types.int64,
-            _F3,
-            _F2,
-            _F2,
-            _F2,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-            _F1,
-        ),
-    ),
-    "forward_backward": ((_F4, _F2, _F2, _F3, types.int64, _B2),),
-    "chain_messages": ((_F4, _F2, _F2, _F3),),
-    "posterior_bins": ((_F4, _F4),),
-    "restricted": ((_F3, _B2),),
-    "forward_from": ((_F3, _F4, _F2, _F2, _F3, types.int64, types.int64),),
-    "backward_to": ((_F3, _F4, _F2, _F2, _F3, types.int64, types.int64, _B2),),
-    "_flip_pair": (
-        (
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float32,
-            types.float32,
-            types.float32,
-            types.float64,
-            _F2,
-            types.int64,
-            types.UniTuple(types.float64, 3),
-            types.float64,
-        ),
-    ),
-    "site_posteriors": (
-        (_F3, _I64_1, _I8_2_C, _F32_2, _F2, types.float64, _F2, _I64_2, _F2, types.float64),
-        (_F3, _I64_1, _I8_2_F, _F32_2, _F2, types.float64, _F2, _I64_2, _F2, types.float64),
-    ),
-    "site_calls": tuple(
-        (
-            types.Array(types.float64, 2, "C"),
-            types.Array(types.float64, 2, "C"),
-            types.float64,
-            types.float64,
-            types.Array(types.int8, 2, "C"),
-            types.Array(types.boolean, 1, "C"),
-            score_type,
-        )
-        for score_type in (types.none, types.Array(types.float32, 2, "C"), types.Array(types.float32, 2, "A"))
-    ),
-    "label_pairs": ((_F3, _I64_2, _I64_2, types.int64),),
-    "orientation": ((_F2, _I64_1, types.float64, types.int64),),
-}
-
-
-@kernel(overloads=_OVERLOADS["_lse"], cache=True, nogil=True)
-def _lse(a, b):
-    if a < b:
-        a, b = b, a
-    if b <= NEG:
-        return a
-    return log_add(a, b)
+        "_extract_linear_slot": "f64[2], i64, f64[1]*3",
+        "_step_lin_fwd_2d": "f64[2]*3, f64[1], f64[1], i64*3, f64*3, f64[1]*3, f64*3, f64[1]*3",
+        "_step_lin_bwd_2d": "f64[2]*3, f64[1], f64[1], i64*3, f64*3, f64[1]*3, f64*3, f64[1]*3",
+        "_step_log_fwd_2d": "f64[2]*3, f64[1], f64[2], f64[2], i64*4",
+        "_step_log_bwd_2d": "f64[2]*3, f64[1], f64[1], f64[2], f64[2], i64*4",
+        "_step_fwd_into": "f64[3], f64[2]*3, i64, i64, f64[3], f64[3], f64[2]*3, f64[1]*9",
+        "_step_bwd_into": "f64[3], f64[2]*3, i64, i64, f64[3], f64[2]*3, f64[1]*10",
+        "_normalize_bin_posterior": "f64[3], f64[3], f64[2]",
+        "forward_backward": "f64[4], f64[2], f64[2], f64[3], i64, b[2]",
+        "chain_messages": "f64[4], f64[2], f64[2], f64[3]",
+        "posterior_bins": "f64[4], f64[4]",
+        "restricted": "f64[3], b[2]",
+        "forward_from": "f64[3], f64[4], f64[2], f64[2], f64[3], i64, i64",
+        "backward_to": "f64[3], f64[4], f64[2], f64[2], f64[3], i64, i64, b[2]",
+        "_flip_pair": "f64*12, f64[2], i64, f64*3, b",
+        "site_posteriors": "f64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+        "site_calls": "f64[2], f64[2], f64, f64, i8[2], b[1], none|f32[2]|f32[2]:A",
+        "label_pairs": "f64[3], i64[2], i64[2], i64",
+        "orientation": "f64[2], i64[1], f64, i64",
+    }
+)
 
 
 @kernel(overloads=_OVERLOADS["_pack_slot_transitions"], cache=True, nogil=True)
-def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest):
+def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay=None):
     """Compact O(B * S) factorized representation of slot_log_transition (replaces dense [B, n, n]).
 
     Row 0 stores header metadata and the bin-invariant destination law:
@@ -243,8 +74,11 @@ def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, b
             c_swap = astay[eb] + mmove[eb]
             l_ain = ain[eb]
             l_exit = bout[eb] + log_half
-            exp_bout = math.exp(bout[eb])
-            l_bstay = math.log(1.0 - exp_bout) if exp_bout < 1.0 else NEG
+            if bstay is not None:
+                l_bstay = bstay[eb]
+            else:
+                exp_bout = math.exp(bout[eb])
+                l_bstay = math.log1p(-exp_bout) if exp_bout < 1.0 else NEG
             T[b, 1] = c_stay
             T[b, 2] = c_swap
             T[b, 3] = l_ain
@@ -320,6 +154,7 @@ def block_tables(
     init_copy,
     init_bottom,
     ldest,
+    bstay=None,
 ):
     """The block's factors for forward_backward: em [B, n0, n1, G] (bin 0 includes the slots' initial terms), compact
     factorized slot transitions T0, T1 [B, 8 + 2*S] and gauge transition TG [B, 2, 2], and slot labels per bin."""
@@ -345,7 +180,7 @@ def block_tables(
                 l0 = labs0[b, s0]
                 for s1 in range(n1):
                     l1 = labs1[b, s1]
-                    e = E[n, l0, l1, b] + F0[l0] + F1[l1]
+                    e = _read_E(E, n, l0, l1, b) + F0[l0] + F1[l1]
                     if hp:
                         e += Pm[l0, l1]
                     if b == 0:
@@ -357,8 +192,8 @@ def block_tables(
             for h in range(2):
                 for g in range(2):
                     TG[b, h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
-    T0 = _pack_slot_transitions(kinds[0], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
-    T1 = _pack_slot_transitions(kinds[1], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
+    T0 = _pack_slot_transitions(kinds[0], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
+    T1 = _pack_slot_transitions(kinds[1], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
     return em, T0, T1, TG, labs0, labs1
 
 
@@ -563,17 +398,17 @@ def _step_log_fwd_2d(src, tmp, dst, pref, T0, T1, b, kind0, kind1, S):
         for r1 in range(n1):
             pref[0] = NEG
             for r0 in range(S - 1):
-                pref[r0 + 1] = _lse(pref[r0], src[r0, r1])
+                pref[r0 + 1] = log_add(pref[r0], src[r0, r1])
             suff = NEG
             for s0 in range(S - 1, -1, -1):
-                other = _lse(pref[s0], suff)
+                other = log_add(pref[s0], suff)
                 sv = src[s0, r1]
                 ls = T0[b, 8 + s0]
                 lm = T0[b, 8 + S + s0]
                 stay_v = sv + ls if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
                 move_v = other + lm if (other > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                tmp[s0, r1] = _lse(stay_v, move_v)
-                suff = _lse(suff, sv)
+                tmp[s0, r1] = log_add(stay_v, move_v)
+                suff = log_add(suff, sv)
     else:
         c_stay = T0[b, 1]
         c_swap = T0[b, 2]
@@ -583,24 +418,24 @@ def _step_log_fwd_2d(src, tmp, dst, pref, T0, T1, b, kind0, kind1, S):
         for r1 in range(n1):
             a0 = src[0, r1]
             a1 = src[1, r1]
-            l_c = _lse(a0, a1)
+            l_c = log_add(a0, a1)
             pref[0] = NEG
             for k in range(S - 1):
-                pref[k + 1] = _lse(pref[k], src[2 + k, r1])
-            l_f = _lse(pref[S - 1], src[2 + S - 1, r1])
+                pref[k + 1] = log_add(pref[k], src[2 + k, r1])
+            l_f = log_add(pref[S - 1], src[2 + S - 1, r1])
             from_f = l_f + l_exit if (l_f > _NEG_GUARD and l_exit > _NEG_GUARD) else NEG
             t00 = a0 + c_stay if (a0 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
             t10 = a1 + c_swap if (a1 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
-            tmp[0, r1] = _lse(_lse(t00, t10), from_f)
+            tmp[0, r1] = log_add(log_add(t00, t10), from_f)
             t01 = a0 + c_swap if (a0 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
             t11 = a1 + c_stay if (a1 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
-            tmp[1, r1] = _lse(_lse(t01, t11), from_f)
+            tmp[1, r1] = log_add(log_add(t01, t11), from_f)
             from_c = l_c + l_ain if (l_c > _NEG_GUARD and l_ain > _NEG_GUARD) else NEG
             suff = NEG
             for l in range(S - 1, -1, -1):
                 s0 = 2 + l
                 sv = src[s0, r1]
-                other = _lse(pref[l], suff)
+                other = log_add(pref[l], suff)
                 ls = T0[b, 8 + l]
                 lm = T0[b, 8 + S + l]
                 ld = T0[0, 8 + l]
@@ -609,25 +444,25 @@ def _step_log_fwd_2d(src, tmp, dst, pref, T0, T1, b, kind0, kind1, S):
                     other + (l_bstay + lm) if (other > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
                 )
                 ent_v = from_c + ld if (from_c > _NEG_GUARD and ld > _NEG_GUARD) else NEG
-                tmp[s0, r1] = _lse(_lse(stay_v, move_v), ent_v)
-                suff = _lse(suff, sv)
+                tmp[s0, r1] = log_add(log_add(stay_v, move_v), ent_v)
+                suff = log_add(suff, sv)
 
     # Pass 2: Axis 1 (r1 -> s1) for each s0
     if kind1 == 0:
         for s0 in range(n0):
             pref[0] = NEG
             for r1 in range(S - 1):
-                pref[r1 + 1] = _lse(pref[r1], tmp[s0, r1])
+                pref[r1 + 1] = log_add(pref[r1], tmp[s0, r1])
             suff = NEG
             for s1 in range(S - 1, -1, -1):
-                other = _lse(pref[s1], suff)
+                other = log_add(pref[s1], suff)
                 sv = tmp[s0, s1]
                 ls = T1[b, 8 + s1]
                 lm = T1[b, 8 + S + s1]
                 stay_v = sv + ls if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
                 move_v = other + lm if (other > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                dst[s0, s1] = _lse(stay_v, move_v)
-                suff = _lse(suff, sv)
+                dst[s0, s1] = log_add(stay_v, move_v)
+                suff = log_add(suff, sv)
     else:
         c_stay = T1[b, 1]
         c_swap = T1[b, 2]
@@ -637,24 +472,24 @@ def _step_log_fwd_2d(src, tmp, dst, pref, T0, T1, b, kind0, kind1, S):
         for s0 in range(n0):
             a0 = tmp[s0, 0]
             a1 = tmp[s0, 1]
-            l_c = _lse(a0, a1)
+            l_c = log_add(a0, a1)
             pref[0] = NEG
             for k in range(S - 1):
-                pref[k + 1] = _lse(pref[k], tmp[s0, 2 + k])
-            l_f = _lse(pref[S - 1], tmp[s0, 2 + S - 1])
+                pref[k + 1] = log_add(pref[k], tmp[s0, 2 + k])
+            l_f = log_add(pref[S - 1], tmp[s0, 2 + S - 1])
             from_f = l_f + l_exit if (l_f > _NEG_GUARD and l_exit > _NEG_GUARD) else NEG
             t00 = a0 + c_stay if (a0 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
             t10 = a1 + c_swap if (a1 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
-            dst[s0, 0] = _lse(_lse(t00, t10), from_f)
+            dst[s0, 0] = log_add(log_add(t00, t10), from_f)
             t01 = a0 + c_swap if (a0 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
             t11 = a1 + c_stay if (a1 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
-            dst[s0, 1] = _lse(_lse(t01, t11), from_f)
+            dst[s0, 1] = log_add(log_add(t01, t11), from_f)
             from_c = l_c + l_ain if (l_c > _NEG_GUARD and l_ain > _NEG_GUARD) else NEG
             suff = NEG
             for l in range(S - 1, -1, -1):
                 s1 = 2 + l
                 sv = tmp[s0, s1]
-                other = _lse(pref[l], suff)
+                other = log_add(pref[l], suff)
                 ls = T1[b, 8 + l]
                 lm = T1[b, 8 + S + l]
                 ld = T1[0, 8 + l]
@@ -663,8 +498,8 @@ def _step_log_fwd_2d(src, tmp, dst, pref, T0, T1, b, kind0, kind1, S):
                     other + (l_bstay + lm) if (other > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
                 )
                 ent_v = from_c + ld if (from_c > _NEG_GUARD and ld > _NEG_GUARD) else NEG
-                dst[s0, s1] = _lse(_lse(stay_v, move_v), ent_v)
-                suff = _lse(suff, sv)
+                dst[s0, s1] = log_add(log_add(stay_v, move_v), ent_v)
+                suff = log_add(suff, sv)
 
 
 @kernel(overloads=_OVERLOADS["_step_log_bwd_2d"], cache=True, nogil=True)
@@ -681,15 +516,15 @@ def _step_log_bwd_2d(src, tmp, dst, pref, ubuf, T0, T1, b, kind0, kind1, S):
                 u = lm + v if (v > _NEG_GUARD and lm > _NEG_GUARD) else NEG
                 ubuf[s1] = u
                 if s1 < S - 1:
-                    pref[s1 + 1] = _lse(pref[s1], u)
+                    pref[s1 + 1] = log_add(pref[s1], u)
             suff = NEG
             for r1 in range(S - 1, -1, -1):
-                move_v = _lse(pref[r1], suff)
+                move_v = log_add(pref[r1], suff)
                 sv = src[s0, r1]
                 ls = T1[b, 8 + r1]
                 stay_v = ls + sv if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                tmp[s0, r1] = _lse(stay_v, move_v)
-                suff = _lse(suff, ubuf[r1])
+                tmp[s0, r1] = log_add(stay_v, move_v)
+                suff = log_add(suff, ubuf[r1])
     else:
         c_stay = T1[b, 1]
         c_swap = T1[b, 2]
@@ -699,35 +534,35 @@ def _step_log_bwd_2d(src, tmp, dst, pref, ubuf, T0, T1, b, kind0, kind1, S):
         for s0 in range(n0):
             w0 = src[s0, 0]
             w1 = src[s0, 1]
-            l_c = _lse(w0, w1)
+            l_c = log_add(w0, w1)
             to_f = NEG
             pref[0] = NEG
             for l in range(S):
                 v = src[s0, 2 + l]
                 ld = T1[0, 8 + l]
                 if v > _NEG_GUARD and l_ain > _NEG_GUARD and ld > _NEG_GUARD:
-                    to_f = _lse(to_f, (l_ain + ld) + v)
+                    to_f = log_add(to_f, (l_ain + ld) + v)
                 lm = T1[b, 8 + S + l]
                 u = (l_bstay + lm) + v if (v > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
                 ubuf[l] = u
                 if l < S - 1:
-                    pref[l + 1] = _lse(pref[l], u)
+                    pref[l + 1] = log_add(pref[l], u)
             t00 = c_stay + w0 if (c_stay > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
             t01 = c_swap + w1 if (c_swap > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            tmp[s0, 0] = _lse(_lse(t00, t01), to_f)
+            tmp[s0, 0] = log_add(log_add(t00, t01), to_f)
             t10 = c_swap + w0 if (c_swap > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
             t11 = c_stay + w1 if (c_stay > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            tmp[s0, 1] = _lse(_lse(t10, t11), to_f)
+            tmp[s0, 1] = log_add(log_add(t10, t11), to_f)
             exit_c = l_exit + l_c if (l_exit > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
             suff = NEG
             for k in range(S - 1, -1, -1):
                 r1 = 2 + k
-                move_v = _lse(pref[k], suff)
+                move_v = log_add(pref[k], suff)
                 sv = src[s0, r1]
                 ls = T1[b, 8 + k]
                 stay_v = (l_bstay + ls) + sv if (sv > _NEG_GUARD and l_bstay > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                tmp[s0, r1] = _lse(_lse(stay_v, move_v), exit_c)
-                suff = _lse(suff, ubuf[k])
+                tmp[s0, r1] = log_add(log_add(stay_v, move_v), exit_c)
+                suff = log_add(suff, ubuf[k])
 
     # Pass 2: Axis 0 adjoint (s0 -> r0) for each r1
     if kind0 == 0:
@@ -739,15 +574,15 @@ def _step_log_bwd_2d(src, tmp, dst, pref, ubuf, T0, T1, b, kind0, kind1, S):
                 u = lm + v if (v > _NEG_GUARD and lm > _NEG_GUARD) else NEG
                 ubuf[s0] = u
                 if s0 < S - 1:
-                    pref[s0 + 1] = _lse(pref[s0], u)
+                    pref[s0 + 1] = log_add(pref[s0], u)
             suff = NEG
             for r0 in range(S - 1, -1, -1):
-                move_v = _lse(pref[r0], suff)
+                move_v = log_add(pref[r0], suff)
                 sv = tmp[r0, r1]
                 ls = T0[b, 8 + r0]
                 stay_v = ls + sv if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                dst[r0, r1] = _lse(stay_v, move_v)
-                suff = _lse(suff, ubuf[r0])
+                dst[r0, r1] = log_add(stay_v, move_v)
+                suff = log_add(suff, ubuf[r0])
     else:
         c_stay = T0[b, 1]
         c_swap = T0[b, 2]
@@ -757,35 +592,35 @@ def _step_log_bwd_2d(src, tmp, dst, pref, ubuf, T0, T1, b, kind0, kind1, S):
         for r1 in range(n1):
             w0 = tmp[0, r1]
             w1 = tmp[1, r1]
-            l_c = _lse(w0, w1)
+            l_c = log_add(w0, w1)
             to_f = NEG
             pref[0] = NEG
             for l in range(S):
                 v = tmp[2 + l, r1]
                 ld = T0[0, 8 + l]
                 if v > _NEG_GUARD and l_ain > _NEG_GUARD and ld > _NEG_GUARD:
-                    to_f = _lse(to_f, (l_ain + ld) + v)
+                    to_f = log_add(to_f, (l_ain + ld) + v)
                 lm = T0[b, 8 + S + l]
                 u = (l_bstay + lm) + v if (v > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
                 ubuf[l] = u
                 if l < S - 1:
-                    pref[l + 1] = _lse(pref[l], u)
+                    pref[l + 1] = log_add(pref[l], u)
             t00 = c_stay + w0 if (c_stay > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
             t01 = c_swap + w1 if (c_swap > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            dst[0, r1] = _lse(_lse(t00, t01), to_f)
+            dst[0, r1] = log_add(log_add(t00, t01), to_f)
             t10 = c_swap + w0 if (c_swap > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
             t11 = c_stay + w1 if (c_stay > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            dst[1, r1] = _lse(_lse(t10, t11), to_f)
+            dst[1, r1] = log_add(log_add(t10, t11), to_f)
             exit_c = l_exit + l_c if (l_exit > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
             suff = NEG
             for k in range(S - 1, -1, -1):
                 r0 = 2 + k
-                move_v = _lse(pref[k], suff)
+                move_v = log_add(pref[k], suff)
                 sv = tmp[r0, r1]
                 ls = T0[b, 8 + k]
                 stay_v = (l_bstay + ls) + sv if (sv > _NEG_GUARD and l_bstay > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                dst[r0, r1] = _lse(_lse(stay_v, move_v), exit_c)
-                suff = _lse(suff, ubuf[k])
+                dst[r0, r1] = log_add(log_add(stay_v, move_v), exit_c)
+                suff = log_add(suff, ubuf[k])
 
 
 @kernel(overloads=_OVERLOADS["_step_fwd_into"], cache=True, nogil=True)
@@ -1010,10 +845,10 @@ def _step_fwd_into(
             b1 = Bm[s0, s1, 1]
             v00 = b0 + t00 if (b0 > _NEG_GUARD and t00 > _NEG_GUARD) else NEG
             v10 = b1 + t10 if (b1 > _NEG_GUARD and t10 > _NEG_GUARD) else NEG
-            out[s0, s1, 0] = _lse(v00, v10)
+            out[s0, s1, 0] = log_add(v00, v10)
             v01 = b0 + t01 if (b0 > _NEG_GUARD and t01 > _NEG_GUARD) else NEG
             v11 = b1 + t11 if (b1 > _NEG_GUARD and t11 > _NEG_GUARD) else NEG
-            out[s0, s1, 1] = _lse(v01, v11)
+            out[s0, s1, 1] = log_add(v01, v11)
 
 
 @kernel(overloads=_OVERLOADS["_step_bwd_into"], cache=True, nogil=True)
@@ -1178,7 +1013,7 @@ def _step_bwd_into(
                     n_1 = nxt[s0, s1, 1]
                     v0 = n_0 + th0 if (n_0 > _NEG_GUARD and th0 > _NEG_GUARD) else NEG
                     v1 = n_1 + th1 if (n_1 > _NEG_GUARD and th1 > _NEG_GUARD) else NEG
-                    v = _lse(v0, v1)
+                    v = log_add(v0, v1)
                     buf0[s0, s1] = v
                     if v > m_h:
                         m_h = v
@@ -1225,25 +1060,79 @@ def _step_bwd_into(
                     out[r0, r1, h] = buf2[r0, r1]
 
 
+@kernel(overloads=_OVERLOADS["_normalize_bin_posterior"], cache=True, nogil=True)
+def _normalize_bin_posterior(alpha_b, beta_b, post_b):
+    """Sum gauges and normalise one bin's log messages alpha_b + beta_b into post_b[s0, s1] with POSTERIOR_LOG_FLOOR."""
+    n0, n1, G = alpha_b.shape
+    m_max = NEG
+    for s0 in range(n0):
+        for s1 in range(n1):
+            for g in range(G):
+                v = alpha_b[s0, s1, g] + beta_b[s0, s1, g]
+                if v > m_max:
+                    m_max = v
+    if m_max <= _NEG_GUARD:
+        return
+    total = 0.0
+    has_border = False
+    border = POSTERIOR_LOG_FLOOR + 12.0
+    for s0 in range(n0):
+        for s1 in range(n1):
+            acc = 0.0
+            for g in range(G):
+                d = (alpha_b[s0, s1, g] + beta_b[s0, s1, g]) - m_max
+                if d > POSTERIOR_LOG_FLOOR:
+                    w = math.exp(d)
+                    acc += w
+                    total += w
+                    if d <= border:
+                        has_border = True
+            post_b[s0, s1] = acc
+    inv_total = 1.0 / total
+    if not has_border:
+        for s0 in range(n0):
+            for s1 in range(n1):
+                post_b[s0, s1] *= inv_total
+    else:
+        z = m_max + math.log(total)
+        for s0 in range(n0):
+            for s1 in range(n1):
+                acc = 0.0
+                for g in range(G):
+                    v = alpha_b[s0, s1, g] + beta_b[s0, s1, g]
+                    if v - z > POSTERIOR_LOG_FLOOR:
+                        acc += math.exp(v - m_max) * inv_total
+                post_b[s0, s1] = acc
+
+
 @kernel(overloads=_OVERLOADS["forward_backward"], cache=True, nogil=True)
 def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
-    """Posteriors post[b, s0, s1] (gauge summed). If anchor_bin >= 0, the state at that bin is restricted to
-    anchor_mask[s0, s1] (True = allowed). The gauge starts at 0, as in the Viterbi block."""
+    """Posteriors post[b, s0, s1] (gauge summed) using O(sqrt(B)) forward checkpointing (A36-03).
+
+    If anchor_bin >= 0, the state at that bin is restricted to anchor_mask[s0, s1] (True = allowed).
+    The gauge starts at 0, as in the Viterbi block. Forward messages are checkpointed every
+    stride = max(1, isqrt(B)) bins and recomputed over <= stride segments during the backward pass,
+    cutting workspace memory from O(B * n0 * n1 * G) to O(sqrt(B) * n0 * n1 * G) with exact parity.
+    """
     B, n0, n1, G = em.shape
     post = np.zeros((B, n0, n1))
     if B == 0:
         return post
     S = int(T0[0, 1])
-    alpha = np.full((B, n0, n1, G), NEG)
+    stride = int(math.sqrt(float(B)))
+    if stride < 1:
+        stride = 1
+    n_chk = (B + stride - 1) // stride
+    chk = np.full((n_chk, n0, n1, G), NEG)
+    cur_a = np.full((n0, n1, G), NEG)
+    next_a = np.empty((n0, n1, G))
     for s0 in range(n0):
         for s1 in range(n1):
-            alpha[0, s0, s1, 0] = em[0, s0, s1, 0]
-    if anchor_bin == 0:
-        for s0 in range(n0):
-            for s1 in range(n1):
-                if not anchor_mask[s0, s1]:
-                    for g in range(G):
-                        alpha[0, s0, s1, g] = NEG
+            v = em[0, s0, s1, 0]
+            if anchor_bin == 0 and not anchor_mask[s0, s1]:
+                v = NEG
+            chk[0, s0, s1, 0] = v
+            cur_a[s0, s1, 0] = v
     step = np.empty((n0, n1, G))
     Bm = np.empty((n0, n1, G))
     buf0 = np.empty((n0, n1))
@@ -1261,7 +1150,7 @@ def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
     p_enter1 = np.empty(S)
     for b in range(1, B):
         _step_fwd_into(
-            alpha[b - 1],
+            cur_a,
             T0,
             T1,
             TG[b],
@@ -1282,86 +1171,90 @@ def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
             p_move1,
             p_enter1,
         )
+        save_chk = (b % stride) == 0
+        ci = b // stride
         for s0 in range(n0):
             for s1 in range(n1):
+                masked = b == anchor_bin and not anchor_mask[s0, s1]
                 for g in range(G):
-                    v = step[s0, s1, g] + em[b, s0, s1, g]
-                    if b == anchor_bin and not anchor_mask[s0, s1]:
-                        v = NEG
-                    alpha[b, s0, s1, g] = v
-    # Stream backward with a single [n0, n1, G] slice instead of allocating beta[B, n0, n1, G].
+                    v = NEG if masked else (step[s0, s1, g] + em[b, s0, s1, g])
+                    next_a[s0, s1, g] = v
+                    if save_chk:
+                        chk[ci, s0, s1, g] = v
+        cur_a, next_a = next_a, cur_a
+    # Stream backward one <= stride segment at a time with a single [n0, n1, G] beta_cur slice.
+    seg = np.empty((stride, n0, n1, G))
     beta_cur = np.zeros((n0, n1, G))
     nxt = step
-    for b in range(B - 1, -1, -1):
-        m_max = NEG
+    for ci in range(n_chk - 1, -1, -1):
+        seg_lo = ci * stride
+        seg_hi = seg_lo + stride
+        if seg_hi > B:
+            seg_hi = B
         for s0 in range(n0):
             for s1 in range(n1):
                 for g in range(G):
-                    v = alpha[b, s0, s1, g] + beta_cur[s0, s1, g]
-                    if v > m_max:
-                        m_max = v
-        if m_max > _NEG_GUARD:
-            total = 0.0
-            has_border = False
-            border = POSTERIOR_LOG_FLOOR + 12.0
+                    seg[0, s0, s1, g] = chk[ci, s0, s1, g]
+        for b in range(seg_lo + 1, seg_hi):
+            off = b - seg_lo
+            _step_fwd_into(
+                seg[off - 1],
+                T0,
+                T1,
+                TG[b],
+                b,
+                G,
+                step,
+                Bm,
+                buf0,
+                buf1,
+                buf2,
+                col_a,
+                col_b,
+                pref,
+                p_diag0,
+                p_move0,
+                p_enter0,
+                p_diag1,
+                p_move1,
+                p_enter1,
+            )
             for s0 in range(n0):
                 for s1 in range(n1):
-                    acc = 0.0
+                    masked = b == anchor_bin and not anchor_mask[s0, s1]
                     for g in range(G):
-                        d = (alpha[b, s0, s1, g] + beta_cur[s0, s1, g]) - m_max
-                        if d > POSTERIOR_LOG_FLOOR:
-                            w = math.exp(d)
-                            acc += w
-                            total += w
-                            if d <= border:
-                                has_border = True
-                    post[b, s0, s1] = acc
-            inv_total = 1.0 / total
-            if not has_border:
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        post[b, s0, s1] *= inv_total
-            else:
-                z = m_max + math.log(total)
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        acc = 0.0
-                        for g in range(G):
-                            v = alpha[b, s0, s1, g] + beta_cur[s0, s1, g]
-                            if v - z > POSTERIOR_LOG_FLOOR:
-                                acc += math.exp(v - m_max) * inv_total
-                        post[b, s0, s1] = acc
-        if b == 0:
-            break
-        for s0 in range(n0):
-            for s1 in range(n1):
-                for g in range(G):
-                    v = beta_cur[s0, s1, g] + em[b, s0, s1, g]
-                    if b == anchor_bin and not anchor_mask[s0, s1]:
-                        v = NEG
-                    nxt[s0, s1, g] = v
-        _step_bwd_into(
-            nxt,
-            T0,
-            T1,
-            TG[b],
-            b,
-            G,
-            beta_cur,
-            buf0,
-            buf1,
-            buf2,
-            col_a,
-            col_b,
-            pref,
-            ubuf,
-            p_diag0,
-            p_move0,
-            p_enter0,
-            p_diag1,
-            p_move1,
-            p_enter1,
-        )
+                        seg[off, s0, s1, g] = NEG if masked else (step[s0, s1, g] + em[b, s0, s1, g])
+        for b in range(seg_hi - 1, seg_lo - 1, -1):
+            _normalize_bin_posterior(seg[b - seg_lo], beta_cur, post[b])
+            if b == 0:
+                break
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    masked = b == anchor_bin and not anchor_mask[s0, s1]
+                    for g in range(G):
+                        nxt[s0, s1, g] = NEG if masked else (beta_cur[s0, s1, g] + em[b, s0, s1, g])
+            _step_bwd_into(
+                nxt,
+                T0,
+                T1,
+                TG[b],
+                b,
+                G,
+                beta_cur,
+                buf0,
+                buf1,
+                buf2,
+                col_a,
+                col_b,
+                pref,
+                ubuf,
+                p_diag0,
+                p_move0,
+                p_enter0,
+                p_diag1,
+                p_move1,
+                p_enter1,
+            )
     return post
 
 
@@ -1369,48 +1262,10 @@ def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
 def posterior_bins(alpha, beta):
     """Posteriors post[b, s0, s1] (gauge summed) of the bins whose forward and backward messages are alpha[b] and
     beta[b] ([m, n0, n1, G] each); every bin is normalised by its own total."""
-    B, n0, n1, G = alpha.shape
+    B, n0, n1, _ = alpha.shape
     post = np.zeros((B, n0, n1))
     for b in range(B):
-        m_max = NEG
-        for s0 in range(n0):
-            for s1 in range(n1):
-                for g in range(G):
-                    v = alpha[b, s0, s1, g] + beta[b, s0, s1, g]
-                    if v > m_max:
-                        m_max = v
-        if m_max <= _NEG_GUARD:
-            continue
-        total = 0.0
-        has_border = False
-        border = POSTERIOR_LOG_FLOOR + 12.0
-        for s0 in range(n0):
-            for s1 in range(n1):
-                acc = 0.0
-                for g in range(G):
-                    d = (alpha[b, s0, s1, g] + beta[b, s0, s1, g]) - m_max
-                    if d > POSTERIOR_LOG_FLOOR:
-                        w = math.exp(d)
-                        acc += w
-                        total += w
-                        if d <= border:
-                            has_border = True
-                post[b, s0, s1] = acc
-        inv_total = 1.0 / total
-        if not has_border:
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    post[b, s0, s1] *= inv_total
-        else:
-            z = m_max + math.log(total)
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    acc = 0.0
-                    for g in range(G):
-                        v = alpha[b, s0, s1, g] + beta[b, s0, s1, g]
-                        if v - z > POSTERIOR_LOG_FLOOR:
-                            acc += math.exp(v - m_max) * inv_total
-                    post[b, s0, s1] = acc
+        _normalize_bin_posterior(alpha[b], beta[b], post[b])
     return post
 
 
@@ -1631,21 +1486,22 @@ def backward_to(beta_anchor, em, T0, T1, TG, lo, anchor, anchor_mask):
     return out
 
 
-@kernel(overloads=_OVERLOADS["_flip_pair"], cache=True, nogil=True)
-def _flip_pair(f1x, f1y, keep, epsilon, q0, q1, q2, g0, g1, g2, weight, out, i, retained, allele_misread):
+_PAIR_MASS_FLOOR = 1e-15
+
+
+@kernel(overloads=_OVERLOADS["_flip_pair"], cache=True, inline="always", nogil=True)
+def _flip_pair(f1x, f1y, e, a, a2, q0, q1, q2, g0, g1, g2, weight, out, i, t0, t1, t2, has_misread):
     """Adds weight x the ordered allele posterior of one label pair (P(homologue 0 carries allele 1) = f1x, homologue
     1: f1y), with independent per-homologue flips, given the site's reads to out[:, i] (site_posteriors' law: each
     homologue departs independently with e = 1 - sqrt(1 - epsilon) to an allele drawn from the site's cohort ALT
     frequency q2 + q1 / 2, so the pair departs with probability epsilon)."""
-    e = 1.0 - math.sqrt(1.0 - epsilon)
-    a = 1.0 - e
     pi1 = q2 + 0.5 * q1
     pi0 = 1.0 - pi1
     h00 = a * (1.0 - f1x) + e * pi0
     h01 = a * f1x + e * pi1
     h10 = a * (1.0 - f1y) + e * pi0
     h11 = a * f1y + e * pi1
-    if allele_misread == 0.0:
+    if not has_misread:
         w00 = h00 * h10 * g0
         w01 = h00 * h11 * g1
         w10 = h01 * h10 * g1
@@ -1653,11 +1509,10 @@ def _flip_pair(f1x, f1y, keep, epsilon, q0, q1, q2, g0, g1, g2, weight, out, i, 
     else:
         # The part where neither homologue departs reads through the misread channel; any departure, the raw
         # likelihoods (as for the pair-level law it replaces).
-        t0, t1, t2 = retained
-        l00 = a * a * (1.0 - f1x) * (1.0 - f1y)
-        l01 = a * a * (1.0 - f1x) * f1y
-        l10 = a * a * f1x * (1.0 - f1y)
-        l11 = a * a * f1x * f1y
+        l00 = a2 * (1.0 - f1x) * (1.0 - f1y)
+        l01 = a2 * (1.0 - f1x) * f1y
+        l10 = a2 * f1x * (1.0 - f1y)
+        l11 = a2 * f1x * f1y
         w00 = l00 * t0 + (h00 * h10 - l00) * g0
         w01 = l01 * t1 + (h00 * h11 - l01) * g1
         w10 = l10 * t1 + (h01 * h10 - l10) * g1
@@ -1702,8 +1557,8 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
     A pair's normalised posterior depends only on its two homologues' allele-1 probabilities, so pairs are summed by
     them before normalising: pairs of two labels without a flip by their allele pattern (four normalisations per
     site), pairs with one flipped label by that label and the other's allele (two per flipped label and side), and
-    only pairs of two flipped labels one by one. O(m S^2) additions and O(m (4 + 4 F + F^2)) normalisations for F
-    flipped labels at the site.
+    only pairs of two flipped labels one by one. Tail pairs with mass <= 1e-15 are pruned per bin (total omitted
+    mass <= S^2 * 1e-15 < 1e-12 even at K = 30; A29-P02).
     """
     S = P.shape[1]
     m = site_bin.shape[0]
@@ -1722,7 +1577,7 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
     used = np.zeros(nb, dtype=np.bool_)
     for i in range(m):
         used[site_bin[i] - b_min] = True
-    # Precompute per-bin CSR nonzero state-pair indices and sorted active state lists once per used bin.
+    # Precompute per-bin CSR active state-pair indices (P > 1e-15) and sorted active state lists once per used bin.
     indptr = np.zeros(nb + 1, dtype=np.int64)
     act_ptr = np.zeros(nb + 1, dtype=np.int64)
     state_seen = np.zeros(S, dtype=np.bool_)
@@ -1735,7 +1590,7 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
                 state_seen[x] = False
             for x in range(S):
                 for y in range(S):
-                    if P[b, x, y] != 0.0:
+                    if P[b, x, y] > _PAIR_MASS_FLOOR:
                         nnz += 1
                         state_seen[x] = True
                         state_seen[y] = True
@@ -1759,7 +1614,7 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
         for x in range(S):
             for y in range(S):
                 p = P[b, x, y]
-                if p != 0.0:
+                if p > _PAIR_MASS_FLOOR:
                     nz_x[pos] = x
                     nz_y[pos] = y
                     nz_p[pos] = p
@@ -1774,7 +1629,10 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
     flip = np.zeros(S)
     side0 = np.zeros((S, 2))  # flipped label on homologue 0, mass by homologue 1's allele
     side1 = np.zeros((S, 2))  # flipped label on homologue 1, mass by homologue 0's allele
-    keep = 1.0 - epsilon
+    e = 1.0 - math.sqrt(1.0 - epsilon)
+    a = 1.0 - e
+    a2 = a * a
+    has_misread = allele_misread != 0.0
     for i in range(m):
         k = site_bin[i] - b_min
         p_lo = indptr[k]
@@ -1790,61 +1648,83 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
         g0 = float(gl[i, 0])
         g1 = float(gl[i, 1])
         g2 = float(gl[i, 2])
-        retained = misread_unordered(g0, g1, g2, allele_misread)
+        if has_misread:
+            t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
+        else:
+            t0, t1, t2 = g0, g1, g2
         q0 = cohort[i, 0]
         q1 = cohort[i, 1]
         q2 = cohort[i, 2]
+        any_flip = False
         for ap in range(a_lo, a_hi):
             u = act_states[ap]
-            flip[u] = flips[u, i]
-            side0[u, 0] = 0.0
-            side0[u, 1] = 0.0
-            side1[u, 0] = 0.0
-            side1[u, 1] = 0.0
+            fu = flips[u, i]
+            flip[u] = fu
+            if fu != 0.0:
+                any_flip = True
         for t in range(2):
             os_u = own_state[t, i]
             if os_u >= 0:
-                flip[os_u] = own_flip[t, i]
-        for idx in range(p_lo, p_hi):
-            x = nz_x[idx]
-            ax = alleles[x, i]
-            if ax < 0:
-                continue
-            y = nz_y[idx]
-            ay = alleles[y, i]
-            if ay < 0:
-                continue
-            dx = flip[x]
-            dy = flip[y]
-            p = nz_p[idx]
-            if dx == 0.0:
-                if dy == 0.0:
-                    mass[2 * ax + ay] += p
+                fu = own_flip[t, i]
+                flip[os_u] = fu
+                if fu != 0.0:
+                    any_flip = True
+        if not any_flip:
+            for idx in range(p_lo, p_hi):
+                ax = alleles[nz_x[idx], i]
+                if ax < 0:
+                    continue
+                ay = alleles[nz_y[idx], i]
+                if ay < 0:
+                    continue
+                mass[2 * ax + ay] += nz_p[idx]
+        else:
+            for ap in range(a_lo, a_hi):
+                u = act_states[ap]
+                side0[u, 0] = 0.0
+                side0[u, 1] = 0.0
+                side1[u, 0] = 0.0
+                side1[u, 1] = 0.0
+            for idx in range(p_lo, p_hi):
+                x = nz_x[idx]
+                ax = alleles[x, i]
+                if ax < 0:
+                    continue
+                y = nz_y[idx]
+                ay = alleles[y, i]
+                if ay < 0:
+                    continue
+                dx = flip[x]
+                dy = flip[y]
+                p = nz_p[idx]
+                if dx == 0.0:
+                    if dy == 0.0:
+                        mass[2 * ax + ay] += p
+                    else:
+                        side1[y, ax] += p
+                elif dy == 0.0:
+                    side0[x, ay] += p
                 else:
-                    side1[y, ax] += p
-            elif dy == 0.0:
-                side0[x, ay] += p
-            else:
-                _flip_pair(
-                    dx if ax == 0 else 1.0 - dx, dy if ay == 0 else 1.0 - dy, keep, epsilon, q0, q1, q2, g0, g1,
-                    g2, p, out, i, retained, allele_misread
-                )
-        for ap in range(a_lo, a_hi):
-            x = act_states[ap]
-            dx = flip[x]
-            if dx == 0.0 or alleles[x, i] < 0:
-                continue
-            f1 = dx if alleles[x, i] == 0 else 1.0 - dx  # P(the flipped label's homologue carries allele 1)
-            for c in range(2):
-                if side0[x, c] != 0.0:
-                    _flip_pair(f1, float(c), keep, epsilon, q0, q1, q2, g0, g1, g2, side0[x, c], out, i, retained, allele_misread)
-                if side1[x, c] != 0.0:
-                    _flip_pair(float(c), f1, keep, epsilon, q0, q1, q2, g0, g1, g2, side1[x, c], out, i, retained, allele_misread)
+                    _flip_pair(
+                        dx if ax == 0 else 1.0 - dx, dy if ay == 0 else 1.0 - dy,
+                        e, a, a2, q0, q1, q2, g0, g1, g2, p, out, i, t0, t1, t2, has_misread,
+                    )
+            for ap in range(a_lo, a_hi):
+                x = act_states[ap]
+                dx = flip[x]
+                if dx == 0.0 or alleles[x, i] < 0:
+                    continue
+                f1 = dx if alleles[x, i] == 0 else 1.0 - dx  # P(the flipped label's homologue carries allele 1)
+                for c in range(2):
+                    if side0[x, c] != 0.0:
+                        _flip_pair(f1, float(c), e, a, a2, q0, q1, q2, g0, g1, g2, side0[x, c], out, i, t0, t1, t2, has_misread)
+                    if side1[x, c] != 0.0:
+                        _flip_pair(float(c), f1, e, a, a2, q0, q1, q2, g0, g1, g2, side1[x, c], out, i, t0, t1, t2, has_misread)
         for h in range(4):
-            if mass[h] == 0.0:
-                continue
-            _flip_pair(float(h // 2), float(h % 2), keep, epsilon, q0, q1, q2, g0, g1, g2,
-                       mass[h], out, i, retained, allele_misread)
+            if mass[h] != 0.0:
+                _flip_pair(
+                    float(h // 2), float(h % 2), e, a, a2, q0, q1, q2, g0, g1, g2, mass[h], out, i, t0, t1, t2, has_misread
+                )
     return out
 
 

@@ -17,11 +17,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...contracts.likelihoods import gather_likelihoods, likelihood_window_sites
 from ...contracts.observations import gather_observed
 from ...core.kernels import bounded_team, kernel
+from .observation import _column_indices
+from .parameters import UNIFORM_HOMOZYGOTE
 
 COHORT_PRIOR = 0.5
 """Pseudo-observations per genotype class, preserving a positive law even with no observations."""
@@ -30,15 +32,8 @@ COHORT_MAX_ITERATIONS = 500
 COHORT_TOLERANCE = 1e-10
 """Stop when the L1 change in the three probabilities falls below this value."""
 
-_F = types.float64
-_I = types.int64
-_F2 = types.Array(_F, 2, "C")
-_F3 = types.Array(_F, 3, "C")
-_B2 = types.Array(types.boolean, 2, "C")
-_LOO = types.Array(types.float32, 3, "A")
 
-
-@kernel(overloads=((_F2, _I, _F, _F, _F, _F),), cache=True, nogil=True)
+@kernel(overloads="f64[2], i64, f64*4", cache=True, nogil=True)
 def _simplex_loss(rows, count, prior, q0, q1, q2):
     loss = -prior * (np.log(q0) + np.log(q1) + np.log(q2))
     for n in range(count):
@@ -46,7 +41,7 @@ def _simplex_loss(rows, count, prior, q0, q1, q2):
     return loss
 
 
-@kernel(overloads=((_F2, _I, _F, _F, _F, _F, _F),), cache=True, nogil=True)
+@kernel(overloads="f64[2], i64, f64*5", cache=True, nogil=True)
 def _simplex_map(rows, count, prior, tolerance, q0, q1, q2):
     """Damped Newton on two free probabilities of the strictly convex negative log posterior."""
     loss = _simplex_loss(rows, count, prior, q0, q1, q2)
@@ -90,7 +85,7 @@ def _simplex_map(rows, count, prior, tolerance, q0, q1, q2):
     raise ValueError("evidence simplex MAP failed to converge")
 
 
-@kernel(overloads=((_F2, _I, _F, _F, _F, _F, _F),), cache=True, nogil=True)
+@kernel(overloads="f64[2], i64, f64*5", cache=True, nogil=True)
 def _newton_fast(rows, count, prior, tolerance, q0, q1, q2):
     """Fast undamped 2x2 Newton on the strictly convex negative log posterior from an interior start.
 
@@ -161,7 +156,7 @@ def _newton_fast(rows, count, prior, tolerance, q0, q1, q2):
     return q0, q1, q2, False
 
 
-@kernel(overloads=((_F2, _I, _I, _F, _I, _F, _F, _F, _F),), cache=True, nogil=True)
+@kernel(overloads="f64[2], i64, i64, f64, i64, f64*4", cache=True, nogil=True)
 def _fit_site(rows, count, omit, prior, iterations, tolerance, q0, q1, q2):
     """One EM trajectory on compact observed rows with damped Newton fallback; omit is count for the full fit."""
     denominator = count - (omit < count) + 3.0 * prior
@@ -197,34 +192,153 @@ def _fit_site(rows, count, omit, prior, iterations, tolerance, q0, q1, q2):
     return q0, q1, q2, capped
 
 
-@kernel(overloads=((_F3, _B2, _I, _F2, types.Array(_I, 1, "C")),), cache=True, nogil=True)
+@kernel(overloads="f64[2], f64[1], i64, f64*6", cache=True, nogil=True)
+def _newton_weighted(urows, weights, n_u, total_w, prior, tolerance, q0, q1, q2):
+    """Fast undamped 2x2 Newton on deduplicated weighted rows (same objective as _newton_fast)."""
+    if total_w <= 0.0:
+        return 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, True
+    q_floor = 0.5 * prior / (total_w + 3.0 * prior)
+    prev_step = np.inf
+    for it in range(12):
+        h22 = prior / (q2 * q2)
+        h00 = prior / (q0 * q0) + h22
+        h01 = h22
+        h11 = prior / (q1 * q1) + h22
+        g0 = prior / q2 - prior / q0
+        g1 = prior / q2 - prior / q1
+        for u in range(n_u):
+            w = weights[u]
+            if w <= 0.0:
+                continue
+            l0 = urows[u, 0]
+            l1 = urows[u, 1]
+            l2 = urows[u, 2]
+            z = q0 * l0 + q1 * l1 + q2 * l2
+            if not (z > 0.0):
+                return q0, q1, q2, False
+            inv = 1.0 / z
+            a = (l0 - l2) * inv
+            b = (l1 - l2) * inv
+            g0 -= w * a
+            g1 -= w * b
+            h00 += w * a * a
+            h01 += w * a * b
+            h11 += w * b * b
+        det = h00 * h11 - h01 * h01
+        if not (det > 0.0 and np.isfinite(det)):
+            return q0, q1, q2, False
+        step0 = (h01 * g1 - h11 * g0) / det
+        step1 = (h01 * g0 - h00 * g1) / det
+        step2 = -step0 - step1
+        step_norm = abs(step0) + abs(step1) + abs(step2)
+        if not np.isfinite(step_norm):
+            return q0, q1, q2, False
+        newton_dec = -(g0 * step0 + g1 * step1)
+        if not (newton_dec >= 0.0 and np.isfinite(newton_dec)):
+            return q0, q1, q2, False
+        p0 = q0 + step0
+        p1 = q1 + step1
+        p2 = q2 + step2
+        if p0 <= 0.0 or p1 <= 0.0 or p2 <= 0.0:
+            return q0, q1, q2, False
+        total = p0 + p1 + p2
+        p0 /= total
+        p1 /= total
+        p2 /= total
+        if (
+            step_norm <= tolerance
+            and newton_dec <= tolerance
+            and p0 >= q_floor
+            and p1 >= q_floor
+            and p2 >= q_floor
+        ):
+            return p0, p1, p2, True
+        if it >= 2 and step_norm >= prev_step:
+            return q0, q1, q2, False
+        prev_step = step_norm
+        q0, q1, q2 = p0, p1, p2
+    return q0, q1, q2, False
+
+
+@kernel(overloads="f64[3], b[2], i64, f64[2], i64[1]", cache=True, nogil=True)
 def _observed_rows(likelihoods, observed, site, rows, index):
-    """Gather a site's observed rows once for all EM trajectories."""
+    """Gather a site's observed rows once for all EM trajectories, rescaling subnormal/huge triples."""
     count = 0
     for n in range(len(rows)):
         index[n] = -1
         if observed[n, site]:
-            rows[count] = likelihoods[n, site]
+            l0 = likelihoods[n, site, 0]
+            l1 = likelihoods[n, site, 1]
+            l2 = likelihoods[n, site, 2]
+            top = l0 if l0 >= l1 else l1
+            if l2 > top:
+                top = l2
             # A zero row carries no information about the genotype probabilities.
-            if rows[count, 0] + rows[count, 1] + rows[count, 2] > 0.0:
+            if top > 0.0 and (l0 + l1 + l2 > 0.0):
+                if top < 1e-100 or top > 1e100:
+                    l0 /= top
+                    l1 /= top
+                    l2 /= top
+                rows[count, 0] = l0
+                rows[count, 1] = l1
+                rows[count, 2] = l2
                 index[n] = count
                 count += 1
     return count
 
 
-@kernel(overloads=tuple((_F3, _B2, _F, _I, _F, _F2, out) for out in
-                        (types.none, _LOO, types.Array(types.float32, 3, "C"))), cache=True, nogil=True)
+@kernel(overloads="f64[3], b[2], f64, i64, f64, f64[2], none|f32[3]:A|f32[3]", cache=True, nogil=True)
 def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
-    """Fill full and optional leave-one-out laws using rank-1 downdated 2x2 Newton with EM fallback."""
+    """Fill full and optional leave-one-out laws using deduplicated rank-1 downdated 2x2 Newton with EM fallback."""
     samples, width = observed.shape
     rows = np.empty((samples, 3), dtype=np.float64)
     index = np.empty(samples, dtype=np.int64)
     row_a = np.empty(samples, dtype=np.float64)
     row_b = np.empty(samples, dtype=np.float64)
+    dedup_limit = samples // 2
+    urows = np.empty((max(1, dedup_limit), 3), dtype=np.float64)
+    weights = np.empty(max(1, dedup_limit), dtype=np.float64)
+    u_first = np.empty(max(1, dedup_limit), dtype=np.int64)
+    sample_u = np.empty(samples, dtype=np.int64)
+    up0 = np.empty(max(1, dedup_limit), dtype=np.float64)
+    up2 = np.empty(max(1, dedup_limit), dtype=np.float64)
     full_caps, loo_caps, loo_fits = 0, 0, 0
     for site in range(width):
         count = _observed_rows(likelihoods, observed, site, rows, index)
-        q0, q1, q2, ok = _newton_fast(rows, count, prior, tolerance, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        use_dedup = count >= 4 and dedup_limit >= 1
+        n_u = count - count  # non-literal int64 zero so _newton_weighted uses its declared int64 overload
+        if use_dedup:
+            for n in range(samples):
+                m = index[n]
+                if m < 0:
+                    sample_u[n] = -1
+                    continue
+                l0 = rows[m, 0]
+                l1 = rows[m, 1]
+                l2 = rows[m, 2]
+                found = -1
+                for u in range(n_u):
+                    if urows[u, 0] == l0 and urows[u, 1] == l1 and urows[u, 2] == l2:
+                        found = u
+                        break
+                if found >= 0:
+                    weights[found] += 1.0
+                    sample_u[n] = found
+                elif n_u < dedup_limit:
+                    urows[n_u, 0] = l0
+                    urows[n_u, 1] = l1
+                    urows[n_u, 2] = l2
+                    weights[n_u] = 1.0
+                    u_first[n_u] = m
+                    sample_u[n] = n_u
+                    n_u += 1
+                else:
+                    use_dedup = False
+                    break
+        if use_dedup:
+            q0, q1, q2, ok = _newton_weighted(urows, weights, n_u, float(count), prior, tolerance, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        else:
+            q0, q1, q2, ok = _newton_fast(rows, count, prior, tolerance, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
         if not ok:
             q0, q1, q2, capped = _fit_site(rows, count, count, prior, iterations, tolerance, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
             full_caps += capped
@@ -239,6 +353,71 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                         loo[n, site, 0], loo[n, site, 1] = 1.0 / 3.0, 1.0 / 3.0
                     else:
                         loo[n, site, 0], loo[n, site, 1] = q0, q2
+            elif use_dedup:
+                h22_p = prior / (q2 * q2)
+                full_h00 = prior / (q0 * q0) + h22_p
+                full_h01 = h22_p
+                full_h11 = prior / (q1 * q1) + h22_p
+                full_g0 = prior / q2 - prior / q0
+                full_g1 = prior / q2 - prior / q1
+                for u in range(n_u):
+                    l0, l1, l2 = urows[u, 0], urows[u, 1], urows[u, 2]
+                    inv = 1.0 / (q0 * l0 + q1 * l1 + q2 * l2)
+                    ak = (l0 - l2) * inv
+                    bk = (l1 - l2) * inv
+                    row_a[u] = ak
+                    row_b[u] = bk
+                    wu = weights[u]
+                    full_g0 -= wu * ak
+                    full_g1 -= wu * bk
+                    full_h00 += wu * ak * ak
+                    full_h01 += wu * ak * bk
+                    full_h11 += wu * bk * bk
+                last = count - 1
+                q_half = 0.5 * prior / (last + 3.0 * prior)
+                for u in range(n_u):
+                    am = row_a[u]
+                    bm = row_b[u]
+                    if am == 0.0 and bm == 0.0:
+                        up0[u], up2[u] = q0, q2
+                        continue
+                    g0 = full_g0 + am
+                    g1 = full_g1 + bm
+                    h00 = full_h00 - am * am
+                    h01 = full_h01 - am * bm
+                    h11 = full_h11 - bm * bm
+                    det = h00 * h11 - h01 * h01
+                    w0, w1, w2 = q0, q1, q2
+                    if det > 0.0 and np.isfinite(det):
+                        s0 = (h01 * g1 - h11 * g0) / det
+                        s1 = (h01 * g0 - h00 * g1) / det
+                        cand0 = q0 + s0
+                        cand1 = q1 + s1
+                        cand2 = q2 - s0 - s1
+                        if (
+                            cand0 >= q_half
+                            and cand1 >= q_half
+                            and cand2 >= q_half
+                            and cand0 > 0.0
+                            and cand1 > 0.0
+                            and cand2 > 0.0
+                        ):
+                            tot_c = cand0 + cand1 + cand2
+                            w0, w1, w2 = cand0 / tot_c, cand1 / tot_c, cand2 / tot_c
+                    weights[u] -= 1.0
+                    p0, p1, p2, ok = _newton_weighted(urows, weights, n_u, float(last), prior, tolerance, w0, w1, w2)
+                    weights[u] += 1.0
+                    if not ok:
+                        p0, _, p2, capped = _fit_site(rows, count, u_first[u], prior, iterations, tolerance, q0, q1, q2)
+                        if capped:
+                            loo_caps += int(weights[u])
+                    up0[u], up2[u] = p0, p2
+                for n in range(samples):
+                    u = sample_u[n]
+                    if u < 0:
+                        loo[n, site, 0], loo[n, site, 1] = q0, q2
+                    else:
+                        loo[n, site, 0], loo[n, site, 1] = up0[u], up2[u]
             else:
                 # Precompute full-cohort gradient and Hessian at q* once in O(count) for O(1) rank-1 downdating.
                 h22_p = prior / (q2 * q2)
@@ -351,7 +530,7 @@ def leave_one_out_frequencies(
 def dosage_frequencies(homozygotes: np.ndarray) -> np.ndarray:
     """Expand the two stored homozygote probabilities in float64 at a bounded window."""
     p0, p2 = np.moveaxis(np.asarray(homozygotes, dtype=np.float64), -1, 0)
-    return np.stack((p0, np.maximum(0.0, (1.0 - p0) - p2), p2), axis=-1)
+    return np.stack((p0, np.maximum(0.0, 1.0 - (p0 + p2)), p2), axis=-1)
 
 
 def dosage_window(source, left: int, right: int) -> np.ndarray:
@@ -378,7 +557,7 @@ def gather_laws(source, columns, samples=slice(None)):
             return out
         if isinstance(samples, slice):
             return source[samples, columns]
-        return source[np.asarray(samples)[:, None], np.asarray(columns)[None, :]]
+        return source[samples][:, columns]
     return source.gather(samples, columns)
 
 
@@ -396,10 +575,13 @@ def _row_index(source: np.ndarray, samples) -> np.ndarray | None:
     return None  # NumPy indexing then wraps or refuses the out-of-range indices as before
 
 
-@kernel(overloads=tuple((types.Array(dtype, 3, "C", readonly=readonly), types.Array(_I, 1, "C"),
-                         types.Array(_I, 1, "C"), types.Array(dtype, 3, "C"))
-                        for dtype in (types.float32, _F) for readonly in (False, True)),
-        cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        "f32[3]:?, i64[1], i64[1], f32[3]",
+        "f64[3]:?, i64[1], i64[1], f64[3]",
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def _gather_into(source, rows, columns, out):
     """out[i, j] = source[rows[i], columns[j]] in parallel over rows and column blocks."""
     n, m, depth = out.shape
@@ -439,21 +621,26 @@ class PaintingCohort:
     predictions: tuple[GenotypePredictions, ...]
 
     def gather(self, samples, columns):
-        selected = tuple(np.searchsorted(piece.sites, columns) for piece in self.predictions)
+        cols = _column_indices(columns, self.evidence.shape[1])
+        selected = tuple(np.searchsorted(piece.sites, cols) for piece in self.predictions)
         result = None
         for piece, index in zip(self.predictions, selected, strict=True):
             found = index < len(piece.sites)
-            found[found] = piece.sites[index[found]] == columns[found]
+            found[found] = piece.sites[index[found]] == cols[found]
             if not np.any(found):
+                continue
+            if len(piece.own) <= 1:
                 continue
             use = index[found]
             predicted = _leave_one_out_rows(piece.own, piece.sums, samples, use)
             if np.all(found):
-                return predicted
+                return np.asarray(predicted, dtype=np.float64)
             if result is None:
-                result = np.array(gather_laws(self.evidence, columns, samples), dtype=np.float64, copy=True)
+                result = np.array(gather_laws(self.evidence, cols, samples), dtype=np.float64, copy=True)
             result[:, found] = predicted
-        return gather_laws(self.evidence, columns, samples) if result is None else result
+        if result is None:
+            return np.asarray(gather_laws(self.evidence, cols, samples), dtype=np.float64)
+        return result
 
 
 def painting_cohort(painting, evidence_positions, evidence_laws):
@@ -470,6 +657,11 @@ def painting_cohort(painting, evidence_positions, evidence_laws):
 
 def painting_leave_one_out(own: np.ndarray, total: np.ndarray, samples: int) -> np.ndarray:
     """Use the sum of predicted dosage laws at each site to exclude the scored library."""
+    if samples <= 1:
+        shape = np.broadcast_shapes(np.shape(own), np.shape(total))
+        if shape and shape[-1] == 2:
+            return np.full(shape, UNIFORM_HOMOZYGOTE, dtype=np.float64)
+        return np.full(shape, 1.0 / max(shape[-1], 1) if shape else UNIFORM_HOMOZYGOTE, dtype=np.float64)
     return (total - own) / (samples - 1)
 
 
@@ -477,18 +669,10 @@ def painting_leave_one_out(own: np.ndarray, total: np.ndarray, samples: int) -> 
 LEAVE_ONE_OUT_BLOCK = 4096
 
 
-def _leave_one_out_signatures():
-    out = []
-    for dtype in (types.float32, _F):
-        for readonly_own in (False, True):
-            for readonly_sums in (False, True):
-                out.append((types.Array(dtype, 3, "C", readonly=readonly_own),
-                            types.Array(_F, 2, "C", readonly=readonly_sums), types.Array(_I, 1, "C"),
-                            types.Array(_I, 1, "C"), _F, _F3))
-    return tuple(out)
-
-
-@kernel(overloads=_leave_one_out_signatures(), cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads="f32[3]:?|f64[3]|f64[3]:ro, f64[2]:?, i64[1], i64[1], f64, f64[3]",
+    cache=True, parallel=True, nogil=True,
+)
 def _leave_one_out_into(own, sums, rows, columns, divisor, out):
     """out[i, j] = (sums[columns[j]] - own[rows[i], columns[j]]) / divisor in float64, in parallel over rows and column
     blocks: painting_leave_one_out of gather_laws(own, columns, rows), the same operations per value."""

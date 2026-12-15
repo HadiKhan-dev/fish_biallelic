@@ -97,22 +97,25 @@ def test_leave_one_out_flips_count_changed_decisions():
 
 
 def test_held_out_stretch_scores_follow_physical_folds():
-    """Folds are physical windows of fold_window_bp: (position // window) % 4 in {2, 3} is held out; a stretch is
-    one cycle's held-out half; rows are in position order, with each stretch's admitted cells as exposure."""
+    """Folds are palindromic physical H|T|T|H cycles of ~4*fold_window_bp (A09-09); rows are in position order,
+    with each held-out stretch's admitted cells as exposure."""
+    from haplotype_reconstruction.science.evidence.read_model.calibrate import _fold_assignment
+
     config = ReadModelParameters(fold_window_bp=100, maximum_fit_depth=10)
     positions = np.array([10, 150, 210, 260, 390, 430, 650, 720, 799, 1010, 1250], np.int64)
     counts = np.zeros((2, len(positions), 2), np.int32)
     counts[0, :, 0] = [1, 2, 3, 0, 4, 5, 6, 30, 1, 2, 3]  # sample 0: depth 30 at 720 is beyond the fit depth
     counts[1, :, 1] = [2, 0, 1, 1, 1, 1, 0, 2, 2, 2, 2]
     train, held, depth, alt, used, high = histograms(counts, positions, config)
-    fold = (positions // 100) % 4
+    training, stretch = _fold_assignment(positions, config)
     observed = counts.sum(axis=2)
     admitted = (observed > 0) & (observed <= 10)
     assert used == int(admitted.sum()) and high == 1
-    assert train.sum() == admitted[:, fold < 2].sum() and held.sum() == admitted[:, fold >= 2].sum()
+    assert train.sum() == admitted[:, training].sum() and held.sum() == admitted[:, ~training].sum()
     model = fixed_model(0.02, 2)
     scores, exposure = block_scores(counts, positions, config, depth, alt, [model])
-    # held-out sites (fold 2 or 3): 210, 260, 390 (cycle 0); 650, 720, 799 (cycle 1); 1010 (cycle 2)
-    assert scores.shape == (3, 1)
-    assert list(exposure) == [5, 4, 2]  # admitted cells per stretch (depth 30 at 720 is beyond the fit depth)
+    stretches = np.unique(stretch[~training])
+    expected_exposure = [int(admitted[:, (~training) & (stretch == s)].sum()) for s in stretches]
+    assert scores.shape == (len(stretches), 1)
+    assert list(exposure) == expected_exposure
     assert used == 18

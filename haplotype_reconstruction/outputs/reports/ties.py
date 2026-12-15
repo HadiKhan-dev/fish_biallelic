@@ -30,20 +30,20 @@ from .tables import write_json, write_rows
 
 FIELDS = ("decisions", "inside_tie", "wide", "boundary")
 STAGE_ORDER = ("evidence", "discovery", "local_selection", "assembly", "painting", "pedigree")
-# Record groups that hold tie_events: (key pattern, stage, top-level entries decoded). assembly/final repeats the
+# Record groups that hold tie_events: (key pattern, stage). assembly/final repeats the
 # join summaries of assembly/l*/join and is read only for the final count calls; refinement fit checkpoints and the
 # digest-keyed joins/ records are not read (no events, or the same joins again).
 GROUPS = (
-    (re.compile(r"evidence"), "evidence", ("report",)),
-    (re.compile(r"discovery/blocks/\d+"), "discovery", ("blocks",)),
-    (re.compile(r"local_selection/[^/]+/blocks/\d+"), "local_selection", ("summaries",)),
-    (re.compile(r"local_selection/[^/]+/proposals"), "local_selection", ("summary",)),
-    (re.compile(r"local_selection/[^/]+/assembly/completion"), "local_selection", ("summary",)),
-    (re.compile(r"local_selection/[^/]+/assembly/l\d+/join"), "local_selection", ("record",)),
-    (re.compile(r"assembly/completion"), "assembly", ("summary",)),
-    (re.compile(r"assembly/l\d+/join"), "assembly", ("record",)),
-    (re.compile(r"assembly/l\d+/refine/\d+"), "assembly", ("refinement",)),
-    (re.compile(r"painting"), "painting", ("label_continuity",)),
+    (re.compile(r"evidence"), "evidence"),
+    (re.compile(r"discovery/blocks(?:/\d+)?"), "discovery"),
+    (re.compile(r"local_selection/[^/]+/blocks(?:/\d+)?"), "local_selection"),
+    (re.compile(r"local_selection/[^/]+/proposals"), "local_selection"),
+    (re.compile(r"local_selection/[^/]+/assembly/completion"), "local_selection"),
+    (re.compile(r"local_selection/[^/]+/assembly/l\d+/join"), "local_selection"),
+    (re.compile(r"assembly/completion"), "assembly"),
+    (re.compile(r"assembly/l\d+/join"), "assembly"),
+    (re.compile(r"assembly/l\d+/refine(?:/\d+)?"), "assembly"),
+    (re.compile(r"painting"), "painting"),
 )
 FINAL_ASSEMBLY = "assembly/final"
 PEDIGREE = "pedigree"
@@ -63,9 +63,9 @@ def add_events(value: TieCounts, sink: dict) -> None:
 
 
 def _group_of(key: str):
-    for pattern, stage, items in GROUPS:
+    for pattern, stage in GROUPS:
         if pattern.fullmatch(key):
-            return re.sub(r"/\d+$", "", key), stage, items
+            return re.sub(r"/\d+$", "", key), stage
     return None
 
 
@@ -165,13 +165,11 @@ def _contig(results, contig: str):
     for source in results.tie_sources(contig):
         key = source.record_group
         found = _group_of(key)
-        if found is None and (key.endswith("/blocks") or key.endswith("/refine")):
-            found = _group_of(key + "/0")
         if found is None:
             if key == FINAL_ASSEMBLY:
                 ambiguity.final_calls(source.count_calls)
             continue
-        group, stage, _ = found
+        group, stage = found
         sink = groups.setdefault((stage, group), {})
         for counters in source.counters:
             add_events(counters, sink)

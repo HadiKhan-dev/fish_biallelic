@@ -70,141 +70,140 @@ def _eager_reference_generate(
     quantum = float(tie_rules.quantum("refine_F", 0.0))
     haps = np.ascontiguousarray(np.repeat(X, wb.bin_counts, axis=1), np.int64)
     threads = max(1, int(budget.threads()))
-    with budget.reserve(wb.scratch_bytes(len(X), threads, templates, width), label="ref beam"):
-        with budget.scope(threads):
-            ff, gg = potts_bin_messages(haps, wb.logs, wb.bin_offsets, wb.rho)
-            for kind in ("fine", "coarse"):
-                if kind == "coarse" and wb.coarse is None:
-                    continue
-                groups, alphabets = wb._units(X, kind)
-                alphabets = [
-                    p[
-                        sorted(
-                            range(len(p)),
-                            key=lambda r: (
-                                tuple(wb.leaf_content_keys[b][p[r, b - a]] for b in range(a, c)),
-                                tuple(p[r]),
-                            ),
-                            reverse=reverse,
-                        )
+    with budget.scope(threads):
+        ff, gg = potts_bin_messages(haps, wb.logs, wb.bin_offsets, wb.rho)
+        for kind in ("fine", "coarse"):
+            if kind == "coarse" and wb.coarse is None:
+                continue
+            groups, alphabets = wb._units(X, kind)
+            alphabets = [
+                p[
+                    sorted(
+                        range(len(p)),
+                        key=lambda r: (
+                            tuple(wb.leaf_content_keys[b][p[r, b - a]] for b in range(a, c)),
+                            tuple(p[r]),
+                        ),
+                        reverse=reverse,
+                    )
+                ]
+                for (a, c), p in zip(groups, alphabets, strict=False)
+            ]
+            cur = np.asarray(
+                [
+                    [
+                        next(r for r, path in enumerate(p) if np.array_equal(path, X[f, a:c]))
+                        for f in range(len(X))
                     ]
                     for (a, c), p in zip(groups, alphabets, strict=False)
-                ]
-                cur = np.asarray(
+                ],
+                np.int64,
+            )
+            logs = List()
+            cc = List()
+            cols = List()
+            choices = List()
+            for (a, c), p in zip(groups, alphabets, strict=False):
+                lo, hi = wb.bin_offsets[a], wb.bin_offsets[c]
+                logs.append(np.ascontiguousarray(wb.logs[:, lo:hi]))
+                cc.append(np.ascontiguousarray(wb.rho[:, lo:hi]))
+                cols.append(np.ascontiguousarray(haps[:, lo:hi]))
+                choices.append(
+                    np.ascontiguousarray(
+                        np.concatenate(
+                            [
+                                np.repeat(p[:, b - a : b - a + 1], wb.bin_counts[b], axis=1)
+                                for b in range(a, c)
+                            ],
+                            axis=1,
+                        ),
+                        np.int64,
+                    )
+                )
+            groups_arr = np.asarray(groups, np.int64)
+            tasks = np.asarray(
+                [(a, c, int(f)) for label, a, c in templates if label == kind for f in focals],
+                np.int64,
+            )
+            if not len(tasks):
+                continue
+            results = [None] * len(tasks)
+            problems = []
+            per = len(focals)
+            retained = stores is not None and np.array_equal(focals, np.arange(len(X)))
+            if retained:
+                for j, (a, c) in enumerate((a, c) for label, a, c in templates if label == kind):
+                    A, C = groups[a][0], groups[c - 1][1]
+                    key, frame, position = stores.beam_problem(
+                        kind, a, c, width, reverse, X[:, A:C], ff[A], gg[C]
+                    )
+                    slot = kind, int(a), int(c)
+                    found = stores.lookup(stores.beam, slot, key)
+                    problems.append((slot, key, frame))
+                    if found is not None:
+                        results[j * per : (j + 1) * per] = [found[position[f]] for f in focals]
+            todo = [t for t in range(len(tasks)) if results[t] is None]
+            unit_work = np.r_[
+                0,
+                np.cumsum(
                     [
-                        [
-                            next(r for r, path in enumerate(p) if np.array_equal(path, X[f, a:c]))
-                            for f in range(len(X))
-                        ]
-                        for (a, c), p in zip(groups, alphabets, strict=False)
-                    ],
-                    np.int64,
+                        len(p) * int(wb.bin_offsets[c] - wb.bin_offsets[a])
+                        for (a, c), p in zip(groups, alphabets, strict=True)
+                    ]
+                ),
+            ]
+            order = sorted(
+                todo,
+                key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
+            )
+
+            def solve(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                tasks, logs, cc, cols, choices, groups, current = problem
+                a, c, f = tasks[t]
+                return beam_template(
+                    logs, cc, states, cols, choices, first, second, f, groups,
+                    ff, gg, a, c, width, current, quantum,
                 )
-                logs = List()
-                cc = List()
-                cols = List()
-                choices = List()
-                for (a, c), p in zip(groups, alphabets, strict=False):
-                    lo, hi = wb.bin_offsets[a], wb.bin_offsets[c]
-                    logs.append(np.ascontiguousarray(wb.logs[:, lo:hi]))
-                    cc.append(np.ascontiguousarray(wb.rho[:, lo:hi]))
-                    cols.append(np.ascontiguousarray(haps[:, lo:hi]))
-                    choices.append(
-                        np.ascontiguousarray(
-                            np.concatenate(
-                                [
-                                    np.repeat(p[:, b - a : b - a + 1], wb.bin_counts[b], axis=1)
-                                    for b in range(a, c)
-                                ],
-                                axis=1,
-                            ),
-                            np.int64,
-                        )
-                    )
-                groups_arr = np.asarray(groups, np.int64)
-                tasks = np.asarray(
-                    [(a, c, int(f)) for label, a, c in templates if label == kind for f in focals],
-                    np.int64,
-                )
-                if not len(tasks):
+
+            solved = budget.map(solve, order)
+            for t, result in zip(order, solved, strict=True):
+                results[t] = result
+            if retained:
+                for j in sorted({t // per for t in todo}):
+                    slot, key, frame = problems[j]
+                    block = results[j * per : (j + 1) * per]
+                    stores.put(stores.beam, slot, key, [block[f] for f in frame])
+            paths = [result[0] for result in results]
+            values = np.asarray([result[1] for result in results])
+            counts = np.asarray([result[2] for result in results])
+            cert = np.asarray([result[3] for result in results])
+            stats["max_frontier"] = max(stats["max_frontier"], int(counts[:, 0].max(initial=0)))
+            stats["children"] += int(counts[:, 1].sum())
+            stats["beam_cut"] += int(counts[:, 2].sum())
+            stats["beam_tie_cut"] += int(counts[:, 3].sum())
+            stats["dominated"] += int(counts[:, 4].sum())
+            stats["beam_binding"] += int(np.count_nonzero(counts[:, 2]))
+            stats["box_max_gap"] = max(stats["box_max_gap"], float(cert[:, 2].max(initial=0.0)))
+            for t, (i, j, f) in enumerate(tasks):
+                a, c = groups[i][0], groups[j - 1][1]
+                stats["certified"] += int(cert[t, 2] <= quantum)
+                path = paths[t][: j - i]
+                if np.any(path < 0):
                     continue
-                results = [None] * len(tasks)
-                problems = []
-                per = len(focals)
-                retained = stores is not None and np.array_equal(focals, np.arange(len(X)))
-                if retained:
-                    for j, (a, c) in enumerate((a, c) for label, a, c in templates if label == kind):
-                        A, C = groups[a][0], groups[c - 1][1]
-                        key, frame, position = stores.beam_problem(
-                            kind, a, c, width, reverse, X[:, A:C], ff[A], gg[C]
-                        )
-                        slot = kind, int(a), int(c)
-                        found = stores.lookup(stores.beam, slot, key)
-                        problems.append((slot, key, frame))
-                        if found is not None:
-                            results[j * per : (j + 1) * per] = [found[position[f]] for f in focals]
-                todo = [t for t in range(len(tasks)) if results[t] is None]
-                unit_work = np.r_[
-                    0,
-                    np.cumsum(
-                        [
-                            len(p) * int(wb.bin_offsets[c] - wb.bin_offsets[a])
-                            for (a, c), p in zip(groups, alphabets, strict=True)
-                        ]
-                    ),
-                ]
-                order = sorted(
-                    todo,
-                    key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
-                )
-
-                def solve(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
-                    tasks, logs, cc, cols, choices, groups, current = problem
-                    a, c, f = tasks[t]
-                    return beam_template(
-                        logs, cc, states, cols, choices, first, second, f, groups,
-                        ff, gg, a, c, width, current, quantum,
-                    )
-
-                solved = budget.map(solve, order)
-                for t, result in zip(order, solved, strict=True):
-                    results[t] = result
-                if retained:
-                    for j in sorted({t // per for t in todo}):
-                        slot, key, frame = problems[j]
-                        block = results[j * per : (j + 1) * per]
-                        stores.put(stores.beam, slot, key, [block[f] for f in frame])
-                paths = [result[0] for result in results]
-                values = np.asarray([result[1] for result in results])
-                counts = np.asarray([result[2] for result in results])
-                cert = np.asarray([result[3] for result in results])
-                stats["max_frontier"] = max(stats["max_frontier"], int(counts[:, 0].max(initial=0)))
-                stats["children"] += int(counts[:, 1].sum())
-                stats["beam_cut"] += int(counts[:, 2].sum())
-                stats["beam_tie_cut"] += int(counts[:, 3].sum())
-                stats["dominated"] += int(counts[:, 4].sum())
-                stats["beam_binding"] += int(np.count_nonzero(counts[:, 2]))
-                stats["box_max_gap"] = max(stats["box_max_gap"], float(cert[:, 2].max(initial=0.0)))
-                for t, (i, j, f) in enumerate(tasks):
-                    a, c = groups[i][0], groups[j - 1][1]
-                    stats["certified"] += int(cert[t, 2] <= quantum)
-                    path = paths[t][: j - i]
-                    if np.any(path < 0):
-                        continue
-                    if not values[t] > quantum:
-                        continue
-                    rows = np.concatenate([alphabets[u][path[u - i]] for u in range(i, j)])
-                    if np.array_equal(rows, X[f, a:c]):
-                        continue
-                    key = kind, a, c, int(f), tuple(map(int, rows))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    proposals.append((kind, a, c, int(f), rows))
-                stats["windows"] += len(tasks)
-                stats["dp"] += len(todo)
-                stats["templates_solved"] += len(todo) // max(1, per)
-                stats["templates_reused"] += (len(tasks) - len(todo)) // max(1, per)
+                if not values[t] > quantum:
+                    continue
+                rows = np.concatenate([alphabets[u][path[u - i]] for u in range(i, j)])
+                if np.array_equal(rows, X[f, a:c]):
+                    continue
+                key = kind, a, c, int(f), tuple(map(int, rows))
+                if key in seen:
+                    continue
+                seen.add(key)
+                proposals.append((kind, a, c, int(f), rows))
+            stats["windows"] += len(tasks)
+            stats["dp"] += len(todo)
+            stats["templates_solved"] += len(todo) // max(1, per)
+            stats["templates_reused"] += (len(tasks) - len(todo)) // max(1, per)
     stats.update(changed=len(proposals))
     return proposals, stats
 

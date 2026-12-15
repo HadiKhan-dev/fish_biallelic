@@ -14,7 +14,6 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import numba
 import numpy as np
@@ -40,19 +39,10 @@ from haplotype_reconstruction.science.assembly.linker.em import LinkerWorkspace,
 from haplotype_reconstruction.science.assembly.linker.kernels import edge_log_counts
 from haplotype_reconstruction.science.assembly.parameters import LinkerParameters
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import (
-    ComponentWorkspace,
     frozen,
     map_hazards,
 )
-from haplotype_reconstruction.science.assembly.tail_exchange import (
-    evidence_profile,
-    site_profile,
-    tail_gains,
-    tail_gains_for_samples,
-)
 from haplotype_reconstruction.stages.assembly import exchange as exchange_stage
-from haplotype_reconstruction.stages.assembly import storage as storage_stage
-from haplotype_reconstruction.stages.assembly import tail_exchange as tail_stage
 from haplotype_reconstruction.stages.assembly.join_team import JoinTeam
 from tests.methods.assembly_aj._builders import design
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component as make_component_panel
@@ -66,7 +56,6 @@ from tests.methods.assembly_aj.test_aj37_founder_gate import (
 )
 from tests.methods.refinement import _builders as RB
 from tests.methods.refinement.test_site_exchange import _component as site_exchange_component
-from tests.methods.refinement.test_tail_exchange import _problem as tail_problem
 
 # Float comparison tolerances per AGENTS.md §2.6: well above float64 ULP/FMA/SIMD drift
 # (~1e-13) and far below any meaningful log-likelihood or decision scale (~1e-3 nats).
@@ -558,136 +547,3 @@ def test_b040_exchange_component_incremental_builder_avoids_windows_and_leaf_reb
     assert len(leaf_calls) <= 6 + scored_trials + 6 + 6
     called = np.concatenate([p.inference[comps[0].rows[:, b]] for b, p in enumerate(exchange_stage.apply_exchange(sim.panels, record))], axis=1)
     assert_array_equal(called, sim.founders_true)
-
-
-# ---------------------------------------------------------------------------
-# B-160: tail_exchange omits unused ComponentWorkspace/Windows & skips bypassed scans
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("founders", [2, 4, 8])
-def test_b160_evidence_profile_matches_window_site_profile_exactly(founders):
-    """evidence_profile matches legacy site_profile(window, samples) without constructing Windows."""
-    rng = np.random.default_rng(3160 + founders)
-    samples, sites = 14, 90
-    ev = rng.lognormal(0.0, 0.8, size=(samples, sites, 3)).astype(np.float32)
-    ev[rng.random((samples, sites)) < 0.25] = 1.0  # uninformative sample-sites
-    ev[0, :] = 1.0  # completely uninformative sample
-    ev[1, :50] = 1.0  # late start
-    kept = rng.random(sites) > 0.2
-    kept[[0, -1]] = True
-    partial = kept & (rng.random(sites) < 0.15)
-    hazards = rng.uniform(0.0, 0.05, size=sites).astype(np.float64)
-    hazards[0] = 0.0
-
-    ev_ro = frozen(ev, np.float32)
-    win = storage_stage.Windows(ev_ro, kept, partial, hazards, resident=True, capacity=sites).view(founders, False)
-    ref_active, ref_costs = site_profile(win, samples)
-    got_active_ro, got_costs_ro = evidence_profile(ev_ro, kept, hazards, founders)
-    got_active_rw, got_costs_rw = evidence_profile(ev, kept, hazards, founders)
-
-    # Exact discrete informative-site masks; computed float32 switch costs checked with inf-mask + float32 ULP tolerance.
-    assert_array_equal(got_active_ro, ref_active)
-    _assert_f32_costs_close(got_costs_ro, ref_costs)
-    assert_array_equal(got_active_rw, ref_active)
-    _assert_f32_costs_close(got_costs_rw, ref_costs)
-
-
-def test_b160_tail_exchange_omits_workspace_windows_and_skips_bypassed_memoryless_scans(monkeypatch):
-    """tail_exchange_component never constructs ComponentWorkspace or Windows, skips memoryless scans on
-    bypassed samples (both all-bypassed and mixed-bypassed), and matches full-scan outputs identically."""
-    sim = RB.make_component(3161, founders=3, blocks=4, sites=12, samples=6)
-    settings = RB.settings(sim)
-    team = RB.team(min(2, numba.config.NUMBA_NUM_THREADS))
-    _, _, _, _, terms, edges, initial, site_laws, _ = tail_problem(3161, founders=3, blocks=4, block_sites=12, samples=6, classes=3)
-
-    # Forbid ComponentWorkspace and Windows construction during tail_exchange_component!
-    def fail_init(*args, **kwargs):
-        raise AssertionError("tail_exchange_component must not build ComponentWorkspace or Windows")
-
-    monkeypatch.setattr(ComponentWorkspace, "__init__", fail_init)
-    monkeypatch.setattr(storage_stage.Windows, "__init__", fail_init)
-
-    def make_read(bypass_flags: np.ndarray):
-        def batch(columns, span, active):
-            return (
-                np.ascontiguousarray(terms[span]),
-                np.ascontiguousarray(edges[span]),
-                np.ascontiguousarray(initial[span]),
-                np.ascontiguousarray(site_laws[span]),
-                np.ascontiguousarray(bypass_flags[span], dtype=np.bool_),
-            )
-
-        return SimpleNamespace(
-            classes=3,
-            samples=6,
-            summary={},
-            sample_bytes=lambda *_: 1024,
-            term_bytes=lambda _: 256,
-            batch=batch,
-            release_working=lambda: None,
-        )
-
-    # 1. All samples bypassed -> zero memoryless scans!
-    mem_calls = []
-    orig_tg = tail_stage.tail_gains
-    orig_tg_sub = tail_stage.tail_gains_for_samples
-
-    def spy_tg(*args):
-        if args[-1]:
-            mem_calls.append(("full", len(args[2])))
-        return orig_tg(*args)
-
-    def spy_tg_sub(*args):
-        mem_calls.append(("subset", args[-1].tolist()))
-        return orig_tg_sub(*args)
-
-    # Verify all-bypassed skips memoryless without invoking tail_gains(..., True) or tail_gains_for_samples.
-    monkeypatch.setattr(tail_stage, "tail_gains_for_samples", spy_tg_sub)
-    all_bypass = np.ones(6, dtype=np.bool_)
-    comp_all, rep_all, orig_all = tail_stage.tail_exchange_component(
-        0, sim.component, sim.panels, (None,) * 4, sim.evidence, settings, make_read(all_bypass), 0.25, team
-    )
-    assert rep_all["bypassed_samples"] == 6
-    assert rep_all["commitments"] == []
-    assert orig_all is None
-    assert mem_calls == []
-
-    # 2. Mixed bypass (samples 0, 2, 5 bypassed; 1, 3, 4 active) -> only [1, 3, 4] scanned in memoryless!
-    mixed_bypass = np.array([True, False, True, False, False, True], dtype=np.bool_)
-    comp_mix, rep_mix, orig_mix = tail_stage.tail_exchange_component(
-        0, sim.component, sim.panels, (None,) * 4, sim.evidence, settings, make_read(mixed_bypass), 0.25, team
-    )
-    assert rep_mix["bypassed_samples"] == 3
-    assert mem_calls == [("subset", [1, 3, 4])]
-
-    # Verify numerical equivalence against forcing full memoryless scan on all 6 samples.
-    monkeypatch.setattr(tail_stage, "tail_gains", spy_tg)
-    comp_ref, rep_ref, orig_ref = tail_stage.tail_exchange_component(
-        0, sim.component, sim.panels, (None,) * 4, sim.evidence, settings, make_read(mixed_bypass), 0.25, team
-    )
-    assert_array_equal(comp_mix.rows, comp_ref.rows)
-    assert rep_mix["commitments"] == rep_ref["commitments"]
-    if rep_ref["remaining"] is not None:
-        assert rep_mix["remaining"]["block"] == rep_ref["remaining"]["block"]
-        assert rep_mix["remaining"]["rows"] == rep_ref["remaining"]["rows"]
-        assert_allclose(rep_mix["remaining"]["gain"], rep_ref["remaining"]["gain"], rtol=RTOL, atol=ATOL)
-        assert_allclose(rep_mix["remaining"]["memory_gain"], rep_ref["remaining"]["memory_gain"], rtol=RTOL, atol=ATOL)
-
-    # Verify tail_gains_for_samples matches tail_gains directly on subset indices.
-    prob = tail_problem(3162, founders=3, blocks=4, block_sites=4, samples=6, classes=3)
-    alleles, offsets, active, costs, t2, e2, i2, l2, bp2 = prob
-    idx = np.array([0, 2, 5], dtype=np.int64)
-    full = tail_gains(alleles, offsets, active, costs, t2, e2, i2, l2, bp2, 0.25, True)
-    sub = tail_gains_for_samples(alleles, offsets, active, costs, t2, e2, i2, l2, bp2, 0.25, True, idx)
-    assert_allclose(sub, full[idx], rtol=RTOL, atol=ATOL)
-
-    # Check declared overloads on science.assembly.tail_exchange.
-    from haplotype_reconstruction.science.assembly import tail_exchange as sci_tail
-
-    for decl in declarations():
-        if decl.module != sci_tail.__name__:
-            continue
-        assert decl.cache is True
-        if decl.overloads:
-            assert set(decl.dispatcher.signatures) <= set(decl.overloads)

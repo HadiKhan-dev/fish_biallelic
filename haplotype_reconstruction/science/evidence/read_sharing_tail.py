@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 
 import numpy as np
-from numba import get_num_threads, prange, types
+from numba import get_num_threads, prange
 from scipy.special import ndtri
 
 from ...core.kernels import bounded_team, kernel, sample_team
+from ..shared.symmetry import ceil_snap, split_symmetric_distances, symmetric_stride
 from .parameters import (
     READ_SHARING_TAIL_ALPHA as _ALPHA,
     READ_SHARING_TAIL_ANCHOR_TARGET as _ANCHOR_TARGET,
     READ_SHARING_TAIL_BLOCK_BP as _BLOCK_BP,
+    UPPER_Z as _UPPER_Z,
 )
 from .read_sharing import ReadSharing, _band
 
@@ -30,8 +33,7 @@ def _partner_intervals(positions, anchors, edges, selected):
     return intervals
 
 
-@kernel(overloads=((types.int64, types.int64, types.float64,
-                    types.float64[::1], types.float64[::1]),), cache=True, inline="always")
+@kernel(overloads="i64, i64, f64, f64[1], f64[1]", cache=True, inline="always")
 def _slab_moments(start, stop, a, prefix, prefix2):
     n = stop - start
     p = prefix[stop] - prefix[start]
@@ -39,16 +41,10 @@ def _slab_moments(start, stop, a, prefix, prefix2):
     return n * a * a + q - 2 * a * p, n * a + p
 
 
-_I1 = types.Array(types.int64, 1, "C")
-_I2 = types.Array(types.int64, 2, "C")
-_I3 = types.Array(types.int64, 3, "C")
-_F1 = types.Array(types.float64, 1, "C")
-_F3 = types.Array(types.float64, 3, "C")
-_F4 = types.Array(types.float64, 4, "C")
-
-
-@kernel(overloads=((_I2, _I1, _I3, _I1, _I1, types.int64, _F3, _F4, _F1),),
-        cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads="i64[2]|i32[2], i64[1], i64[3], i64[1], i64[1], i64, f64[3], f64[4], f64[1]",
+    cache=True, parallel=True, nogil=True,
+)
 def _paired_moments(depth, anchors, intervals, blocks, cuts, pair_count, rows, omitted, bounds):
     """Full directed moments by sample and deleted moments by lane and physical block.
 
@@ -155,18 +151,36 @@ def apply_tail(sharing: ReadSharing, depth: np.ndarray, positions: np.ndarray) -
     """Add working weights on the final evidence axis, preserving the fitted range and signed estimates."""
     if sharing.status != "resolved_within" or sharing.range_bp <= 0:
         return sharing
+    # The moment identity 1 - E[(a - d)^2] / E[a + d] = (1 - F) + phi is a conservative lower bound on phi only
+    # under assumption (F): F >= 1 (Poisson or overdispersed). Sub-Poisson depths inject spurious positive sharing.
+    if sharing.dispersion < 1.0 or (
+        math.isfinite(sharing.poisson_dispersion_se)
+        and sharing.poisson_dispersion + _UPPER_Z * sharing.poisson_dispersion_se < 1.0
+    ):
+        return sharing
     edges = sharing.edges
     stop = int(edges.searchsorted(sharing.range_bp))
     if stop >= len(edges) - 1:
         return sharing
     selected = np.flatnonzero(_band(stop, edges[:-1], edges[1:], sharing.pairs > 0))
-    if not len(selected):
+    if not len(selected) or len(positions) < 2:
         return sharing
-    occupied, starts, blocks = np.unique(positions // _BLOCK_BP, return_index=True, return_inverse=True)
-    if len(occupied) < 2:
+    span = float(positions[-1] - positions[0])
+    if span < float(_BLOCK_BP):
         return sharing
-    cuts = np.r_[starts, len(positions)]
-    anchors = np.arange(0, len(positions), max(1, len(positions) // _ANCHOR_TARGET))
+    n_int = max(2, ceil_snap(span / float(_BLOCK_BP)))
+    d_left = (positions - positions[0]).astype(np.float64)
+    d_right = (positions[-1] - positions).astype(np.float64)
+    spans = split_symmetric_distances(0, len(positions), d_left, d_right, span, n_int, max(1.0, span))
+    if len(spans) < 2:
+        return sharing
+    cuts = np.empty(len(spans) + 1, dtype=np.int64)
+    blocks = np.empty(len(positions), dtype=np.int64)
+    for idx, (s, e) in enumerate(spans):
+        cuts[idx] = s
+        blocks[s:e] = idx
+    cuts[-1] = len(positions)
+    anchors = symmetric_stride(np.arange(len(positions), dtype=np.int64), _ANCHOR_TARGET)
     intervals = _partner_intervals(positions, anchors, edges, selected)
     stats = _statistics(depth, anchors, intervals, blocks, cuts)
     if stats is None:

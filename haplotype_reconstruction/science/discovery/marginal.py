@@ -28,7 +28,6 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-import numba
 import numpy as np
 
 from haplotype_reconstruction.contracts.roles import record_field
@@ -110,23 +109,9 @@ class PanelScore:
 
 @kernel(
     overloads=(
-        (
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-        ),
+        "i64, i64[1]:ro*2, i32[1]:ro*3, i16[1]:ro*2, i32[1]:ro*2, i64[1]:ro*2"
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _copy_frequencies_binned(
     k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second

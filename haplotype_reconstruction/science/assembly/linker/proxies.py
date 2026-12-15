@@ -21,7 +21,6 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
-from numba import types
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -77,18 +76,7 @@ def symmetric_stride(indices: np.ndarray, target: int, *, right_bias: bool = Fal
     return _shared_symmetric_stride(indices, target)
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.int64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], i64, f64, f64", cache=True, nogil=True)
 def _cap_plateaus_kernel(coords, cap, c_first, c_last):
     """Streaming plateau cap over ascending ``coords``: returns ``(capped, local_indices)``.
 
@@ -99,6 +87,7 @@ def _cap_plateaus_kernel(coords, cap, c_first, c_last):
     n = len(coords)
     if n < 2 or (cap > 0 and n <= cap):
         return False, np.empty(0, dtype=np.int64)
+    span_m = c_last - c_first
     any_oversized = False
     total_out = 0
     s = 0
@@ -110,7 +99,15 @@ def _cap_plateaus_kernel(coords, cap, c_first, c_last):
         run_len = e - s
         if run_len >= 2 and run_len > cap:
             any_oversized = True
-            total_out += cap
+            t = cap
+            if t > 0 and t % 2 == 1 and run_len % 2 == 0:
+                if span_m > 0.0:
+                    is_mid = abs((c - c_first) - (c_last - coords[e - 1])) <= _SNAP_TOL * span_m
+                else:
+                    is_mid = s == (n - e)
+                if is_mid:
+                    t -= 1
+            total_out += t
         else:
             total_out += run_len
         s = e
@@ -127,24 +124,32 @@ def _cap_plateaus_kernel(coords, cap, c_first, c_last):
             e += 1
         run_len = e - s
         if run_len >= 2 and run_len > cap:
-            if cap > 0:
-                if c_last > c_first:
-                    rb = (c - c_first) > (c_last - coords[e - 1])
-                else:
-                    rb = s > (n - e)
-                if cap == 1:
+            t = cap
+            rb = False
+            if span_m > 0.0:
+                d_l = c - c_first
+                d_r = c_last - coords[e - 1]
+                is_mid = abs(d_l - d_r) <= _SNAP_TOL * span_m
+                rb = d_l > d_r
+            else:
+                is_mid = s == (n - e)
+                rb = s > (n - e)
+            if is_mid and t > 0 and t % 2 == 1 and run_len % 2 == 0:
+                t -= 1
+            if t > 0:
+                if t == 1:
                     out[pos] = s + (run_len // 2 if rb else (run_len - 1) // 2)
                 else:
-                    half = cap // 2
-                    denom = cap - 1
+                    half = t // 2
+                    denom = t - 1
                     span = run_len - 1
                     for k in range(half):
                         idx = (k * span + denom // 2) // denom
                         out[pos + k] = s + idx
-                        out[pos + cap - 1 - k] = s + span - idx
-                    if cap % 2 == 1:
+                        out[pos + t - 1 - k] = s + span - idx
+                    if t % 2 == 1:
                         out[pos + half] = s + (run_len // 2 if rb else (run_len - 1) // 2)
-                pos += cap
+                pos += t
         else:
             for j in range(s, e):
                 out[pos] = j
@@ -153,11 +158,7 @@ def _cap_plateaus_kernel(coords, cap, c_first, c_last):
     return True, out
 
 
-@kernel(
-    overloads=((types.Array(types.float64, 1, "C", readonly=False), types.float64, types.int64),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64, i64", cache=True, nogil=True)
 def _group_morgan_strata(m_int, span, g_count):
     """Single-pass mirror-symmetric Morgan-stratum grouping into ``(uniq, first_idx, counts)`` (O(G) memory).
 
@@ -322,8 +323,14 @@ def proxy_from_usable(
                 sel = symmetric_stride(interior, _symmetric_target(len(interior), budget, allow_zero=(e > 0)))
             else:
                 if hi_k - lo_k >= 2 and (hi_k - lo_k) > cap:
-                    rb = lo_k > (len(interior) - hi_k)
-                    mid_sel = symmetric_stride(interior[lo_k:hi_k], cap, right_bias=rb) if cap > 0 else interior[:0]
+                    d_left_i = lo_k
+                    d_right_i = len(interior) - hi_k
+                    if d_left_i == d_right_i:
+                        t_mid = _symmetric_target(hi_k - lo_k, cap, allow_zero=True)
+                        mid_sel = symmetric_stride(interior[lo_k:hi_k], t_mid) if t_mid > 0 else interior[:0]
+                    else:
+                        rb = d_left_i > d_right_i
+                        mid_sel = symmetric_stride(interior[lo_k:hi_k], cap, right_bias=rb) if cap > 0 else interior[:0]
                     interior = np.concatenate((interior[:lo_k], mid_sel, interior[hi_k:]))
                 if len(interior) > budget:
                     sel = symmetric_stride(interior, _symmetric_target(len(interior), budget, allow_zero=(e > 0)))

@@ -61,13 +61,15 @@ def with_detection(parameters: PaintingParameters, detection) -> PaintingParamet
     return replace(parameters, read_state=replace(parameters.read_state, detection_z=float(detection["z"])))
 
 
-def _count_inputs(file, evidence_identity):
+def _count_inputs(file: CheckpointFile, evidence_identity: str):
     arrays = evidence_records.load_arrays(file, ("counts", "positions"), expected_identity=evidence_identity)
     found = read_items(file, "evidence", evidence_identity, ("schema", "contig", "decisions"))
     if found is None:
         raise InvariantError("the painting's read state requires the evidence decisions")
     counts, positions = np.asarray(arrays["counts"]), np.asarray(arrays["positions"])
-    return found.payload, counts, positions, counts.sum(axis=2)
+    # A23-P4: keep depth in int32 (halves RAM vs default int64 sum) and drop arrays wrapper.
+    depth = counts.sum(axis=2, dtype=np.int32)
+    return found.payload, counts, positions, depth
 
 
 def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
@@ -268,27 +270,36 @@ def stage_builder(
         survivals = [None if law is None else reads.ReadSurvival(**law) for law in read_setup["survivals"]]
         laws = [survival if law is None else law for law in survivals]
     model = from_payload(EvidenceDecisions, info["decisions"]).read_model
-    if model.selected is None:
+    if not model.applied or model.selected is None:
         # the evidence stage's fixed binomial model (science.evidence.run: fixed_model(read_model.fixed_error))
         resolved_error = fixed_error if fixed_error is not None else _manifest_fixed_error(file)
         if resolved_error is None:
             resolved_error = settings.fallback_error
         error_rate = np.full(counts.shape[0], float(resolved_error))
+        heterozygote = np.full(counts.shape[0], 0.5, dtype=np.float64)
+        het_inverse = 0.0
     else:
         fit = model.candidates[model.selected]
-        error_rate = 1.0 / (1.0 + np.exp(-np.asarray(fit.error_logit, dtype=np.float64)))
+        error_rate, heterozygote = fit.error_and_heterozygote()
+        het_inverse = float(fit.heterozygote_inverse_concentration)
     loss = np.full(depth.shape[0], survival.loss)
     if len(survivals) > 1:
         for k, law in enumerate(survivals):
             loss[library == k] = law.loss
-    covering = depth.mean(axis=1) / 2.0 / np.maximum(1.0 - loss, 1.0 - settings.maximum_loss)
+    # A23-B6: guard 0-site contigs and None detection_z formatting; free depth right after deep_rows.
+    if depth.shape[1] == 0:
+        covering = np.zeros(depth.shape[0], dtype=np.float64)
+    else:
+        covering = depth.mean(axis=1, dtype=np.float64) / 2.0 / np.maximum(1.0 - loss, 1.0 - settings.maximum_loss)
     deep = reads.deep_rows(depth, minor, settings.deep_tail)
+    del depth
+    z_text = f"{settings.detection_z:.3f}" if settings.detection_z is not None else "none"
     record_diagnostic(
         f"{info['contig']}: painting read state, {parameters.read_classes} classes; libraries "
         f"{[int((library == k).sum()) for k in range(len(survivals))]} (candidate splits {splits}); "
         f"{int(deep.sum())} of {len(deep)} samples deep at every site; "
         f"{int(sum((library == k).sum() for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "
-        f"libraries without read sharing (survival zero, same chain; detection z* {settings.detection_z:.3f}); "
+        f"libraries without read sharing (survival zero, same chain; detection z* {z_text}); "
         f"covering depth per homologue median "
         f"{float(np.median(covering)) if len(covering) else 0.0:.2f}; "
         f"foreign share {parameters.foreign_read_share:g}"
@@ -301,4 +312,5 @@ def stage_builder(
                                confidence_correlation, library, survivals, map_work=threaded_each,
                                unit_batches=unit_batches, label_correlation=label_correlation,
                                foreign_read_share=operational_share,
-                               corrected_rows=corrected_rows, allele_misread=allele_misread)
+                               corrected_rows=corrected_rows, allele_misread=allele_misread,
+                               heterozygote=heterozygote, het_inverse=het_inverse)

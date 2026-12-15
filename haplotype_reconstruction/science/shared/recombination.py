@@ -8,23 +8,13 @@ docs/methods/family_phase.md.
 from __future__ import annotations
 
 import numpy as np
-from numba import types
 
 from ...core.kernels import kernel
 
 __all__ = ["haldane_fraction"]
 
 
-@kernel(
-    overloads=(
-        (types.float64,),
-        (types.Array(types.float64, 1, "C"),),
-        (types.Array(types.float64, 1, "C", readonly=True),),
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="f64|f64[1]|f64[1]:ro", cache=True, inline="always", nogil=True)
 def haldane_fraction(distance_morgans):
     """Return -expm1(-2M)/2 for float64 scalar/vector M in Morgans; mutate nothing.
 

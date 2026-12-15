@@ -44,7 +44,7 @@ def test_reports_schedule_checked_per_contig_products_before_ordered_gathers(tmp
         read = indexed["recombination", contig]
         assert read.function is recombination.contig_recombination
         assert read.depends_on == (sources["recombination"][position],)
-        assert indexed["ties", contig].depends_on == (sources["painting"][position], sources["refit"][position])
+        assert indexed["ties", contig].depends_on == (sources["painting"][position],)
     write = indexed["recombination", "run"]
     assert write.depends_on == collectors("recombination")
     assert write.args[-1] == tuple(ResultRef(key) for key in write.depends_on)

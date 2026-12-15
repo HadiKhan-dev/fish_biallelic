@@ -78,17 +78,18 @@ batches rebuild their part emissions in each pass.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...contracts.painting import LabelContinuity, RelabelMove
 from ...contracts.panels import SITE_FOUNDER_FIELDS as _SITE_FOUNDER_FIELDS
 from ...contracts.panels import ComponentPanel, relabel_rows
 from ...core import ties
 from ...core.errors import InputError
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from . import emissions as evidence_windows
 from . import fidelity, hmm
 from .parameters import PaintingParameters
@@ -97,67 +98,16 @@ from .transitions import copying_transitions, edge_morgans
 from ..shared.observation import coded_source
 
 # Supported layouts for typed stage routes.
-_OVERLOADS = {
-    "_centre": ((types.Array(types.float64, 1, "C", readonly=False, aligned=True),),),
-    "_link_messages": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_relabelled_emissions": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_stacked_relabelled_emissions": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 3, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_add_link_transposition_gains": (
-        (
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_add_transposition_gains": (
-        (
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 2, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-}
+_OVERLOADS = overload_table(
+    {
+        "_centre": "f64[1]",
+        "_link_messages": "f64[3], f64[2]*2, i64, i64[1], i64, f64[1]",
+        "_link_messages_fused": "f64[3], i64[1]*2, i64[2], i64, f64[2]*2, i64, i64[1], i64, f64[1]",
+        "_relabelled_emissions": "f64[3], i64[1]*3, i64[2], i64",
+        "_stacked_relabelled_emissions": "f64[3], i64[1]*3, i64[3], i64",
+        "_add_link_transposition_gains": "f64[2], f64[3], i64[1], i64[2], i64[1]*4, f64[3]*2, b[1], i64[2], i64",
+    }
+)
 
 
 @kernel(overloads=_OVERLOADS["_centre"], cache=True, nogil=True)
@@ -166,8 +116,10 @@ def _centre(values):
     for value in values:
         if value > largest:
             largest = value
-    for index in range(len(values)):
-        values[index] -= largest
+    # A22-B10: guard against all -inf values to prevent -inf - (-inf) = NaN poisoning.
+    if math.isfinite(largest):
+        for index in range(len(values)):
+            values[index] -= largest
 
 
 @kernel(overloads=_OVERLOADS["_link_messages"], cache=True, parallel=True, nogil=True)
@@ -226,6 +178,63 @@ def _link_messages(emissions, log_stay, log_move, n_states, slot_of_bin, n_slots
     return forward, backward
 
 
+@kernel(overloads=_OVERLOADS["_link_messages_fused"], cache=True, parallel=True, nogil=True)
+def _link_messages_fused(
+    part_emissions, part_bin, part_segment, state_maps, n_bins,
+    log_stay, log_move, n_states, slot_of_bin, n_slots, log_destination,
+):
+    """A22-P4: fused relabelling + max-product link messages with thread-local bin-major [B, S^2] scratch.
+
+    Eliminates the full-batch [count, S^2, B] _relabelled_emissions temporary (231-980 MiB) and gives
+    forward/backward sweeps unit-stride access over states within each bin.
+    """
+    n_samples, n_diplotypes, n_parts = part_emissions.shape
+    forward = np.zeros((n_samples, n_slots, n_diplotypes))
+    backward = np.zeros((n_samples, n_slots, n_diplotypes))
+    for sample in prange(n_samples):
+        em_s = np.zeros((n_bins, n_diplotypes))
+        for part in range(n_parts):
+            bin_index = part_bin[part]
+            segment = part_segment[part]
+            for state in range(n_diplotypes):
+                em_s[bin_index, state] += part_emissions[sample, state_maps[segment, state], part]
+        alpha = np.empty(n_diplotypes)
+        message = np.empty(n_diplotypes)
+        stage = np.empty(n_diplotypes)
+        for state in range(n_diplotypes):
+            stage[state] = log_destination[state // n_states] + log_destination[state % n_states]
+        _centre(stage)
+        if slot_of_bin[0] >= 0:
+            for state in range(n_diplotypes):
+                forward[sample, slot_of_bin[0], state] = stage[state]
+        for state in range(n_diplotypes):
+            alpha[state] = stage[state] + em_s[0, state]
+        _centre(alpha)
+        for bin_index in range(1, n_bins):
+            hmm.reset_max_values(alpha, log_stay[bin_index - 1], log_move[bin_index - 1], n_states, False, stage, message)
+            _centre(message)
+            slot = slot_of_bin[bin_index]
+            if slot >= 0:
+                for state in range(n_diplotypes):
+                    forward[sample, slot, state] = message[state]
+            for state in range(n_diplotypes):
+                alpha[state] = message[state] + em_s[bin_index, state]
+            _centre(alpha)
+        beta = np.zeros(n_diplotypes)
+        for bin_index in range(n_bins - 1, -1, -1):
+            slot = slot_of_bin[bin_index]
+            if slot >= 0:
+                for state in range(n_diplotypes):
+                    backward[sample, slot, state] = beta[state]
+            if bin_index > 0:
+                for state in range(n_diplotypes):
+                    message[state] = em_s[bin_index, state] + beta[state]
+                hmm.reset_max_values(message, log_stay[bin_index - 1], log_move[bin_index - 1], n_states, True, stage,
+                                     beta)
+                _centre(beta)
+    return forward, backward
+
+
 @kernel(overloads=_OVERLOADS["_relabelled_emissions"], cache=True, parallel=True, nogil=True)
 def _relabelled_emissions(part_emissions, samples, part_bin, part_segment, state_maps, n_bins):
     """Bin emissions of the current labelling, for ``samples``, from emissions on bin parts.
@@ -238,11 +247,9 @@ def _relabelled_emissions(part_emissions, samples, part_bin, part_segment, state
     result = np.zeros((len(samples), n_diplotypes, n_bins))
     for row in prange(len(samples)):
         sample = samples[row]
-        for part in range(n_parts):
-            bin_index = part_bin[part]
-            segment = part_segment[part]
-            for state in range(n_diplotypes):
-                result[row, state, bin_index] += part_emissions[sample, state_maps[segment, state], part]
+        for state in range(n_diplotypes):
+            for part in range(n_parts):
+                result[row, state, part_bin[part]] += part_emissions[sample, state_maps[part_segment[part], state], part]
     return result
 
 
@@ -256,11 +263,11 @@ def _stacked_relabelled_emissions(part_emissions, samples, part_bin, part_segmen
     for task in prange(len(state_maps) * n_rows):
         labelling, row = task // n_rows, task % n_rows
         sample = samples[row]
-        for part in range(n_parts):
-            bin_index = part_bin[part]
-            segment = part_segment[part]
-            for state in range(n_diplotypes):
-                result[task, state, bin_index] += part_emissions[sample, state_maps[labelling, segment, state], part]
+        for state in range(n_diplotypes):
+            for part in range(n_parts):
+                result[task, state, part_bin[part]] += part_emissions[
+                    sample, state_maps[labelling, part_segment[part], state], part
+                ]
     return result
 
 
@@ -282,9 +289,9 @@ def _add_link_transposition_gains(
 ):
     """Fused link-score assembly and transposition-gain accumulation in ~32 KB thread-local buffers.
 
-    Computes the exact same per-(link, sample) left/right scores and sample-ordered transposition gains as
-    materialising [n_links, n_samples, n_diplotypes] left/right arrays followed by _add_transposition_gains,
-    without allocating the [n_links, n_samples, n_diplotypes] temporaries (which reach 5-10 GB at K = 30).
+    A22-P1: replaces O(S^2 log S) argsort per (link, sample) with per-row top-3, O(1) unaffected-max
+    when the global optimum avoids {a, b}, row/col upper-bound pruning, and symmetric strip halving when
+    left & right are track-symmetric. Exact on both symmetric and asymmetric inputs.
     """
     n_samples, n_diplotypes, _ = part_emissions.shape
     n_links = len(link_slot)
@@ -296,8 +303,12 @@ def _add_link_transposition_gains(
         p_stop = link_stop_part[link]
         left = np.empty(n_diplotypes)
         right = np.empty(n_diplotypes)
-        terms = np.empty(n_diplotypes)
-        relabel = np.arange(n_states)
+        top_v = np.empty((n_states, 3))
+        top_c = np.empty((n_states, 3), dtype=np.int64)
+        l_row_max = np.empty(n_states)
+        r_row_max = np.empty(n_states)
+        l_col_max = np.empty(n_states)
+        r_col_max = np.empty(n_states)
         for sample in range(n_samples):
             if not eligible[sample]:
                 continue
@@ -313,106 +324,142 @@ def _add_link_transposition_gains(
                     for state in range(n_diplotypes):
                         right[state] += part_emissions[sample, state_maps[segment, state], part]
             identity = -np.inf
-            for state in range(n_diplotypes):
-                value = left[state] + right[state]
-                terms[state] = value
-                if value > identity:
-                    identity = value
-            order = np.argsort(terms)
+            best_r = -1
+            best_c = -1
+            for c in range(n_states):
+                l_col_max[c] = -np.inf
+                r_col_max[c] = -np.inf
+            sym = True
+            for r in range(n_states):
+                base = r * n_states
+                v0 = -np.inf
+                v1 = -np.inf
+                v2 = -np.inf
+                c0 = -1
+                c1 = -1
+                c2 = -1
+                lm = -np.inf
+                rm = -np.inf
+                for c in range(n_states):
+                    lv = left[base + c]
+                    rv = right[base + c]
+                    if lv > lm:
+                        lm = lv
+                    if rv > rm:
+                        rm = rv
+                    if lv > l_col_max[c]:
+                        l_col_max[c] = lv
+                    if rv > r_col_max[c]:
+                        r_col_max[c] = rv
+                    if sym and c > r:
+                        alt_idx = c * n_states + r
+                        if left[alt_idx] != lv or right[alt_idx] != rv:
+                            sym = False
+                    val = lv + rv
+                    if val > v0:
+                        v2 = v1
+                        c2 = c1
+                        v1 = v0
+                        c1 = c0
+                        v0 = val
+                        c0 = c
+                    elif val > v1:
+                        v2 = v1
+                        c2 = c1
+                        v1 = val
+                        c1 = c
+                    elif val > v2:
+                        v2 = val
+                        c2 = c
+                top_v[r, 0] = v0
+                top_v[r, 1] = v1
+                top_v[r, 2] = v2
+                top_c[r, 0] = c0
+                top_c[r, 1] = c1
+                top_c[r, 2] = c2
+                l_row_max[r] = lm
+                r_row_max[r] = rm
+                if v0 > identity:
+                    identity = v0
+                    best_r = r
+                    best_c = c0
             for pair in range(n_pairs):
-                first_row = pairs[pair, 0]
-                second_row = pairs[pair, 1]
-                swapped = -np.inf
-                for position in range(n_diplotypes - 1, -1, -1):
-                    state = order[position]
-                    row = state // n_states
-                    column = state % n_states
-                    if row != first_row and row != second_row and column != first_row and column != second_row:
-                        swapped = terms[state]
-                        break
-                relabel[first_row] = second_row
-                relabel[second_row] = first_row
-                for row in (first_row, second_row):
-                    for column in range(n_states):
-                        value = (
-                            left[row * n_states + column]
-                            + right[relabel[row] * n_states + relabel[column]]
-                        )
-                        if value > swapped:
-                            swapped = value
-                for column in (first_row, second_row):
-                    for row in range(n_states):
-                        if row == first_row or row == second_row:
+                a = pairs[pair, 0]
+                b = pairs[pair, 1]
+                ub_ab = l_row_max[a] + r_row_max[b]
+                ub_ba = l_row_max[b] + r_row_max[a]
+                if not sym:
+                    ub_cab = l_col_max[a] + r_col_max[b]
+                    ub_cba = l_col_max[b] + r_col_max[a]
+                else:
+                    ub_cab = -np.inf
+                    ub_cba = -np.inf
+                if best_r != a and best_r != b and best_c != a and best_c != b:
+                    swapped = identity
+                    if ub_ab <= swapped and ub_ba <= swapped and ub_cab <= swapped and ub_cba <= swapped:
+                        continue
+                else:
+                    swapped = -np.inf
+                    for r in range(n_states):
+                        if r == a or r == b:
                             continue
-                        value = (
-                            left[row * n_states + column]
-                            + right[row * n_states + relabel[column]]
-                        )
-                        if value > swapped:
-                            swapped = value
-                relabel[first_row] = first_row
-                relabel[second_row] = second_row
-                total[link, pair] += swapped - identity
-
-
-@kernel(overloads=_OVERLOADS["_add_transposition_gains"], cache=True, parallel=True, nogil=True)
-def _add_transposition_gains(total, left, right, eligible, pairs, n_states):
-    """Add the exact Viterbi-score gain of each (link, transposition) of the eligible samples
-    of ``left``/``right`` to total[link, pair], sample by sample in index order (so batches
-    added in sample order give the same sums as all samples at once).
-
-    Unaffected states keep their identity terms, so per (link, sample) the
-    terms are sorted once and each pair takes the first sorted entry outside
-    its rows and columns, then evaluates only its 4S - 4 affected states.
-    """
-    n_links, n_samples, n_diplotypes = left.shape
-    n_pairs = pairs.shape[0]
-    for link in prange(n_links):
-        terms = np.empty(n_diplotypes)
-        relabel = np.arange(n_states)
-        for sample in range(n_samples):
-            if not eligible[sample]:
-                continue
-            identity = -np.inf
-            for state in range(n_diplotypes):
-                value = left[link, sample, state] + right[link, sample, state]
-                terms[state] = value
-                if value > identity:
-                    identity = value
-            order = np.argsort(terms)
-            for pair in range(n_pairs):
-                first_row = pairs[pair, 0]
-                second_row = pairs[pair, 1]
-                swapped = -np.inf
-                for position in range(n_diplotypes - 1, -1, -1):
-                    state = order[position]
-                    row = state // n_states
-                    column = state % n_states
-                    if row != first_row and row != second_row and column != first_row and column != second_row:
-                        swapped = terms[state]
-                        break
-                relabel[first_row] = second_row
-                relabel[second_row] = first_row
-                for row in (first_row, second_row):
-                    for column in range(n_states):
-                        value = (
-                            left[link, sample, row * n_states + column]
-                            + right[link, sample, relabel[row] * n_states + relabel[column]]
-                        )
-                        if value > swapped:
-                            swapped = value
-                for column in (first_row, second_row):
-                    for row in range(n_states):
-                        if row == first_row or row == second_row:
+                        if top_v[r, 0] <= swapped:
                             continue
-                        value = (
-                            left[link, sample, row * n_states + column]
-                            + right[link, sample, row * n_states + relabel[column]]
-                        )
-                        if value > swapped:
-                            swapped = value
-                relabel[first_row] = first_row
-                relabel[second_row] = second_row
+                        cc = top_c[r, 0]
+                        if cc != a and cc != b:
+                            swapped = top_v[r, 0]
+                        else:
+                            cc = top_c[r, 1]
+                            if cc != a and cc != b:
+                                if top_v[r, 1] > swapped:
+                                    swapped = top_v[r, 1]
+                            else:
+                                cc = top_c[r, 2]
+                                if cc >= 0 and top_v[r, 2] > swapped:
+                                    swapped = top_v[r, 2]
+                a_base = a * n_states
+                b_base = b * n_states
+                if ub_ab > swapped:
+                    val = left[a_base + a] + right[b_base + b]
+                    if val > swapped:
+                        swapped = val
+                    val = left[a_base + b] + right[b_base + a]
+                    if val > swapped:
+                        swapped = val
+                    for col in range(n_states):
+                        if col == a or col == b:
+                            continue
+                        val = left[a_base + col] + right[b_base + col]
+                        if val > swapped:
+                            swapped = val
+                if ub_ba > swapped:
+                    val = left[b_base + a] + right[a_base + b]
+                    if val > swapped:
+                        swapped = val
+                    val = left[b_base + b] + right[a_base + a]
+                    if val > swapped:
+                        swapped = val
+                    for col in range(n_states):
+                        if col == a or col == b:
+                            continue
+                        val = left[b_base + col] + right[a_base + col]
+                        if val > swapped:
+                            swapped = val
+                if not sym:
+                    if ub_cab > swapped:
+                        for r in range(n_states):
+                            if r == a or r == b:
+                                continue
+                            val = left[r * n_states + a] + right[r * n_states + b]
+                            if val > swapped:
+                                swapped = val
+                    if ub_cba > swapped:
+                        for r in range(n_states):
+                            if r == a or r == b:
+                                continue
+                            val = left[r * n_states + b] + right[r * n_states + a]
+                            if val > swapped:
+                                swapped = val
                 total[link, pair] += swapped - identity
 
 
@@ -874,27 +921,34 @@ def _relabel_linked(
             for row in range(len(rows)):
                 left, right = paths[row, :, low], paths[row, :, high]
                 found = 0
-                for track in (0, 1):
-                    for target in (0, 1):
-                        if left[1 - track] != right[1 - target]:
-                            continue
-                        if left[track] == first and right[target] == second:
-                            found = found or 1
-                        elif left[track] == second and right[target] == first:
-                            found = found or 2
+                # A22-B11: recognize homozygous double-switches (first, first) <-> (second, second).
+                if left[0] == first and left[1] == first and right[0] == second and right[1] == second:
+                    found = 1
+                elif left[0] == second and left[1] == second and right[0] == first and right[1] == first:
+                    found = 2
+                else:
+                    for track in (0, 1):
+                        for target in (0, 1):
+                            if left[1 - track] != right[1 - target]:
+                                continue
+                            if left[track] == first and right[target] == second:
+                                found = found or 1
+                            elif left[track] == second and right[target] == first:
+                                found = found or 2
                 forward += found == 1
                 reverse += found == 2
         return forward, reverse
 
     def accumulate_link_gains(total, start, stop, maps, parts=None):
         """Accumulate exact transposition gains of the batch's eligible samples into ``total`` using fused
-        thread-local link buffers (no [n_links, count, S^2] materialisation)."""
+        thread-local link buffers (no [n_links, count, S^2] or [count, S^2, B] materialisation)."""
         parts = samples.part_emissions(start, stop) if parts is None else parts
-        emissions = _relabelled_emissions(
-            parts, np.arange(stop - start, dtype=np.int64), part_bin, part_segment, maps, n_bins
-        )
-        forward, backward = _link_messages(
-            emissions,
+        forward, backward = _link_messages_fused(
+            parts,
+            part_bin,
+            part_segment,
+            maps,
+            n_bins,
             log_stay,
             log_move,
             n_states,
@@ -902,7 +956,6 @@ def _relabel_linked(
             len(slot_bins),
             log_destination,
         )
-        del emissions
         _add_link_transposition_gains(
             total,
             parts,

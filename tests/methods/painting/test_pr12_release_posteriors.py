@@ -106,7 +106,7 @@ def test_projected_genotype_laws_share_the_allele_of_a_repeated_class():
     the site emission (emissions._pair_bin_score): two homologues of one class share one allele, also where the class
     is uncalled (its ALT probability is BACKGROUND's), while BACKGROUND and two different classes draw independently.
     At a called allele both laws are the same numbers (exact comparisons hold by construction there)."""
-    from haplotype_reconstruction.science.painting.calibration import hidden_scores, path_score, predictive_score
+    from haplotype_reconstruction.science.painting.calibration import hidden_scores, path_score
     from haplotype_reconstruction.science.painting.genotype_laws import dosage_laws
 
     b = 0.25
@@ -135,9 +135,6 @@ def test_projected_genotype_laws_share_the_allele_of_a_repeated_class():
     # rtol=1e-9, atol=1e-10: one log of a sum of products, far above ULP drift and far below any meaningful scale.
     np.testing.assert_allclose([predictive[0], path[0]], [np.log(1.0 - b)] * 2, rtol=1e-9, atol=1e-10)
     cohort = np.array([[0.25, 0.25]])          # the site's homozygote laws (q0, q2), as background_likelihoods reads
-    reference, _ = predictive_score(masses[:, :, 0].reshape(1, n_labels, n_labels), probabilities[:, :1], gl, seen,
-                                    0.0, cohort)
-    np.testing.assert_allclose(reference, np.log(1.0 - b), rtol=1e-9, atol=1e-10)
     np.testing.assert_allclose(path_score(np.zeros((1, 2), dtype=np.int64), probabilities[:, :1], gl, seen, 0.0,
                                           cohort), np.log(1.0 - b), rtol=1e-9, atol=1e-10)
 

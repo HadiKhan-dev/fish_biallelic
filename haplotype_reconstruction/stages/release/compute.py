@@ -8,23 +8,27 @@ this product. Method: docs/methods/export.md (founder release).
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from haplotype_reconstruction.contracts.assembly import AssemblyProduct, FounderRelease, ReleaseAxes
-from haplotype_reconstruction.contracts.evidence import ContigEvidence
+from haplotype_reconstruction.contracts.assembly import FounderRelease, ReleaseAxes
 from haplotype_reconstruction.contracts.observations import dense_observed
-from haplotype_reconstruction.contracts.painting import Painting
-from haplotype_reconstruction.contracts.panels import FounderComponent
 from haplotype_reconstruction.contracts.payload import from_payload, to_payload
-from haplotype_reconstruction.contracts.refit import FounderRefit
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.engine.cpu import thread_team
 from haplotype_reconstruction.science.assembly.release import budget_overflow, release_founders, withhold_unobserved
-from haplotype_reconstruction.store.container import CheckpointFile
 from haplotype_reconstruction.store.protocol import claim, publish, resume
 
-from .records import RELEASE
+if TYPE_CHECKING:
+    from haplotype_reconstruction.contracts.assembly import AssemblyProduct
+    from haplotype_reconstruction.contracts.evidence import ContigEvidence
+    from haplotype_reconstruction.contracts.painting import Painting
+    from haplotype_reconstruction.contracts.panels import FounderComponent
+    from haplotype_reconstruction.contracts.refit import FounderRefit
+    from haplotype_reconstruction.store.container import CheckpointFile
+
+RELEASE = "release"
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,7 @@ def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
             original.append((positions, calls))
             # a carrier observes an allele where its published call (at the shared release posterior) names the row
             seen.append(component.published_view().carrier_observed(positions, columns, observed, len(calls)))
+    del observed
     masked, _counts, masks = withhold_unobserved(original, seen)
     alternatives = inputs.assembly.release_alternatives
     need_alleles = any(

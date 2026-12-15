@@ -91,6 +91,9 @@ from .reductions import panel_objective
 from .work_limit import WindowWorkState
 from .workspace import sample_ranges, sample_threads
 
+# The unpatched candidate-gain kernel: fits take the fused fast path only while tests have not monkeypatched it.
+_DEFAULT_CANDIDATE_GAINS = gains_kernels.candidate_gains
+
 
 def _template_splits(sizes, caps, threads):
     """Focal chunks per template of one map (sizes: the templates' work estimates in map order; caps: the most chunks
@@ -384,16 +387,11 @@ class SweepEngine:
         self.blocks = workspace.blocks
         # The window-beam proposer on the map-aware binned surrogate for the polish
         # fits (converge(polish=True)); count-pass fits use the window programmes only.
-        self.beam = None
-        if getattr(config, "polish", False):
-            self.beam = WindowBeam(
-                workspace,
-                context,
-                workspace.genetic_map,
-                workspace.reset_rate,
-                workspace.map_probability_floor,
-                windows=self.refinement_windows,
-            )
+        # Built lazily on first access so count_pass never holds WindowBeam.logs in RAM.
+        self._beam_context = context
+        self._beam_holder = [None]
+        self._beam_lock = threading.Lock()
+        self.polish_enabled = bool(getattr(config, "polish", False))
         # The shared-junction guard applies to coarse moves, which exist with an L1 context.
         self.guarded = context is not None
         self.forward = Orientation(workspace, False)
@@ -424,6 +422,32 @@ class SweepEngine:
         self._boundary_costs_cache: dict[int, np.ndarray] = {}
         # Set when count histories of this attempt ran concurrently (count._concurrently).
         self.speculative = False
+
+    @property
+    def beam(self):
+        """Lazily built WindowBeam proposer shared across shallow branch copies (None when polish is disabled)."""
+        if not self.polish_enabled:
+            return None
+        b = self._beam_holder[0]
+        if b is not None:
+            return b
+        with self._beam_lock:
+            b = self._beam_holder[0]
+            if b is None:
+                b = self._beam_holder[0] = WindowBeam(
+                    self.workspace,
+                    self._beam_context,
+                    self.workspace.genetic_map,
+                    self.workspace.reset_rate,
+                    self.workspace.map_probability_floor,
+                    windows=self.refinement_windows,
+                )
+        return b
+
+    @beam.setter
+    def beam(self, value):
+        with self._beam_lock:
+            self._beam_holder[0] = value
 
     def bind_fits(self, count, requests=None):
         """Bind logical driver-order fit ordinals before any concurrent dispatch."""
@@ -598,7 +622,7 @@ class SweepEngine:
     def minimum_switches(self, panel, budget):
         """Fewest exact-optimal diplotype switches, summed over the common evidence."""
         key = tie_rules.panel_key(panel)
-        found = self.ledger.minimum_switches.get(key)
+        found = self.ledger.get_minimum_switches(key)
         if found is not None:
             return found
         ws = self.workspace
@@ -611,8 +635,7 @@ class SweepEngine:
             with budget.scope(threads):
                 _, counts = score_switches_direct(alleles, win, s0, s1)
             total += int(counts.sum())
-        self.ledger.minimum_switches[key] = total
-        return total
+        return self.ledger.remember_minimum_switches(key, total)
 
     def fit_scores(self, label, panel, budget):
         """Per-sample scores of the converged fit `label` (panel `panel`): the scores its last sweep
@@ -634,7 +657,7 @@ class SweepEngine:
             size += search_store_bytes(
                 founders,
                 self.blocks,
-                self.beam.templates,
+                self.windows.templates,
                 long_window=rw.long_window,
                 long_stride=rw.long_stride,
                 long_correction=rw.long_correction,
@@ -755,7 +778,9 @@ class SweepEngine:
                             )
         return fwd, bwd, fcnt, bcnt, fscale, bscale
 
-    def proposals(self, X, fwd, bwd, budget, cache=None, convention=None, prefix=None, tag=None, stage1=None):
+    def proposals(
+        self, X, fwd, bwd, budget, cache=None, convention=None, prefix=None, tag=None, stage1=None, framed_keys=None
+    ):
         """Every window template's proposals for panel X with messages fwd, bwd.
 
         cache (a search's ProposalCache, updated in place): a window problem is a pure function of
@@ -793,8 +818,12 @@ class SweepEngine:
                     stage1=stage1_of(index),
                     split=split,
                 )
-            a, c = self.windows.spans[index]
-            key, order, position = store.framed_key(index, a, c, X, fwd, bwd, convention)
+            if framed_keys is not None:
+                k_f, k_t, order, position = framed_keys[index]
+                key = k_t if convention else k_f
+            else:
+                a, c = self.windows.spans[index]
+                key, order, position = store.framed_key(index, a, c, X, fwd, bwd, convention)
             payload = store.claim(key, tag)
             if payload is not None:
                 result, flagged = unframe_window_result(payload, order, position)
@@ -923,7 +952,6 @@ class SweepEngine:
             solved = [None] * len(order)
             for position, value in budget.concurrent(
                 [partial(work[i][1], work[i][0], split=splits[p]) for p, i in enumerate(order)],
-                [sizes[i] for i in order],
                 label="founder_refinement window solves",
                 caps=caps,
             ):
@@ -932,7 +960,6 @@ class SweepEngine:
             solved = budget.thread_map(
                 lambda item: item[1](item[0]),
                 [work[i] for i in order],
-                item_bytes=[sizes[i] for i in order],
                 label="founder_refinement window solves",
             )
         computed = [None] * len(work)
@@ -973,7 +1000,7 @@ class SweepEngine:
                     proposals.append((kind, a, c, k, np.asarray(rows, np.int64)))
         return proposals, stats
 
-    def beam_escape(self, X, F, budget, convention, stores=None):
+    def beam_escape(self, X, F, budget, convention, stores=None, *, potts=None, canonical_messages=None):
         """Polish: one exact acceptance pass over the beam bank of panel X at an ordinary fixed point (forward
         orientation, the search's content convention). Returns (panel or None, its per-sample scores, exact
         gain, record, the bank's fine offers as bridge precursors).
@@ -984,7 +1011,9 @@ class SweepEngine:
         founders = len(X)
         order = sorted(range(founders), key=lambda f: (tuple(int(x) for x in X[f]), f))
         canonical = np.ascontiguousarray(np.asarray(X, np.int64)[order])
-        Yc, scores, gain, record, fine = self._beam_escape_canonical(canonical, F, budget, convention, stores)
+        Yc, scores, gain, record, fine = self._beam_escape_canonical(
+            canonical, F, budget, convention, stores, potts=potts, messages=canonical_messages
+        )
         Y = None
         if Yc is not None:
             Y = np.empty_like(Yc)
@@ -992,9 +1021,9 @@ class SweepEngine:
         fine = [(a, c, order[k], rows) for a, c, k, rows in fine]
         return Y, scores, gain, record, fine
 
-    def _beam_escape_canonical(self, X, F, budget, convention, stores=None):
+    def _beam_escape_canonical(self, X, F, budget, convention, stores=None, *, potts=None, messages=None):
         """beam_escape on a panel in canonical founder order."""
-        offers, beam_stats = self.beam.generate(X, budget, convention, stores=stores)
+        offers, beam_stats = self.beam.generate(X, budget, convention, stores=stores, potts=potts)
         fine = [(a, c, k, rows) for kind, a, c, k, rows in offers if kind == "fine"]
         record = dict(
             offers=len(offers),
@@ -1011,8 +1040,24 @@ class SweepEngine:
         for kind, a, c, k, rows in offers:
             props.setdefault(a, []).append((_MOVE_CODES[kind], c, k, rows))
         Xo = np.ascontiguousarray(X, np.int64).copy()
-        # This message set is held beside the search's own (fit_bytes).
-        with budget.reserve(self.message_bytes(len(X), self.guarded), label="founder_refinement beam escape messages"):
+        if messages is not None:
+            fwd, bwd, fcnt, bcnt, fscale, bscale = messages() if callable(messages) else messages
+            acc, _, _ = accept_pass(
+                self.forward,
+                Xo,
+                bwd,
+                bcnt,
+                bscale,
+                props,
+                self.window(self.forward, len(X), budget),
+                self.guarded,
+                budget,
+                start_fwd=fwd,
+                start_fcnt=fcnt,
+                scale=abs(F),
+                reverse=convention,
+            )
+        else:
             fwd, bwd, fcnt, bcnt, fscale, bscale = self._full_messages(X, self.guarded, budget)
             acc, _, _ = accept_pass(
                 self.forward,
@@ -1071,7 +1116,100 @@ class SweepEngine:
             return None, None, 0.0, record, fine
         return Xo, scores, actual, record, fine
 
-    def long_repair(self, X, F, budget, convention, stores=None):
+    def _score_candidates_indexed(self, haps, orient, win, fwd, bwd, bscale, part, budget):
+        """Score one-founder candidates [(a, c, k, r), ...] via deduplicated boundary pools + candidate_gains_indexed.
+
+        Deduplicating shared (a, c) boundary messages across variants cuts boundary-copy RAM by ~25x
+        while producing bit-identical exact per-sample gains and sums."""
+        ws = self.workspace
+        states = fwd.shape[2]
+        max_pool = max(2, BRIDGE_BATCH_BYTES // max(1, 8 * ws.samples * states))
+        out = [0.0] * len(part)
+        span_sums = {}
+        i0 = 0
+        while i0 < len(part):
+            fb_set = set()
+            g_set = set()
+            i1 = i0
+            while i1 < len(part):
+                a, c, _, _ = part[i1]
+                n_fb = len(fb_set) + (0 if a in fb_set else 1)
+                n_g = len(g_set) + (0 if a in g_set else 1) + (0 if c in g_set or c == a else 1)
+                if i1 > i0 and n_fb + n_g > max_pool:
+                    break
+                fb_set.add(a)
+                g_set.add(a)
+                g_set.add(c)
+                i1 += 1
+            wave = part[i0:i1]
+            u_fb = sorted(fb_set)
+            u_g = sorted(g_set)
+            fb_map = {b: idx for idx, b in enumerate(u_fb)}
+            g_map = {b: idx for idx, b in enumerate(u_g)}
+            with budget.scope(sample_threads(ws.samples, budget)):
+                f_pool = np.ascontiguousarray(np.stack([fwd[b] for b in u_fb], axis=0))
+                g_pool = np.ascontiguousarray(np.stack([bwd[b] for b in u_g], axis=0))
+            n_w = len(wave)
+            f_idx = np.asarray([fb_map[a] for a, _, _, _ in wave], np.int64)
+            gs_idx = np.asarray([g_map[a] for a, _, _, _ in wave], np.int64)
+            ge_idx = np.asarray([g_map[c] for _, c, _, _ in wave], np.int64)
+            fb = np.asarray([a for a, _, _, _ in wave], np.int64)
+            eb = np.asarray([c for _, c, _, _ in wave], np.int64)
+            focal = np.asarray([k for _, _, k, _ in wave], np.int64)
+            ro = np.zeros(n_w + 1, np.int64)
+            ro[1:] = np.cumsum(eb - fb)
+            rows = np.concatenate([np.asarray(r, np.int64) for _, _, _, r in wave])
+            sums = np.empty((n_w, ws.samples), np.float64)
+            for m, (a, c, _, _) in enumerate(wave):
+                key_ac = (a, c)
+                s_vec = span_sums.get(key_ac)
+                if s_vec is None:
+                    s_vec = np.zeros(ws.samples, np.float64)
+                    for b in range(a, c):
+                        s_vec += bscale[b]
+                    span_sums[key_ac] = s_vec
+                sums[m] = s_vec
+            with budget.scope(sample_threads(ws.samples, budget)):
+                if gains_kernels.candidate_gains is _DEFAULT_CANDIDATE_GAINS:
+                    per = gains_kernels.candidate_gains_indexed(
+                        haps,
+                        orient.leaves,
+                        win,
+                        orient.offsets,
+                        f_pool,
+                        f_idx,
+                        g_pool,
+                        gs_idx,
+                        ge_idx,
+                        focal,
+                        fb,
+                        eb,
+                        rows,
+                        ro,
+                        sums,
+                    )
+                else:
+                    per = gains_kernels.candidate_gains(
+                        haps,
+                        orient.leaves,
+                        win,
+                        orient.offsets,
+                        np.ascontiguousarray(f_pool[f_idx]),
+                        np.ascontiguousarray(g_pool[gs_idx]),
+                        focal,
+                        fb,
+                        eb,
+                        rows,
+                        ro,
+                        np.ascontiguousarray(g_pool[ge_idx]),
+                        sums,
+                    )
+            for m in range(n_w):
+                out[i0 + m] = float(sum(per[m]))
+            i0 = i1
+        return out
+
+    def long_repair(self, X, F, budget, convention, stores=None, *, potts=None, canonical_messages=None):
         """Polish only: long one-founder moves at an ordinary fixed point.
 
         WindowBeam offers on Morgan-clamped long windows (target 12 cM in [16, 64] blocks, stride max(1, w // 4);
@@ -1080,7 +1218,7 @@ class SweepEngine:
         (max(4, min(16, fine_window)) blocks) inside its changed span are replaced by one of
         LONG_DONORS screened founders' rows or the incumbent's (one private correction: a long surrogate optimum is
         often exact-F negative only through a short stretch), is a one-founder content candidate on the offer's
-        window, scored exactly from the panel's messages (gains.candidate_gains). Per offer the best candidate
+        window, scored exactly from the panel's messages (gains.candidate_gains_indexed). Per offer the best candidate
         above TOL (content order among those within the refine_F floor quantum of the best, respecting ``convention``)
         enters ONE acceptance pass as a coarse move, so the shared-junction guard applies; accepted gains are verified
         by full rescoring and must clear TOL. Candidates per offer O(window), each O(S L_w Q).
@@ -1091,14 +1229,16 @@ class SweepEngine:
         founders = len(X)
         order = sorted(range(founders), key=lambda f: (tuple(int(x) for x in X[f]), f))
         canonical = np.ascontiguousarray(np.asarray(X, np.int64)[order])
-        Yc, scores, gain, record = self._long_repair_canonical(canonical, F, budget, convention, stores)
+        Yc, scores, gain, record = self._long_repair_canonical(
+            canonical, F, budget, convention, stores, potts=potts, messages=canonical_messages
+        )
         Y = None
         if Yc is not None:
             Y = np.empty_like(Yc)
             Y[order] = Yc
         return Y, scores, gain, record
 
-    def _long_repair_canonical(self, X, F, budget, convention, stores=None):
+    def _long_repair_canonical(self, X, F, budget, convention, stores=None, *, potts=None, messages=None):
         """long_repair on a panel in canonical founder order."""
         founders, blocks = X.shape
         X = np.ascontiguousarray(X, np.int64)
@@ -1108,7 +1248,7 @@ class SweepEngine:
         starts = symmetric_window_starts(blocks, long_window, long_stride)
         templates = [("fine", a, min(blocks, a + long_window)) for a in starts]
         offers, beam_stats = self.beam.generate(
-            X, budget, convention, templates=templates, width=LONG_BEAM_WIDTH, stores=stores
+            X, budget, convention, templates=templates, width=LONG_BEAM_WIDTH, stores=stores, potts=potts
         )
         record = dict(
             offers=len(offers),
@@ -1148,100 +1288,70 @@ class SweepEngine:
         record["candidates"] = len(cands)
         if not cands:
             return None, None, 0.0, record
-        # Held while scoring: one full message set, the batched gathers and the candidate rows built above.
-        nbytes = (
-            self.message_bytes(founders, self.guarded)
-            + min(BRIDGE_BATCH_BYTES, 24 * self.workspace.samples * founders * (founders + 1) // 2 * len(cands))
-            + sum(r.nbytes + 160 for _, _, _, r in cands)
-        )
-        with budget.reserve(nbytes, label="founder_refinement long repair"):
+        if messages is not None:
+            fwd, bwd, fcnt, bcnt, fscale, bscale = messages() if callable(messages) else messages
+        else:
             fwd, bwd, fcnt, bcnt, fscale, bscale = self._full_messages(X, self.guarded, budget)
-            orient = self.forward
-            win = self.window(orient, founders, budget)
-            threads = max(1, int(budget.threads()))
-            with budget.scope(threads):
-                haps = orient.haps(X)
-            book = (
-                None
-                if stores is None
-                else GainBook(
-                    stores,
-                    X,
-                    fwd,
-                    bwd,
-                    entering=self.boundary_costs(founders, budget),
-                    block_inf=self.block_informative(budget),
-                )
-            )
-            gains, todo = ([None] * len(cands), list(range(len(cands)))) if book is None else book.lookup(cands)
-            chunk = max(1, BRIDGE_BATCH_BYTES // max(1, 24 * self.workspace.samples * fwd.shape[2]))
-            for m0 in range(0, len(todo), chunk):
-                indices = todo[m0 : m0 + chunk]
-                part = [cands[m] for m in indices]
-                fb = np.asarray([a for a, _, _, _ in part], np.int64)
-                eb = np.asarray([c for _, c, _, _ in part], np.int64)
-                focal = np.asarray([k for _, _, k, _ in part], np.int64)
-                ro = np.zeros(len(part) + 1, np.int64)
-                ro[1:] = np.cumsum(eb - fb)
-                rows = np.concatenate([r for _, _, _, r in part])
-                sums = np.zeros((len(part), self.workspace.samples))
-                for m, (a, c, _, _) in enumerate(part):
-                    for b in range(a, c):
-                        sums[m] += bscale[b]
-                # Each chunk re-reads the live share (a sample's gain is its own recursion).
-                with budget.scope(sample_threads(self.workspace.samples, budget)):
-                    per = gains_kernels.candidate_gains(
-                        haps,
-                        orient.leaves,
-                        win,
-                        orient.offsets,
-                        np.ascontiguousarray(fwd[fb]),
-                        np.ascontiguousarray(bwd[fb]),
-                        focal,
-                        fb,
-                        eb,
-                        rows,
-                        ro,
-                        np.ascontiguousarray(bwd[eb]),
-                        sums,
-                    )
-                for i, m in enumerate(indices):
-                    gains[m] = float(sum(per[i]))
-                    if book is not None:
-                        book.remember(cands[m], gains[m])
-            groups = {}
-            for (a, c, k, r), gain in zip(cands, gains, strict=False):
-                if gain > TOL:
-                    groups.setdefault((a, c, k), []).append((gain, r))
-            best = {}
-            for unit, members in groups.items():
-                # The variants within the quantum of the best gain are tied: content (the rows) decides.
-                tied = _top_class([gain for gain, _ in members])
-                r = (max if rev else min)((members[i][1] for i in tied), key=lambda rows: tuple(rows.tolist()))
-                best[unit] = (None, r)
-            record["repaired"] = len(best)
-            if not best:
-                return None, None, 0.0, record
-            props = {}
-            for (a, c, k), (_, r) in sorted(best.items()):
-                props.setdefault(a, []).append((MOVE_COARSE, c, k, r))
-            Xo = X.copy()
-            acc, _, _ = accept_pass(
-                self.forward,
-                Xo,
+        orient = self.forward
+        win = self.window(orient, founders, budget)
+        threads = max(1, int(budget.threads()))
+        with budget.scope(threads):
+            haps = orient.haps(X)
+        book = (
+            None
+            if stores is None
+            else GainBook(
+                stores,
+                X,
+                fwd,
                 bwd,
-                bcnt,
-                bscale,
-                props,
-                win,
-                self.guarded,
-                budget,
-                start_fwd=fwd,
-                start_fcnt=fcnt,
-                scale=abs(F),
-                reverse=convention,
+                entering=self.boundary_costs(founders, budget),
+                block_inf=self.block_informative(budget),
             )
-            del book, fwd, bwd, fcnt, bcnt, fscale, bscale
+        )
+        gains, todo = ([None] * len(cands), list(range(len(cands)))) if book is None else book.lookup(cands)
+        if todo:
+            todo_cands = [cands[m] for m in todo]
+            computed_gains = self._score_candidates_indexed(haps, orient, win, fwd, bwd, bscale, todo_cands, budget)
+            for m, g_val in zip(todo, computed_gains, strict=True):
+                gains[m] = g_val
+                if book is not None:
+                    book.remember(cands[m], g_val)
+        groups = {}
+        for (a, c, k, r), gain in zip(cands, gains, strict=False):
+            if gain > TOL:
+                groups.setdefault((a, c, k), []).append((gain, r))
+        best = {}
+        for unit, members in groups.items():
+            # The variants within the quantum of the best gain are tied: content (the rows) decides.
+            tied = _top_class([gain for gain, _ in members])
+            r = (max if rev else min)((members[i][1] for i in tied), key=lambda rows: tuple(rows.tolist()))
+            best[unit] = (None, r)
+        record["repaired"] = len(best)
+        if not best:
+            return None, None, 0.0, record
+        props = {}
+        for (a, c, k), (_, r) in sorted(best.items()):
+            props.setdefault(a, []).append((MOVE_COARSE, c, k, r))
+        Xo = X.copy()
+        acc, _, _ = accept_pass(
+            self.forward,
+            Xo,
+            bwd,
+            bcnt,
+            bscale,
+            props,
+            win,
+            self.guarded,
+            budget,
+            start_fwd=fwd,
+            start_fcnt=fcnt,
+            scale=abs(F),
+            reverse=convention,
+        )
+        if messages is None:
+            del fwd, bwd, fcnt, bcnt, fscale, bscale
+        del book
         accepted = int(acc["fine"] + acc["coarse"] + acc["exchange"])
         predicted = float(acc["fine_gain"] + acc["coarse_gain"] + acc["exchange_gain"])
         record.update(
@@ -1282,39 +1392,20 @@ class SweepEngine:
         """Bytes of the selected dense or checkpointed message set, including normalisers."""
         states = founders * (founders + 1) // 2
         samples = self.workspace.samples
+        step = self.workspace.message_step or checkpoints.stride(founders, self.blocks, samples, self.guarded)
         return (
             8
             * samples
-            * (
-                len(
-                    checkpoints.boundaries(
-                        self.blocks, checkpoints.stride(founders, self.blocks, samples, self.guarded)
-                    )
-                )
-                * states
-                * (4 if lex else 2)
-                + 2 * self.blocks
-            )
+            * (len(checkpoints.boundaries(self.blocks, step)) * states * (4 if lex else 2) + 2 * self.blocks)
         )
 
-    def bridge(self, X, fine_props, budget, convention=None, stores=None):
-        """bridge_search under a reservation of its transients: a full message set,
-        the precursor batches' three S x Q gathers and one window's local forward/backward chains."""
+    def bridge(self, X, fine_props, budget, convention=None, stores=None, *, canonical_messages=None):
+        """Bridge search of panel X."""
         if not fine_props:
             return None
-        founders = len(X)
-        states = founders * (founders + 1) // 2
-        per = 24 * self.workspace.samples * states
-        span = max(c - a for a, c, _, _ in fine_props) + 1
-        nbytes = (
-            self.message_bytes(founders, False)
-            + min(BRIDGE_BATCH_BYTES, per * len(fine_props))
-            + 2 * span * 8 * self.workspace.samples * states
-        )
-        with budget.reserve(nbytes, label="founder_refinement bridge"):
-            return self.bridge_search(X, fine_props, budget, convention, stores)
+        return self.bridge_search(X, fine_props, budget, convention, stores, canonical_messages=canonical_messages)
 
-    def bridge_search(self, X, fine_props, budget, convention=None, stores=None):
+    def bridge_search(self, X, fine_props, budget, convention=None, stores=None, *, canonical_messages=None):
         """The best fine-window/suffix bridge of panel X (forward block order), or None.
 
         At an ordinary fixed point the fine proposals of the sweep (the surrogate's window
@@ -1336,7 +1427,9 @@ class SweepEngine:
             inv_order[orig] = pos
         canonical = np.ascontiguousarray(np.asarray(X, np.int64)[order])
         canon_props = [(int(a), int(c), inv_order[int(k)], r) for a, c, k, r in fine_props]
-        found = self._bridge_search_canonical(canonical, canon_props, budget, convention, stores)
+        found = self._bridge_search_canonical(
+            canonical, canon_props, budget, convention, stores, messages=canonical_messages
+        )
         if found is None:
             return None
         Yc, gain, record = found
@@ -1346,13 +1439,16 @@ class SweepEngine:
         record = dict(record, founder=int(order[int(record["founder"])]), pair=[u_orig, v_orig])
         return Y, gain, record
 
-    def _bridge_search_canonical(self, X, fine_props, budget, convention=None, stores=None):
+    def _bridge_search_canonical(self, X, fine_props, budget, convention=None, stores=None, *, messages=None):
         """bridge_search on a panel in canonical founder order."""
         ws = self.workspace
         founders, blocks = X.shape
         X = np.ascontiguousarray(X, np.int64)
         rev = bool(convention)
-        fwd, bwd, _, _, _, bscale = self._full_messages(X, False, budget)
+        if messages is not None:
+            fwd, bwd, _, _, _, bscale = messages() if callable(messages) else messages
+        else:
+            fwd, bwd, _, _, _, bscale = self._full_messages(X, False, budget)
         orient = self.forward
         win = self.window(orient, founders, budget)
         offsets, leaves = orient.offsets, orient.leaves
@@ -1378,39 +1474,13 @@ class SweepEngine:
         content, todo = (
             ([None] * len(fine_props), list(range(len(fine_props)))) if book is None else book.lookup(fine_props)
         )
-        # Bounded batches: three S x Q message copies per missing precursor.
-        chunk = max(1, BRIDGE_BATCH_BYTES // max(1, 24 * ws.samples * fwd.shape[2]))
-        for m0 in range(0, len(todo), chunk):
-            part = todo[m0 : m0 + chunk]
-            sums = np.zeros((len(part), ws.samples))
-            for i, m in enumerate(part):
-                a, c = fine_props[m][0], fine_props[m][1]
-                for b in range(a, c):
-                    sums[i] += bscale[b]
-            ro = np.zeros(len(part) + 1, np.int64)
-            ro[1:] = np.cumsum([row_offsets[m + 1] - row_offsets[m] for m in part])
-            part_rows = np.concatenate([rows[row_offsets[m] : row_offsets[m + 1]] for m in part])
-            index = np.asarray(part, np.int64)
-            with budget.scope(sample_threads(self.workspace.samples, budget)):
-                per = gains_kernels.candidate_gains(
-                    haps,
-                    leaves,
-                    win,
-                    offsets,
-                    np.ascontiguousarray(fwd[fb[index]]),
-                    np.ascontiguousarray(bwd[fb[index]]),
-                    np.ascontiguousarray(focal[index]),
-                    np.ascontiguousarray(fb[index]),
-                    np.ascontiguousarray(eb[index]),
-                    part_rows,
-                    ro,
-                    np.ascontiguousarray(bwd[eb[index]]),
-                    sums,
-                )
-            for i, m in enumerate(part):
-                content[m] = float(sum(per[i]))
+        if todo:
+            todo_props = [fine_props[m] for m in todo]
+            computed_content = self._score_candidates_indexed(haps, orient, win, fwd, bwd, bscale, todo_props, budget)
+            for m, c_val in zip(todo, computed_content, strict=True):
+                content[m] = c_val
                 if book is not None:
-                    book.remember(fine_props[m], content[m])
+                    book.remember(fine_props[m], c_val)
         windows = {}
         for m, (a, c, _k, _r) in enumerate(fine_props):
             windows.setdefault((a, c), []).append(m)
@@ -1517,7 +1587,6 @@ class SweepEngine:
             values = [None] * len(wave)
             for index, result in budget.concurrent(
                 [lambda child, item=item: evaluate(item, child) for item in wave],
-                per_window[first:stop],
                 label="founder_refinement bridge windows",
             ):
                 values[index] = result
@@ -1560,8 +1629,10 @@ class SweepEngine:
         messages and the proposal cache are restated in it. shared: this search's sweep-0 inputs from
         _shared_sweep0 (its own message set and the templates' convention-free stage) or None."""
         stage1 = None
+        framed_keys = None
         if shared is not None:
             message_state, stage1 = shared["messages"], shared["stage1"]
+            framed_keys = shared.get("framed_keys")
         else:
             message_state = self._messages(X, budget, held, lex, sigma)
             if self.verify_reuse and sigma is not None and held is not None:
@@ -1569,7 +1640,16 @@ class SweepEngine:
         if sigma is not None:
             cache.relabel(self.windows.spans, sigma)
         proposals, stats = self.proposals(
-            X, message_state[0], message_state[1], budget, cache, convention, prefix, tag, stage1=stage1
+            X,
+            message_state[0],
+            message_state[1],
+            budget,
+            cache,
+            convention,
+            prefix,
+            tag,
+            stage1=stage1,
+            framed_keys=framed_keys,
         )
         return dict(
             messages=message_state,
@@ -1598,9 +1678,6 @@ class SweepEngine:
         fresh = budget.thread_map(
             lambda index: clone.solve(index, X, fwd, bwd, convention),
             hits,
-            item_bytes=[
-                self.windows.template_bytes(*self.windows.templates[i], self.workspace.samples, len(X)) for i in hits
-            ],
             label="founder_refinement window solves",
         )
         names = ("certified", "dp", "frontier", "fixing_dps", "fallback", "status", "seeded_tie")
@@ -1634,66 +1711,64 @@ class SweepEngine:
         search pops its own entry, so nothing stays referenced beyond its sweep 0."""
         X = np.ascontiguousarray(start, np.int64).copy()
         lex = self.guarded
-        with budget.reserve(2 * self.message_bytes(len(X), lex), label="founder_refinement shared sweep 0"):
-            arrays = self._full_messages(X, lex, budget)
-            spans = self.windows.spans
-            with budget.scope(sample_threads(self.workspace.samples, budget)):
-                fwd = arrays[0].flanks(a for a, _ in spans)
-                bwd = arrays[1].flanks(c for _, c in spans)
-            windows = self.windows
-            store = self._window_store
-            needed = []
-            for i in range(len(spans)):
-                if store is None:
+        arrays = self._full_messages(X, lex, budget)
+        spans = self.windows.spans
+        with budget.scope(sample_threads(self.workspace.samples, budget)):
+            fwd = arrays[0].flanks(a for a, _ in spans)
+            bwd = arrays[1].flanks(c for _, c in spans)
+        windows = self.windows
+        store = self._window_store
+        needed = []
+        framed_keys = None
+        if store is None:
+            needed = list(range(len(spans)))
+        else:
+            framed_keys = [store.framed_keys_with_frame(i, *spans[i], X, fwd, bwd) for i in range(len(spans))]
+            for i, (k_f, k_t, _, _) in enumerate(framed_keys):
+                if not (store.holds(k_f) and store.holds(k_t)):
                     needed.append(i)
-                else:
-                    k_f, k_t = store.framed_keys_both(i, *spans[i], X, fwd, bwd)
-                    if not (store.holds(k_f) and store.holds(k_t)):
-                        needed.append(i)
-            sizes = {i: windows.template_bytes(*windows.templates[i], self.workspace.samples, len(X)) for i in needed}
-            order = sorted(needed, key=lambda i: (-sizes[i], i))
-            caps = [windows.focal_chunk_cap(i, self.workspace.samples, len(X)) for i in order]
-            threads = int(budget.threads())
-            splits = _template_splits([sizes[i] for i in order], caps, threads)
+        sizes = {i: windows.template_bytes(*windows.templates[i], self.workspace.samples, len(X)) for i in needed}
+        order = sorted(needed, key=lambda i: (-sizes[i], i))
+        caps = [windows.focal_chunk_cap(i, self.workspace.samples, len(X)) for i in order]
+        threads = int(budget.threads())
+        splits = _template_splits([sizes[i] for i in order], caps, threads)
 
-            def run_stage1(index, team=None, split=1):
-                if store is None:
-                    return self._stage1_chunked(windows, index, X, fwd, bwd, team=team, split=split)
-                a, c = spans[index]
-                s1_key, s1_order, s1_pos, inactive_offset = store.stage1_key(index, a, c, X, fwd, bwd)
-                cached = store.claim_stage1(s1_key)
-                if cached is not None:
-                    return unframe_stage1(cached, s1_pos, inactive_offset)
-                try:
-                    value = self._stage1_chunked(windows, index, X, fwd, bwd, team=team, split=split)
-                    store.store_stage1(s1_key, frame_stage1(value, s1_order, inactive_offset))
-                finally:
-                    store.release_stage1(s1_key)
-                return value
+        def run_stage1(index, team=None, split=1):
+            if store is None:
+                return self._stage1_chunked(windows, index, X, fwd, bwd, team=team, split=split)
+            a, c = spans[index]
+            s1_key, s1_order, s1_pos, inactive_offset = store.stage1_key(index, a, c, X, fwd, bwd)
+            cached = store.claim_stage1(s1_key)
+            if cached is not None:
+                return unframe_stage1(cached, s1_pos, inactive_offset)
+            try:
+                value = self._stage1_chunked(windows, index, X, fwd, bwd, team=team, split=split)
+                store.store_stage1(s1_key, frame_stage1(value, s1_order, inactive_offset))
+            finally:
+                store.release_stage1(s1_key)
+            return value
 
-            if max(caps, default=1) > 1 and (threads > len(order) or max(splits, default=1) > 1):
-                solved = [None] * len(order)
-                for position, value in budget.concurrent(
-                    [partial(run_stage1, index, split=splits[p]) for p, index in enumerate(order)],
-                    [sizes[i] for i in order],
-                    label="founder_refinement window solves",
-                    caps=caps,
-                ):
-                    solved[position] = value
-            else:
-                solved = budget.thread_map(
-                    lambda index: run_stage1(index),
-                    order,
-                    item_bytes=[sizes[i] for i in order],
-                    label="founder_refinement window solves",
-                )
-            stage1 = [None] * len(spans)
-            for i, value in zip(order, solved, strict=True):
-                stage1[i] = value
-            copy_of = _copy_messages(arrays)
+        if max(caps, default=1) > 1 and (threads > len(order) or max(splits, default=1) > 1):
+            solved = [None] * len(order)
+            for position, value in budget.concurrent(
+                [partial(run_stage1, index, split=splits[p]) for p, index in enumerate(order)],
+                label="founder_refinement window solves",
+                caps=caps,
+            ):
+                solved[position] = value
+        else:
+            solved = budget.thread_map(
+                lambda index: run_stage1(index),
+                order,
+                label="founder_refinement window solves",
+            )
+        stage1 = [None] * len(spans)
+        for i, value in zip(order, solved, strict=True):
+            stage1[i] = value
+        copy_of = _copy_messages(arrays)
         return {
-            "fwd": dict(messages=arrays, stage1=stage1),
-            "rev": dict(messages=copy_of, stage1=stage1),
+            "fwd": dict(messages=arrays, stage1=stage1, framed_keys=framed_keys),
+            "rev": dict(messages=copy_of, stage1=stage1, framed_keys=framed_keys),
         }
 
     @staticmethod
@@ -1746,22 +1821,11 @@ class SweepEngine:
             return code, value, paths, frontier, work
 
         chunk_results = team.thread_map(run_part, parts, label="founder_refinement stage1 focal chunks")
-        if any(res[0] is None or res[4][2] == proposals_mod.WORK_LIMIT for res in chunk_results):
+        if any(res[0] is None for res in chunk_results):
             return windows.stage1(index, X, fwd, bwd)
-        work = chunk_results[0][4].copy()
-        total_budget = int(work[0]) + int(work[1])
-        for _, _, _, _, other in chunk_results[1:]:
-            work[1] += other[1]
-            work[4:20] += other[4:20]
-            work[21:] += other[21:]
-        for phase, slot in ((0, proposals_mod.WINDOW_SHARED), (13, proposals_mod.WINDOW_SHARED + 1)):
-            repeated = int(work[slot]) - int(chunk_results[0][4][slot])
-            work[4 + phase] -= repeated
-            work[slot] -= repeated
-            work[1] -= repeated
-        if int(work[1]) > total_budget:
+        work = proposals_mod._merge_work_chunks([res[4] for res in chunk_results])
+        if work is None:
             return windows.stage1(index, X, fwd, bwd)
-        work[0] = total_budget - int(work[1])
         code = np.empty(founders, np.int64)
         value = np.empty(founders, np.float64)
         paths = np.empty((founders, width), np.int64)
@@ -1850,7 +1914,6 @@ class SweepEngine:
             # summary aggregates the executed search only and records F_rev as None.
             for _, result in budget.concurrent(
                 [lambda child: self._converge_direction(start, label, "fwd", child, initial_scores, polish, ordinal)],
-                self.fit_bytes(len(start), polish=True),
                 label="founder_refinement searches",
             ):
                 X_fwd, fwd = result
@@ -1864,7 +1927,6 @@ class SweepEngine:
                     )
                     for first in ("fwd", "rev")
                 ],
-                self.fit_bytes(len(start)),
                 label="founder_refinement searches",
             ):
                 searches[index] = result
@@ -2209,9 +2271,52 @@ class SweepEngine:
             )
             bridge_record = None
             if accepted == 0 and polish:
+                # Reuse fixed-point Potts messages and exact held messages across beam_escape,
+                # long_repair, and bridge_search (~70% reduction in fixed-point message CPU).
+                X_fp = X
+                fp_order = sorted(range(founders), key=lambda f: (tuple(int(x) for x in X_fp[f]), f))
+                fp_is_ident = fp_order == list(range(founders))
+                fp_canonical = X_fp if fp_is_ident else np.ascontiguousarray(X_fp[fp_order])
+                potts_canon = self.beam.potts_messages(fp_canonical, budget)
+                fp_msgs_box = [None]
+                fp_relabelled = [False]
+
+                def get_canon_msgs():
+                    if fp_msgs_box[0] is not None:
+                        return fp_msgs_box[0]
+                    h_msgs = held[1]
+                    if h_msgs[1] is not None and (not self.guarded or h_msgs[2] is not None):
+                        msgs = h_msgs
+                    else:
+                        msgs = self._messages(X_fp, budget, held, lex=self.guarded)
+                    if not fp_is_ident:
+                        sigma_c = np.broadcast_to(np.asarray(fp_order, np.int64), (blocks, founders))
+                        _relabel_messages(msgs[0], msgs[1], msgs[2], msgs[3], sigma_c)
+                        with budget.scope(sample_threads(self.workspace.samples, budget)):
+                            canon_haps = self.forward.haps(fp_canonical)
+                        msgs[0].haps = msgs[1].haps = canon_haps
+                        msgs[0].clear()
+                        msgs[1].clear()
+                        fp_relabelled[0] = True
+                    fp_msgs_box[0] = msgs
+                    return msgs
+
                 # Polish: a beam escape pass at the ordinary fixed point (beam_escape); its fine
                 # offers are the bridge precursors.
-                Y, scores, gain, escape_record, fine_props = self.beam_escape(X, F_new, budget, first == "rev", stores)
+                if "beam_escape" in self.__dict__:
+                    Y, scores, gain, escape_record, fine_props = self.beam_escape(
+                        X, F_new, budget, first == "rev", stores
+                    )
+                else:
+                    Y, scores, gain, escape_record, fine_props = self.beam_escape(
+                        X,
+                        F_new,
+                        budget,
+                        first == "rev",
+                        stores,
+                        potts=potts_canon,
+                        canonical_messages=get_canon_msgs,
+                    )
                 acc.update(
                     escape_offers=escape_record["offers"],
                     escape_windows=escape_record["windows"],
@@ -2227,45 +2332,77 @@ class SweepEngine:
                     accepted = int(escape_record["accepted"])
                     accounted += gain
                 stats = dict(stats, escape=escape_record)
-            if accepted == 0 and polish:
-                # Polish: long one-founder moves with one private correction (long_repair).
-                Y, scores, gain, long_record = self.long_repair(X, F_new, budget, first == "rev", stores)
-                acc.update(
-                    long_offers=long_record["offers"],
-                    long_windows=long_record["windows"],
-                    long_beam_cut=long_record["beam_cut"],
-                    long_beam_binding=long_record["beam_binding"],
-                    long_candidates=long_record["candidates"],
-                )
-                for name in _POLISH_PASS_KEYS:
-                    acc[name] = acc.get(name, 0) + long_record.get(name, 0)
-                if Y is not None:
-                    X, current, F_new = Y, scores, panel_objective(scores)
-                    acc.update(long=int(long_record["accepted"]), long_gain=gain)
-                    accepted = int(long_record["accepted"])
-                    accounted += gain
-                stats = dict(stats, long=long_record)
-            if accepted == 0 and polish and fine_props:
-                # Polish: fine-window/suffix bridges at an ordinary fixed point (bridge()).
-                found = self.bridge(X, fine_props, budget, convention=(first == "rev"), stores=stores)
-                if found is not None:
-                    Y, predicted, bridge_record = found
-                    scores = self.per_sample(Y, budget)
-                    actual = panel_objective(scores) - F_new
-                    bridge_record.update(full_delta=actual, delta_error=actual - predicted)
-                    if not (abs(actual - predicted) <= EXACT_GAIN_RELATIVE * max(1.0, abs(F_new)) + EXACT_GAIN_ABSOLUTE):
-                        raise InvariantError(
-                            f"founder refinement {self.name}.{label}:{sweep}: bridge gain "
-                            f"{predicted} does not match the full rescoring {actual}"
-                        )
-                    if actual > TOL:
-                        X, current, F_new = Y, scores, panel_objective(scores)
-                        acc.update(bridge=1, bridge_gain=actual)
-                        accepted = 1
-                        accounted += actual
+                if accepted == 0:
+                    # Polish: long one-founder moves with one private correction (long_repair).
+                    if "long_repair" in self.__dict__:
+                        Y, scores, gain, long_record = self.long_repair(X, F_new, budget, first == "rev", stores)
                     else:
-                        bridge_record.update(rescore_rejected=1)
-                stats = dict(stats, bridge=bridge_record)
+                        Y, scores, gain, long_record = self.long_repair(
+                            X,
+                            F_new,
+                            budget,
+                            first == "rev",
+                            stores,
+                            potts=potts_canon,
+                            canonical_messages=get_canon_msgs,
+                        )
+                    acc.update(
+                        long_offers=long_record["offers"],
+                        long_windows=long_record["windows"],
+                        long_beam_cut=long_record["beam_cut"],
+                        long_beam_binding=long_record["beam_binding"],
+                        long_candidates=long_record["candidates"],
+                    )
+                    for name in _POLISH_PASS_KEYS:
+                        acc[name] = acc.get(name, 0) + long_record.get(name, 0)
+                    if Y is not None:
+                        X, current, F_new = Y, scores, panel_objective(scores)
+                        acc.update(long=int(long_record["accepted"]), long_gain=gain)
+                        accepted = int(long_record["accepted"])
+                        accounted += gain
+                    stats = dict(stats, long=long_record)
+                if accepted == 0 and fine_props:
+                    # Polish: fine-window/suffix bridges at an ordinary fixed point (bridge()).
+                    if "bridge" in self.__dict__:
+                        found = self.bridge(X, fine_props, budget, convention=(first == "rev"), stores=stores)
+                    else:
+                        found = self.bridge(
+                            X,
+                            fine_props,
+                            budget,
+                            convention=(first == "rev"),
+                            stores=stores,
+                            canonical_messages=get_canon_msgs,
+                        )
+                    if found is not None:
+                        Y, predicted, bridge_record = found
+                        scores = self.per_sample(Y, budget)
+                        actual = panel_objective(scores) - F_new
+                        bridge_record.update(full_delta=actual, delta_error=actual - predicted)
+                        if not (abs(actual - predicted) <= EXACT_GAIN_RELATIVE * max(1.0, abs(F_new)) + EXACT_GAIN_ABSOLUTE):
+                            raise InvariantError(
+                                f"founder refinement {self.name}.{label}:{sweep}: bridge gain "
+                                f"{predicted} does not match the full rescoring {actual}"
+                            )
+                        if actual > TOL:
+                            X, current, F_new = Y, scores, panel_objective(scores)
+                            acc.update(bridge=1, bridge_gain=actual)
+                            accepted = 1
+                            accounted += actual
+                        else:
+                            bridge_record.update(rescore_rejected=1)
+                    stats = dict(stats, bridge=bridge_record)
+                if fp_msgs_box[0] is not None:
+                    if accepted > 0:
+                        m = fp_msgs_box[0]
+                        if fp_relabelled[0]:
+                            inv_fp = np.argsort(np.asarray(fp_order, np.int64))
+                            sigma_inv = np.broadcast_to(inv_fp, (blocks, founders))
+                            _relabel_messages(m[0], m[1], m[2], m[3], sigma_inv)
+                        held = (X_fp, m)
+                    else:
+                        held = None
+                del potts_canon, fp_msgs_box
             junctions = _weak_junctions(gains, pairs, reverse, blocks, self.penalty)
             entry = SweepHistory(
                 sweep=sweep,

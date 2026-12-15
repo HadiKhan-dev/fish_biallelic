@@ -14,12 +14,13 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numpy.typing import NDArray
 
-from ..core.errors import InvariantError
+from ..core.errors import InputError, InvariantError
 from ..core.kernels import kernel
 from ..core.ties import TieCounts
+from .likelihoods import readonly
 from .panels import ComponentPanel, FounderComponent, PreparedPanel, materialise_released
 from .payload import from_payload, to_payload
 from .roles import freeze_record_arrays, record_field, require_schema, schema_field
@@ -45,15 +46,10 @@ class TrackStatus(IntEnum):
 class PaintedChunk:
     __payload_view__: ClassVar[bool] = True
     "Derived release of both tracks on [start, end) bp; never stored."
-    start: int = record_field("call", axes=(), units="bp", dtype="int", stored=False)
-    end: int = record_field("call", axes=(), units="bp", dtype="int", stored=False)
-    labels: tuple[int, int] = record_field("call", axes=("2",), units="1", dtype="int", stored=False)
-    members: tuple[tuple[int, ...], tuple[int, ...]] = record_field(
-        "call", axes=("2",), units="1", dtype="tuple[int]", stored=False
-    )
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    start: int = record_field("call", units="bp", stored=False)
+    end: int = record_field("call", units="bp", stored=False)
+    labels: tuple[int, int] = record_field("call", stored=False)
+    members: tuple[tuple[int, ...], tuple[int, ...]] = record_field("call", stored=False)
 
 
 def coalesce_chunks(
@@ -121,13 +117,11 @@ class PaintingStates:
         (ComponentPanel.cohort_alt), else the frequency of the panel's own calls (call_frequency).
     """
 
-    site_indices: NDArray[np.int64] = record_field("state", axes=("L_s",), units="site", dtype="int64")
-    positions: NDArray[np.int64] = record_field("obs", axes=("L_s",), units="bp", dtype="int64")
-    named_alleles: NDArray[np.int8] = record_field("state", axes=("C", "L_s"), units="1", dtype="int8")
-    classes: tuple[tuple[int, ...], ...] = record_field("state", axes=("C",), units="1", dtype="tuple[int]")
-    background_frequency: NDArray[np.float64] = record_field(
-        "state", axes=("L_s",), units="probability", dtype="float64"
-    )
+    site_indices: NDArray[np.int64] = record_field("state", units="site")
+    positions: NDArray[np.int64] = record_field("obs", units="bp")
+    named_alleles: NDArray[np.int8] = record_field("state")
+    classes: tuple[tuple[int, ...], ...] = record_field("state")
+    background_frequency: NDArray[np.float64] = record_field("state", units="probability")
 
     @property
     def n_classes(self) -> int:
@@ -176,11 +170,11 @@ class PaintingBins:
         (empty int64[0] when B == 0; 0..W-1 when built directly on the reference-window grid).
     """
 
-    starts: NDArray[np.int64] = record_field("state", axes=("B",), units="site", dtype="int64")
-    stops: NDArray[np.int64] = record_field("state", axes=("B",), units="site", dtype="int64")
-    centers: NDArray[np.float64] = record_field("state", axes=("B",), units="bp", dtype="float64")
-    edges: NDArray[np.int64] = record_field("state", axes=("B+1",), units="bp", dtype="int64")
-    window_index: NDArray[np.int64] = record_field("state", axes=("B",), units="window", dtype="int64")
+    starts: NDArray[np.int64] = record_field("state", units="site")
+    stops: NDArray[np.int64] = record_field("state", units="site")
+    centers: NDArray[np.float64] = record_field("state", units="bp")
+    edges: NDArray[np.int64] = record_field("state", units="bp")
+    window_index: NDArray[np.int64] = record_field("state", units="window")
 
     @property
     def n_bins(self) -> int:
@@ -191,7 +185,10 @@ class PaintingBins:
         return int(self.window_index[-1]) + 1 if len(self.window_index) else 0
 
     def __post_init__(self) -> None:
-        win = np.asarray(self.window_index, dtype=np.int64)
+        raw = np.asarray(self.window_index)
+        if raw.size and (raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer)):
+            raise InvariantError(f"PaintingBins.window_index must have integer dtype; got {raw.dtype}")
+        win = np.asarray(raw, dtype=np.int64)
         n_bins = len(self.starts)
         if win.ndim != 1 or len(win) != n_bins:
             raise InvariantError(f"PaintingBins.window_index must have shape ({n_bins},); got {win.shape}")
@@ -230,13 +227,13 @@ class PaintingTransitions:
         chain) apply the same.
     """
 
-    n_states: int = record_field("state", axes=(), units="1", dtype="int")
-    reset: NDArray[np.float64] = record_field("state", axes=("B-1",), units="probability", dtype="float64")
-    destination: NDArray[np.float64] = record_field("state", axes=("S",), units="probability", dtype="float64")
-    switch_rate: float = record_field("state", axes=(), units="Morgan^-1", dtype="float64", default=0.0)
-    error_share: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
-    error_rate: float = record_field("state", axes=(), units="per bp", dtype="float64", default=0.0)
-    site_correlation: float = record_field("state", axes=(), units="1", dtype="float", default=0.0)
+    n_states: int = record_field("state")
+    reset: NDArray[np.float64] = record_field("state", units="probability")
+    destination: NDArray[np.float64] = record_field("state", units="probability")
+    switch_rate: float = record_field("state", units="Morgan^-1", default=0.0)
+    error_share: float = record_field("state", units="probability", default=0.0)
+    error_rate: float = record_field("state", units="per bp", default=0.0)
+    site_correlation: float = record_field("state", default=0.0)
 
     def track(self) -> NDArray[np.float64]:
         """float64[B - 1, 2, S]: per edge, the probability of staying on each label and of moving into it
@@ -255,7 +252,9 @@ class PaintingTransitions:
             return 0.0
         rho = np.asarray(self.reset, dtype=np.float64)
         share = float(self.destination[0])
-        return float(np.median(np.log1p(-rho * (1.0 - share)) - np.log(rho * share)))
+        with np.errstate(divide="ignore"):
+            costs = np.where(rho * share > 0.0, np.log1p(-rho * (1.0 - share)) - np.log(rho * share), np.inf)
+        return float(np.median(costs))
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -304,33 +303,29 @@ class ComponentPainting:
         then the release).
     """
 
-    panel: ComponentPanel | None = record_field(
-        "state", axes=(), units="1", dtype="ComponentPanel | None", stored=False, default=None, kw_only=True
-    )
-    states: PaintingStates = record_field("state", axes=(), units="1", dtype="PaintingStates")
-    bins: PaintingBins = record_field("state", axes=(), units="1", dtype="PaintingBins")
-    transitions: PaintingTransitions = record_field("state", axes=(), units="1", dtype="PaintingTransitions")
-    local_keys: NDArray[np.int32] = record_field("state", axes=("B", "S"), units="1", dtype="int32")
-    eligible: NDArray[np.bool_] = record_field("state", axes=("N",), units="1", dtype="bool")
-    labels: NDArray[np.int32] = record_field("call", axes=("N", "2", "B"), units="1", dtype="int32")
-    classes: NDArray[np.int32] = record_field("call", axes=("N", "2", "B"), units="1", dtype="int32")
-    status: NDArray[np.uint8] = record_field("call", axes=("N", "2", "B"), units="1", dtype="uint8")
-    direct: NDArray[np.bool_] = record_field("call", axes=("N", "2", "B"), units="1", dtype="bool")
-    member_ids: NDArray[np.int32] = record_field("call", axes=("N", "2", "B"), units="1", dtype="int32")
-    member_sets: tuple[tuple[int, ...], ...] = record_field("call", axes=(), units="1", dtype="tuple[int]")
-    switch_counts: NDArray[np.int64] = record_field("call", axes=("N",), units="1", dtype="int64")
-    published_status: NDArray[np.uint8] | None = record_field(
-        "call", axes=("N", "2", "B"), units="1", dtype="uint8", default=None, kw_only=True
-    )
-    published_member_ids: NDArray[np.int32] | None = record_field(
-        "call", axes=("N", "2", "B"), units="1", dtype="int32", default=None, kw_only=True
-    )
+    panel: ComponentPanel | None = record_field("state", stored=False, default=None, kw_only=True)
+    states: PaintingStates = record_field("state")
+    bins: PaintingBins = record_field("state")
+    transitions: PaintingTransitions = record_field("state")
+    local_keys: NDArray[np.int32] = record_field("state")
+    eligible: NDArray[np.bool_] = record_field("state")
+    labels: NDArray[np.int32] = record_field("call", storage_dtype=np.int8)
+    classes: NDArray[np.int32] = record_field("call", storage_dtype=np.int8)
+    status: NDArray[np.uint8] = record_field("call")
+    direct: NDArray[np.bool_] = record_field("call")
+    member_ids: NDArray[np.int32] = record_field("call")
+    member_sets: tuple[tuple[int, ...], ...] = record_field("call")
+    switch_counts: NDArray[np.int64] = record_field("call")
+    published_status: NDArray[np.uint8] | None = record_field("call", default=None, kw_only=True)
+    published_member_ids: NDArray[np.int32] | None = record_field("call", default=None, kw_only=True)
     packed_emissions: NDArray[np.float64] | None = record_field(
-        "state", axes=("N", "S*(S+1)/2", "B"), units="nats", dtype="float64", stored=False, default=None, kw_only=True
+        "state",
+        units="nats",
+        stored=False,
+        default=None,
+        kw_only=True,
     )
-    label_error: NDArray[np.float32] | None = record_field(
-        "report", axes=("N", "B", "3"), units="probability", dtype="float32", default=None, kw_only=True
-    )
+    label_error: NDArray[np.float32] | None = record_field("report", units="probability", default=None, kw_only=True)
     """Optional opt-in diagnostic (4.21 ADVICE2 11.1): (u, v_0, v_1) per sample and bin, u the posterior probability
     that the released pair of local classes is wrong and v_t that track t's released label is wrong (dosage-aware for
     two copies of one class), from the untempered chain (science.painting.parameters.LABEL_ERROR_CORRELATION = 0)
@@ -341,29 +336,21 @@ class ComponentPainting:
     calibration than ``1 - pair_masses`` and ~30% repaint compute overhead), retaining this optional field for
     schema-6 checkpoint compatibility and opt-in diagnostic callers."""
     genotype_laws: NDArray[np.float32] | None = record_field(
-        "state", axes=("N", "L", "2"), units="probability", dtype="float32", default=None, kw_only=True, stored=False
+        "state",
+        units="probability",
+        default=None,
+        kw_only=True,
+        stored=False,
     )
     """Reference and ALT homozygote probabilities from the release chain's label-pair posterior."""
-    paths: NDArray[np.int8] | None = record_field(
-        "call", axes=("N", "2", "B"), units="1", dtype="int8", default=None, kw_only=True
-    )
-    pair_states: NDArray[np.uint8] | None = record_field(
-        "state", axes=("N", "B", "P", "2"), units="1", dtype="uint8", default=None, kw_only=True
-    )
-    pair_masses: NDArray[np.float32] | None = record_field(
-        "state", axes=("N", "B", "P"), units="probability", dtype="float32", default=None, kw_only=True
-    )
-    held_out_cells: NDArray[np.int32] | None = record_field(
-        "call", axes=("K", "2"), units="1", dtype="int32", default=None, kw_only=True
-    )
+    paths: NDArray[np.int8] | None = record_field("call", default=None, kw_only=True)
+    pair_states: NDArray[np.uint8] | None = record_field("state", default=None, kw_only=True)
+    pair_masses: NDArray[np.float32] | None = record_field("state", units="probability", default=None, kw_only=True)
+    held_out_cells: NDArray[np.int32] | None = record_field("call", default=None, kw_only=True)
     """Optional leave-one-site-out carrier override cells (sample, selected-site index), kept None in current
     paintings and retained as optional fields for checkpoint compatibility with stored schema-6 records."""
-    held_out_rows: NDArray[np.int16] | None = record_field(
-        "call", axes=("K", "2"), units="1", dtype="int16", default=None, kw_only=True
-    )
-    held_out_routes: NDArray[np.int64] | None = record_field(
-        "report", axes=("3",), units="cells", dtype="int64", default=None, kw_only=True
-    )
+    held_out_rows: NDArray[np.int16] | None = record_field("call", default=None, kw_only=True)
+    held_out_routes: NDArray[np.int64] | None = record_field("report", units="cells", default=None, kw_only=True)
     """Optional route counts matching ``held_out_cells`` when present, else None."""
 
     def published_view(self) -> ComponentPainting:
@@ -397,7 +384,7 @@ class ComponentPainting:
     def held_out_labels(self) -> np.ndarray:
         """int16[N, 2, L_s]: the site allele-loss estimator's carriers at the selected sites (states.positions): the
         released labels of each site's bin with the held-out cells replaced (held_out_cells)."""
-        if self.held_out_cells is None:
+        if self.held_out_cells is None or self.held_out_rows is None:
             raise InvariantError("this painting carries no held-out carriers")
         labels = np.array(self.site_labels(np.asarray(self.states.positions, dtype=np.int64)), dtype=np.int16)
         cells = np.asarray(self.held_out_cells, dtype=np.int64).reshape(-1, 2)
@@ -443,13 +430,16 @@ class ComponentPainting:
         offsets = np.zeros(len(self.member_sets) + 1, dtype=np.int64)
         offsets[1:] = np.cumsum([len(rows) for rows in self.member_sets])
         rows = np.asarray([row for members in self.member_sets for row in members], dtype=np.int64)
+        col_arr = np.asarray(columns, dtype=np.int64)
+        if not (col_arr.flags.c_contiguous and col_arr.flags.writeable):
+            col_arr = np.array(col_arr, dtype=np.int64, order="C", copy=True)
         return _carrier_observed_kernel(
-            np.ascontiguousarray(self.member_ids, dtype=np.int32),
+            readonly(self.member_ids, np.int32),
             offsets,
             rows,
-            np.ascontiguousarray(self.eligible, dtype=np.bool_),
+            readonly(self.eligible, np.bool_),
             bins.astype(np.int64),
-            np.asarray(columns, dtype=np.int64),
+            col_arr,
             np.ascontiguousarray(observed, dtype=np.bool_),
             int(n_rows),
         )
@@ -486,23 +476,20 @@ class RelabelMove:
         (``identified`` False: the move is released as identity-ambiguous).
     """
 
-    atomic_span: int = record_field("state", axes=(), units="1", dtype="int")
-    position: int = record_field("call", axes=(), units="bp", dtype="int")
-    rows: tuple[int, int] = record_field("call", axes=("2",), units="1", dtype="int")
-    score_gain_switches: float = record_field("state", axes=(), units="switch", dtype="float64")
-    painted_switch_change: int = record_field("state", axes=(), units="switch", dtype="int")
-    winners: tuple[int, ...] = record_field("call", axes=(), units="1", dtype="tuple[int]")
-    losers: tuple[int, ...] = record_field("call", axes=(), units="1", dtype="tuple[int]")
-    winners_forward: int = record_field("state", axes=(), units="1", dtype="int", default=0)
-    winners_reverse: int = record_field("state", axes=(), units="1", dtype="int", default=0)
+    atomic_span: int = record_field("state")
+    position: int = record_field("call", units="bp")
+    rows: tuple[int, int] = record_field("call")
+    score_gain_switches: float = record_field("state", units="switch")
+    painted_switch_change: int = record_field("state", units="switch")
+    winners: tuple[int, ...] = record_field("call")
+    losers: tuple[int, ...] = record_field("call")
+    winners_forward: int = record_field("state", default=0)
+    winners_reverse: int = record_field("state", default=0)
 
     @property
     def identified(self) -> bool:
         """Winners switch in both directions (a label exchange of two founders' carriers)."""
         return self.winners_forward > 0 and self.winners_reverse > 0
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
 
 
 @dataclass(frozen=True)
@@ -526,20 +513,18 @@ class LabelContinuity:
         one and ended the search: candidates ranked below the budget were not checked.
     """
 
-    accepted: bool = record_field("call", axes=(), units="1", dtype="bool")
-    reason: str = record_field("state", axes=(), units="1", dtype="str")
-    link_points: int = record_field("state", axes=(), units="1", dtype="int")
-    movable_rows: int = record_field("state", axes=(), units="1", dtype="int")
-    switch_unit_nats: float | None = record_field("state", axes=(), units="nats", dtype="float64 | None")
-    switches_before: int | None = record_field("state", axes=(), units="1", dtype="int | None")
-    switches_after: int | None = record_field("state", axes=(), units="1", dtype="int | None")
-    candidate_checks: int = record_field("state", axes=(), units="1", dtype="int")
-    moves: tuple[RelabelMove, ...] = record_field("state", axes=(), units="1", dtype="tuple[RelabelMove, ...]")
-    row_maps: NDArray[np.int64] | None = record_field("call", axes=("A", "K"), units="1", dtype="int64")
-    tie_events: TieCounts = record_field(
-        "diagnostic", axes=(), units="1", dtype="TieCounts", default_factory=lambda: TieCounts(())
-    )
-    check_budget_reached: bool = record_field("report", axes=(), units="1", dtype="bool", default=False)
+    accepted: bool = record_field("call")
+    reason: str = record_field("state")
+    link_points: int = record_field("state")
+    movable_rows: int = record_field("state")
+    switch_unit_nats: float | None = record_field("state", units="nats")
+    switches_before: int | None = record_field("state")
+    switches_after: int | None = record_field("state")
+    candidate_checks: int = record_field("state")
+    moves: tuple[RelabelMove, ...] = record_field("state")
+    row_maps: NDArray[np.int64] | None = record_field("call")
+    tie_events: TieCounts = record_field("diagnostic", default_factory=lambda: TieCounts(()))
+    check_budget_reached: bool = record_field("report", default=False)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -564,25 +549,20 @@ class Painting:
     __payload_custom__: ClassVar[bool] = True
     """Painting product with explicit hoisted row paths and optional emission caches (schema PAINTING_SCHEMA)."""
     schema: int = schema_field(PAINTING_SCHEMA)
-    contig: str = record_field("obs", axes=(), units="1", dtype="str")
-    sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
-    components: tuple[ComponentPainting, ...] = record_field("call", axes=("C",), units="1", dtype="ComponentPainting")
-    label_continuity: tuple[LabelContinuity, ...] = record_field(
-        "call", axes=("C",), units="1", dtype="LabelContinuity"
-    )
-    parameters: PaintingParameters = record_field("state", axes=(), units="1", dtype="PaintingParameters")
-    robustness_epsilon: float = record_field("state", axes=(), units="probability", dtype="float64")
-    emission_divisor: float = record_field("state", axes=(), units="1", dtype="float64")
-    path_divisor: float = record_field("state", axes=(), units="1", dtype="float64")
-    allele_misread: float = record_field("state", axes=(), units="probability", dtype="float64", default=0.0)
+    contig: str = record_field("obs")
+    sample_ids: tuple[str, ...] = record_field("obs")
+    components: tuple[ComponentPainting, ...] = record_field("call")
+    label_continuity: tuple[LabelContinuity, ...] = record_field("call")
+    parameters: PaintingParameters = record_field("state")
+    robustness_epsilon: float = record_field("state", units="probability")
+    emission_divisor: float = record_field("state")
+    path_divisor: float = record_field("state")
+    allele_misread: float = record_field("state", units="probability", default=0.0)
 
     def published(self) -> Painting:
         """The painting with every component's published calls (ComponentPainting.published_view): what the
         painting outputs, the pair sharing and the founder release read."""
         return replace(self, components=tuple(component.published_view() for component in self.components))
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
 
 
 @dataclass(frozen=True)
@@ -590,15 +570,12 @@ class ComponentShape:
     """Sizes of one painted component: founders K, classes C, states S = C + 1,
     selected sites, bins B, and whether packed emissions are stored."""
 
-    founders: int = record_field("report", axes=(), units="1", dtype="int")
-    classes: int = record_field("report", axes=(), units="1", dtype="int")
-    states: int = record_field("report", axes=(), units="1", dtype="int")
-    sites: int = record_field("report", axes=(), units="1", dtype="int")
-    bins: int = record_field("report", axes=(), units="1", dtype="int")
-    packed_emissions: bool = record_field("report", axes=(), units="1", dtype="bool")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    founders: int = record_field("report")
+    classes: int = record_field("report")
+    states: int = record_field("report")
+    sites: int = record_field("report")
+    bins: int = record_field("report")
+    packed_emissions: bool = record_field("report")
 
 
 @dataclass(frozen=True)
@@ -607,23 +584,18 @@ class PaintingSummary:
     released switch intervals (runs of SWITCH_INTERVAL bins per sample track) and their track bins."""
 
     schema: int = schema_field(PAINTING_SUMMARY_SCHEMA)
-    contig: str = record_field("report", axes=(), units="1", dtype="str")
-    samples: int = record_field("report", axes=(), units="1", dtype="int")
-    components: tuple[ComponentShape, ...] = record_field(
-        "report", axes=(), units="1", dtype="tuple[ComponentShape, ...]"
-    )
-    eligible_pairs: int = record_field("report", axes=(), units="1", dtype="int")
-    relabel_moves: int = record_field("report", axes=(), units="1", dtype="int")
-    switches_before: int = record_field("report", axes=(), units="1", dtype="int")
-    switches_after: int = record_field("report", axes=(), units="1", dtype="int")
-    robustness_epsilon: float = record_field("report", axes=(), units="probability", dtype="float64")
-    emission_divisor: float = record_field("state", axes=(), units="1", dtype="float64")
-    path_divisor: float = record_field("state", axes=(), units="1", dtype="float64")
-    switch_intervals: int = record_field("report", axes=(), units="1", dtype="int", default=0)
-    interval_track_bins: int = record_field("report", axes=(), units="1", dtype="int", default=0)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    contig: str = record_field("report")
+    samples: int = record_field("report")
+    components: tuple[ComponentShape, ...] = record_field("report")
+    eligible_pairs: int = record_field("report")
+    relabel_moves: int = record_field("report")
+    switches_before: int = record_field("report")
+    switches_after: int = record_field("report")
+    robustness_epsilon: float = record_field("report", units="probability")
+    emission_divisor: float = record_field("state")
+    path_divisor: float = record_field("state")
+    switch_intervals: int = record_field("report", default=0)
+    interval_track_bins: int = record_field("report", default=0)
 
 
 def segment_rows(painting: Painting, input_ids: Sequence[str] | None = None) -> list[dict[str, str | int]]:
@@ -675,23 +647,8 @@ def segment_rows(painting: Painting, input_ids: Sequence[str] | None = None) -> 
 
 
 @kernel(
-    # The observed mask is a frozen dense record, or a writable dense projection of pair-coded evidence.
-    overloads=tuple(
-        (
-            types.Array(types.int32, 3, "C", readonly=True),
-            types.int64[::1],
-            types.int64[::1],
-            types.Array(types.boolean, 1, "C", readonly=True),
-            types.int64[::1],
-            types.int64[::1],
-            types.Array(types.boolean, 2, "C", readonly=readonly),
-            types.int64,
-        )
-        for readonly in (True, False)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    overloads="i32[3]:ro, i64[1], i64[1], b[1]:ro, i64[1], i64[1], b[2]:?, i64",
+    cache=True, parallel=True, nogil=True,
 )
 def _carrier_observed_kernel(
     member_ids: NDArray[np.int32],
@@ -718,7 +675,7 @@ def _carrier_observed_kernel(
                 identifier = member_ids[sample, track, bin_index]
                 for member in range(set_offsets[identifier], set_offsets[identifier + 1]):
                     row = set_rows[member]
-                    if row < n_rows:
+                    if 0 <= row < n_rows:
                         result[row, site] = True
     return result
 
@@ -751,6 +708,13 @@ def painting_to_payload(painting: Painting) -> dict[str, Any]:
     }
 
 
+def _painting_float(payload: Mapping[str, Any], name: str) -> float:
+    value = payload[name]
+    if type(value) not in (int, float):
+        raise InputError(f"painting.{name}: expected float, got {type(value).__name__}")
+    return float(value)
+
+
 def painting_from_payload(
     payload: Mapping[str, Any],
     *,
@@ -768,6 +732,24 @@ def painting_from_payload(
     missing = required - payload.keys()
     if missing or extra:
         raise InvariantError(f"painting fields: missing {sorted(missing)}, unknown {sorted(extra)}")
+    contig = payload["contig"]
+    if type(contig) is not str:
+        raise InputError(f"painting.contig: expected str, got {type(contig).__name__}")
+    raw_sample_ids = payload["sample_ids"]
+    if not isinstance(raw_sample_ids, (list, tuple)) or not all(type(item) is str for item in raw_sample_ids):
+        raise InputError("painting.sample_ids: expected sequence of str")
+    if not isinstance(payload["parameters"], Mapping):
+        raise InputError("painting.parameters: expected mapping")
+    for name in ("components", "label_continuity"):
+        if not isinstance(payload[name], (list, tuple)):
+            raise InputError(f"painting.{name}: expected sequence")
+    for name in ("rows", "packed_emissions", "genotype_laws"):
+        if name in payload and not isinstance(payload[name], (list, tuple)):
+            raise InputError(f"painting.{name}: expected sequence")
+    robustness_epsilon = _painting_float(payload, "robustness_epsilon")
+    allele_misread = _painting_float(payload, "allele_misread")
+    emission_divisor = _painting_float(payload, "emission_divisor")
+    path_divisor = _painting_float(payload, "path_divisor")
     count = len(payload["components"])
     if len(payload["label_continuity"]) != count:
         raise InvariantError("painting label-continuity count disagrees with components")
@@ -790,13 +772,13 @@ def painting_from_payload(
     from ..science.painting.parameters import PaintingParameters
 
     return Painting(
-        contig=payload["contig"],
-        sample_ids=tuple(payload["sample_ids"]),
+        contig=contig,
+        sample_ids=tuple(raw_sample_ids),
         parameters=from_payload(PaintingParameters, payload["parameters"]),
-        robustness_epsilon=float(payload["robustness_epsilon"]),
-        allele_misread=float(payload["allele_misread"]),
-        emission_divisor=float(payload["emission_divisor"]),
-        path_divisor=float(payload["path_divisor"]),
+        robustness_epsilon=robustness_epsilon,
+        allele_misread=allele_misread,
+        emission_divisor=emission_divisor,
+        path_divisor=path_divisor,
         label_continuity=tuple(from_payload(LabelContinuity, item) for item in payload["label_continuity"]),
         components=tuple(
             from_payload(ComponentPainting, item, derived={"panel": panel, "packed_emissions": cache, "genotype_laws": law})

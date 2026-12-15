@@ -159,9 +159,9 @@ def test_stretch_pattern_replaces_runs_of_one_homologue_from_the_cohort_allele_l
     a, b, marked = inject(h0, h1, rate, "stretch", 5, names)
     assert_array_equal(a[~marked], h0[~marked])
     assert_array_equal(b[~marked], h1[~marked])
-    # A share of about `rate` of each homologue lies in a stretch (2.4 million cells per homologue; runs of 200
-    # sites make the count far noisier than a binomial: 240 expected runs, relative SD about 9 %).
-    assert 1.5 * rate < marked.mean() < 2.5 * rate
+    # Stationary per-homologue hazard calibrated so diploid cell mask rate equals `rate` (2.4 million cells; runs of
+    # 200 sites give ~120 expected runs, relative SD ~9 %).
+    assert 0.75 * rate < marked.mean() < 1.25 * rate
     lengths = []
     for row in marked:
         boundaries = np.flatnonzero(np.diff(np.r_[False, row, False]))

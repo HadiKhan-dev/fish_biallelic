@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ..core.kernels import kernel
 from .roles import freeze_record_arrays, record_field
@@ -19,30 +19,6 @@ from .roles import freeze_record_arrays, record_field
 # A resident coded gather of at least this many sample-site cells runs as one parallel kernel; smaller
 # ones keep the per-sample loop, whose cost is below a parallel region's start-up.
 PARALLEL_GATHER_CELLS = 1 << 14
-
-
-def _array(dtype: Any, ndim: int, readonly: bool) -> Any:
-    return types.Array(dtype, ndim, "C", readonly=readonly, aligned=True)
-
-
-def _coded_overloads(table: Any, table_ndim: int, dense: Any, dense_ndim: int, out: Any, out_ndim: int) -> tuple:
-    """Argument types of a resident coded gather: every input read-only (the wrappers pass read-only views), the
-    output writable."""
-    return (
-        (
-            _array(types.uint8, 1, True),
-            _array(types.int64, 1, True),
-            _array(types.int64, 1, True),
-            _array(table, table_ndim, True),
-            _array(types.uint8, 2, True),
-            _array(types.uint16, 2, True),
-            _array(types.uint32, 2, True),
-            _array(dense, dense_ndim, True),
-            _array(types.int64, 1, True),
-            _array(types.int64, 1, True),
-            _array(out, out_ndim, False),
-        ),
-    )
 
 
 def readonly(array: np.ndarray, dtype: Any) -> np.ndarray:
@@ -54,10 +30,11 @@ def readonly(array: np.ndarray, dtype: Any) -> np.ndarray:
 
 
 @kernel(
-    overloads=_coded_overloads(types.float64, 2, types.float64, 3, types.float64, 3),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    overloads=(
+        "u8[1]:ro, i64[1]:ro, i64[1]:ro, f64[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, f64[3]:ro, i64[1]:ro, "
+        "i64[1]:ro, f64[3]"
+    ),
+    cache=True, parallel=True, nogil=True,
 )
 def _coded_rows(widths, rows, offsets, values, codes8, codes16, codes32, dense, samples, columns, out):
     """out[t, j] = the GL row of sample ``samples[t]`` at site ``columns[j]``: its dictionary row ``values[offsets[s] +
@@ -85,10 +62,11 @@ def _coded_rows(widths, rows, offsets, values, codes8, codes16, codes32, dense, 
 
 
 @kernel(
-    overloads=_coded_overloads(types.int32, 2, types.boolean, 2, types.boolean, 2),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    overloads=(
+        "u8[1]:ro, i64[1]:ro, i64[1]:ro, i32[2]:ro, u8[2]:ro, u16[2]:ro, u32[2]:ro, b[2]:ro, i64[1]:ro, i64[1]:ro, "
+        "b[2]"
+    ),
+    cache=True, parallel=True, nogil=True,
 )
 def _coded_flags(widths, rows, offsets, pairs, codes8, codes16, codes32, dense, samples, columns, out):
     """out[t, j] = sample ``samples[t]`` has a read at site ``columns[j]``: its dictionary pair (REF, ALT depth) by code
@@ -142,16 +120,16 @@ class CodedLikelihoods:
     All fields are ordinary numeric arrays, including during worker transport.
     """
 
-    sites: int = record_field("state", dtype="int")
-    widths: np.ndarray = record_field("state", axes=("N",), dtype="uint8")
-    rows: np.ndarray = record_field("state", axes=("N",), dtype="int64")
-    offsets: np.ndarray = record_field("state", axes=("N+1",), dtype="int64")
-    pairs: np.ndarray = record_field("obs", axes=("D", "2"), dtype="int32", units="reads")
-    values: np.ndarray = record_field("evidence", axes=("D", "3"), dtype="float64", units="probability")
-    codes8: np.ndarray = record_field("state", axes=("N8", "L"), dtype="uint8")
-    codes16: np.ndarray = record_field("state", axes=("N16", "L"), dtype="uint16")
-    codes32: np.ndarray = record_field("state", axes=("N32", "L"), dtype="uint32")
-    dense: np.ndarray = record_field("evidence", axes=("Ndense", "L", "3"), dtype="float64", units="probability")
+    sites: int = record_field("state")
+    widths: np.ndarray = record_field("state")
+    rows: np.ndarray = record_field("state")
+    offsets: np.ndarray = record_field("state")
+    pairs: np.ndarray = record_field("obs", units="reads")
+    values: np.ndarray = record_field("evidence", units="probability")
+    codes8: np.ndarray = record_field("state")
+    codes16: np.ndarray = record_field("state")
+    codes32: np.ndarray = record_field("state")
+    dense: np.ndarray = record_field("evidence", units="probability")
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -174,29 +152,67 @@ class CodedLikelihoods:
     def materialise(self, out: np.ndarray | None = None) -> np.ndarray:
         return gather_coded(self, slice(None), slice(None), out=out)
 
-    def slice_sites(self, start: int, stop: int) -> CodedLikelihoods:
+    def slice_sites(
+        self, start: int | None, stop: int | None, *, include_likelihoods: bool = True
+    ) -> CodedLikelihoods:
         """Return a self-contained CodedLikelihoods restricted to site interval [start, stop)."""
-        lo = max(0, int(start))
-        hi = min(self.sites, max(lo, int(stop)))
+        lo, hi, _ = slice(start, stop).indices(self.sites)
+        if hi < lo:
+            hi = lo
+        if include_likelihoods:
+            values = self.values
+            dense = np.ascontiguousarray(self.dense[:, lo:hi])
+        else:
+            values = np.empty((0, 3), dtype=np.float64)
+            dense = np.empty((0, 0, 3), dtype=np.float64)
         return CodedLikelihoods(
             sites=hi - lo,
             widths=self.widths,
             rows=self.rows,
             offsets=self.offsets,
             pairs=self.pairs,
-            values=self.values,
+            values=values,
             codes8=np.ascontiguousarray(self.codes8[:, lo:hi]),
             codes16=np.ascontiguousarray(self.codes16[:, lo:hi]),
             codes32=np.ascontiguousarray(self.codes32[:, lo:hi]),
-            dense=np.ascontiguousarray(self.dense[:, lo:hi]),
+            dense=dense,
         )
 
 
+def _axis_indices(indices: Any, length: int, axis_name: str) -> np.ndarray:
+    if isinstance(indices, slice):
+        return np.arange(*indices.indices(length), dtype=np.int64)
+    arr = np.asarray(indices)
+    if arr.dtype == np.bool_:
+        if arr.ndim != 1 or len(arr) != length:
+            raise IndexError(
+                f"boolean index did not match indexed array along {axis_name} axis; "
+                f"size is {length} but size of corresponding boolean axis is {arr.shape}"
+            )
+        return np.flatnonzero(arr)
+    if arr.size == 0:
+        return np.empty(0, dtype=np.int64)
+    if not np.issubdtype(arr.dtype, np.integer):
+        raise IndexError(f"arrays used as indices must be of integer or boolean type, got {arr.dtype}")
+    idx = np.asarray(arr, dtype=np.int64)
+    if idx.ndim == 0:
+        idx = idx.reshape(1)
+    elif idx.ndim != 1:
+        raise IndexError(f"{axis_name} index must be 1D, got shape {idx.shape}")
+    lo = int(idx.min())
+    hi = int(idx.max())
+    if lo < 0:
+        idx = np.where(idx < 0, idx + length, idx)
+        lo = int(idx.min())
+        hi = int(idx.max())
+    if lo < 0 or hi >= length:
+        bad = lo if lo < 0 else hi
+        raise IndexError(f"index {bad} is out of bounds for {axis_name} axis with size {length}")
+    return idx
+
+
 def _columns(columns: Any, length: int) -> np.ndarray:
-    if isinstance(columns, slice):
-        return np.arange(*columns.indices(length), dtype=np.int64)
-    columns = np.asarray(columns)
-    return np.flatnonzero(columns) if columns.dtype == np.bool_ else np.asarray(columns, dtype=np.int64)
+    return _axis_indices(columns, length, "site")
 
 
 def _read_rows(array: Any, samples: slice, columns: np.ndarray) -> np.ndarray:
@@ -218,9 +234,9 @@ def table_rows(table: np.ndarray | TableProjection, first: int, last: int, indic
     return table[first:last][indices] if isinstance(table, np.ndarray) else table.gather_rows(first, last, indices)
 
 
-def gather_coded(source: Any, samples: slice, columns: Any, *, out: np.ndarray | None = None) -> np.ndarray:
+def gather_coded(source: Any, samples: Any, columns: Any, *, out: np.ndarray | None = None) -> np.ndarray:
     """Used by resident sources and evidence-owned checkpoint windows alike."""
-    selected = range(*samples.indices(source.shape[0]))
+    selected = _axis_indices(samples, source.shape[0], "sample")
     columns = _columns(columns, source.shape[1])
     shape = (len(selected), len(columns), 3)
     result = np.empty(shape, dtype=np.float64) if out is None else out
@@ -230,12 +246,12 @@ def gather_coded(source: Any, samples: slice, columns: Any, *, out: np.ndarray |
         _coded_rows(
             *coded_arguments(source, "values"),
             readonly(source.dense, np.float64),
-            readonly(np.asarray(selected), np.int64),
+            readonly(selected, np.int64),
             readonly(columns, np.int64),
             result,
         )
         return result
-    for target, sample in enumerate(selected):
+    for target, sample in enumerate(selected.tolist()):
         width, row = int(source.widths[sample]), int(source.rows[sample])
         if width:
             codes = getattr(source, {1: "codes8", 2: "codes16", 4: "codes32"}[width])
@@ -282,9 +298,16 @@ class LikelihoodSlice:
     start: int
     stop: int
 
+    def _bounds(self) -> tuple[int, int]:
+        sites = self.source.shape[1]
+        lo = max(0, min(sites, self.start))
+        hi = max(lo, min(sites, self.stop))
+        return lo, hi
+
     @property
     def shape(self) -> tuple[int, int, int]:
-        return self.source.shape[0], self.stop - self.start, 3
+        lo, hi = self._bounds()
+        return self.source.shape[0], hi - lo, 3
 
     @property
     def dtype(self) -> np.dtype:
@@ -294,20 +317,37 @@ class LikelihoodSlice:
     def nbytes(self) -> int:
         return 0  # borrowed source; no interval payload has been materialised
 
-    def gather(self, samples: slice, columns: Any) -> np.ndarray:
-        columns = _columns(columns, self.stop - self.start)
-        return self.source.gather(samples, self.start + columns)
+    def gather(self, samples: Any, columns: Any) -> np.ndarray:
+        lo, hi = self._bounds()
+        columns = _columns(columns, hi - lo)
+        return self.source.gather(samples, lo + columns)
 
     def __reduce__(self):
-        if isinstance(self.source, CodedLikelihoods) and (self.start > 0 or self.stop < self.source.sites):
-            return (_restore_likelihood_slice, (self.source.slice_sites(self.start, self.stop),))
-        return (LikelihoodSlice, (self.source, self.start, self.stop))
+        source = self.source
+        lo, hi = self._bounds()
+        while isinstance(source, LikelihoodSlice):
+            base_lo, base_hi = source._bounds()
+            lo = min(base_hi, base_lo + lo)
+            hi = min(base_hi, base_lo + hi)
+            source = source.source
+        if isinstance(source, CodedLikelihoods) and (lo > 0 or hi < source.sites):
+            return (_restore_likelihood_slice, (source.slice_sites(lo, hi),))
+        return (LikelihoodSlice, (source, lo, hi))
 
 
-def slice_likelihoods(source: Any, start: int, stop: int) -> np.ndarray | LikelihoodSlice:
+def slice_likelihoods(source: Any, start: int | None, stop: int | None) -> np.ndarray | LikelihoodSlice:
     if isinstance(source, np.ndarray):
         return source[:, start:stop]
-    return LikelihoodSlice(source, start, stop)
+    if isinstance(source, LikelihoodSlice):
+        base_lo, base_hi = source._bounds()
+        lo, hi, _ = slice(start, stop).indices(base_hi - base_lo)
+        if hi < lo:
+            hi = lo
+        return LikelihoodSlice(source.source, base_lo + lo, base_lo + hi)
+    lo, hi, _ = slice(start, stop).indices(source.shape[1])
+    if hi < lo:
+        hi = lo
+    return LikelihoodSlice(source, lo, hi)
 
 
 # Operational projection allowance, independent of evidence storage admission.

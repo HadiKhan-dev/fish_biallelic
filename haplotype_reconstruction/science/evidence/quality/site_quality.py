@@ -23,13 +23,11 @@ clean core flags nothing. Genotypes are classified under a fixed read model
 
 from __future__ import annotations
 
-import ctypes
 import math
 from dataclasses import replace
 
 import numpy as np
-from numba import prange, typeof, types
-from numba.extending import get_cython_function_address
+from numba import prange
 from scipy import special
 from scipy.optimize import minimize
 
@@ -152,18 +150,7 @@ RULES = ("r1", "r2", "r3", "r4", "r5")
 QUALITY_RULES = RULES[:4]
 
 
-_F64_C1 = types.Array(types.float64, 1, "C", readonly=False)
-_F64_C2 = types.Array(types.float64, 2, "C", readonly=False)
-_I32_C1 = types.Array(types.int32, 1, "C", readonly=False)
-_I64_C1 = types.Array(types.int64, 1, "C", readonly=False)
-_BOOL_C1 = types.Array(types.boolean, 1, "C", readonly=False)
-
-
-@kernel(
-    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, types.int64, _F64_C1, _F64_C2, _F64_C1),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64[1], f64, f64, i64, f64[1], f64[2], f64[1]", cache=True, nogil=True)
 def _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum):
     """EM over one site's free genotype frequencies using caller-hoisted scratch buffers (zero per-site allocs)."""
     S = len(n)
@@ -224,27 +211,7 @@ def _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum):
     return (wrong, homn, heta, hetn)
 
 
-@kernel(
-    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, types.int64, _F64_C1, _F64_C2),),
-    cache=True,
-    nogil=True,
-)
-def _site_genotype_fit(a, n, eps, h, iters, f, ll):
-    """EM over one site's free genotype frequencies (no Hardy-Weinberg).
-
-    alt reads ~ Binomial(depth, p_g), p = (eps, h, 1 - eps). Returns the expected wrong-allele
-    reads and depth in homozygotes and the expected ALT reads and depth in heterozygotes from the
-    last E-step; f holds the updated frequencies.
-    """
-    maximum = np.empty(len(n), np.float64)
-    return _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum)
-
-
-@kernel(
-    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, _F64_C2, _F64_C1, _F64_C1),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64[1], f64, f64, f64[2], f64[1], f64[1]", cache=True, nogil=True)
 def _leakage_terms_into(n, f, eps, h, binomial, leak, slope):
     """Evaluate site leakage terms into caller-hoisted ``leak`` (pre-filled < 0 up to dmax) and ``slope`` buffers."""
     S = len(n)
@@ -292,34 +259,7 @@ def _leakage_terms_into(n, f, eps, h, binomial, leak, slope):
     return (lam, kap)
 
 
-@kernel(
-    overloads=((_F64_C1, _F64_C1, types.float64, types.float64, _F64_C2),),
-    cache=True,
-    nogil=True,
-)
-def _leakage_terms(n, f, eps, h, binomial=None):
-    """the expectation of a site's homozygote wrong-read statistic W under a clean site with error
-    rate e, E[W] = lam + kap e, exact to first order in e. W weights each cell's reads by the classification's
-    posteriors, w(a, d) = p0 a + p2 (d - a). A heterozygote's reads ~ Bin(d, h), so heterozygotes add
-    f1 sum_a Bin(a; d, h) w(a, d) whatever e; an error-free homozygote adds w(0, d) (hom-ref) or w(d, d) (hom-alt),
-    its own reads weighted by the posterior of the other homozygote (not small at depth 1-2); each error read
-    (probability d e to first order) moves a homozygote from w(0, d) to w(1, d) (hom-ref) or from w(d, d) to
-    w(d - 1, d) (hom-alt). So lam = sum over cells of f1 H(d) + f0 w(0, d) + f2 w(d, d) and
-    kap = sum over cells of d (f0 (w(1, d) - w(0, d)) + f2 (w(d - 1, d) - w(d, d))). Same read model as the
-    classification (eps, h) and the site's fitted frequencies f; cells cached by depth."""
-    S = len(n)
-    dmax = 0
-    for s in range(S):
-        if n[s] > dmax:
-            dmax = int(n[s])
-    leak = np.full(dmax + 1, -1.0)
-    slope = np.zeros(dmax + 1)
-    if binomial is None:
-        return _leakage_terms_into(n, f, eps, h, np.empty((0, 0), np.float64), leak, slope)
-    return _leakage_terms_into(n, f, eps, h, binomial, leak, slope)
-
-
-@kernel(overloads=((types.float64,),), cache=True, nogil=True)
+@kernel(overloads="f64", cache=True, nogil=True)
 def _depth_binomial(h):
     """Read-model terms shared by every site's leakage calculation. Deeper cells use direct evaluation of the read-model terms."""
     width = 129
@@ -332,33 +272,31 @@ def _depth_binomial(h):
     return out
 
 
+@kernel(overloads="f64, f64, i64", cache=True, nogil=True)
+def _build_ll_tables(eps, h, cap):
+    """Precompute normalised per-cell genotype likelihoods and max log-likelihood for 0 <= ref, alt <= cap."""
+    le, l1e = (math.log(eps), math.log(1.0 - eps))
+    lh, l1h = (math.log(h), math.log(1.0 - h))
+    ll0 = np.empty((cap + 1, cap + 1), np.float64)
+    ll1 = np.empty((cap + 1, cap + 1), np.float64)
+    ll2 = np.empty((cap + 1, cap + 1), np.float64)
+    mx = np.empty((cap + 1, cap + 1), np.float64)
+    for r in range(cap + 1):
+        for a in range(cap + 1):
+            v0 = a * le + r * l1e
+            v1 = a * lh + r * l1h
+            v2 = a * l1e + r * le
+            m = max(v0, v1, v2)
+            mx[r, a] = m
+            ll0[r, a] = math.exp(v0 - m)
+            ll1[r, a] = math.exp(v1 - m)
+            ll2[r, a] = math.exp(v2 - m)
+    return (ll0, ll1, ll2, mx)
+
+
 @kernel(
-    overloads=tuple(
-        (
-            types.Array(types.int32, 3, "C", readonly=readonly),
-            _I64_C1,
-            types.float64,
-            types.float64,
-            types.int64,
-            types.int64,
-            types.int64,
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _F64_C1,
-            _F64_C1,
-            _I32_C1,
-            _F64_C1,
-            _F64_C1,
-            _F64_C2,
-            types.boolean,
-            types.boolean,
-            _F64_C1,
-        )
-        for readonly in (True, False)
-    ),
-    cache=True,
-    nogil=True,
+    overloads="i32[3]:?, i64[1], f64, f64, i64*3, f64[2], f64[1]*4, i32[1], f64[1], f64[1], f64[2], b, b, f64[1]",
+    cache=True, nogil=True,
 )
 def _genotype_counts_into(
     counts,
@@ -382,64 +320,276 @@ def _genotype_counts_into(
     total_depth,
 ):
     S = len(samples)
+    if start >= stop or S == 0:
+        return
     alt_index = 0 if alleles_reversed else 1
+    ref_index = 1 - alt_index
     write_depth = len(total_depth) == len(covered)
-    a = np.empty(S, np.float64)
-    n = np.empty(S, np.float64)
-    f = np.empty(3, np.float64)
-    ll = np.empty((S, 3), np.float64)
-    maximum = np.empty(S, np.float64)
-    buf_cap = 256
-    leak_buf = np.empty(buf_cap, np.float64)
-    slope_buf = np.empty(buf_cap, np.float64)
-    for i in range(start, stop):
-        c = 0
-        dmax = 0
-        dsum = 0.0
-        for j in range(S):
-            sample = samples[j]
-            ref_v = counts[sample, i, 0]
-            alt_v = counts[sample, i, 1]
-            a[j] = ref_v if alt_index == 0 else alt_v
-            d_i = np.int32(ref_v + alt_v)
-            n[j] = d_i
-            if d_i > 0:
+    le, l1e = (math.log(eps), math.log(1.0 - eps))
+    lh, l1h = (math.log(h), math.log(1.0 - h))
+    cap = np.int64(64)
+    t_ll0, t_ll1, t_ll2, t_mx = _build_ll_tables(eps, h, cap)
+    b_len = len(binomial)
+
+    gmax = 16
+    gsize = gmax + 1
+    grid_cnt = np.zeros((gsize, gsize), np.int32)
+    used_r = np.empty(gsize * gsize, np.int32)
+    used_a = np.empty(gsize * gsize, np.int32)
+
+    u_a = np.empty(S, np.float64)
+    u_n = np.empty(S, np.float64)
+    u_w = np.empty(S, np.float64)
+    u_l0 = np.empty(S, np.float64)
+    u_l1 = np.empty(S, np.float64)
+    u_l2 = np.empty(S, np.float64)
+    u_mx = np.empty(S, np.float64)
+
+    d_cap = 256
+    depth_cnt = np.zeros(d_cap + 1, np.int32)
+    used_d = np.empty(S, np.int64)
+    over_d = np.empty(S, np.int64)
+    over_cnt = np.empty(S, np.int32)
+
+    tile = 256
+    tile_r = np.empty((tile, S), np.int32)
+    tile_a = np.empty((tile, S), np.int32)
+
+    for t0 in range(start, stop, tile):
+        t1 = stop if t0 + tile > stop else t0 + tile
+        tw = t1 - t0
+        for k in range(S):
+            sample = samples[k]
+            for j in range(tw):
+                tile_r[j, k] = counts[sample, t0 + j, ref_index]
+                tile_a[j, k] = counts[sample, t0 + j, alt_index]
+        for j in range(tw):
+            i = t0 + j
+            c = 0
+            dsum = 0.0
+            n_grid = 0
+            n_uniq = 0
+            n_d = 0
+            n_over = 0
+            for k in range(S):
+                r_v = tile_r[j, k]
+                a_v = tile_a[j, k]
+                d_v = np.int64(r_v) + np.int64(a_v)
+                if d_v <= 0:
+                    continue
                 c += 1
-                dsum += d_i
-                if d_i > dmax:
-                    dmax = int(d_i)
-        if write_depth:
-            total_depth[i] = dsum
-        covered[i] = c
-        if c == 0:
-            frequencies[i, 0] = 1.0
-            continue
-        w, hn, ha, hh = _site_genotype_fit_into(a, n, eps, h, iters, f, ll, maximum)
-        frequencies[i, 0] = f[0]
-        frequencies[i, 1] = f[1]
-        frequencies[i, 2] = f[2]
-        if compute_leakage:
-            wrong[i] = w
-            homn[i] = hn
-            heta[i] = ha
-            hetn[i] = hh
-            if dmax + 1 > buf_cap:
-                buf_cap = max(dmax + 1, buf_cap * 2)
-                leak_buf = np.empty(buf_cap, np.float64)
-                slope_buf = np.empty(buf_cap, np.float64)
-            for d in range(dmax + 1):
-                leak_buf[d] = -1.0
-            leak[i], slope[i] = _leakage_terms_into(n, f, eps, h, binomial, leak_buf, slope_buf)
+                dsum += float(d_v)
+                if compute_leakage:
+                    if d_v <= d_cap:
+                        if depth_cnt[d_v] == 0:
+                            used_d[n_d] = d_v
+                            n_d += 1
+                        depth_cnt[d_v] += 1
+                    else:
+                        found = False
+                        for o in range(n_over):
+                            if over_d[o] == d_v:
+                                over_cnt[o] += 1
+                                found = True
+                                break
+                        if not found:
+                            over_d[n_over] = d_v
+                            over_cnt[n_over] = 1
+                            n_over += 1
+                if r_v >= 0 and a_v >= 0 and r_v <= gmax and a_v <= gmax:
+                    if grid_cnt[r_v, a_v] == 0:
+                        used_r[n_grid] = r_v
+                        used_a[n_grid] = a_v
+                        n_grid += 1
+                    grid_cnt[r_v, a_v] += 1
+                else:
+                    u_a[n_uniq] = float(a_v)
+                    u_n[n_uniq] = float(d_v)
+                    u_w[n_uniq] = 1.0
+                    if r_v >= 0 and a_v >= 0 and r_v <= cap and a_v <= cap:
+                        u_mx[n_uniq] = t_mx[r_v, a_v]
+                        u_l0[n_uniq] = t_ll0[r_v, a_v]
+                        u_l1[n_uniq] = t_ll1[r_v, a_v]
+                        u_l2[n_uniq] = t_ll2[r_v, a_v]
+                    else:
+                        fa = float(a_v)
+                        fr = float(r_v)
+                        v0 = fa * le + fr * l1e
+                        v1 = fa * lh + fr * l1h
+                        v2 = fa * l1e + fr * le
+                        m = max(v0, v1, v2)
+                        u_mx[n_uniq] = m
+                        u_l0[n_uniq] = math.exp(v0 - m)
+                        u_l1[n_uniq] = math.exp(v1 - m)
+                        u_l2[n_uniq] = math.exp(v2 - m)
+                    n_uniq += 1
+            if write_depth:
+                total_depth[i] = dsum
+            covered[i] = c
+            if c == 0:
+                frequencies[i, 0] = 1.0
+                continue
+            for g in range(n_grid):
+                r_v = used_r[g]
+                a_v = used_a[g]
+                cnt_g = grid_cnt[r_v, a_v]
+                grid_cnt[r_v, a_v] = 0
+                u_a[n_uniq] = float(a_v)
+                u_n[n_uniq] = float(r_v + a_v)
+                u_w[n_uniq] = float(cnt_g)
+                u_mx[n_uniq] = t_mx[r_v, a_v]
+                u_l0[n_uniq] = t_ll0[r_v, a_v]
+                u_l1[n_uniq] = t_ll1[r_v, a_v]
+                u_l2[n_uniq] = t_ll2[r_v, a_v]
+                n_uniq += 1
+            f0 = f1 = f2 = 1.0 / 3.0
+            old = SITE_EM_INITIAL_LOG_LIKELIHOOD
+            w_acc = 0.0
+            hn_acc = 0.0
+            ha_acc = 0.0
+            hh_acc = 0.0
+            for it in range(iters):
+                value = 0.0
+                c0 = c1 = c2 = 0.0
+                w_acc = 0.0
+                hn_acc = 0.0
+                ha_acc = 0.0
+                hh_acc = 0.0
+                for u in range(n_uniq):
+                    wt = u_w[u]
+                    p0 = f0 * u_l0[u]
+                    p1 = f1 * u_l1[u]
+                    p2 = f2 * u_l2[u]
+                    t = p0 + p1 + p2
+                    value += wt * (u_mx[u] + math.log(t))
+                    inv_t = wt / t
+                    p0 *= inv_t
+                    p1 *= inv_t
+                    p2 *= inv_t
+                    c0 += p0
+                    c1 += p1
+                    c2 += p2
+                    a_s = u_a[u]
+                    n_s = u_n[u]
+                    w_acc += p0 * a_s + p2 * (n_s - a_s)
+                    hn_acc += (p0 + p2) * n_s
+                    ha_acc += p1 * a_s
+                    hh_acc += p1 * n_s
+                inv_tot = 1.0 / (c0 + c1 + c2)
+                f0 = max(c0 * inv_tot, SITE_EM_FREQUENCY_FLOOR)
+                f1 = max(c1 * inv_tot, SITE_EM_FREQUENCY_FLOOR)
+                f2 = max(c2 * inv_tot, SITE_EM_FREQUENCY_FLOOR)
+                inv_z = 1.0 / (f0 + f1 + f2)
+                f0 *= inv_z
+                f1 *= inv_z
+                f2 *= inv_z
+                if it > 3 and value - old < SITE_EM_LOG_GAIN_TOLERANCE:
+                    break
+                old = value
+            frequencies[i, 0] = f0
+            frequencies[i, 1] = f1
+            frequencies[i, 2] = f2
+            if compute_leakage:
+                wrong[i] = w_acc
+                homn[i] = hn_acc
+                heta[i] = ha_acc
+                hetn[i] = hh_acc
+                lam = 0.0
+                kap = 0.0
+                lf0, lf1, lf2 = (math.log(f0), math.log(f1), math.log(f2))
+                for u in range(n_d):
+                    d = used_d[u]
+                    dc = float(depth_cnt[d])
+                    depth_cnt[d] = 0
+                    het = 0.0
+                    w0 = w1 = wd1 = wd = 0.0
+                    if d <= cap:
+                        for a_idx in range(d + 1):
+                            r_idx = d - a_idx
+                            e0 = f0 * t_ll0[r_idx, a_idx]
+                            e1 = f1 * t_ll1[r_idx, a_idx]
+                            e2 = f2 * t_ll2[r_idx, a_idx]
+                            w = (e0 * a_idx + e2 * r_idx) / (e0 + e1 + e2)
+                            het += binomial[d, a_idx] * w
+                            if a_idx == 0:
+                                w0 = w
+                            if a_idx == 1:
+                                w1 = w
+                            if a_idx == d - 1:
+                                wd1 = w
+                            if a_idx == d:
+                                wd = w
+                    else:
+                        lgd = math.lgamma(d + 1.0)
+                        for a_idx in range(d + 1):
+                            l0 = lf0 + a_idx * le + (d - a_idx) * l1e
+                            l1 = lf1 + a_idx * lh + (d - a_idx) * l1h
+                            l2 = lf2 + a_idx * l1e + (d - a_idx) * le
+                            m = max(l0, l1, l2)
+                            e0 = math.exp(l0 - m)
+                            e1 = math.exp(l1 - m)
+                            e2 = math.exp(l2 - m)
+                            w = (e0 * a_idx + e2 * (d - a_idx)) / (e0 + e1 + e2)
+                            prob = (
+                                binomial[d, a_idx]
+                                if d < b_len
+                                else math.exp(
+                                    lgd
+                                    - math.lgamma(a_idx + 1.0)
+                                    - math.lgamma(d - a_idx + 1.0)
+                                    + a_idx * lh
+                                    + (d - a_idx) * l1h
+                                )
+                            )
+                            het += prob * w
+                            if a_idx == 0:
+                                w0 = w
+                            if a_idx == 1:
+                                w1 = w
+                            if a_idx == d - 1:
+                                wd1 = w
+                            if a_idx == d:
+                                wd = w
+                    lam += dc * (f1 * het + f0 * w0 + f2 * wd)
+                    kap += dc * d * (f0 * (w1 - w0) + f2 * (wd1 - wd))
+                for o in range(n_over):
+                    d = over_d[o]
+                    dc = float(over_cnt[o])
+                    het = 0.0
+                    w0 = w1 = wd1 = wd = 0.0
+                    lgd = math.lgamma(d + 1.0)
+                    for a_idx in range(d + 1):
+                        l0 = lf0 + a_idx * le + (d - a_idx) * l1e
+                        l1 = lf1 + a_idx * lh + (d - a_idx) * l1h
+                        l2 = lf2 + a_idx * l1e + (d - a_idx) * le
+                        m = max(l0, l1, l2)
+                        e0 = math.exp(l0 - m)
+                        e1 = math.exp(l1 - m)
+                        e2 = math.exp(l2 - m)
+                        w = (e0 * a_idx + e2 * (d - a_idx)) / (e0 + e1 + e2)
+                        prob = math.exp(
+                            lgd
+                            - math.lgamma(a_idx + 1.0)
+                            - math.lgamma(d - a_idx + 1.0)
+                            + a_idx * lh
+                            + (d - a_idx) * l1h
+                        )
+                        het += prob * w
+                        if a_idx == 0:
+                            w0 = w
+                        if a_idx == 1:
+                            w1 = w
+                        if a_idx == d - 1:
+                            wd1 = w
+                        if a_idx == d:
+                            wd = w
+                    lam += dc * (f1 * het + f0 * w0 + f2 * wd)
+                    kap += dc * d * (f0 * (w1 - w0) + f2 * (wd1 - wd))
+                leak[i] = lam
+                slope[i] = kap
 
 
-@kernel(
-    overloads=tuple(
-        (types.Array(types.int32, 3, "C", readonly=readonly), _BOOL_C1) for readonly in (True, False)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="i32[3]:?, b[1]", cache=True, parallel=True, nogil=True)
 def _reference_depth_sum(counts, reference):
     """Per-sample depth sums over reference sites directly from int32[S, L, 2] counts (zero tile allocs)."""
     n_samples, n_sites = counts.shape[:2]
@@ -453,21 +603,7 @@ def _reference_depth_sum(counts, reference):
     return out
 
 
-@kernel(
-    overloads=tuple(
-        (
-            types.Array(types.int32, 3, "C", readonly=readonly),
-            _F64_C1,
-            _F64_C1,
-            types.float64,
-            types.float64,
-        )
-        for readonly in (True, False)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="i32[3]:?, f64[1], f64[1], f64, f64", cache=True, parallel=True, nogil=True)
 def _site_dispersion_index(counts, total_depth, mean_depth, mean_sum, floor):
     """Per-site depth heterogeneity index X[i] directly from int32[S, L, 2] counts in L1-tiled site blocks."""
     n_samples, n_sites = counts.shape[:2]
@@ -494,42 +630,42 @@ def _site_dispersion_index(counts, total_depth, mean_depth, mean_sum, floor):
     return out
 
 
-@kernel(
-    overloads=tuple(
-        (types.Array(types.int32, 3, "C", readonly=readonly), _I64_C1) for readonly in (True, False)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="i32[3]:?, i64[1]", cache=True, parallel=True, nogil=True)
 def _passing_depths(counts, keep_indices):
-    """Build C-contiguous int64[S, len(keep_indices)] depths directly on passing sites (no full-contig temp)."""
+    """Build C-contiguous int32[S, len(keep_indices)] depths directly on passing sites (plus int32 overflow mask)."""
     n_samples = counts.shape[0]
     m = len(keep_indices)
-    out = np.empty((n_samples, m), dtype=np.int64)
+    out = np.empty((n_samples, m), dtype=np.int32)
+    overflow = np.zeros(n_samples, dtype=np.uint8)
     for s in prange(n_samples):
+        ov = np.uint8(0)
         for j in range(m):
             i = keep_indices[j]
-            out[s, j] = np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1])
-    return out
+            d = np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1])
+            if d > 2147483647 or d < 0:
+                ov = np.uint8(1)
+            else:
+                out[s, j] = np.int32(d)
+        overflow[s] = ov
+    return out, overflow
 
 
-@kernel(
-    overloads=tuple(
-        (types.Array(types.int32, 3, "C", readonly=readonly),) for readonly in (True, False)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="i32[3]:?", cache=True, parallel=True, nogil=True)
 def _all_depths(counts):
-    """Build C-contiguous int64[S, L] depths directly from int32[S, L, 2] counts in parallel."""
+    """Build C-contiguous int32[S, L] depths directly from int32[S, L, 2] counts in parallel (plus overflow mask)."""
     n_samples, n_sites = counts.shape[:2]
-    out = np.empty((n_samples, n_sites), dtype=np.int64)
+    out = np.empty((n_samples, n_sites), dtype=np.int32)
+    overflow = np.zeros(n_samples, dtype=np.uint8)
     for s in prange(n_samples):
+        ov = np.uint8(0)
         for i in range(n_sites):
-            out[s, i] = np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1])
-    return out
+            d = np.int64(counts[s, i, 0]) + np.int64(counts[s, i, 1])
+            if d > 2147483647 or d < 0:
+                ov = np.uint8(1)
+            else:
+                out[s, i] = np.int32(d)
+        overflow[s] = ov
+    return out, overflow
 
 
 def _genotype_expectations_counts(
@@ -607,6 +743,27 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         hi = lo + nb * width
     else:
         nb = int(np.clip((hi - lo) / max(width, HISTOGRAM_WIDTH_FLOOR), HISTOGRAM_MINIMUM_BINS, HISTOGRAM_MAXIMUM_BINS))
+        if hi <= lo or hi - lo <= nb * np.spacing(max(abs(lo), abs(hi), 1.0)):
+            mode = float(0.5 * (lo + hi))
+            centres = np.array([mode], dtype=float)
+            counts = np.array([len(x)], dtype=int)
+            kernel = np.ones(smooth) / smooth
+            return dict(
+                mode=mode,
+                sd_left=0.0,
+                sd_right=0.0,
+                peak_density=1.0,
+                tied_mode=False,
+                core_weight=0.0,
+                bins=1,
+                centres=centres,
+                smooth=counts.astype(float),
+                counts=counts,
+                kernel=kernel,
+                values=x,
+                n=len(x),
+                width=1.0,
+            )
     counts, edges = np.histogram(x, bins=nb, range=(lo, hi))
     centres = 0.5 * (edges[1:] + edges[:-1])
     kernel = np.ones(smooth) / smooth
@@ -622,7 +779,7 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         while 0 <= i + direction < len(smoothed) and smoothed[i] > top / 2:
             i += direction
         j = i - direction
-        if not 0 <= j < len(smoothed) or smoothed[j] == smoothed[i]:
+        if not 0 <= j < len(smoothed) or smoothed[i] > top / 2 or smoothed[j] == smoothed[i]:
             return centres[i]
         return centres[j] + (top / 2 - smoothed[j]) * (centres[i] - centres[j]) / (smoothed[i] - smoothed[j])
 
@@ -722,34 +879,13 @@ def _posterior_clean(log_clean, log_artefact):
     return 1 / (1 + np.exp(np.clip(log_artefact - log_clean, -POSTERIOR_LOG_ODDS_BOUND, POSTERIOR_LOG_ODDS_BOUND)))
 
 
-_GAMMALN = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double, ctypes.c_int)(
-    get_cython_function_address("scipy.special.cython_special", "gammaln")
-)
-
-
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.float64,
-            typeof(_GAMMALN),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _negative_binomial_values(W, lam, kap, lw, rate, shape, gamma_shape, function):
+@kernel(overloads="f64[1]*4, f64*3", cache=True, parallel=True, nogil=True)
+def _negative_binomial_values(W, lam, kap, lw, rate, shape, gamma_shape):
     result = np.empty(len(W))
     for i in prange(len(W)):
         mu = lam[i] + kap[i] * rate
         result[i] = (
-            function(W[i] + shape, 1)
+            math.lgamma(W[i] + shape)
             - gamma_shape
             - lw[i]
             + shape * math.log(shape / (shape + mu))
@@ -758,7 +894,7 @@ def _negative_binomial_values(W, lam, kap, lw, rate, shape, gamma_shape, functio
     return result
 
 
-@kernel(overloads=((types.float64,),), cache=True, nogil=True)
+@kernel(overloads="f64", cache=True, nogil=True)
 def _digamma(x):
     out = 0.0
     while x < _POLYGAMMA_SHIFT:
@@ -782,7 +918,7 @@ def _digamma(x):
     )
 
 
-@kernel(overloads=((types.float64,),), cache=True, nogil=True)
+@kernel(overloads="f64", cache=True, nogil=True)
 def _trigamma(x):
     out = 0.0
     while x < _POLYGAMMA_SHIFT:
@@ -798,21 +934,7 @@ def _trigamma(x):
     )
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]*4, f64, f64", cache=True, parallel=True, nogil=True)
 def _negative_binomial_terms(W, lam, kap, w, rate, k):
     """Weighted sums over fixed site chunks of log NegBin(W | mean lam + kap rate, shape k) (without log W!) and its
     first and second derivatives in (log rate, log k): rows of (value, gx, gy, hxx, hyy, hxy). The mean's derivative
@@ -966,7 +1088,7 @@ def _error_mixture(W, lam, kap):
     m_steps = {}
 
     def artefact(rate, shape):
-        return _negative_binomial_values(W, lam, kap, lw, rate, shape, special.gammaln(shape), _GAMMALN)
+        return _negative_binomial_values(W, lam, kap, lw, rate, shape, special.gammaln(shape))
 
     for _iteration in range(_MIXTURE_ITERATIONS):
         wc = _posterior_clean(np.log(pi) + _log_poisson_pmf(W, lam + kap * e0, lw), np.log1p(-pi) + artefact(e1, k))
@@ -1010,7 +1132,7 @@ def _error_mixture(W, lam, kap):
     )
 
 
-@kernel(overloads=((types.float64,),), cache=True, nogil=True)
+@kernel(overloads="f64", cache=True, nogil=True)
 def _balance_log1pmx_over_square(r):
     """(log(1 + r) - r) / r^2; near zero its Horner series through r^8."""
     if abs(r) < BALANCE_SERIES_RADIUS:
@@ -1020,16 +1142,7 @@ def _balance_log1pmx_over_square(r):
     return (math.log1p(r) - r) / (r * r)
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64, f64", cache=True, nogil=True)
 def _balance_gamma_ratio_remainder(t, y):
     """J(t, y) = log Gamma(1/t + y) - log Gamma(1/t) + y log t and dJ/dt; J(0, y) = 0 with the exact limiting
     derivative y (y - 1) / 2 (the binomial boundary)."""
@@ -1055,18 +1168,7 @@ def _balance_gamma_ratio_remainder(t, y):
     return (value, derivative)
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64*4", cache=True, nogil=True)
 def _balance_beta_kernel(a, h, m, t):
     """A component's log likelihood of (A, H) = (a, h) relative to Binomial(h, 1/2), and its derivatives in m and t."""
     b = h - a
@@ -1080,22 +1182,7 @@ def _balance_beta_kernel(a, h, m, t):
     return (value, dm, dt)
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64[1], f64*5", cache=True, parallel=True, nogil=True)
 def _balance_mixture_terms(a, h, pi, m0, t0, m1, t1):
     """Per site: the mixture log likelihood (relative to Binomial(h, 1/2)) and its derivatives in the five
     coordinates (logit pi, logit m0, log1p(t0 / scale), logit m1, log1p(t1 / scale))."""
@@ -1121,22 +1208,7 @@ def _balance_mixture_terms(a, h, pi, m0, t0, m1, t1):
     return out
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64[1], f64*5", cache=True, parallel=True, nogil=True)
 def _balance_posterior(a, h, pi, m0, t0, m1, t1):
     """Per site: the posterior probability of the first component."""
     out = np.empty(len(a))
@@ -1381,21 +1453,10 @@ def _tile_sites(n_samples):
     return max(1, min(_MAXIMUM_TILE_SITES, _SITE_TILE_CELLS // max(1, n_samples)))
 
 
-def _count_tile(counts, start, stop, selected=None, *, alleles_reversed: bool = False):
-    counts = counts[:, start:stop, :]
-    if selected is not None:
-        counts = counts[selected]
-    alt_index = 0 if alleles_reversed else 1
-    alt = np.ascontiguousarray(counts[:, :, alt_index].T, dtype=np.int32)
-    dep = np.ascontiguousarray((counts[:, :, 0] + counts[:, :, 1]).T)
-    return (alt, dep)
-
-
 def _quality_flags(
-    n_sites, n_samples, read_tile, config, *, team, map_work=map, counts=None, reverse=False, alleles_reversed=False
+    n_sites, n_samples, config, *, team, map_work=map, counts=None, reverse=False, alleles_reversed=False
 ):
     """Evaluate site-filter rules with O(sites) summaries and direct int32 count scans."""
-    del read_tile
     L, S = (n_sites, n_samples)
     counts_c = np.ascontiguousarray(counts, dtype=np.int32)
     D = np.empty(L, dtype=np.float64)
@@ -1528,10 +1589,14 @@ def _sharing(counts, positions, passing, contig) -> ReadSharing:
     positions = np.asarray(positions, dtype=np.int64)
     if passing is not None and not passing.all():
         keep_indices = np.require(np.flatnonzero(passing), dtype=np.int64, requirements=("C", "W"))
-        depth = _passing_depths(counts_c, keep_indices)
+        depth, overflow = _passing_depths(counts_c, keep_indices)
+        if overflow.any():
+            depth = np.ascontiguousarray(counts_c[:, keep_indices, :].sum(axis=2, dtype=np.int64))
         positions = positions[keep_indices]
     else:
-        depth = _all_depths(counts_c)
+        depth, overflow = _all_depths(counts_c)
+        if overflow.any():
+            depth = np.ascontiguousarray(counts_c.sum(axis=2, dtype=np.int64))
     return apply_tail(read_sharing(depth, positions, contig), depth, positions)
 
 
@@ -1576,7 +1641,6 @@ def filter_sites(
     flags, parameters = _quality_flags(
         n_sites,
         counts.shape[0],
-        lambda start, stop: _count_tile(counts, start, stop, alleles_reversed=search_alleles_reversed),
         config,
         team=team,
         map_work=map_work,

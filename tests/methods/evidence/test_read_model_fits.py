@@ -111,7 +111,7 @@ def test_calibration_retains_the_fixed_model_for_disabled_or_empty_folds():
     # Multi-window contig where held-out sites carry zero admitted observations also invokes the empty-fold fallback.
     wide_positions = np.arange(1, 61, dtype=np.int64)
     wide_counts = np.zeros((3, len(wide_positions), 2), dtype=np.int32)
-    train_sites = (wide_positions // config.fold_window_bp) % 4 < 2
+    train_sites, _ = calibration._fold_assignment(wide_positions, config)
     wide_counts[:, train_sites, :] = 2
     model, result = calibration.calibrate(wide_counts, wide_positions, config)
     assert model is None and not result.applied
@@ -271,11 +271,16 @@ def test_boundary_polish_and_indefinite_hessian_remain_equivariant():
     _, dec_raw_swap = calibration.calibrate(swapped, positions, config, search_alleles_reversed=False)
     _, dec_canon_swap = calibration.calibrate(swapped, positions, config, search_alleles_reversed=True)
 
-    # Confirm the synthetic fixture reproduces a raw-coding polish/curvature boundary asymmetry.
+    # 4.45 symmetric (u_het, u_skew) mixture parameterization + M-B07 profile-Hessian gate:
+    # boundary samples lacking hom-ALT or hom-REF now polish cleanly and stay identifiable in
+    # either raw coding (eliminating the 4.44 p2-referenced box asymmetry).
     raw_orig_pooled = dec_orig.candidates[fit.SAMPLE_BINOMIAL].details
     raw_swap_pooled = dec_raw_swap.candidates[fit.SAMPLE_BINOMIAL].details
-    assert raw_orig_pooled.polish_failures != raw_swap_pooled.polish_failures
-    assert min(raw_orig_pooled.identifiable_sample_effects) < counts.shape[0]
+    assert raw_orig_pooled.polish_failures == raw_swap_pooled.polish_failures == 0
+    assert raw_orig_pooled.identifiable_sample_effects == (counts.shape[0], counts.shape[0])
+    assert raw_swap_pooled.identifiable_sample_effects == (counts.shape[0], counts.shape[0])
+    assert_allclose(raw_swap_pooled.hyper_mean, raw_orig_pooled.hyper_mean * [1.0, -1.0], rtol=_EQ_RTOL, atol=1e-6)
+    assert_allclose(raw_swap_pooled.hyper_variance, raw_orig_pooled.hyper_variance, rtol=_EQ_RTOL, atol=1e-6)
 
     assert dec_orig.selected == dec_canon_swap.selected
     for name in dec_orig.candidates:

@@ -23,16 +23,12 @@ import functools
 import math
 
 import numpy as np
-from numba import types
 from numpy.typing import NDArray
 
 from ...contracts.selection import PathFit
 from ...core.kernels import kernel
 from ..shared.misfit import row_code, set_code
 from .parameters import DESCRIPTION_MEMO_ENTRIES, DESCRIPTION_TIE, MATCHING_SLACK
-
-# Exact Numba argument types observed at the immutable public boundaries.
-_F64_C2 = types.Array(types.float64, 2, "C", readonly=False)
 
 __all__ = [
     "ContextFounders",
@@ -185,22 +181,46 @@ class ContextFounders:
             )
         return known[0].copy(), known[1], known[2]
 
-    def matched(self, panel: NDArray[np.int64]) -> list[tuple[int, int]]:
-        """(founder, row) pairs of one shortest description of the panel, chosen in canonical order (founders by
-        content and called mask, rows by content) and mapped back, so that equal-cost choices do not depend on the
-        order of the founders or of the rows."""
+    def _cost_matrix(self, distance, row_codes, n_called=None) -> NDArray[np.float64]:
+        f_count = len(self.founders)
+        k = distance.shape[1]
+        n_called = self.n_called if n_called is None else n_called
+        row_codes = np.asarray(row_codes, dtype=np.float64)
+        cost = np.empty((f_count, k), dtype=np.float64)
+        for f in range(f_count):
+            cost[f] = _edit_codes(int(n_called[f]))[np.asarray(distance[f], dtype=np.int64)]
+        cost += (self.ceiling - row_codes)[None, :]  # a claim replaces the row's own code by the founder's edit code
+        return cost
+
+    def optimal_claimers(self, panel: NDArray[np.int64]) -> tuple[NDArray[np.bool_], tuple[tuple[int, ...], ...]]:
+        """``(always_claimed bool[K], claimers tuple[tuple[int, ...], ...])`` across all equal-cost shortest-description
+        matchings of ``panel`` (A37-12).
+
+        Invariant to 0/1 REF/ALT swap, chromosome mirror, founder order, and panel row order: ``always_claimed[r]`` is
+        True iff every optimal size-``m`` matching claims row ``r``; ``claimers[r]`` holds every founder ``f`` claiming
+        ``r`` in at least one optimal size-``m`` matching."""
         panel = np.asarray(panel, dtype=np.int64)
-        k, length = panel.shape
-        if not len(self.founders):
-            return []
-        founder_order = sorted(
-            range(len(self.founders)), key=lambda f: (self.founders[f].tobytes(), self.called[f].tobytes())
+        k, _length = panel.shape
+        if not len(self.founders) or k == 0:
+            return np.zeros(k, dtype=np.bool_), tuple(() for _ in range(k))
+        distance = self._columns(panel)
+        codes = row_code(panel, self.site_frequency)
+        cost = self._cost_matrix(distance, codes)
+        sizes = matching_costs(cost)
+        free, _ = _shortest_description(
+            [code for code, _ in sizes], k, self.ceiling, float(math.fsum(codes.tolist()))
         )
-        row_order = sorted(range(k), key=lambda r: panel[r].tobytes())
-        distance = self._columns(panel)[np.ix_(founder_order, row_order)]
-        codes = row_code(panel, self.site_frequency)[row_order]
-        assignment = self._description(distance, k, length, codes, self.n_called[founder_order])[3]
-        return sorted((founder_order[f], row_order[int(r)]) for f, r in enumerate(assignment) if r >= 0)
+        m = k - free
+        opt_total, assignment = sizes[m]
+        return _optimal_matching_support(cost, assignment, opt_total)
+
+    def matched(self, panel: NDArray[np.int64]) -> list[tuple[int, int]]:
+        """All ``(founder, row)`` pairs belonging to any equal-cost shortest-description matching of ``panel``.
+
+        Eliminates lexicographic byte tie-breaking (A37-12) so matched pairs are strictly invariant to founder order,
+        row order, 0/1 REF/ALT swap, and chromosome mirror."""
+        _, claimers = self.optimal_claimers(panel)
+        return sorted((f, r) for r, founders in enumerate(claimers) for f in founders)
 
     def _best_assignment(self, distance, k, length, row_codes):
         return self._description(distance, k, length, row_codes)[:3]
@@ -211,13 +231,8 @@ class ContextFounders:
         the number of claimed rows m is chosen to minimise the summed edit codes plus the free rows'
         dictionary term. Minimum edit costs of every matching size come from one successive-shortest-augmenting-path
         pass (O(min(F, K) (F + K)^2))."""
-        f_count = len(self.founders)
-        n_called = self.n_called if n_called is None else n_called
         row_codes = np.asarray(row_codes, dtype=np.float64)
-        cost = np.empty((f_count, k))
-        for f in range(f_count):
-            cost[f] = _edit_codes(int(n_called[f]))[np.asarray(distance[f], dtype=np.int64)]
-        cost += (self.ceiling - row_codes)[None, :]  # a claim replaces the row's own code by the founder's edit code
+        cost = self._cost_matrix(distance, row_codes, n_called)
         sizes = matching_costs(cost)
         free, description = _shortest_description(
             [code for code, _ in sizes], k, self.ceiling, float(math.fsum(row_codes.tolist()))
@@ -264,7 +279,78 @@ def matching_costs(cost: NDArray[np.float64]) -> list[tuple[float, NDArray[np.in
     return [(float(totals[m]), assignments[m].copy()) for m in range(len(totals))]
 
 
-@kernel(overloads=((_F64_C2,),), cache=True, nogil=True)
+def _optimal_matching_support(
+    cost: NDArray[np.float64], assignment: NDArray[np.int64], opt_total: float
+) -> tuple[NDArray[np.bool_], tuple[tuple[int, ...], ...]]:
+    """Exact support of all minimum-cost size-``m`` matchings via size-preserving residual shortest paths (A37-12).
+
+    In the residual network of an optimal size-``m`` matching ``M`` (nodes: source, founders ``0..F-1``, rows
+    ``0..K-1``, sink), any alternative optimal size-``m`` matching differs from ``M`` by vertex-disjoint zero-cost
+    directed cycles:
+    - A matched row ``r`` is unmatched in some optimal size-``m`` matching iff ``dist(r -> sink) <= tol``
+      (closing residual arc ``sink -> r``).
+    - An unmatched edge ``(f, r)`` belongs to some optimal size-``m`` matching iff ``cost[f, r] + dist(r -> f) <= tol``
+      (closing forward arc ``f -> r``).
+
+    Returns ``(always_claimed bool[K], claimers tuple[tuple[int, ...], ...])`` in O((F + K)^3).
+    """
+    f_count, k = cost.shape
+    always_claimed = np.zeros(k, dtype=np.bool_)
+    match_f = np.asarray(assignment, dtype=np.int64)
+    if f_count == 0 or k == 0 or not np.any(match_f >= 0):
+        return always_claimed, tuple(() for _ in range(k))
+    match_r = np.full(k, -1, dtype=np.int64)
+    for f in range(f_count):
+        r = int(match_f[f])
+        if r >= 0:
+            match_r[r] = f
+    n = f_count + k + 2
+    source, sink = 0, n - 1
+    dist = np.full((n, n), np.inf, dtype=np.float64)
+    np.fill_diagonal(dist, 0.0)
+    for f in range(f_count):
+        fn = 1 + f
+        if match_f[f] < 0:
+            dist[source, fn] = 0.0
+        else:
+            dist[fn, source] = 0.0
+    for r in range(k):
+        rn = 1 + f_count + r
+        if match_r[r] < 0:
+            dist[rn, sink] = 0.0
+        else:
+            dist[sink, rn] = 0.0
+    for f in range(f_count):
+        fn = 1 + f
+        mr = int(match_f[f])
+        for r in range(k):
+            rn = 1 + f_count + r
+            if mr == r:
+                dist[rn, fn] = -float(cost[f, r])
+            else:
+                dist[fn, rn] = float(cost[f, r])
+    for mid in range(n):
+        np.minimum(dist, dist[:, mid : mid + 1] + dist[mid : mid + 1, :], out=dist)
+        np.fill_diagonal(dist, 0.0)
+    finite_costs = cost[np.isfinite(cost)]
+    max_cost = float(np.max(np.abs(finite_costs))) if finite_costs.size else 0.0
+    scale = max(1.0, abs(float(opt_total)) if math.isfinite(float(opt_total)) else 0.0, max_cost)
+    tol = DESCRIPTION_TIE * scale
+    claimers: list[tuple[int, ...]] = []
+    for r in range(k):
+        rn = 1 + f_count + r
+        always_claimed[r] = (match_r[r] >= 0) and (dist[rn, sink] > tol)
+        opts: list[int] = []
+        for f in range(f_count):
+            c_fr = float(cost[f, r])
+            d_rf = float(dist[rn, 1 + f])
+            if match_f[f] == r or (math.isfinite(c_fr) and math.isfinite(d_rf) and c_fr + d_rf <= tol):
+                opts.append(f)
+        claimers.append(tuple(opts))
+    return always_claimed, tuple(claimers)
+
+
+@kernel(overloads="f64[2]", cache=True, nogil=True)
 def _matching_costs(cost):
     f_count, k = cost.shape
     n = f_count + k + 2
@@ -342,7 +428,7 @@ def _matching_costs(cost):
     return totals[: filled + 1], assignments[: filled + 1]
 
 
-@kernel(overloads=((_F64_C2,),), cache=True, nogil=True)
+@kernel(overloads="f64[2]", cache=True, nogil=True)
 def _matching_sensitivities(cost):
     """_matching_costs plus, after every augmentation m, the exact one-row sensitivities of the size-m optimum.
     The size-m optimal row sets of a bipartite assignment form a valuated
@@ -584,13 +670,8 @@ def _matching_sensitivities(cost):
     )
 
 
-_B1 = types.Array(types.boolean, 1, "C", readonly=False)
-_B2 = types.Array(types.boolean, 2, "C", readonly=False)
-_I1 = types.Array(types.int64, 1, "C", readonly=False)
-
-
 @kernel(
-    overloads=((_B2, _I1, _I1, types.int64, types.int64, _B1, _I1, _B1, _B1, _I1, _I1),),
+    overloads="b[2], i64[1]*2, i64*2, b[1], i64[1], b[1]*2, i64[1]*2",
     cache=True,
     nogil=True,
 )
@@ -644,25 +725,7 @@ def _minimum_edges_saturate_buf(edges, match_row, match_f, i, j, extra, rows, co
     return True
 
 
-@kernel(overloads=((_B2, _I1, _I1, types.int64, types.int64, _B1),), cache=True, nogil=True)
-def _minimum_edges_saturate(edges, match_row, match_f, i, j, extra):
-    """Whether the bipartite graph of every row to its minimum-cost founders (``edges`` [K, F], the incumbent's rows)
-    without rows i and j and with one extra row (``extra`` [F], its minimum-cost founders) has a matching covering all
-    those rows. Starts from the incumbent's maximum matching (``match_row``/``match_f``, not modified) and augments
-    from each uncovered row (Kuhn), O(K F) per augmentation."""
-    k, f_count = edges.shape
-    rows = np.empty(f_count, dtype=np.int64)
-    covered = np.empty(k + 1, dtype=np.bool_)
-    seen = np.empty(f_count, dtype=np.bool_)
-    stack = np.empty(k + 1, dtype=np.int64)
-    via = np.empty(k + 1, dtype=np.int64)
-    return _minimum_edges_saturate_buf(edges, match_row, match_f, i, j, extra, rows, covered, seen, stack, via)
-
-
-_F1 = types.Array(types.float64, 1, "C", readonly=False)
-
-
-@kernel(overloads=((_F64_C2, _F64_C2, _I1, _I1, _I1, _F1, _F1),), cache=True, nogil=True)
+@kernel(overloads="f64[2]*2, i64[1]*3, f64[1]*2", cache=True, nogil=True)
 def _merge_codes_exact(cost, row_cost, first, second, which, dictionary, code_sums):
     """Exact (free rows, edit code) of the merge panels ``which`` (rows first[m], second[m] of the incumbent's cost
     matrix ``cost`` [F, K] replaced by one row with founder codes row_cost[m]), each by one all-cardinality matching
@@ -701,13 +764,17 @@ def _merge_codes_exact(cost, row_cost, first, second, which, dictionary, code_su
     return free, code
 
 
-@kernel(overloads=((_B2, _I1, _I1, _F1, _F64_C2, _I1, _I1, _F1, types.int64, _F1),), cache=True, nogil=True)
+@kernel(overloads="b[2], i64[1]*2, f64[1], f64[2], i64[1]*2, f64[1], i64, f64[1]", cache=True, nogil=True)
 def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, second, dictionary, top, code_sums):
     """For every merge m: the independent-minima certificate (``certified[m]``) and then its exact (free, code), else
     the sorted-minima lower bound of its description length (``lower[m]``). Compiled batch of
     the independent-minima certificate and the sorted row-minima lower bound. ``code_sums[m]``: the merged panel's
     rows' own codes; the tie band is scaled on the whole description, as in _shortest_description. The returned
-    lower bound is in the transformed units (without code_sums)."""
+    lower bound is in the transformed units (without code_sums).
+
+    Pre-sorts ``minimum`` once (O(K) linear merge per candidate instead of O(K log K)) and precomputes exact
+    O(K^2 F) alternating-path reachability from unmatched and matched founders so every ``rem_matched == k - 2``
+    merge is certified in O(F) instead of O(K F) Kuhn DFS (A20-09)."""
     k, f_count = edges.shape
     count = len(first)
     certified = np.zeros(count, dtype=np.bool_)
@@ -715,20 +782,101 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
     code = np.zeros(count)
     lower = np.zeros(count)
     rows = k - 1
-    values = np.empty(k - 1)
     sums = np.empty(top + 1)
     extra = np.empty(f_count, dtype=np.bool_)
-    # Preallocate Kuhn buffers once for the whole batch.
+    # Pre-sort incumbent row minima once (O(K^2), K <= 30) so each merge builds sorted prefix sums in O(K).
+    min_order = np.empty(k, dtype=np.int64)
+    for r in range(k):
+        min_order[r] = r
+    for a in range(1, k):
+        key_r = min_order[a]
+        key_v = minimum[key_r]
+        pos = a - 1
+        while pos >= 0 and minimum[min_order[pos]] > key_v:
+            min_order[pos + 1] = min_order[pos]
+            pos -= 1
+        min_order[pos + 1] = key_r
+    # Preallocate Kuhn buffers once for the rare rem_matched < k - 2 fallback.
     kuhn_rows = np.empty(f_count, dtype=np.int64)
     kuhn_covered = np.empty(k + 1, dtype=np.bool_)
     kuhn_seen = np.empty(f_count, dtype=np.bool_)
     kuhn_stack = np.empty(k + 1, dtype=np.int64)
     kuhn_via = np.empty(k + 1, dtype=np.int64)
     total_matched = 0
+    unmatched_row = -1
     for r in range(k):
         if match_row[r] >= 0:
             total_matched += 1
+        else:
+            unmatched_row = r
     can_ever_saturate = rows <= f_count and total_matched >= rows - 1
+    # Exact alternating-path reachability in O(K^2 F):
+    # reach_unm[f] = founder f can reach an unmatched founder along M_0-alternating paths.
+    # reach_row[r, f] = founder f can reach match_row[r] along M_0-alternating paths.
+    reach_unm = np.zeros(f_count, dtype=np.bool_)
+    reach_row = np.zeros((k, f_count), dtype=np.bool_)
+    rstar_reach = np.zeros(k, dtype=np.bool_)
+    if can_ever_saturate and f_count > 0:
+        # Build CSR reverse adjacency: for each founder f, matched rows r with edges[r, f].
+        f_ptr = np.zeros(f_count + 1, dtype=np.int64)
+        for r in range(k):
+            if match_row[r] >= 0:
+                for f in range(f_count):
+                    if edges[r, f]:
+                        f_ptr[f + 1] += 1
+        for f in range(f_count):
+            f_ptr[f + 1] += f_ptr[f]
+        f_rows = np.empty(f_ptr[f_count], dtype=np.int64)
+        f_cur = f_ptr.copy()
+        for r in range(k):
+            if match_row[r] >= 0:
+                for f in range(f_count):
+                    if edges[r, f]:
+                        f_rows[f_cur[f]] = r
+                        f_cur[f] += 1
+        queue = np.empty(f_count, dtype=np.int64)
+        # BFS from all unmatched founders.
+        q_head = 0
+        q_tail = 0
+        for f in range(f_count):
+            if match_f[f] < 0:
+                reach_unm[f] = True
+                queue[q_tail] = f
+                q_tail += 1
+        while q_head < q_tail:
+            u = queue[q_head]
+            q_head += 1
+            for p_idx in range(f_ptr[u], f_ptr[u + 1]):
+                v = match_row[f_rows[p_idx]]
+                if not reach_unm[v]:
+                    reach_unm[v] = True
+                    queue[q_tail] = v
+                    q_tail += 1
+        # BFS from each matched row's partner match_row[r_t].
+        for r_t in range(k):
+            ft = match_row[r_t]
+            if ft < 0:
+                continue
+            q_head = 0
+            q_tail = 1
+            reach_row[r_t, ft] = True
+            queue[0] = ft
+            while q_head < q_tail:
+                u = queue[q_head]
+                q_head += 1
+                for p_idx in range(f_ptr[u], f_ptr[u + 1]):
+                    v = match_row[f_rows[p_idx]]
+                    if not reach_row[r_t, v]:
+                        reach_row[r_t, v] = True
+                        queue[q_tail] = v
+                        q_tail += 1
+        if total_matched == k - 1 and unmatched_row >= 0:
+            for r_t in range(k):
+                if match_row[r_t] >= 0:
+                    for f in range(f_count):
+                        if edges[unmatched_row, f] and reach_row[r_t, f]:
+                            rstar_reach[r_t] = True
+                            break
     for m in range(count):
         i, j = first[m], second[m]
         smallest = np.inf
@@ -738,43 +886,53 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
                 smallest = v
         for f in range(f_count):
             extra[f] = row_cost[m, f] == smallest
-        n = 0
-        for r in range(k):
-            if r != i and r != j:
-                values[n] = minimum[r]
-                n += 1
-        values[n] = smallest
-        values.sort()
-        best = np.inf
+        inserted = False
+        n_taken = 0
         running = 0.0
         sums[0] = 0.0
-        for size in range(1, top + 1):
-            running += values[size - 1]
-            sums[size] = running
+        for pos in range(k):
+            if n_taken == top:
+                break
+            r = min_order[pos]
+            if r == i or r == j:
+                continue
+            val = minimum[r]
+            if (not inserted) and smallest <= val:
+                running += smallest
+                n_taken += 1
+                sums[n_taken] = running
+                inserted = True
+                if n_taken == top:
+                    break
+            running += val
+            n_taken += 1
+            sums[n_taken] = running
+        if (not inserted) and n_taken < top:
+            running += smallest
+            n_taken += 1
+            sums[n_taken] = running
+        best = np.inf
         for size in range(top + 1):
             cand = sums[size] + dictionary[rows - size]
             if cand < best:
                 best = cand
         lower[m] = best
         if can_ever_saturate:
-            # Fast-path O(1)/O(F) check when all k - 2 surviving rows are already matched:
-            # if any free founder (including match_row[i] or match_row[j]) satisfies extra[f],
-            # saturation holds immediately without running Kuhn DFS.
             fi = match_row[i]
             fj = match_row[j]
             rem_matched = total_matched - (1 if fi >= 0 else 0) - (1 if fj >= 0 else 0)
             is_sat = False
             if rem_matched == k - 2:
-                if (fi >= 0 and extra[fi]) or (fj >= 0 and extra[fj]):
-                    is_sat = True
-                else:
-                    for f in range(f_count):
-                        if extra[f]:
-                            owner = match_f[f]
-                            if owner < 0 or owner == i or owner == j:
-                                is_sat = True
-                                break
-            if not is_sat:
+                # Exact O(F) check via precomputed reachability: a saturating matching exists iff some
+                # f with extra[f] reaches F_unmatched U {fi, fj} in the M_0 alternating graph.
+                for f in range(f_count):
+                    if extra[f] and (reach_unm[f] or (fi >= 0 and reach_row[i, f]) or (fj >= 0 and reach_row[j, f])):
+                        is_sat = True
+                        break
+            elif total_matched == k - 1 and not (rstar_reach[i] or rstar_reach[j]):
+                # Exact O(1) prune: unmatched_row cannot reach {fi, fj} (nor F_unmatched by maximality of M_0).
+                is_sat = False
+            else:
                 is_sat = _minimum_edges_saturate_buf(
                     edges,
                     match_row,
@@ -907,15 +1065,19 @@ class ContextScreen:
         kept_codes = self.row_code_sum - float(self.row_codes[i]) - float(self.row_codes[j])
         return min(float(sums[m]) + float(dictionary[rows - m]) for m in range(top + 1)) + kept_codes
 
-    def _packed_context(self) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
-        """Cached bit-packed (founder_alt, called_mask) uint8[F, ceil(L/8)] for zero-bloat Hamming distances."""
-        if not hasattr(self, "_packed_ctx"):
+    def _blas_context(self) -> tuple[NDArray[np.float32] | NDArray[np.float64], NDArray[np.int64], np.dtype]:
+        """Cached signed called-allele matrix ``W^T [L, F]`` and ALT base counts ``b [F]`` for exact BLAS Hamming
+        distances: for binary rows ``R in {0, 1}^{M x L}``, ``d(r, f) = b[f] + (R @ W^T)[r, f]``."""
+        if not hasattr(self, "_blas_ctx"):
             context = self.context
-            self._packed_ctx = (
-                np.packbits((context.founders == 1) & context.called, axis=1),
-                np.packbits(context.called, axis=1),
+            dtype = np.float32 if self.length <= 8_000_000 else np.float64
+            w_t = np.ascontiguousarray(
+                np.where(context.called, np.where(context.founders == 1, -1.0, 1.0), 0.0).T,
+                dtype=dtype,
             )
-        return self._packed_ctx
+            base = ((context.founders == 1) & context.called).sum(axis=1, dtype=np.int64)
+            self._blas_ctx = (w_t, base, np.dtype(dtype))
+        return self._blas_ctx
 
     def _masked_distances(self, rows_new: NDArray[np.int64]) -> NDArray[np.int64]:
         """Exact [M, F] Hamming distances against called context sites without 3D boolean temporaries."""
@@ -926,14 +1088,12 @@ class ContextScreen:
             return np.zeros((m_count, f_count), dtype=np.int64)
         out = np.empty((m_count, f_count), dtype=np.int64)
         if int(rows_new.min()) >= 0 and int(rows_new.max()) <= 1:
-            f_alt, c_pack = self._packed_context()
-            r_pack = np.packbits(rows_new == 1, axis=1)
-            n_bytes = max(1, r_pack.shape[1])
-            chunk = max(1, min(m_count, (256 * 1024) // max(1, f_count * n_bytes)))
+            w_t, base, dtype = self._blas_context()
+            chunk = max(1, min(m_count, (256 * 1024) // max(1, length * dtype.itemsize)))
             for start in range(0, m_count, chunk):
                 stop = min(m_count, start + chunk)
-                diff_bits = (r_pack[start:stop, None, :] ^ f_alt[None, :, :]) & c_pack[None, :, :]
-                out[start:stop] = np.bitwise_count(diff_bits).sum(axis=2, dtype=np.int64)
+                prod = rows_new[start:stop].astype(dtype, copy=False) @ w_t
+                out[start:stop] = np.rint(prod).astype(np.int64) + base[None, :]
             return out
         chunk = max(1, min(m_count, (256 * 1024) // max(1, f_count * length)))
         for start in range(0, m_count, chunk):

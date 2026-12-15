@@ -18,8 +18,8 @@ from haplotype_reconstruction.science.shared.observation import (
     miss_unordered,
     missed_view,
     misread_matrix,
+    misread_ordered,
     mix_likelihoods,
-    ordered_class_likelihoods,
 )
 from haplotype_reconstruction.science.shared.parameters import HOMOZYGOTE_MISS_FACTOR
 
@@ -138,7 +138,10 @@ def test_read_class_terms_split_the_miss_branch_before_the_misread(f):
                               for a in range(4)])
             flip = np.array([[1 - d, d], [d, 1 - d]])
             expected = (1 - epsilon) * (np.kron(flip, flip) @ terms) + epsilon * background
-            got = ordered_class_likelihoods(lm[0], lm[1], lm[2], *adjusted[:, c], background, epsilon, d)
+            k00, k01, k10, k11 = adjusted[:, c]
+            got = (1.0 - epsilon) * np.array(
+                misread_ordered(lm[0] * k00, lm[1] * k01, lm[1] * k10, lm[2] * k11, d)
+            ) + epsilon * background
             assert_allclose(got, expected, rtol=RTOL, atol=ATOL)
 
 

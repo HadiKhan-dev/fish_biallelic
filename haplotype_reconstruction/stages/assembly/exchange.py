@@ -395,15 +395,11 @@ def exchange_component(
             rows, panels, latent, added, outcome = exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, build, team
             )
-            if added:
-                build.commit(panels, latent)
             entries.extend(added)
             rows, panels, latent, added, site_outcome = site_exchange_pass(
                 rows, panels, latent, evidence, kept, hazards, _site_eligible(active_families, component, offsets),
                 build, team, reset_rate=config.reset_rate,
             )
-            if added:
-                build.commit(panels, latent)
             for round_ in site_outcome["rounds"]:
                 for trial in round_["pricing_disagreements"]:
                     record_diagnostic(

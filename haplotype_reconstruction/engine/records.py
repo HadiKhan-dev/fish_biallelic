@@ -1,13 +1,12 @@
 """Record invocation provenance, task resources and failure state atomically.
 
-ENG-30 retains nested inclusive/exclusive stage timers and the stdout tee.
-RunRecord is an immutable snapshot; RunRecorder owns the atomic JSON writer.
-Neither elapsed time, diagnostics nor output paths enter scientific identities.
+RunRecorder owns the atomic JSON writer and append-only JSONL task log; TeeOutput
+mirrors stdout to the run log. Neither elapsed time, diagnostics nor output paths
+enter scientific identities.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -17,13 +16,13 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
-from typing import IO, Any, TypedDict
+from typing import IO, Any
 
-from ..core.digest import canonical_json, jsonable
+from ..core.digest import jsonable
 from ..core.files import atomic_path
 from ..core.release import writer_release
 from ..store.releases import require_current_release, unsupported_release
@@ -33,7 +32,6 @@ _LOG = logging.getLogger(__name__)
 __all__ = [
     "source_record",
     "environment_record",
-    "RunRecord",
     "RunRecorder",
     "record_run",
     "record_diagnostic",
@@ -132,11 +130,6 @@ def environment_record() -> dict:
     )
 
 
-def _thread_label() -> str:
-    thread = threading.current_thread()
-    return "main" if thread is threading.main_thread() else thread.name
-
-
 class ThreadUsage:
     """Integrate a task's claimed CPUs between its existing allowance boundaries.
 
@@ -228,26 +221,6 @@ def task_summaries(data: dict) -> dict[str, dict]:
 
 
 
-@dataclass(frozen=True)
-class RunRecord:
-    """An immutable canonical snapshot of one invocation's operational record."""
-
-    schema: str
-    state: str
-    document_json: str
-
-    def document(self) -> dict[str, Any]:
-        return json.loads(self.document_json)
-
-
-class _StageFrame(TypedDict):
-    stage: str
-    contig: str | None
-    thread: str
-    start: float
-    child_seconds: float
-
-
 class RunRecorder:
     """The run record of one invocation (see the module docstring).
 
@@ -255,7 +228,7 @@ class RunRecorder:
     The main record retains only per-stage resource aggregates and is rewritten at
     most every ``PUBLISH_SECONDS`` (a timer writes the last change of a burst).
     Both accumulation and task-log append cost a constant amount per task; status
-    never reads the task log. Stage timers and products remain invocation summaries.
+    never reads the task log.
     """
 
     PUBLISH_SECONDS = 5.0
@@ -272,8 +245,8 @@ class RunRecorder:
         self._tasks_log: IO[str] | None = None
         self._published_at: float | None = None
         self._timer: threading.Timer | None = None
+        self._finished = False
         self.pid, self.start = (os.getpid(), time.monotonic())
-        self.stacks: dict[int, list[_StageFrame]] = {}
         self.lock = threading.RLock()
         self.checkpoints = None if checkpoints is None else str(checkpoints)
         self._clean_stop = False
@@ -294,7 +267,6 @@ class RunRecorder:
             source_descriptor=jsonable(source_descriptor),
             source=source_record(),
             environment=environment_record(),
-            stages=[],
         )
         from ..store.protocol import NumericalPolicy
 
@@ -313,6 +285,8 @@ class RunRecorder:
     def publish(self, *, force: bool = False):
         """Rewrite the main record: at once when forced, otherwise at most every PUBLISH_SECONDS."""
         with self.lock:
+            if self._finished and not force:
+                return
             now = time.monotonic()
             wait = 0.0 if force or self._published_at is None else self._published_at + self.PUBLISH_SECONDS - now
             if wait > 0:
@@ -326,79 +300,24 @@ class RunRecorder:
                 self._timer.cancel()
                 self._timer = None
             self._published_at = now
+            if not self._finished:
+                from .memory import memory_statistics
+
+                stats = memory_statistics()
+                if stats is not None:
+                    self.data["memory"] = stats
             self.data["updated_utc"] = datetime.now(UTC).isoformat()
             self.data["wall_seconds"] = now - self.start
-            self.data["active_stages"] = [
-                dict(
-                    stage=frame["stage"],
-                    contig=frame["contig"],
-                    thread=frame["thread"],
-                    elapsed_seconds=now - frame["start"],
-                )
-                for stack in self.stacks.values()
-                for frame in stack
-            ]
             document = dict(self.data, task_log=self.tasks_path.name)
             with atomic_path(self.path) as temporary:
                 temporary.write_text(json.dumps(document, indent=2) + "\n")
 
     def _publish_due(self, timer: threading.Timer) -> None:
         with self.lock:
-            if self._timer is not timer:
-                return  # cancelled while it waited for the lock: that publish wrote the record
+            if self._timer is not timer or self._finished:
+                return  # cancelled or finished while it waited for the lock
             self._timer = None
-        self.publish()
-
-    @contextmanager
-    def stage(self, name: str, contig: str | None):
-        ident = threading.get_ident()
-        frame: _StageFrame = dict(
-            stage=name, contig=contig, thread=_thread_label(), start=time.monotonic(), child_seconds=0.0
-        )
-        with self.lock:
-            self.stacks.setdefault(ident, []).append(frame)
-        self.publish()
-        from .runtime import RunInterrupted
-
-        outcome = "complete"
-        try:
-            yield
-        except (KeyboardInterrupt, RunInterrupted):
-            outcome = "interrupted"
-            raise
-        except BaseException:
-            outcome = "failed"
-            raise
-        finally:
-            duration = time.monotonic() - frame["start"]
-            with self.lock:
-                stack = self.stacks[ident]
-                stack.pop()
-                if stack:
-                    stack[-1]["child_seconds"] += duration
-                else:
-                    del self.stacks[ident]
-                self.data["stages"].append(
-                    dict(
-                        stage=name,
-                        contig=contig,
-                        thread=frame["thread"],
-                        state=outcome,
-                        inclusive_seconds=duration,
-                        exclusive_seconds=max(0.0, duration - frame["child_seconds"]),
-                    )
-                )
             self.publish()
-
-    def current_contig(self) -> str | None:
-        with self.lock:
-            stack = self.stacks.get(threading.get_ident())
-            return stack[-1]["contig"] if stack else None
-
-    def add_product(self, name: str, contig, summary) -> None:
-        with self.lock:
-            self.data.setdefault("products", {}).setdefault(name, {})[str(contig)] = copy.deepcopy(summary)
-        self.publish()
 
     def clean_stop(self) -> None:
         """Mark a successful workflow stop; record_run finalizes it exactly once."""
@@ -408,6 +327,10 @@ class RunRecorder:
         from .runtime import RunInterrupted
 
         with self.lock:
+            self._finished = True
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
             if isinstance(error, (KeyboardInterrupt, RunInterrupted)):
                 self.data["state"] = "interrupted"
             elif error is not None:
@@ -417,17 +340,11 @@ class RunRecorder:
             self.data["finished_utc"] = datetime.now(UTC).isoformat()
             if error is not None:
                 self.data["error"] = f"{type(error).__name__}: {error}"
-            main = sum(row["exclusive_seconds"] for row in self.data["stages"] if row["thread"] == "main")
-            self.data["unclassified_seconds"] = max(0.0, time.monotonic() - self.start - main)
             self._record_memory()
             if self._tasks_log is not None:
                 self._tasks_log.close()
                 self._tasks_log = None
-        self.publish(force=True)
-
-    def snapshot(self) -> RunRecord:
-        with self.lock:
-            return RunRecord(self.data["schema"], self.data["state"], canonical_json(jsonable(self.data)))
+            self.publish(force=True)
 
     def task_finished(self, task, reply) -> None:
         """Scheduler attempt callback, including deferrals; appends one resource-bearing task-log line.
@@ -438,7 +355,7 @@ class RunRecorder:
         from .graph import Expansion
 
         with self.lock:
-            thread_seconds = reply.thread_seconds
+            thread_seconds = [(int(threads), float(seconds)) for threads, seconds in reply.thread_seconds]
             observed = sum(seconds for _, seconds in thread_seconds)
             entry = dict(
                 key=asdict(task.key),
@@ -447,27 +364,24 @@ class RunRecorder:
                     else "expanded" if isinstance(reply.value, Expansion) else "complete"
                 ),
                 finished_seconds=round(time.monotonic() - self.start, 3),
-                wall_seconds=reply.wall_seconds,
-                cpu_seconds=reply.cpu_seconds,
-                publish_lock_wait_seconds=reply.publish_lock_wait_seconds,
-                publish_fsync_seconds=reply.publish_fsync_seconds,
-                threads_start=reply.threads[0],
-                threads_peak=reply.threads[1],
+                wall_seconds=float(reply.wall_seconds),
+                cpu_seconds=float(reply.cpu_seconds),
+                publish_lock_wait_seconds=float(reply.publish_lock_wait_seconds),
+                publish_fsync_seconds=float(reply.publish_fsync_seconds),
+                threads_start=int(reply.threads[0]),
+                threads_peak=int(reply.threads[1]),
                 thread_seconds=thread_seconds,
                 threads_mean=(sum(threads * seconds for threads, seconds in thread_seconds) / observed
                               if observed else None),
                 threads_one_seconds=dict(thread_seconds).get(1, 0.0) if observed else None,
-                peak_bytes=reply.peak_bytes,
-                working_set_bytes=task.resources.working_set_bytes,
-                scratch_bytes=task.resources.scratch_bytes,
+                peak_bytes=None if reply.peak_bytes is None else int(reply.peak_bytes),
+                working_set_bytes=int(task.resources.working_set_bytes),
+                scratch_bytes=int(task.resources.scratch_bytes),
                 outputs=[asdict(key) for key in task.outputs],
-                retired=reply.retire,
+                retired=bool(reply.retire),
             )
             self._append_task(entry)
             self._publish_progress(task.key.scope, entry)
-            from .memory import memory_statistics
-
-            self.data["memory"] = memory_statistics() or {}
         self.publish()
 
     def _publish_progress(self, contig: str, entry: dict) -> None:
@@ -477,7 +391,7 @@ class RunRecorder:
         window = self._publish_windows.setdefault(contig, deque(maxlen=self.PUBLISH_WAIT_WINDOW))
         window.append((entry["wall_seconds"], entry["publish_lock_wait_seconds"]))
         wall, wait = map(sum, zip(*window, strict=True))
-        if len(window) >= self.PUBLISH_WAIT_MIN_TASKS and wait > 0.5 * wall:
+        if len(window) >= self.PUBLISH_WAIT_MIN_TASKS and wall > 0.0 and wait > 0.5 * wall:
             self._publish_warned.add(contig)
             del self._publish_windows[contig]
             _LOG.warning(
@@ -495,11 +409,13 @@ class RunRecorder:
 
     def task_failed(self, key, error: BaseException) -> None:
         """Record an attributed scheduler failure; no resource measurement is invented."""
+        lock_wait = getattr(error, "publish_lock_wait_seconds", None)
+        fsync = getattr(error, "publish_fsync_seconds", None)
         with self.lock:
             self._append_task(dict(
                 key=asdict(key), state="failed", error=f"{type(error).__name__}: {error}",
-                publish_lock_wait_seconds=getattr(error, "publish_lock_wait_seconds", None),
-                publish_fsync_seconds=getattr(error, "publish_fsync_seconds", None),
+                publish_lock_wait_seconds=None if lock_wait is None else float(lock_wait),
+                publish_fsync_seconds=None if fsync is None else float(fsync),
             ))
         self.publish()
 
@@ -570,12 +486,16 @@ class TeeOutput:
         object.__setattr__(self, "_original", original)
 
     def write(self, message):
-        self._original.write(message)
+        written = self._original.write(message)
         try:
             self._log_file.write(message)
         except (ValueError, OSError):
             pass
-        return None
+        return len(message) if written is None else written
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
 
     def flush(self):
         self._original.flush()

@@ -101,10 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name in ("evidence", "reconstruct", "phase"):
             command.add_argument("--contig", required=True, help="Configured contig for this scatter step.")
         if name == "pedigree":
-            command.add_argument("--contig", help="Analysed contig for prepare, map-inputs or map-frames.")
+            command.add_argument("--contig", help="Analysed contig for prepare.")
             command.add_argument(
                 "--stage", dest="pedigree_stage",
-                choices=("contamination", "refit-priors", "prepare", "map-inputs", "map-pairs", "map-frames", "gather"),
+                choices=("contamination", "refit-priors", "prepare", "gather"),
                 help="Publish one checkpoint step. With --contig alone, run prepare.",
             )
         if name == "calibrate":
@@ -230,9 +230,16 @@ def run_options(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
 
 
 def _command_workflow(args: argparse.Namespace) -> int:
+    from ..core.errors import SettingsError
     from .run import execute, run_paths
     from .settings.load import load_settings
 
+    if args.command not in ("run", "init") and args.contigs is not None:
+        if args.config is not None or args.preset is not None or args.command == "report":
+            raise SettingsError(
+                f"{args.command} does not accept --contigs to select a subset "
+                "(use --contig for per-contig steps, or run --contigs)"
+            )
     options = run_options(args)
     selected = None
     if args.command == "run" and args.contigs is not None:

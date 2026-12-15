@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import math
 
-import numba
 import numpy as np
 from numba import prange
 from scipy.optimize import linear_sum_assignment
@@ -29,13 +28,11 @@ from .diagnostics import BlockDiagnostics
 from .fixed_k.assign import pair_indices
 from .panel import (
     BinAssignments,
-    assignment_tie_mask,
     known_content_key,
     solution_tie_mask,
-    state_layout,
     unknown_alleles,
+    whole_block_bin_assignments,
 )
-from .panel import state_membership as _state_membership
 from .parameters import DiscoveryParameters, ReleaseRuleParameters
 from .search import BlockSearch, SearchSummary
 
@@ -104,45 +101,32 @@ def _release(
         (quanta if quanta is not None else BlockQuanta.floors()).cell,
         reverse=_CELL_BAND_REVERSE,
     ).quantum()
-    k = haplotypes.shape[0]
+    k = int(haplotypes.shape[0])
+    length = int(haplotypes.shape[1])
     lik_ro = _ro_view(likelihoods, np.float64)
     hap_ro = _ro_view(haplotypes, np.int64)
     obs_ro = _ro_view(observed, np.bool_)
-    if bin_assignments is not None and tie_mask is None:
-        rle = bin_assignments
-        first, second = pair_indices(k)
-        carriers = _release_binned_carriers(
-            k,
-            rle.bin_starts,
-            rle.bin_stops,
-            rle.seg_offsets,
-            rle.seg_bstart,
-            rle.seg_bstop,
-            rle.seg_a,
-            rle.seg_b,
-            rle.tie_offsets,
-            rle.tie_states,
-            first,
-            second,
-        )
-        probability, supporters, calls, evaluated, banded = _release_binned_kernel(
-            lik_ro,
-            hap_ro,
-            obs_ro,
-            cohort_law(cohort, np.shape(likelihoods)[:2]),
-            int(rule.min_supporters),
-            float(rule.min_call_probability),
-            float(cell),
-            *carriers,
-        )
-        return probability, supporters, calls, int(evaluated.sum()), int(banded.sum())
-
-    assignments = np.ascontiguousarray(assignments, dtype=np.int64)
-    mask = assignment_tie_mask(assignments, k) if tie_mask is None else np.ascontiguousarray(tie_mask, dtype=np.uint8)
-    kind, first, second = state_layout(k)
-    offsets, members, first, second = _state_membership(assignments, k, mask, kind, first, second)
-    carriers = _release_carriers(k, offsets, members, first, second)
-    probability, supporters, calls, evaluated, banded = _release_kernel(
+    rle = (
+        bin_assignments
+        if bin_assignments is not None
+        else whole_block_bin_assignments(k, length, assignments, tie_mask)
+    )
+    first, second = pair_indices(k)
+    carriers = _release_binned_carriers(
+        k,
+        rle.bin_starts,
+        rle.bin_stops,
+        rle.seg_offsets,
+        rle.seg_bstart,
+        rle.seg_bstop,
+        rle.seg_a,
+        rle.seg_b,
+        rle.tie_offsets,
+        rle.tie_states,
+        first,
+        second,
+    )
+    probability, supporters, calls, evaluated, banded = _release_binned_kernel(
         lik_ro,
         hap_ro,
         obs_ro,
@@ -157,69 +141,9 @@ def _release(
 
 @kernel(
     overloads=(
-        (
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-        ),
+        "i64, i64[1]:ro*2, i32[1]:ro*3, i16[1]:ro*2, i32[1]:ro*2, i64[1]:ro*2"
     ),
-    cache=True,
-    nogil=True,
-)
-def _release_carriers(k, offsets, members, first, second):
-    """Founder-indexed weighted state terms, with each sample's terms adjacent."""
-    counts = np.zeros(k, dtype=np.int64)
-    for member in members:
-        a, b = first[member], second[member]
-        if a < k:
-            counts[a] += 1
-        if b < k and b != a:
-            counts[b] += 1
-    founder_offsets = np.zeros(k + 1, dtype=np.int64)
-    for founder in range(k):
-        founder_offsets[founder + 1] = founder_offsets[founder] + counts[founder]
-    size = founder_offsets[-1]
-    samples = np.empty(size, dtype=np.int64)
-    partners = np.empty(size, dtype=np.int64)
-    weights = np.empty(size, dtype=np.float64)
-    cursor = founder_offsets[:-1].copy()
-    for sample in range(len(offsets) - 1):
-        share = 1.0 / (offsets[sample + 1] - offsets[sample])
-        for index in range(offsets[sample], offsets[sample + 1]):
-            member = members[index]
-            a, b = first[member], second[member]
-            if a < k:
-                position = cursor[a]
-                samples[position], partners[position], weights[position] = sample, b, share
-                cursor[a] += 1
-            if b < k and b != a:
-                position = cursor[b]
-                samples[position], partners[position], weights[position] = sample, a, share
-                cursor[b] += 1
-    return founder_offsets, samples, partners, weights
-
-
-@kernel(
-    overloads=(
-        (
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-        ),
-    ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _release_binned_carriers(
     k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second
@@ -322,122 +246,8 @@ def _release_binned_carriers(
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.int64,
-            numba.float64,
-            numba.float64,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _release_kernel(
-    likelihoods,
-    haplotypes,
-    observed,
-    cohort,
-    min_supporters,
-    min_call_probability,
-    cell_tie,
-    offsets,
-    samples,
-    partners,
-    weights,
-):
-    k, length = haplotypes.shape
-    probability = np.full((k, length), 0.5, dtype=np.float64)
-    supporters = np.zeros((k, length), dtype=np.int64)
-    calls = np.full((k, length), -1, dtype=np.int8)
-    evaluated = np.zeros(k, dtype=np.int64)
-    banded = np.zeros(k, dtype=np.int64)
-    for founder in prange(k):
-        for site in range(length):
-            support = 0
-            evidence = 0.0
-            last_supporter = -1
-            for member in range(offsets[founder], offsets[founder + 1]):
-                sample = samples[member]
-                if not observed[sample, site]:
-                    continue
-                partner = partners[member]
-                g0 = likelihoods[sample, site, 0]
-                g1 = likelihoods[sample, site, 1]
-                g2 = likelihoods[sample, site, 2]
-                g0 = g0 if g0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                g1 = g1 if g1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                g2 = g2 if g2 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR
-                q0 = cohort[sample, site, 0]
-                q2 = cohort[sample, site, 1]
-                half_q1 = 0.5 * max(0.0, 1.0 - (q0 + q2))
-                f_ref = q0 + half_q1
-                f_alt = q2 + half_q1
-                if partner == founder:
-                    cost0 = -math.log(g0)
-                    cost1 = -math.log(g2)
-                elif partner < k:
-                    partner_allele = haplotypes[partner, site]
-                    cost0 = -math.log(g0 if partner_allele == 0 else g1)
-                    cost1 = -math.log(g1 if partner_allele == 0 else g2)
-                else:
-                    v0 = f_ref * g0 + f_alt * g1
-                    v1 = f_ref * g1 + f_alt * g2
-                    cost0 = -math.log(v0 if v0 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
-                    cost1 = -math.log(v1 if v1 > _LIKELIHOOD_FLOOR else _LIKELIHOOD_FLOOR)
-                contribution = cost0 - cost1
-                evaluated[founder] += 1
-                if abs(contribution) > cell_tie:
-                    evidence += weights[member] * contribution
-                    if sample != last_supporter:
-                        support += 1
-                        last_supporter = sample
-                elif contribution != 0.0:
-                    banded[founder] += 1
-            supporters[founder, site] = support
-            if evidence >= 0.0:
-                value = 1.0 / (1.0 + math.exp(-evidence))
-            else:
-                exponential = math.exp(evidence)
-                value = exponential / (1.0 + exponential)
-            probability[founder, site] = value
-            if support >= min_supporters:
-                if value >= min_call_probability:
-                    calls[founder, site] = 1
-                elif 1.0 - value >= min_call_probability:
-                    calls[founder, site] = 0
-    return probability, supporters, calls, evaluated, banded
-
-
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.int64,
-            numba.float64,
-            numba.float64,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    overloads="f64[3]:ro, i64[2]:ro, b[2]:ro, f64[3], i64, f64, f64, i64[1]*5, f64[1]",
+    cache=True, parallel=True, nogil=True,
 )
 def _release_binned_kernel(
     likelihoods,
@@ -557,16 +367,17 @@ def _release_binned_kernel(
             support = sup[site]
             evidence = ev[site]
             supporters[founder, site] = support
+            major_prob = 1.0 / (1.0 + math.exp(-abs(evidence)))
             if evidence >= 0.0:
-                value = 1.0 / (1.0 + math.exp(-evidence))
+                value = major_prob
             else:
                 exponential = math.exp(evidence)
                 value = exponential / (1.0 + exponential)
             probability[founder, site] = value
-            if support >= min_supporters:
-                if value >= min_call_probability:
+            if support >= min_supporters and major_prob >= min_call_probability:
+                if evidence > 0.0:
                     calls[founder, site] = 1
-                elif 1.0 - value >= min_call_probability:
+                elif evidence < 0.0:
                     calls[founder, site] = 0
     return probability, supporters, calls, evaluated, banded
 

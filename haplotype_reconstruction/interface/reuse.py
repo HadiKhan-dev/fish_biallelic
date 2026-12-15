@@ -32,11 +32,10 @@ from typing import Any
 
 from ..core.errors import SettingsError
 from ..core.files import atomic_path
-from ..store.store import CODE_DIRECTORY
 
 __all__ = ["stage_names", "requested", "install", "worker_install", "record", "state"]
 
-DIRECTORY = CODE_DIRECTORY  # a layout entry the store accepts
+DIRECTORY = "code"  # matches store.store.CODE_DIRECTORY without eagerly importing NumPy
 LEDGER = "ledger.json"
 NONE = "none"
 ALL = "all"
@@ -172,6 +171,11 @@ def _chosen_stages(ledger: dict[str, Any], asked: tuple[str, ...] | None) -> tup
     if asked is None:
         return tuple(ledger["reused"])
     if asked == (ALL,):
+        if not ledger["stages"]:
+            raise SettingsError(
+                "reuse_records: this run folder remembers no sources for any stage yet: a stage can be reused "
+                "only after a command of this version has read or written its records without the override"
+            )
         return tuple(sorted(ledger["stages"]))
     return asked
 

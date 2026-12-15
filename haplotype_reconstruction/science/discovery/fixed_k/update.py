@@ -10,10 +10,10 @@ H[j, l] + 1, reading partners already updated in this sweep) and carriers with a
 changes when the two sums differ by at least the block's ``h_step`` tie quantum (ties keep the
 current allele).
 
-When :class:`BinAssignments` is supplied (Option 4B / H4 switch-aware A-step), single-segment
-untied panels hit the existing vectorized whole-block sweep; switching or tied panels run an
-O(N L) founder-indexed RLE sweep (1-thread or site-tile-parallel, bit-identical across thread
-counts).
+Every path runs through the unified O(N L) SIMD-vectorized founder-indexed RLE sweep (1-thread
+or site-tile-parallel, bit-identical across thread counts). Callers omitting ``bin_assignments``
+(legacy whole-block fixtures) wrap ``assignments`` / ``tie_mask`` into a single-bin
+:class:`BinAssignments`.
 """
 
 from __future__ import annotations
@@ -24,81 +24,17 @@ if TYPE_CHECKING:
     from ..panel import BinAssignments
     from .workspace import FixedKWorkspace
 
-import numba
 import numpy as np
 from numba import prange
 
 from ....core.kernels import kernel
 from ....core.numerics import expansion_sum as _accurate_sum
+from ..panel import whole_block_bin_assignments
 from ..parameters import H_SUM_ERROR_CUTOFF, H_SUM_ERROR_FACTOR
 from .assign import pair_indices
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def founder_buckets(assignments, k):
-    """Every founder's carriers by bucket in ascending sample order, and usage (copies)."""
-    n = assignments.shape[0]
-    unknown = k
-    homozygous = np.empty((k, n), dtype=np.int64)
-    with_partner = np.empty((k, n), dtype=np.int64)
-    with_unknown = np.empty((k, n), dtype=np.int64)
-    partner = np.empty((k, n), dtype=np.int64)
-    n_homozygous = np.zeros(k, dtype=np.int64)
-    n_with_partner = np.zeros(k, dtype=np.int64)
-    n_with_unknown = np.zeros(k, dtype=np.int64)
-    usage = np.zeros(k, dtype=np.int64)
-    for s in range(n):
-        a0 = assignments[s, 0]
-        a1 = assignments[s, 1]
-        if a0 != unknown:
-            usage[a0] += 1
-        if a1 != unknown:
-            usage[a1] += 1
-        if a0 != unknown:
-            if a0 == a1:
-                homozygous[a0, n_homozygous[a0]] = s
-                n_homozygous[a0] += 1
-            elif a1 == unknown:
-                with_unknown[a0, n_with_unknown[a0]] = s
-                n_with_unknown[a0] += 1
-            else:
-                with_partner[a0, n_with_partner[a0]] = s
-                partner[a0, n_with_partner[a0]] = a1
-                n_with_partner[a0] += 1
-        if a1 != unknown and a1 != a0:
-            with_partner[a1, n_with_partner[a1]] = s
-            partner[a1, n_with_partner[a1]] = a0
-            n_with_partner[a1] += 1
-    return (homozygous, with_partner, with_unknown, partner, n_homozygous, n_with_partner, n_with_unknown, usage)
-
-
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-            numba.bool,
-        ),
-        (
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.bool,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]|i64[1], b", cache=True, nogil=True)
 def usage_order(usage, reverse):
     """Positive-usage founders, decreasing usage; index ties follow the explicit algorithmic schedule."""
     k = usage.shape[0]
@@ -118,212 +54,7 @@ def usage_order(usage, reverse):
     return order[:positive]
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.float64,
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.float64,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _sweep_site_parallel(
-    haplotypes,
-    order,
-    homozygous,
-    with_partner,
-    with_unknown,
-    partner,
-    n_homozygous,
-    n_with_partner,
-    n_with_unknown,
-    genotype_cost,
-    unknown_cost,
-    tie,
-):
-    """Ordered sweep, parallel over sites; costs laid out (L, N, c)."""
-    length = haplotypes.shape[1]
-    changes = 0
-    for l in prange(length):
-        for position in range(order.shape[0]):
-            k = order[position]
-            current = haplotypes[k, l]
-            nll0 = 0.0
-            nll1 = 0.0
-            for index in range(n_homozygous[k]):
-                s = homozygous[k, index]
-                nll0 += genotype_cost[l, s, 0]
-                nll1 += genotype_cost[l, s, 2]
-            for index in range(n_with_partner[k]):
-                s = with_partner[k, index]
-                partner_allele = haplotypes[partner[k, index], l]
-                nll0 += genotype_cost[l, s, partner_allele]
-                nll1 += genotype_cost[l, s, partner_allele + 1]
-            for index in range(n_with_unknown[k]):
-                s = with_unknown[k, index]
-                nll0 += unknown_cost[l, s, 0]
-                nll1 += unknown_cost[l, s, 1]
-            difference = nll0 - nll1
-            if difference < 0.0:
-                difference = -difference
-            if difference < tie:
-                value = current
-            elif nll0 < nll1:
-                value = 0
-            else:
-                value = 1
-            haplotypes[k, l] = value
-            if value != current:
-                changes += 1
-    return changes
-
-
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.float64,
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def sweep_one_thread(
-    haplotypes,
-    order,
-    homozygous,
-    with_partner,
-    with_unknown,
-    partner,
-    n_homozygous,
-    n_with_partner,
-    n_with_unknown,
-    genotype_cost_by_sample,
-    unknown_cost_by_sample,
-    tie,
-):
-    """Ordered sweep on one thread, founder-outer and site-inner over (N, c, L) tables."""
-    length = haplotypes.shape[1]
-    nll0 = np.empty(length, dtype=np.float64)
-    nll1 = np.empty(length, dtype=np.float64)
-    cost_bits = genotype_cost_by_sample.view(np.int64)
-    pick0 = np.empty(length, dtype=np.int64)
-    pick1 = np.empty(length, dtype=np.int64)
-    picked0 = pick0.view(np.float64)
-    picked1 = pick1.view(np.float64)
-    changes = 0
-    for position in range(order.shape[0]):
-        k = order[position]
-        for l in range(length):
-            nll0[l] = 0.0
-            nll1[l] = 0.0
-        for index in range(n_homozygous[k]):
-            s = homozygous[k, index]
-            cost0 = genotype_cost_by_sample[s, 0]
-            cost2 = genotype_cost_by_sample[s, 2]
-            for l in range(length):
-                nll0[l] += cost0[l]
-                nll1[l] += cost2[l]
-        for index in range(n_with_partner[k]):
-            s = with_partner[k, index]
-            partner_alleles = haplotypes[partner[k, index]]
-            bits0 = cost_bits[s, 0]
-            bits1 = cost_bits[s, 1]
-            bits2 = cost_bits[s, 2]
-            for l in range(length):
-                mask = -partner_alleles[l]
-                pick0[l] = (bits1[l] & mask) | (bits0[l] & ~mask)
-                pick1[l] = (bits2[l] & mask) | (bits1[l] & ~mask)
-            for l in range(length):
-                nll0[l] += picked0[l]
-                nll1[l] += picked1[l]
-        for index in range(n_with_unknown[k]):
-            s = with_unknown[k, index]
-            unknown0 = unknown_cost_by_sample[s, 0]
-            unknown1 = unknown_cost_by_sample[s, 1]
-            for l in range(length):
-                nll0[l] += unknown0[l]
-                nll1[l] += unknown1[l]
-        alleles = haplotypes[k]
-        for l in range(length):
-            current = alleles[l]
-            difference = nll0[l] - nll1[l]
-            if difference < 0.0:
-                difference = -difference
-            if difference < tie:
-                value = current
-            elif nll0[l] < nll1[l]:
-                value = 0
-            else:
-                value = 1
-            alleles[l] = value
-            if value != current:
-                changes += 1
-    return changes
-
-
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], i64[1]*3", cache=True, nogil=True)
 def _fractional_usage_commutes(usage, row_ptr, partner_ptr, partners):
     """No tied-usage founders share a heterozygote term, so their updates commute."""
     for founder in range(len(usage)):
@@ -336,186 +67,7 @@ def _fractional_usage_commutes(usage, row_ptr, partner_ptr, partners):
     return True
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _singleton_usage_commutes(usage, partner, n_with_partner):
-    for founder in range(len(usage)):
-        if usage[founder] <= 0:
-            continue
-        for entry in range(n_with_partner[founder]):
-            if usage[founder] == usage[partner[founder, entry]]:
-                return False
-    return True
-
-
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.uint8, 2, "C", readonly=False),
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def fractional_buckets(mask, k):
-    """Sparse founder/sample entries and integer state counts, with expected-copy usage."""
-    n = mask.shape[0]
-    n_pairs = k * (k + 1) // 2
-    pair_a = np.empty(n_pairs, dtype=np.int64)
-    pair_b = np.empty(n_pairs, dtype=np.int64)
-    state = 0
-    for a in range(k):
-        for b in range(a, k):
-            pair_a[state] = a
-            pair_b[state] = b
-            state += 1
-
-    sizes = np.zeros(n, dtype=np.int64)
-    seg_counts = np.zeros(k, dtype=np.int64)
-    founder_partner_counts = np.zeros(k, dtype=np.int64)
-    seen_f = np.empty(k, dtype=np.int64)
-    for f in range(k):
-        seen_f[f] = -1
-
-    # Pass 1: count entries and partners per founder directly from active states.
-    for s in range(n):
-        sz = 0
-        for st in range(n_pairs):
-            if mask[s, st] != 0:
-                sz += 1
-                a = pair_a[st]
-                b = pair_b[st]
-                if seen_f[a] != s:
-                    seen_f[a] = s
-                    seg_counts[a] += 1
-                if b != a:
-                    if seen_f[b] != s:
-                        seen_f[b] = s
-                        seg_counts[b] += 1
-                    founder_partner_counts[a] += 1
-                    founder_partner_counts[b] += 1
-        for f in range(k):
-            if mask[s, n_pairs + f] != 0:
-                sz += 1
-                if seen_f[f] != s:
-                    seen_f[f] = s
-                    seg_counts[f] += 1
-        if mask[s, n_pairs + k] != 0:
-            sz += 1
-        sizes[s] = sz
-
-    row_ptr = np.zeros(k + 1, dtype=np.int64)
-    f_part_ptr = np.zeros(k + 1, dtype=np.int64)
-    for f in range(k):
-        row_ptr[f + 1] = row_ptr[f] + seg_counts[f]
-        f_part_ptr[f + 1] = f_part_ptr[f] + founder_partner_counts[f]
-    total_entries = row_ptr[k]
-    total_partners = f_part_ptr[k]
-
-    samples = np.empty(total_entries, dtype=np.int64)
-    homozygous = np.empty(total_entries, dtype=np.uint8)
-    unknown = np.empty(total_entries, dtype=np.uint8)
-    denominator = np.empty(total_entries, dtype=np.int64)
-    partner_ptr = np.empty(total_entries + 1, dtype=np.int64)
-    partners = np.empty(total_partners, dtype=np.int64)
-    usage = np.zeros(k, dtype=np.float64)
-    usage_terms = np.empty(total_entries, dtype=np.float64)
-
-    # Pass 2: single sample-outer scatter directly into the active founders' buckets.
-    f_entry = np.empty(k, dtype=np.int64)
-    f_part = np.empty(k, dtype=np.int64)
-    for f in range(k):
-        f_entry[f] = row_ptr[f]
-        f_part[f] = f_part_ptr[f]
-        seen_f[f] = -1
-    active_f = np.empty(k, dtype=np.int64)
-    seg_h = np.empty(k, dtype=np.uint8)
-    seg_u = np.empty(k, dtype=np.uint8)
-    seg_pstart = np.empty(k, dtype=np.int64)
-
-    for s in range(n):
-        n_active = 0
-        for st in range(n_pairs):
-            if mask[s, st] != 0:
-                a = pair_a[st]
-                b = pair_b[st]
-                if seen_f[a] != s:
-                    seen_f[a] = s
-                    active_f[n_active] = a
-                    n_active += 1
-                    seg_h[a] = 0
-                    seg_u[a] = 0
-                    seg_pstart[a] = f_part[a]
-                if a == b:
-                    seg_h[a] = 1
-                else:
-                    if seen_f[b] != s:
-                        seen_f[b] = s
-                        active_f[n_active] = b
-                        n_active += 1
-                        seg_h[b] = 0
-                        seg_u[b] = 0
-                        seg_pstart[b] = f_part[b]
-                    pa = f_part[a]
-                    partners[pa] = b
-                    f_part[a] = pa + 1
-                    pb = f_part[b]
-                    partners[pb] = a
-                    f_part[b] = pb + 1
-        for f in range(k):
-            if mask[s, n_pairs + f] != 0:
-                if seen_f[f] != s:
-                    seen_f[f] = s
-                    active_f[n_active] = f
-                    n_active += 1
-                    seg_h[f] = 0
-                    seg_u[f] = 0
-                    seg_pstart[f] = f_part[f]
-                seg_u[f] = 1
-        denom = sizes[s]
-        for idx in range(n_active):
-            f = active_f[idx]
-            e = f_entry[f]
-            f_entry[f] = e + 1
-            samples[e] = s
-            homozygous[e] = seg_h[f]
-            unknown[e] = seg_u[f]
-            denominator[e] = denom
-            p_start = seg_pstart[f]
-            partner_ptr[e] = p_start
-            usage_terms[e] = (2 * int(seg_h[f]) + int(seg_u[f]) + (f_part[f] - p_start)) / denom
-
-    partner_ptr[total_entries] = total_partners
-    for f in range(k):
-        usage[f] = _accurate_sum(usage_terms[row_ptr[f] : row_ptr[f + 1]])
-    return (
-        row_ptr,
-        samples,
-        homozygous,
-        unknown,
-        denominator,
-        partner_ptr,
-        partners,
-        usage,
-    )
-
-
-@kernel(
-    overloads=((numba.int64, numba.float64),),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="i64, f64", cache=True, inline="always", nogil=True)
 def _fractional_sum_error(count, cost_bound):
     """Bound the ordinary difference's error relative to the expansion-sum difference."""
     eps = np.finfo(np.float64).eps
@@ -524,12 +76,7 @@ def _fractional_sum_error(count, cost_bound):
     return H_SUM_ERROR_FACTOR * eps * count * (count + 1) * cost_bound + np.finfo(np.float64).tiny
 
 
-@kernel(
-    overloads=((numba.float64, numba.float64, numba.int64, numba.float64, numba.float64),),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="f64, f64, i64, f64, f64", cache=True, inline="always", nogil=True)
 def _fractional_guard(nll0, nll1, current, tie, error):
     """Certified allele, or -1 when the accurate-sum reference is required."""
     difference = nll0 - nll1
@@ -543,23 +90,7 @@ def _fractional_guard(nll0, nll1, current, tie, error):
     return -1
 
 
-@kernel(
-    overloads=(
-        (
-            numba.float64,
-            numba.float64,
-            numba.int64,
-            numba.float64,
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 1, "C", readonly=False),
-            numba.float64,
-        ),
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="f64, f64, i64, f64, f64[1]*3, f64", cache=True, inline="always", nogil=True)
 def _fractional_allele(nll0, nll1, current, tie, terms0, terms1, partials, error):
     """Use ordinary sums only when their interval certifies the H-step decision."""
     value = _fractional_guard(nll0, nll1, current, tie, error)
@@ -567,284 +98,20 @@ def _fractional_allele(nll0, nll1, current, tie, terms0, terms1, partials, error
         return value
     nll0 = _accurate_sum(terms0, partials)
     nll1 = _accurate_sum(terms1, partials)
-    if abs(nll0 - nll1) >= tie:
+    if nll0 != nll1 and abs(nll0 - nll1) >= tie:
         return 0 if nll0 < nll1 else 1
     return current
-
-
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            site_ty,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.float64,
-            numba.float64,
-        )
-        for site_ty in (numba.int64, numba.uint64)
-        for c_ro in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
-def _fractional_site(
-    haplotypes,
-    site,
-    order,
-    row_ptr,
-    samples,
-    homozygous,
-    unknown,
-    denominator,
-    partner_ptr,
-    partners,
-    genotype_cost,
-    unknown_cost,
-    tie,
-    cost_bound=np.inf,
-):
-    terms0 = np.empty(genotype_cost.shape[0], dtype=np.float64)
-    terms1 = np.empty(genotype_cost.shape[0], dtype=np.float64)
-    partials = np.empty(genotype_cost.shape[0], dtype=np.float64)
-    changes = 0
-    for position in range(len(order)):
-        founder = order[position]
-        start, stop = row_ptr[founder], row_ptr[founder + 1]
-        nll0, nll1 = 0.0, 0.0
-        for entry in range(start, stop):
-            s = samples[entry]
-            count0 = 0
-            count1 = 0
-            for at in range(partner_ptr[entry], partner_ptr[entry + 1]):
-                if haplotypes[partners[at], site] == 0:
-                    count0 += 1
-                else:
-                    count1 += 1
-            h, u = int(homozygous[entry]), int(unknown[entry])
-            terms0[entry - start] = (
-                (h + count0) * genotype_cost[s, 0, site]
-                + count1 * genotype_cost[s, 1, site]
-                + u * unknown_cost[s, 0, site]
-            ) / denominator[entry]
-            terms1[entry - start] = (
-                count0 * genotype_cost[s, 1, site]
-                + (h + count1) * genotype_cost[s, 2, site]
-                + u * unknown_cost[s, 1, site]
-            ) / denominator[entry]
-            nll0 += terms0[entry - start]
-            nll1 += terms1[entry - start]
-        current = haplotypes[founder, site]
-        error = _fractional_sum_error(stop - start, cost_bound)
-        value = _fractional_allele(
-            nll0, nll1, current, tie, terms0[: stop - start], terms1[: stop - start], partials, error
-        )
-        haplotypes[founder, site] = value
-        changes += value != current
-    return changes
-
-
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.float64,
-            numba.float64,
-        )
-        for c_ro in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
-def fractional_sweep_one_thread(
-    haplotypes,
-    order,
-    row_ptr,
-    samples,
-    homozygous,
-    unknown,
-    denominator,
-    partner_ptr,
-    partners,
-    genotype_cost,
-    unknown_cost,
-    tie,
-    cost_bound=np.inf,
-):
-    n_samples, _, length = genotype_cost.shape
-    terms0 = np.empty(n_samples, dtype=np.float64)
-    terms1 = np.empty(n_samples, dtype=np.float64)
-    partials = np.empty(n_samples, dtype=np.float64)
-    counts1 = np.empty(length, dtype=np.int64)
-    nll0 = np.empty(length, dtype=np.float64)
-    nll1 = np.empty(length, dtype=np.float64)
-    changes = 0
-    for position in range(len(order)):
-        founder = order[position]
-        start, stop = row_ptr[founder], row_ptr[founder + 1]
-        for site in range(length):
-            nll0[site] = 0.0
-            nll1[site] = 0.0
-        for entry in range(start, stop):
-            sample = samples[entry]
-            for site in range(length):
-                counts1[site] = 0
-            begin, end = partner_ptr[entry], partner_ptr[entry + 1]
-            for at in range(begin, end):
-                partner = partners[at]
-                for site in range(length):
-                    counts1[site] += haplotypes[partner, site]
-            h, u = int(homozygous[entry]), int(unknown[entry])
-            for site in range(length):
-                count1 = counts1[site]
-                count0 = end - begin - count1
-                term0 = (
-                    (h + count0) * genotype_cost[sample, 0, site]
-                    + count1 * genotype_cost[sample, 1, site]
-                    + u * unknown_cost[sample, 0, site]
-                ) / denominator[entry]
-                term1 = (
-                    count0 * genotype_cost[sample, 1, site]
-                    + (h + count1) * genotype_cost[sample, 2, site]
-                    + u * unknown_cost[sample, 1, site]
-                ) / denominator[entry]
-                nll0[site] += term0
-                nll1[site] += term1
-        error = _fractional_sum_error(stop - start, cost_bound)
-        for site in range(length):
-            current = haplotypes[founder, site]
-            value = _fractional_guard(nll0[site], nll1[site], current, tie, error)
-            if value < 0:
-                for entry in range(start, stop):
-                    sample = samples[entry]
-                    count1 = 0
-                    begin, end = partner_ptr[entry], partner_ptr[entry + 1]
-                    for at in range(begin, end):
-                        count1 += haplotypes[partners[at], site]
-                    count0 = end - begin - count1
-                    h, u = int(homozygous[entry]), int(unknown[entry])
-                    terms0[entry - start] = (
-                        (h + count0) * genotype_cost[sample, 0, site]
-                        + count1 * genotype_cost[sample, 1, site]
-                        + u * unknown_cost[sample, 0, site]
-                    ) / denominator[entry]
-                    terms1[entry - start] = (
-                        count0 * genotype_cost[sample, 1, site]
-                        + (h + count1) * genotype_cost[sample, 2, site]
-                        + u * unknown_cost[sample, 1, site]
-                    ) / denominator[entry]
-                value = _fractional_allele(
-                    nll0[site],
-                    nll1[site],
-                    current,
-                    tie,
-                    terms0[: stop - start],
-                    terms1[: stop - start],
-                    partials,
-                    np.inf,
-                )
-            haplotypes[founder, site] = value
-            changes += value != current
-    return changes
-
-
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.float64,
-            numba.float64,
-        )
-        for c_ro in (False, True)
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
-def _fractional_sweep_parallel(
-    haplotypes,
-    order,
-    row_ptr,
-    samples,
-    homozygous,
-    unknown,
-    denominator,
-    partner_ptr,
-    partners,
-    genotype_cost,
-    unknown_cost,
-    tie,
-    cost_bound=np.inf,
-):
-    changes = 0
-    for site in prange(haplotypes.shape[1]):
-        changes += _fractional_site(
-            haplotypes,
-            site,
-            order,
-            row_ptr,
-            samples,
-            homozygous,
-            unknown,
-            denominator,
-            partner_ptr,
-            partners,
-            genotype_cost,
-            unknown_cost,
-            tie,
-            cost_bound,
-        )
-    return changes
 
 
 # ---------------------------------------------------------------------------------------------
 # Option 4B / H4 bin-indexed O(N L) RLE Gauss-Seidel kernels (singleton & fractional)
 # ---------------------------------------------------------------------------------------------
 @kernel(
-    overloads=tuple(
-        (
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-        )
-        for r_ro in (False, True)
+    overloads=(
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], b[1]:ro",
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, b[1]:ro",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _rle_singleton_buckets(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative):
     """Build per-founder CSR segment buckets + exact int64 site-weighted usage + commuting flag."""
@@ -924,26 +191,11 @@ def _rle_singleton_buckets(k, bin_starts, bin_stops, seg_offsets, seg_bstart, se
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int8, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.float64,
-        )
-        for c_ro in (False, True)
+    overloads=(
+        "i64[2], i64, i64, i64[1]*5, i8[1], i64[1], f64[3], f64[3], f64",
+        "i64[2], i64, i64, i64[1]*5, i8[1], i64[1], f64[3]:ro, f64[3]:ro, f64",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _rle_singleton_sweep_tile(
     haplotypes,
@@ -960,7 +212,7 @@ def _rle_singleton_sweep_tile(
     unknown_cost_by_sample,
     tie,
 ):
-    """Exact O(N * tile_len) RLE singleton sweep on sites [t_lo, t_hi)."""
+    """SIMD-vectorized O(N * tile_len) RLE singleton sweep on sites [t_lo, t_hi)."""
     width = t_hi - t_lo
     nll0 = np.empty(width, dtype=np.float64)
     nll1 = np.empty(width, dtype=np.float64)
@@ -985,76 +237,60 @@ def _rle_singleton_sweep_tile(
                 lo = t_lo
             if hi > t_hi:
                 hi = t_hi
+            seg_len = hi - lo
+            base = lo - t_lo
             s = f_sample[entry]
             kind = f_kind[entry]
+            dst0 = nll0[base : base + seg_len]
+            dst1 = nll1[base : base + seg_len]
             if kind == 0:
-                cost0 = genotype_cost_by_sample[s, 0]
-                cost2 = genotype_cost_by_sample[s, 2]
-                for l in range(lo, hi):
-                    o = l - t_lo
-                    nll0[o] += cost0[l]
-                    nll1[o] += cost2[l]
+                cost0 = genotype_cost_by_sample[s, 0, lo:hi]
+                cost2 = genotype_cost_by_sample[s, 2, lo:hi]
+                for i in range(seg_len):
+                    dst0[i] += cost0[i]
+                    dst1[i] += cost2[i]
             elif kind == 1:
-                partner_alleles = haplotypes[f_partner[entry]]
-                bits0 = cost_bits[s, 0]
-                bits1 = cost_bits[s, 1]
-                bits2 = cost_bits[s, 2]
-                for l in range(lo, hi):
-                    o = l - t_lo
-                    mask = -partner_alleles[l]
-                    pick0[o] = (bits1[l] & mask) | (bits0[l] & ~mask)
-                    pick1[o] = (bits2[l] & mask) | (bits1[l] & ~mask)
-                for l in range(lo, hi):
-                    o = l - t_lo
-                    nll0[o] += picked0[o]
-                    nll1[o] += picked1[o]
+                partner_alleles = haplotypes[f_partner[entry], lo:hi]
+                bits0 = cost_bits[s, 0, lo:hi]
+                bits1 = cost_bits[s, 1, lo:hi]
+                bits2 = cost_bits[s, 2, lo:hi]
+                for i in range(seg_len):
+                    mask = -partner_alleles[i]
+                    pick0[i] = (bits1[i] & mask) | (bits0[i] & ~mask)
+                    pick1[i] = (bits2[i] & mask) | (bits1[i] & ~mask)
+                for i in range(seg_len):
+                    dst0[i] += picked0[i]
+                    dst1[i] += picked1[i]
             else:
-                unknown0 = unknown_cost_by_sample[s, 0]
-                unknown1 = unknown_cost_by_sample[s, 1]
-                for l in range(lo, hi):
-                    o = l - t_lo
-                    nll0[o] += unknown0[l]
-                    nll1[o] += unknown1[l]
-        alleles = haplotypes[founder]
-        for l in range(t_lo, t_hi):
-            o = l - t_lo
-            current = alleles[l]
+                unknown0 = unknown_cost_by_sample[s, 0, lo:hi]
+                unknown1 = unknown_cost_by_sample[s, 1, lo:hi]
+                for i in range(seg_len):
+                    dst0[i] += unknown0[i]
+                    dst1[i] += unknown1[i]
+        alleles = haplotypes[founder, t_lo:t_hi]
+        for o in range(width):
+            current = alleles[o]
             difference = nll0[o] - nll1[o]
             if difference < 0.0:
                 difference = -difference
-            if difference < tie:
+            if difference == 0.0 or difference < tie:
                 value = current
             elif nll0[o] < nll1[o]:
                 value = 0
             else:
                 value = 1
-            alleles[l] = value
+            alleles[o] = value
             if value != current:
                 changes += 1
     return changes
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.float64,
-            numba.boolean,
-        )
-        for r_ro in (False, True)
+    overloads=(
+        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b",
+        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def rle_singleton_step(
     haplotypes,
@@ -1104,26 +340,10 @@ def rle_singleton_step(
 
 @kernel(
     overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.float64,
-            numba.boolean,
-            numba.int64,
-        ),
+        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro,"
+        " b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, i64"
     ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    cache=True, parallel=True, nogil=True,
 )
 def _rle_singleton_step_parallel(
     haplotypes,
@@ -1179,26 +399,14 @@ def _rle_singleton_step_parallel(
 
 
 @kernel(
-    overloads=tuple(
+    overloads=(
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], i32[1], i32[1], i64[1]:ro, i64[1]:ro, b[1]:ro",
         (
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-        )
-        for r_ro in (False, True)
+            "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro,"
+            " i32[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, b[1]:ro"
+        ),
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _rle_fractional_buckets(
     k,
@@ -1436,31 +644,41 @@ def _rle_fractional_buckets(
     )
 
 
-@kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.uint8, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.types.Array(numba.float64, 3, "C", readonly=c_ro),
-            numba.float64,
-            numba.float64,
+def fractional_buckets(mask: np.ndarray, k: int):
+    """Sparse founder/sample entries and integer state counts for a whole-block tie mask."""
+    k = int(k)
+    n = int(mask.shape[0])
+    dummy_asg = np.full((n, 2), k, dtype=np.int64)
+    rle = whole_block_bin_assignments(k, 1, dummy_asg, mask)
+    first, second = pair_indices(k)
+    uninf = np.zeros(n, dtype=np.bool_)
+    uninf.setflags(write=False)
+    row_ptr, samples, _lo, _hi, homozygous, unknown, denominator, partner_ptr, partners, usage, _comm = (
+        _rle_fractional_buckets(
+            k,
+            rle.bin_starts,
+            rle.bin_stops,
+            rle.seg_offsets,
+            rle.seg_bstart,
+            rle.seg_bstop,
+            rle.seg_a,
+            rle.seg_b,
+            rle.tie_offsets,
+            rle.tie_states,
+            first,
+            second,
+            uninf,
         )
-        for c_ro in (False, True)
+    )
+    return row_ptr, samples, homozygous, unknown, denominator, partner_ptr, partners, usage
+
+
+@kernel(
+    overloads=(
+        "i64[2], i64, i64, i64[1]*5, u8[1], u8[1], i64[1]*3, f64[3], f64[3], f64, f64",
+        "i64[2], i64, i64, i64[1]*5, u8[1], u8[1], i64[1]*3, f64[3]:ro, f64[3]:ro, f64, f64",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _rle_fractional_sweep_tile(
     haplotypes,
@@ -1481,7 +699,7 @@ def _rle_fractional_sweep_tile(
     tie,
     cost_bound,
 ):
-    """Exact O(N * tile_len) fractional RLE sweep on [t_lo, t_hi) with certified accurate-sum fallback."""
+    """SIMD-vectorized O(N * tile_len) fractional RLE sweep on [t_lo, t_hi) with certified accurate-sum fallback."""
     n_samples = genotype_cost.shape[0]
     width = t_hi - t_lo
     terms0 = np.empty(n_samples, dtype=np.float64)
@@ -1509,35 +727,35 @@ def _rle_fractional_sweep_tile(
                 lo = t_lo
             if hi > t_hi:
                 hi = t_hi
+            seg_len = hi - lo
+            base = lo - t_lo
             sample = samples[entry]
             begin, end = partner_ptr[entry], partner_ptr[entry + 1]
-            for l in range(lo, hi):
-                counts1[l - t_lo] = 0
+            c1_dst = counts1[base : base + seg_len]
+            for i in range(seg_len):
+                c1_dst[i] = 0
             for at in range(begin, end):
-                partner = partners[at]
-                for l in range(lo, hi):
-                    counts1[l - t_lo] += haplotypes[partner, l]
-            h = int(homozygous[entry])
-            u = int(unknown[entry])
-            denom = denominator[entry]
+                p_row = haplotypes[partners[at], lo:hi]
+                for i in range(seg_len):
+                    c1_dst[i] += p_row[i]
+            h = float(homozygous[entry])
+            u = float(unknown[entry])
+            inv_denom = 1.0 / float(denominator[entry])
             n_part = end - begin
-            for l in range(lo, hi):
-                o = l - t_lo
-                c1 = counts1[o]
+            g0 = genotype_cost[sample, 0, lo:hi]
+            g1 = genotype_cost[sample, 1, lo:hi]
+            g2 = genotype_cost[sample, 2, lo:hi]
+            u0 = unknown_cost[sample, 0, lo:hi]
+            u1 = unknown_cost[sample, 1, lo:hi]
+            dst0 = nll0[base : base + seg_len]
+            dst1 = nll1[base : base + seg_len]
+            nt_dst = n_terms[base : base + seg_len]
+            for i in range(seg_len):
+                c1 = c1_dst[i]
                 c0 = n_part - c1
-                term0 = (
-                    (h + c0) * genotype_cost[sample, 0, l]
-                    + c1 * genotype_cost[sample, 1, l]
-                    + u * unknown_cost[sample, 0, l]
-                ) / denom
-                term1 = (
-                    c0 * genotype_cost[sample, 1, l]
-                    + (h + c1) * genotype_cost[sample, 2, l]
-                    + u * unknown_cost[sample, 1, l]
-                ) / denom
-                nll0[o] += term0
-                nll1[o] += term1
-                n_terms[o] += 1
+                dst0[i] += ((h + c0) * g0[i] + c1 * g1[i] + u * u0[i]) * inv_denom
+                dst1[i] += (c0 * g1[i] + (h + c1) * g2[i] + u * u1[i]) * inv_denom
+                nt_dst[i] += 1
 
         for l in range(t_lo, t_hi):
             o = l - t_lo
@@ -1554,18 +772,18 @@ def _rle_fractional_sweep_tile(
                         for at in range(begin, end):
                             c1 += haplotypes[partners[at], l]
                         c0 = (end - begin) - c1
-                        h = int(homozygous[entry])
-                        u = int(unknown[entry])
+                        h_i = int(homozygous[entry])
+                        u_i = int(unknown[entry])
                         denom = denominator[entry]
                         terms0[cnt] = (
-                            (h + c0) * genotype_cost[sample, 0, l]
+                            (h_i + c0) * genotype_cost[sample, 0, l]
                             + c1 * genotype_cost[sample, 1, l]
-                            + u * unknown_cost[sample, 0, l]
+                            + u_i * unknown_cost[sample, 0, l]
                         ) / denom
                         terms1[cnt] = (
                             c0 * genotype_cost[sample, 1, l]
-                            + (h + c1) * genotype_cost[sample, 2, l]
-                            + u * unknown_cost[sample, 1, l]
+                            + (h_i + c1) * genotype_cost[sample, 2, l]
+                            + u_i * unknown_cost[sample, 1, l]
                         ) / denom
                         cnt += 1
                 value = _fractional_allele(
@@ -1577,31 +795,17 @@ def _rle_fractional_sweep_tile(
 
 
 @kernel(
-    overloads=tuple(
+    overloads=(
         (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=r_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.float64,
-            numba.boolean,
-            numba.float64,
-        )
-        for r_ro in (False, True)
+            "i64[2], i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], i32[1], i32[1],"
+            " i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64"
+        ),
+        (
+            "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro,"
+            " i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64"
+        ),
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def rle_fractional_step(
     haplotypes,
@@ -1684,31 +888,10 @@ def rle_fractional_step(
 
 @kernel(
     overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.float64,
-            numba.boolean,
-            numba.float64,
-            numba.int64,
-        ),
+        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro,"
+        " i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64, i64"
     ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    cache=True, parallel=True, nogil=True,
 )
 def _rle_fractional_step_parallel(
     haplotypes,
@@ -1809,230 +992,120 @@ def update_founders(
 ) -> int | tuple[int, bool] | tuple[int, bool, bool]:
     """One H sweep; an explicit schedule reverses only exact positive-usage ties.
 
-    When ``bin_assignments`` is supplied, uses the exact O(N L) bin-indexed RLE sweep (delegating
-    untied non-switching panels to the fast whole-block vectorized path).
+    Runs through the unified O(N L) SIMD-vectorized bin-indexed RLE sweep (wrapping whole-block
+    ``assignments`` / ``tie_mask`` as a 1-bin :class:`BinAssignments` when ``bin_assignments`` is
+    omitted).
     """
-    k = haplotypes.shape[0]
+    k = int(haplotypes.shape[0])
+    length = int(haplotypes.shape[1])
     reverse = bool(schedule_reverse)
 
     if bin_assignments is not None:
         rle = bin_assignments
-        has_ties = len(rle.tie_states) > 0
-        single_seg = len(rle.seg_a) == workspace.samples and rle.n_bins > 0
-        if not has_ties and single_seg:
-            (
-                homozygous,
-                with_partner,
-                with_unknown,
-                partner,
-                n_homozygous,
-                n_with_partner,
-                n_with_unknown,
-                usage,
-            ) = founder_buckets(assignments, k)
-            order = usage_order(usage, reverse)
-            if workspace.threads == 1:
-                changes = int(
-                    sweep_one_thread(
-                        haplotypes,
-                        order,
-                        homozygous,
-                        with_partner,
-                        with_unknown,
-                        partner,
-                        n_homozygous,
-                        n_with_partner,
-                        n_with_unknown,
-                        workspace.genotype_cost_by_sample,
-                        workspace.unknown_cost_by_sample,
-                        workspace.h_policy.quantum(),
-                    )
-                )
-            else:
-                changes = int(
-                    _sweep_site_parallel(
-                        haplotypes,
-                        order,
-                        homozygous,
-                        with_partner,
-                        with_unknown,
-                        partner,
-                        n_homozygous,
-                        n_with_partner,
-                        n_with_unknown,
-                        workspace.genotype_cost_by_site,
-                        workspace.unknown_cost_by_site,
-                        workspace.h_policy.quantum(),
-                    )
-                )
-            tied = bool(np.any(usage[order[1:]] == usage[order[:-1]]))
-            commuting = (not tied) or bool(_singleton_usage_commutes(usage, partner, n_with_partner))
-        elif not has_ties:
-            threads = workspace.threads
-            if threads == 1:
-                changes_i, tied_b, comm_b = rle_singleton_step(
-                    haplotypes,
-                    rle.bin_starts,
-                    rle.bin_stops,
-                    rle.seg_offsets,
-                    rle.seg_bstart,
-                    rle.seg_bstop,
-                    rle.seg_a,
-                    rle.seg_b,
-                    workspace.uninformative,
-                    workspace.genotype_cost_by_sample,
-                    workspace.unknown_cost_by_sample,
-                    workspace.h_policy.quantum(),
-                    reverse,
-                )
-            else:
-                changes_i, tied_b, comm_b = _rle_singleton_step_parallel(
-                    haplotypes,
-                    rle.bin_starts,
-                    rle.bin_stops,
-                    rle.seg_offsets,
-                    rle.seg_bstart,
-                    rle.seg_bstop,
-                    rle.seg_a,
-                    rle.seg_b,
-                    workspace.uninformative,
-                    workspace.genotype_cost_by_sample,
-                    workspace.unknown_cost_by_sample,
-                    workspace.h_policy.quantum(),
-                    reverse,
-                    threads * 4,
-                )
-            changes, tied, commuting = int(changes_i), bool(tied_b), bool(comm_b)
+        uninformative = workspace.uninformative
+    else:
+        if tie_mask is None:
+            from .assign import tie_mask as membership
+
+            inferred = membership(workspace, haplotypes)
+            mask_arg = inferred if bool(np.any(np.count_nonzero(inferred, axis=1) > 1)) else None
         else:
-            first, second = pair_indices(k)
-            threads = workspace.threads
-            if threads == 1:
-                changes_i, tied_b, comm_b = rle_fractional_step(
-                    haplotypes,
-                    rle.bin_starts,
-                    rle.bin_stops,
-                    rle.seg_offsets,
-                    rle.seg_bstart,
-                    rle.seg_bstop,
-                    rle.seg_a,
-                    rle.seg_b,
-                    rle.tie_offsets,
-                    rle.tie_states,
-                    first,
-                    second,
-                    workspace.uninformative,
-                    workspace.genotype_cost_by_sample,
-                    workspace.unknown_cost_by_sample,
-                    workspace.h_policy.quantum(),
-                    reverse,
-                    workspace.h_term_bound,
-                )
-            else:
-                changes_i, tied_b, comm_b = _rle_fractional_step_parallel(
-                    haplotypes,
-                    rle.bin_starts,
-                    rle.bin_stops,
-                    rle.seg_offsets,
-                    rle.seg_bstart,
-                    rle.seg_bstop,
-                    rle.seg_a,
-                    rle.seg_b,
-                    rle.tie_offsets,
-                    rle.tie_states,
-                    first,
-                    second,
-                    workspace.uninformative,
-                    workspace.genotype_cost_by_sample,
-                    workspace.unknown_cost_by_sample,
-                    workspace.h_policy.quantum(),
-                    reverse,
-                    workspace.h_term_bound,
-                    threads * 4,
-                )
-            changes, tied, commuting = int(changes_i), bool(tied_b), bool(comm_b)
-        if with_transition_certificate:
-            return changes, tied, commuting
-        return (changes, tied) if with_usage_tie else changes
+            mask_arg = tie_mask
+        rle = whole_block_bin_assignments(k, length, assignments, mask_arg)
+        uninformative = np.zeros(workspace.samples, dtype=np.bool_)
+        uninformative.setflags(write=False)
 
-    # Whole-block legacy path (when bin_assignments is omitted in unit fixtures).
-    if tie_mask is None:
-        from .assign import tie_mask as membership
-
-        tie_mask = membership(workspace, haplotypes)
-    fractional = np.any(np.count_nonzero(tie_mask, axis=1) > 1)
-    if fractional:
-        buckets = fractional_buckets(tie_mask, k)
-        usage = buckets[-1]
-        order = usage_order(usage, reverse)
-        sweep = fractional_sweep_one_thread if workspace.threads == 1 else _fractional_sweep_parallel
-        changes = int(
-            sweep(
+    has_ties = len(rle.tie_states) > 0
+    threads = workspace.threads
+    if not has_ties:
+        if threads == 1:
+            changes_i, tied_b, comm_b = rle_singleton_step(
                 haplotypes,
-                order,
-                *buckets[:-1],
+                rle.bin_starts,
+                rle.bin_stops,
+                rle.seg_offsets,
+                rle.seg_bstart,
+                rle.seg_bstop,
+                rle.seg_a,
+                rle.seg_b,
+                uninformative,
                 workspace.genotype_cost_by_sample,
                 workspace.unknown_cost_by_sample,
                 workspace.h_policy.quantum(),
-                workspace.h_term_bound,
-            )
-        )
-    else:
-        (homozygous, with_partner, with_unknown, partner, n_homozygous, n_with_partner, n_with_unknown, usage) = (
-            founder_buckets(assignments, k)
-        )
-        order = usage_order(usage, reverse)
-        if workspace.threads == 1:
-            changes = int(
-                sweep_one_thread(
-                    haplotypes,
-                    order,
-                    homozygous,
-                    with_partner,
-                    with_unknown,
-                    partner,
-                    n_homozygous,
-                    n_with_partner,
-                    n_with_unknown,
-                    workspace.genotype_cost_by_sample,
-                    workspace.unknown_cost_by_sample,
-                    workspace.h_policy.quantum(),
-                )
+                reverse,
             )
         else:
-            changes = int(
-                _sweep_site_parallel(
-                    haplotypes,
-                    order,
-                    homozygous,
-                    with_partner,
-                    with_unknown,
-                    partner,
-                    n_homozygous,
-                    n_with_partner,
-                    n_with_unknown,
-                    workspace.genotype_cost_by_site,
-                    workspace.unknown_cost_by_site,
-                    workspace.h_policy.quantum(),
-                )
+            changes_i, tied_b, comm_b = _rle_singleton_step_parallel(
+                haplotypes,
+                rle.bin_starts,
+                rle.bin_stops,
+                rle.seg_offsets,
+                rle.seg_bstart,
+                rle.seg_bstop,
+                rle.seg_a,
+                rle.seg_b,
+                uninformative,
+                workspace.genotype_cost_by_sample,
+                workspace.unknown_cost_by_sample,
+                workspace.h_policy.quantum(),
+                reverse,
+                threads * 4,
             )
-    tied = bool(np.any(usage[order[1:]] == usage[order[:-1]]))
+    else:
+        first, second = pair_indices(k)
+        if threads == 1:
+            changes_i, tied_b, comm_b = rle_fractional_step(
+                haplotypes,
+                rle.bin_starts,
+                rle.bin_stops,
+                rle.seg_offsets,
+                rle.seg_bstart,
+                rle.seg_bstop,
+                rle.seg_a,
+                rle.seg_b,
+                rle.tie_offsets,
+                rle.tie_states,
+                first,
+                second,
+                uninformative,
+                workspace.genotype_cost_by_sample,
+                workspace.unknown_cost_by_sample,
+                workspace.h_policy.quantum(),
+                reverse,
+                workspace.h_term_bound,
+            )
+        else:
+            changes_i, tied_b, comm_b = _rle_fractional_step_parallel(
+                haplotypes,
+                rle.bin_starts,
+                rle.bin_stops,
+                rle.seg_offsets,
+                rle.seg_bstart,
+                rle.seg_bstop,
+                rle.seg_a,
+                rle.seg_b,
+                rle.tie_offsets,
+                rle.tie_states,
+                first,
+                second,
+                uninformative,
+                workspace.genotype_cost_by_sample,
+                workspace.unknown_cost_by_sample,
+                workspace.h_policy.quantum(),
+                reverse,
+                workspace.h_term_bound,
+                threads * 4,
+            )
+    changes, tied, commuting = int(changes_i), bool(tied_b), bool(comm_b)
     if with_transition_certificate:
-        commuting = not tied or (
-            _fractional_usage_commutes(usage, buckets[0], buckets[5], buckets[6])
-            if fractional
-            else _singleton_usage_commutes(usage, partner, n_with_partner)
-        )
-        return changes, tied, bool(commuting)
+        return changes, tied, commuting
     return (changes, tied) if with_usage_tie else changes
 
 
 __all__ = [
     "update_founders",
-    "founder_buckets",
     "usage_order",
     "fractional_buckets",
-    "sweep_one_thread",
-    "fractional_sweep_one_thread",
     "rle_singleton_step",
     "rle_fractional_step",
 ]

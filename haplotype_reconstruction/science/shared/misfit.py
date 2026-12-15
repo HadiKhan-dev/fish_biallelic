@@ -65,29 +65,38 @@ def cohort_law(cohort: np.ndarray | None, shape: tuple[int, int], *, copy: bool 
     return out
 
 
+_SITE_FREQUENCY_FLOOR = 1e-12
+
+
 def alt_frequency(cohort: np.ndarray) -> np.ndarray:
     """float64[...]: the ALT allele frequency q2 + q1 / 2 of homozygote shares (q0, q2) on the last axis."""
     q0, q2 = cohort[..., 0], cohort[..., 1]
-    return q2 + 0.5 * np.maximum(0.0, 1.0 - q0 - q2)
+    return q2 + 0.5 * np.maximum(0.0, 1.0 - (q0 + q2))
 
 
 def site_frequency(law: np.ndarray) -> np.ndarray:
     """float64[L]: the sites' cohort ALT allele frequency, the mean over samples of alt_frequency(law) for homozygote
     shares ``law`` float64[N, L, 2] (one number per site: a founder row is no sample's copy)."""
-    return np.ascontiguousarray(np.mean(alt_frequency(law), axis=0))
+    if law.shape[0] == 0:
+        return np.full(law.shape[1], 0.5, dtype=np.float64)
+    freq = np.mean(alt_frequency(law), axis=0)
+    return np.ascontiguousarray(np.clip(freq, _SITE_FREQUENCY_FLOOR, 1.0 - _SITE_FREQUENCY_FLOOR))
 
 
 def row_code(rows: np.ndarray, frequency: np.ndarray, undetermined: np.ndarray | None = None) -> np.ndarray:
     """float64[K]: the code length (nats) of each binary row int[K, L] as a haplotype drawn from the cohort, the sum
     over sites of -log f for an ALT allele and -log(1 - f) for a REF allele (``frequency`` float64[L]). The founder
     prior: a founder row and an unexplained copy are the same object, a haplotype the cohort law generates.
-    ``undetermined`` bool[K, L]: alleles the data do not determine (no observed carrier); they are priced at the
-    cohort's more frequent allele, -log max(f, 1 - f), whatever value the fit left there."""
+    ``undetermined`` bool[K, L]: alleles the data do not determine (no observed carrier); they (and uncalled ``< 0``
+    entries) are priced at the cohort's more frequent allele, -log max(f, 1 - f), whatever value the fit left there."""
     rows = np.asarray(rows)
     log_alt, log_ref = np.log(frequency), np.log1p(-frequency)
     cost = -np.where(rows == 1, log_alt[None, :], log_ref[None, :])
+    uncalled = rows < 0
     if undetermined is not None:
-        cost = np.where(undetermined, -np.maximum(log_alt, log_ref)[None, :], cost)
+        uncalled = uncalled | np.asarray(undetermined, dtype=bool)
+    if np.any(uncalled):
+        cost = np.where(uncalled, -np.maximum(log_alt, log_ref)[None, :], cost)
     return cost.sum(axis=1)
 
 

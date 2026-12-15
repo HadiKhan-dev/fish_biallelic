@@ -169,7 +169,6 @@ def test_selection_adds_the_founder_priors_log_odds_to_its_one_bit_gains():
 
 def test_every_stage_reads_the_shared_mass_tract_and_failure_process():
     from haplotype_reconstruction.science.assembly.parameters import LinkerParameters
-    from haplotype_reconstruction.science.pedigree.relationship_parameters import RelationshipParameters
     from haplotype_reconstruction.science.phase.parameters import PhaseParameters
     from haplotype_reconstruction.science.selection.parameters import PathModelParameters
 
@@ -180,9 +179,6 @@ def test_every_stage_reads_the_shared_mass_tract_and_failure_process():
     assert linker.error_fraction == TRACT_SHARE and linker.error_tract_bp == TRACT_LENGTH_BP
     phase = PhaseParameters()
     assert phase.failure_rate == FAILURE_RATE and phase.failure_length == FAILURE_LENGTH
-    relationship = RelationshipParameters()
-    assert not hasattr(relationship, "failure_region_rate")
-    assert not hasattr(relationship, "failure_region_length")
     assert 0.0 < TRACT_SHARE < 0.5 and TRACT_LENGTH_BP > 0.0
     assert FAILURE_RATE > 0.0 and FAILURE_LENGTH > 0.0
 

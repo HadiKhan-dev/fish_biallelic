@@ -344,7 +344,7 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
     """Publish the contig's contamination cells."""
     del resolved
     from ..evidence import records as evidence_records
-    from ..inputs.products import required_product, task_inputs
+    from ..inputs.products import task_inputs
     from . import records as painting_records
 
     reader, store = task_inputs(root)
@@ -352,7 +352,11 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
     request = expected(store, reader.manifest, product="cells", contig=contig)
     with claim(file, CELLS, request.identity, blocking=False) as needed:
         if needed:
-            painting = required_product(reader, painting_records, "painting", contig)
+            # A23-P3: skip loading assembly panels, packed_emissions, and genotype_laws (never read here).
+            painting = reader.require(
+                reader.request(painting_records, "painting", contig, panels=False, emissions=False, genotypes=False),
+                contig,
+            )
             evidence_request = evidence_records.expected(store, reader.manifest, product="evidence", contig=contig)
             # counts and positions only (the likelihoods are not read here); rows follow the manifest's sample axis
             arrays = evidence_records.load_arrays(file, ("counts", "positions"),
@@ -361,12 +365,15 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
             if decisions is None:
                 raise InvariantError(f"{contig}: contamination cells require the evidence summary")
             counts = np.asarray(arrays["counts"])
-            alt = counts[:, :, 1].astype(np.int64)
-            depth = counts.sum(axis=2, dtype=np.int64)
-            del counts
+            # A36-12: keep alt/depth in int32 (halves RAM vs int64) and free arrays + painting immediately.
+            alt = counts[:, :, 1].astype(np.int32)
+            depth = counts.sum(axis=2, dtype=np.int32)
+            positions = np.asarray(arrays["positions"])
+            del counts, arrays
             laws = science.painted_genotype_laws(
-                painting, np.asarray(arrays["positions"]), search_alleles_reversed=False,
+                painting, positions, search_alleles_reversed=False,
             )
+            del painting, positions
             sample_ids = tuple(str(x) for x in reader.manifest["sample_ids"])
             if len(sample_ids) != alt.shape[0]:
                 raise InvariantError(f"{contig}: evidence rows differ from the manifest's sample axis")
@@ -430,9 +437,18 @@ def _soft_sites(payload) -> list:
             for a, b in zip(stops - counts, stops, strict=True)]
 
 
+def _select_donor(candidates: np.ndarray, ranking: np.ndarray, sample_ids: tuple[str, ...]) -> int:
+    """Pick the highest-ranked finite donor candidate, breaking exact ties deterministically by sample_ids."""
+    finite_rank = np.where(np.isfinite(ranking), ranking, -np.inf)
+    best_score = float(finite_rank.max())
+    tied = np.flatnonzero(finite_rank == best_score)
+    return int(min((int(candidates[k]) for k in tied), key=lambda idx: (sample_ids[idx], idx)))
+
+
 def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     """Publish the run's contamination decision from every analysed contig's cells."""
-    del resolved, team
+    del resolved
+    from itertools import batched
     from ..inputs.products import task_inputs
 
     reader, store = task_inputs(root)
@@ -440,23 +456,32 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     request = expected(store, manifest, product="contamination")
     with claim(store.run, CONTAMINATION, request.identity, blocking=False) as needed:
         if needed:
-            totals: dict[str, Any] = {}
-            heterozygotes, sites, soft_parts = [], [], []
-            for contig in AnalysisContigs.from_manifest(manifest).included:
+            contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
+
+            def _load_cells(contig: str) -> dict[str, Any]:
                 part = expected(store, manifest, product="cells", contig=contig)
                 saved = resume(store.contig(contig), CELLS, part.identity)
                 if saved is None:
                     raise InvariantError(
                         f"the contamination decision requires every analysed contig's cells ({contig})"
                     )
-                payload = saved.payload
-                for name in ("population_alt", "population_ref", "donor_alt", "donor_ref"):
-                    value = np.asarray(payload[name], dtype=np.float64)
-                    totals[name] = value if name not in totals else totals[name] + value
-                heterozygotes.append(np.asarray(payload["heterozygote"], dtype=np.float64))
-                sites.append(np.asarray(payload["painted_sites"], dtype=np.float64))
-                soft_parts.append(_soft_sites(payload))
-                sample_ids = tuple(payload["sample_ids"])
+                return saved.payload
+
+            totals: dict[str, Any] = {}
+            heterozygotes, sites, soft_parts = [], [], []
+            # A23-P6: load contig CELLS in bounded parallel batches instead of serial I/O while holding the team.
+            io_batch = max(1, min(4, int(team)))
+            for batch in batched(contigs, io_batch, strict=False):
+                payloads = [_load_cells(batch[0])] if len(batch) == 1 else threaded_each(_load_cells, batch)
+                for payload in payloads:
+                    for name in ("population_alt", "population_ref", "donor_alt", "donor_ref"):
+                        value = np.asarray(payload[name], dtype=np.float64)
+                        totals[name] = value if name not in totals else totals[name] + value
+                    heterozygotes.append(np.asarray(payload["heterozygote"], dtype=np.float64))
+                    sites.append(np.asarray(payload["painted_sites"], dtype=np.float64))
+                    soft_parts.append(_soft_sites(payload))
+                    sample_ids = tuple(payload["sample_ids"])
+                del payloads
             weights = np.maximum(np.stack(sites), 1.0)
             heterozygote = (np.stack(heterozygotes) * weights).sum(axis=0) / weights.sum(axis=0)
             n = len(heterozygote)
@@ -464,11 +489,18 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
             del soft_parts
             # the zero-alpha reference only where the flag's zero-median fallback can read it
             support_from = science.support_floor(CONTAMINATION_ALPHA_FLOOR, CONTAMINATION_Z_FLOOR)
-            population = threaded_each(
-                lambda i: science.fit_population(totals["population_alt"][i], totals["population_ref"][i],
-                                                 float(heterozygote[i]), soft[i], support_from=support_from),
-                range(n),
-            )
+
+            def _fit_library(i: int):
+                fit = science.fit_population(
+                    totals["population_alt"][i], totals["population_ref"][i],
+                    float(heterozygote[i]), soft[i], support_from=support_from,
+                )
+                # A36-12: release per-library SoftSites & cached_property arrays immediately after fitting.
+                soft[i] = None
+                return fit
+
+            population = threaded_each(_fit_library, range(n))
+            del soft
             _, _, flags = science.population_flags(
                 population, alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
             )
@@ -482,7 +514,8 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
                 ranking = science.donor_statistics(totals["donor_alt"][i, candidates],
                                                    totals["donor_ref"][i, candidates], float(heterozygote[i]),
                                                    errors[candidates])
-                j = int(candidates[int(np.argmax(ranking))])  # first maximum: the smaller index on ties
+                # A23-B9 + A37-15b: mask non-finite entries before argmax and break exact ties by sample_ids.
+                j = _select_donor(candidates, ranking, sample_ids)
                 best = science.fit_donor(totals["donor_alt"][i, j], totals["donor_ref"][i, j],
                                          float(heterozygote[i]), float(errors[j]))
                 same = science.same_homozygote_fraction(totals["donor_alt"][i, j], totals["donor_ref"][i, j])
@@ -604,10 +637,11 @@ def corrected_evidence_with_rows(
 
 def cells_task(key, context: StageRun) -> Task:
     """A contig's contamination cells."""
+    # A23-P6 / A35-06: cap narrow I/O-bound cells task at 4 cores so peer contigs overlap instead of stalling.
     return Task(
         key, cells_run, (context.root, key.scope, context.resolved),
         outputs=(RecordKey(key.scope, CELLS),),
-        resources=ResourceRequest(1, context.cores), thread_argument="team",
+        resources=ResourceRequest(1, max(1, min(context.cores, 4))), thread_argument="team",
     )
 
 

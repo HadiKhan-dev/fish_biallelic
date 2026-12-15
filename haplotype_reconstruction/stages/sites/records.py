@@ -11,58 +11,38 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ...contracts.release import ReleasedSites
 from ...core.errors import InvariantError
+from ..record_support import DataclassAdapter, RecordReader, dataclass_reader, stage_derivation
 
 if TYPE_CHECKING:
-    from ...contracts.release import ReleasedSites
     from ...store.store import CheckpointStore
 
 
 @dataclass(frozen=True)
-class SitesAdapter:
+class SitesAdapter(DataclassAdapter[ReleasedSites]):
     """Schema-one storage codec for the option-free ReleasedSites publication."""
 
+    record_type: type[ReleasedSites] = ReleasedSites
     schema: int = 1
-
-    def encode(self, record: ReleasedSites) -> Mapping[str, object]:
-        from ...contracts.payload import to_payload
-
-        return to_payload(record)
-
-    def decode(self, payload: Mapping[str, object]) -> ReleasedSites:
-        from ...contracts.payload import from_payload
-        from ...contracts.release import ReleasedSites
-        from ...contracts.roles import require_schema
-
-        require_schema(payload, self.schema)
-        return from_payload(ReleasedSites, payload)
 
 
 def derivation(evidence_identity: str, payload_identity: str, *, synthetic: bool = False) -> str:
     """Bind upstream evidence, consumed observations and source/stage code, without export options."""
-    from ...store.identity import code_dependency_identity
-    from ...store.protocol import Derivation, NumericalPolicy
-
-    roots = ("stages.sites.tasks", "stages.inputs.sources", "stages.inputs.vcf_alleles")
-    return Derivation(
-        code=code_dependency_identity(roots),
-        parameters={"synthetic": synthetic},
-        numerical_policy=NumericalPolicy.current(),
-        inputs={"evidence": evidence_identity, "payload": payload_identity},
+    # A07-10: real VCF sites depend on inputs.vcf, not inputs.sources (keeping 13 simulation.* mods out).
+    source_root = "stages.inputs.sources" if synthetic else "stages.inputs.vcf"
+    roots = ("stages.sites.tasks", source_root, "stages.inputs.vcf_alleles")
+    return stage_derivation(
+        roots,
+        {"synthetic": synthetic},
+        {"evidence": evidence_identity, "payload": payload_identity},
         schema=1,
     ).identity
 
 
-@dataclass(frozen=True)
-class SitesReader:
+def SitesReader(identity: str, key: str = "sites", schema: int = 1) -> RecordReader[ReleasedSites]:
     """Results read request computed from verified upstream derivations, never the sites envelope."""
-
-    identity: str
-    key: str = "sites"
-    schema: int = 1
-
-    def decode(self, payload: Mapping[str, object]) -> ReleasedSites:
-        return SitesAdapter().decode(payload)
+    return dataclass_reader(ReleasedSites, identity, key, schema=schema)
 
 
 def expected(
@@ -73,7 +53,7 @@ def expected(
     contig: str,
     evidence_identity: str | None = None,
     payload_identity: str | None = None,
-) -> SitesReader:
+) -> RecordReader[ReleasedSites]:
     """Recompute the sites request from evidence and the immutable source binding.
 
     Composition may pass checked upstream identities explicitly. Otherwise EV3's
@@ -98,7 +78,21 @@ def expected(
     return SitesReader(derivation(evidence_identity, payload_identity, synthetic=synthetic))
 
 
-def result_reader(store, manifest, *, product, contig, evidence_identity=None, payload_identity=None):
+def result_reader(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    *,
+    product: str,
+    contig: str,
+    evidence_identity: str | None = None,
+    payload_identity: str | None = None,
+) -> RecordReader[ReleasedSites]:
     """Expose the same expected sites request to read-only consumers."""
-    return expected(store, manifest, product=product, contig=contig,
-                    evidence_identity=evidence_identity, payload_identity=payload_identity)
+    return expected(
+        store,
+        manifest,
+        product=product,
+        contig=contig,
+        evidence_identity=evidence_identity,
+        payload_identity=payload_identity,
+    )

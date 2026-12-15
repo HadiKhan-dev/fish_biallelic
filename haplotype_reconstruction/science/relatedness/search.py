@@ -96,7 +96,7 @@ def _agglomeration_entries(part: _Partition, first, second, gain, screen):
     full = np.empty(len(first))
     full_sib_gains(part.S, part.ll, first, second, part.logpi, full)
     entry = np.full(len(first), -np.inf)
-    positive = np.flatnonzero(full > 0)
+    positive = np.flatnonzero(full > part.parameters.gain_tolerance)
     if len(positive):
         pi, y, Y, base = screen["pi"], screen["y"], screen["Y"], screen["half_base"]
         estimate = np.empty(len(positive))
@@ -117,6 +117,44 @@ def _agglomeration_entries(part: _Partition, first, second, gain, screen):
             )
             entry[unsure] = np.where(full[unsure] > half, full[unsure], -np.inf)
     gain.put(first, second, entry)
+
+
+def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None:
+    """Shared greedy merge loop over packed upper-triangle ``gain`` with incremental ``rowmax`` maintenance."""
+    N = part.N
+    tol = part.parameters.gain_tolerance
+    rowmax = np.asarray([gain.maximum(f) for f in range(N)], dtype=np.float64)
+    while True:
+        maximum = float(rowmax.max(initial=-np.inf))
+        if maximum <= tol:
+            break
+        bound = maximum - tol
+        tied: list[tuple[int, int]] = []
+        for r in np.flatnonzero(rowmax >= bound):
+            row = gain.row(r)
+            tied.extend((int(r), int(r + 1 + c)) for c in np.flatnonzero((row > tol) & (row >= bound)))
+        f, g = tied[0] if len(tied) == 1 else max(tied, key=lambda pair: part.pair_key(*pair))
+        thread_count(part.threads)
+        part.merge(f, g, np.array([-1, -1]))
+        # family g is gone: rows whose maximum was in column g are scanned again
+        previous = np.arange(g, dtype=np.int64)
+        column = gain.get(previous, g)
+        gain.row(g)[:] = -np.inf
+        gain.put(previous, g, -np.inf)
+        recount = set(previous[(column == rowmax[:g]) & (column > -np.inf)].tolist()) | {f, g}
+        others = np.asarray([h for h in part.live() if h != f], dtype=np.int64)
+        if not len(others):
+            break
+        below = others[others < f]  # their entries (h, f) lie in column f
+        before = gain.get(below, f)
+        low, high = np.minimum(others, f), np.maximum(others, f)
+        update_merged(f, others, low, high)
+        after = gain.get(below, f)
+        rise = after > rowmax[below]
+        rowmax[below[rise]] = after[rise]
+        recount |= set(below[(before == rowmax[below]) & (after < before) & (before > -np.inf)].tolist())
+        for row_index in recount:
+            rowmax[row_index] = gain.maximum(row_index)
 
 
 def _agglomerate(part: _Partition):
@@ -153,45 +191,18 @@ def _agglomerate(part: _Partition):
         first, second = first[keep], second[keep]
         gain.values[lo:hi] = -np.inf
         _agglomeration_entries(part, first, second, gain, screen)
-    rowmax = np.asarray([gain.maximum(f) for f in range(N)])
-    while True:
-        maximum = rowmax.max()
-        if maximum <= 0:
-            break
-        bound = maximum - part.parameters.gain_tolerance
-        tied: list[tuple[int, int]] = []
-        for r in np.flatnonzero(rowmax >= bound):
-            row = gain.row(r)
-            tied.extend((int(r), int(r + 1 + c)) for c in np.flatnonzero((row > 0) & (row >= bound)))
-        f, g = tied[0] if len(tied) == 1 else max(tied, key=lambda pair: part.pair_key(*pair))
-        thread_count(part.threads)
-        part.merge(f, g, np.array([-1, -1]))
-        # family g is gone: rows whose maximum was in column g are scanned again
-        previous = np.arange(g, dtype=np.int64)
-        column = gain.get(previous, g)
-        gain.row(g)[:] = -np.inf
-        gain.put(previous, g, -np.inf)
-        recount = set(previous[(column == rowmax[:g]) & (column > -np.inf)].tolist()) | {f, g}
-        others = np.asarray([h for h in part.live() if h != f], dtype=np.int64)
-        if not len(others):
-            break
+
+    def _update_screened(f, others, low, high):
         screen_shapes(part.S, np.asarray([f], dtype=np.int64), W2, part.logpi, m, A, y, Y)
         full_base[f] = m[f].sum() - part.ll[f]
         screen["half_base"][f] = y[f].sum() - part.ll[f]
         estimate = np.empty(len(others))
         screen_one(part.S, W, m, A, full_base, f, others, estimate)
-        below = others[others < f]  # their entries (h, f) lie in column f
-        before = gain.get(below, f)
-        low, high = np.minimum(others, f), np.maximum(others, f)
         gain.put(low, high, -np.inf)
         candidates = estimate > -part.merge_error(low, high, estimate)
         _agglomeration_entries(part, low[candidates], high[candidates], gain, screen)
-        after = gain.get(below, f)
-        rise = after > rowmax[below]
-        rowmax[below[rise]] = after[rise]
-        recount |= set(below[(before == rowmax[below]) & (after < before) & (before > -np.inf)].tolist())
-        for row_index in recount:
-            rowmax[row_index] = gain.maximum(row_index)
+
+    _agglomerate_loop(part, gain, _update_screened)
 
 
 def _agglomerate_classes(part: _Partition):
@@ -205,38 +216,11 @@ def _agglomerate_classes(part: _Partition):
         hi = min(len(gain.values), lo + part.parameters.pair_batch)
         pairs = pair_indices(N, lo, hi)
         gain.values[lo:hi] = part.class_pair_entries(pairs[:, 0], pairs[:, 1])
-    rowmax = np.asarray([gain.maximum(f) for f in range(N)])
-    while True:
-        maximum = rowmax.max()
-        if maximum <= 0:
-            break
-        bound = maximum - part.parameters.gain_tolerance
-        tied: list[tuple[int, int]] = []
-        for r in np.flatnonzero(rowmax >= bound):
-            row = gain.row(r)
-            tied.extend((int(r), int(r + 1 + c)) for c in np.flatnonzero((row > 0) & (row >= bound)))
-        f, g = tied[0] if len(tied) == 1 else max(tied, key=lambda pair: part.pair_key(*pair))
-        thread_count(part.threads)
-        part.merge(f, g, np.array([-1, -1]))
-        # family g is gone: rows whose maximum was in column g are scanned again
-        previous = np.arange(g, dtype=np.int64)
-        column = gain.get(previous, g)
-        gain.row(g)[:] = -np.inf
-        gain.put(previous, g, -np.inf)
-        recount = set(previous[(column == rowmax[:g]) & (column > -np.inf)].tolist()) | {f, g}
-        others = np.asarray([h for h in part.live() if h != f], dtype=np.int64)
-        if not len(others):
-            break
-        below = others[others < f]  # their entries (h, f) lie in column f
-        before = gain.get(below, f)
-        low, high = np.minimum(others, f), np.maximum(others, f)
+
+    def _update_classed(_f, _others, low, high):
         gain.put(low, high, part.class_pair_entries(low, high))
-        after = gain.get(below, f)
-        rise = after > rowmax[below]
-        rowmax[below[rise]] = after[rise]
-        recount |= set(below[(before == rowmax[below]) & (after < before) & (before > -np.inf)].tolist())
-        for row_index in recount:
-            rowmax[row_index] = gain.maximum(row_index)
+
+    _agglomerate_loop(part, gain, _update_classed)
 
 
 def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool):
@@ -247,7 +231,12 @@ def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool):
         if part.of[p] != f or len(part.members[f]) < 2:
             return None
         rest = part.member_parent(f)[p]
-        out_gain, target = part.best_placement(p, exclude=(f,))
+        # Exclude families descending from the remaining members of f so placing p as parent of f stays acyclic (A10-B07).
+        exclude = {int(f)}
+        for m in part.members[f]:
+            if m != p:
+                exclude.update(part.blocked_for(int(m)))
+        out_gain, target = part.best_placement(p, exclude=tuple(sorted(exclude)))
         return (rest - part.ll[f]) + (out_gain - part.leave_gain(p)), target
     if part.of[p] == f:
         return None
@@ -378,20 +367,17 @@ def _moves(part: _Partition) -> int:
         part.sync_pairs(live[cols], candidates[rows])
         gains = np.full((len(candidates), len(live)), -np.inf)
         gains[rows, cols] = part.join[live[cols], candidates[rows]]
-        # Rank complete target keys once, retaining vectorised selection. Include the new singleton in the same tie
-        # rule, and keep the selected target's actual gain (not the maximum of its tolerance band).
+        # Rank complete target keys once, retaining vectorised selection. Prefer forming a new singleton (-1)
+        # whenever solo is tied with the best placement within the tolerance (zero positive evidence to join).
         family_keys = [part.key(g) for g in live]
-        singleton_keys = part.singleton_keys
-        key_rank = {key: i for i, key in enumerate(sorted(set(family_keys + singleton_keys)))}
-        keys = np.asarray([key_rank[key] for key in family_keys])
-        alone_keys = np.asarray([key_rank[singleton_keys[c]] for c in candidates])
+        key_rank = {key: i for i, key in enumerate(sorted(set(family_keys)))}
+        keys = np.asarray([key_rank[key] for key in family_keys], dtype=np.int64)
         solo = part.solo[candidates]
-        best = np.maximum(gains.max(axis=1), solo)
+        best = np.maximum(gains.max(axis=1, initial=-np.inf), solo)
+        prefer_alone = solo >= best - part.parameters.gain_tolerance
         tied = gains >= (best - part.parameters.gain_tolerance)[:, None]
         pick = np.where(tied, keys[None, :], -1).argmax(axis=1)
-        family_rank = np.where(tied, keys[None, :], -1).max(axis=1)
-        alone_rank = np.where(solo >= best - part.parameters.gain_tolerance, alone_keys, -1)
-        target = np.where(family_rank > alone_rank, live[pick], -1)
+        target = np.where(prefer_alone, -1, live[pick])
         gain = leave[candidates] + np.where(target >= 0, gains[np.arange(len(candidates)), pick], solo)
         eligible = np.where(gain > part.parameters.gain_tolerance, gain, -np.inf)
         if not np.isfinite(eligible).any():
@@ -511,6 +497,10 @@ def _merge_one(part: _Partition) -> int:
     live = part.live()
     named_of = {int(f): {int(p) for p in part.slots[f] if p >= 0} for f in live}
     member_set = {int(f): set(part.members[f]) for f in live}
+    anc_of = {
+        int(f): set().union(*(part.ancestors(p) for p in named_of[int(f)])) if named_of[int(f)] else set()
+        for f in live
+    }
     row_list: list[tuple[int, int]] = []
     parent_list: list[list[int]] = []
     for a in range(len(live)):
@@ -518,7 +508,12 @@ def _merge_one(part: _Partition) -> int:
         for b in range(a + 1, len(live)):
             g = int(live[b])
             union = named_of[f] | named_of[g]
-            if len(union) > 2 or any(p in member_set[f] or p in member_set[g] for p in union):
+            if (
+                len(union) > 2
+                or any(p in member_set[f] or p in member_set[g] for p in union)
+                or (member_set[g] & anc_of[f])
+                or (member_set[f] & anc_of[g])
+            ):
                 continue
             named = sorted(
                 {int(p) for p in (*part.slots[f], *part.slots[g]) if p >= 0}, key=lambda p: -part.evidence_rank[p]
@@ -566,25 +561,13 @@ def _merge_one(part: _Partition) -> int:
             part._merge_pairs[keys[t]] = value.copy()
     full = np.where(np.isnan(out[:, 1]) | (out[:, 0] > out[:, 1]), out[:, 0], -np.inf)
     offers = [(float(full[t]), t) for t in np.flatnonzero(full > part.parameters.gain_tolerance)]
-    for _, t in _ranked(
-        offers, tolerance=part.parameters.gain_tolerance, key=lambda offer: part.pair_key(*rows[offer[1]])
-    ):
+    if offers:
+        _, t = _ranked(
+            offers, tolerance=part.parameters.gain_tolerance, key=lambda offer: part.pair_key(*rows[offer[1]])
+        )[0]
         f, g = int(rows[t, 0]), int(rows[t, 1])
-        before = (part.slots[f].copy(), part.slots[g].copy())
-        members_g = list(part.members[g])
         part.merge(f, g, parents[t])
-        if part.acyclic():
-            return 1
-        # undo: g's members back in a family with g's old slots, f's slots restored
-        h = part.new_family(members_g)
-        for c in members_g:
-            part.members[f].remove(c)
-        part.own_sum(f)
-        part.S[f] -= part.S[h]
-        part.slots[f], part.slots[h] = before
-        part.ll[f], part.ll[h] = part.score(f), part.score(h)
-        part.touch(f)
-        part.touch(h)
+        return 1
     return 0
 
 
@@ -607,6 +590,22 @@ def fit(
     over the parental configurations [K, M, G]; C is then [N, M, G x G] (child terms over configuration pairs) and
     logpost [N, M, G] (configuration posteriors), a latent slot is the marginal over the classes and every gain
     is exact; ``composition`` is the terms' ancestry_composition (rows: the genome, then ``ranges``)."""
+    if C.shape[0] == 0:
+        return FamilyFit(
+            members=(),
+            parents=np.empty((0, 2), dtype=np.int64),
+            member_support=np.empty(0, dtype=np.float64),
+            parent_support=np.empty((0, 2), dtype=np.float64),
+            half_sib=np.empty((0, 2), dtype=np.int64),
+            half_sib_gain=np.empty(0, dtype=np.float64),
+            loglik=0.0,
+            sweeps=0,
+            converged=True,
+            search="best_improvement",
+            search_margin=0.0,
+            slot_class=np.empty((0, 2), dtype=np.int64) if class_prior is not None else None,
+            slot_class_probability=np.empty(0, dtype=np.float64) if class_prior is not None else None,
+        )
     # Partition sums borrow singleton rows before detaching on mutation. A readonly
     # task input needs an owned buffer so Numba's mutable sum list remains valid.
     C = C if C.flags.writeable else C.copy()

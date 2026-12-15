@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from ..shared.observation import misread_ordered
 
 __all__ = ["swap_classes", "pair_representatives", "unordered_pair_representatives"]
@@ -21,29 +21,22 @@ def swap_classes(minor: int) -> np.ndarray:
     return perm
 
 
-_I1 = types.Array(types.int64, 1, "C")
-_B2 = types.Array(types.boolean, 2, "C")
-_F1 = types.Array(types.float64, 1, "C")
-_F2 = types.Array(types.float64, 2, "C")
-_F3 = types.Array(types.float64, 3, "C")
-_F4 = types.Array(types.float64, 4, "C")
-_I2 = types.Array(types.int64, 2, "C")
-_I1R = types.Array(types.int64, 1, "C", readonly=True)
 # Bins per work item of the structured read projections (dimension-only scheduling: no effect on any value; the bin
 # correction's carry is a separate pass over (sample, pair), read_operator.carry_correction).
 MATRIX_CHUNK_BINS = 64
-_OVERLOADS = {
-    "_untempered_ratios": ((_F2, types.float64, types.float64, types.float64, types.float64, types.float64,
-                            types.float64, types.float64, types.float64, types.float64, _F1, types.float64),),
-    "_pair_representatives": (
-        (_F2, _I1, _I1, _I1, _I1, _I2),
-        (_F2, _I1R, _I1R, _I1, _I1, _I2),
-    ),
-    "_unordered_pair_representatives": (
-        (_F2, _I1, _I1, _I1, _I1, _I2, _B2),
-        (_F2, _I1R, _I1R, _I1, _I1, _I2, _B2),
-    ),
-}
+_OVERLOADS = overload_table(
+    {
+        "_untempered_ratios": "f64[2], f64*9, f64[1], f64",
+        "_pair_representatives": (
+            "f64[2], i64[1]*4, i64[2]",
+            "f64[2], i64[1]:ro*2, i64[1]*2, i64[2]",
+        ),
+        "_unordered_pair_representatives": (
+            "f64[2], i64[1]*4, i64[2], b[2]",
+            "f64[2], i64[1]:ro*2, i64[1]*2, i64[2], b[2]",
+        ),
+    }
+)
 
 
 @kernel(overloads=_OVERLOADS["_pair_representatives"], cache=True, parallel=True, nogil=True)
@@ -154,7 +147,7 @@ def unordered_pair_representatives(alt, bin_starts, bin_stops, first, second):
     return out_rep, out_swap
 
 
-@kernel(overloads=((_F4, _F3, types.int64, types.int64, _F2),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[4], f64[3], i64*2, f64[2]", cache=True, inline="always", nogil=True)
 def own_count_ratios(class_lik, law, sample, site, out):
     """Normalize each own genotype-configuration count law against the site's class law."""
     own = law.shape[2]
@@ -166,15 +159,14 @@ def own_count_ratios(class_lik, law, sample, site, out):
             out[config, c] = class_lik[sample, site, config, c] / mean if mean > 0.0 else 1.0
 
 
-@kernel(overloads=((types.int64, types.int64, types.float64, types.float64, types.float64, types.float64,
-                    types.float64, types.float64),), cache=True, inline="always", nogil=True)
+@kernel(overloads="i64*2, f64*6", cache=True, inline="always", nogil=True)
 def donor_ratio(config, allele, alt_count, depth, error, loss, expected, allele_misread=0.0):
     """GL-anchored count ratio for replacing an own base with an independent donor allele.
 
     The configuration indexes the recipient's observed alleles. The donor's physical allele passes through
     the same misread channel, followed by base error. Heterozygous configurations are donor-neutral.
     A carried named label bypasses this calculation and uses the own-law marginal."""
-    if depth <= 0.0 or config == 1 or config == 2:
+    if depth <= 0.0 or config == 1 or config == 2 or expected <= 0.0 or expected >= 1.0:
         return 1.0
     if allele_misread == 0.0 and allele == config // 2:
         return 1.0
@@ -184,7 +176,7 @@ def donor_ratio(config, allele, alt_count, depth, error, loss, expected, allele_
     return loss + (1.0 - loss) * (called * donor / expected + (1.0 - called) * (1.0 - donor) / (1.0 - expected))
 
 
-@kernel(overloads=((types.float64, types.float64, types.boolean),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*2, b", cache=True, inline="always", nogil=True)
 def configuration_weights(first, second, repeated_named):
     """Alleles of a repeated named label share a draw. BACKGROUND draws independently."""
     if repeated_named:

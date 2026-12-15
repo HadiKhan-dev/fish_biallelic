@@ -348,13 +348,17 @@ class CountStep:
         links = None
         if link is not None and self.linkage is not None and result.tied_winner:
             links = [link(item) for item in items]
+        symmetric = (
+            tie_rules.symmetric_members(result, links, contents=contents, reverse=self.tie_settings.reverse)
+            if result.tied_winner
+            else []
+        )
         if result.tied_winner and self.tie_counter is not None:
+            distinct_symmetric = bool(symmetric) and (
+                panel is None or len({tie_rules.panel_key(panel(items[i])) for i in symmetric}) > 1
+            )
             with self._counts:
-                self.tie_counter.note(
-                    kind + ".symmetric",
-                    inside_tie=bool(tie_rules.symmetric_members(result, links, reverse=self.tie_settings.reverse)),
-                )
-        symmetric = tie_rules.symmetric_members(result, links, reverse=self.tie_settings.reverse)
+                self.tie_counter.note(kind + ".symmetric", inside_tie=distinct_symmetric)
         if symmetric and panel is not None and self.choose_panel is not None:
             chosen = self.choose_panel(kind, [panel(items[i]) for i in symmetric], [values[i] for i in symmetric], key)
             return items[symmetric[chosen]]
@@ -419,11 +423,14 @@ class CountStep:
         choices, lost = shadow_choices(larger_panel[focal], cover, self.geometry)
         cost = self.code.at(len(larger_panel))
 
+        smaller_set = set(map(tuple, smaller_panel))
+        smaller_arr = np.asarray(smaller, np.float64)
+
         def evaluate(paths, multiple):
             family = (
                 _ShadowFamily(
                     np.asarray(larger, np.float64),
-                    np.asarray(smaller, np.float64),
+                    smaller_arr,
                     cost,
                     kind,
                     self.config,
@@ -434,35 +441,46 @@ class CountStep:
             )
             decisions = []
             for path in paths:
-                panel = list(larger_panel)
-                panel[focal] = tuple(path)
-                if forwards is None:
-                    values = self.score(tie_rules.sort_panel(panel))
+                path_key = tuple(path)
+                if path_key in smaller_set:
+                    # Duplicating an existing path in smaller_panel cannot change any pair state:
+                    # V_s(smaller_panel + [path]) == V_s(smaller_panel) identically.
+                    values = smaller_arr
                 else:
-                    bound = forwards.birth_values(self.rows([path]), self.offsets)[:, 0]
-                    values = self._sparse(tie_rules.sort_panel(panel), smaller, bound)
-                self._counted(scores=1)
+                    panel = list(larger_panel)
+                    panel[focal] = path_key
+                    if forwards is None:
+                        values = self.score(tie_rules.sort_panel(panel))
+                    else:
+                        bound = forwards.birth_values(self.rows([path_key]), self.offsets)[:, 0]
+                        values = self._sparse(tie_rules.sort_panel(panel), smaller, bound)
+                    self._counted(scores=1)
                 decisions.append(self._decision(larger, smaller, values, kind, larger_panel, key, family))
             return decisions
 
         decision, details = shadow_family_decision(
             choices,
             np.asarray(larger, np.float64),
-            np.asarray(smaller, np.float64),
+            smaller_arr,
             cost,
             self.config,
             evaluate,
             reverse=self.geometry.reverse,
-            withhold=lambda d: d.withheld(),
         )
         details.update(
             cause="nearest_shadow_budget" if details["count_unverified"] else None,
             budget=int(self.config.shadow_combinations),
         )
-        if decision.accept_larger and self.admits is not None:
+        if self.admits is not None and (
+            decision.accept_larger or details.get("unresolved", False) or details.get("count_unverified", False)
+        ):
             if not self.admits(larger_panel, focal, kind, decision.cost.threshold):
-                # The focal path is no founder against the other paths (the gate): the smaller panel stands.
+                # The focal path is no founder against the other paths (the gate): the smaller panel stands
+                # unconditionally regardless of shadow choices or shadow-budget overflow.
                 decision = decision.withheld(clear_ambiguous=True)
+                details["count_unverified"] = False
+                details["cause"] = None
+                details["unresolved"] = False
         return decision, lost, details
 
     def _record_shadow_family(self, larger_panel, smaller_panel, details, key):
@@ -551,7 +569,15 @@ class CountStep:
                 panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin"
             )
             self._record_shadow_family(panel, rest, shadow_details, key)
-        decision = decision.resolve(self.config)
+        if len(pure) and decision.cost.threshold > 0.0:
+            # Pure mosaics have q_s == 0 identically, so every replicate has min(m_d, m_q) <= -C_K < 0
+            # and ambiguous is always False; skip the 2,000-draw bootstrap.
+            band = [decision.margin, decision.margin]
+            ambiguous = False
+        else:
+            decision = decision.resolve(self.config)
+            band = list(decision.band)
+            ambiguous = decision.ambiguous
         record = dict(
             kind="death",
             founder=founder,
@@ -560,8 +586,8 @@ class CountStep:
             panel_size=k,
             deleted=not decision.accept_larger,
             margin=decision.margin,
-            band=list(decision.band),
-            ambiguous=decision.ambiguous,
+            band=band,
+            ambiguous=ambiguous,
             total=_test_record(decision.total),
             sequence=_test_record(decision.sequence),
         )
@@ -720,9 +746,10 @@ class CountStep:
         # Decreasing exact total, equal totals in pool order (reversed under the convention reversal).
         tie_order = -survivors if self.tie_settings.reverse else survivors
         order = survivors[np.lexsort((tie_order, -totals[survivors]))]
-        # Births whose bound reaches the tie classes of the best accepted total gain are scored too.
+        # Births whose bound could chain into the best accepted tie class (up to WIDE_CLASS_QUANTA + 1 quanta
+        # to preserve the width guard) plus float summation slack are scored too.
         scale = float(np.sum(base))
-        reach = ties.WIDE_CLASS_QUANTA * ties.quantum("join_ll", scale)
+        reach = (ties.WIDE_CLASS_QUANTA + 1.0) * ties.quantum("join_ll", scale) + slack
         best = None
         accepted = []
         unresolved_births = []
@@ -1003,23 +1030,9 @@ def deaths(search: SearchState, forwards) -> bool:
     return changed
 
 
-def count_step(search: SearchState, forwards, pool=None, seeds=False) -> bool:
-
-    search.count_steps += 1
-    return count_decision(search, forwards, pool, seeds)
-
-
-def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
-    """One count decision; True if the panel changed. pool None: deaths, then births from the
-    current pool, then (seeds=True, at a certified panel) duplicate-seed births; otherwise
-    births by the given (saturation) paths only."""
+def _check_count_backstop(search: SearchState) -> bool:
+    """Freeze births and seed swaps when the reported count-change backstop is reached; True if frozen."""
     count = search.count
-    if pool is None:
-        if deaths(search, forwards):
-            return True
-        pool_paths = search.candidates
-    else:
-        pool_paths = pool
     if not search.births_frozen and count["decisions"] + count["seed_swaps"] >= search.count_backstop:
         # Reported backstop: births and seed swaps stop (deaths still decided, panel moves continue).
         search.births_frozen = True
@@ -1031,71 +1044,81 @@ def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
                 panel_size=len(search.selected),
             )
         )
-    if search.births_frozen:
-        return False
-    record, larger_panel, values, trap_count = search.counter.birth(
-        search.selected, pool_paths, forwards, search.baseline_scores, key=f"c{search.count_steps}"
-    )
-    count["trap_indicators"] = max(count["trap_indicators"], record["trap_indicators"])
-    best = None if larger_panel is None else (float(values.sum()), larger_panel, values, record, "pool")
-    if seeds and best is None and trap_count:
-        # The chimera indicator triggers the same AJ23 route; every selected founder is
-        # a duplicate seed. No indicator ranking can exclude a converged endpoint.
-        # O(K) quadratic fits cost O(N L K^3) per round; repeated count rounds can
-        # make a pass quartic. This is not a whole-search cubic guarantee.
-        chosen = list(range(len(search.selected)))
+    return bool(search.births_frozen)
 
-        # Every refit starts from P plus a copy, so the refits of one count step reach many of
-        # the same one-path moves (above all replace(seed, c) = P + c): each is scored once
-        # (its value does not depend on the refit that scored it).
-        with ordered_refit_events(search, chosen):
-            refits = refit_seeds(search, chosen, {})
-            step = search.count_steps
-            settles = search.concurrent(
-                lambda item: search.counter.settle(item[1][0], item[1][1], key=f"c{step}/seed{item[0]}"),
-                list(zip(chosen, refits, strict=False)),
-            )
-        candidates = []
-        for seed, (_, _, _, used), (settled, settled_scores, settle_record, survives) in zip(
-            chosen, refits, settles, strict=False
-        ):
-            count["seed_refits"] += 1
-            settled_ll = float(settled_scores.sum())
-            decided = settle_record.get("decided")
-            seed_record = dict(
-                kind="seed_birth",
-                seed=seed,
-                refit_passes=len(used),
-                refit=used,
-                settled_size=len(settled),
-                survives=bool(survives),
-                likelihood_change=settled_ll - search.likelihood,
-                ambiguous=bool(decided.get("ambiguous")) if isinstance(decided, dict) else False,
-                settle=settle_record,
-            )
-            search.events.append(dict(stage="count_seed", **seed_record))
-            if survives and len(settled) >= len(search.selected) and _improves(settled_ll, search.likelihood):
-                candidates.append((settled_ll, settled, settled_scores, seed_record, "seed"))
-        if candidates:
-            # The best surviving refit: tie classes of its log likelihood, the settled panel's
-            # content inside a class.
-            best = search.class_winner(
-                "assembly.join_seed",
-                candidates,
-                lambda item: item[0],
-                lambda item: tie_rules.panel_key(item[1]),
-                census_key=f"c{step}/seed",
-                link=lambda item: search.panel_link(item[1]),
-                panel=lambda item: item[1],
-            )
-    search.events.append(dict(stage="count_birth", **record))
-    if best is None:
-        return False
+
+def _run_seed_births(search: SearchState):
+    """Run duplicate-seed refits for every selected founder and choose the winning distinct settled panel."""
+    count = search.count
+    # The chimera indicator triggers the same AJ23 route; every selected founder is
+    # a duplicate seed. No indicator ranking can exclude a converged endpoint.
+    # O(K) quadratic fits cost O(N L K^3) per round; repeated count rounds can
+    # make a pass quartic. This is not a whole-search cubic guarantee.
+    chosen = list(range(len(search.selected)))
+
+    # Every refit starts from P plus a copy, so the refits of one count step reach many of
+    # the same one-path moves (above all replace(seed, c) = P + c): each is scored once
+    # (its value does not depend on the refit that scored it).
+    with ordered_refit_events(search, chosen):
+        refits = refit_seeds(search, chosen, {})
+        step = search.count_steps
+        settles = search.concurrent(
+            lambda item: search.counter.settle(item[1][0], item[1][1], key=f"c{step}/seed{item[0]}"),
+            list(zip(chosen, refits, strict=False)),
+        )
+    candidates = []
+    for seed, (_, _, _, used), (settled, settled_scores, settle_record, survives) in zip(
+        chosen, refits, settles, strict=False
+    ):
+        count["seed_refits"] += 1
+        settled_ll = float(settled_scores.sum())
+        decided = settle_record.get("decided")
+        seed_record = dict(
+            kind="seed_birth",
+            seed=seed,
+            refit_passes=len(used),
+            refit=used,
+            settled_size=len(settled),
+            survives=bool(survives),
+            likelihood_change=settled_ll - search.likelihood,
+            ambiguous=bool(decided.get("ambiguous")) if isinstance(decided, dict) else False,
+            settle=settle_record,
+        )
+        search.events.append(dict(stage="count_seed", **seed_record))
+        if survives and len(settled) >= len(search.selected) and _improves(settled_ll, search.likelihood):
+            candidates.append((settled_ll, settled, settled_scores, seed_record, "seed"))
+    if not candidates:
+        return None, candidates
+    # Deduplicate by canonical panel before tie-class selection so multiple seeds settling
+    # to the identical panel do not record spurious assembly.join_seed(.symmetric) ties.
+    by_panel: dict[PanelKey, Any] = {}
+    for candidate in candidates:
+        pkey = tie_rules.panel_key(candidate[1])
+        prev = by_panel.get(pkey)
+        if prev is None or candidate[0] > prev[0]:
+            by_panel[pkey] = candidate
+    distinct_candidates = list(by_panel.values())
+    # The best surviving refit: tie classes of its log likelihood, the settled panel's
+    # content inside a class.
+    best = search.class_winner(
+        "assembly.join_seed",
+        distinct_candidates,
+        lambda item: item[0],
+        lambda item: tie_rules.panel_key(item[1]),
+        census_key=f"c{step}/seed",
+        link=lambda item: search.panel_link(item[1]),
+        panel=lambda item: item[1],
+    )
+    return best, candidates
+
+
+def _commit_count_move(search: SearchState, best, candidates) -> bool:
+    """Apply an accepted birth or seed-swap panel change, guarding count-state revisits and born tags."""
+    count = search.count
     new_ll, new_panel, new_scores, new_record, source = best
     if tie_rules.panel_key(new_panel) in search.count_states:
         # The step would return to a panel this search already held after a count change: a count
-        # cycle (births, deaths and seed swaps chasing each other; seed swaps never tag born paths, so
-        # the born-path freeze misses it). Births and seed swaps stop; the panel stays.
+        # cycle (births, deaths and seed swaps chasing each other). Births and seed swaps stop; the panel stays.
         search.births_frozen = True
         count["state_revisits"] += 1
         search.events.append(dict(stage="count_revisit", source=source, panel_size=len(new_panel)))
@@ -1115,20 +1138,69 @@ def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
             for seed in accepted_seeds
             for family in search.seed_families.get(f"c{search.count_steps}/seed{seed}", ())
         )
-    old = set(search.selected)
+    old, new = set(search.selected), set(new_panel)
     if len(new_panel) > len(search.selected):
         count["decisions"] += 1
         count["births"] += 1
         count["seed_births" if source == "seed" else "pool_births"] += 1
         count["ambiguous"] += bool(new_record.get("ambiguous"))
-        search.born.update(path for path in new_panel if path not in old)
+        search.born.intersection_update(new)
+        search.born.update(new - old)
     else:
         count["seed_swaps"] += 1
+        inherited = bool((old - new) & search.born)
+        search.born.intersection_update(new)
+        if inherited:
+            search.born.update(new - old)
     search.set_panel(new_panel, new_scores, new_ll)
     search.count_states.add(tie_rules.panel_key(search.selected))
     if len(search.selected) != search.sizes[-1]:
         search.sizes.append(len(search.selected))
     return True
+
+
+def count_step(search: SearchState, forwards, pool=None, seeds=False) -> bool:
+
+    search.count_steps += 1
+    return count_decision(search, forwards, pool, seeds)
+
+
+def seed_step(search: SearchState) -> bool:
+    """Duplicate-seed refit step at a certified stall whose prior birth pass observed trap indicators."""
+    if _check_count_backstop(search):
+        return False
+    search.count_steps += 1
+    best, candidates = _run_seed_births(search)
+    if best is None:
+        return False
+    return _commit_count_move(search, best, candidates)
+
+
+def count_decision(search: SearchState, forwards, pool, seeds) -> bool:
+    """One count decision; True if the panel changed. pool None: deaths, then births from the
+    current pool, then (seeds=True, at a certified panel) duplicate-seed births; otherwise
+    births by the given (saturation) paths only."""
+    count = search.count
+    if pool is None:
+        if deaths(search, forwards):
+            return True
+        pool_paths = search.candidates
+    else:
+        pool_paths = pool
+    if _check_count_backstop(search):
+        return False
+    record, larger_panel, values, trap_count = search.counter.birth(
+        search.selected, pool_paths, forwards, search.baseline_scores, key=f"c{search.count_steps}"
+    )
+    count["trap_indicators"] = max(count["trap_indicators"], record["trap_indicators"])
+    best = None if larger_panel is None else (float(values.sum()), larger_panel, values, record, "pool")
+    candidates = []
+    if seeds and best is None and trap_count:
+        best, candidates = _run_seed_births(search)
+    search.events.append(dict(stage="count_birth", **record))
+    if best is None:
+        return False
+    return _commit_count_move(search, best, candidates)
 
 
 def note_count_state(search: SearchState, source):
@@ -1173,6 +1245,7 @@ __all__ = [
     "refit_seeds",
     "deaths",
     "count_step",
+    "seed_step",
     "count_decision",
     "note_count_state",
     "final_census",

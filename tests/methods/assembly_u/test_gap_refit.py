@@ -2086,6 +2086,14 @@ def _naive_o_k3_rescue_reference(
     log_stay = np.log1p(-sub_recomb)
     log_switch = np.log(sub_recomb)
 
+    def _span_cavity(pred_s0, beta_s1, d_left, d_right):
+        """Symmetrized whole-block cavity at internal offset (d_left, d_right) Morgans (log-space semigroup)."""
+        lf = _redraw_forward_log(pred_s0, log_pi, rate * d_left) if d_left > 0.0 else pred_s0
+        lb = _redraw_backward_log(beta_s1, log_pi, rate * d_right) if d_right > 0.0 else beta_s1
+        cc = lf + lb
+        c = np.exp(cc - _lse_2d(cc))
+        return 0.5 * (c + c.T)
+
     for sample in range(n):
         pred = np.empty((n_sub, s, s), dtype=np.float64)
         log_x = log_pi[:, None] + log_pi[None, :]
@@ -2112,13 +2120,25 @@ def _naive_o_k3_rescue_reference(
             s0, s1 = int(blk_sub_starts[b_i]), int(blk_sub_stops[b_i])
             ll = pred[s0]
             rr = beta[s1 - 1] + log_pi[:, None] + log_pi[None, :]
-            cc = pred[s0] + beta[s1 - 1]
+            # A15-02 (v4.45.0): the whole-block cavity C propagates the forward message at s0 and the backward
+            # message at s1 - 1 across the block's internal Morgan span, meeting at its midpoint (d_mid each side);
+            # the pre-4.45 reference (cc = pred[s0] + beta[s1 - 1]) dropped that internal transition.
+            span = [float(v) for v in intervals_morgans[s0 : s1 - 1] if v > 0.0]
+            span_int = sum(span)
             l_mat = np.exp(ll - _lse_2d(ll))
             r_mat = np.exp(rr - _lse_2d(rr))
-            c_mat = np.exp(cc - _lse_2d(cc))
+            c_mat = _span_cavity(pred[s0], beta[s1 - 1], 0.5 * span_int, 0.5 * span_int)
             l_mat = 0.5 * (l_mat + l_mat.T)
             r_mat = 0.5 * (r_mat + r_mat.T)
-            c_mat = 0.5 * (c_mat + c_mat.T)
+            multi_span = (s1 - s0 > 1) and span_int > 0.0
+            c_sub = {}
+            for u in range(s0, s1):
+                if multi_span:
+                    d_left = sum(float(v) for v in intervals_morgans[s0:u] if v > 0.0)
+                    d_right = sum(float(v) for v in intervals_morgans[u : s1 - 1] if v > 0.0)
+                    c_sub[u] = _span_cavity(pred[s0], beta[s1 - 1], d_left, d_right)
+                else:
+                    c_sub[u] = c_mat
             for r in range(k):
                 cid = int(class_id[r, b_i])
                 if cid < 0:
@@ -2136,16 +2156,17 @@ def _naive_o_k3_rescue_reference(
                         o_comp = max(mat[t, j] for t in twins)
                         exc += 2.0 * max(0.0, mat[r, j] - o_comp)
                     out_arr[r, b_i] += exc
-                w_rr = c_mat[r, r]
+                # Whole-block delta_own / delta_mix weight sub-bin u by the cavity at its own internal offset.
                 for u in range(s0, s1):
+                    w_rr = c_sub[u][r, r]
                     d_rr = em_full[sample, u, r, r] - em_self_c2[sample, u]
                     out_do[r, b_i] += w_rr * d_rr
                     out_dm[r, b_i] += w_rr * np.logaddexp(d_rr + log_stay[u], log_switch[u])
                 for j in range(s):
                     if j == r:
                         continue
-                    w_rj = 2.0 * c_mat[r, j]
                     for u in range(s0, s1):
+                        w_rj = 2.0 * c_sub[u][r, j]
                         d_rj = em_full[sample, u, r, j] - em_unc[sample, u, j]
                         out_do[r, b_i] += w_rj * d_rj
                         out_dm[r, b_i] += w_rj * np.logaddexp(d_rj + log_stay[u], log_switch[u])
@@ -2234,9 +2255,10 @@ def test_ibd_rescue_relapse_verification_and_trial_class_consistency():
     """Verify (1) post-rescue verification relapse loop converges monotonically and keeps cav/delta_own/car_mass
     consistent with the final returned unmasked mask, (2) _allele_class_ids(..., active_rows=~trial) excludes
     frontier-unmasked mult==1 rows, and (3) empty trial with no rescue skips redundant cav rebuild."""
-    # 1. Relapse verification loop: 3-sub-bin wide block b=3 where 4 steady carriers pass whole-block rescue
-    #    (zero self-leakage under C), then 40 switching samples self-leak onto sub-bin 1 in per-sub-bin verification
-    #    so (5, 3) relapses cleanly on verification pass 1 and converges on verification pass 2!
+    # 1. Post-rescue verification on a 3-sub-bin wide block b=3 where 4 steady carriers carry exact IBD
+    #    (h_inf[5] == h_true[1]) while 40 switching samples only match on the two 6-site edge sub-bins:
+    #    whole-block cavity relapse eliminates sub-bin self-leakage so genuine IBD (5, 3) stays rescued
+    #    on verification pass 1 (no spurious relapse) and cav/delta_own/car_mass stay consistent with final mask.
     rng = np.random.default_rng(44499)
     k, spb, blocks = 6, 48, 8
     total = blocks * spb
@@ -2311,12 +2333,11 @@ def test_ibd_rescue_relapse_verification_and_trial_class_consistency():
         gap_refit_mod._cavity_block_rescue = orig_r
         gap_refit_mod._cavity_block_stats = orig_s
 
-    # 2 frontier iters + 1 rescue pass + 2 verification passes (pass 1 triggers relapse, pass 2 converges) == 5!
+    # 2 frontier iters + 1 rescue pass + 1 whole-block verification pass (zero sub-bin self-leakage) == 4!
     assert rescue_calls == 1
     assert stats_calls == 4
-    assert res_rel.iterations == 5
+    assert res_rel.iterations == 4
     expected_unm = np.zeros((k, blocks), dtype=np.bool_)
-    expected_unm[5, 3] = True
     assert_array_equal(res_rel.unmasked, expected_unm)
 
     # Returned cav, slots, delta_own, carrier_mass must match independent recomputation on final unmasked mask!

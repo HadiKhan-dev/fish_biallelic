@@ -8,7 +8,7 @@ The site axis and every reduction follow the supplied contig order.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -20,8 +20,19 @@ from ...core.concurrency import ThreadSource
 from ...core.errors import InputError
 from ..shared.material import partition_coordinates
 from ..shared.observation import background_likelihoods, mix_likelihoods
-from ..shared.symmetry import ceil_snap as _ceil_snap, symmetric_stride
-from .ancestry import apply_sources, composition, fit_sources, source_warnings
+from ..shared.symmetry import ceil_snap as _ceil_snap
+from ..shared.symmetry import symmetric_stride
+from .ancestry import (
+    CONFIGURATIONS,
+    PACKED_PAIR_COUNT,
+    apply_contig_into,
+    apply_sources,
+    class_shares,
+    composition,
+    fit_sources,
+    source_warnings,
+)
+from .family_kernels import spaced_sites_kernel
 from .parameters import FamilyParameters
 from .search import FamilyFit, fit
 from .terms import family_terms, scaled_likelihoods
@@ -37,6 +48,7 @@ __all__ = [
     "select_family_sites",
     "contig_terms",
     "concatenate_terms",
+    "combine_with_sources",
     "with_sources",
     "fit_families",
     "RelatednessFamilies",
@@ -63,7 +75,7 @@ class Evidence(Protocol):
     def cohort_frequencies(self) -> np.ndarray | None: ...
 
     @property
-    def loo_frequencies(self) -> np.ndarray | None: ...
+    def loo_frequencies(self) -> Any: ...
 
     @property
     def read_sharing_range(self) -> int: ...
@@ -139,57 +151,15 @@ def spaced_sites(sites: np.ndarray, positions: np.ndarray, reach_bp: int) -> np.
     n = len(sites)
     if reach_bp <= 0 or n < 2:
         return sites
-    pos = np.asarray(positions[sites], dtype=np.int64)
-    breaks = np.flatnonzero(np.diff(pos) >= reach_bp) + 1
-    starts = np.concatenate((np.array([0], dtype=np.int64), breaks))
-    stops = np.concatenate((breaks, np.array([n], dtype=np.int64)))
-    kept: list[int] = []
-    for c_s_raw, c_e_raw in zip(starts.tolist(), stops.tolist(), strict=True):
-        c_s, c_e = int(c_s_raw), int(c_e_raw)
-        if c_e - c_s == 1:
-            kept.append(c_s)
-            continue
-        left_picks: list[int] = []
-        right_picks: list[int] = []
-        l, r = c_s, c_e - 1
-        while l <= r:
-            if l == r:
-                left_picks.append(l)
-                break
-            if int(pos[r] - pos[l]) >= reach_bp:
-                left_picks.append(l)
-                right_picks.append(r)
-                next_l = l + 1
-                while next_l <= r and int(pos[next_l] - pos[l]) < reach_bp:
-                    next_l += 1
-                next_r = r - 1
-                while next_r >= l and int(pos[r] - pos[next_r]) < reach_bp:
-                    next_r -= 1
-                l, r = next_l, next_r
-            else:
-                span_rem = pos[r] - pos[l]
-                dists = np.abs(2 * (pos[l : r + 1] - pos[l]) - span_rem)
-                tied = np.flatnonzero(dists == dists.min())
-                if len(tied) == 1:
-                    left_picks.append(l + int(tied[0]))
-                elif not left_picks:
-                    left_gap = int(pos[c_s] - pos[c_s - 1]) if c_s > 0 else (1 << 62)
-                    right_gap = int(pos[c_e] - pos[c_e - 1]) if c_e < n else (1 << 62)
-                    right_key = (right_gap, int(pos[-1] - pos[c_e - 1]), n - c_e)
-                    left_key = (left_gap, int(pos[c_s] - pos[0]), c_s)
-                    pick_right = right_key > left_key
-                    if right_key == left_key:
-                        for i in range((n + 1) // 2):
-                            d_r = int(pos[-1] - pos[n - 1 - i])
-                            d_l = int(pos[i] - pos[0])
-                            if d_r != d_l:
-                                pick_right = d_r > d_l
-                                break
-                    left_picks.append(l + int(tied[-1] if pick_right else tied[0]))
-                break
-        kept.extend(left_picks)
-        kept.extend(reversed(right_picks))
-    return sites[np.asarray(kept, dtype=np.int64)]
+    sites_ro = np.ascontiguousarray(sites, dtype=np.int64)
+    if sites_ro.flags.writeable:
+        sites_ro = sites_ro.view()
+        sites_ro.setflags(write=False)
+    pos_ro = np.ascontiguousarray(positions[sites_ro], dtype=np.int64)
+    if pos_ro.flags.writeable:
+        pos_ro = pos_ro.view()
+        pos_ro.setflags(write=False)
+    return spaced_sites_kernel(sites_ro, pos_ro, int(reach_bp))
 
 
 def cap_coldspot_plateaus(sites: np.ndarray, coordinates: np.ndarray, cap: int) -> np.ndarray:
@@ -282,6 +252,9 @@ def select_family_sites(
     target = min(int(parameters.max_contig_sites), max(cap, m_morgan, m_mapfree))
     if len(indep) <= target:
         return indep
+    # Snap odd proper target on even-length indep to even so symmetric_stride is exact under mirroring (A10-B11).
+    if len(indep) % 2 == 0 and target % 2 == 1 and target >= 2:
+        target -= 1
     return symmetric_stride(indep, target)
 
 
@@ -366,39 +339,241 @@ def support_axis(
     return ranges, weights
 
 
+def _composition_from_emission(emission: np.ndarray, gaps: np.ndarray, ranges, sources, parameters):
+    """rl21: ancestry.composition over the genome and each support unit of the concatenated family-site axis."""
+    if sources is None:
+        raise InputError("terms with ancestry classes need their fitted source model")
+    spans = np.asarray([(0, emission.shape[1]), *ranges], dtype=np.int64)
+    table, class_type, sample_type, _ = composition(
+        emission, np.ascontiguousarray(sources.sample_shares), np.ascontiguousarray(gaps), spans, sources.shares,
+        sources.classes, float(parameters.source_switch_rate),
+    )
+    return table, class_type, sample_type
+
+
 def concatenate_terms(
-    sample_ids: tuple[str, ...], contigs: tuple[str, ...], terms: tuple[ContigTerms, ...],
-    parameters: FamilyParameters = _DEFAULT_FAMILY, sources=None,
+    sample_ids: tuple[str, ...], contigs: tuple[str, ...], terms,
+    parameters: FamilyParameters = _DEFAULT_FAMILY, sources=None, *, consume: bool = False,
 ) -> FamilyTerms:
-    """Concatenate float64 family terms in supplied contig order with the pooled Morgan-weighted support units."""
+    """Concatenate float64 family terms in supplied contig order with the pooled Morgan-weighted support units.
+
+    Preallocates each combined buffer once and copies contig-by-contig; when ``consume=True`` (and ``terms`` is a
+    mutable list), releases each contig's ``ContigTerms`` immediately after copying to avoid holding both per-contig
+    and concatenated copies simultaneously.
+    """
     if len(contigs) != len(terms):
         raise InputError("relatedness contigs and term batches must have equal lengths")
     if not terms:
         raise InputError("relatedness requires at least one bound contig")
-    chromosome_sites = [value.child.shape[1] for value in terms]
+    chromosome_sites = tuple(int(value.child.shape[1]) for value in terms)
+    total_sites = sum(chromosome_sites)
+    n_samples = int(terms[0].child.shape[0])
     ranges, weights = support_axis(terms, parameters.support_unit_morgans, parameters.support_tail_morgans)
     rated = all(t.positions is not None and t.scaled is not None and t.observed is not None for t in terms)
     classed = all(t.class_prior is not None for t in terms)
+    has_emission = classed and all(t.ancestry_emission is not None for t in terms)
+
+    child = np.empty((n_samples, total_sites, terms[0].child.shape[2]), dtype=terms[0].child.dtype)
+    log_prior = np.empty((total_sites, terms[0].log_prior.shape[1]), dtype=terms[0].log_prior.dtype)
+    log_posterior = np.empty(
+        (n_samples, total_sites, terms[0].log_posterior.shape[2]), dtype=terms[0].log_posterior.dtype
+    )
+    positions = np.empty(total_sites, dtype=terms[0].positions.dtype) if rated else None
+    scaled = (
+        np.empty((n_samples, total_sites, terms[0].scaled.shape[2]), dtype=terms[0].scaled.dtype)
+        if rated
+        else None
+    )
+    observed = np.empty((n_samples, total_sites), dtype=terms[0].observed.dtype) if rated else None
+
+    if classed:
+        n_classes = int(terms[0].class_prior.shape[0])
+        n_configs = int(terms[0].ancestry_prior.shape[2])
+        child_width = int(terms[0].ancestry_child.shape[2])
+        class_prior = np.empty((n_classes, total_sites, 3), dtype=terms[0].class_prior.dtype)
+        ancestry_prior = np.empty((n_classes, total_sites, n_configs), dtype=terms[0].ancestry_prior.dtype)
+        ancestry_child = np.empty((n_samples, total_sites, child_width), dtype=terms[0].ancestry_child.dtype)
+        ancestry_posterior = np.empty((n_samples, total_sites, n_configs), dtype=terms[0].ancestry_posterior.dtype)
+    else:
+        class_prior = ancestry_prior = ancestry_child = ancestry_posterior = None
+
+    if has_emission:
+        emission = np.empty((n_samples, total_sites, 3), dtype=np.float64)
+        gaps = np.empty(total_sites, dtype=np.float64)
+    else:
+        emission = gaps = None
+
+    lo = 0
+    for idx in range(len(terms)):
+        t = terms[idx]
+        m = chromosome_sites[idx]
+        hi = lo + m
+        if m:
+            child[:, lo:hi] = t.child
+            log_prior[lo:hi] = t.log_prior
+            log_posterior[:, lo:hi] = t.log_posterior
+            if rated:
+                positions[lo:hi] = t.positions
+                scaled[:, lo:hi] = t.scaled
+                observed[:, lo:hi] = t.observed
+            if classed:
+                class_prior[:, lo:hi] = t.class_prior
+                ancestry_prior[:, lo:hi] = t.ancestry_prior
+                ancestry_child[:, lo:hi] = t.ancestry_child
+                ancestry_posterior[:, lo:hi] = t.ancestry_posterior
+            if has_emission:
+                emission[:, lo:hi] = t.ancestry_emission
+                gaps[lo] = np.inf
+                if m > 1:
+                    gaps[lo + 1 : hi] = np.diff(t.coordinates)
+        lo = hi
+        if consume and isinstance(terms, list):
+            terms[idx] = None
+
+    ancestry_comp = None
+    if has_emission:
+        ancestry_comp = _composition_from_emission(emission, gaps, ranges, sources, parameters)
+        del emission, gaps
+
     return FamilyTerms(
         sample_ids,
         contigs,
-        np.ascontiguousarray(np.concatenate([t.child for t in terms], axis=1)),
-        np.ascontiguousarray(np.concatenate([t.log_prior for t in terms], axis=0)),
-        np.ascontiguousarray(np.concatenate([t.log_posterior for t in terms], axis=1)),
+        child,
+        log_prior,
+        log_posterior,
         tuple(ranges),
-        tuple(chromosome_sites),
+        chromosome_sites,
         tuple(weights),
         # None: terms built for the family fit alone (no rate estimate)
-        np.concatenate([t.positions for t in terms]) if rated else None,
-        np.ascontiguousarray(np.concatenate([t.scaled for t in terms], axis=1)) if rated else None,
-        np.ascontiguousarray(np.concatenate([t.observed for t in terms], axis=1)) if rated else None,
-        np.ascontiguousarray(np.concatenate([t.class_prior for t in terms], axis=1)) if classed else None,
-        np.ascontiguousarray(np.concatenate([t.ancestry_prior for t in terms], axis=1)) if classed else None,
-        np.ascontiguousarray(np.concatenate([t.ancestry_child for t in terms], axis=1)) if classed else None,
-        np.ascontiguousarray(np.concatenate([t.ancestry_posterior for t in terms], axis=1)) if classed else None,
-        _composition(terms, ranges, sources, parameters)
-        if classed and all(t.ancestry_emission is not None for t in terms) else None,
+        positions,
+        scaled,
+        observed,
+        class_prior,
+        ancestry_prior,
+        ancestry_child,
+        ancestry_posterior,
+        ancestry_comp,
     )
+
+
+def combine_with_sources(
+    sample_ids: tuple[str, ...],
+    contigs: tuple[str, ...],
+    terms,
+    parameters: FamilyParameters = _DEFAULT_FAMILY,
+    *,
+    consume: bool = False,
+    packed: bool = True,
+):
+    """Build combined ``FamilyTerms`` and optional ``SourceModel`` without per-contig two-source duplication.
+
+    With ``source_populations < 2`` this calls ``concatenate_terms(..., consume=consume)`` and returns ``None`` for
+    the model. With ``source_populations >= 2`` it fits the source model on the compact per-contig scaled likelihoods,
+    concatenates the 1-source arrays while incrementally freeing each contig when ``consume=True``, then populates the
+    two-source buffers (with packed 55-entry symmetric ``ancestry_child`` by default) contig-by-contig directly into
+    the combined arrays, avoiding allocating per-contig ``ancestry_child`` or doubling memory during concatenation.
+    """
+    if len(contigs) != len(terms):
+        raise InputError("relatedness contigs and term batches must have equal lengths")
+    if not terms:
+        raise InputError("relatedness requires at least one bound contig")
+    if parameters.source_populations < 2 or terms[0].child.shape[0] < 2:
+        return concatenate_terms(sample_ids, contigs, terms, parameters, consume=consume), None
+    if any(t.scaled is None or t.observed is None for t in terms):
+        raise InputError("two source populations need the terms' scaled likelihoods and observation masks")
+
+    model = fit_sources(terms, parameters)
+    coords_per_contig = tuple(np.ascontiguousarray(t.coordinates, dtype=np.float64) for t in terms)
+    chromosome_sites = tuple(int(t.child.shape[1]) for t in terms)
+    total_sites = sum(chromosome_sites)
+    n_samples = int(terms[0].child.shape[0])
+    ranges, weights = support_axis(terms, parameters.support_unit_morgans, parameters.support_tail_morgans)
+
+    child = np.empty((n_samples, total_sites, terms[0].child.shape[2]), dtype=terms[0].child.dtype)
+    log_prior = np.empty((total_sites, terms[0].log_prior.shape[1]), dtype=terms[0].log_prior.dtype)
+    log_posterior = np.empty((n_samples, total_sites, terms[0].log_posterior.shape[2]), dtype=np.float64)
+    has_positions = all(t.positions is not None for t in terms)
+    positions = np.empty(total_sites, dtype=terms[0].positions.dtype) if has_positions else None
+    scaled = np.empty((n_samples, total_sites, terms[0].scaled.shape[2]), dtype=terms[0].scaled.dtype)
+    observed = np.empty((n_samples, total_sites), dtype=np.bool_)
+
+    lo = 0
+    for idx in range(len(terms)):
+        t = terms[idx]
+        m = chromosome_sites[idx]
+        hi = lo + m
+        if m:
+            child[:, lo:hi] = t.child
+            log_prior[lo:hi] = t.log_prior
+            log_posterior[:, lo:hi] = t.log_posterior
+            if has_positions:
+                positions[lo:hi] = t.positions
+            scaled[:, lo:hi] = t.scaled
+            observed[:, lo:hi] = t.observed
+        lo = hi
+        if consume and isinstance(terms, list):
+            terms[idx] = None
+
+    mix = class_shares(model.shares, model.classes)
+    sample_shares = np.ascontiguousarray(model.sample_shares, dtype=np.float64)
+    n_classes = len(mix)
+    n_configs = len(CONFIGURATIONS)
+    child_width = PACKED_PAIR_COUNT if packed else n_configs * n_configs
+
+    class_prior = np.empty((n_classes, total_sites, 3), dtype=np.float64)
+    ancestry_prior = np.empty((n_classes, total_sites, n_configs), dtype=np.float64)
+    ancestry_child = np.empty((n_samples, total_sites, child_width), dtype=np.float64)
+    ancestry_posterior = np.empty((n_samples, total_sites, n_configs), dtype=np.float64)
+    ancestry_emission = np.empty((n_samples, total_sites, 3), dtype=np.float64)
+    gaps = np.empty(total_sites, dtype=np.float64)
+
+    lo = 0
+    for m, coords_c, freq_c in zip(chromosome_sites, coords_per_contig, model.frequencies, strict=True):
+        hi = lo + m
+        if m:
+            apply_contig_into(
+                scaled[:, lo:hi],
+                observed[:, lo:hi],
+                coords_c,
+                freq_c,
+                sample_shares,
+                mix,
+                parameters,
+                lo=lo,
+                log_posterior=log_posterior,
+                class_prior=class_prior,
+                ancestry_prior=ancestry_prior,
+                ancestry_child=ancestry_child,
+                ancestry_posterior=ancestry_posterior,
+                ancestry_emission=ancestry_emission,
+                packed=packed,
+            )
+            gaps[lo] = np.inf
+            if m > 1:
+                gaps[lo + 1 : hi] = np.diff(coords_c)
+        lo = hi
+
+    ancestry_comp = _composition_from_emission(ancestry_emission, gaps, ranges, model, parameters)
+    del ancestry_emission, gaps
+
+    return FamilyTerms(
+        sample_ids,
+        contigs,
+        child,
+        log_prior,
+        log_posterior,
+        tuple(ranges),
+        chromosome_sites,
+        tuple(weights),
+        positions,
+        scaled,
+        observed,
+        class_prior,
+        ancestry_prior,
+        ancestry_child,
+        ancestry_posterior,
+        ancestry_comp,
+    ), model
 
 
 def _composition(terms, ranges, sources, parameters):
@@ -409,12 +584,7 @@ def _composition(terms, ranges, sources, parameters):
     gaps = np.concatenate(
         [np.concatenate(([np.inf], np.diff(t.coordinates))) for t in terms if len(t.coordinates)] or [np.empty(0)]
     )
-    spans = np.asarray([(0, emission.shape[1]), *ranges], dtype=np.int64)
-    table, class_type, sample_type, _ = composition(
-        emission, np.ascontiguousarray(sources.sample_shares), np.ascontiguousarray(gaps), spans, sources.shares,
-        sources.classes, float(parameters.source_switch_rate),
-    )
-    return table, class_type, sample_type
+    return _composition_from_emission(emission, gaps, ranges, sources, parameters)
 
 
 def fit_families(

@@ -90,9 +90,10 @@ def test_sidecar_evaluation_keeps_removed_truth_sites_out_of_the_phase_denominat
     task = EvaluationTask("chr1", ("c", "b"), (), ("available",), parent_counts=np.array([2, 1]))
     evaluated = evaluate_task(task, reader)
     row = evaluated.chromosome
-    # The native route's columns: sites counts the truth markers, site_qc_removed_sites the removed ones.
+    # The native route's columns: sites counts the truth markers, site_qc_removed_sites the removed ones
+    # (without embedding full qc_removed_positions lists that break standard csv.reader).
     assert row["sites"] == 6 and "truth_sites" not in row and "qc_removed_sites" not in row
-    assert row["site_qc_removed_sites"] == 2 and row["qc_removed_positions"] == [20, 40]
+    assert row["site_qc_removed_sites"] == 2 and "qc_removed_positions" not in row
     assert row["called_genotypes"] == 8 and row["genotype_errors"] == 0
     assert row["switch_errors"] == 0
     assert "chr1/recombination" in evaluated.skipped

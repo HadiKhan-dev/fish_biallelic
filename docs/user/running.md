@@ -100,7 +100,7 @@ unmapped contigs and the tails outside the knots.
 Genetic coordinates determine the copying and transmission transitions. Both `veto` (the default)
 and `ignore` keep the configured map. With `adopt`, [relatedness](../methods/relatedness.md#rl20) can
 update the fallback rate before discovery. This can change the paintings and therefore the evidence for
-parentage. The later painting estimate is diagnostic in every mode.
+parentage.
 
 The [pedigree decision](../methods/pedigree.md#pd18) uses the same estimated-error budget at every map
 length. A short panel may support a precise answer for one sample and leave its sibling unresolved.
@@ -153,8 +153,8 @@ invalidate the binding; use a fresh run/checkpoint root for a different analysis
 Commands require a checkpoint root with the current layout. Resume is at published-product
 boundaries. Family phase can resume from its last published boundary.
 
-Pedigree validates published upstream identities before scheduling preparation, map-scale diagnostics or the budgeted decision.
-To publish refit, repaint, pedigree preparation and map-scale inputs on separate nodes, see
+Pedigree validates published upstream identities before scheduling preparation or the budgeted decision.
+To publish refit, repaint and pedigree preparation on separate nodes, see
 [Several nodes, one checkpoint root](workflow.md#several-nodes-one-checkpoint-root).
 
 ### Which code a record depends on

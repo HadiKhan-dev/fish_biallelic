@@ -54,7 +54,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -111,14 +111,17 @@ def site_values(ev, kept, partial, s, f, e):
     informative, p0, p1, p2 = centred_likelihoods(ev[s, f, 0], ev[s, f, 1], ev[s, f, 2])
     if not informative:
         return False
-    e[0] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 0))
-    e[1] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 1))
-    e[2] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 2))
+    q0 = np.float64(p0)
+    q1 = np.float64(p1)
+    q2 = np.float64(p2)
+    e[0] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 0))
+    e[1] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 1))
+    e[2] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 2))
     if partial[f]:
-        e[3] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 3))
-        e[4] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 4))
-        e[5] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 5))
-        e[6] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, 6))
+        e[3] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3))
+        e[4] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4))
+        e[5] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5))
+        e[6] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6))
     return True
 
 
@@ -253,12 +256,40 @@ def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
     already in pmap) for samples [s0, s1) into rows 0 .. s1 - s0. Skipped sample-sites hold zeros. A sample's
     repeated likelihood triples take their values from its fill's memo (MEMO_SLOTS): every value is
     site_values' for that exact triple."""
+    span = c1 - c0
+    has_partial = False
+    for k in range(c0, c1):
+        if pmap[k] >= 0:
+            has_partial = True
+            break
+    if span < 256:
+        for s in prange(s0, s1):
+            r = s - s0
+            v = np.empty(7)
+            for k in range(c0, c1):
+                f = base + k
+                if site_values(ev, kept, partial, s, f, v):
+                    logs[r, k, 0] = v[0]
+                    logs[r, k, 1] = v[1]
+                    logs[r, k, 2] = v[2]
+                    slot = pmap[k]
+                    if slot >= 0:
+                        plogs[r, slot, 0] = v[3]
+                        plogs[r, slot, 1] = v[4]
+                        plogs[r, slot, 2] = v[5]
+                        plogs[r, slot, 3] = v[6]
+                else:
+                    logs[r, k, 0] = 0.0
+                    logs[r, k, 1] = 0.0
+                    logs[r, k, 2] = 0.0
+        return
+    n_codes = 7 if has_partial else 3
     for s in prange(s0, s1):
         r = s - s0
         keys = np.empty((MEMO_SLOTS, 3), np.float32)
         used = np.zeros(MEMO_SLOTS, np.bool_)
         found = np.zeros(MEMO_SLOTS, np.bool_)
-        values = np.empty((MEMO_SLOTS, 7))
+        values = np.empty((MEMO_SLOTS, n_codes))
         v = np.empty(7)
         for k in range(c0, c1):
             f = base + k
@@ -272,19 +303,30 @@ def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
                 # outside the memo's domain (a centred likelihood is at most 1 / min q, far below 1e6, so the
                 # slot hash stays in int64): computed alone
                 informative = site_values(ev, kept, partial, s, f, v)
-                for c in range(7):
-                    values_row = v[c] if informative else 0.0
-                    if c < 3:
-                        logs[r, k, c] = values_row
-                    elif pmap[k] >= 0:
-                        plogs[r, pmap[k], c - 3] = values_row
+                if informative:
+                    logs[r, k, 0] = v[0]
+                    logs[r, k, 1] = v[1]
+                    logs[r, k, 2] = v[2]
+                    slot = pmap[k]
+                    if slot >= 0:
+                        plogs[r, slot, 0] = v[3]
+                        plogs[r, slot, 1] = v[4]
+                        plogs[r, slot, 2] = v[5]
+                        plogs[r, slot, 3] = v[6]
+                else:
+                    logs[r, k, 0] = 0.0
+                    logs[r, k, 1] = 0.0
+                    logs[r, k, 2] = 0.0
                 continue
             h = _memo_slot(x0, x1, x2)
             if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
                 informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
                 if informative:
-                    for c in range(7):
-                        values[h, c] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, c))
+                    q0 = np.float64(p0)
+                    q1 = np.float64(p1)
+                    q2 = np.float64(p2)
+                    for c in range(n_codes):
+                        values[h, c] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, c))
                 keys[h, 0] = x0
                 keys[h, 1] = x1
                 keys[h, 2] = x2
@@ -294,12 +336,13 @@ def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
                 logs[r, k, 0] = values[h, 0]
                 logs[r, k, 1] = values[h, 1]
                 logs[r, k, 2] = values[h, 2]
-                slot = pmap[k]
-                if slot >= 0:
-                    plogs[r, slot, 0] = values[h, 3]
-                    plogs[r, slot, 1] = values[h, 4]
-                    plogs[r, slot, 2] = values[h, 5]
-                    plogs[r, slot, 3] = values[h, 6]
+                if has_partial:
+                    slot = pmap[k]
+                    if slot >= 0:
+                        plogs[r, slot, 0] = values[h, 3]
+                        plogs[r, slot, 1] = values[h, 4]
+                        plogs[r, slot, 2] = values[h, 5]
+                        plogs[r, slot, 3] = values[h, 6]
             else:
                 logs[r, k, 0] = 0.0
                 logs[r, k, 1] = 0.0
@@ -577,27 +620,12 @@ __all__ = [
 ]
 
 
-_B = types.boolean
-_I64 = types.int64
-_F32 = types.float32
-_B_1 = types.Array(_B, 1, "C", readonly=False)
-_B_1_RO = types.Array(_B, 1, "C", readonly=True)
-_F32_3 = types.Array(_F32, 3, "C", readonly=False)
-_F32_3_RO = types.Array(_F32, 3, "C", readonly=True)
-_I64_1 = types.Array(_I64, 1, "C", readonly=False)
-_I64_1_RO = types.Array(_I64, 1, "C", readonly=True)
-
-
 @kernel(
     overloads=(
-        (_F32_3, _B_1, _I64_1),
-        (_F32_3_RO, _B_1_RO, _I64_1_RO),
-        (_F32_3_RO, _B_1, _I64_1),
-        (_F32_3_RO, _B_1_RO, _I64_1),
+        "f32[3]:?, b[1], i64[1]",
+        "f32[3]:ro, b[1]:ro, i64[1]:?",
     ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    cache=True, parallel=True, nogil=True,
 )
 def block_informative(ev, kept, offsets):
     """bool (B, S): whether sample s has at least one informative kept site in block b."""

@@ -21,7 +21,8 @@ from ...contracts.observations import PairArray
 from ...contracts.roles import freeze_record_arrays, require_schema
 from ...core.digest import json_digest
 from ...core.errors import InputError
-from ...store.protocol import read_items
+from ...store.container import CheckpointFile
+from ...store.protocol import open_windows, read_items
 from ...store.store import CheckpointStore
 from ..evidence.records import SCHEMA as EVIDENCE_SCHEMA
 from ..evidence.records import load_likelihoods, load_observed
@@ -30,6 +31,43 @@ from ..evidence.records import result_reader as evidence_reader
 __all__ = ["EvidenceInput", "EvidenceArrays", "evidence_pass", "upstream_identities", "bound_upstream"]
 T = TypeVar("T")
 _EVIDENCE_KEY = "evidence"  # evidence/record codec published record. Adapter is an explicit code-identity root.
+
+
+class _WindowLooFrequencies:
+    """Lazy windowed view over a contig's stored ``loo_frequencies`` [N, L, 2].
+
+    Avoids loading the full dense [N, L, 2] float32 array (~2.4 GB per contig at N=300, L=1M; ~4.8 GB with one
+    prefetched successor) before ``select_family_sites`` selects <= 10,000 family sites (~24 MB). Indexing
+    ``[:, sites]`` opens a bounded window reader, gathers only the selected columns, and closes immediately.
+    """
+
+    def __init__(self, file: CheckpointFile, key: str, identity: str, shape: tuple[int, int, int]) -> None:
+        self._file = file
+        self._key = key
+        self._identity = identity
+        self.shape = shape
+        self.ndim = 3
+
+    def __getitem__(self, index: Any) -> np.ndarray:
+        if isinstance(index, tuple) and len(index) == 2:
+            rows, cols = index
+            if isinstance(rows, slice):
+                if isinstance(cols, np.ndarray) and cols.dtype == np.bool_:
+                    cols = np.flatnonzero(cols)
+                with open_windows(self._file, self._key, self._identity, ("loo_frequencies",)) as windows:
+                    if windows is None or "loo_frequencies" not in windows:
+                        raise InputError(f"relatedness needs loo_frequencies in {self._file.label}")
+                    return np.asarray(windows["loo_frequencies"].gather(rows, cols))
+        return np.asarray(self)[index]
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        record = read_items(self._file, self._key, self._identity, ("loo_frequencies",))
+        if record is None or "loo_frequencies" not in record.payload:
+            raise InputError(f"relatedness needs loo_frequencies in {self._file.label}")
+        arr = np.asarray(record.payload["loo_frequencies"])
+        if dtype is not None:
+            return np.asarray(arr, dtype=dtype)
+        return arr.copy() if copy else arr
 
 
 @dataclass(frozen=True)
@@ -55,7 +93,7 @@ class EvidenceArrays:
     likelihoods: np.ndarray | CodedLikelihoods
     observed: np.ndarray | PairArray
     cohort_frequencies: np.ndarray
-    loo_frequencies: np.ndarray
+    loo_frequencies: np.ndarray | _WindowLooFrequencies
     read_sharing_range: int  # bp: the contig's read-sharing range (science.evidence.read_sharing)
     read_sharing_status: str = "resolved_within"  # none_detected, resolved_within or unresolved
     read_sharing_reach: int = 0  # bp: the reach of the curve the consumers read (the widest measured when unresolved)
@@ -81,7 +119,7 @@ def _read(store: CheckpointStore, item: EvidenceInput, sample_ids: tuple[str, ..
     file = store.contig(item.contig)
     record = read_items(
         file, _EVIDENCE_KEY, item.evidence_identity,
-        ("schema", "sample_ids", "positions", "cohort_frequencies", "loo_frequencies", "search_alleles_reversed"),
+        ("schema", "sample_ids", "positions", "cohort_frequencies", "search_alleles_reversed"),
     )
     if record is None:
         raise InputError(f"relatedness needs evidence for {item.contig}")
@@ -96,12 +134,14 @@ def _read(store: CheckpointStore, item: EvidenceInput, sample_ids: tuple[str, ..
     sharing = load_read_sharing(file, item.evidence_identity)
     if sharing is None:
         raise InputError(f"relatedness needs the read-sharing record of {item.contig}")
+    positions = np.asarray(record.payload["positions"])
+    loo_view = _WindowLooFrequencies(file, _EVIDENCE_KEY, item.evidence_identity, (len(names), len(positions), 2))
     # B3's spacing uses the estimated range when it is resolved (none detected: 0; resolved within the measured lags:
     # r_phi). An unresolved range arrives as 0 so read-sharing spacing is a no-op and the Morgan / map-free symmetric
     # thinning budget in science.relatedness.run.select_family_sites acts alone; the evidence record carries the status.
     return EvidenceArrays(
-        names, record.payload["positions"], gl, observed, np.asarray(record.payload["cohort_frequencies"]),
-        np.asarray(record.payload["loo_frequencies"]), int(sharing.range_bp) if sharing.resolved() else 0,
+        names, positions, gl, observed, np.asarray(record.payload["cohort_frequencies"]),
+        loo_view, int(sharing.range_bp) if sharing.resolved() else 0,
         str(sharing.status), int(sharing.consumer_curve()[2]),
         bool(record.payload.get("search_alleles_reversed", False)),
     )

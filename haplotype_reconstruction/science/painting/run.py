@@ -162,6 +162,8 @@ def component_model(
     final_likelihood: bool = False,
     fit_workspace_bytes: int = READ_STATE_BATCH_BYTES,
     emission_sink: Callable | None = None,
+    confidence_sink: Callable | None = None,
+    cached_batches: dict | None = None,
     copy_mass: float,
 ) -> fidelity.ChainModel | None:
     """The component's copying model (r, share, error_rate, mass; painting.fidelity.estimate_chain), estimated from all
@@ -172,7 +174,10 @@ def component_model(
     packed upper triangles they are built once and unpacked for each update (the same
     values: the ordered-pair emissions are symmetric), otherwise rebuilt for each update. The cache is released
     before label continuity unless ``emission_sink`` retains the read-state batches for decoding.
-    ``fit_workspace_bytes`` limits the forward history when coalescing compiled actions."""
+    ``fit_workspace_bytes`` limits the forward history when coalescing compiled actions.
+    ``confidence_sink`` receives each un-stripped read-state batch before ``path_only()`` so the stage can
+    materialise a second strength from the same ``site_tape``; ``cached_batches`` supplies pre-materialised
+    batches (keyed by sample start) to reuse without re-running the emission builder."""
     n_samples = likelihoods.shape[0]
     states = build_states(panel.positions, panel.inference, panel.kept, panel.cohort_alt)
     bins = build_bins(states.positions, genetic_map, config)
@@ -180,23 +185,46 @@ def component_model(
         return None
     sites = evidence_sites[states.site_indices]
     size = max(1, min(n_samples, int(batch_samples)))
-    batches = _raw_batches(states, bins, likelihoods, observed, sites, config, size, emission_builder, robustness_epsilon, site_correlation)
     n_states = states.n_states
     n_packed = n_states * (n_states + 1) // 2
+    n_tracks = n_states + int(np.count_nonzero(states.anchored))
+    if cached_batches is not None:
+        ordered_starts = sorted(cached_batches)
+        covered = sum(cached_batches[s][3] - cached_batches[s][2] for s in ordered_starts)
+        if covered == n_samples:
+            def _cached_source():
+                for start in ordered_starts:
+                    raw, eligible, *_ = cached_batches[start]
+                    yield raw, eligible
+
+            return fidelity.estimate_chain(
+                _cached_source,
+                error_capable(states),
+                edge_morgans(bins.centers, genetic_map),
+                config, site_correlation=site_correlation, final_likelihood=final_likelihood,
+                edge_bp=np.diff(np.asarray(bins.centers, dtype=np.float64)),
+                mass=copy_mass,
+            )
+    batches = _raw_batches(states, bins, likelihoods, observed, sites, config, size, emission_builder, robustness_epsilon, site_correlation)
     if cache_emissions:
+        from . import read_chain
+
         packed = None
         spans = []
         held = {}
+        pending_sinks = []
         fit_buffer = None
         combined_samples = 0
-        n_tracks = n_states + int(np.count_nonzero(states.anchored))
         for raw, eligible, start, stop, informative, flags in batches():
             if hasattr(raw, "path_only"):
+                if confidence_sink is not None:
+                    confidence_sink((raw, eligible, start, stop, informative, flags))
                 width = raw.matrix_width
+                ws = read_chain.working_set_bytes(n_tracks, bins.n_bins, width, search=False)
                 if (
                     width and size < n_samples
                     and (fit_buffer is None or fit_buffer.matrix_width == width)
-                    and n_samples * bins.n_bins * n_tracks ** 2 * (width + 1) * 8 <= fit_workspace_bytes
+                    and n_samples * ws <= fit_workspace_bytes
                 ):
                     if fit_buffer is None:
                         fit_buffer = raw.fit_buffer(n_samples)
@@ -205,13 +233,36 @@ def component_model(
                 else:
                     held[start] = raw.path_only()
                 if emission_sink is not None:
-                    emission_sink((held[start], eligible, start, stop, informative, flags))
+                    pending_sinks.append((eligible, start, stop, informative, flags))
             else:
                 if packed is None:
                     packed = np.empty((n_samples, n_packed, bins.n_bins))
                 emissions.pack_emissions(raw, packed, start, n_states)
             spans.append((eligible, start, stop))
             del raw
+
+        if fit_buffer is not None and combined_samples != n_samples:
+            # A22-B6: avoid pinning an oversized partially filled fit_buffer when later batches couldn't coalesce.
+            from dataclasses import replace as _dc_replace
+
+            for k, item in list(held.items()):
+                if item.raw.base is fit_buffer.raw:
+                    held[k] = _dc_replace(
+                        item,
+                        raw=item.raw.copy(),
+                        read=item.read.copy(),
+                        read_log=item.read_log.copy(),
+                        initial=item.initial.copy(),
+                        bypass=None if item.bypass is None else item.bypass.copy(),
+                        confidence_ratio=None if item.confidence_ratio is None else item.confidence_ratio.copy(),
+                        label_ratio=None if item.label_ratio is None else item.label_ratio.copy(),
+                    )
+            fit_buffer = None
+
+        # F3: emit held slices after detaching non-coalesced views so fit_buffer is not pinned in RAM.
+        if emission_sink is not None:
+            for eligible, start, stop, informative, flags in pending_sinks:
+                emission_sink((held[start], eligible, start, stop, informative, flags))
 
         combined_eligible = (
             np.concatenate([eligible for eligible, _, _ in spans]) if combined_samples == n_samples else None
@@ -291,7 +342,7 @@ def release_component(
     switch_counts = decoding.switch_counts.copy()
     switch_counts[~decoding.eligible] = 0
     # The decoded pair path (family phase's guarded tie boundaries); ineligible samples have none (-1).
-    paths = np.asarray(decoding.paths).astype(np.int8)
+    paths = np.asarray(decoding.paths).astype(np.int16 if states.n_states > 127 else np.int8)
     paths[~decoding.eligible] = -1
     label_error = None
     if decoding.label_error is not None:

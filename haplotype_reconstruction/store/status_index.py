@@ -53,7 +53,7 @@ def save_index(file: CheckpointFile) -> None:
                 header=index.header,
                 end=index.end,
                 next_seq=index.next_seq,
-                records=[list(info.__dict__.values()) for info in index.records.values()],
+                records=[info._to_row() for info in index.records.values()],
             )
         with atomic_path(snapshot_path(file)) as temporary:
             temporary.write_text(json.dumps(document, separators=(",", ":")) + "\n")
@@ -112,7 +112,7 @@ def load_index(file: CheckpointFile) -> None:
                         or type(info.decoded_bytes) is not int
                         or type(info.metadata_offset) is not int
                         or type(info.n_buffers) is not int
-                        or not isinstance(info.written_utc, str)
+                        or not isinstance(info._written, str)
                         or not isinstance(info.identity, str)
                         or not (header_end <= info.offset < info.payload_offset <= info.payload_end <= end)
                         or info.stored_bytes < 0
@@ -151,11 +151,14 @@ def load_index(file: CheckpointFile) -> None:
             return  # The cache is optional; the normal scanner reports container errors.
         # Validate expected container kind/name BEFORE mutating the process-global index.
         file._check_header_values(header)
-        index.reset(status.st_ino)
+        index.reset((status.st_dev, status.st_ino))
         index.header = header
         index.end = end
         index.next_seq = next_seq
         index.records = records
+        index.stat_size = status.st_size
+        index.ctime_ns = status.st_ctime_ns
+        index.mtime_ns = status.st_mtime_ns
         index.verified = False
 
 

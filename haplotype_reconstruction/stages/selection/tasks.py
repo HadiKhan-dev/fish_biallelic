@@ -36,7 +36,7 @@ from ...contracts.selection import ContextProposal, RefitSummary
 from ...core.errors import InvariantError, SettingsError
 from ...core.ties import TieCount, TieCounts
 from ...engine.cpu import share_reader, thread_team
-from ...engine.lanes import minimum_teams
+from ...engine.lanes import CONTIG_LANE_CORES, minimum_teams
 from ...science.assembly.run import AssemblyResult
 from ...science.discovery.parameters import DiscoveryParameters
 from ...science.selection.context_refit import (
@@ -53,15 +53,19 @@ from ...science.selection.parameters import (
     CHUNK_FLOOR,
     CHUNK_TASKS_PER_CPU,
     CHUNK_WAVES,
-    SHARE_REREAD_SECONDS,
+    L2_CHUNK_BLOCKS,
+    L2_MIN_CHUNK_BLOCKS,
+    L2_TASKS_PER_CPU,
     LANE_MIN_WIDTH,
     LANE_WIDTH,
+    REFIT_BATCH_MAX,
+    SHARE_REREAD_SECONDS,
     SMALL_COHORT_CHUNK_BLOCKS,
     SMALL_COHORT_TASKS_PER_CPU,
     SelectionParameters,
 )
 from ...science.selection.rounds import BlockSelection, BlockTask, block_task_bytes, select_task
-from ...science.selection.run import initial_tasks, round_tasks
+from ...science.selection.run import initial_tasks, round_names, round_tasks
 from ...science.shared.observation import background_likelihoods, mix_likelihoods
 from ...store.progress import UnitProgress
 from ...store.protocol import ClaimBusy, claim, publish_many, read_items
@@ -113,10 +117,15 @@ class _BlockEvidence:
 _PUBLISH_BATCH_MAX = 64
 
 
-def _trim_block_task(block: BlockTask) -> BlockTask:
-    """Drop provably unreachable incumbent release/panel payloads before shipping a chunk over IPC."""
+def _trim_block_task(block: BlockTask, *, keep_witnessed_release: bool = False) -> BlockTask:
+    """Drop provably unreachable incumbent release/panel payloads before shipping a chunk over IPC.
+
+    When ``keep_witnessed_release=True`` (used by ``round_expansion``), a direct incumbent release
+    (``context_cells == 0``) is retained even when ``block.witness`` is present so ``select_block``
+    can reuse the O(N*L*K^2) release statistics and apply O(K*L) context-witness rescue directly."""
     drop_release = block.incumbent_release is not None and (
-        block.witness is not None or getattr(block.incumbent_release, "context_cells", 0) != 0
+        getattr(block.incumbent_release, "context_cells", 0) != 0
+        or (not keep_witnessed_release and block.witness is not None)
     )
     drop_panel = block.incumbent_panel is not None and not block.incumbent_withheld_by_ties
     if not drop_release and not drop_panel:
@@ -132,7 +141,7 @@ def _block_publish_records(scope: SelectionRecords, selection: BlockSelection) -
     """Ordered (memo-before-block) publication entries matching `SelectionRecords.save_block`."""
     index = selection.index
     entries: list[tuple[str, str, Any]] = []
-    if scope.round_name != "l2":
+    if scope.round_name != scope.final_round:
         if selection.memo is None:
             raise InvariantError(f"selection {scope.contig}/{scope.round_name}/{index} has no required memo")
         entries.append((scope.key("memo", index), scope.derivation("memo", index), to_payload(selection.memo)))
@@ -159,16 +168,20 @@ def _compute_block(
     census_sink: CensusSink | None = None,
     threads: int = 1,
     memo_scope: SelectionRecords | None = None,
+    memo_reader: Any = None,
     progress: UnitProgress | None = None,
 ) -> BlockSelection:
-    # Recorded graph rounds carry only the previous outcomes/releases. The
-    # exact memo belongs to this block's consumer, not every round continuation.
-    current = block
-    if memo_scope is not None and current.memo is None:
-        current = replace(current, memo=memo_scope.load_memo(current.index))
+    # Recorded graph rounds carry only the previous outcomes/releases. Load the prior block's memo
+    # lazily at its consumer (via a shared batch reader when chunked) so unchanged l2 blocks skip
+    # reading and decoding memo/l1 altogether.
+    load_memo = (
+        (lambda idx=block.index: memo_scope.load_memo(idx, reader=memo_reader))
+        if (memo_scope is not None and block.memo is None)
+        else None
+    )
     with thread_team(default=threads):
         return select_task(
-            current,
+            block,
             evidence.likelihoods,
             evidence.observed,
             settings,
@@ -180,6 +193,7 @@ def _compute_block(
             census_sink=census_sink,
             threads=share_reader(SHARE_REREAD_SECONDS),
             progress=progress,
+            load_memo=load_memo,
         )
 
 
@@ -306,54 +320,61 @@ def _run_blocks(
         claims_stack.close()
 
     try:
-        for block in blocks:
-            team = max(1, int(current_budget().threads())) if live_budget else max(1, int(threads))
-            key, identity = scope.key("block", block.index), scope.derivation("block", block.index)
-            cm = claim(scope.file, key, identity, blocking=False)
-            try:
-                needed = cm.__enter__()
-            except ClaimBusy as error:
-                busy_error = error
-                continue
-            if not needed:
-                try:
-                    if return_records:
-                        saved = scope.load_block(block.index, memos=retain_memos)
-                        assert saved is not None
-                        results_batched.append(saved)
-                    else:
-                        results_batched.append(block.index)
-                except BaseException:
-                    cm.__exit__(*sys.exc_info())
-                    raise
-                else:
-                    cm.__exit__(None, None, None)
-                continue
-            claims_stack.push(cm)
-            progress = unit_progress(scope.file, key, identity)
-            result = _compute_block(
-                block,
-                settings,
-                evidence,
-                outlier_rate=outlier_rate,
-                allele_misread=allele_misread,
-                reverse=reverse,
-                census_sink=census_sink,
-                threads=team,
-                memo_scope=memo_scope,
-                progress=progress,
+        with ExitStack() as memo_stack:
+            memo_reader = (
+                memo_stack.enter_context(memo_scope.file.batch())
+                if (memo_scope is not None and isinstance(memo_scope, SelectionRecords))
+                else None
             )
-            pending_entries.extend(_block_publish_records(scope, result))
-            pending_progress.append(progress)
-            pending_blocks += 1
-            if return_records:
-                results_batched.append(result if retain_memos else replace(result, memo=None))
-            else:
-                results_batched.append(block.index)
-            del result
-            if pending_blocks >= _PUBLISH_BATCH_MAX:
-                flush_pending()
-        flush_pending()
+            for block in blocks:
+                team = max(1, int(current_budget().threads())) if live_budget else max(1, int(threads))
+                key, identity = scope.key("block", block.index), scope.derivation("block", block.index)
+                cm = claim(scope.file, key, identity, blocking=False)
+                try:
+                    needed = cm.__enter__()
+                except ClaimBusy as error:
+                    busy_error = error
+                    continue
+                if not needed:
+                    try:
+                        if return_records:
+                            saved = scope.load_block(block.index, memos=retain_memos)
+                            assert saved is not None
+                            results_batched.append(saved)
+                        else:
+                            results_batched.append(block.index)
+                    except BaseException:
+                        cm.__exit__(*sys.exc_info())
+                        raise
+                    else:
+                        cm.__exit__(None, None, None)
+                    continue
+                claims_stack.push(cm)
+                progress = unit_progress(scope.file, key, identity)
+                result = _compute_block(
+                    block,
+                    settings,
+                    evidence,
+                    outlier_rate=outlier_rate,
+                    allele_misread=allele_misread,
+                    reverse=reverse,
+                    census_sink=census_sink,
+                    threads=team,
+                    memo_scope=memo_scope,
+                    memo_reader=memo_reader,
+                    progress=progress,
+                )
+                pending_entries.extend(_block_publish_records(scope, result))
+                pending_progress.append(progress)
+                pending_blocks += 1
+                if return_records:
+                    results_batched.append(result if retain_memos else replace(result, memo=None))
+                else:
+                    results_batched.append(block.index)
+                del result
+                if pending_blocks >= _PUBLISH_BATCH_MAX:
+                    flush_pending()
+            flush_pending()
     except BaseException:
         claims_stack.__exit__(*sys.exc_info())
         raise
@@ -371,7 +392,7 @@ def _block_saved_in_batch(scope: SelectionRecords, index: int, reader: Any) -> b
         return False
     if block_rec.payload.get("schema") != SELECTION_SCHEMA:
         raise InvariantError(f"selection block schema {block_rec.payload.get('schema')} != {SELECTION_SCHEMA}")
-    if scope.round_name != "l2":
+    if scope.round_name != scope.final_round:
         memo_rec = read_items(
             scope.file, scope.key("memo", index), scope.derivation("memo", index), ("schema",), reader=reader
         )
@@ -451,6 +472,14 @@ def round_expansion(
                     saved.append(block.index)
                 else:
                     pending.append(block)
+    elif isinstance(scope, SelectionRecords):
+        with scope.file.batch() as reader:
+            for block in blocks:
+                prior = scope.load_block(block.index, memos=retain_memos, reader=reader)
+                if prior is not None:
+                    saved.append(prior)
+                    continue
+                pending.append(block)
     else:
         for block in blocks:
             prior = scope.load_block(block.index, memos=retain_memos)
@@ -470,45 +499,63 @@ def round_expansion(
         )
         return len(block.columns) * (size + 1) ** 2
 
-    # Heaviest first. Cost-guided chunks amortise coordinator turnaround and
-    # repeated evidence metadata. Small SIMD cohorts keep at least two chunks
-    # per CPU and at most four blocks per chunk; other cohorts retain the higher
-    # task-count floor for variable-cost refits. Guided targets shrink as work
-    # finishes, and declared costs let the engine dispatch the heaviest first.
+    # Heaviest first. Cost-guided chunks scaled to contig-lane concurrency (CONTIG_LANE_CORES)
+    # amortise coordinator turnaround and checkpoint publish lock/fsync overhead. In context-reuse
+    # rounds (l2), 4-16-block publish chunks eliminate singleton lock storms; non-critical teamed
+    # blocks (lane_team >= 2) group by matching team instead of breaking chunking into singletons.
     pending.sort(key=lambda block: (-cost(block), block.index))
     costs = [cost(block) for block in pending]
     threads = max(1, int(max_threads))
+    lane_cores = min(threads, CONTIG_LANE_CORES)
     observed_rows = evidence.observed.shape[0]
     small_cohort = observed_rows <= LANE_WIDTH
-    tasks_per_cpu = SMALL_COHORT_TASKS_PER_CPU if small_cohort else CHUNK_TASKS_PER_CPU
-    chunk_blocks = SMALL_COHORT_CHUNK_BLOCKS if small_cohort else max(1, len(pending))
-    count = min(len(pending), max(-(-len(pending) // CHUNK_BLOCKS), tasks_per_cpu * threads))
+    # Context-reuse rounds are the context rounds after the first (l2 for the default context_levels); chunking only.
+    is_reuse_round = round_name not in ROUNDS[:2]
+    tasks_per_cpu = (
+        L2_TASKS_PER_CPU
+        if is_reuse_round
+        else (SMALL_COHORT_TASKS_PER_CPU if small_cohort else CHUNK_TASKS_PER_CPU)
+    )
+    target_chunk_blocks = L2_CHUNK_BLOCKS if is_reuse_round else CHUNK_BLOCKS
+    chunk_blocks = (
+        L2_CHUNK_BLOCKS
+        if is_reuse_round
+        else (SMALL_COHORT_CHUNK_BLOCKS if small_cohort else max(CHUNK_BLOCKS * 2, 16))
+    )
+    count = min(len(pending), max(-(-len(pending) // target_chunk_blocks), tasks_per_cpu * lane_cores))
     average = sum(costs) / count if costs else 0.0
-    remaining = float(sum(costs))
-    # The round's stragglers start on a minimum lane team, one thread per 64-sample lane block (engine
-    # minimum_teams); a cohort within one lane block has no team. A teamed block is a chunk of its own, never
-    # grouped, so its team is its own.
+    total_cost = float(sum(costs))
+    remaining = total_cost
     lane_team = -(-observed_rows // LANE_WIDTH)
-    teams = minimum_teams(costs, [lane_team] * len(pending), threads)
+    teams = minimum_teams(costs, [lane_team] * len(pending), lane_cores)
     chunks: list[list[BlockTask]] = []
     weights: list[float] = []
     chunk_teams: list[int] = []
+    chunk_critical: list[bool] = []
     target = average
     for block, weight, team in zip(pending, costs, teams, strict=True):
-        if (
-            chunks
-            and team == 1
-            and chunk_teams[-1] == 1
+        is_critical = (weight * lane_cores >= total_cost) and (team > 1)
+        eff_team = team if (not is_reuse_round or is_critical) else 1
+        can_group = (
+            bool(chunks)
+            and not is_critical
+            and not chunk_critical[-1]
+            and eff_team == chunk_teams[-1]
             and len(chunks[-1]) < chunk_blocks
-            and weights[-1] + weight <= target
-        ):
+            and (
+                weights[-1] + weight <= target
+                or (is_reuse_round and len(chunks[-1]) < L2_MIN_CHUNK_BLOCKS and weights[-1] + weight <= average)
+            )
+        )
+        if can_group:
             chunks[-1].append(block)
             weights[-1] += weight
         else:
-            target = max(average / CHUNK_FLOOR, min(average, remaining / (CHUNK_WAVES * threads)))
+            target = max(average / CHUNK_FLOOR, min(average, remaining / (CHUNK_WAVES * lane_cores)))
             chunks.append([block])
             weights.append(float(weight))
-            chunk_teams.append(team)
+            chunk_teams.append(eff_team)
+            chunk_critical.append(is_critical)
         remaining -= weight
     tasks = []
     block_threads = (
@@ -528,7 +575,7 @@ def round_expansion(
                 outputs += (RecordKey(contig, scope.key("block", block.index)),)
                 if block.keep_memo:
                     outputs += (RecordKey(contig, scope.key("memo", block.index)),)
-        trimmed_chunk = tuple(_trim_block_task(b) for b in chunk)
+        trimmed_chunk = tuple(_trim_block_task(b, keep_witnessed_release=True) for b in chunk)
         tasks.append(
             Task(
                 TaskKey("selection", f"blocks:{chunk[0].index:06d}", contig, round_name),
@@ -572,6 +619,17 @@ def round_expansion(
     return Expansion(tuple(tasks), gather)
 
 
+def _trim_refit_finished(result: RefitFinished) -> RefitFinished:
+    """Drop unread diagnostic arrays from refit proposals before disk persistence or worker IPC (A13-S1)."""
+    index, proposals, changes, fills, sites, founders, report = result
+    trimmed = [
+        p if (p.posterior_alt is None and p.support is None and p.unknown_slots is None)
+        else replace(p, posterior_alt=None, support=None, unknown_slots=None)
+        for p in proposals
+    ]
+    return (index, trimmed, changes, fills, sites, founders, report)
+
+
 def _run_refit(
     task: ContextRefitTask,
     likelihoods: np.ndarray | CodedLikelihoods,
@@ -584,6 +642,7 @@ def _run_refit(
     census_sink: CensusSink | None = None,
     threads: int = 1,
     scope: SelectionRecords | None = None,
+    trim: bool = False,
 ) -> RefitFinished:
     """Gather one component's private evidence and finish it on its allocated team."""
     if scope is not None:
@@ -592,11 +651,11 @@ def _run_refit(
             if not needed:
                 saved = scope.load_refit(task.index)
                 assert saved is not None
-                return saved
+                return _trim_refit_finished(saved) if trim else saved
             result = _run_refit(
                 task, likelihoods, observed, cohort, outlier_rate=outlier_rate, allele_misread=allele_misread,
                 reverse=reverse,
-                census_sink=census_sink, threads=threads,
+                census_sink=census_sink, threads=threads, trim=trim,
             )
             scope.save_refit(result)
             return result
@@ -627,14 +686,112 @@ def _run_refit(
             claim_threads=share_reader(SHARE_REREAD_SECONDS),  # re-read the share between kernels (refits start together, one per CPU)
             site_morgans=task.site_morgans,
         )
-    return finish_component(task, output, seen)
+    finished = finish_component(task, output, seen)
+    return _trim_refit_finished(finished) if trim else finished
+
+
+def _refit_publish_entry(scope: SelectionRecords, result: RefitFinished) -> tuple[str, str, dict[str, Any]]:
+    """Build one refit publication entry matching `SelectionRecords.save_refit` (trimmed of unread arrays, A13-S1)."""
+    index, proposals, changes, fills, sites, founders, report = _trim_refit_finished(result)
+    payload = dict(
+        schema=SELECTION_SCHEMA,
+        index=index,
+        proposals=[to_payload(item) for item in proposals],
+        counts=(changes, fills, sites, founders),
+        report=report,
+    )
+    return scope.key("refit", index), scope.derivation("refit", index), payload
+
+
+def _run_refits(
+    tasks: tuple[ContextRefitTask, ...],
+    likelihoods: np.ndarray | CodedLikelihoods,
+    observed: np.ndarray,
+    cohort: np.ndarray,
+    *,
+    outlier_rate: float,
+    allele_misread: float = 0.0,
+    reverse: bool,
+    census_sink: CensusSink | None = None,
+    threads: int = 1,
+    scope: SelectionRecords | None = None,
+    trim: bool = False,
+) -> list[RefitFinished]:
+    """Run a batch of small context-refit components and publish all computed results in one `publish_many`."""
+    if scope is None or not isinstance(scope, SelectionRecords):
+        return [
+            _run_refit(
+                task,
+                likelihoods,
+                observed,
+                cohort,
+                outlier_rate=outlier_rate,
+                allele_misread=allele_misread,
+                reverse=reverse,
+                census_sink=census_sink,
+                threads=threads,
+                scope=scope,
+                trim=trim,
+            )
+            for task in tasks
+        ]
+    results: list[RefitFinished] = []
+    pending_entries: list[tuple[str, str, dict[str, Any]]] = []
+    busy_error: ClaimBusy | None = None
+    claims_stack = ExitStack()
+    try:
+        with scope.file.batch() as reader:
+            for task in tasks:
+                cm = claim(scope.file, scope.key("refit", task.index), scope.derivation("refit", task.index), blocking=False)
+                try:
+                    needed = cm.__enter__()
+                except ClaimBusy as error:
+                    busy_error = error
+                    continue
+                if not needed:
+                    try:
+                        saved = scope.load_refit(task.index, reader=reader)
+                        if saved is None:
+                            saved = scope.load_refit(task.index)
+                        assert saved is not None
+                        results.append(_trim_refit_finished(saved) if trim else saved)
+                    except BaseException:
+                        cm.__exit__(*sys.exc_info())
+                        raise
+                    else:
+                        cm.__exit__(None, None, None)
+                    continue
+                claims_stack.push(cm)
+                res = _run_refit(
+                    task,
+                    likelihoods,
+                    observed,
+                    cohort,
+                    outlier_rate=outlier_rate,
+                    allele_misread=allele_misread,
+                    reverse=reverse,
+                    census_sink=census_sink,
+                    threads=threads,
+                    trim=trim,
+                )
+                pending_entries.append(_refit_publish_entry(scope, res))
+                results.append(res)
+        if pending_entries:
+            publish_many(scope.file, pending_entries)
+        claims_stack.close()
+    except BaseException:
+        claims_stack.__exit__(*sys.exc_info())
+        raise
+    if busy_error is not None:
+        raise busy_error
+    return results
 
 
 def _gather_context(
     panels: Sequence[LocalPanel],
     tasks: Sequence[ContextRefitTask],
     skipped: int,
-    results: Sequence[RefitFinished],
+    results: Sequence[RefitFinished | list[RefitFinished]],
     scope: SelectionRecords | None,
     *,
     trim_return: bool = False,
@@ -651,18 +808,36 @@ def _gather_context(
         "multimodal_abstained",
         "guard_withheld",
     )
-    totals = dict.fromkeys(names, 0)
+    gap_names = (
+        "gap_refit_unmasked_cells",
+        "gap_refit_unmasked_blocks",
+        "gap_refit_nondrop_passed_cells",
+        "gap_refit_nondrop_passed_blocks",
+        "gap_refit_recovered_cells",
+        "gap_refit_recovered_blocks",
+        "gap_refit_called_alleles",
+    )
+    totals = dict.fromkeys((*names, *gap_names), 0)
     changes = fills = sites = half = support = max_founders = 0
     specs = {task.index: task for task in tasks}
-    for index, finished, changed, filled, length, founders, report in results:
+    flat_results: list[RefitFinished] = []
+    for item in results:
+        if isinstance(item, list):
+            flat_results.extend(item)
+        else:
+            flat_results.append(item)
+    for index, finished, changed, filled, length, founders, report in flat_results:
         changes += changed
         fills += filled
         sites += length
         half += cast(int, report["half_band_sites"])
         support += cast(int, report["support_band_sites"])
         max_founders = max(max_founders, founders)
-        for key in totals:
+        for key in names:
             totals[key] += int(cast(int, report[key]))
+        for key in gap_names:
+            if key in report:
+                totals[key] += int(cast(int, report[key]))
         for member, proposal in zip(specs[index].members, finished, strict=True):
             proposals[member] = proposal
     ties = {
@@ -713,6 +888,8 @@ def context_expansion(
     Inputs are already materialised assembly ComponentPanels. The observed mask is a
     private copy; every member panel's kept mask is applied.
     Partial component coverage is counted by pure refit_tasks, never completed here.
+    When many small components exist (typical in l1), small components are grouped into
+    batched refit tasks publishing via one ``publish_many`` to avoid publish lock storms.
     """
     observed = (
         np.array(evidence.observed, copy=True)
@@ -732,23 +909,90 @@ def context_expansion(
         census_key=f"{contig}/{round_name}/refit",
         search_alleles_reversed=getattr(evidence, "search_alleles_reversed", False),
     )
-    tasks = tuple(
-        Task(
-            TaskKey("selection", f"refit:{spec.index:06d}", contig, round_name),
-            _run_refit,
-            args=(spec, evidence.likelihoods, observed, evidence.loo_frequencies),
-            kwargs=dict(
-                outlier_rate=outlier_rate, allele_misread=allele_misread, reverse=reverse, census_sink=census_sink,
-                scope=scope,
-            ),
-            outputs=() if scope is None else (RecordKey(contig, scope.key("refit", spec.index)),),
-            resources=ResourceRequest(
-                1, max_threads, refit_task_bytes(observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads)
-            ),
-            thread_argument="threads",
-        )
-        for spec in specs
-    )
+    lane_cores = min(max(1, int(max_threads)), CONTIG_LANE_CORES)
+    groups: list[list[ContextRefitTask]]
+    if len(specs) <= 2 * lane_cores:
+        groups = [[spec] for spec in specs]
+    else:
+        def refit_cost(spec: ContextRefitTask) -> float:
+            s = len(spec.h) + 1
+            return float(len(spec.columns) * s * s + spec.cavity_bins * s * s)
+
+        ordered_specs = sorted(specs, key=lambda spec: (-refit_cost(spec), spec.index))
+        spec_costs = [refit_cost(spec) for spec in ordered_specs]
+        target_groups = max(1, 2 * lane_cores)
+        avg_cost = sum(spec_costs) / target_groups
+        groups = []
+        group_weights: list[float] = []
+        for spec, weight in zip(ordered_specs, spec_costs, strict=True):
+            if (
+                groups
+                and len(groups[-1]) < REFIT_BATCH_MAX
+                and group_weights[-1] + weight <= avg_cost
+            ):
+                groups[-1].append(spec)
+                group_weights[-1] += weight
+            else:
+                groups.append([spec])
+                group_weights.append(weight)
+    task_list: list[Task] = []
+    for group in groups:
+        if len(group) == 1:
+            spec = group[0]
+            task_list.append(
+                Task(
+                    TaskKey("selection", f"refit:{spec.index:06d}", contig, round_name),
+                    _run_refit,
+                    args=(spec, evidence.likelihoods, observed, evidence.loo_frequencies),
+                    kwargs=dict(
+                        outlier_rate=outlier_rate,
+                        allele_misread=allele_misread,
+                        reverse=reverse,
+                        census_sink=census_sink,
+                        scope=scope,
+                        trim=trim_return,
+                    ),
+                    outputs=() if scope is None else (RecordKey(contig, scope.key("refit", spec.index)),),
+                    resources=ResourceRequest(
+                        1,
+                        max_threads,
+                        refit_task_bytes(observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads),
+                    ),
+                    thread_argument="threads",
+                )
+            )
+        else:
+            batch_specs = tuple(group)
+            task_list.append(
+                Task(
+                    TaskKey("selection", f"refit:{batch_specs[0].index:06d}", contig, round_name),
+                    _run_refits,
+                    args=(batch_specs, evidence.likelihoods, observed, evidence.loo_frequencies),
+                    kwargs=dict(
+                        outlier_rate=outlier_rate,
+                        allele_misread=allele_misread,
+                        reverse=reverse,
+                        census_sink=census_sink,
+                        scope=scope,
+                        trim=trim_return,
+                    ),
+                    outputs=()
+                    if scope is None
+                    else tuple(RecordKey(contig, scope.key("refit", spec.index)) for spec in batch_specs),
+                    resources=ResourceRequest(
+                        1,
+                        max_threads,
+                        max(
+                            refit_task_bytes(
+                                observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads
+                            )
+                            for spec in batch_specs
+                        ),
+                    ),
+                    thread_argument="threads",
+                )
+            )
+    tasks = tuple(task_list)
     keys = tuple(task.key for task in tasks)
     gather = Task(
         TaskKey("selection", "proposals", contig, round_name),
@@ -855,7 +1099,13 @@ def _after_refit(state: RoundState, result: tuple[tuple[ContextProposal, ...], R
 def _expand_blocks(state: RoundState, proposals: Sequence[ContextProposal] | None) -> Expansion:
     session, scope = state.session, state.scopes[state.index]
     blocks = round_tasks(
-        state.initial, state.index, state.previous, state.selected_calls, proposals, label=session.contig
+        state.initial,
+        state.index,
+        state.previous,
+        state.selected_calls,
+        proposals,
+        label=session.contig,
+        context_levels=session.parameters.context_levels,
     )
     settings = (
         session.parameters, session.discovery_parameters, session.parameters.model.redraw_rate_per_morgan,
@@ -900,7 +1150,8 @@ def _enter_round(
     return_panels: bool = True,
 ) -> tuple[LocalPanel, ...] | Expansion:
     scopes = _scopes(session)
-    index = ROUNDS.index(round_name)
+    rounds = round_names(session.parameters.context_levels)
+    index = rounds.index(round_name)
     scope = scopes[index]
     if scope.selected() is not None:
         return scope.load_panels() if return_panels else ()
@@ -949,7 +1200,8 @@ def selection_round_task(
     action refits that context and selects only the named round; it never starts
     another assembly or selection round. Complete rounds read panels lazily.
     """
-    if round_name not in ROUNDS:
+    rounds = round_names(session.parameters.context_levels)
+    if round_name not in rounds:
         raise InvariantError(f"unsupported selection round {round_name!r}")
     return Task(
         key or TaskKey("selection", "round", session.contig, round_name),
@@ -984,7 +1236,7 @@ class SelectionInputs:
         if request is None:
             raise SettingsError(f"{self.contig}: required discovery publication is missing")
         discovered = _chain_input(f"discovery/{request.identity}", lambda: reader.require(request, self.contig))
-        _, _, founder, view = _chain_evidence(reader, store, self.contig)
+        _, _, founder, _view = _chain_evidence(reader, store, self.contig, include_source=False)
         return discovered, founder
 
 

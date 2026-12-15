@@ -122,7 +122,8 @@ def write_manifest(root: str, output: str, contigs: tuple[str, ...], full_length
     reader, store = _open_run(output, root)
     if parts is None:
         parts = tuple(manifest_part(root, output, contig, full_length) for contig in contigs)
-    entries, flags = zip(*parts, strict=True)
+    # An empty analysed-contig selection publishes an empty manifest (zip(*()) cannot unpack two sequences).
+    entries, flags = zip(*parts, strict=True) if parts else ((), ())
     flags_path = write_founder_identity(
         Path(output) / "export", reader, contigs, ExportConfig(full_length=full_length).products, collected=flags
     )
@@ -139,17 +140,28 @@ def write_manifest(root: str, output: str, contigs: tuple[str, ...], full_length
     return [manifest_path] if flags_path is None else [flags_path, manifest_path]
 
 
+# Cap per-contig export writers to 4 threads (founders VCF, samples VCF, tracks run concurrently; A35-06).
+_EXPORT_MAX_CORES = 4
+
+
 def task(key, context: StageRun, *, full_length=False) -> Task:
-    """Declare export after sites, release and phase, with the existing writer team."""
+    """Declare export after sites, release and phase, with a right-sized writer team."""
     dependencies = tuple(TaskKey(stage, "contig", key.scope) for stage in ("sites", "release", "phase"))
     checked = {dependency.stage: ResultRef(dependency) for dependency in dependencies}
     existing = CheckpointStore(context.root).contig(key.scope).has(records.KEY)
+    export_cores = min(context.cores, _EXPORT_MAX_CORES)
     function = _resume_or_render if existing else run
     args = (context.root, context.output, key.scope, full_length, checked)
     if existing:
-        args = (key, context.root, context.output, full_length, checked, context.cores)
-    return Task(key, function, args, depends_on=dependencies, outputs=(RecordKey(key.scope, records.KEY),),
-                resources=ResourceRequest(1, 1 if existing else context.cores))
+        args = (key, context.root, context.output, full_length, checked, export_cores)
+    return Task(
+        key,
+        function,
+        args,
+        depends_on=dependencies,
+        outputs=(RecordKey(key.scope, records.KEY),),
+        resources=ResourceRequest(1, 1 if existing else export_cores),
+    )
 
 
 def manifest_tasks(context: StageRun, *, full_length=False, contigs=None):

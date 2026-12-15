@@ -51,6 +51,8 @@ class AssemblyInputs:
     # The fit that calibrated the panels' posterior (science.shared.calibration.CalibrationFit.summary), recorded in
     # the completion summary; None when the panels were not calibrated (a direct caller).
     calibration: Mapping[str, Any] | None = field(default=None, kw_only=True)
+    # Optional pre-built prepared panels (e.g. reused from read-memory construction when read_classes > 1).
+    prepared: tuple[PreparedPanel, ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

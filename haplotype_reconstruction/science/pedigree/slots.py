@@ -23,7 +23,7 @@ import numpy as np
 
 from ...core.errors import InputError
 
-__all__ = ["ParentOrientation", "canonical_ranks", "orient_edges"]
+__all__ = ["ParentOrientation", "canonical_ranks"]
 
 
 @dataclass(frozen=True)
@@ -83,21 +83,3 @@ def canonical_ranks(observed_counts, sample_ids, pairs=None) -> np.ndarray:
     ranks = np.empty(n, dtype=np.int64)
     ranks[np.asarray(order, dtype=np.int64)] = np.arange(n, dtype=np.int64)
     return ranks
-
-
-def orient_edges(
-    parents: np.ndarray, children: np.ndarray, slots: np.ndarray, orientation: ParentOrientation
-) -> np.ndarray:
-    """Slots of released parent edges (parent, child, internal slot) in the released orientation: a child's edges
-    are re-slotted together by :meth:`ParentOrientation.order` of its supported parents."""
-    parents, children, slots = (np.asarray(values, dtype=np.int64) for values in (parents, children, slots))
-    result = slots.copy()
-    for child in np.unique(children):
-        edges = np.flatnonzero(children == child)
-        pair = [-1, -1]
-        for edge in edges:
-            pair[int(slots[edge])] = int(parents[edge])
-        oriented, _ = orientation.order(*pair)
-        for edge in edges:
-            result[edge] = oriented.index(int(parents[edge]))
-    return result

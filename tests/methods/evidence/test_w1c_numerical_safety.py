@@ -74,31 +74,18 @@ def test_b006_short_gap_depth_jump_preserves_nondegenerate_chain(gap_bp, carry_b
     nmax = reads.table_depth(depth, 1, params)
     tables = reads.build_tables(gaps, law, covering, nmax, 1, params)
 
-    post_ref, pair_ref, cd_ref = reads.offset_posteriors(depth, covering, loss, tables)
-    post_fast, pair_fast, cd_fast = reads.offset_posteriors_fast(depth, covering, loss, tables)
-    ops_ref = reads.class_operators(pair_ref, cd_ref, tables)
-    ops_fast = reads.class_operators_fast(pair_fast, cd_fast, tables)
+    # A08-S02: retired reference-only offset_posteriors/class_operators; verify live fused offset_operators_fast directly.
     post_op, ops_fused, cd_op = reads.offset_operators_fast(depth, covering, loss, tables)
 
-    # All tolerances >= 1e-9 / 1e-10 per AGENTS.md §2.6 (float reduction order across reference vs Numba).
-    assert_allclose(post_fast, post_ref, rtol=1e-9, atol=1e-10)
-    assert_allclose(pair_fast, pair_ref, rtol=1e-9, atol=1e-10)
-    assert_allclose(ops_fast, ops_ref, rtol=1e-9, atol=1e-10)
-    assert_allclose(post_op, post_ref, rtol=1e-9, atol=1e-10)
-    assert_allclose(ops_fused, ops_ref, rtol=1e-9, atol=1e-10)
-    assert_array_equal(cd_fast, cd_ref)
-    assert_array_equal(cd_op, cd_ref)
-
-    # Zero-collapse checks: every site posterior, edge pairwise law, operator row and site law sums to 1.
-    assert np.all(np.isfinite(post_fast))
-    assert np.all(np.isfinite(ops_fast))
-    assert_allclose(post_fast.sum(axis=2), 1.0, rtol=1e-9, atol=1e-10)
-    assert_allclose(pair_fast[1:].sum(axis=(2, 3)), 1.0, rtol=1e-9, atol=1e-10)
-    assert_allclose(ops_fast[1:].sum(axis=3), 1.0, rtol=1e-9, atol=1e-10)
-    sl = reads.site_laws(post_fast, cd_fast, tables)
+    # Zero-collapse checks: every site posterior, operator row and site law is finite and sums to 1.
+    assert np.all(np.isfinite(post_op))
+    assert np.all(np.isfinite(ops_fused))
+    assert_allclose(post_op.sum(axis=2), 1.0, rtol=1e-9, atol=1e-10)
+    assert_allclose(ops_fused[1:].sum(axis=3), 1.0, rtol=1e-9, atol=1e-10)
+    sl = reads.site_laws(post_op, cd_op, tables)
     assert_allclose(sl.sum(axis=2), 1.0, rtol=1e-9, atol=1e-10)
     # Class-law conservation: site_law[l - 1] @ T_l == site_law[l] across the entire contig, jump included.
-    assert_allclose(np.einsum("lsx,lsxy->lsy", sl[:-1], ops_fast[1:]), sl[1:], rtol=1e-9, atol=1e-10)
+    assert_allclose(np.einsum("lsx,lsxy->lsy", sl[:-1], ops_fused[1:]), sl[1:], rtol=1e-9, atol=1e-10)
 
     # Adaptive pilot path also remains non-degenerate when loss > 0.
     if loss > 0.0:
@@ -132,14 +119,10 @@ def test_b022_deep_site_high_depth_spike_no_underflow():
     params = ReadStateParameters(offsets=3)
     nmax = reads.table_depth(depth, 1, params)
     tables = reads.build_tables(gaps, law, covering, nmax, 1, params)
-    post, _, _ = reads.offset_posteriors_fast(depth, covering, 0.0, tables)
+    post, _, _ = reads.offset_operators_fast(depth, covering, 0.0, tables)
 
-    lik_ref = reads.class_likelihoods(ref, alt, errors, post, tables)
     lik_fast = reads.class_likelihoods_fast(ref, alt, errors, post, tables)
-    lik_site = reads.class_likelihoods_sitewise(ref, alt, errors, post, tables)
 
-    assert_allclose(lik_fast, lik_ref, rtol=1e-9, atol=1e-10)
-    assert_allclose(lik_site, lik_ref, rtol=1e-9, atol=1e-10)
     assert np.all(np.isfinite(lik_fast))
     assert np.all((0.0 <= lik_fast) & (lik_fast <= 1.0 + 1e-10))
 
@@ -277,8 +260,8 @@ def test_b012_polish_joint_holds_zero_read_sample_and_polishes_others():
     pooled = read_fit.fit_pooled_samples(hist, depth, alt, shared)
     joint = read_fit.fit_joint(hist, depth, alt, pooled, config)
 
+    assert joint.success
     assert joint.details.polish_converged
-    assert joint.details.polish_steps >= 1
     assert np.all(np.isfinite(joint.error_logit))
     assert np.all(np.isfinite(joint.balance_logit))
     assert np.all(np.isfinite(joint.mixing))

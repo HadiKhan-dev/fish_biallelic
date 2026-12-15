@@ -34,10 +34,9 @@ from haplotype_reconstruction.science.shared.emissions import (
     robust_log_likelihood,
 )
 
-from ..pairs import emission_pair_index as pair_index
-from .capabilities import EvidenceWindows
 from ...shared.copying import reset_probability, switch_cost
 from ..parameters import path_strength
+from .capabilities import EvidenceWindows
 from .objective import pair_code7
 from .overloads import overloads_for
 from .parameters import (
@@ -163,39 +162,117 @@ def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs)
     emission max(log(0.99 P + 0.01/3), -2) - log(1/3), P the pair's genotype likelihood (hard
     dosage when every row of the block is called at its kept sites, else the predictive pair codes
     with unknown alleles marginalised using the same latent identities as the exact score), summed
-    into each site's Morgan surrogate sub-bin ``site_bins[block][site]``."""
+    into each site's Morgan surrogate sub-bin ``site_bins[block][site]``.
+
+    Per-block kept site indices, bins, and site-major pair codes are hoisted once per block before
+    the sample loop in memory-bounded batches (<= 16 MiB), accumulating sequentially in packed
+    emission-pair order (``second * (second + 1) // 2 + first == pair_index(first, second)``)."""
+    n_blocks = len(leaves)
     samples = len(evidence)
-    for task in prange(len(leaves) * samples):
-        block, sample = (task // samples, task % samples)
-        local = leaves[block]
-        kept = keeps[block]
-        sb = site_bins[block]
-        out = outputs[block]
-        logs = np.empty(7, np.float64)
-        for site in range(local.shape[1]):
-            if not kept[site]:
+    if n_blocks == 0 or samples == 0:
+        return
+    max_code_bytes = 16 << 20
+    b_start = 0
+    while b_start < n_blocks:
+        b_stop = b_start
+        batch_kept = 0
+        batch_codes = 0
+        while b_stop < n_blocks:
+            kept = keeps[b_stop]
+            cnt = 0
+            for site in range(len(kept)):
+                if kept[site]:
+                    cnt += 1
+            r = len(leaves[b_stop])
+            n_pairs = r * (r + 1) // 2
+            add_codes = cnt * n_pairs
+            if b_stop > b_start and batch_codes + add_codes > max_code_bytes:
+                break
+            batch_kept += cnt
+            batch_codes += add_codes
+            b_stop += 1
+        nb = b_stop - b_start
+        kept_off = np.empty(nb + 1, np.int64)
+        code_off = np.empty(nb + 1, np.int64)
+        pairs_arr = np.empty(nb, np.int64)
+        kept_off[0] = 0
+        code_off[0] = 0
+        for bi in range(nb):
+            block = b_start + bi
+            kept = keeps[block]
+            cnt = 0
+            for site in range(len(kept)):
+                if kept[site]:
+                    cnt += 1
+            r = len(leaves[block])
+            n_pairs = r * (r + 1) // 2
+            pairs_arr[bi] = n_pairs
+            kept_off[bi + 1] = kept_off[bi] + cnt
+            code_off[bi + 1] = code_off[bi] + cnt * n_pairs
+        kept_sites = np.empty(batch_kept, np.int64)
+        kept_bins = np.empty(batch_kept, np.int64)
+        codes = np.empty(batch_codes, np.int8)
+        for bi in prange(nb):
+            block = b_start + bi
+            local = leaves[block]
+            kept = keeps[block]
+            sb = site_bins[block]
+            is_full = full[block]
+            r = len(local)
+            k_pos = kept_off[bi]
+            c_pos = code_off[bi]
+            for site in range(local.shape[1]):
+                if not kept[site]:
+                    continue
+                kept_sites[k_pos] = site
+                kept_bins[k_pos] = sb[site]
+                k_pos += 1
+                if is_full:
+                    for second in range(r):
+                        a2 = local[second, site]
+                        for first in range(second + 1):
+                            codes[c_pos] = local[first, site] + a2
+                            c_pos += 1
+                else:
+                    for second in range(r):
+                        a2 = local[second, site]
+                        for first in range(second + 1):
+                            codes[c_pos] = pair_code7(local[first, site], a2)
+                            c_pos += 1
+        for task in prange(nb * samples):
+            bi = task // samples
+            sample = task % samples
+            block = b_start + bi
+            k0 = kept_off[bi]
+            k1 = kept_off[bi + 1]
+            if k0 == k1:
                 continue
-            index = offsets[block] + site
-            informative, p0, p1, p2 = centred_likelihoods(
-                evidence[sample, index, 0], evidence[sample, index, 1], evidence[sample, index, 2]
-            )
-            if not informative:
-                continue
-            if full[block]:
-                logs[0] = robust_log_likelihood(p0) - CENTER
-                logs[1] = robust_log_likelihood(p1) - CENTER
-                logs[2] = robust_log_likelihood(p2) - CENTER
-            else:
-                for code in range(7):
-                    logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
-            bin_index = sb[site]
-            for first in range(len(local)):
-                for second in range(first, len(local)):
-                    if full[block]:
-                        code = local[first, site] + local[second, site]
-                    else:
-                        code = pair_code7(local[first, site], local[second, site])
-                    out[sample, pair_index(first, second), bin_index] += logs[code]
+            n_pairs = pairs_arr[bi]
+            c_base = code_off[bi]
+            off = offsets[block]
+            is_full = full[block]
+            out = outputs[block]
+            logs = np.empty(7, np.float64)
+            for ki in range(k0, k1):
+                site = kept_sites[ki]
+                index = off + site
+                informative, p0, p1, p2 = centred_likelihoods(
+                    evidence[sample, index, 0], evidence[sample, index, 1], evidence[sample, index, 2]
+                )
+                if not informative:
+                    continue
+                if is_full:
+                    logs[0] = robust_log_likelihood(p0) - CENTER
+                    logs[1] = robust_log_likelihood(p1) - CENTER
+                    logs[2] = robust_log_likelihood(p2) - CENTER
+                else:
+                    for code in range(7):
+                        logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+                bin_index = kept_bins[ki]
+                row_base = c_base + (ki - k0) * n_pairs
+                for p in range(n_pairs):
+                    out[sample, p, bin_index] += logs[codes[row_base + p]]
+        b_start = b_stop
 
 
 # ------------------------------------------------------------------ map-derived switch costs

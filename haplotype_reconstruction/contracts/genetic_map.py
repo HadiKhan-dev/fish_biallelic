@@ -14,6 +14,8 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -25,11 +27,10 @@ __all__ = [
     "GeneticMap",
     "GeneticMapSet",
     "DEFAULT_RATE_CM_PER_MB",
-    "MAP_FORMAT",
 ]
 # Default constant recombination rate in cM/Mb.
 DEFAULT_RATE_CM_PER_MB = 5.0
-MAP_FORMAT = "piecewise_linear_cm_v1"
+_MAP_FORMAT = "piecewise_linear_cm_v1"
 
 
 @dataclass(frozen=True, eq=False)
@@ -38,16 +39,19 @@ class ChromosomeGeneticMap:
     nondecreasing cumulative cM, M = 0 or M >= 2) and the fallback rate (cM/Mb) used without knots and beyond
     them."""
 
-    contig: str = record_field("state", dtype="str")
-    positions_bp: NDArray[np.float64] = record_field("state", axes=("M",), units="bp", dtype="float64", default=None)
-    map_cm: NDArray[np.float64] = record_field("state", axes=("M",), units="cM", dtype="float64", default=None)
-    default_rate_cm_per_mb: float = record_field(
-        "state", units="cM/Mb", dtype="float64", default=DEFAULT_RATE_CM_PER_MB
-    )
+    contig: str = record_field("state")
+    positions_bp: NDArray[np.float64] = record_field("state", units="bp", default=None)
+    map_cm: NDArray[np.float64] = record_field("state", units="cM", default=None)
+    default_rate_cm_per_mb: float = record_field("state", units="cM/Mb", default=DEFAULT_RATE_CM_PER_MB)
     _morgans: NDArray[np.float64] = record_field(
-        "state", axes=("M",), units="Morgans", dtype="float64", stored=False, init=False, repr=False, compare=False
+        "state",
+        units="Morgans",
+        stored=False,
+        init=False,
+        repr=False,
+        compare=False,
     )
-    _digest: str = record_field("state", dtype="str", stored=False, init=False, repr=False, compare=False)
+    _digest: str = record_field("state", stored=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -99,23 +103,29 @@ class ChromosomeGeneticMap:
         is labelled zero; distances stay nonnegative for ordered intervals). Scalar input gives scalar output.
         """
         positions = np.asarray(positions, dtype=np.float64)
+        scalar = positions.ndim == 0
         if not self.has_map:
-            return positions * self.fallback_rate_per_bp
+            result = positions * self.fallback_rate_per_bp
+            return np.float64(result) if scalar else result
         knots, morgans = self.positions_bp, self._morgans
         result = np.interp(positions, knots, morgans)
         result = np.where(positions < knots[0], morgans[0] + (positions - knots[0]) * self.fallback_rate_per_bp, result)
-        return np.where(
+        result = np.where(
             positions > knots[-1], morgans[-1] + (positions - knots[-1]) * self.fallback_rate_per_bp, result
         )
+        return np.float64(result) if scalar else result
 
     def interval_morgans(self, left: ArrayLike, right: ArrayLike) -> NDArray[np.float64] | np.float64:
         """Genetic length (Morgans) of ordered intervals [left, right]; endpoints broadcast."""
         left, right = np.broadcast_arrays(np.asarray(left, dtype=np.float64), np.asarray(right, dtype=np.float64))
         if np.any(right < left):
             raise ValueError("interval right endpoints must not precede left endpoints")
+        scalar = left.ndim == 0
         if not self.has_map:
-            return (right - left) * self.fallback_rate_per_bp
-        return self.cumulative_morgans(right) - self.cumulative_morgans(left)
+            result = (right - left) * self.fallback_rate_per_bp
+            return np.float64(result) if scalar else result
+        result = self.cumulative_morgans(right) - self.cumulative_morgans(left)
+        return np.float64(result) if scalar else result
 
     def fallback_bp(self, left: ArrayLike, right: ArrayLike) -> NDArray[np.float64] | np.float64:
         """Physical length (bp) of ordered intervals [left, right] that the fallback rate measures: all of it without
@@ -123,10 +133,13 @@ class ChromosomeGeneticMap:
         left, right = np.broadcast_arrays(np.asarray(left, dtype=np.float64), np.asarray(right, dtype=np.float64))
         if np.any(right < left):
             raise ValueError("interval right endpoints must not precede left endpoints")
+        scalar = left.ndim == 0
         if not self.has_map:
-            return right - left
+            result = right - left
+            return np.float64(result) if scalar else result
         first, last = self.positions_bp[0], self.positions_bp[-1]
-        return np.maximum(np.minimum(right, first) - left, 0.0) + np.maximum(right - np.maximum(left, last), 0.0)
+        result = np.maximum(np.minimum(right, first) - left, 0.0) + np.maximum(right - np.maximum(left, last), 0.0)
+        return np.float64(result) if scalar else result
 
     def with_fallback_rate(self, rate_cm_per_mb: float) -> "ChromosomeGeneticMap":
         """The same knots with another fallback rate (the rate of map-free contigs and of stretches beyond knots)."""
@@ -146,13 +159,15 @@ class ChromosomeGeneticMap:
         first knot.
         """
         values = np.asarray(values, dtype=np.float64)
+        scalar = values.ndim == 0
         rate = self.fallback_rate_per_bp
         if not self.has_map:
             if rate == 0:
                 if np.any(values != 0):
                     raise ValueError("cannot invert unattainable coordinates with zero recombination rate")
-                return np.zeros_like(values)
-            return values / rate
+                return np.float64(0.0) if scalar else np.zeros_like(values)
+            result = values / rate
+            return np.float64(result) if scalar else result
         knots, morgans = self.positions_bp, self._morgans
         low = values < morgans[0]
         high = values > morgans[-1]
@@ -167,12 +182,12 @@ class ChromosomeGeneticMap:
         if rate > 0:
             result = np.where(low, knots[0] + (values - morgans[0]) / rate, result)
             result = np.where(high, knots[-1] + (values - morgans[-1]) / rate, result)
-        return result
+        return np.float64(result) if scalar else result
 
     def identity(self) -> dict:
         """Small semantic identity (independent of the file it came from) for stage identities."""
         return dict(
-            format=MAP_FORMAT,
+            format=_MAP_FORMAT,
             contig=self.contig,
             default_rate_cm_per_mb=self.default_rate_cm_per_mb,
             knots=len(self.positions_bp),
@@ -184,17 +199,16 @@ class ChromosomeGeneticMap:
 class GeneticMapSet:
     """The run's genetic maps by exact chromosome name, with the fallback rate for the others."""
 
-    maps: Mapping[str, ChromosomeGeneticMap] = record_field(
-        "state", dtype="Mapping[str, ChromosomeGeneticMap]", default_factory=dict
-    )
-    default_rate_cm_per_mb: float = record_field(
-        "state", units="cM/Mb", dtype="float64", default=DEFAULT_RATE_CM_PER_MB
-    )
+    maps: Mapping[str, ChromosomeGeneticMap] = record_field("state", default_factory=dict)
+    default_rate_cm_per_mb: float = record_field("state", units="cM/Mb", default=DEFAULT_RATE_CM_PER_MB)
 
     def __post_init__(self) -> None:
         rate = ChromosomeGeneticMap("", default_rate_cm_per_mb=self.default_rate_cm_per_mb).default_rate_cm_per_mb
         object.__setattr__(self, "default_rate_cm_per_mb", rate)
-        object.__setattr__(self, "maps", dict(self.maps))
+        object.__setattr__(self, "maps", MappingProxyType(dict(self.maps)))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (GeneticMapSet, (dict(self.maps), self.default_rate_cm_per_mb))
 
     def with_fallback_rate(self, rate_cm_per_mb: float) -> "GeneticMapSet":
         """The same map files with another fallback rate, for map-free contigs and beyond every file's knots."""
@@ -212,7 +226,7 @@ class GeneticMapSet:
         if contig is not None:
             return self.for_contig(contig).identity()
         return dict(
-            format=MAP_FORMAT,
+            format=_MAP_FORMAT,
             default_rate_cm_per_mb=self.default_rate_cm_per_mb,
             chromosomes={name: self.maps[name].identity() for name in sorted(self.maps)},
         )

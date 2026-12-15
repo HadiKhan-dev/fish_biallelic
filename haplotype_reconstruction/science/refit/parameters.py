@@ -87,10 +87,14 @@ YIELD_F_ALPHA = 1e-3
 # threshold retain their primary refit alleles).
 YIELD_LOSS_THRESHOLD = 0.70
 # Fixed EM iteration count for the simultaneous K-founder Poisson MLE and Gamma-regularized updates (iterations;
-# strictly linear O(N * YIELD_EM_ITERS + K) per site).
+# strictly linear O(N * YIELD_EM_ITERS + K) per site). Kept at 14: on het-only complete deletions EM converges
+# sublinearly (1/(t+1)), and PROTO-SWEEP verified that increasing YIELD_EM_ITERS or lowering YIELD_PRIOR_ALPHA
+# degrades low-depth specificity without improving high-depth recall.
 YIELD_EM_ITERS = 14
 # Symmetric Gamma(alpha, alpha) pseudo-count prior (reads) shrinking each founder's regularized yield toward the site
-# null rate at low haploid exposure.
+# null rate at low haploid exposure. Note: on a het-only complete deletion with haploid exposure H, the Gamma(1, 1)
+# posterior fixed point shrinks as O(1/sqrt(H)) (~1/sqrt(H + 1), rather than 1/(H + 1)); kept at 1.0 by design
+# (PROTO-SWEEP falsified lowering YIELD_PRIOR_ALPHA).
 YIELD_PRIOR_ALPHA = 1.0
 # Lower clamp on normalized relative founder read yield rho_eff (dimensionless ratio, preventing 0/0 in ordered
 # heterozygote yield fractions for completely deleted founders).
@@ -104,8 +108,46 @@ YIELD_REF_QUANTILE = 0.75
 YIELD_MIN_EXPOSURE = 1.0
 # Minimum sample mean depth floor (reads per site) preventing division by zero in expected-depth normalization.
 YIELD_DEPTH_FLOOR = 1e-6
-# Synchronous Jacobi sweeps over depressed-yield founders in the loss-only founder refit (sweeps).
-YIELD_REFIT_SWEEPS = 2
+
+# 4.45 M-B16: 0/1-symmetric founder-conditioned allelic-dropout and copy-gain/paralog withholding
+# (science/refit/yield_loss.py withhold_artefact_alleles; lab445 W0-P4). Every rule below reads the reads of the
+# painted carriers of one called founder cell against the cell's current call; each is exactly invariant under
+# swapping REF and ALT, founder-row and sample permutations, and linear in K and N per site.
+
+# Discrete heterozygote allelic-dropout rate grid m in (0, 1) evaluated under H_A1 (flipping founder r -> 1 - x[r]
+# with surviving heterozygotes at rate 1 - m and homozygote dropout at DROPOUT_HOM_FACTOR * m); strictly 0/1-symmetric.
+DROPOUT_RATE_GRID = (0.50, 0.65, 0.80, 0.90, 0.96)
+# Ratio of homozygote-to-heterozygote dropout rate under H_A1 (dimensionless, matching FR09 homozygote_factor scale).
+DROPOUT_HOM_FACTOR = 0.02
+# Per-carrier log-likelihood-ratio floor (nats) for a sample to count as a discrete supporter of H_A1 or H_par.
+ARTEFACT_CARRIER_LLR = 0.5
+# Single-founder H_A1 log-likelihood-ratio threshold (nats; requires >= RefitParameters.min_supporters carriers):
+# the recall/specificity knee of the W0-P4 sweep (0 withheld cells on the 1.5x low-depth control).
+DROPOUT_ROW_LLR = 9.0
+# Per-row LLR floor (nats) for a founder to contribute to the multi-founder site-sum dropout gate.
+DROPOUT_SITE_ROW_FLOOR = 2.0
+# Multi-founder pooled H_A1 site-sum LLR threshold (nats; catches sites where >=2 true minor founders each retain
+# only 1-2 surviving heterozygotes, requiring total discrete supporters >= RefitParameters.min_supporters).
+DROPOUT_SITE_SUM_LLR = 12.0
+
+# Family-wise omnibus Quasi-Poisson F-test significance level for the copy-gain depth concordance arm B2 (probability;
+# Bonferroni-adjusted per window to YIELD_GAIN_F_ALPHA / len(YIELD_WINDOWS_BP) = 0.05). Relaxed relative to
+# YIELD_F_ALPHA because B2 requires independent paralogous allele-imbalance concordance (PARALOG_GAIN_LLR): total depth
+# and the allele balance given depth are conditionally independent under the clean diploid null.
+YIELD_GAIN_F_ALPHA = 0.10
+# Minimum unclamped normalized founder depth ratio rho_norm for copy-gain concordance arm B2 (dimensionless ratio).
+COPY_GAIN_RHO_MIN = 1.40
+# Paralogous-haplotype (1/2 on (r,r), balance-adjusted 1/3 and 2/3 on (r,p)) LLR threshold (nats) for Arm B1
+# (homozygote excess-het; requires >= RefitParameters.min_supporters predicted-homozygous supporters).
+PARALOG_HOM_LLR = 15.0
+# Paralogous-haplotype LLR threshold (nats) for Arm B2 (copy-gain depth concordance; requires gain_rho >= COPY_GAIN_RHO_MIN
+# and >= PARALOG_GAIN_MIN_SUPPORTERS total supporting carriers).
+PARALOG_GAIN_LLR = 6.0
+# Minimum rounded carrier-mass supporter count for copy-gain concordance arm B2 (samples).
+PARALOG_GAIN_MIN_SUPPORTERS = 4
+# Sites per streamed tile of the artefact withholding's gathered counts and laws (bounds transient RAM; no value
+# depends on it).
+ARTEFACT_SITE_TILE = 4096
 
 
 @dataclass(frozen=True)
@@ -190,5 +232,16 @@ __all__ = [
     "YIELD_REF_QUANTILE",
     "YIELD_MIN_EXPOSURE",
     "YIELD_DEPTH_FLOOR",
-    "YIELD_REFIT_SWEEPS",
+    "DROPOUT_RATE_GRID",
+    "DROPOUT_HOM_FACTOR",
+    "ARTEFACT_CARRIER_LLR",
+    "DROPOUT_ROW_LLR",
+    "DROPOUT_SITE_ROW_FLOOR",
+    "DROPOUT_SITE_SUM_LLR",
+    "YIELD_GAIN_F_ALPHA",
+    "COPY_GAIN_RHO_MIN",
+    "PARALOG_HOM_LLR",
+    "PARALOG_GAIN_LLR",
+    "PARALOG_GAIN_MIN_SUPPORTERS",
+    "ARTEFACT_SITE_TILE",
 ]

@@ -138,13 +138,12 @@ def _simulate_children(task, shared=None, budget=None):
         parent_pairs,
         seeds,
         parents,
-        ancestries,
         site_locs,
         recombination_rate,
         mutation_rate,
         chromosome_map,
-    ) = task[:10]
-    structure = task[10] if len(task) > 10 else None
+    ) = task[:9]
+    structure = task[9] if len(task) > 9 else None
     children = []
     for (mother, father), seed in zip(parent_pairs, seeds, strict=False):
         rng = stream("simulation.child", seed=int(seed))
@@ -157,7 +156,7 @@ def _simulate_children(task, shared=None, budget=None):
             extra = [dict(structure=structure, coins=coins[slot]) for slot in (0, 1)]
         maternal = gamete(
             parents[mother],
-            ancestries[mother],
+            parents[mother],
             site_locs,
             recombination_rate=recombination_rate,
             mutation_rate=mutation_rate,
@@ -167,7 +166,7 @@ def _simulate_children(task, shared=None, budget=None):
         )
         paternal = gamete(
             parents[father],
-            ancestries[father],
+            parents[father],
             site_locs,
             recombination_rate=recombination_rate,
             mutation_rate=mutation_rate,
@@ -175,7 +174,7 @@ def _simulate_children(task, shared=None, budget=None):
             chromosome_map=chromosome_map,
             **extra[1],
         )
-        child = ([maternal[0], paternal[0]], [maternal[1], paternal[1]], [maternal[2], paternal[2]])
+        child = ([maternal[0], paternal[0]], [maternal[2], paternal[2]])
         if structure is not None:
             child += ([maternal[3], paternal[3]],)
         children.append(child)
@@ -223,14 +222,13 @@ class PedigreeTable:
 
 @dataclass(frozen=True)
 class SimulatedContig:
-    """Generated Mosaic pairs in pedigree order; ancestry aliases those same pairs.
+    """Generated Mosaic pairs in pedigree order.
 
     Gametes retain (child row, parent slot, parent name, float crossover positions).
     No individual stores an allele array here, including unobserved parents.
     """
 
     haplotypes: list = record_field("obs", axes=(), units="1", dtype="list")
-    ancestry: list = record_field("obs", axes=(), units="1", dtype="list")
     gametes: list = record_field("obs", axes=(), units="1", dtype="list")
     # With structure: {(child row, parent slot): reference-axis switch points (bp)}.
     switches: dict = record_field("obs", axes=(), units="1", dtype="dict", default_factory=dict)
@@ -260,14 +258,14 @@ def _children_per_task(n_children: int, n_contigs: int, processes: int) -> int:
     return max(1, (n_children + per_contig - 1) // per_contig)
 
 
-def _child_tasks(parent_pairs, seeds, haplotypes_by_contig, ancestries_by_contig, per_task, common_by_contig):
+def _child_tasks(parent_pairs, seeds, haplotypes_by_contig, per_task, common_by_contig):
     """Pool tasks (_simulate_children) of every contig's children in batches of ``per_task``.
 
     A task carries only the parents its own children use, with their pairs renumbered,
     to bound coordinator serialisation by the batch's actual inputs.
     The children, their seeds and every draw are unchanged."""
     tasks = []
-    for c, (haplotypes, ancestries) in enumerate(zip(haplotypes_by_contig, ancestries_by_contig, strict=True)):
+    for c, haplotypes in enumerate(haplotypes_by_contig):
         sites, recombination_rate, mutation_rate, chromosome_map = common_by_contig[c][:4]
         structure = common_by_contig[c][4] if len(common_by_contig[c]) > 4 else None
         for first in range(0, len(parent_pairs), per_task):
@@ -281,7 +279,6 @@ def _child_tasks(parent_pairs, seeds, haplotypes_by_contig, ancestries_by_contig
                     [tuple(local[parent] for parent in pair) for pair in pairs],
                     seeds[c, first : first + per_task],
                     [haplotypes[parent] for parent in used],
-                    [ancestries[parent] for parent in used],
                     sites,
                     recombination_rate,
                     mutation_rate,
@@ -293,9 +290,15 @@ def _child_tasks(parent_pairs, seeds, haplotypes_by_contig, ancestries_by_contig
 
 
 def _common(sites_by_contig, recombination_rate, mutation_rate, chromosome_maps, structures):
-    """Per-contig task constants; a contig's structure is appended only when it has one."""
+    """Per-contig task constants; recombination_rate may be scalar or per-contig."""
+    per_contig = isinstance(recombination_rate, Sequence)
     return [
-        (sites_by_contig[c], recombination_rate, mutation_rate, chromosome_maps[c])
+        (
+            sites_by_contig[c],
+            recombination_rate[c] if per_contig else recombination_rate,
+            mutation_rate,
+            chromosome_maps[c],
+        )
         + (() if structures is None or structures[c] is None else (structures[c],))
         for c in range(len(sites_by_contig))
     ]
@@ -307,7 +310,7 @@ def simulate_pedigree(
     cohort_sizes: Sequence[int],
     *,
     seed: int,
-    recombination_rate: float,
+    recombination_rate: float | Sequence[float],
     mutation_rate: float,
     chromosome_maps: Sequence[ChromosomeGeneticMap | None],
     design: SimulationDesign,
@@ -327,14 +330,12 @@ def simulate_pedigree(
 
     # Founder mosaics already carry the source and cross-founder labels.
     parents_by_contig = [list(founders) for founders in founders_by_contig]
-    ancestries_by_contig = [list(founders) for founders in founders_by_contig]
     parent_ids = [f"Founder_{i}" for i in range(len(founders_by_contig[0]))]
-    contigs = [SimulatedContig([], [], []) for _ in range(n_contigs)]
+    contigs = [SimulatedContig([], []) for _ in range(n_contigs)]
     samples, cohorts, parent1, parent2 = [], [], [], []
     # Backcrosses pair a generated individual with one of its actual parents.
     parents_of: dict[str, tuple[str, str]] = {}
     hap_registry = [dict(zip(parent_ids, parents, strict=False)) for parents in parents_by_contig]
-    ancestry_registry = [dict(zip(parent_ids, ancestries, strict=False)) for ancestries in ancestries_by_contig]
 
     processes = int(budget)
     with _TaskRunner(runner) as pool:
@@ -352,11 +353,6 @@ def simulate_pedigree(
                 [[registry[name] for name in pool_ids] for registry in hap_registry]
                 if backcrossing
                 else parents_by_contig
-            )
-            pool_ancestries = (
-                [[registry[name] for name in pool_ids] for registry in ancestry_registry]
-                if backcrossing
-                else ancestries_by_contig
             )
             # A. Structure (shared by every contig).
             parent_pairs, child_ids = [], []
@@ -384,7 +380,6 @@ def simulate_pedigree(
                 parent_pairs,
                 seeds,
                 pool_haplotypes,
-                pool_ancestries,
                 per_task,
                 _common(sites_by_contig, recombination_rate, mutation_rate, chromosome_maps, structures),
             )
@@ -394,20 +389,17 @@ def simulate_pedigree(
             row0 = len(samples) - n_children
             for c in range(n_contigs):
                 for i, child in enumerate(offspring[c]):
-                    haplotypes, ancestry, events = child[:3]
+                    haplotypes, events = child[:2]
                     contigs[c].haplotypes.append(haplotypes)
-                    contigs[c].ancestry.append(ancestry)
                     for slot in (0, 1):
                         parent = pool_ids[parent_pairs[i][slot]]
                         contigs[c].gametes.append((row0 + i, slot, parent, events[slot]))
-                        if len(child) > 3:
-                            contigs[c].switches[(row0 + i, slot)] = child[3][slot]
+                        if len(child) > 2:
+                            contigs[c].switches[(row0 + i, slot)] = child[2][slot]
             if design.backcross_fraction:
                 for c in range(n_contigs):
                     hap_registry[c].update(zip(child_ids, (child[0] for child in offspring[c]), strict=False))
-                    ancestry_registry[c].update(zip(child_ids, (child[1] for child in offspring[c]), strict=False))
             parents_by_contig = [[child[0] for child in offspring[c]] for c in range(n_contigs)]
-            ancestries_by_contig = [[child[1] for child in offspring[c]] for c in range(n_contigs)]
             parent_ids = child_ids
     return PedigreeTable(tuple(samples), tuple(cohorts), tuple(parent1), tuple(parent2)), contigs
 
@@ -418,7 +410,7 @@ def simulate_explicit_pedigree(
     rows: tuple[PedigreeRow, ...],
     *,
     seed: int,
-    recombination_rate: float,
+    recombination_rate: float | Sequence[float],
     mutation_rate: float,
     chromosome_maps: Sequence[ChromosomeGeneticMap | None],
     budget: int = 1,
@@ -432,8 +424,7 @@ def simulate_explicit_pedigree(
     as one cohort of the random design does: one seed per contig and child, drawn before any scheduling, and each
     gamete of that child on that contig from ``default_rng(child seed)``. Returns (PedigreeTable of every individual
     in table order, founders included with cohort 0 and empty parents, cohort = depth otherwise; [SimulatedContig]
-    per contig in the same order; a founder's haplotypes are its template founder, its ancestry its own two
-    founder haplotypes, and it has no gametes).
+    per contig in the same order; a founder's haplotypes are its template founder, and it has no gametes).
     """
     n_contigs = len(founders_by_contig)
     founder_rows = [index for index, row in enumerate(rows) if not row.parent1]
@@ -447,11 +438,10 @@ def simulate_explicit_pedigree(
         depth[row.sample] = 0 if not row.parent1 else 1 + max(depth[row.parent1], depth[row.parent2])
     index_of = {row.sample: index for index, row in enumerate(rows)}
     n = len(rows)
-    contigs = [SimulatedContig([None] * n, [None] * n, []) for _ in range(n_contigs)]
+    contigs = [SimulatedContig([None] * n, []) for _ in range(n_contigs)]
     for founder, index in enumerate(founder_rows):
         for c in range(n_contigs):
             contigs[c].haplotypes[index] = list(founders_by_contig[c][founder])
-            contigs[c].ancestry[index] = contigs[c].haplotypes[index]
     processes = int(budget)
     with _TaskRunner(runner) as pool:
         for level in range(1, max(depth.values()) + 1):
@@ -469,7 +459,6 @@ def simulate_explicit_pedigree(
                 parent_pairs,
                 seeds,
                 [[contigs[c].haplotypes[index] for index in ancestors] for c in range(n_contigs)],
-                [[contigs[c].ancestry[index] for index in ancestors] for c in range(n_contigs)],
                 per_task,
                 _common(sites_by_contig, recombination_rate, mutation_rate, chromosome_maps, structures),
             )
@@ -478,14 +467,13 @@ def simulate_explicit_pedigree(
                 offspring[contig_index][first : first + len(children)] = children
             for c in range(n_contigs):
                 for position, child in enumerate(offspring[c]):
-                    haplotypes, ancestry, events = child[:3]
+                    haplotypes, events = child[:2]
                     index = members[position]
                     contigs[c].haplotypes[index] = haplotypes
-                    contigs[c].ancestry[index] = ancestry
                     for slot, parent in ((0, rows[index].parent1), (1, rows[index].parent2)):
                         contigs[c].gametes.append((index, slot, parent, events[slot]))
-                        if len(child) > 3:
-                            contigs[c].switches[(index, slot)] = child[3][slot]
+                        if len(child) > 2:
+                            contigs[c].switches[(index, slot)] = child[2][slot]
     for contig in contigs:
         contig.gametes.sort(key=lambda gamete: (gamete[0], gamete[1]))
     table = PedigreeTable(

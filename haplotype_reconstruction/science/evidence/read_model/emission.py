@@ -25,46 +25,30 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.numerics import log_add
 
 from .parameters import POSITIVE_WEIGHT_FLOOR
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
-def _logsum3(a, b, c):
-    high = max(a, b, c)
-    return high + math.log(math.exp(a - high) + math.exp(b - high) + math.exp(c - high))
+@kernel(overloads="f64", cache=True, inline="always", nogil=True)
+def _expit_scalar(x):
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    ex = math.exp(x)
+    return ex / (1.0 + ex)
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64,
-            types.float64,
-            types.literal(0),
-        ),
-        (
-            types.float64,
-            types.float64,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64", cache=True, inline="always", nogil=True)
+def _log_expit_scalar(x):
+    if x >= 0.0:
+        return -math.log1p(math.exp(-x))
+    return x - math.log1p(math.exp(x))
+
+
+@kernel(overloads="f64, f64, lit(0)|i64", cache=True, nogil=True)
 def prefix(mean, inverse_concentration, maximum_depth):
     """Cumulative sums over j < n (n = 0..maximum_depth) of a beta-binomial component.
 
@@ -88,45 +72,11 @@ def prefix(mean, inverse_concentration, maximum_depth):
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 1, "A", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "A", readonly=False),
-            types.Array(types.float64, 1, "A", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 1, "A", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "A", readonly=True),
-            types.Array(types.float64, 1, "A", readonly=True),
-        ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 1, "A", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
+        "f64[1], f64, f64[1]:A, i64[1], i64[1], f64[1]:A, f64[1]:A",
+        "f64[1], f64, f64[1]:A, i64[1], i64[1], f64[1]:A:ro, f64[1]:A:ro",
+        "f64[1], f64, f64[1]:A|f64[1], i64[1], i64[1], f64[1], f64[1]",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def sample_objective(local, het_inverse, counts, depth, alt, mean, variance):
     """Penalised log likelihood of one sample's histogram and its gradient.
@@ -139,7 +89,7 @@ def sample_objective(local, het_inverse, counts, depth, alt, mean, variance):
     e = 1.0 / (1.0 + math.exp(-local[0]))
     balance = 1.0 / (1.0 + math.exp(-local[1]))
     q = e + (1.0 - 2.0 * e) * balance
-    normaliser = _logsum3(local[2], local[3], 0.0)
+    normaliser = log_add(log_add(local[2], 0.0), local[3])
     log_mix0, log_mix1, log_mix2 = local[2] - normaliser, local[3] - normaliser, -normaliser
     maximum_depth = 0
     for cell in range(len(counts)):
@@ -158,7 +108,7 @@ def sample_objective(local, het_inverse, counts, depth, alt, mean, variance):
         l0 = hom[0, a] + hom[1, r] - hom[2, d] + log_mix0
         l1 = het[0, a] + het[1, r] - het[2, d] + log_mix1
         l2 = hom[0, r] + hom[1, a] - hom[2, d] + log_mix2
-        z = _logsum3(l0, l1, l2)
+        z = log_add(log_add(l0, l2), l1)
         r0, r1, r2 = count * math.exp(l0 - z), count * math.exp(l1 - z), count * math.exp(l2 - z)
         value += count * z
         weight += count
@@ -182,36 +132,10 @@ def sample_objective(local, het_inverse, counts, depth, alt, mean, variance):
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 2, "A", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "A", readonly=False),
-            types.Array(types.float64, 1, "A", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 2, "A", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
+        "f64[2], f64, f64[2]:A, i64[1], i64[1], f64[1]:A, f64[1]:A",
+        "f64[2], f64, f64[2]:A|f64[2], i64[1], i64[1], f64[1], f64[1]",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def samples_objective_serial(local, het_inverse, hist, depth, alt, mean, variance):
     """sample_objective for every sample (rows), on the calling thread (no Numba team)."""
@@ -226,37 +150,10 @@ def samples_objective_serial(local, het_inverse, hist, depth, alt, mean, varianc
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 2, "F", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "A", readonly=True),
-            types.Array(types.float64, 1, "A", readonly=True),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.Array(types.float64, 2, "F", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
+        "f64[2], f64, f64[2]|f64[2]:F, i64[1], i64[1], f64[1], f64[1]",
+        "f64[2], f64, f64[2]:F, i64[1], i64[1], f64[1]:A:ro, f64[1]:A:ro",
     ),
-    cache=True,
-    nogil=True,
-    parallel=True,
+    cache=True, nogil=True, parallel=True,
 )
 def samples_objective_parallel(local, het_inverse, hist, depth, alt, mean, variance):
     """sample_objective for every sample (rows), samples in parallel on the current Numba team."""
@@ -269,21 +166,7 @@ def samples_objective_parallel(local, het_inverse, hist, depth, alt, mean, varia
     return values, gradients
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-    parallel=True,
-)
+@kernel(overloads="f64[2], i64[1], i64[1], f64, f64, f64[2]", cache=True, nogil=True, parallel=True)
 def em_statistics(hist, depth, alt, error, heterozygote, mixture):
     """E-step of the shared binomial model: per-sample log likelihood, genotype mass and moments.
 
@@ -307,7 +190,7 @@ def em_statistics(hist, depth, alt, error, heterozygote, mixture):
             l0 = a * log_probability[0] + (d - a) * log_complement[0] + log_mixture[0]
             l1 = a * log_probability[1] + (d - a) * log_complement[1] + log_mixture[1]
             l2 = a * log_probability[2] + (d - a) * log_complement[2] + log_mixture[2]
-            z = _logsum3(l0, l1, l2)
+            z = log_add(log_add(l0, l2), l1)
             r0 = count * math.exp(l0 - z)
             r1 = count * math.exp(l1 - z)
             r2 = count * math.exp(l2 - z)
@@ -322,20 +205,7 @@ def em_statistics(hist, depth, alt, error, heterozygote, mixture):
     return values, mass, moments
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], i64*3", cache=True, inline="always", nogil=True)
 def cell_probabilities(hom, het, alt, ref, depth):
     """Normalised P(reads | g), g = 0, 1, 2, of one cell with ``alt`` + ``ref`` = ``depth`` > 0 reads from the
     homozygote and heterozygote prefix tables: the three beta-binomial kernels with the maximum shifted out,
@@ -349,72 +219,97 @@ def cell_probabilities(hom, het, alt, ref, depth):
     return p0 / total, p1 / total, p2 / total
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-    parallel=True,
-)
-def shared_nuisance_curvature(local, hist, depth, alt):
-    """Negative-LL mixture curvature, evaluated through three pair covariances.
+@kernel(overloads="f64[1], f64, f64[1]:A|f64[1], i64[1], i64[1], f64[1], f64[1]", cache=True, nogil=True)
+def sample_objective_sym(local, het_inverse, counts, depth, alt, mean, variance):
+    """Penalised log likelihood of one sample in REF/ALT-symmetric mixture coordinates.
 
-    Cov(pi)-Cov(r) has off-diagonal pair terms r_i*r_j-pi_i*pi_j.
-    Form the diagonal as the sum over the other categories, preserving the
-    contribution of a nearly absent third category without 1-p cancellation.
-    The binomial kernels and posterior weights are exactly those of the objective.
+    local: (error_logit, balance_logit, u_het, u_skew) where p1 = expit(u_het),
+    p0 = (1 - p1) * expit(u_skew), p2 = (1 - p1) * expit(-u_skew). Under REF <-> ALT swap,
+    (balance_logit, u_skew) -> (-balance_logit, -u_skew) with identical box faces and
+    cancellation-free exact gradients.
     """
-    blocks = np.zeros((len(hist), 2, 2))
-    coupling = np.zeros((len(hist), 2, 2))
+    e = _expit_scalar(local[0])
+    one_minus_e = _expit_scalar(-local[0])
+    balance = _expit_scalar(local[1])
+    one_minus_balance = _expit_scalar(-local[1])
+    q = e * one_minus_balance + one_minus_e * balance
+    u_het = local[2]
+    u_skew = local[3]
+    log_p1 = _log_expit_scalar(u_het)
+    log_phom = _log_expit_scalar(-u_het)
+    log_mix0 = log_phom + _log_expit_scalar(u_skew)
+    log_mix1 = log_p1
+    log_mix2 = log_phom + _log_expit_scalar(-u_skew)
+    maximum_depth = 0
+    for cell in range(len(counts)):
+        if counts[cell] != 0.0 and depth[cell] > maximum_depth:
+            maximum_depth = int(depth[cell])
+    het = prefix(q, het_inverse, maximum_depth)
+    hom = prefix(e, 0.0, maximum_depth)
+    gradient = np.zeros(5)
+    value, mass0, mass1, mass2 = 0.0, 0.0, 0.0, 0.0
+    bal_diff = one_minus_balance - balance
+    e_deriv = e * one_minus_e
+    b_deriv = (one_minus_e - e) * balance * one_minus_balance
+    for cell in range(len(counts)):
+        count = counts[cell]
+        if count == 0.0:
+            continue
+        d, a = int(depth[cell]), int(alt[cell])
+        r = d - a
+        l0 = hom[0, a] + hom[1, r] - hom[2, d] + log_mix0
+        l1 = het[0, a] + het[1, r] - het[2, d] + log_mix1
+        l2 = hom[0, r] + hom[1, a] - hom[2, d] + log_mix2
+        z = log_add(log_add(l0, l2), l1)
+        r0 = count * math.exp(l0 - z)
+        r1 = count * math.exp(l1 - z)
+        r2 = count * math.exp(l2 - z)
+        value += count * z
+        mass0 += r0
+        mass1 += r1
+        mass2 += r2
+        de0 = hom[3, a] - hom[4, r]
+        de2 = hom[3, r] - hom[4, a]
+        dq = het[3, a] - het[4, r]
+        gradient[0] += ((r0 * de0 + r2 * de2) + r1 * dq * bal_diff) * e_deriv
+        gradient[1] += r1 * dq * b_deriv
+        gradient[4] -= r1 * het_inverse * (het[5, a] + het[6, r] - het[7, d])
+    p1 = _expit_scalar(u_het)
+    p_hom = _expit_scalar(-u_het)
+    s0 = _expit_scalar(u_skew)
+    s2 = _expit_scalar(-u_skew)
+    gradient[2] = mass1 * p_hom - (mass0 + mass2) * p1
+    gradient[3] = mass0 * s2 - mass2 * s0
+    for j in range(2):
+        if variance[j] > 0.0:
+            delta = local[j] - mean[j]
+            value -= delta * delta / (2.0 * variance[j])
+            gradient[j] -= delta / variance[j]
+    return value, gradient
+
+
+@kernel(overloads="f64[2], f64, f64[2]|f64[2]:F, i64[1], i64[1], f64[1], f64[1]", cache=True, nogil=True)
+def samples_objective_sym_serial(local, het_inverse, hist, depth, alt, mean, variance):
+    """sample_objective_sym for every sample on the calling thread."""
+    values = np.empty(len(hist))
+    gradients = np.empty((len(hist), 5))
+    for sample in range(len(hist)):
+        values[sample], gradients[sample] = sample_objective_sym(
+            local[sample], het_inverse, hist[sample], depth, alt, mean, variance
+        )
+    return values, gradients
+
+
+@kernel(overloads="f64[2], f64, f64[2]|f64[2]:F, i64[1], i64[1], f64[1], f64[1]", cache=True, nogil=True, parallel=True)
+def samples_objective_sym_parallel(local, het_inverse, hist, depth, alt, mean, variance):
+    """sample_objective_sym for every sample in parallel on the current Numba team."""
+    values = np.empty(len(hist))
+    gradients = np.empty((len(hist), 5))
     for sample in prange(len(hist)):
-        x = local[sample]
-        e = 1.0 / (1.0 + math.exp(-x[0]))
-        balance = 1.0 / (1.0 + math.exp(-x[1]))
-        q = e + (1.0 - 2.0 * e) * balance
-        z = _logsum3(x[2], x[3], 0.0)
-        lm0, lm1, lm2 = x[2] - z, x[3] - z, -z
-        p0, p1, p2 = math.exp(lm0), math.exp(lm1), math.exp(lm2)
-        maximum_depth = 0
-        for cell in range(len(depth)):
-            if hist[sample, cell] != 0.0:
-                maximum_depth = max(maximum_depth, int(depth[cell]))
-        hom, het = prefix(e, 0.0, maximum_depth), prefix(q, 0.0, maximum_depth)
-        w01, w02, w12 = 0.0, 0.0, 0.0
-        for cell in range(len(depth)):
-            count = hist[sample, cell]
-            if count == 0.0:
-                continue
-            d, a = int(depth[cell]), int(alt[cell])
-            r = d - a
-            l0 = hom[0, a] + hom[1, r] - hom[2, d] + lm0
-            l1 = het[0, a] + het[1, r] - het[2, d] + lm1
-            l2 = hom[0, r] + hom[1, a] - hom[2, d] + lm2
-            z = _logsum3(l0, l1, l2)
-            r0, r1, r2 = math.exp(l0 - z), math.exp(l1 - z), math.exp(l2 - z)
-            w01 += count * (p0 * p1 - r0 * r1)
-            w02 += count * (p0 * p2 - r0 * r2)
-            w12 += count * (p1 * p2 - r1 * r2)
-            de0 = hom[3, a] - hom[4, r]
-            de2 = hom[3, r] - hom[4, a]
-            dq = het[3, a] - het[4, r]
-            s0 = de0 * e * (1.0 - e)
-            s2 = de2 * e * (1.0 - e)
-            s1 = dq * (1.0 - 2.0 * balance) * e * (1.0 - e)
-            t1 = dq * (1.0 - 2.0 * e) * balance * (1.0 - balance)
-            coupling[sample, 0, 0] -= count * (r0 * r1 * (s0 - s1) + r0 * r2 * (s0 - s2))
-            coupling[sample, 1, 0] -= count * (r0 * r1 * (s1 - s0) + r1 * r2 * (s1 - s2))
-            coupling[sample, 0, 1] += count * r0 * r1 * t1
-            coupling[sample, 1, 1] -= count * (r0 * r1 + r1 * r2) * t1
-        blocks[sample, 0, 0] = w01 + w02
-        blocks[sample, 1, 1] = w01 + w12
-        blocks[sample, 0, 1] = blocks[sample, 1, 0] = -w01
-    return blocks, coupling
+        values[sample], gradients[sample] = sample_objective_sym(
+            local[sample], het_inverse, hist[sample], depth, alt, mean, variance
+        )
+    return values, gradients
 
 
 __all__ = [
@@ -422,7 +317,9 @@ __all__ = [
     "sample_objective",
     "samples_objective_serial",
     "samples_objective_parallel",
+    "sample_objective_sym",
+    "samples_objective_sym_serial",
+    "samples_objective_sym_parallel",
     "em_statistics",
     "cell_probabilities",
-    "shared_nuisance_curvature",
 ]

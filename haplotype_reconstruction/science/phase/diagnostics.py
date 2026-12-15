@@ -47,7 +47,7 @@ def solve_diagnostics(
         len(first.pairings),
         len(first.pairing_moves),
         len(mirror.pairing_moves),
-        len({(p, j) for solve in (first, mirror) for p, j, gain in solve.pairings if gain > cutoff}),
+        len({(p, j) for solve in (first, mirror) for p, j, gain in solve.pairings if not (gain <= cutoff)}),
         sum(len(bins) for bins in state.pairing.values()),
     )
     return mirrored, pairings

@@ -44,7 +44,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.kernels import kernel
@@ -67,6 +67,7 @@ from .panel import (
     canonical_solution,
     deduplicate,
     has_distinct_rows,
+    lexicographic_row_order,
     panel_key,
     sort_solutions,
     whole_class_cut,
@@ -84,7 +85,7 @@ from .parameters import (
 from .residual_births import (
     HALF_BAND,
     alt_fraction_families,
-    exact_hdbscan_labels,
+    exact_density_labels,
     half_band_rows,
     hardening_fallbacks,
     note_band,
@@ -118,17 +119,6 @@ __all__ = [
 ]
 
 # Supported lazy overloads for the declared kernel routes.
-_INT64_2C = types.Array(types.int64, 2, "C", readonly=False)
-_BOOLEAN_1C = types.Array(types.boolean, 1, "C", readonly=False)
-_BOOLEAN_1C_RO = types.Array(types.boolean, 1, "C", readonly=True)
-_INT64_1C = types.Array(types.int64, 1, "C", readonly=False)
-_INT64_1C_RO = types.Array(types.int64, 1, "C", readonly=True)
-_INT32_1C_RO = types.Array(types.int32, 1, "C", readonly=True)
-_INT16_1C_RO = types.Array(types.int16, 1, "C", readonly=True)
-_INT64_2C_RO = types.Array(types.int64, 2, "C", readonly=True)
-_FLOAT64_3C = types.Array(types.float64, 3, "C", readonly=False)
-_FLOAT64_3C_RO = types.Array(types.float64, 3, "C", readonly=True)
-_FLOAT64_2C = types.Array(types.float64, 2, "C", readonly=False)
 
 
 def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
@@ -144,6 +134,15 @@ _TINY = np.finfo(np.float64).tiny
 # worst-case compact-membership payload per batch. These are memory bounds, not search budgets.
 
 
+def _canonical_rows(start: np.ndarray) -> np.ndarray:
+    """Contiguous int64 panel with rows in canonical lexicographic order (ensures workspace cache hits)."""
+    arr = np.ascontiguousarray(start, dtype=np.int64)
+    if arr.shape[0] <= 1:
+        return arr
+    order = lexicographic_row_order(arr)
+    return np.ascontiguousarray(arr[order], dtype=np.int64)
+
+
 def _screen_starts(workspace, starts, width, phase, omissions):
     """Refit leaders of the fixed-row NLL classes, independently at each K.
 
@@ -153,7 +152,7 @@ def _screen_starts(workspace, starts, width, phase, omissions):
     ranked truncation. A cached assignment-only fit is reusable by the full refit.
     Data-birth seeds have no such ranking assumption and never enter this screen.
     """
-    starts = list(starts)
+    starts = [_canonical_rows(start) for start in starts]
     by_k: dict[int, list[int]] = {}
     for index, start in enumerate(starts):
         by_k.setdefault(len(start), []).append(index)
@@ -207,7 +206,7 @@ def _screen_starts(workspace, starts, width, phase, omissions):
 # ---------------------------------------------------------------------------------------------
 # K = 1 data seeds
 # ---------------------------------------------------------------------------------------------
-@kernel(overloads=((_FLOAT64_3C,),), cache=True, parallel=True, nogil=True)
+@kernel(overloads="f64[3]", cache=True, parallel=True, nogil=True)
 def expected_agreement(likelihoods):
     """S[i, j] = mean over sites of sum_g P_i(g) P_j(g), each entry summed over sites (then genotypes 0, 1, 2) in
     one fixed order and stored in both triangles, independently of sample order, threads and BLAS layout."""
@@ -267,7 +266,7 @@ def _soft_cluster_seeds(
         distance = similarity.max() - similarity
         del similarity  # No longer needed; do not retain an extra N-by-N array through clustering.
         np.fill_diagonal(distance, 0.0)
-        labels = exact_hdbscan_labels(
+        labels = exact_density_labels(
             distance,
             min_cluster_size=int(min_cluster_size),
             min_samples=int(min_cluster_size),
@@ -449,16 +448,7 @@ def death_starts(solution):
     return tuple(np.ascontiguousarray(np.delete(solution.haplotypes, index, axis=0)) for index in range(solution.k))
 
 
-@kernel(
-    overloads=(
-        (
-            _INT64_2C_RO,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2]:ro, i64", cache=True, nogil=True)
 def assignment_graph(assignments, k):
     """Symmetric weights: the number of samples assigned to rows (i, j), i != j."""
     weights = np.zeros((k, k), dtype=np.int64)
@@ -471,22 +461,7 @@ def assignment_graph(assignments, k):
     return weights
 
 
-@kernel(
-    overloads=(
-        (
-            types.int64,
-            types.Array(types.int64, 1, "C", readonly=True),
-            types.Array(types.int64, 1, "C", readonly=True),
-            types.Array(types.int32, 1, "C", readonly=True),
-            types.Array(types.int32, 1, "C", readonly=True),
-            types.Array(types.int32, 1, "C", readonly=True),
-            types.Array(types.int16, 1, "C", readonly=True),
-            types.Array(types.int16, 1, "C", readonly=True),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro", cache=True, nogil=True)
 def _assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b):
     """Symmetric site-weighted co-assignment counts across RLE segments, normalized to fixed
     resolution 64 per sample and divided by gcd (bounded total weight W <= 64 * N)."""
@@ -573,16 +548,7 @@ def _assignment_graph_binned(k, bin_starts, bin_stops, seg_offsets, seg_bstart, 
     return weights
 
 
-@kernel(
-    overloads=(
-        (
-            _INT64_2C,
-            _BOOLEAN_1C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2], b[1]", cache=True, nogil=True)
 def _cut_score(weights, side):
     cross = 0
     within = 0
@@ -595,17 +561,7 @@ def _cut_score(weights, side):
     return cross, within
 
 
-@kernel(
-    overloads=(
-        (
-            _INT64_2C,
-            _BOOLEAN_1C,
-            _INT64_1C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2], b[1], i64[1]", cache=True, nogil=True)
 def _local_search_cut(weights, initial, order):
     """Strictly improving single-vertex moves in ``order`` with exact integer gains.
 
@@ -648,18 +604,7 @@ def _local_search_cut(weights, initial, order):
             return side
 
 
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_2C,
-            _FLOAT64_2C,
-            types.int64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], i64, f64", cache=True, nogil=True)
 def _mixing_sweeps(weights, vectors, sweeps, tolerance):
     """Burer-Monteiro mixing method for the max-cut SDP (maximise 1/4 sum_ij w_ij (1 - <v_i, v_j>) over unit vectors):
     exact block-coordinate updates v_i <- -normalise(sum_j w_ij v_j) in place, at most ``sweeps`` sweeps, stopping
@@ -776,8 +721,13 @@ class MaximumCuts:
         matrix = np.ascontiguousarray(weights, dtype=np.int64)
         if len(matrix) < 2:
             return ()
-        label_key = None if labels is None else np.ascontiguousarray(labels).tobytes()
-        key = (len(matrix), max_ties, matrix.tobytes(), label_key)
+        if labels is None:
+            perm_key = None
+        else:
+            row_keys = [np.ascontiguousarray(row).tobytes() for row in labels]
+            perm = tuple(sorted(range(len(matrix)), key=lambda index: (row_keys[index], index)))
+            perm_key = None if perm == tuple(range(len(matrix))) else perm
+        key = (len(matrix), max_ties, matrix.tobytes(), perm_key)
         cached = self._cache.get(key)
         if cached is not None:
             self._cache.move_to_end(key)
@@ -867,81 +817,10 @@ def _gauge_sites(haplotypes, side):
 
 @kernel(
     overloads=(
-        (
-            _INT64_1C_RO,
-            _INT64_1C_RO,
-            _INT32_1C_RO,
-            _INT32_1C_RO,
-            _INT32_1C_RO,
-            _INT16_1C_RO,
-            _INT16_1C_RO,
-            types.int64,
-            _BOOLEAN_1C_RO,
-            types.int64,
-        ),
+        "i64[2]:ro, f64[3]:ro, i64[1]:ro, b[1]:ro, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i64, "
+        "f64, f64"
     ),
-    cache=True,
-    nogil=True,
-)
-def _bin_resolving_samples_at_site_kernel(
-    bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, site, side, k
-):
-    """Compiled binary-search lookup of RLE samples whose covering segment has both founders on the same cut side."""
-    n = len(seg_offsets) - 1
-    res_s = np.empty(n, dtype=np.int64)
-    res_a = np.empty(n, dtype=np.int64)
-    res_b = np.empty(n, dtype=np.int64)
-    count = 0
-    for s in range(n):
-        lo_seg = int(seg_offsets[s])
-        hi_seg = int(seg_offsets[s + 1])
-        # Binary search for the unique segment covering `site`.
-        left = lo_seg
-        right = hi_seg - 1
-        found = -1
-        while left <= right:
-            mid = (left + right) >> 1
-            seg_lo = bin_starts[seg_bstart[mid]]
-            seg_hi = bin_stops[seg_bstop[mid] - 1]
-            if site < seg_lo:
-                right = mid - 1
-            elif site >= seg_hi:
-                left = mid + 1
-            else:
-                found = mid
-                break
-        if found >= 0:
-            a = int(seg_a[found])
-            b = int(seg_b[found])
-            if a < k and b < k and side[a] == side[b]:
-                res_s[count] = s
-                res_a[count] = a
-                res_b[count] = b
-                count += 1
-    return res_s[:count], res_a[:count], res_b[:count]
-
-
-@kernel(
-    overloads=(
-        (
-            _INT64_2C_RO,
-            _FLOAT64_3C_RO,
-            _INT64_1C_RO,
-            _BOOLEAN_1C_RO,
-            _INT64_1C_RO,
-            _INT64_1C_RO,
-            _INT32_1C_RO,
-            _INT32_1C_RO,
-            _INT32_1C_RO,
-            _INT16_1C_RO,
-            _INT16_1C_RO,
-            types.int64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _gauge_rle_sitewise_flips(
     haplotypes,
@@ -996,22 +875,6 @@ def _gauge_rle_sitewise_flips(
             if opposite < current - quantum:
                 flips[g_idx] = True
     return flips
-
-
-def _bin_resolving_samples_at_site(rle, site: int, side: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(samples, first, second) whose RLE segment covering ``site`` has both founders on the same cut side."""
-    return _bin_resolving_samples_at_site_kernel(
-        _ro_view(rle.bin_starts, np.int64),
-        _ro_view(rle.bin_stops, np.int64),
-        _ro_view(rle.seg_offsets, np.int32),
-        _ro_view(rle.seg_bstart, np.int32),
-        _ro_view(rle.seg_bstop, np.int32),
-        _ro_view(rle.seg_a, np.int16),
-        _ro_view(rle.seg_b, np.int16),
-        int(site),
-        _ro_view(side, np.bool_),
-        int(k),
-    )
 
 
 def gauge_starts(solution, likelihoods, partitions, quantum):
@@ -1088,13 +951,13 @@ def gauge_starts(solution, likelihoods, partitions, quantum):
         key = panel_key(sitewise)
         if key not in seen:
             seen.add(key)
-            starts.append(sitewise)
+            starts.append(_canonical_rows(sitewise))
         opposite_panel = haplotypes.copy()
         opposite_panel[:, sites] = 1 - opposite_panel[:, sites]
         key = panel_key(opposite_panel)
         if key not in seen:
             seen.add(key)
-            starts.append(opposite_panel)
+            starts.append(_canonical_rows(opposite_panel))
     return starts
 
 
@@ -1520,7 +1383,11 @@ def data_births(
     fitted = []
     for descriptors in collected:
         group = [
-            np.vstack((parents[parent_index].haplotypes, np.frombuffer(key, dtype=np.int8).astype(np.int64)[None, :]))
+            _canonical_rows(
+                np.vstack(
+                    (parents[parent_index].haplotypes, np.frombuffer(key, dtype=np.int8).astype(np.int64)[None, :])
+                )
+            )
             for _, parent_index, key in descriptors
         ]
         for family in cast(list[tuple[FitResult, ...]], fit_families(workspace, group, max_iterations)):
@@ -1609,12 +1476,12 @@ def soft_births(
     likelihoods: np.ndarray,
     residual_inputs: ResidualInputs,
     config: DiscoveryParameters,
-    cache: dict[tuple[bytes, bytes], SoftBirths],
+    cache: dict[bytes, SoftBirths],
     counter: TieCounter | None = None,
 ) -> SoftBirths:
-    """Soft-residual births of a panel (memoised per (panel, assignments) in ``cache``; ``counter``: optional
+    """Soft-residual births of a panel (memoised by panel key in ``cache``; ``counter``: optional
     TieCounter of the band decisions)."""
-    key = (solution.key, solution.assignments.tobytes())
+    key = solution.key
     cached = cache.get(key)
     if cached is not None:
         return cached
@@ -1636,7 +1503,7 @@ def soft_births(
         else:
             existing = {np.asarray(row, dtype=np.int8).tobytes() for row in solution.haplotypes}
         starts = [
-            np.vstack((solution.haplotypes, row[None, :]))
+            _canonical_rows(np.vstack((solution.haplotypes, row[None, :])))
             for row in _hardened_rows(soft, likelihoods, counter, reverse=workspace.reverse, keep=residual_inputs.keep)
             if np.asarray(row, dtype=np.int8).tobytes() not in existing
         ]
@@ -1646,7 +1513,7 @@ def soft_births(
             tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]],
             fit_panels(workspace, starts, config.model.max_iterations),
         )
-        children = deduplicate((*synchronized, *refitted), reverse=workspace.reverse)
+        children = deduplicate((*refitted, *synchronized), reverse=workspace.reverse)
         result = SoftBirths(
             tuple(child for child in children if child.k == solution.k + 1),
             emitted,
@@ -1717,7 +1584,8 @@ def replacements(
     by_class: dict[int, list] = {}
     for index in classes.order:
         by_class.setdefault(int(classes.classes[int(index)]), []).append(pool[int(index)])
-    seen: set[bytes] = set()
+    # Seed seen with parent.key so deleting the newly born row never re-emits parent itself (A12-08c).
+    seen: set[bytes] = {parent.key}
     descriptors, descriptor_classes = [], []
     for cls in sorted(by_class):
         unit_by_key: dict[bytes, tuple[int, FixedKSolution, int]] = {}
@@ -1754,8 +1622,8 @@ def replacements(
         tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]],
         fit_panels(workspace, starts, config.model.max_iterations),
     )
-    children = deduplicate((*synchronized, *refitted), reverse=workspace.reverse)
-    return tuple(child for child in children if child.k == parent.k), omitted
+    children = deduplicate((*refitted, *synchronized), reverse=workspace.reverse)
+    return tuple(child for child in children if child.k == parent.k and child.key != parent.key), omitted
 
 
 @dataclass(frozen=True)
@@ -1813,7 +1681,7 @@ def ordinary_moves(
     for offset, starts in buckets.items():
         by_key: dict[tuple[tuple[int, ...], bytes], np.ndarray] = {}
         for start in starts:
-            value = np.ascontiguousarray(start, dtype=np.int64)
+            value = _canonical_rows(start)
             by_key.setdefault((value.shape, value.tobytes()), value)
         unique[offset] = [
             by_key[key] for key in sorted(by_key, reverse=rev("d9p", reverse=workspace.reverse, keep=cuts.keep))
@@ -1840,7 +1708,7 @@ def ordinary_moves(
         fit_panels(workspace, retained, config.model.max_iterations),
     )
     children: list[FixedKSolution] | tuple[FixedKSolution, ...] = list(
-        deduplicate((*synchronized, *refitted), reverse=workspace.reverse)
+        deduplicate((*refitted, *synchronized), reverse=workspace.reverse)
     )
     births: DataBirths | tuple[FixedKSolution, ...]
     if solution.k < ceiling:

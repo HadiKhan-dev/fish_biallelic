@@ -113,8 +113,8 @@ def test_expansion_backstop_preserves_the_incumbent_and_reports_ranked_omission(
     assert_array_equal(searched.selected.haplotypes, np.zeros((1, 8), dtype=int))
     summary = searched.summary
     assert summary.expansions == 1 and summary.stop_reason == "expansion_backstop"
-    assert not summary.unresolved and not summary.certified and not summary.search_incomplete
-    assert any(omit["cause"] == "expansion_ranked_truncation" and omit["kind"] == "ranked_truncation"
+    assert not summary.unresolved and not summary.certified and summary.search_incomplete
+    assert any(omit["cause"] == "expansion_ranked_truncation" and omit["kind"] == "backstop"
                for omit in summary.omissions)
 
 

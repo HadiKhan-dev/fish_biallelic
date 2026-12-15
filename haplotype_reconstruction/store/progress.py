@@ -29,6 +29,7 @@ shorter than it never write anything.
 
 from __future__ import annotations
 
+import functools
 import os
 import pickle
 import time
@@ -59,10 +60,15 @@ def progress_directory(container_path: str | os.PathLike) -> str:
     return os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.progress")
 
 
+@functools.lru_cache(maxsize=8)
+def _code_digest(code_id: Any) -> str:
+    return json_digest(code_id)
+
+
 def _module_code() -> str:
     from .identity import code_dependency_identity
 
-    return json_digest(code_dependency_identity(("haplotype_reconstruction.store.progress",)))
+    return _code_digest(code_dependency_identity(("haplotype_reconstruction.store.progress",)))
 
 
 class UnitProgress:
@@ -190,22 +196,22 @@ class UnitProgress:
     # -- cleanup -----------------------------------------------------------------------------------
 
     def clear(self) -> None:
-        """Remove the unit's progress once its record is published (nothing to do when none was written)."""
-        if not self._written:
-            return
-        for path in (self.state_path, self.records_path):
-            self._remove(path)
-        # A snapshot write a stopped process left unfinished (codec.write_payload's temporary file).
+        """Remove the unit's progress once its record is published."""
+        if self._written:
+            for path in (self.state_path, self.records_path):
+                self._remove(path)
+            forget_index(self.records_path)
+            self._written = False
+        # Also clean any unfinished snapshot temporary left by an interrupted prior attempt.
         directory, stem = os.path.split(self.state_path)
         try:
             names = os.listdir(directory)
         except FileNotFoundError:
-            names = []
+            return
+        prefix = stem + "."
         for name in names:
-            if name.startswith(stem + ".") and name.endswith(".tmp"):
+            if name.startswith(prefix) and name.endswith(".tmp"):
                 self._remove(os.path.join(directory, name))
-        forget_index(self.records_path)
-        self._written = False
 
     @staticmethod
     def _remove(path: str) -> None:

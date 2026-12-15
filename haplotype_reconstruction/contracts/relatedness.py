@@ -25,39 +25,35 @@ class RecombinationRateEstimate:
     some contigs have map files (a fully file-covered genome is fitted on every contig, as a diagnostic). NaN marks an estimate or interval that does not exist.
     """
 
-    estimate_cm_per_mb: float = record_field("diagnostic", units="cM/Mb", dtype="float")
-    interval_low_cm_per_mb: float = record_field("diagnostic", units="cM/Mb", dtype="float")
-    interval_high_cm_per_mb: float = record_field("diagnostic", units="cM/Mb", dtype="float")
-    interval_kind: str = record_field("diagnostic", dtype="str")
-    meioses: int = record_field("diagnostic", units="count", dtype="int")
-    determined_sites: float = record_field("diagnostic", units="site", dtype="float")
-    error_rate: float = record_field("diagnostic", units="share", dtype="float")
-    artefact_rate_per_mb: float = record_field("diagnostic", units="1/Mb", dtype="float")
-    artefact_length_kb: float = record_field("diagnostic", units="kb", dtype="float")
-    at_grid_edge: bool = record_field("diagnostic", dtype="bool")
-    contigs: tuple[str, ...] = record_field("obs", axes=("C",), dtype="str")
-    per_chromosome_cm_per_mb: NDArray[np.float64] = record_field(
-        "diagnostic", axes=("C",), units="cM/Mb", dtype="float64"
-    )
-    family: NDArray[np.int64] = record_field("diagnostic", axes=("R",), dtype="int64")
-    family_members: NDArray[np.int64] = record_field("diagnostic", axes=("R",), units="count", dtype="int64")
-    family_model: tuple[str, ...] = record_field("diagnostic", axes=("R",), dtype="str")
-    family_pairs: NDArray[np.int64] = record_field("diagnostic", axes=("R",), units="count", dtype="int64")
-    family_sites: NDArray[np.float64] = record_field("diagnostic", axes=("R",), units="site", dtype="float64")
-    family_estimate_cm_per_mb: NDArray[np.float64] = record_field(
-        "diagnostic", axes=("R",), units="cM/Mb", dtype="float64"
-    )
-    family_status: tuple[str, ...] = record_field("diagnostic", axes=("R",), dtype="str")
-    family_inconsistency: NDArray[np.float64] = record_field("diagnostic", axes=("R",), units="nats", dtype="float64")
-    gate_passed: bool = record_field("call", dtype="bool")
-    gate_reason: str = record_field("diagnostic", dtype="str")
-    supplied_rate_cm_per_mb: float = record_field("obs", units="cM/Mb", dtype="float")
-    rate_estimate: str = record_field("obs", dtype="str")
-    map_free_contigs: tuple[str, ...] = record_field("obs", dtype="str")
-    decision: str = record_field("call", dtype="str")
-    decision_reason: str = record_field("diagnostic", dtype="str")
-    working_rate_cm_per_mb: float = record_field("call", units="cM/Mb", dtype="float")
-    warning: str = record_field("report", dtype="str")
+    estimate_cm_per_mb: float = record_field("diagnostic", units="cM/Mb")
+    interval_low_cm_per_mb: float = record_field("diagnostic", units="cM/Mb")
+    interval_high_cm_per_mb: float = record_field("diagnostic", units="cM/Mb")
+    interval_kind: str = record_field("diagnostic")
+    meioses: int = record_field("diagnostic", units="count")
+    determined_sites: float = record_field("diagnostic", units="site")
+    error_rate: float = record_field("diagnostic", units="share")
+    artefact_rate_per_mb: float = record_field("diagnostic", units="1/Mb")
+    artefact_length_kb: float = record_field("diagnostic", units="kb")
+    at_grid_edge: bool = record_field("diagnostic")
+    contigs: tuple[str, ...] = record_field("obs")
+    per_chromosome_cm_per_mb: NDArray[np.float64] = record_field("diagnostic", units="cM/Mb")
+    family: NDArray[np.int64] = record_field("diagnostic")
+    family_members: NDArray[np.int64] = record_field("diagnostic", units="count")
+    family_model: tuple[str, ...] = record_field("diagnostic")
+    family_pairs: NDArray[np.int64] = record_field("diagnostic", units="count")
+    family_sites: NDArray[np.float64] = record_field("diagnostic", units="site")
+    family_estimate_cm_per_mb: NDArray[np.float64] = record_field("diagnostic", units="cM/Mb")
+    family_status: tuple[str, ...] = record_field("diagnostic")
+    family_inconsistency: NDArray[np.float64] = record_field("diagnostic", units="nats")
+    gate_passed: bool = record_field("call")
+    gate_reason: str = record_field("diagnostic")
+    supplied_rate_cm_per_mb: float = record_field("obs", units="cM/Mb")
+    rate_estimate: str = record_field("obs")
+    map_free_contigs: tuple[str, ...] = record_field("obs")
+    decision: str = record_field("call")
+    decision_reason: str = record_field("diagnostic")
+    working_rate_cm_per_mb: float = record_field("call", units="cM/Mb")
+    warning: str = record_field("report")
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -81,22 +77,20 @@ class SourceStructure:
     the setting was validated at), reported in the run log and the report. No result depends on them.
     """
 
-    populations: int = record_field("obs", units="count", dtype="int")
-    shares: tuple[float, ...] = record_field("obs", axes=("T",), units="share", dtype="tuple[float, ...]")
-    classes: NDArray[np.int64] = record_field("obs", axes=("K", "2"), units="1", dtype="int64")
-    sample_shares: NDArray[np.float64] = record_field("call", axes=("N", "3"), units="share", dtype="float64")
-    slot_class: NDArray[np.int64] = record_field("diagnostic", axes=("F", "2"), units="1", dtype="int64")
-    slot_class_probability: NDArray[np.float64] = record_field(
-        "diagnostic", axes=("F",), units="probability", dtype="float64"
-    )
-    differentiated_fraction: float = record_field("diagnostic", units="share", dtype="float")
-    fit_sites: int = record_field("diagnostic", units="site", dtype="int")
-    loglik: float = record_field("diagnostic", units="nats", dtype="float")
-    start_spread: float = record_field("diagnostic", units="nats", dtype="float")
-    iterations: int = record_field("state", units="count", dtype="int")
-    strong_fraction: float = record_field("diagnostic", units="share", dtype="float", default=float("nan"))
-    depth: float = record_field("diagnostic", units="reads", dtype="float", default=float("nan"))
-    warnings: tuple[str, ...] = record_field("report", dtype="tuple[str, ...]", default=())
+    populations: int = record_field("obs", units="count")
+    shares: tuple[float, ...] = record_field("obs", units="share")
+    classes: NDArray[np.int64] = record_field("obs")
+    sample_shares: NDArray[np.float64] = record_field("call", units="share")
+    slot_class: NDArray[np.int64] = record_field("diagnostic")
+    slot_class_probability: NDArray[np.float64] = record_field("diagnostic", units="probability")
+    differentiated_fraction: float = record_field("diagnostic", units="share")
+    fit_sites: int = record_field("diagnostic", units="site")
+    loglik: float = record_field("diagnostic", units="nats")
+    start_spread: float = record_field("diagnostic", units="nats")
+    iterations: int = record_field("state", units="count")
+    strong_fraction: float = record_field("diagnostic", units="share", default=float("nan"))
+    depth: float = record_field("diagnostic", units="reads", default=float("nan"))
+    warnings: tuple[str, ...] = record_field("report", default=())
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -120,52 +114,30 @@ class RelatednessFamilies:
     """
 
     schema: int = schema_field(3)
-    sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), units="1", dtype="str")
-    contigs: tuple[str, ...] = record_field("obs", axes=("C",), units="1", dtype="str")
-    family: NDArray[np.int64] = record_field("call", axes=("N",), units="1", dtype="int64")
-    parents: NDArray[np.int64] = record_field("call", axes=("F", "2"), units="1", dtype="int64")
-    member_support: NDArray[np.float64] = record_field("call", axes=("N",), units="share", dtype="float64")
-    parent_support: NDArray[np.float64] = record_field("call", axes=("F", "2"), units="share", dtype="float64")
-    half_sib: NDArray[np.int64] = record_field("call", axes=("H", "2"), units="1", dtype="int64")
-    half_sib_gain: NDArray[np.float64] = record_field("call", axes=("H",), units="nats", dtype="float64")
-    loglik: float = record_field("diagnostic", axes=(), units="nats", dtype="float")
-    sweeps: int = record_field("state", axes=(), units="count", dtype="int")
-    converged: bool = record_field("state", axes=(), units="1", dtype="bool")
-    family_sites: int = record_field("diagnostic", axes=(), units="site", dtype="int")
-    chromosome_sites: tuple[int, ...] = record_field("diagnostic", axes=(), units="site", dtype="tuple[int, ...]")
-    support_units: int = record_field("diagnostic", axes=(), units="1", dtype="int", default=0)
-    search: str = record_field("state", axes=(), units="1", dtype="str", default="")
-    search_margin: float = record_field("diagnostic", axes=(), units="nats", dtype="float", default=float("nan"))
+    sample_ids: tuple[str, ...] = record_field("obs")
+    contigs: tuple[str, ...] = record_field("obs")
+    family: NDArray[np.int64] = record_field("call")
+    parents: NDArray[np.int64] = record_field("call")
+    member_support: NDArray[np.float64] = record_field("call", units="share")
+    parent_support: NDArray[np.float64] = record_field("call", units="share")
+    half_sib: NDArray[np.int64] = record_field("call")
+    half_sib_gain: NDArray[np.float64] = record_field("call", units="nats")
+    loglik: float = record_field("diagnostic", units="nats")
+    sweeps: int = record_field("state", units="count")
+    converged: bool = record_field("state")
+    family_sites: int = record_field("diagnostic", units="site")
+    chromosome_sites: tuple[int, ...] = record_field("diagnostic", units="site")
+    support_units: int = record_field("diagnostic", default=0)
+    search: str = record_field("state", default="")
+    search_margin: float = record_field("diagnostic", units="nats", default=float("nan"))
     # B3 per contig (ADVICE2 17.3): the stride is a named compute exception, spaced by the read-sharing range only when
     # resolved; beside the status, the reach of the curve the consumers read and the strided sites' median spacing,
     # so a reader sees whether the stride covers it (empty for records built outside the relatedness stage)
-    read_sharing_status: tuple[str, ...] = record_field("diagnostic", axes=("C",), units="1", dtype="str", default=())
-    read_sharing_reach_bp: tuple[int, ...] = record_field(
-        "diagnostic", axes=("C",), units="bp", dtype="tuple[int, ...]", default=()
-    )
-    site_spacing_bp: tuple[float, ...] = record_field(
-        "diagnostic", axes=("C",), units="bp", dtype="tuple[float, ...]", default=()
-    )
-    rate: RecombinationRateEstimate | None = record_field(
-        "diagnostic", axes=(), units="1", dtype="RecombinationRateEstimate", default=None
-    )
-    sources: SourceStructure | None = record_field(
-        "diagnostic", axes=(), units="1", dtype="SourceStructure", default=None
-    )
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class RelatednessDiagnostics:
-    """Measured family-fit summaries; termination and fallback remain in families."""
-
-    loglik: float = record_field("diagnostic", axes=(), units="nats", dtype="float")
-    family_sites: int = record_field("diagnostic", axes=(), units="site", dtype="int")
-    chromosome_sites: tuple[int, ...] = record_field("diagnostic", axes=(), units="site", dtype="tuple[int, ...]")
-    support_units: int = record_field("diagnostic", axes=(), units="1", dtype="int", default=0)
-    search_margin: float = record_field("diagnostic", axes=(), units="nats", dtype="float", default=float("nan"))
+    read_sharing_status: tuple[str, ...] = record_field("diagnostic", default=())
+    read_sharing_reach_bp: tuple[int, ...] = record_field("diagnostic", units="bp", default=())
+    site_spacing_bp: tuple[float, ...] = record_field("diagnostic", units="bp", default=())
+    rate: RecombinationRateEstimate | None = record_field("diagnostic", default=None)
+    sources: SourceStructure | None = record_field("diagnostic", default=None)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)

@@ -11,14 +11,13 @@ from __future__ import annotations
 import math
 from typing import overload
 
-import numba
 import numpy as np
 
 from .kernels import kernel
 
 __all__ = [
     "log_add",
-    "log_sum",
+    "log_add3",
     "ordered_sum",
     "expansion_sum",
     "max_range",
@@ -38,31 +37,23 @@ _CERTIFIED_MAXIMUM = 2.0**1000
 _CERTIFIED_MINIMUM = 2.0**-500
 
 
-@kernel(overloads=((numba.float64, numba.float64),), cache=True, nogil=True, inline="always")
+@kernel(overloads="f64, f64", cache=True, nogil=True, inline="always")
 def log_add(a: float, b: float) -> float:
-    """Return log(exp(a) + exp(b)) for finite/-inf nats, propagating NaN."""
+    """Return log(exp(a) + exp(b)) for finite/infinite nats, propagating NaN."""
     if a == -math.inf:
         return b
     if b == -math.inf:
+        return a
+    if a == b and math.isinf(a):
         return a
     gap = abs(a - b)
     return max(a, b) + (0.0 if gap > _EXP_UNDERFLOW else math.log1p(math.exp(-gap)))
 
 
-def log_sum(values: np.ndarray) -> float:
-    """Return log(sum(exp(values))) over a float64 vector, or -inf when empty.
-
-    Non-finite maxima are returned unchanged, as in the pedigree scorer. A C-order
-    copy fixes the reduction independently of a caller's array strides.
-    Inputs are never mutated.
-    """
-    values = np.ascontiguousarray(values, dtype=np.float64)
-    if len(values) == 0:
-        return -np.inf
-    maximum = float(np.max(values))
-    if not np.isfinite(maximum):
-        return maximum
-    return maximum + math.log(float(np.sum(np.exp(values - maximum))))
+@kernel(overloads="f64, f64, f64", cache=True, nogil=True, inline="always")
+def log_add3(a: float, b: float, c: float) -> float:
+    """Return log(exp(a) + exp(b) + exp(c)) for finite/infinite nats, propagating NaN."""
+    return log_add(log_add(a, b), c)
 
 
 @overload
@@ -87,30 +78,57 @@ def ordered_sum(
     """
     values = np.asarray(values, dtype=np.float64)
     if axis is None:
-        return math.fsum(values.ravel(order="C").tolist())
+        if weights is not None:
+            raise ValueError("weights require an explicit axis")
+        if values.size == 0:
+            return 0.0
+        if values.flags.c_contiguous:
+            flat = values.ravel(order="C")
+            total, ok = _sum1d_certified(flat)
+            return float(total) if ok else math.fsum(flat.tolist())
+        if values.flags.f_contiguous:
+            flat = values.ravel(order="F")
+            total, ok = _sum1d_certified(flat)
+            if ok:
+                return float(total)
+            return math.fsum(values.ravel(order="C").tolist())
+        if values.ndim == 1:
+            total, ok = _sum1d_certified(values)
+            return float(total) if ok else math.fsum(values.tolist())
+        flat = np.ascontiguousarray(values).ravel(order="C")
+        total, ok = _sum1d_certified(flat)
+        return float(total) if ok else math.fsum(flat.tolist())
+
+    ndim = values.ndim
+    if axis < -ndim or axis >= ndim:
+        # Delegate to moveaxis for the canonical NumPy AxisError.
+        np.moveaxis(values, axis, 0)
+    norm_axis = axis if axis >= 0 else axis + ndim
+
+    if norm_axis == ndim - 1 and values.flags.c_contiguous:
+        shape = values.shape[:-1]
+        terms = values.shape[-1]
+        rows = values.reshape(math.prod(shape), terms)
+        if weights is None:
+            return _row_sums(rows).reshape(shape)
+        weight_arr = np.array(weights, dtype=np.float64).reshape(-1)
+        if len(weight_arr) != terms:
+            raise ValueError(f"{len(weight_arr)} weights for an axis of {terms} terms")
+        return _row_sums_weighted(rows, weight_arr).reshape(shape)
+
     columns = np.moveaxis(values, axis, 0)
     shape = columns.shape[1:]
     terms = columns.shape[0]
     columns = columns.reshape(terms, math.prod(shape))
     if weights is None:
-        weights = np.ones(terms, dtype=np.float64)
-    else:
-        weights = np.array(weights, dtype=np.float64).reshape(-1)
-        if len(weights) != terms:
-            raise ValueError(f"{len(weights)} weights for an axis of {terms} terms")
-    return _column_sums(columns, weights).reshape(shape)
+        return _column_sums_unweighted(columns).reshape(shape)
+    weight_arr = np.array(weights, dtype=np.float64).reshape(-1)
+    if len(weight_arr) != terms:
+        raise ValueError(f"{len(weight_arr)} weights for an axis of {terms} terms")
+    return _column_sums(columns, weight_arr).reshape(shape)
 
 
-@kernel(
-    overloads=tuple(
-        (numba.types.Array(numba.float64, 1, layout, readonly=readonly), scratch)
-        for layout in ("C", "A")
-        for readonly in (False, True)
-        for scratch in (numba.types.Omitted(None), numba.types.none, numba.float64[::1])
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]:?|f64[1]:A|f64[1]:A:ro, omit(None)|none|f64[1]", cache=True, nogil=True)
 def expansion_sum(values, partials=None):
     """Finite-value expansion sum (the fsum reference, including halfway correction).
 
@@ -159,12 +177,7 @@ def expansion_sum(values, partials=None):
     return hi
 
 
-@kernel(
-    overloads=((numba.float64[::1], numba.float64[::1]),),
-    cache=True,
-    nogil=True,
-    inline="always",
-)
+@kernel(overloads="f64[1]:?, f64[1]", cache=True, nogil=True, inline="always")
 def _fsum_row(row, partials):
     """math.fsum of one contiguous row, including its special values; ``partials`` is scratch of len(row).
 
@@ -195,15 +208,302 @@ def _fsum_row(row, partials):
     return special_sum
 
 
-@kernel(
-    overloads=tuple(
-        (numba.types.Array(numba.float64, 2, layout, readonly=readonly), numba.float64[::1])
-        for layout in ("C", "F", "A")
-        for readonly in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1]:?|f64[1]:A|f64[1]:A:ro", cache=True, nogil=True)
+def _sum1d_certified(values):
+    """4-way TwoSum with Sterbenz error certification over a 1D float64 vector.
+
+    Returns ``(rounded, True)`` when ``rounded`` is certified equal to ``math.fsum(values)``,
+    or ``(0.0, False)`` when the caller must take the exact ``_fsum_row`` / ``math.fsum`` fallback.
+    """
+    n = len(values)
+    s0 = s1 = s2 = s3 = 0.0
+    e0 = e1 = e2 = e3 = 0.0
+    d0 = d1 = d2 = d3 = 0.0
+    m0 = m1 = m2 = m3 = 0.0
+    i = 0
+    while i + 4 <= n:
+        t = values[i]
+        tot = s0 + t
+        v = tot - s0
+        err = (s0 - (tot - v)) + (t - v)
+        s0 = tot
+        lt = e0 + err
+        lv = lt - e0
+        d0 += abs((e0 - (lt - lv)) + (err - lv))
+        e0 = lt
+        m0 += abs(t)
+
+        t = values[i + 1]
+        tot = s1 + t
+        v = tot - s1
+        err = (s1 - (tot - v)) + (t - v)
+        s1 = tot
+        lt = e1 + err
+        lv = lt - e1
+        d1 += abs((e1 - (lt - lv)) + (err - lv))
+        e1 = lt
+        m1 += abs(t)
+
+        t = values[i + 2]
+        tot = s2 + t
+        v = tot - s2
+        err = (s2 - (tot - v)) + (t - v)
+        s2 = tot
+        lt = e2 + err
+        lv = lt - e2
+        d2 += abs((e2 - (lt - lv)) + (err - lv))
+        e2 = lt
+        m2 += abs(t)
+
+        t = values[i + 3]
+        tot = s3 + t
+        v = tot - s3
+        err = (s3 - (tot - v)) + (t - v)
+        s3 = tot
+        lt = e3 + err
+        lv = lt - e3
+        d3 += abs((e3 - (lt - lv)) + (err - lv))
+        e3 = lt
+        m3 += abs(t)
+        i += 4
+    while i < n:
+        t = values[i]
+        tot = s0 + t
+        v = tot - s0
+        err = (s0 - (tot - v)) + (t - v)
+        s0 = tot
+        lt = e0 + err
+        lv = lt - e0
+        d0 += abs((e0 - (lt - lv)) + (err - lv))
+        e0 = lt
+        m0 += abs(t)
+        i += 1
+    mag = (m0 + m1) + (m2 + m3)
+    if mag == 0.0:
+        return 0.0, True
+    if not (mag <= _CERTIFIED_MAXIMUM):
+        return 0.0, False
+    s = s0
+    e = e0
+    d = (d0 + d1) + (d2 + d3)
+    for t in (s1, s2, s3, e1, e2, e3):
+        tot = s + t
+        v = tot - s
+        err = (s - (tot - v)) + (t - v)
+        s = tot
+        lt = e + err
+        lv = lt - e
+        d += abs((e - (lt - lv)) + (err - lv))
+        e = lt
+    rounded = s + e
+    if d == 0.0:
+        if rounded != 0.0:
+            return rounded, True
+    elif abs(rounded) >= _CERTIFIED_MINIMUM:
+        v = rounded - s
+        res = (s - (rounded - v)) + (e - v)
+        mant, exp = math.frexp(abs(rounded))
+        half = math.ldexp(1.0, exp - (55 if mant == 0.5 else 54))
+        bound = 2.0 * d
+        if bound < 0.5 * half and half - abs(res) > bound:
+            return rounded, True
+    return 0.0, False
+
+
+@kernel(overloads="f64[2]:?", cache=True, nogil=True)
+def _row_sums(values):
+    """float64 [I]: for every row i of C-contiguous ``values`` [I, J], math.fsum over j."""
+    n_rows, terms = values.shape
+    result = np.empty(n_rows, dtype=np.float64)
+    partials = np.empty(0, dtype=np.float64)
+    for r in range(n_rows):
+        row = values[r]
+        total, ok = _sum1d_certified(row)
+        if ok:
+            result[r] = total
+        else:
+            if len(partials) != terms:
+                partials = np.empty(terms, dtype=np.float64)
+            result[r] = _fsum_row(row, partials)
+    return result
+
+
+@kernel(overloads="f64[2]:?, f64[1]", cache=True, nogil=True)
+def _row_sums_weighted(values, weights):
+    """float64 [I]: for every row i of C-contiguous ``values`` [I, J], math.fsum of weights[j] * values[i, j]."""
+    n_rows, terms = values.shape
+    result = np.empty(n_rows, dtype=np.float64)
+    buf = np.empty(0, dtype=np.float64)
+    partials = np.empty(0, dtype=np.float64)
+    for r in range(n_rows):
+        row = values[r]
+        s0 = s1 = s2 = s3 = 0.0
+        e0 = e1 = e2 = e3 = 0.0
+        d0 = d1 = d2 = d3 = 0.0
+        m0 = m1 = m2 = m3 = 0.0
+        j = 0
+        while j + 4 <= terms:
+            t = weights[j] * row[j]
+            tot = s0 + t
+            v = tot - s0
+            err = (s0 - (tot - v)) + (t - v)
+            s0 = tot
+            lt = e0 + err
+            lv = lt - e0
+            d0 += abs((e0 - (lt - lv)) + (err - lv))
+            e0 = lt
+            m0 += abs(t)
+
+            t = weights[j + 1] * row[j + 1]
+            tot = s1 + t
+            v = tot - s1
+            err = (s1 - (tot - v)) + (t - v)
+            s1 = tot
+            lt = e1 + err
+            lv = lt - e1
+            d1 += abs((e1 - (lt - lv)) + (err - lv))
+            e1 = lt
+            m1 += abs(t)
+
+            t = weights[j + 2] * row[j + 2]
+            tot = s2 + t
+            v = tot - s2
+            err = (s2 - (tot - v)) + (t - v)
+            s2 = tot
+            lt = e2 + err
+            lv = lt - e2
+            d2 += abs((e2 - (lt - lv)) + (err - lv))
+            e2 = lt
+            m2 += abs(t)
+
+            t = weights[j + 3] * row[j + 3]
+            tot = s3 + t
+            v = tot - s3
+            err = (s3 - (tot - v)) + (t - v)
+            s3 = tot
+            lt = e3 + err
+            lv = lt - e3
+            d3 += abs((e3 - (lt - lv)) + (err - lv))
+            e3 = lt
+            m3 += abs(t)
+            j += 4
+        while j < terms:
+            t = weights[j] * row[j]
+            tot = s0 + t
+            v = tot - s0
+            err = (s0 - (tot - v)) + (t - v)
+            s0 = tot
+            lt = e0 + err
+            lv = lt - e0
+            d0 += abs((e0 - (lt - lv)) + (err - lv))
+            e0 = lt
+            m0 += abs(t)
+            j += 1
+        mag = (m0 + m1) + (m2 + m3)
+        if mag == 0.0:
+            result[r] = 0.0
+            continue
+        if mag <= _CERTIFIED_MAXIMUM:
+            s = s0
+            e = e0
+            d = (d0 + d1) + (d2 + d3)
+            for t in (s1, s2, s3, e1, e2, e3):
+                tot = s + t
+                v = tot - s
+                err = (s - (tot - v)) + (t - v)
+                s = tot
+                lt = e + err
+                lv = lt - e
+                d += abs((e - (lt - lv)) + (err - lv))
+                e = lt
+            rounded = s + e
+            if d == 0.0:
+                if rounded != 0.0:
+                    result[r] = rounded
+                    continue
+            elif abs(rounded) >= _CERTIFIED_MINIMUM:
+                v = rounded - s
+                res = (s - (rounded - v)) + (e - v)
+                mant, exp = math.frexp(abs(rounded))
+                half = math.ldexp(1.0, exp - (55 if mant == 0.5 else 54))
+                bound = 2.0 * d
+                if bound < 0.5 * half and half - abs(res) > bound:
+                    result[r] = rounded
+                    continue
+        if len(buf) != terms:
+            buf = np.empty(terms, dtype=np.float64)
+            partials = np.empty(terms, dtype=np.float64)
+        for j in range(terms):
+            buf[j] = weights[j] * row[j]
+        result[r] = _fsum_row(buf, partials)
+    return result
+
+
+@kernel(overloads="f64[2]:?|f64[2]:F|f64[2]:F:ro|f64[2]:A|f64[2]:A:ro", cache=True, nogil=True)
+def _column_sums_unweighted(values):
+    """float64 [J]: for every column j of ``values`` [I, J], math.fsum over i without weight multiplication."""
+    terms, n_columns = values.shape
+    result = np.empty(n_columns, dtype=np.float64)
+    running = np.empty(_COLUMN_BLOCK, dtype=np.float64)
+    errors = np.empty(_COLUMN_BLOCK, dtype=np.float64)
+    inexact = np.empty(_COLUMN_BLOCK, dtype=np.float64)
+    magnitude = np.empty(_COLUMN_BLOCK, dtype=np.float64)
+    row = np.empty(0, dtype=np.float64)
+    partials = np.empty(0, dtype=np.float64)
+    for start in range(0, n_columns, _COLUMN_BLOCK):
+        width = min(_COLUMN_BLOCK, n_columns - start)
+        running[:width] = 0.0
+        errors[:width] = 0.0
+        inexact[:width] = 0.0
+        magnitude[:width] = 0.0
+        for i in range(terms):
+            line = values[i, start : start + width]
+            for b in range(width):
+                term = line[b]
+                before = running[b]
+                total = before + term
+                virtual = total - before
+                error = (before - (total - virtual)) + (term - virtual)
+                running[b] = total
+                low = errors[b]
+                low_total = low + error
+                low_virtual = low_total - low
+                inexact[b] += abs((low - (low_total - low_virtual)) + (error - low_virtual))
+                errors[b] = low_total
+                magnitude[b] += abs(term)
+        for b in range(width):
+            size = magnitude[b]
+            if size == 0.0:
+                result[start + b] = 0.0
+                continue
+            if size <= _CERTIFIED_MAXIMUM:
+                total = running[b]
+                low = errors[b]
+                rounded = total + low
+                missing = inexact[b]
+                if missing == 0.0:
+                    if rounded != 0.0:
+                        result[start + b] = rounded
+                        continue
+                elif abs(rounded) >= _CERTIFIED_MINIMUM:
+                    virtual = rounded - total
+                    residual = (total - (rounded - virtual)) + (low - virtual)
+                    mantissa, exponent = math.frexp(abs(rounded))
+                    half_spacing = math.ldexp(1.0, exponent - (55 if mantissa == 0.5 else 54))
+                    bound = 2.0 * missing
+                    if bound < 0.5 * half_spacing and half_spacing - abs(residual) > bound:
+                        result[start + b] = rounded
+                        continue
+            if len(row) != terms:
+                row = np.empty(terms, dtype=np.float64)
+                partials = np.empty(terms, dtype=np.float64)
+            for i in range(terms):
+                row[i] = values[i, start + b]
+            result[start + b] = _fsum_row(row, partials)
+    return result
+
+
+@kernel(overloads="f64[2]:?|f64[2]:F|f64[2]:F:ro|f64[2]:A|f64[2]:A:ro, f64[1]", cache=True, nogil=True)
 def _column_sums(values, weights):
     """float64 [J]: for every column j of ``values`` [I, J], math.fsum of the rounded products
     weights[i] * values[i, j] over i: the correctly rounded value of their exact sum.
@@ -225,8 +525,8 @@ def _column_sums(values, weights):
     errors = np.empty(_COLUMN_BLOCK, dtype=np.float64)
     inexact = np.empty(_COLUMN_BLOCK, dtype=np.float64)
     magnitude = np.empty(_COLUMN_BLOCK, dtype=np.float64)
-    row = np.empty(terms, dtype=np.float64)
-    partials = np.empty(terms, dtype=np.float64)
+    row = np.empty(0, dtype=np.float64)
+    partials = np.empty(0, dtype=np.float64)
     for start in range(0, n_columns, _COLUMN_BLOCK):
         width = min(_COLUMN_BLOCK, n_columns - start)
         running[:width] = 0.0
@@ -273,6 +573,9 @@ def _column_sums(values, weights):
                     if bound < 0.5 * half_spacing and half_spacing - abs(residual) > bound:
                         result[start + b] = rounded
                         continue
+            if len(row) != terms:
+                row = np.empty(terms, dtype=np.float64)
+                partials = np.empty(terms, dtype=np.float64)
             for i in range(terms):
                 row[i] = weights[i] * values[i, start + b]
             result[start + b] = _fsum_row(row, partials)
@@ -280,63 +583,55 @@ def _column_sums(values, weights):
 
 
 @kernel(
-    overloads=tuple(
-        (numba.types.Array(dtype, 1, layout, readonly=readonly), numba.int64, numba.int64, numba.float64)
-        for dtype in (numba.float32, numba.float64)
-        for layout in ("C", "A")
-        for readonly in (False, True)
-    ),
-    cache=True,
-    inline="always",
-    nogil=True,
+    overloads="f32[1]:?|f32[1]:A|f32[1]:A:ro|f64[1]|f64[1]:ro|f64[1]:A|f64[1]:A:ro, i64, i64, f64",
+    cache=True, inline="always", nogil=True,
 )
 def max_range(values, lo, hi, initial):
     """max(initial, values[lo:hi]) through eight independent running maxima (two below eight
-    values). A maximum is exact, so the value equals one sequential scan's; the independent chains
-    let comparisons overlap."""
+    values), propagating NaN from either initial or any element in values[lo:hi]."""
     if hi - lo < 8:
         m0 = initial
         m1 = -np.inf
         z = lo
         while z + 2 <= hi:
-            v = values[z]
-            m0 = v if v > m0 else m0
-            v = values[z + 1]
-            m1 = v if v > m1 else m1
+            v = float(values[z])
+            m0 = v if (v > m0 or math.isnan(v)) else m0
+            v = float(values[z + 1])
+            m1 = v if (v > m1 or math.isnan(v)) else m1
             z += 2
         if z < hi:
-            v = values[z]
-            m0 = v if v > m0 else m0
-        return m1 if m1 > m0 else m0
+            v = float(values[z])
+            m0 = v if (v > m0 or math.isnan(v)) else m0
+        return m1 if (m1 > m0 or math.isnan(m1)) else m0
     m0 = initial
     m1 = m2 = m3 = m4 = m5 = m6 = m7 = -np.inf
     z = lo
     while z + 8 <= hi:
-        v = values[z]
-        m0 = v if v > m0 else m0
-        v = values[z + 1]
-        m1 = v if v > m1 else m1
-        v = values[z + 2]
-        m2 = v if v > m2 else m2
-        v = values[z + 3]
-        m3 = v if v > m3 else m3
-        v = values[z + 4]
-        m4 = v if v > m4 else m4
-        v = values[z + 5]
-        m5 = v if v > m5 else m5
-        v = values[z + 6]
-        m6 = v if v > m6 else m6
-        v = values[z + 7]
-        m7 = v if v > m7 else m7
+        v = float(values[z])
+        m0 = v if (v > m0 or math.isnan(v)) else m0
+        v = float(values[z + 1])
+        m1 = v if (v > m1 or math.isnan(v)) else m1
+        v = float(values[z + 2])
+        m2 = v if (v > m2 or math.isnan(v)) else m2
+        v = float(values[z + 3])
+        m3 = v if (v > m3 or math.isnan(v)) else m3
+        v = float(values[z + 4])
+        m4 = v if (v > m4 or math.isnan(v)) else m4
+        v = float(values[z + 5])
+        m5 = v if (v > m5 or math.isnan(v)) else m5
+        v = float(values[z + 6])
+        m6 = v if (v > m6 or math.isnan(v)) else m6
+        v = float(values[z + 7])
+        m7 = v if (v > m7 or math.isnan(v)) else m7
         z += 8
     while z < hi:
-        v = values[z]
-        m0 = v if v > m0 else m0
+        v = float(values[z])
+        m0 = v if (v > m0 or math.isnan(v)) else m0
         z += 1
-    m0 = m1 if m1 > m0 else m0
-    m2 = m3 if m3 > m2 else m2
-    m4 = m5 if m5 > m4 else m4
-    m6 = m7 if m7 > m6 else m6
-    m0 = m2 if m2 > m0 else m0
-    m4 = m6 if m6 > m4 else m4
-    return m4 if m4 > m0 else m0
+    m0 = m1 if (m1 > m0 or math.isnan(m1)) else m0
+    m2 = m3 if (m3 > m2 or math.isnan(m3)) else m2
+    m4 = m5 if (m5 > m4 or math.isnan(m5)) else m4
+    m6 = m7 if (m7 > m6 or math.isnan(m7)) else m6
+    m0 = m2 if (m2 > m0 or math.isnan(m2)) else m0
+    m4 = m6 if (m6 > m4 or math.isnan(m6)) else m4
+    return m4 if (m4 > m0 or math.isnan(m4)) else m0

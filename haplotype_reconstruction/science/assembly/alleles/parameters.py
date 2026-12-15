@@ -19,7 +19,7 @@ from ...shared.parameters import RELEASE_LOG_ODDS
 MAX_EXACT_BITS = 10
 SITE_CERTAIN_NATS = 20.0
 SITE_BALL_CONFIGURATIONS = 1024
-SITE_BALL_MINIMUM_RADIUS = 3
+SITE_BALL_MINIMUM_RADIUS = 1
 SITE_SHELL_GUARD = 3.0
 SITE_BP_DAMPING = 0.5
 SITE_BP_TOLERANCE = 1e-09
@@ -85,7 +85,10 @@ class SitePosteriorParameters:
         default=SITE_BALL_MINIMUM_RADIUS,
         metadata={
             "units": "flipped alleles",
-            "provenance": "Use radius at least 3 even when the target configuration count would suggest less.",
+            "provenance": (
+                "Minimum Hamming-ball radius (1 when core_size >= 1); larger radii stay within "
+                "ball_configurations so small K (<= 18) keeps radius >= 3 while K = 30 stays <= 1024."
+            ),
         },
     )
     shell_guard: float = field(

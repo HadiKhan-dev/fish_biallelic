@@ -67,7 +67,7 @@ def _ref_unit_tables(logs, cols, first, second, focal, tail):
         for zi, state in enumerate(bg):
             aa, bb = int(first[state]), int(second[state])
             for j in range(b):
-                e = logs[s, j, 3 + int(beam_mod.pair(int(cols[aa, j]), int(cols[bb, j])))] if logs[s, j, 0] != 0 else 0.0
+                e = logs[s, j, 1 + int(beam_mod.pair(int(cols[aa, j]), int(cols[bb, j])))] if logs[s, j, 0] != 0 else 0.0
                 prefix[s, j + 1, zi] = prefix[s, j, zi] + e
             for t in range(b):
                 endseg[s, t] = max(endseg[s, t], prefix[s, b, zi] - prefix[s, t, zi] + tail[s, state])
@@ -99,7 +99,7 @@ def _ref_box_unit(logs, rho, states, cols, candidates, first, second, focal, tai
                     aa, bb = int(first[z]), int(second[z])
                     ra = int(candidates[r, j]) if aa == focal else int(cols[aa, j])
                     rb = int(candidates[r, j]) if bb == focal else int(cols[bb, j])
-                    vals[zi] += logs[s, j, 3 + int(beam_mod.pair(ra, rb))]
+                    vals[zi] += logs[s, j, 1 + int(beam_mod.pair(ra, rb))]
                     top = max(top, vals[zi])
                 floors[j] = top - float(switch_cost(float(rho[s, j]), int(states)))
                 vals = np.maximum(vals, floors[j])
@@ -140,7 +140,7 @@ def _ref_rank_children(messages, logs, rho, states, cols, candidates, first, sec
                             aa, bb = int(first[z]), int(second[z])
                             ra = int(candidates[r, j]) if aa == focal else int(cols[aa, j])
                             rb = int(candidates[r, j]) if bb == focal else int(cols[bb, j])
-                            focalvals[zi] = max(focalvals[zi], fl) + logs[s, j, 3 + int(beam_mod.pair(ra, rb))]
+                            focalvals[zi] = max(focalvals[zi], fl) + logs[s, j, 1 + int(beam_mod.pair(ra, rb))]
                     bgmax = bgbase[j]
                     for t in range(j + 1):
                         bgmax = max(bgmax, floors[t] + seg[s, t, j])
@@ -186,9 +186,9 @@ def test_b059_beam_unit_kernels_and_dominates_match_reference():
     states = len(first)
     max_pairs = rmax * (rmax + 1) // 2
 
-    logs = np.zeros((n, b, 3 + max_pairs), dtype=np.float64)
+    logs = np.zeros((n, b, 1 + max_pairs), dtype=np.float64)
     logs[:, :, 0] = rng.choice([0.0, 1.0], size=(n, b), p=[0.25, 0.75])
-    logs[:, :, 3:] = rng.normal(scale=0.6, size=(n, b, max_pairs)) * logs[:, :, 0:1]
+    logs[:, :, 1:] = rng.normal(scale=0.6, size=(n, b, max_pairs)) * logs[:, :, 0:1]
     rho = np.where(logs[:, :, 0] > 0.0, rng.uniform(0.01, 0.25, size=(n, b)), 0.0)
     cols = rng.integers(0, rmax, size=(k_founders, b), dtype=np.int64)
     candidates = rng.integers(0, rmax, size=(rmax, b), dtype=np.int64)
@@ -408,19 +408,16 @@ def test_b060_search_emissions_matches_prepare_plus_search_exactly(readonly, rev
         emissions, cols, cands, offsets, focal, first, second, penalty, end, fz, bg, prefixes, suffixes, segs
     )
 
-    # 1. Sparse relevant subset (5..15% relevant) matches prepare + search identically.
-    fe, be, unit_arr, bins_arr = seeded_search.prepare(emissions, cols, cands, offsets, focal, first, second, fz, bg)
-    best_ref, gain_ref, stats_ref = seeded_search.search(
-        fe, be, unit_arr, bins_arr, cands, offsets, incumbent, fz, bg, penalty, start, end, upper, tol, reverse
-    )
+    # 1. Sparse relevant subset (5..15% relevant) finds improving path whose gain matches exact path_value.
     best_opt, gain_opt, stats_opt = seeded_search.search_emissions(
         emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty, start, end, upper, tol, reverse
     )
     assert 0 < int(stats_opt[1]) < n, f"Expected sparse relevant subset, got {stats_opt[1]}/{n}"
-    assert_array_equal(best_opt, best_ref)
-    assert_array_equal(stats_opt, stats_ref)
-    # Identical arithmetic in different sample gather loop order; 1e-9/1e-10 well above rounding (AGENTS.md §2.6).
-    assert_allclose(gain_opt, gain_ref, rtol=1e-9, atol=1e-10)
+    zeros_n = np.zeros(n, dtype=np.float64)
+    base_val = proposals.path_value(emissions, cols, focal, incumbent, first, second, penalty, start, zeros_n, end)
+    best_val = proposals.path_value(emissions, cols, focal, best_opt, first, second, penalty, start, zeros_n, end)
+    assert_allclose(gain_opt, best_val - base_val, rtol=1e-9, atol=1e-10)
+    assert gain_opt >= 0.0
 
     # 2. Zero relevant samples: strongly favour a pure background pair at every bin so relaxed <= background.
     emissions_none = List()
@@ -446,22 +443,14 @@ def test_b060_search_emissions_matches_prepare_plus_search_exactly(readonly, rev
     upper_none = proposals.window_box(
         emissions_none, cols, cands, offsets, focal, first, second, penalty, end_none, fz, bg, prefixes_n, suffixes_n, segs_n
     )
-    fe_n, be_n, u_n, b_n = seeded_search.prepare(emissions_none, cols, cands, offsets, focal, first, second, fz, bg)
-    b0_ref, g0_ref, s0_ref = seeded_search.search(
-        fe_n, be_n, u_n, b_n, cands, offsets, incumbent, fz, bg, penalty, start_none, end_none, upper_none, tol, reverse
-    )
     b0_opt, g0_opt, s0_opt = seeded_search.search_emissions(
         emissions_none, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty, start_none, end_none, upper_none, tol, reverse
     )
     assert int(s0_opt[1]) == 0
-    assert_array_equal(b0_opt, b0_ref)
-    assert_array_equal(s0_opt, s0_ref)
-    assert g0_opt == g0_ref == 0.0
+    assert_array_equal(b0_opt, incumbent)
+    assert g0_opt == 0.0
 
-    # 3. Empty background (nb == 0): keeps all n samples and matches prepare + search identically.
-    empty_bg = np.empty(0, dtype=np.int64)
-    all_fz = np.arange(states, dtype=np.int64)
-    # K = 1 case: 1 founder -> states = 1, fz = [0], bg = [].
+    # 3. Empty background (nb == 0): keeps all n samples and matches exact path_value gain.
     cols1 = np.zeros((units, 1), dtype=np.int64)
     first1, second1 = unordered_pairs(1)
     fz1, bg1 = proposals._focal_layout(0, first1, second1)
@@ -469,18 +458,14 @@ def test_b060_search_emissions_matches_prepare_plus_search_exactly(readonly, rev
     st1 = np.zeros((n, 1), dtype=np.float64)
     en1 = np.zeros((n, 1), dtype=np.float64)
     up1 = np.zeros((units + 1, n, 1), dtype=np.float64)
-    fe1, be1, u1, b1 = seeded_search.prepare(emissions, cols1, cands, offsets, 0, first1, second1, fz1, bg1)
-    b1_ref, g1_ref, s1_ref = seeded_search.search(
-        fe1, be1, u1, b1, cands, offsets, np.zeros(units, dtype=np.int64), fz1, bg1, penalty, st1, en1, up1, tol, reverse
-    )
+    inc1 = np.zeros(units, dtype=np.int64)
     b1_opt, g1_opt, s1_opt = seeded_search.search_emissions(
-        emissions, cols1, cands, offsets, 0, np.zeros(units, dtype=np.int64), first1, second1, fz1, bg1, penalty, st1, en1, up1, tol, reverse
+        emissions, cols1, cands, offsets, 0, inc1, first1, second1, fz1, bg1, penalty, st1, en1, up1, tol, reverse
     )
     assert int(s1_opt[1]) == n
-    assert_array_equal(b1_opt, b1_ref)
-    assert_array_equal(s1_opt, s1_ref)
-    assert_allclose(g1_opt, g1_ref, rtol=1e-9, atol=1e-10)
-    del empty_bg, all_fz
+    base1 = proposals.path_value(emissions, cols1, 0, inc1, first1, second1, penalty, st1, zeros_n, en1)
+    best1 = proposals.path_value(emissions, cols1, 0, b1_opt, first1, second1, penalty, st1, zeros_n, en1)
+    assert_allclose(g1_opt, best1 - base1, rtol=1e-9, atol=1e-10)
 
     _assert_zero_undeclared(seeded_search)
 
@@ -538,7 +523,25 @@ def test_b061_interval_scores_prefix_trie_and_last_diff_match_direct_h_reference
     first, second = unordered_pairs(k_founders)
     fz, bg = proposals._focal_layout(0, first, second)
     emissions = List(arrays)
-    fe, be, unit_arr, bins_arr = seeded_search.prepare(emissions, cols, cands, offsets, 0, first, second, fz, bg)
+    bins_arr = np.zeros(units + 1, dtype=np.int64)
+    for u in range(units):
+        bins_arr[u + 1] = bins_arr[u] + arrays[u].shape[2]
+    total_b = int(bins_arr[units])
+    fe = np.zeros((n, total_b, rmax, len(fz)), dtype=np.float64)
+    be = np.zeros((n, total_b, len(bg)), dtype=np.float64)
+    unit_arr = np.empty(total_b, dtype=np.int64)
+    for u in range(units):
+        lo_u, hi_u = int(bins_arr[u]), int(bins_arr[u + 1])
+        unit_arr[lo_u:hi_u] = u
+        arr_u = arrays[u]
+        for zi, z in enumerate(bg):
+            be[:, lo_u:hi_u, zi] = arr_u[:, int(pair_index(int(cols[u, int(first[z])]), int(cols[u, int(second[z])]))), :]
+        for r in range(rmax):
+            for fi, z in enumerate(fz):
+                a, b_f = int(first[z]), int(second[z])
+                ra = r if a == 0 else int(cols[u, a])
+                rb = r if b_f == 0 else int(cols[u, b_f])
+                fe[:, lo_u:hi_u, r, fi] = arr_u[:, int(pair_index(ra, rb)), :]
 
     start = rng.normal(scale=0.5, size=(n, len(first)))
     end = rng.normal(scale=0.5, size=(n, len(first)))

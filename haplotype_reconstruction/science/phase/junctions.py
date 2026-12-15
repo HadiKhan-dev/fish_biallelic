@@ -1,11 +1,20 @@
 """Read-supported junction pinning of the final two phase solves (FP10)."""
 
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
 from ...contracts.roles import record_field
-from .parameters import PhaseParameters
+from .parameters import (
+    IMPOSSIBLE_LOG_WEIGHT,
+    JUNCTION_COBROKEN_MIN_SAMPLES,
+    JUNCTION_LINKED_LOG_P,
+    JUNCTION_LINKED_MIN_MEIOSES,
+    MEIOSIS_RESET_TOLERANCE,
+    MEIOSIS_SWITCH_MINIMUM,
+    PhaseParameters,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +29,11 @@ class JunctionInputs:
     bin_distance_morgans: np.ndarray = record_field("state", units="Morgans", dtype="float64", stored=False)
     bin_centers: np.ndarray = record_field("state", units="bp", dtype="float64", stored=False)
     bin_site_counts: np.ndarray = record_field("state", units="sites", dtype="int64", stored=False)
+    # Per-edge meiosis switch probability [B - 1] of the solve (exact 0.5 at protected resets); None: Haldane from
+    # ``bin_distance_morgans`` (M-B13).
+    theta_m: np.ndarray | None = record_field(
+        "state", units="probability", dtype="float64", stored=False, default=None
+    )
 
     @property
     def N(self) -> int:
@@ -30,24 +44,139 @@ class JunctionInputs:
         return self.X.shape[2]
 
 
+def _binom_upper_tail_logp(k: int, n: int, p: float) -> float:
+    """Exact log P(Binomial(n, p) >= k), summed stably in log space."""
+    if k <= 0:
+        return 0.0
+    if k > n or p <= 0.0:
+        return -math.inf
+    if p >= 1.0:
+        return 0.0
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    lg_n = math.lgamma(n + 1)
+    terms = [lg_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * log_p + (n - i) * log_q for i in range(k, n + 1)]
+    peak = max(terms)
+    return peak + math.log(sum(math.exp(t - peak) for t in terms))
+
+
+def _edge_theta(model: JunctionInputs) -> np.ndarray:
+    """Per-edge meiosis switch probability theta_m[j - 1]: the solve's own (model.theta_m) when given, else the
+    Haldane map of ``bin_distance_morgans`` clipped to [MEIOSIS_SWITCH_MINIMUM, 0.5]."""
+    if model.theta_m is not None:
+        return np.asarray(model.theta_m, dtype=np.float64)
+    dm = np.asarray(model.bin_distance_morgans, dtype=np.float64)
+    return np.clip(0.5 * (-np.expm1(-2.0 * np.maximum(dm, 0.0))), MEIOSIS_SWITCH_MINIMUM, 0.5)
+
+
 def junction_candidates(model: JunctionInputs) -> list[tuple[int, int, int, int]]:
-    """(samples, edge bin j, a, b), strongest first (ties: later edge, then larger labels first): bin edges where
-    free or not-a-copy tracks of at least ``junction_min_samples`` distinct samples switch between labels a and b
-    (a copied homologue's switch is its parent's or a crossover, so it is not counted)."""
+    """(samples, edge bin j, a, b), strongest first (ties: later edge, then larger labels first).
+
+    Nominates bin edges j and unordered label pairs (a, b) by three criteria, each exactly invariant under
+    chromosome mirroring, sample permutation and label permutation:
+      1. Free / not-a-copy (FP10): >= ``junction_min_samples`` distinct samples switching between {a, b} on free
+         (par < 0) or not-a-copy (V == 2 on either side) tracks.
+      2. Synchronous linked meioses (M-B13, 4.45): on a non-protected edge (theta_m < 0.5 - tol), copied meiosis
+         switches (par >= 0, V < 2 on both sides, V[j] != V[j - 1]; an inherited parental switch V[j] == V[j - 1] is
+         the parent's and is never counted) between {a, b} on >= JUNCTION_LINKED_MIN_MEIOSES tracks of
+         >= max(JUNCTION_LINKED_MIN_MEIOSES, junction_min_samples) distinct samples, whose count rejects independent
+         crossovers: P(Bin(n_elig, theta_m) >= k_tracks) <= exp(JUNCTION_LINKED_LOG_P), n_elig the linked tracks
+         whose parent carries the pair {a, b} on either side of j.
+      3. Multi-founder structural breakpoint (co-broken labels, M-B13): on a non-protected edge whose linked meiosis
+         switches reject independent crossovers, P(Bin(n_het, theta_m) >= k_edge) <= exp(JUNCTION_LINKED_LOG_P)
+         (n_het the linked tracks with a heterozygous parent on either side), every pair {a, b} of labels each touched
+         by >= JUNCTION_COBROKEN_MIN_SAMPLES distinct switching samples (free, not-a-copy or linked) at edge j.
+    """
     X, V, par = model.X, model.V, model.par
-    who: dict[tuple[int, int, int], set[int]] = {}
-    for n in range(model.N):
+    N, B = model.N, model.B
+    if B < 2 or N == 0:
+        return []
+    min_samples = int(model.config.junction_min_samples)
+    linked_min = max(JUNCTION_LINKED_MIN_MEIOSES, min_samples)
+    theta_m = _edge_theta(model)
+    reset_cut = 0.5 - MEIOSIS_RESET_TOLERANCE
+
+    free_pair: dict[tuple[int, int, int], set[int]] = {}
+    linked_pair_samples: dict[tuple[int, int, int], set[int]] = {}
+    linked_pair_tracks: dict[tuple[int, int, int], int] = {}
+    all_label: dict[int, dict[int, set[int]]] = {}
+    edge_linked_tracks: dict[int, int] = {}
+
+    for n in range(N):
         for k in range(2):
             x = X[n, k]
-            for j in (int(value) + 1 for value in np.flatnonzero(x[1:] != x[:-1])):
-                if par[n, k] >= 0 and V[n, k, j] < 2 and V[n, k, j - 1] < 2:
-                    continue
+            p = int(par[n, k])
+            for j0 in np.flatnonzero(x[1:] != x[:-1]):
+                j = int(j0) + 1
                 a, b = int(x[j - 1]), int(x[j])
-                who.setdefault((int(j), min(a, b), max(a, b)), set()).add(n)
-    return sorted(
-        ((len(s), j, a, b) for (j, a, b), s in who.items() if len(s) >= model.config.junction_min_samples),
-        reverse=True,
-    )
+                lo, hi = (a, b) if a < b else (b, a)
+                key = (j, lo, hi)
+                if p >= 0 and V[n, k, j] < 2 and V[n, k, j - 1] < 2:
+                    if V[n, k, j] == V[n, k, j - 1] or theta_m[j - 1] >= reset_cut:
+                        continue
+                    linked_pair_samples.setdefault(key, set()).add(n)
+                    linked_pair_tracks[key] = linked_pair_tracks.get(key, 0) + 1
+                    edge_linked_tracks[j] = edge_linked_tracks.get(j, 0) + 1
+                else:
+                    free_pair.setdefault(key, set()).add(n)
+                    if theta_m[j - 1] >= reset_cut:
+                        continue
+                labels = all_label.setdefault(j, {})
+                labels.setdefault(lo, set()).add(n)
+                labels.setdefault(hi, set()).add(n)
+
+    nominated: dict[tuple[int, int, int], int] = {}
+    for key, samples in free_pair.items():
+        if len(samples) >= min_samples:
+            nominated[key] = len(samples)
+
+    linked_active = [
+        key for key, tracks in linked_pair_tracks.items()
+        if tracks >= JUNCTION_LINKED_MIN_MEIOSES
+        and len(linked_pair_samples[key] | free_pair.get(key, set())) >= linked_min
+    ]
+    cobroken = []
+    for j, k_edge in edge_linked_tracks.items():
+        if k_edge < JUNCTION_LINKED_MIN_MEIOSES:
+            continue
+        hot = sorted(label for label, s in all_label.get(j, {}).items() if len(s) >= JUNCTION_COBROKEN_MIN_SAMPLES)
+        if len(hot) >= 2:
+            cobroken.append((j, k_edge, hot))
+
+    if linked_active or cobroken:
+        slots = [(n, k, int(par[n, k])) for n in range(N) for k in range(2) if par[n, k] >= 0]
+        for key in linked_active:
+            j, a, b = key
+            tracks = linked_pair_tracks[key]
+            n_elig = 0
+            for n, k, p in slots:
+                if V[n, k, j - 1] < 2 and V[n, k, j] < 2:
+                    p0_l, p1_l = int(X[p, 0, j - 1]), int(X[p, 1, j - 1])
+                    p0_r, p1_r = int(X[p, 0, j]), int(X[p, 1, j])
+                    if (
+                        (p0_l == a and p1_l == b)
+                        or (p0_l == b and p1_l == a)
+                        or (p0_r == a and p1_r == b)
+                        or (p0_r == b and p1_r == a)
+                    ):
+                        n_elig += 1
+            if _binom_upper_tail_logp(tracks, max(n_elig, tracks), float(theta_m[j - 1])) <= JUNCTION_LINKED_LOG_P:
+                total = len(linked_pair_samples[key] | free_pair.get(key, set()))
+                nominated[key] = max(nominated.get(key, 0), total)
+        for j, k_edge, hot in cobroken:
+            n_het = 0
+            for n, k, p in slots:
+                if V[n, k, j - 1] < 2 and V[n, k, j] < 2:
+                    if X[p, 0, j - 1] != X[p, 1, j - 1] or X[p, 0, j] != X[p, 1, j]:
+                        n_het += 1
+            if _binom_upper_tail_logp(k_edge, max(n_het, k_edge), float(theta_m[j - 1])) <= JUNCTION_LINKED_LOG_P:
+                labels = all_label[j]
+                for i, a in enumerate(hot):
+                    for b in hot[i + 1:]:
+                        score = min(len(labels[a]), len(labels[b]))
+                        nominated[(j, a, b)] = max(nominated.get((j, a, b), 0), score)
+
+    return sorted(((count, j, a, b) for (j, a, b), count in nominated.items()), reverse=True)
 
 
 def withheld_joins(
@@ -85,23 +214,15 @@ def homologue_pinned(model: JunctionInputs, p: int, h: int, j: int, a: int, b: i
     where it carries neither label is unaffected by the junction; a carrier of both labels is never pinned (its
     pair is symmetric under the exchange)."""
     X = model.X
-    swap = {a: b, b: a}
     for t in (j - 1, j):
         if {int(X[p, h, t]), int(X[p, 1 - h, t])} == {a, b}:
             return False
-    return _flanks_pinned(model, p, h, j, (swap, swap), unaffected_passes=True)
+    return _flanks_pinned(model, p, h, j, a, b)
 
 
-def _flanks_pinned(
-    model: JunctionInputs,
-    p: int,
-    h: int,
-    j: int,
-    alternatives: tuple[dict[int, int], dict[int, int]],
-    unaffected_passes: bool,
-) -> bool:
+def _flanks_pinned(model: JunctionInputs, p: int, h: int, j: int, a: int, b: int) -> bool:
     """Both flanks of edge j: p's pair (x, y), with x on homologue h at the flank's first bin, beats every pair
-    that puts the alternative label z = alternatives[flank][x] on homologue h, whatever the partner (per bin, the
+    that puts the swapped junction label z (b for a, a for b) on homologue h, whatever the partner (per bin, the
     best partner label), while p's labels stay put across the Morgan + site-floor flank window, by at least
     ``junction_pin_nats``. The walk always inspects the immediate edge bin and continues while either within the
     Morgan flank (<= ``junction_pin_morgans``, <= ``junction_pin_max_bp``, < ``junction_pin_max_bins``) or still
@@ -109,8 +230,8 @@ def _flanks_pinned(
     physically at ``junction_pin_max_bp`` in Delta M = 0 coldspots and ``10 * junction_pin_max_bp`` otherwise).
     Distance and physical span are accumulated outward from the edge for exact chromosome-mirror symmetry. The
     partner is free because a pair alternative can fit the same unphased reads (two rows exchanged together):
-    holding it fixed would mistake that ambiguity for evidence. A flank with no alternative to x (x not in the
-    map, or mapped to itself) passes when ``unaffected_passes`` and fails otherwise."""
+    holding it fixed would mistake that ambiguity for evidence. A flank where x is neither a nor b is unaffected
+    and passes."""
     X, E, B = model.X, model.E, model.B
     cfg = model.config
     pin_morgans = float(cfg.junction_pin_morgans)
@@ -122,14 +243,14 @@ def _flanks_pinned(
     dm = np.asarray(model.bin_distance_morgans, dtype=np.float64)
     centers = np.asarray(model.bin_centers, dtype=np.float64)
     site_counts = np.asarray(model.bin_site_counts, dtype=np.int64)
-    flanks = ((j - 1, -1, -1), (j, B, 1))
-    for (start, limit, step), alternative in zip(flanks, alternatives, strict=False):
+    for start, limit, step in ((j - 1, -1, -1), (j, B, 1)):
         x, y = int(X[p, h, start]), int(X[p, 1 - h, start])
-        z = alternative.get(x, x)
-        if z == x:
-            if unaffected_passes:
-                continue
-            return False
+        if x == a:
+            z = b
+        elif x == b:
+            z = a
+        else:
+            continue
         llr = 0.0
         dm_acc = 0.0
         dbp_acc = 0.0
@@ -161,7 +282,11 @@ def _flanks_pinned(
                 if not (within_morgan or need_sites):
                     break
             own = float(E[p, x, y, t])
+            if own <= -1e29:
+                own = IMPOSSIBLE_LOG_WEIGHT
             alt = float(E[p, z, :, t].max())
+            if alt <= -1e29:
+                alt = IMPOSSIBLE_LOG_WEIGHT
             if own != alt:
                 llr += own - alt
             flank_sites += int(site_counts[t])

@@ -46,9 +46,9 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from .parameters import (
     CARRIER_CLASS_EDGES,
     GAIN_BIN_WIDTH,
@@ -57,7 +57,6 @@ from .parameters import (
     REFIT_TIE_QUANTUM,
     REFIT_TIE_QUANTUM_PER_CARRIER,
     SITE_TILE,
-    STABLE_SORT_COMPARISON_LIMIT,
     WIDE_QUANTA,
 )
 
@@ -69,423 +68,54 @@ from .parameters import (
 
 
 # Supported layouts for typed stage routes.
-_OVERLOADS = {
-    "_stable_argsort": (
-        (types.Array(types.float64, 1, "C", readonly=False, aligned=True), types.literal(0)),
-        (types.Array(types.float64, 1, "C", readonly=False, aligned=True), types.int64),
-    ),
-    "_tie_components": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.literal(0),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+_OVERLOADS = overload_table(
+    {
+        "_stable_argsort": "f64[1], ZI",
+        "_tie_components": "f64[1], i64[1], ZI, i64[1]",
+        "_decision_order": "f64[1], i64[1], ZI, b, i64[1]",
+        "_flip_gain": "f64[3], A1RO, i64",
+        "_painted_together": "b[2], i64, i64",
+        "_apply_two_row": "A1, i64*3",
+        "_carriers": "f64[2], f64[2], A1RO, i64",
+        "_count": "f64",
+        "_touch": "b[1], b[2], i64",
+        "_two_row_gain": "f64[3], A1, i64*3",
+        "_swap_gain": "f64[3], A1, i64, i64",
+        "_pair_curvature": "f64[3], A1, i64, i64",
+        "_pair_support_delta": "f64[3], f64[3], b[2], i64*3, b",
+        "_flip_conflicts_fast": (
+            "f64[3], i8[2], i64, b[2], f64[3], f64[3], i64[1], f64[1], f64[1],"
+            " b[1], i64[1], i64[1], ZI, f64[1], i64, b[1], b, b"
         ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        "_swap_conflicts_fast": (
+            "f64[3], i8[2], i64, b[2], f64[3], f64[3], i64[1]*3, f64[1]*3,"
+            " b[1], b[1], i64[1], i64[1], ZI, f64[1], i64, b[1], i64[1], b, b"
         ),
-    ),
-    "_decision_order": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.literal(0),
-            types.boolean,
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        "_refit_kernel": (
+            "i8[2]:?, i16[2], i16[2], f64[2]*3, f64[3]:ro, b[2]:ro, i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64",
+            "i8[2]:?, i16[2], i16[2], f64[2]*3, f64[3], b[2], i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64",
         ),
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.boolean,
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+        "_carrier_class": "i64",
+        "_passes": "f64, f64, b",
+        "_support": "f64[3], f64[3], b[2], A1, i64, i64|lit(-1), b",
+        "_start_gains": (
+            "i8[2]:?, i16[2], i16[2], f64[2], f64[2], f64[3]:ro, b[2]:ro, i64[1], f64, f64, i64",
+            "i8[2]:?, i16[2], i16[2], f64[2], f64[2], f64[3], b[2], i64[1], f64, f64, i64",
         ),
-    ),
-    "_flip_gain": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=True, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_painted_together": (
-        (
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "_flip_conflicts": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.literal(0),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-    ),
-    "_apply_two_row": (
-        (
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-        (
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "_swap_pair_conflict": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-            types.int64,
-            types.int64,
-            types.int64,
-            types.int64,
-            types.float64,
-            types.float64,
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-    ),
-    "_swap_conflicts": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.literal(0),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-    ),
-    "_carriers": tuple(
-        (
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            alleles,
-            types.int64,
-        )
-        for alleles in (
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=True, aligned=True),
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-        )
-    ),
-    "_count": ((types.float64,),),
-    "_touch": (
-        (
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_two_row_gain": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "_swap_gain": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "_pair_curvature": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "_flip_conflicts_fast": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.literal(0),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-    ),
-    "_swap_conflicts_fast": (
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.literal(0),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-        ),
-    ),
-    "_refit_kernel": (
-        (
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.boolean,
-            types.int64,
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-            types.float64,
-        ),
-        (
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.boolean,
-            types.int64,
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-            types.float64,
-        ),
-        (
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.boolean,
-            types.int64,
-            types.int64,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.boolean,
-            types.float64,
-        ),
-    ),
-    "_carrier_class": ((types.int64,),),
-    "_passes": ((types.float64, types.float64, types.boolean),),
-    "_support": tuple(
-        (
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            alleles,
-            types.int64,
-            exclude,
-            types.boolean,
-        )
-        for alleles in (
-            types.Array(types.int8, 1, "A", readonly=False, aligned=True),
-            types.Array(types.int8, 1, "C", readonly=False, aligned=True),
-        )
-        for exclude in (types.int64, types.literal(-1))
-    ),
-    "_start_gains": tuple(
-        (
-            types.Array(types.int8, 2, "C", readonly=calls_readonly, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int16, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 3, "C", readonly=evidence_readonly, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=evidence_readonly, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.float64,
-            types.float64,
-            types.int64,
-        )
-        for calls_readonly, evidence_readonly in ((False, True), (True, True), (True, False))
-    ),
-}
+    },
+    ZI="lit(0)|i64",
+    A1="i8[1]:A|i8[1]",
+    A1RO="i8[1]:A:?|i8[1]",
+)
 
 
 @kernel(overloads=_OVERLOADS["_stable_argsort"], cache=True, nogil=True)
 def _stable_argsort(keys, n):
-    """Indices 0..n-1 ordered by keys[:n] ascending, equal keys in index order: the order of
-    np.argsort(keys[:n], kind="mergesort") for non-NaN keys (-0.0 is ordered as +0.0), by an 8-pass LSD radix sort
-    of the order-preserving unsigned images of the IEEE bit patterns, O(n). Ordering adds no log factor to
-    the sweep. At most STABLE_SORT_COMPARISON_LIMIT keys use comparison sorting (every round at K <= 30,
-    with at most K + K(K-1)/2 candidates); its log factor is then at most 12, a constant;
-    the bounded comparison sort is faster than eight radix passes at this size."""
-    if n <= STABLE_SORT_COMPARISON_LIMIT:
-        # Bounded key count: the comparison sort's log factor is a constant here and it beats eight radix passes.
-        small = np.empty(n, dtype=np.float64)
-        for i in range(n):
-            small[i] = keys[i] + 0.0
-        return np.argsort(small, kind="mergesort")
-    bits = np.empty(n, dtype=np.uint64)
-    scratch = np.empty(1, dtype=np.float64)
-    image = scratch.view(np.uint64)
-    top = np.uint64(1) << np.uint64(63)
+    """Indices 0..n-1 ordered by keys[:n] ascending, equal keys in index order (-0.0 ordered as +0.0) (A24-17)."""
+    small = np.empty(n, dtype=np.float64)
     for i in range(n):
-        scratch[0] = keys[i] + 0.0
-        u = image[0]
-        bits[i] = ~u if u & top else u | top
-    order = np.arange(n)
-    other = np.empty(n, dtype=np.int64)
-    count = np.empty(257, dtype=np.int64)
-    mask = np.uint64(255)
-    for shift in range(0, 64, 8):
-        step = np.uint64(shift)
-        count[:] = 0
-        for t in range(n):
-            count[np.int64((bits[order[t]] >> step) & mask) + 1] += 1
-        for b in range(256):
-            count[b + 1] += count[b]
-        for t in range(n):
-            index = order[t]
-            byte = np.int64((bits[index] >> step) & mask)
-            other[count[byte]] = index
-            count[byte] += 1
-        order, other = other, order
-    return order
+        small[i] = keys[i] + 0.0
+    return np.argsort(small, kind="mergesort")
 
 
 @kernel(overloads=_OVERLOADS["_tie_components"], cache=True, nogil=True)
@@ -637,41 +267,6 @@ def _painted_together(together, a, b):
     return a == b or together[min(a, b), max(a, b)]
 
 
-@kernel(overloads=_OVERLOADS["_flip_conflicts"], cache=True, nogil=True)
-def _flip_conflicts(table, refit, site, together, cand_a, cand_class, order, n, cand_thr, marked, signed):
-    """Marks (in ``marked``) the rows of flip candidates of one tie class that interact and exclude each
-    other: after either flip the other no longer exceeds its own threshold (``cand_thr``), so the row order would
-    decide.
-    Only pairs inside a tie class are examined (consecutive in ``order``). Returns whether any row was
-    marked."""
-    marked[:] = False
-    found = False
-    column = refit[:, site]
-    start = 0
-    while start < n:
-        end = start + 1
-        while end < n and cand_class[order[end]] == cand_class[order[start]]:
-            end += 1
-        for p in range(start, end):
-            for q in range(p + 1, end):
-                i, j = order[p], order[q]
-                ri, rj = cand_a[i], cand_a[j]
-                if not _painted_together(together, ri, rj):
-                    continue
-                column[ri] = 1 - column[ri]
-                gj = _flip_gain(table, column, rj)
-                column[ri] = 1 - column[ri]
-                column[rj] = 1 - column[rj]
-                gi = _flip_gain(table, column, ri)
-                column[rj] = 1 - column[rj]
-                if not (_passes(gj, cand_thr[j], signed) and _passes(gi, cand_thr[i], signed)):
-                    marked[ri] = True
-                    marked[rj] = True
-                    found = True
-        start = end
-    return found
-
-
 @kernel(overloads=_OVERLOADS["_apply_two_row"], cache=True, nogil=True)
 def _apply_two_row(alleles, a, b, kind):
     """Applies a two-row move to ``alleles`` (swap: exchange; pair flip: both flipped)."""
@@ -680,73 +275,6 @@ def _apply_two_row(alleles, a, b, kind):
     else:
         alleles[a] = 1 - alleles[a]
         alleles[b] = 1 - alleles[b]
-
-
-@kernel(overloads=_OVERLOADS["_swap_pair_conflict"], cache=True, nogil=True)
-def _swap_pair_conflict(table, column, together, a1, b1, k1, a2, b2, k2, threshold_1, threshold_2, marked, signed):
-    """One pair of two-row candidates of a tie class (rows a1, b1 with kind k1 and a2, b2 with kind k2; kind 0
-    swap, 1 pair flip): when they share a row or a row painted together and either no longer passes after
-    the other is applied, marks their four rows. Returns whether rows were marked."""
-    if not (
-        _painted_together(together, a1, a2)
-        or _painted_together(together, a1, b2)
-        or _painted_together(together, b1, a2)
-        or _painted_together(together, b1, b2)
-    ):
-        return False
-    x1, y1, x2, y2 = column[a1], column[b1], column[a2], column[b2]
-    _apply_two_row(column, a1, b1, k1)
-    g2 = _two_row_gain(table, column, a2, b2, k2)
-    pass_2 = _passes(g2, threshold_2, signed)
-    column[a1], column[b1], column[a2], column[b2] = x1, y1, x2, y2
-    _apply_two_row(column, a2, b2, k2)
-    g1 = _two_row_gain(table, column, a1, b1, k1)
-    pass_1 = _passes(g1, threshold_1, signed)
-    column[a1], column[b1], column[a2], column[b2] = x1, y1, x2, y2
-    if pass_1 and pass_2:
-        return False
-    marked[a1] = True
-    marked[b1] = True
-    marked[a2] = True
-    marked[b2] = True
-    return True
-
-
-@kernel(overloads=_OVERLOADS["_swap_conflicts"], cache=True, nogil=True)
-def _swap_conflicts(
-    table, refit, site, together, cand_a, cand_b, cand_kind, cand_class, order, n, cand_thr, marked, signed
-):
-    """As _flip_conflicts for the two-row candidates (swaps and pair flips): two of one tie class that share a
-    row or a row painted together, each excluding the other (only pairs inside a tie class are examined)."""
-    marked[:] = False
-    found = False
-    column = refit[:, site]
-    start = 0
-    while start < n:
-        end = start + 1
-        while end < n and cand_class[order[end]] == cand_class[order[start]]:
-            end += 1
-        for p in range(start, end):
-            for q in range(p + 1, end):
-                i, j = order[p], order[q]
-                if _swap_pair_conflict(
-                    table,
-                    column,
-                    together,
-                    cand_a[i],
-                    cand_b[i],
-                    cand_kind[i],
-                    cand_a[j],
-                    cand_b[j],
-                    cand_kind[j],
-                    cand_thr[i],
-                    cand_thr[j],
-                    marked,
-                    signed,
-                ):
-                    found = True
-        start = end
-    return found
 
 
 @kernel(overloads=_OVERLOADS["_carriers"], cache=True, nogil=True)
@@ -833,13 +361,28 @@ def _pair_curvature(table, alleles, u, v):
     return table[lo, hi, 2 - total] - table[lo, hi, 1 + xu - xv] - table[lo, hi, 1 - xu + xv] + table[lo, hi, total]
 
 
+@kernel(overloads=_OVERLOADS["_pair_support_delta"], cache=True, inline="always", nogil=True)
+def _pair_support_delta(favour, favour_high, together, row, partner, old_partner_allele, up):
+    """Change in row's favouring-carrier support when partner flips away from old_partner_allele."""
+    if partner == row:
+        return 0.0
+    lo, hi = min(row, partner), max(row, partner)
+    if not together[lo, hi]:
+        return 0.0
+    new_allele = 1 - old_partner_allele
+    dir_off = 0 if up else 1
+    if row == lo:
+        return favour[lo, hi, 2 * new_allele + dir_off] - favour[lo, hi, 2 * old_partner_allele + dir_off]
+    return favour_high[lo, hi, 2 * new_allele + dir_off] - favour_high[lo, hi, 2 * old_partner_allele + dir_off]
+
+
 @kernel(overloads=_OVERLOADS["_flip_conflicts_fast"], cache=True, nogil=True)
 def _flip_conflicts_fast(
-    table, refit, site, together, cand_a, cand_gain, cand_class, order, n, cand_thr, marked, signed
+    table, refit, site, together, favour, favour_high, cand_a, cand_gain, cand_sup, cand_need, cand_class, order, n,
+    cand_thr, move_supporters, marked, signed, finite
 ):
-    """_flip_conflicts with O(1) pair tests: after row ri flips, rj's flip gain is cand_gain[j] + Delta_{ri rj}
-    (and symmetrically), so a pair costs O(1) instead of two O(K) gains: the same predicate in mathematically equivalent
-    arithmetic for finite tables."""
+    """Flip tie-class conflict detector: O(1) curvature step for finite tables, exact flip-gain evaluation
+    when non-finite table entries exist (A24-17 unified single kernel)."""
     marked[:] = False
     found = False
     column = refit[:, site]
@@ -854,11 +397,30 @@ def _flip_conflicts_fast(
                 ri, rj = cand_a[i], cand_a[j]
                 if not _painted_together(together, ri, rj):
                     continue
-                d = _pair_curvature(table, column, ri, rj)
-                gj = cand_gain[j] + d
-                gi = cand_gain[i] + d
-                fails = not (_passes(gj, cand_thr[j], signed) and _passes(gi, cand_thr[i], signed))
-                if fails:
+                if finite:
+                    d = _pair_curvature(table, column, ri, rj)
+                    gj = cand_gain[j] + d
+                    gi = cand_gain[i] + d
+                else:
+                    column[ri] = 1 - column[ri]
+                    gj = _flip_gain(table, column, rj)
+                    column[ri] = 1 - column[ri]
+                    column[rj] = 1 - column[rj]
+                    gi = _flip_gain(table, column, ri)
+                    column[rj] = 1 - column[rj]
+                ok = _passes(gj, cand_thr[j], signed) and _passes(gi, cand_thr[i], signed)
+                if ok and move_supporters > 0:
+                    xi = np.int64(column[ri])
+                    xj = np.int64(column[rj])
+                    if cand_need[j]:
+                        sj = cand_sup[j] + _pair_support_delta(favour, favour_high, together, rj, ri, xi, xj == 0)
+                        if _count(sj) < move_supporters:
+                            ok = False
+                    if ok and cand_need[i]:
+                        si = cand_sup[i] + _pair_support_delta(favour, favour_high, together, ri, rj, xj, xi == 0)
+                        if _count(si) < move_supporters:
+                            ok = False
+                if not ok:
                     marked[ri] = True
                     marked[rj] = True
                     found = True
@@ -868,45 +430,11 @@ def _flip_conflicts_fast(
 
 @kernel(overloads=_OVERLOADS["_swap_conflicts_fast"], cache=True, nogil=True)
 def _swap_conflicts_fast(
-    table, refit, site, together, cand_a, cand_b, cand_kind, cand_gain, cand_class, order, n, cand_thr, marked,
-    row_uses, signed
+    table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain, cand_sup_a, cand_sup_b,
+    cand_need_a, cand_need_b, cand_class, order, n, cand_thr, move_supporters, marked, row_uses, signed, finite
 ):
-    """The rows _swap_conflicts marks, in O(K) per examined candidate instead of O(K^2) for finite tables.
-
-    Inside one tie class: (i) two members sharing exactly one row always exclude each other (a move flips both its
-    rows, so after one the other's kind no longer matches its alleles and its gain is -inf): every member with a
-    row used by another member is marked, O(c); (ii) a member using no row of another member (at most K/2 per
-    class, pairwise row-disjoint) is tested against every other member with the O(1) form: after a move flipping
-    rows V the other's gain is its own plus W = sum of Delta_uv over its rows u and v in V (a symmetric quantity),
-    so the pair fails when either gain + W misses the minimum. Members whose rows are all marked need no test (a
-    pair's marks are the union of both members' rows, and each unmarked member runs its own tests). Tests within
-    ``row_uses``: zeroed int64[K] scratch, left zeroed.
-
-    Certified members: let T be the rows of the
-    members of tie classes with at least two members (the only rows a test can involve) and m(v) = min(0,
-    min_{u in T, u != v} Delta_vu). Every cross term of W(i, j) for two row-disjoint members of one class pairs a
-    row of i with a row of j, both in T, so W(i, j) >= max(L_i, L_j) with L_i = 2 (m(a_i) + m(b_i)). A member
-    whose gain + L passes is certified (safe); two certified members cannot fail against each other (each gain + W
-    >= gain + own L passes), so a certified member is tested only against the uncertified members of its class.
-    Exact (a mathematical bound; which classes are examined and the ambiguity rule are unchanged); members sharing a
-    row are still marked by (i). Restricting the minimum to T gives a bound at least as tight as minimising
-    over all called rows. m costs O(K |T|) <= O(K^2) per call.
-
-    Cost per round: O(K^2 + P) plus the explicit pair scans. A scan between two unshared members involves an
-    uncertified unshared member, so these total at most K Uu_r for Uu_r uncertified unshared members in round r
-    (u_c <= K/2 unshared members per class). Scans against members sharing a row are at most K/2 per such member;
-    the round releases its rows and released rows never return, so these total O(K^3) over the site. A sweep has at
-    most K/2 two-row rounds that apply a move and a site at most K/2 that release, so with S sweeps the two-row
-    conflict work is O((S + 1) K^3 + K sum_r Uu_r), the sum over every two-row round of the site, applying and
-    releasing alike (a chain of releasing rounds re-examines its uncertified members each round). With every member
-    certified (for example sustained matching classes, whose interactions are positive) the sum is
-    zero and the work is cubic. For fixed S, supercubic work requires the sum to exceed order K^2;
-    order K uncertified members per round
-    over order K rounds is still cubic. Many classes with strongly negative curvature can leave
-    order K^2 unshared members uncertified in each round. At worst O(K^3) per round and O(K^4) per sweep
-    (the documented exception). Algebraic decisions equal the direct rule except where a threshold or
-    tie comparison sits within rounding of an exact equality (the O(1) gains round differently from the direct
-    sums)."""
+    """Two-row tie-class conflict detector: O(1) curvature + certified-pair pruning for finite tables,
+    exact two-row gain evaluation when non-finite table entries exist (A24-17 unified single kernel)."""
     marked[:] = False
     found = False
     column = refit[:, site]
@@ -923,16 +451,24 @@ def _swap_conflicts_fast(
                 tied[cand_b[order[p]]] = True
         start = end
     lowest = np.zeros(k)
-    for v in range(k):
-        if not tied[v]:
-            continue
-        for u in range(k):
-            if u != v and tied[u] and _painted_together(together, u, v):
-                d = _pair_curvature(table, column, v, u)
-                if d < lowest[v]:
-                    lowest[v] = d
+    lowest_sup = np.zeros(k)
+    if finite:
+        for v in range(k):
+            if not tied[v]:
+                continue
+            up_v = column[v] == 0
+            for u in range(k):
+                if u != v and tied[u] and _painted_together(together, u, v):
+                    d = _pair_curvature(table, column, v, u)
+                    if d < lowest[v]:
+                        lowest[v] = d
+                    if move_supporters > 0:
+                        ds = _pair_support_delta(favour, favour_high, together, v, u, np.int64(column[u]), up_v)
+                        if ds < lowest_sup[v]:
+                            lowest_sup[v] = ds
     safe = np.zeros(n, dtype=np.bool_)
     unsafe = np.empty(n, dtype=np.int64)
+    sup_floor = float(move_supporters) - 0.5 + 1e-9
     start = 0
     while start < n:
         end = start + 1
@@ -951,9 +487,18 @@ def _swap_conflicts_fast(
             n_unsafe = 0
             for p in range(start, end):
                 i = order[p]
-                bound = cand_gain[i] + 2.0 * (lowest[cand_a[i]] + lowest[cand_b[i]])
-                safe[p] = _passes(bound, cand_thr[i], signed)
-                if not safe[p]:
+                a1, b1 = cand_a[i], cand_b[i]
+                is_safe = False
+                if finite:
+                    bound = cand_gain[i] + 2.0 * (lowest[a1] + lowest[b1])
+                    is_safe = _passes(bound, cand_thr[i], signed)
+                    if is_safe and move_supporters > 0:
+                        if cand_need_a[i] and cand_sup_a[i] + 2.0 * lowest_sup[a1] < sup_floor:
+                            is_safe = False
+                        elif cand_need_b[i] and cand_sup_b[i] + 2.0 * lowest_sup[b1] < sup_floor:
+                            is_safe = False
+                safe[p] = is_safe
+                if not is_safe:
                     unsafe[n_unsafe] = p
                     n_unsafe += 1
             for p in range(start, end):
@@ -975,16 +520,62 @@ def _swap_conflicts_fast(
                         or _painted_together(together, b1, b2)
                     ):
                         continue
-                    w = (
-                        _pair_curvature(table, column, a2, a1)
-                        + _pair_curvature(table, column, a2, b1)
-                        + _pair_curvature(table, column, b2, a1)
-                        + _pair_curvature(table, column, b2, b1)
-                    )
-                    g2 = cand_gain[j] + w
-                    g1 = cand_gain[i] + w
-                    fails = not (_passes(g2, cand_thr[j], signed) and _passes(g1, cand_thr[i], signed))
-                    if fails:
+                    if finite:
+                        w = (
+                            _pair_curvature(table, column, a2, a1)
+                            + _pair_curvature(table, column, a2, b1)
+                            + _pair_curvature(table, column, b2, a1)
+                            + _pair_curvature(table, column, b2, b1)
+                        )
+                        g2 = cand_gain[j] + w
+                        g1 = cand_gain[i] + w
+                    else:
+                        x1, y1, x2, y2 = column[a1], column[b1], column[a2], column[b2]
+                        _apply_two_row(column, a1, b1, cand_kind[i])
+                        g2 = _two_row_gain(table, column, a2, b2, cand_kind[j])
+                        column[a1], column[b1], column[a2], column[b2] = x1, y1, x2, y2
+                        _apply_two_row(column, a2, b2, cand_kind[j])
+                        g1 = _two_row_gain(table, column, a1, b1, cand_kind[i])
+                        column[a1], column[b1], column[a2], column[b2] = x1, y1, x2, y2
+                    ok = _passes(g2, cand_thr[j], signed) and _passes(g1, cand_thr[i], signed)
+                    if ok and move_supporters > 0:
+                        xa1 = np.int64(column[a1])
+                        xb1 = np.int64(column[b1])
+                        xa2 = np.int64(column[a2])
+                        xb2 = np.int64(column[b2])
+                        if cand_need_a[j]:
+                            sa2 = (
+                                cand_sup_a[j]
+                                + _pair_support_delta(favour, favour_high, together, a2, a1, xa1, xa2 == 0)
+                                + _pair_support_delta(favour, favour_high, together, a2, b1, xb1, xa2 == 0)
+                            )
+                            if _count(sa2) < move_supporters:
+                                ok = False
+                        if ok and cand_need_b[j]:
+                            sb2 = (
+                                cand_sup_b[j]
+                                + _pair_support_delta(favour, favour_high, together, b2, a1, xa1, xb2 == 0)
+                                + _pair_support_delta(favour, favour_high, together, b2, b1, xb1, xb2 == 0)
+                            )
+                            if _count(sb2) < move_supporters:
+                                ok = False
+                        if ok and cand_need_a[i]:
+                            sa1 = (
+                                cand_sup_a[i]
+                                + _pair_support_delta(favour, favour_high, together, a1, a2, xa2, xa1 == 0)
+                                + _pair_support_delta(favour, favour_high, together, a1, b2, xb2, xa1 == 0)
+                            )
+                            if _count(sa1) < move_supporters:
+                                ok = False
+                        if ok and cand_need_b[i]:
+                            sb1 = (
+                                cand_sup_b[i]
+                                + _pair_support_delta(favour, favour_high, together, b1, a2, xa2, xb1 == 0)
+                                + _pair_support_delta(favour, favour_high, together, b1, b2, xb2, xb1 == 0)
+                            )
+                            if _count(sb1) < move_supporters:
+                                ok = False
+                    if not ok:
                         marked[a1] = True
                         marked[b1] = True
                         marked[a2] = True
@@ -1176,6 +767,10 @@ def _refit_kernel(
         cand_gain = np.empty(founders * founders, dtype=np.float64)
         cand_thr = np.empty(founders * founders, dtype=np.float64)
         cand_post = np.empty(founders * founders, dtype=np.float64)
+        cand_sup_a = np.empty(founders * founders, dtype=np.float64)
+        cand_sup_b = np.empty(founders * founders, dtype=np.float64)
+        cand_need_a = np.empty(founders * founders, dtype=np.bool_)
+        cand_need_b = np.empty(founders * founders, dtype=np.bool_)
         threshold = np.empty(founders, dtype=np.float64)
         withhold = np.zeros(founders, dtype=np.bool_)
         cand_class = np.empty(founders * founders, dtype=np.int64)
@@ -1248,12 +843,13 @@ def _refit_kernel(
                 continue
             # With zero likelihoods at epsilon=0, the flip-gain identity can evaluate inf - inf
             # even when a swap has finite direct gain because its shared dosage is unchanged.
-            finite = True
+            nonfinite = np.int64(0)
             for a in range(founders):
                 for b in range(a, founders):
                     for g in range(3):
                         if not np.isfinite(table[a, b, g]):
-                            finite = False
+                            nonfinite += 1
+            finite = nonfinite == 0
             # Thresholds of the called cells, fixed at the painted state (ADVICE2 12.3).
             for row in range(founders):
                 threshold[row] = np.inf
@@ -1275,31 +871,29 @@ def _refit_kernel(
                             continue
                         delta = _flip_gain(table, refit[:, site], row)
                         departs = refit[row, site] == calls[row, site]
-                        required = threshold[row] if (departs or not signed) else -threshold[row]
-                        if _passes(delta, required, signed) and (
-                            (signed and not departs)
-                            or _count(_support(favour, favour_high, together, refit[:, site], row, -1,
-                                               refit[row, site] == 0))
-                            >= move_supporters
-                        ):
-                            cand_a[n] = row
-                            cand_gain[n] = delta
-                            cand_thr[n] = required
-                            cand_post[n] = delta - required
-                            cand_n[n] = _count(_carriers(pair_count, count_high, refit[:, site], row))
-                            n += 1
+                        need_sup = (not signed) or departs
+                        required = threshold[row] if need_sup else -threshold[row]
+                        if _passes(delta, required, signed):
+                            sup = (
+                                _support(favour, favour_high, together, refit[:, site], row, -1, refit[row, site] == 0)
+                                if (need_sup and move_supporters > 0)
+                                else 0.0
+                            )
+                            if (not need_sup) or _count(sup) >= move_supporters:
+                                cand_a[n] = row
+                                cand_gain[n] = delta
+                                cand_thr[n] = required
+                                cand_post[n] = delta - required
+                                cand_sup_a[n] = sup
+                                cand_need_a[n] = need_sup
+                                cand_n[n] = _count(_carriers(pair_count, count_high, refit[:, site], row))
+                                n += 1
                     if n == 0:
                         break
                     order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
-                    if (
-                        _flip_conflicts_fast(
-                            table, refit, site, together, cand_a, cand_gain, cand_class, order, n, cand_thr, touched,
-                            signed,
-                        )
-                        if finite
-                        else _flip_conflicts(
-                            table, refit, site, together, cand_a, cand_class, order, n, cand_thr, touched, signed
-                        )
+                    if _flip_conflicts_fast(
+                        table, refit, site, together, favour, favour_high, cand_a, cand_gain, cand_sup_a,
+                        cand_need_a, cand_class, order, n, cand_thr, move_supporters, touched, signed, finite,
                     ):
                         for row in range(founders):
                             if touched[row]:
@@ -1342,8 +936,10 @@ def _refit_kernel(
                                 delta = _two_row_gain(table, refit[:, site], a, b, 0 if xa != xb else 1)
                             depart_a = refit[a, site] == calls[a, site]
                             depart_b = refit[b, site] == calls[b, site]
-                            required = (threshold[a] if (depart_a or not signed) else -threshold[a]) + (
-                                threshold[b] if (depart_b or not signed) else -threshold[b]
+                            need_a = (not signed) or depart_a
+                            need_b = (not signed) or depart_b
+                            required = (threshold[a] if need_a else -threshold[a]) + (
+                                threshold[b] if need_b else -threshold[b]
                             )
                             if not _passes(delta, required, signed):
                                 continue
@@ -1360,8 +956,8 @@ def _refit_kernel(
                                                               xa == 0)
                                 support_b = shared + _support(favour, favour_high, together, refit[:, site], b, a,
                                                               xa == 0)
-                            if ((signed and not depart_a) or _count(support_a) >= move_supporters) and (
-                                (signed and not depart_b) or _count(support_b) >= move_supporters
+                            if ((not need_a) or _count(support_a) >= move_supporters) and (
+                                (not need_b) or _count(support_b) >= move_supporters
                             ):
                                 cand_thr[n] = required
                                 cand_post[n] = delta - required
@@ -1369,21 +965,20 @@ def _refit_kernel(
                                 cand_b[n] = b
                                 cand_kind[n] = 0 if xa != xb else 1
                                 cand_gain[n] = delta
+                                cand_sup_a[n] = support_a
+                                cand_sup_b[n] = support_b
+                                cand_need_a[n] = need_a
+                                cand_need_b[n] = need_b
                                 cand_n[n] = _count(row_carriers[a]) + _count(row_carriers[b])
                                 n += 1
                     if n == 0:
                         break
                     order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
-                    if not finite:
-                        conflict = _swap_conflicts(
-                            table, refit, site, together, cand_a, cand_b, cand_kind, cand_class, order, n,
-                            cand_thr, touched, signed,
-                        )
-                    else:
-                        conflict = _swap_conflicts_fast(
-                            table, refit, site, together, cand_a, cand_b, cand_kind, cand_gain, cand_class, order, n,
-                            cand_thr, touched, row_uses, signed,
-                        )
+                    conflict = _swap_conflicts_fast(
+                        table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain,
+                        cand_sup_a, cand_sup_b, cand_need_a, cand_need_b, cand_class, order, n, cand_thr,
+                        move_supporters, touched, row_uses, signed, finite,
+                    )
                     if conflict:
                         for row in range(founders):
                             if touched[row]:
@@ -1461,13 +1056,17 @@ def _refit_kernel(
                 # Posterior log odds of allele 1 with the cohort's allele frequency as the prior (ADVICE2 12.2).
                 rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
                 posterior = ll1 - ll0 + math.log(rho / (1.0 - rho))
-                if posterior >= thresholds[index] and _count(up) >= fill_supporters:
+                if posterior > REFIT_TIE_QUANTUM and posterior >= thresholds[index] and _count(up) >= fill_supporters:
                     cand_a[n] = row
                     cand_b[n] = 1
                     cand_gain[n] = ll1 - ll0
                     cand_n[n] = index
                     n += 1
-                elif -posterior >= thresholds[index] and _count(down) >= fill_supporters:
+                elif (
+                    -posterior > REFIT_TIE_QUANTUM
+                    and -posterior >= thresholds[index]
+                    and _count(down) >= fill_supporters
+                ):
                     cand_a[n] = row
                     cand_b[n] = 0
                     cand_gain[n] = ll0 - ll1
@@ -1498,21 +1097,24 @@ def _refit_kernel(
             # reads of carriers whose partner it is from the next row's gain). A called cell without a class prior
             # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call here; the caller
             # publishes a scored one (one carrier) unknown and keeps it in the inference panel (withhold_unidentified).
-            column = refit[:, site].copy()
+            final_alleles = refit[:, site].copy()
             for row in range(founders):
-                allele = column[row]
+                allele = final_alleles[row]
                 if allele < 0:
                     withhold[row] = False
                     continue
                 if calls[row, site] < 0:
-                    prior = 0.0
+                    # A24-10: use the cohort allele prior consistently with the fill step (0.0 when cohort_alt == 0.5).
+                    rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
+                    log_prior = math.log(rho / (1.0 - rho))
+                    prior = log_prior if allele == 1 else -log_prior
                 elif np.isfinite(threshold[row]):
                     prior = threshold[row] if allele == calls[row, site] else -threshold[row]
                 else:
                     withhold[row] = False
                     continue
                 # Undefined odds (both alleles at zero likelihood, reachable only with a zero-rate channel) withhold.
-                withhold[row] = not (prior - _flip_gain(table, column, row) >= release_log_odds)
+                withhold[row] = not (prior - _flip_gain(table, final_alleles, row) >= release_log_odds)
             for row in range(founders):
                 if withhold[row]:
                     refit[row, site] = -1

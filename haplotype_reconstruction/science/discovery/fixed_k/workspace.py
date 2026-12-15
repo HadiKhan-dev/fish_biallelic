@@ -31,7 +31,6 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 
-import numba
 import numpy as np
 from numba import prange
 
@@ -42,6 +41,7 @@ from ...shared.copying import switch_cost
 from ...shared.misfit import cohort_law
 from ...shared.parameters import PATH_DIVISOR
 from ..blocks import chunk_layout, edge_penalties, hmm_bin_layout
+from ..panel import lexicographic_row_order
 from ..parameters import FixedKModelParameters
 
 # Cache bounds by entry count (one block's search stays far below them).
@@ -50,9 +50,6 @@ TRANSITION_CACHE_ENTRIES = 16384
 # Initial pattern slots per chunk of the lazily filled tables (doubled on demand).
 _PATTERN_INITIAL_SLOTS = 32
 
-_F64_3C_RO = numba.types.Array(numba.float64, 3, "C", readonly=True)
-_BOOL_2C_RO = numba.types.Array(numba.boolean, 2, "C", readonly=True)
-_I64_1C_RO = numba.types.Array(numba.int64, 1, "C", readonly=True)
 _EMPTY_TABLE = np.zeros((1, 1), dtype=np.float64)
 
 
@@ -63,12 +60,7 @@ def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
     return view
 
 
-@kernel(
-    overloads=((_F64_3C_RO, _BOOL_2C_RO, _F64_3C_RO, _I64_1C_RO, _I64_1C_RO),),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3]:ro, b[2]:ro, f64[3]:ro, i64[1]:ro, i64[1]:ro", cache=True, parallel=True, nogil=True)
 def _prepare_sample_tables(likelihoods, observed, cohort, bin_starts, bin_stops):
     """Fused single-pass emission, cost and bin-base initialization (zero exp(log(GL)) round-trips)."""
     n, length, _ = likelihoods.shape
@@ -94,7 +86,17 @@ def _prepare_sample_tables(likelihoods, observed, cohort, bin_starts, bin_stops)
             accw = 0.0
             obs_cnt = 0
             for l in range(s0, s1):
-                if not observed[s, l]:
+                v0 = likelihoods[s, l, 0]
+                v1 = likelihoods[s, l, 1]
+                v2 = likelihoods[s, l, 2]
+                if (
+                    not observed[s, l]
+                    or not (math.isfinite(v0) and math.isfinite(v1) and math.isfinite(v2))
+                    or v0 < 0.0
+                    or v1 < 0.0
+                    or v2 < 0.0
+                    or (v0 + v1 + v2) <= 0.0
+                ):
                     log_probs[s, l, 0] = 0.0
                     log_probs[s, l, 1] = 0.0
                     log_probs[s, l, 2] = 0.0
@@ -114,9 +116,6 @@ def _prepare_sample_tables(likelihoods, observed, cohort, bin_starts, bin_stops)
                 half_q1 = 0.5 * q1
                 f_alt = q2 + half_q1
                 f_ref = q0 + half_q1
-                v0 = likelihoods[s, l, 0]
-                v1 = likelihoods[s, l, 1]
-                v2 = likelihoods[s, l, 2]
                 v0 = v0 if v0 > 1e-300 else 1e-300
                 v1 = v1 if v1 > 1e-300 else 1e-300
                 v2 = v2 if v2 > 1e-300 else 1e-300
@@ -182,12 +181,7 @@ def _prepare_sample_tables(likelihoods, observed, cohort, bin_starts, bin_stops)
     )
 
 
-@kernel(
-    overloads=((_F64_3C_RO, _F64_3C_RO),),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3]:ro, f64[3]:ro", cache=True, parallel=True, nogil=True)
 def _contraction_diffs_by_site(log_probs, unknown_cost_by_sample):
     """Site-major contraction inputs from already-computed log_probs and unknown_cost (zero transcendental ops)."""
     n, length, _ = log_probs.shape
@@ -206,24 +200,7 @@ def _contraction_diffs_by_site(log_probs, unknown_cost_by_sample):
     return diff1, w, kw_diff
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.uint8, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=False),
-            numba.types.Array(numba.int32, 1, "C", readonly=False),
-        ),
-        (
-            numba.types.Array(numba.uint8, 2, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=False),
-            numba.types.Array(numba.int32, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u8[2]:?, i64[1]:ro, i32[1], i32[1]", cache=True, nogil=True)
 def _assign_jagged_slots(patterns, slot_offsets, slot_of, n_used):
     """Assign flat 2D global slots into slot_of using chunk base offset slot_offsets[c], bounding scratch to remaining slots."""
     n_rows, n_chunks = patterns.shape
@@ -258,22 +235,7 @@ def _assign_jagged_slots(patterns, slot_offsets, slot_of, n_used):
     return new_c[:cnt], new_p[:cnt], new_s[:cnt], next_sl
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.uint8, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=False),
-        ),
-        (
-            numba.types.Array(numba.uint8, 2, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u8[2]:?, i64[1]:ro, i32[1]", cache=True, nogil=True)
 def _lookup_jagged_slots(patterns, slot_offsets, slot_of):
     n_rows, n_chunks = patterns.shape
     out = np.empty((n_rows, n_chunks), dtype=np.int32)
@@ -284,25 +246,13 @@ def _lookup_jagged_slots(patterns, slot_offsets, slot_of):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.float64, 2, "C", readonly=in_ro),
-            numba.types.Array(numba.float64, 2, "C", readonly=in_ro),
-            numba.types.Array(numba.float64, 2, "C", readonly=in_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=c_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=c_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-            numba.types.Array(numba.float64, 2, "C", readonly=False),
-        )
-        for in_ro in (False, True)
-        for c_ro in (False, True)
+    overloads=(
+        "f64[2]*3, i64[1]*5, f64[2]*3",
+        "f64[2]*3, i64[1]:ro, i64[1]:ro, i64[1]*3, f64[2]*3",
+        "f64[2]:ro*3, i64[1]*5, f64[2]*3",
+        "f64[2]:ro*3, i64[1]:ro, i64[1]:ro, i64[1]*3, f64[2]*3",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _fill_chunk_rows(
     diff1, w, kw_diff, chunk_starts, chunk_stops, new_c, new_p, new_s, d_tab, w_tab, k_tab
@@ -331,14 +281,7 @@ def _fill_chunk_rows(
                     k_row[s] = k_row[s] + kw_diff[l, s]
 
 
-@kernel(
-    overloads=(
-        (numba.types.Array(numba.int64, 2, "C", readonly=False),),
-        (numba.types.Array(numba.int64, 2, "C", readonly=True),),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2]:?", cache=True, nogil=True)
 def _pack_state(matrix):
     """The little-endian packed key, directly from the ordered panel."""
     k, length = matrix.shape
@@ -351,17 +294,7 @@ def _pack_state(matrix):
     return packed
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.uint8, 1, "C", readonly=True),
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u8[1]:ro, i64, i64", cache=True, nogil=True)
 def _unpack_state(packed, k, length):
     """Decode directly to int64, without an intermediate unpacked uint8 panel."""
     matrix = np.empty((k, length), dtype=np.int64)
@@ -520,9 +453,9 @@ def search_bytes(
         max_total_slots = 1 + full_chunks * ((1 << chunk_width) - 1) + ((1 << rem) - 1)
         max_slot_of = full_chunks * (1 << chunk_width) + ((1 << rem) if rem else 0)
         patterns = 3 * 8 * max_total_slots * n + 4 * max_slot_of + 8 * (length + 1) + 4
-    # Persistent per-site + worst-case per-bin tables (cohort, log_probs, cost_ww, genotype/unknown
-    # costs in both layouts, diff1/w/kw_diff, c0b/kw_cb/ww_b/obs_bin_counts, and views).
-    tables = 205 * n * length
+    # Persistent per-site + worst-case per-bin tables (cohort, log_probs, cost_ww, sample-major
+    # genotype/unknown costs, diff1/w/kw_diff, c0b/kw_cb/ww_b/obs_bin_counts, and views).
+    tables = 165 * n * length
     packed = -(-k * length // 8) + 120
     # RLE assignment record: O(N) segments independent of n_bins (~2 segments/sample planned).
     rle_per_record = 80 * n + 400
@@ -534,8 +467,8 @@ def search_bytes(
     membership = TRANSITION_CACHE_ENTRIES * (8 * (n + 1) + 2 * 4 * n)
     n_states = k * (k + 1) // 2 + k + 1
     dp_slabs = max(4, int(threads))
-    # Per-thread DP scratch (em/alpha/beta across up to length bins) + parallel RLE output + thread-scaled frontier cap.
-    dp_scratch = 3 * 8 * n_states * length * dp_slabs + 17 * n * length + n * n_states
+    # Per-thread DP scratch (em/alpha/beta across up to length bins) + dynamic RLE output + thread-scaled frontier cap.
+    dp_scratch = 3 * 8 * n_states * length * dp_slabs + 34 * n + n * n_states
     frontier_cap = max(32 << 20, (4 << 20) * max(1, int(threads)))
     transient = max(64 << 20, dp_scratch + frontier_cap)
     return tables + patterns + caches + membership + transient
@@ -626,6 +559,18 @@ class FixedKWorkspace:
         """
         self.reverse = bool(reverse)
         self._threads = threads if callable(threads) else int(threads)
+        raw_gl = np.asarray(likelihoods, dtype=np.float64, order="C")
+        raw_obs = np.asarray(observed, dtype=np.bool_, order="C")
+        valid_gl = np.isfinite(raw_gl).all(axis=2) & (raw_gl.min(axis=2) >= 0.0) & (raw_gl.sum(axis=2) > 0.0)
+        if (raw_obs & ~valid_gl).any():
+            obs_clean = np.ascontiguousarray(raw_obs & valid_gl, dtype=np.bool_)
+            gl_clean = raw_gl.copy()
+            gl_clean[~obs_clean] = 1.0 / 3.0
+            likelihoods = gl_clean
+            observed = obs_clean
+        else:
+            likelihoods = raw_gl
+            observed = raw_obs
         self.cohort = cohort_law(cohort, likelihoods.shape[:2])
         self.unknown_copy_mass = float(unknown_copy_mass)
         if not 0.0 < self.unknown_copy_mass < 1.0:
@@ -643,8 +588,8 @@ class FixedKWorkspace:
         self.pattern_chunk_sites = min(8, max(1, int(model.pattern_chunk_sites)))
         self.snps_per_bin = self.pattern_chunk_sites
 
-        self.likelihoods = np.asarray(likelihoods, dtype=np.float64, order="C").view()
-        self.observed = np.asarray(observed, dtype=np.bool_, order="C").view()
+        self.likelihoods = likelihoods.view()
+        self.observed = observed.view()
         self.uninformative = np.ascontiguousarray(~self.observed.any(axis=1))
         n, length, _ = likelihoods.shape
 
@@ -702,7 +647,6 @@ class FixedKWorkspace:
             _ro_view(self.bin_stops, np.int64),
         )
         self.h_term_bound = 2.0 * float(np.max(sample_max_abs, initial=0.0))
-        self._costs_by_site = None
 
         diff1, w_arr, kw_diff = _contraction_diffs_by_site(
             _ro_view(self.log_probs, np.float64),
@@ -759,25 +703,6 @@ class FixedKWorkspace:
     @property
     def sites(self) -> int:
         return int(self.observed.shape[1])
-
-    def _site_costs(self):
-        if self._costs_by_site is None:
-            costs = tuple(
-                np.ascontiguousarray(value.transpose(2, 0, 1))
-                for value in (self.genotype_cost_by_sample, self.unknown_cost_by_sample)
-            )
-            for value in costs:
-                value.flags.writeable = False
-            self._costs_by_site = costs
-        return self._costs_by_site
-
-    @property
-    def genotype_cost_by_site(self):
-        return self._site_costs()[0]
-
-    @property
-    def unknown_cost_by_site(self):
-        return self._site_costs()[1]
 
     @staticmethod
     def state_key(haplotypes) -> tuple:
@@ -853,6 +778,24 @@ class FixedKWorkspace:
     def fit_encountered_usage_tie(self, key):
         return bool(self.fits[key][2])
 
+    def _canonical_packed(self, haplotypes, packed=None) -> tuple:
+        rows = np.ascontiguousarray(haplotypes, dtype=np.int64)
+        if rows.shape[0] <= 1:
+            return self.state_key(rows) if packed is None else packed
+        order = lexicographic_row_order(rows)
+        if np.array_equal(order, np.arange(rows.shape[0])):
+            return self.state_key(rows) if packed is None else packed
+        return self.state_key(rows[order])
+
+    def certify_fixed_point(self, haplotypes, *, schedule_reverse: bool, packed=None) -> None:
+        """Record a schedule-specific fixed-point certificate for both the ordered and canonical panel keys."""
+        if packed is None:
+            packed = self.state_key(haplotypes)
+        canon_packed = self._canonical_packed(haplotypes, packed)
+        rev_flag = bool(schedule_reverse)
+        self.fixed_point_keys.add((rev_flag, packed))
+        self.fixed_point_keys.add((rev_flag, canon_packed))
+
     def remember_fit(self, key, result, *, fixed_point, schedule_reverse=False, usage_tie=False, packed=None):
         if packed is None:
             packed = self.state_key(result[0])
@@ -861,10 +804,13 @@ class FixedKWorkspace:
         while len(self.fits) > FIT_CACHE_ENTRIES:
             self.fits.popitem(last=False)
         if fixed_point:
+            canon_packed = self._canonical_packed(result[0], packed)
             self.fixed_point_keys.add((bool(schedule_reverse), packed))
+            self.fixed_point_keys.add((bool(schedule_reverse), canon_packed))
             transition = self.cached_transition(packed, schedule_reverse)
             if transition is not None and not transition[3]:
                 self.fixed_point_keys.add((not bool(schedule_reverse), packed))
+                self.fixed_point_keys.add((not bool(schedule_reverse), canon_packed))
 
     @staticmethod
     def fixed_point_key(haplotypes) -> tuple:

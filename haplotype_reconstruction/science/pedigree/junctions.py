@@ -26,17 +26,28 @@ def _local_classes(named_alleles, bin_start, bin_stop):
     mapping = np.empty((n_bins, n_classes), dtype=np.int16)
     for block in prange(n_bins):
         n_local = 0
+        start = bin_start[block]
+        stop = bin_stop[block]
+        called = np.zeros(n_classes, dtype=np.bool_)
+        for state in range(n_classes):
+            for site in range(start, stop):
+                if named_alleles[state, site] >= 0:
+                    called[state] = True
+                    break
         for state in range(n_classes):
             local = -1
-            for previous in range(state):
-                equivalent = True
-                for site in range(bin_start[block], bin_stop[block]):
-                    if named_alleles[state, site] != named_alleles[previous, site]:
-                        equivalent = False
+            if called[state]:
+                for previous in range(state):
+                    if not called[previous]:
+                        continue
+                    equivalent = True
+                    for site in range(start, stop):
+                        if named_alleles[state, site] != named_alleles[previous, site]:
+                            equivalent = False
+                            break
+                    if equivalent:
+                        local = int(mapping[block, previous])
                         break
-                if equivalent:
-                    local = int(mapping[block, previous])
-                    break
             if local < 0:
                 local = n_local
                 n_local += 1
@@ -48,7 +59,7 @@ def local_classes(named_alleles: np.ndarray, bin_start: np.ndarray, bin_stop: np
     """int16 [B, C]: each trajectory class's bin-local class (first occurrence among the classes with the same
     selected-marker alleles in the bin), with ``named_alleles`` int8 [C, M] and bins as marker index ranges."""
     return _local_classes(
-        np.require(named_alleles, np.int8, ("C", "W")),
+        np.ascontiguousarray(named_alleles, dtype=np.int8),
         np.require(bin_start, np.int64, ("C", "W")),
         np.require(bin_stop, np.int64, ("C", "W")),
     )

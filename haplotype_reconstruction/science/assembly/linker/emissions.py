@@ -18,24 +18,13 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.science.shared.emissions import pair_code, predictive_likelihood
 
 
-
-@kernel(
-    overloads=(
-        (
-            types.Array(types.int8, 2, "C", readonly=False),
-            types.Array(types.int32, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="i8[2], i32[2]", cache=True, parallel=True, nogil=True)
 def pair_codes(alleles: np.ndarray, source_rows: np.ndarray) -> np.ndarray:
     """uint8[L, K * K] code of every ordered founder pair (a, b) at column a * K + b of each site.
 
@@ -53,17 +42,7 @@ def pair_codes(alleles: np.ndarray, source_rows: np.ndarray) -> np.ndarray:
     return result
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float32, 3, "C", readonly=False),
-            types.int64,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f32[3], i64", cache=True, parallel=True, nogil=True)
 def log_emissions(likelihoods: np.ndarray, codes: np.ndarray) -> np.ndarray:
     """float32[S, L, codes] log emission of every sample, site and pair class (the linker's observation model).
 

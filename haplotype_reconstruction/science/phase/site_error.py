@@ -2,19 +2,44 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.special import expit, logsumexp
 
+from ...core.kernels import kernel, overload_table
+from ...core.numerics import log_add
 from ..shared.cohort import dosage_frequencies, gather_laws
-from ..shared.observation import count_log_likelihoods, hom_log_likelihood, misread_matrix
+from ..shared.observation import count_log_likelihoods, hom_log_likelihood
 from .inputs import _state_alleles
 from .parameters import SITE_ERROR_BATCH, SITE_ERROR_BISECTIONS, SITE_ERROR_PREVALENCE_BOUNDARY
+
+_OVERLOADS = overload_table(
+    {
+        "_lse3": "f64*3",
+        "_apply_miss_logs": "f64*5",
+        "_score_kernel": "i64[2]*2, f64[1]*2, f64, f64[3], f64[2], f64[3]:?, b[1], f64[1], f64, f64[1], f64",
+        "_solve_mode_and_prep": "f64[1]:?, i64",
+        "_eval_ell_diff_single": "f64[1]:?, f64[1], f64*4",
+        "_eval_ell_diff_batch": "f64[1]:?, f64[1], f64*2, f64[1]*2",
+    }
+)
+
+_GL_X24, _GL_W24 = (np.ascontiguousarray(arr, dtype=np.float64) for arr in np.polynomial.legendre.leggauss(24))
 
 
 @dataclass(frozen=True)
 class SiteErrorFit:
+    """Contig spike-and-slab wrong-read excess fit gated by the 1D Jeffreys marginal log Bayes factor.
+
+    direction: int8 [L], selected homozygote dosage (0 or 2), or -1 when unselected.
+    rate: float64 [L], conditional posterior mean excess rate for selected sites, else 0.
+    probability: float64 [L], winning direction posterior probability when prevalence > 0, else 0.
+    prevalence: float, MLE slab prevalence in [0, 1] when ``gain > 0`` (and ``L > 0``), else 0.
+    gain: float, exact parameter-free 1D Jeffreys marginal log Bayes factor (nats; 0 when ``L == 0``).
+    """
+
     direction: np.ndarray
     rate: np.ndarray
     probability: np.ndarray
@@ -23,21 +48,18 @@ class SiteErrorFit:
 
 
 def _project(painting, positions):
-    """(weights float64 [N, L, 3], redraw float64 [N, L]): each cell's painted dosage masses (dosage 0, 1, 2) and the
-    redraw weight of a painted genotype (4.36).
+    """(weights float64 [N, L, 3], redraw float): each cell's painted dosage masses (dosage 0, 1, 2) and the
+    uniform redraw weight ``painting.robustness_epsilon`` of a painted genotype (4.36).
 
     The painting's label posterior, not its release: at the site's bin each stored top faithful pair {x, y}
     (pair_states / pair_masses) whose two states have known alleles on the original panel (the common allele of each
     state's rows; BACKGROUND unknown) is painted dosage a(x) + a(y), and ``weights`` sums the masses painted 0, 1 and
     2. The rest of the bin's posterior, 1 - weights.sum(-1) (pairs with an unknown allele, and the remainder 1 - the
     stored top masses: other pairs and every panel-error state), has an unknown painted dosage (_score). A painted
-    genotype departs to the cohort law with the painting's outlier rate (redraw = eps). Products without pair masses
-    read the released labels as a point mass, with redraw 1 - (1 - eps)(1 - u) and u the released pair's label error
-    where recorded (else 0).
+    genotype departs to the cohort law with the painting's outlier rate (redraw = eps).
     """
     shape = (len(painting.sample_ids), len(positions))
     weights = np.zeros((*shape, 3))
-    pair_error = np.zeros(shape)
     for component in painting.components:
         if not component.bins.n_bins:
             continue
@@ -52,17 +74,6 @@ def _project(painting, positions):
         bins = np.searchsorted(component.bins.edges, positions[sites], side="right") - 1
         inside = (bins >= 0) & (bins < component.bins.n_bins)
         bins, sites, columns = bins[inside], sites[inside], columns[inside] + left
-        if component.pair_masses is None:
-            labels = component.labels[:, :, bins]
-            alleles = panel.released[np.maximum(labels, 0), columns]
-            valid = ((labels >= 0) & (alleles >= 0)).all(axis=1)
-            dosage = np.where(valid, alleles.sum(axis=1), -1)
-            for value in range(3):
-                weights[:, sites, value] = dosage == value
-            if component.label_error is not None:
-                error = component.label_error[:, bins, 0].astype(np.float64)
-                pair_error[:, sites] = np.where(np.isfinite(error), error, 0)
-            continue
         state_alleles = _state_alleles(component.states, panel.released[:, columns], component.states.n_states)
         pairs = np.asarray(component.pair_states[:, bins], dtype=np.int64)
         masses = np.where(np.asarray(component.eligible, dtype=bool)[:, None, None],
@@ -72,7 +83,292 @@ def _project(painting, positions):
         dosage = np.where((first >= 0) & (second >= 0), first + second, -1)
         for value in range(3):
             weights[:, sites, value] = np.where(dosage == value, masses, 0.0).sum(axis=2)
-    return weights, 1 - (1 - painting.robustness_epsilon) * (1 - pair_error)
+    return weights, float(painting.robustness_epsilon)
+
+
+@kernel(overloads=_OVERLOADS["_lse3"], cache=True, inline="always", nogil=True)
+def _lse3(a, b, c):
+    return log_add(log_add(a, b), c)
+
+
+@kernel(overloads=_OVERLOADS["_apply_miss_logs"], cache=True, inline="always", nogil=True)
+def _apply_miss_logs(r0, r1, r2, m, hf):
+    """Apply the signed allele-loss channel (miss_unordered) to one cell's log likelihoods."""
+    if m == 0.0:
+        return r0, r1, r2
+    rate = m if m > 0.0 else -m
+    log_r = math.log(rate) if rate > 0.0 else -np.inf
+    log_1mr = math.log1p(-rate) if rate < 1.0 else -np.inf
+    lost = rate * hf
+    log_l = math.log(lost) if lost > 0.0 else -np.inf
+    log_1ml = math.log1p(-lost) if lost < 1.0 else -np.inf
+    if m > 0.0:
+        o1 = log_add(log_1mr + r1, log_r + r0)
+        o2 = log_add(log_1ml + r2, log_l + r0) if hf != 0.0 else r2
+        return r0, o1, o2
+    o1 = log_add(log_1mr + r1, log_r + r2)
+    o0 = log_add(log_1ml + r0, log_l + r2) if hf != 0.0 else r0
+    return o0, o1, r2
+
+
+@kernel(overloads=_OVERLOADS["_score_kernel"], cache=True, nogil=True)
+def _score_kernel(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible, rates, allele_misread, miss, hf):
+    """Fused zero-allocation site_error._score kernel (clean + allele-loss, binomial + beta-binomial, GIL-free)."""
+    N, L = ref.shape
+    R = rates.shape[0]
+    out = np.zeros((L, 2, R), dtype=np.float64)
+
+    d = allele_misread
+    m_same = (1.0 - d) * (1.0 - d)
+    m_one = d * (1.0 - d)
+    m_both = d * d
+    clean = np.empty((3, 3), dtype=np.float64)
+    clean[0, 0], clean[0, 1], clean[0, 2] = m_same, 2.0 * m_one, m_both
+    clean[1, 0], clean[1, 1], clean[1, 2] = m_one, m_same + m_both, m_one
+    clean[2, 0], clean[2, 1], clean[2, 2] = m_both, 2.0 * m_one, m_same
+
+    use_bb = inverse != 0.0
+    conc = 1.0 / inverse if use_bb else 0.0
+    lg_c = math.lgamma(conc) if use_bb else 0.0
+    log_err = np.empty(N, dtype=np.float64)
+    log_1merr = np.empty(N, dtype=np.float64)
+    log_bal = np.empty(N, dtype=np.float64)
+    log_1mbal = np.empty(N, dtype=np.float64)
+    p_b = np.empty(N, dtype=np.float64)
+    q_b = np.empty(N, dtype=np.float64)
+    lg_pb = np.empty(N, dtype=np.float64)
+    lg_qb = np.empty(N, dtype=np.float64)
+    log_ex = np.empty((N, R), dtype=np.float64)
+    log_1mex = np.empty((N, R), dtype=np.float64)
+    for n in range(N):
+        en = error[n]
+        bn = balance[n]
+        log_err[n] = math.log(en) if en > 0.0 else -np.inf
+        log_1merr[n] = math.log1p(-en) if en < 1.0 else -np.inf
+        log_bal[n] = math.log(bn) if bn > 0.0 else -np.inf
+        log_1mbal[n] = math.log1p(-bn) if bn < 1.0 else -np.inf
+        if use_bb:
+            pb = bn * conc
+            qb = (1.0 - bn) * conc
+            p_b[n] = pb
+            q_b[n] = qb
+            lg_pb[n] = math.lgamma(pb)
+            lg_qb[n] = math.lgamma(qb)
+        span = 1.0 - 2.0 * en
+        for step in range(R):
+            ex = en + span * rates[step]
+            log_ex[n, step] = math.log(ex) if ex > 0.0 else -np.inf
+            log_1mex[n, step] = math.log1p(-ex) if ex < 1.0 else -np.inf
+
+    rd_scalar = redraw.shape[0] == 1 and redraw.shape[1] == 1
+    rd0 = redraw[0, 0] if rd_scalar else 0.0
+    for n in range(N):
+        if not eligible[n]:
+            continue
+        le_n = log_err[n]
+        l1e_n = log_1merr[n]
+        lb_n = log_bal[n]
+        l1b_n = log_1mbal[n]
+        pb_n = p_b[n]
+        qb_n = q_b[n]
+        lgp_n = lg_pb[n]
+        lgq_n = lg_qb[n]
+        for j in range(L):
+            r_cnt = ref[n, j]
+            a_cnt = alt[n, j]
+            if r_cnt <= 0 and a_cnt <= 0:
+                continue
+            w0 = weights[n, j, 0]
+            w1 = weights[n, j, 1]
+            w2 = weights[n, j, 2]
+            if w0 + w2 <= 0.0:
+                continue
+
+            r0 = (a_cnt * le_n if a_cnt > 0 else 0.0) + (r_cnt * l1e_n if r_cnt > 0 else 0.0)
+            r2 = (r_cnt * le_n if r_cnt > 0 else 0.0) + (a_cnt * l1e_n if a_cnt > 0 else 0.0)
+            if use_bb:
+                r1 = (
+                    (math.lgamma(a_cnt + pb_n) - lgp_n)
+                    + (math.lgamma(r_cnt + qb_n) - lgq_n)
+                    - (math.lgamma(a_cnt + r_cnt + conc) - lg_c)
+                )
+            else:
+                r1 = (a_cnt * lb_n if a_cnt > 0 else 0.0) + (r_cnt * l1b_n if r_cnt > 0 else 0.0)
+
+            rd = rd0 if rd_scalar else redraw[n, j]
+            keep = 1.0 - rd
+            c0 = cohort[n, j, 0]
+            c1 = cohort[n, j, 1]
+            c2 = cohort[n, j, 2]
+            mj = miss[j]
+
+            if mj == 0.0:
+                if w0 == 1.0 or w2 == 1.0:
+                    d_idx = 0 if w0 == 1.0 else 2
+                    p0 = rd * c0 + keep * clean[d_idx, 0]
+                    p1 = rd * c1 + keep * clean[d_idx, 1]
+                    p2 = rd * c2 + keep * clean[d_idx, 2]
+                    lp0 = math.log(p0) if p0 > 0.0 else -np.inf
+                    lp1 = math.log(p1) if p1 > 0.0 else -np.inf
+                    lp2 = math.log(p2) if p2 > 0.0 else -np.inf
+                    j0 = r0 + lp0
+                    j1 = r1 + lp1
+                    j2 = r2 + lp2
+                    base = _lse3(j0, j1, j2)
+                    oth0 = log_add(j1, j2)
+                    oth1 = log_add(j1, j0)
+                    for step in range(R):
+                        le = log_ex[n, step]
+                        l1e = log_1mex[n, step]
+                        adj0 = (a_cnt * le if a_cnt > 0 else 0.0) + (r_cnt * l1e if r_cnt > 0 else 0.0)
+                        adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
+                        out[j, 0, step] += log_add(oth0, lp0 + adj0) - base
+                        out[j, 1, step] += log_add(oth1, lp2 + adj1) - base
+                else:
+                    wu = 1.0 - (w0 + w1 + w2)
+                    if wu < 0.0:
+                        wu = 0.0
+                    rest = -np.inf
+                    if w1 > 0.0:
+                        q0 = rd * c0 + keep * clean[1, 0]
+                        q1 = rd * c1 + keep * clean[1, 1]
+                        q2 = rd * c2 + keep * clean[1, 2]
+                        n1 = _lse3(
+                            r0 + (math.log(q0) if q0 > 0.0 else -np.inf),
+                            r1 + (math.log(q1) if q1 > 0.0 else -np.inf),
+                            r2 + (math.log(q2) if q2 > 0.0 else -np.inf),
+                        )
+                        rest = log_add(rest, math.log(w1) + n1)
+                    if wu > 0.0:
+                        nu = _lse3(
+                            r0 + (math.log(c0) if c0 > 0.0 else -np.inf),
+                            r1 + (math.log(c1) if c1 > 0.0 else -np.inf),
+                            r2 + (math.log(c2) if c2 > 0.0 else -np.inf),
+                        )
+                        rest = log_add(rest, math.log(wu) + nu)
+                    lw0 = math.log(w0) if w0 > 0.0 else -np.inf
+                    lw2 = math.log(w2) if w2 > 0.0 else -np.inf
+                    n0 = -np.inf
+                    lp0_0 = lp2_0 = oth0_0 = oth1_0 = -np.inf
+                    if w0 > 0.0:
+                        p0 = rd * c0 + keep * clean[0, 0]
+                        p1 = rd * c1 + keep * clean[0, 1]
+                        p2 = rd * c2 + keep * clean[0, 2]
+                        lp0_0 = math.log(p0) if p0 > 0.0 else -np.inf
+                        lp1_0 = math.log(p1) if p1 > 0.0 else -np.inf
+                        lp2_0 = math.log(p2) if p2 > 0.0 else -np.inf
+                        j0 = r0 + lp0_0
+                        j1 = r1 + lp1_0
+                        j2 = r2 + lp2_0
+                        n0 = _lse3(j0, j1, j2)
+                        oth0_0 = log_add(j1, j2)
+                        oth1_0 = log_add(j1, j0)
+                    n2 = -np.inf
+                    lp0_2 = lp2_2 = oth0_2 = oth1_2 = -np.inf
+                    if w2 > 0.0:
+                        p0 = rd * c0 + keep * clean[2, 0]
+                        p1 = rd * c1 + keep * clean[2, 1]
+                        p2 = rd * c2 + keep * clean[2, 2]
+                        lp0_2 = math.log(p0) if p0 > 0.0 else -np.inf
+                        lp1_2 = math.log(p1) if p1 > 0.0 else -np.inf
+                        lp2_2 = math.log(p2) if p2 > 0.0 else -np.inf
+                        j0 = r0 + lp0_2
+                        j1 = r1 + lp1_2
+                        j2 = r2 + lp2_2
+                        n2 = _lse3(j0, j1, j2)
+                        oth0_2 = log_add(j1, j2)
+                        oth1_2 = log_add(j1, j0)
+                    null_v = _lse3(lw0 + n0 if w0 > 0.0 else -np.inf, lw2 + n2 if w2 > 0.0 else -np.inf, rest)
+                    for step in range(R):
+                        le = log_ex[n, step]
+                        l1e = log_1mex[n, step]
+                        adj0 = (a_cnt * le if a_cnt > 0 else 0.0) + (r_cnt * l1e if r_cnt > 0 else 0.0)
+                        adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
+                        a0_0 = lw0 + log_add(oth0_0, lp0_0 + adj0) if w0 > 0.0 else -np.inf
+                        a0_2 = lw2 + log_add(oth0_2, lp0_2 + adj0) if w2 > 0.0 else -np.inf
+                        out[j, 0, step] += _lse3(a0_0, a0_2, rest) - null_v
+                        a1_0 = lw0 + log_add(oth1_0, lp2_0 + adj1) if w0 > 0.0 else -np.inf
+                        a1_2 = lw2 + log_add(oth1_2, lp2_2 + adj1) if w2 > 0.0 else -np.inf
+                        out[j, 1, step] += _lse3(a1_0, a1_2, rest) - null_v
+            else:
+                cr0, cr1, cr2 = _apply_miss_logs(r0, r1, r2, mj, hf)
+                if w0 == 1.0 or w2 == 1.0:
+                    d_idx = 0 if w0 == 1.0 else 2
+                    p0 = rd * c0 + keep * clean[d_idx, 0]
+                    p1 = rd * c1 + keep * clean[d_idx, 1]
+                    p2 = rd * c2 + keep * clean[d_idx, 2]
+                    lp0 = math.log(p0) if p0 > 0.0 else -np.inf
+                    lp1 = math.log(p1) if p1 > 0.0 else -np.inf
+                    lp2 = math.log(p2) if p2 > 0.0 else -np.inf
+                    base = _lse3(cr0 + lp0, cr1 + lp1, cr2 + lp2)
+                    for step in range(R):
+                        le = log_ex[n, step]
+                        l1e = log_1mex[n, step]
+                        adj0 = (a_cnt * le if a_cnt > 0 else 0.0) + (r_cnt * l1e if r_cnt > 0 else 0.0)
+                        adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
+                        a0, a1, a2 = _apply_miss_logs(adj0, r1, r2, mj, hf)
+                        out[j, 0, step] += _lse3(a0 + lp0, a1 + lp1, a2 + lp2) - base
+                        b0, b1, b2 = _apply_miss_logs(r0, r1, adj1, mj, hf)
+                        out[j, 1, step] += _lse3(b0 + lp0, b1 + lp1, b2 + lp2) - base
+                else:
+                    wu = 1.0 - (w0 + w1 + w2)
+                    if wu < 0.0:
+                        wu = 0.0
+                    rest = -np.inf
+                    if w1 > 0.0:
+                        q0 = rd * c0 + keep * clean[1, 0]
+                        q1 = rd * c1 + keep * clean[1, 1]
+                        q2 = rd * c2 + keep * clean[1, 2]
+                        n1 = _lse3(
+                            cr0 + (math.log(q0) if q0 > 0.0 else -np.inf),
+                            cr1 + (math.log(q1) if q1 > 0.0 else -np.inf),
+                            cr2 + (math.log(q2) if q2 > 0.0 else -np.inf),
+                        )
+                        rest = log_add(rest, math.log(w1) + n1)
+                    if wu > 0.0:
+                        nu = _lse3(
+                            cr0 + (math.log(c0) if c0 > 0.0 else -np.inf),
+                            cr1 + (math.log(c1) if c1 > 0.0 else -np.inf),
+                            cr2 + (math.log(c2) if c2 > 0.0 else -np.inf),
+                        )
+                        rest = log_add(rest, math.log(wu) + nu)
+                    lw0 = math.log(w0) if w0 > 0.0 else -np.inf
+                    lw2 = math.log(w2) if w2 > 0.0 else -np.inf
+                    n0 = -np.inf
+                    lp0_0 = lp1_0 = lp2_0 = -np.inf
+                    if w0 > 0.0:
+                        p0 = rd * c0 + keep * clean[0, 0]
+                        p1 = rd * c1 + keep * clean[0, 1]
+                        p2 = rd * c2 + keep * clean[0, 2]
+                        lp0_0 = math.log(p0) if p0 > 0.0 else -np.inf
+                        lp1_0 = math.log(p1) if p1 > 0.0 else -np.inf
+                        lp2_0 = math.log(p2) if p2 > 0.0 else -np.inf
+                        n0 = _lse3(cr0 + lp0_0, cr1 + lp1_0, cr2 + lp2_0)
+                    n2 = -np.inf
+                    lp0_2 = lp1_2 = lp2_2 = -np.inf
+                    if w2 > 0.0:
+                        p0 = rd * c0 + keep * clean[2, 0]
+                        p1 = rd * c1 + keep * clean[2, 1]
+                        p2 = rd * c2 + keep * clean[2, 2]
+                        lp0_2 = math.log(p0) if p0 > 0.0 else -np.inf
+                        lp1_2 = math.log(p1) if p1 > 0.0 else -np.inf
+                        lp2_2 = math.log(p2) if p2 > 0.0 else -np.inf
+                        n2 = _lse3(cr0 + lp0_2, cr1 + lp1_2, cr2 + lp2_2)
+                    null_v = _lse3(lw0 + n0 if w0 > 0.0 else -np.inf, lw2 + n2 if w2 > 0.0 else -np.inf, rest)
+                    for step in range(R):
+                        le = log_ex[n, step]
+                        l1e = log_1mex[n, step]
+                        adj0 = (a_cnt * le if a_cnt > 0 else 0.0) + (r_cnt * l1e if r_cnt > 0 else 0.0)
+                        adj1 = (r_cnt * le if r_cnt > 0 else 0.0) + (a_cnt * l1e if a_cnt > 0 else 0.0)
+                        a0, a1, a2 = _apply_miss_logs(adj0, r1, r2, mj, hf)
+                        a0_0 = lw0 + _lse3(a0 + lp0_0, a1 + lp1_0, a2 + lp2_0) if w0 > 0.0 else -np.inf
+                        a0_2 = lw2 + _lse3(a0 + lp0_2, a1 + lp1_2, a2 + lp2_2) if w2 > 0.0 else -np.inf
+                        out[j, 0, step] += _lse3(a0_0, a0_2, rest) - null_v
+                        b0, b1, b2 = _apply_miss_logs(r0, r1, adj1, mj, hf)
+                        a1_0 = lw0 + _lse3(b0 + lp0_0, b1 + lp1_0, b2 + lp2_0) if w0 > 0.0 else -np.inf
+                        a1_2 = lw2 + _lse3(b0 + lp0_2, b1 + lp1_2, b2 + lp2_2) if w2 > 0.0 else -np.inf
+                        out[j, 1, step] += _lse3(a1_0, a1_2, rest) - null_v
+    return out
 
 
 def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible, rates, allele_misread=0.0, miss=None,
@@ -86,142 +382,498 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
     evidence (the same likelihood under both hypotheses), but every part is weighted by how well it explains the
     reads. A cell painted homozygote d with mass 1 has the ratio L1_d / L0_d exactly; a cell without painted
     homozygote mass is skipped. ``miss`` [L]: the sites' allele-loss rates (refit fr09; None or 0: the clean law),
-    applied to both hypotheses (_missed_ratios)."""
-    raw = count_log_likelihoods(ref, alt, error, balance, inverse)
-    used = ((weights[:, :, 0] + weights[:, :, 2]) > 0) & eligible[:, None] & ((ref > 0) | (alt > 0))
-    rated = np.flatnonzero(miss != 0.0) if miss is not None else np.zeros(0, dtype=np.int64)
+    applied to both hypotheses."""
+    ref_a = np.ascontiguousarray(ref, dtype=np.int64)
+    alt_a = np.ascontiguousarray(alt, dtype=np.int64)
+    err_a = np.ascontiguousarray(error, dtype=np.float64)
+    bal_a = np.ascontiguousarray(balance, dtype=np.float64)
+    w_a = np.ascontiguousarray(weights, dtype=np.float64)
+    rd_raw = np.asarray(redraw, dtype=np.float64)
+    rd_a = (
+        np.ascontiguousarray(rd_raw.reshape(1, 1), dtype=np.float64)
+        if rd_raw.ndim == 0
+        else np.ascontiguousarray(rd_raw, dtype=np.float64)
+    )
+    coh_a = np.ascontiguousarray(np.broadcast_to(cohort, (*ref_a.shape, 3)), dtype=np.float64)
+    el_a = np.ascontiguousarray(eligible, dtype=np.bool_)
+    rates_a = np.ascontiguousarray(rates, dtype=np.float64)
+    miss_a = (
+        np.zeros(ref_a.shape[1], dtype=np.float64)
+        if miss is None
+        else np.ascontiguousarray(miss, dtype=np.float64)
+    )
+    return _score_kernel(
+        ref_a, alt_a, err_a, bal_a, float(inverse), w_a, rd_a, coh_a, el_a, rates_a,
+        float(allele_misread), miss_a, float(homozygote_factor),
+    )
 
-    def log_prior_of(prior):
-        prior = np.array(prior, dtype=np.float64)
-        prior[~used] = 1 / 3
-        with np.errstate(divide="ignore"):
-            return np.log(prior)
 
-    def marginal(log_prior):
-        value = logsumexp(raw + log_prior, axis=2)
-        if len(rated):
-            value[:, rated] = logsumexp(
-                _channel_logs(raw[:, rated], miss[rated], homozygote_factor) + log_prior[:, rated], axis=2)
-        return value
+@kernel(overloads=_OVERLOADS["_solve_mode_and_prep"], cache=True, nogil=True)
+def _solve_mode_and_prep(log_bayes, max_iter):
+    """Single-pass prep + safeguarded Newton-Raphson in theta = arcsin(sqrt(pi)) for the unique MLE mode."""
+    L = log_bayes.shape[0]
+    exp_neg_abs = np.empty(L, dtype=np.float64)
+    b_max = -np.inf
+    b_min = np.inf
+    any_nz = False
+    n_pos = 0
+    d0 = 0.0
+    d0_overflow = False
+    d1 = 0.0
+    d1_underflow = False
+    for j in range(L):
+        bj = log_bayes[j]
+        if bj != 0.0:
+            any_nz = True
+        if bj > b_max:
+            b_max = bj
+        if bj < b_min:
+            b_min = bj
+        if bj > 0.0:
+            n_pos += 1
+            if bj < 745.0:
+                e = math.exp(-bj)
+                exp_neg_abs[j] = e
+                df = -math.expm1(-bj) if bj < 1e-4 else (1.0 - e)
+            else:
+                exp_neg_abs[j] = 0.0
+                df = 1.0
+            if not d0_overflow:
+                if bj > 700.0:
+                    d0_overflow = True
+                else:
+                    d0 += math.expm1(bj)
+            d1 += df
+        elif bj < 0.0:
+            if bj > -745.0:
+                e = math.exp(bj)
+                exp_neg_abs[j] = e
+                df = math.expm1(bj) if bj > -1e-4 else (e - 1.0)
+            else:
+                exp_neg_abs[j] = 0.0
+                df = -1.0
+            d0 += df
+            if not d1_underflow:
+                if bj < -700.0:
+                    d1_underflow = True
+                else:
+                    d1 += -math.expm1(-bj)
+        else:
+            exp_neg_abs[j] = 1.0
 
-    def lift(value):
-        return value[:, :, None, None]
+    if not any_nz:
+        return 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, exp_neg_abs
 
-    adjusted = _adjusted_hom_log_likelihoods(ref, alt, error, rates)
-    adjusted_rated = adjusted[:, :, :, rated] if len(rated) else None
-    ratios, nulls = [], []
-    for painted in range(3):
-        clean = np.zeros(3)
-        clean[painted] = 1.0
-        if allele_misread != 0.0:
-            clean = clean @ misread_matrix(allele_misread)
-        log_prior = log_prior_of(redraw[:, :, None] * cohort + (1 - redraw[:, :, None]) * clean)
-        nulls.append(marginal(log_prior))
-        if painted == 1:
+    d0_pos = d0_overflow or (d0 > 0.0)
+    d1_neg = d1_underflow or (d1 < 0.0)
+    half_pi = 0.5 * math.pi
+    quarter_pi = 0.25 * math.pi
+
+    if not d0_pos:
+        theta_hat, pi_hat, om_pi_hat = 0.0, 0.0, 1.0
+    elif not d1_neg:
+        theta_hat, pi_hat, om_pi_hat = half_pi, 1.0, 0.0
+    else:
+        lo = 0.0
+        hi = half_pi
+        p0 = min(max(n_pos / float(L), 1e-8), 1.0 - 1e-8)
+        th = math.asin(math.sqrt(p0))
+        for _ in range(max_iter):
+            if th > quarter_pi:
+                phi = half_pi - th
+                s, c = math.cos(phi), math.sin(phi)
+            else:
+                s, c = math.sin(th), math.cos(th)
+            p = s * s
+            q = c * c
+            g1 = 0.0
+            g2 = 0.0
+            for j in range(L):
+                bj = log_bayes[j]
+                if bj == 0.0:
+                    continue
+                e = exp_neg_abs[j]
+                if bj > 0.0:
+                    w = p + q * e
+                    df = -math.expm1(-bj) if bj < 1e-4 else (1.0 - e)
+                else:
+                    w = p * e + q
+                    df = math.expm1(bj) if bj > -1e-4 else (e - 1.0)
+                if w > 1e-150:
+                    r = df / w
+                    g1 += r
+                    g2 += r * r
+                else:
+                    r = (1.0 / p if p > 1e-150 else 1e150) if bj > 0.0 else (-1.0 / q if q > 1e-150 else -1e150)
+                    g1 += r
+                    g2 += r * r
+            if g1 > 0.0:
+                lo = th
+            else:
+                hi = th
+            if hi - lo <= 1e-15 * max(1.0, th):
+                break
+            if g2 > 0.0 and s * c > 0.0:
+                dth = g1 / (g2 * 2.0 * s * c)
+                cand = th + dth
+                if lo < cand < hi:
+                    th = cand
+                    if abs(dth) <= 1e-15 * max(1.0, th):
+                        break
+                    continue
+            th = 0.5 * (lo + hi)
+        theta_hat = th
+        if theta_hat > quarter_pi:
+            phi = half_pi - theta_hat
+            s, c = math.cos(phi), math.sin(phi)
+        else:
+            s, c = math.sin(theta_hat), math.cos(theta_hat)
+        pi_hat = s * s
+        om_pi_hat = c * c
+
+    log_ph = math.log(pi_hat) if pi_hat > 0.0 else -np.inf
+    log_qh = math.log(om_pi_hat) if om_pi_hat > 0.0 else -np.inf
+    l_acc = 0.0
+    l_comp = 0.0
+    g1 = 0.0
+    g2 = 0.0
+    for j in range(L):
+        bj = log_bayes[j]
+        if bj == 0.0:
             continue
-        ratio = _cell_ratios(raw, log_prior, adjusted)
-        if len(rated):
-            ratio[:, rated] = _missed_ratios(
-                raw[:, rated], log_prior[:, rated], adjusted_rated, miss[rated], homozygote_factor,
-            )
-        ratios.append(ratio)
-    unknown = marginal(log_prior_of(np.broadcast_to(cohort, raw.shape)))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        log_w0, log_w1, log_w2 = (np.log(weights[:, :, index]) for index in range(3))
-        log_wu = np.log(np.maximum(1 - weights.sum(axis=2), 0.0))
-        rest = np.logaddexp(log_w1 + nulls[1], log_wu + unknown)
-        null = np.logaddexp(np.logaddexp(log_w0 + nulls[0], log_w2 + nulls[2]), rest)
-        alternative = np.logaddexp(
-            np.logaddexp(lift(log_w0 + nulls[0]) + ratios[0], lift(log_w2 + nulls[2]) + ratios[1]), lift(rest))
-        mixed = alternative - lift(null)
-    w0, w2 = lift(weights[:, :, 0]), lift(weights[:, :, 2])
-    cell = np.where(w0 == 1, ratios[0], np.where(w2 == 1, ratios[1], mixed))
-    return np.where(used[:, :, None, None], cell, 0.0).sum(axis=0)
+        e = exp_neg_abs[j]
+        if bj > 0.0:
+            sl, sp = 1.0, e
+            df = -math.expm1(-bj) if bj < 1e-4 else (1.0 - e)
+            mb = bj
+        else:
+            sl, sp = e, 1.0
+            df = math.expm1(bj) if bj > -1e-4 else (e - 1.0)
+            mb = 0.0
+        vh = om_pi_hat * sp + pi_hat * sl
+        if bj < 0.0 and pi_hat < 0.5:
+            term = math.log1p(pi_hat * df)
+        elif bj > 0.0 and om_pi_hat < 0.5:
+            term = bj + math.log1p(-om_pi_hat * df)
+        elif vh > 1e-300:
+            term = mb + math.log(vh)
+        else:
+            term = log_add(log_qh, log_ph + bj)
+        if math.isfinite(term):
+            y = term - l_comp
+            t = l_acc + y
+            l_comp = (t - l_acc) - y
+            l_acc = t
+        else:
+            l_acc += term
+
+        if vh > 1e-150:
+            r = df / vh
+            g1 += r
+            g2 += r * r
+        elif pi_hat == 0.0:
+            if bj > 700.0:
+                g1 = np.inf
+                g2 = np.inf
+            else:
+                r = math.expm1(bj)
+                g1 += r
+                g2 += r * r
+        elif om_pi_hat == 0.0:
+            if bj < -700.0:
+                g1 = -np.inf
+                g2 = np.inf
+            else:
+                r = -math.expm1(-bj)
+                g1 += r
+                g2 += r * r
+        else:
+            r = 1e150 if df > 0.0 else -1e150
+            g1 += r
+            g2 += 1e300
+    return theta_hat, pi_hat, om_pi_hat, l_acc, g1, g2, b_max, b_min, exp_neg_abs
 
 
-def _adjusted_hom_log_likelihoods(ref, alt, error, rates):
-    """[2, R, N, L]: adjusted homozygote log likelihoods for side 0 (hom-REF) and side 1 (hom-ALT) at each rate."""
-    adjusted = np.empty((2, len(rates), *ref.shape), dtype=np.float64)
-    for side, (minor, major) in enumerate(((alt, ref), (ref, alt))):
-        for step, rate in enumerate(rates):
-            excess = (error + (1 - 2 * error) * rate)[:, None]
-            adjusted[side, step] = hom_log_likelihood(minor, major, excess)
-    return adjusted
+@kernel(overloads=_OVERLOADS["_eval_ell_diff_single"], cache=True, nogil=True)
+def _eval_ell_diff_single(log_bayes, exp_neg_abs, pi_hat, om_pi_hat, p, q):
+    """Cancellation-free log-likelihood difference ell(p) - ell(pi_hat) at one quadrature probe point."""
+    L = log_bayes.shape[0]
+    log_p = math.log(p) if p > 0.0 else -np.inf
+    log_q = math.log(q) if q > 0.0 else -np.inf
+    log_ph = math.log(pi_hat) if pi_hat > 0.0 else -np.inf
+    log_qh = math.log(om_pi_hat) if om_pi_hat > 0.0 else -np.inf
+    delta = (om_pi_hat - q) if pi_hat > 0.5 else (p - pi_hat)
+    acc = 0.0
+    for j in range(L):
+        bj = log_bayes[j]
+        if bj == 0.0:
+            continue
+        e = exp_neg_abs[j]
+        if bj > 0.0:
+            sl, sp = 1.0, e
+            df = -math.expm1(-bj) if bj < 1e-4 else (1.0 - e)
+        else:
+            sl, sp = e, 1.0
+            df = math.expm1(bj) if bj > -1e-4 else (e - 1.0)
+        vh = om_pi_hat * sp + pi_hat * sl
+        if vh > 1e-150:
+            u = delta * (df / vh)
+            if -0.5 < u < 0.5:
+                acc += math.log1p(u)
+                continue
+        v = q * sp + p * sl
+        if v > 1e-300 and vh > 1e-300:
+            acc += math.log(v / vh)
+        else:
+            acc += log_add(log_q, log_p + bj) - log_add(log_qh, log_ph + bj)
+    return acc
 
 
-def _cell_ratios(raw, log_prior, adjusted):
-    """[N, L, 2, R]: each cell's log likelihood ratio of a homozygote error (side 0 hom-REF, 1 hom-ALT) at each rate
-    against the clean law, under the cell's genotype prior ``log_prior`` [N, L, 3]."""
-    joint = raw + log_prior
-    baseline = logsumexp(joint, axis=2)
-    n_rates = adjusted.shape[1]
-    ratios = np.empty((*raw.shape[:2], 2, n_rates))
-    for side in range(2):
-        genotype = 2 * side
-        other = np.logaddexp(joint[:, :, 1], joint[:, :, 2 - genotype])
-        for step in range(n_rates):
-            ratios[:, :, side, step] = np.logaddexp(other, log_prior[:, :, genotype] + adjusted[side, step]) - baseline
-    return ratios
+@kernel(overloads=_OVERLOADS["_eval_ell_diff_batch"], cache=True, nogil=True)
+def _eval_ell_diff_batch(log_bayes, exp_neg_abs, pi_hat, om_pi_hat, pi_arr, om_pi_arr):
+    """Exact cancellation-free ell(pi_m) - ell(pi_hat) across all quadrature nodes in one pass.
 
+    Sites with |delta_max * r_j| <= 0.08 are accumulated into 16 exact moments of r_j (degree-16 Taylor remainder
+    <= 0.08^17 / (17 * 0.92) = 1.4e-20 per site, < 5e-15 even summed over 300,000 sites); all remaining sites are
+    evaluated inline with exact log1p / log / logaddexp.
+    """
+    L = log_bayes.shape[0]
+    M = pi_arr.shape[0]
+    out = np.zeros(M, dtype=np.float64)
+    deltas = np.empty(M, dtype=np.float64)
+    delta_max = 0.0
+    for m in range(M):
+        d = (om_pi_hat - om_pi_arr[m]) if pi_hat > 0.5 else (pi_arr[m] - pi_hat)
+        deltas[m] = d
+        ad = abs(d)
+        if ad > delta_max:
+            delta_max = ad
+    if delta_max == 0.0:
+        return out
 
-def _channel_logs(logs, miss, homozygote_factor):
-    """log L_m of log likelihoods [N, L, 3] at the sites' signed allele-loss rates ``miss`` [L] (m > 0 ALT loss, m < 0
-    REF loss at |m|; science.shared.observation.miss_unordered)."""
-    out = logs.copy()
-    miss = np.asarray(miss, dtype=np.float64)[None, :]
-    rate = np.abs(miss)
-    alt = miss > 0.0
-    survivor = np.where(alt, logs[..., 0], logs[..., 2])        # the surviving allele's homozygote
-    lost = rate * homozygote_factor
-    with np.errstate(divide="ignore"):
-        out[..., 1] = np.logaddexp(np.log1p(-rate) + logs[..., 1], np.log(rate) + survivor)
-        if homozygote_factor != 0.0:
-            out[..., 2] = np.where(alt, np.logaddexp(np.log1p(-lost) + logs[..., 2], np.log(lost) + logs[..., 0]),
-                                   logs[..., 2])
-            out[..., 0] = np.where(alt, logs[..., 0],
-                                   np.logaddexp(np.log1p(-lost) + logs[..., 0], np.log(lost) + logs[..., 2]))
+    order = 16
+    r_cut = 0.08 / delta_max
+    moments = np.zeros(order, dtype=np.float64)
+    m_comp = np.zeros(order, dtype=np.float64)
+    log_p = np.empty(M, dtype=np.float64)
+    log_q = np.empty(M, dtype=np.float64)
+    logs_ready = False
+    log_ph = math.log(pi_hat) if pi_hat > 0.0 else -np.inf
+    log_qh = math.log(om_pi_hat) if om_pi_hat > 0.0 else -np.inf
+
+    for j in range(L):
+        bj = log_bayes[j]
+        if bj == 0.0:
+            continue
+        e = exp_neg_abs[j]
+        if bj > 0.0:
+            sl, sp = 1.0, e
+            df = -math.expm1(-bj) if bj < 1e-4 else (1.0 - e)
+        else:
+            sl, sp = e, 1.0
+            df = math.expm1(bj) if bj > -1e-4 else (e - 1.0)
+        vh = om_pi_hat * sp + pi_hat * sl
+        if vh > 1e-150:
+            r = df / vh
+            if abs(r) <= r_cut:
+                pw = r
+                for k in range(4):
+                    y = pw - m_comp[k]
+                    t = moments[k] + y
+                    m_comp[k] = (t - moments[k]) - y
+                    moments[k] = t
+                    pw *= r
+                for k in range(4, order):
+                    moments[k] += pw
+                    pw *= r
+                continue
+        if not logs_ready:
+            for m in range(M):
+                log_p[m] = math.log(pi_arr[m]) if pi_arr[m] > 0.0 else -np.inf
+                log_q[m] = math.log(om_pi_arr[m]) if om_pi_arr[m] > 0.0 else -np.inf
+            logs_ready = True
+        if vh > 1e-150:
+            r = df / vh
+            inv_vh = 1.0 / vh
+            mb = bj if bj > 0.0 else 0.0
+            base_log = mb + math.log(vh)
+            for m in range(M):
+                u = deltas[m] * r
+                if -0.5 < u < 0.5:
+                    out[m] += math.log1p(u)
+                else:
+                    v = om_pi_arr[m] * sp + pi_arr[m] * sl
+                    if v > 1e-300:
+                        out[m] += math.log(v * inv_vh)
+                    else:
+                        out[m] += log_add(log_q[m], log_p[m] + bj) - base_log
+        else:
+            e0 = log_add(log_qh, log_ph + bj)
+            for m in range(M):
+                out[m] += log_add(log_q[m], log_p[m] + bj) - e0
+
+    for m in range(M):
+        d = deltas[m]
+        dp = d
+        acc = 0.0
+        for k in range(order):
+            term = moments[k] * dp / float(k + 1)
+            if k & 1:
+                acc -= term
+            else:
+                acc += term
+            dp *= d
+        out[m] += acc
     return out
 
 
-def _missed_ratios(raw, log_prior, adjusted, miss, homozygote_factor):
-    """_cell_ratios at sites with an allele-loss rate (either direction): both hypotheses (the clean reads and a site
-    error's rewritten homozygote) through the same loss law as the consumer, which applies the channel to the
-    rewritten likelihoods (stages.phase.tasks): a rewritten homozygote also changes a lost heterozygote."""
-    baseline = logsumexp(_channel_logs(raw, miss, homozygote_factor) + log_prior, axis=2)
-    n_rates = adjusted.shape[1]
-    ratios = np.empty((*raw.shape[:2], 2, n_rates))
-    for side in range(2):
-        genotype = 2 * side
-        for step in range(n_rates):
-            rewritten = raw.copy()
-            rewritten[..., genotype] = adjusted[side, step]
-            ratios[:, :, side, step] = (
-                logsumexp(_channel_logs(rewritten, miss, homozygote_factor) + log_prior, axis=2) - baseline
-            )
-    return ratios
+def _prevalence_and_lbf(log_bayes):
+    """Exact MLE prevalence in [0, 1] and parameter-free 1D Jeffreys marginal log Bayes factor.
 
+    Under the Jeffreys Beta(1/2, 1/2) prior on prevalence pi = sin^2(theta), the prior is uniform (2/pi) d(theta) on
+    theta in [0, pi/2] with zero endpoint singularity:
+        log BF_J = log((2 / pi) * integral_0^{pi/2} exp(ell(sin^2(theta))) d(theta)).
+    Integrates via 24-point Gauss-Legendre quadrature over intervals split around the unique mode theta_hat and
+    log-graded near 0 and pi/2 whenever an endpoint lies inside the active support.
+    """
+    lb = np.ascontiguousarray(log_bayes, dtype=np.float64)
+    if lb.size == 0:
+        return 0.0, 0.0
+    if np.isnan(lb).any():
+        return float("nan"), float("nan")
+    half_pi = 0.5 * math.pi
+    quarter_pi = 0.25 * math.pi
+    theta_hat, pi_hat, om_pi_hat, l_max, g1, g2, b_max, b_min, exp_neg_abs = _solve_mode_and_prep(
+        lb, SITE_ERROR_BISECTIONS,
+    )
+    if b_max == 0.0 and b_min == 0.0:
+        return 0.0, 0.0
+    prevalence = 0.0 if pi_hat < SITE_ERROR_PREVALENCE_BOUNDARY else (
+        1.0 if om_pi_hat < SITE_ERROR_PREVALENCE_BOUNDARY else float(pi_hat)
+    )
+    if not math.isfinite(l_max):
+        return prevalence, float(l_max)
 
-def _prevalence(log_bayes):
-    # The next derivative depends on the bracket from the previous step. Scaling by
-    # max(1, BF) keeps each full-contig reduction finite for very strong alternatives.
-    slab = np.exp(np.minimum(log_bayes, 0))
-    spike = np.exp(np.minimum(-log_bayes, 0))
-    difference = slab - spike
-    lo, hi = 0.0, 1.0
-    for _ in range(SITE_ERROR_BISECTIONS):
-        mid = (lo + hi) / 2
-        if np.sum(difference / (mid * slab + (1 - mid) * spike)) > 0:
-            lo = mid
+    s2 = (2.0 / max(g2, 1e-30)) ** 0.25 if math.isfinite(g2) else 1e-15
+    if theta_hat == 0.0:
+        s1 = 1.0 / math.sqrt(max(-2.0 * g1, 1e-30)) if math.isfinite(g1) else 1e-15
+        sigma = min(quarter_pi, s1, s2)
+    elif theta_hat == half_pi:
+        s1 = 1.0 / math.sqrt(max(2.0 * g1, 1e-30)) if math.isfinite(g1) else 1e-15
+        sigma = min(quarter_pi, s1, s2)
+    else:
+        curv = 4.0 * pi_hat * om_pi_hat * g2
+        sigma = min(quarter_pi, 1.0 / math.sqrt(max(curv, 1e-30)), s2) if math.isfinite(curv) else 1e-15
+    sigma = max(sigma, 1e-12)
+
+    tail_cut = -55.0
+    right_pts = [theta_hat]
+    right_hit_boundary = theta_hat == half_pi
+    if theta_hat < half_pi:
+        step = 1.5 * sigma
+        prev = theta_hat
+        for _ in range(80):
+            nxt = min(half_pi, theta_hat + step)
+            if nxt > prev:
+                right_pts.append(nxt)
+                prev = nxt
+                if nxt >= half_pi:
+                    right_hit_boundary = True
+                    break
+                if step >= 9.0 * sigma:
+                    phi = max(0.0, half_pi - nxt)
+                    s, c = (math.cos(phi), math.sin(phi)) if nxt > quarter_pi else (math.sin(nxt), math.cos(nxt))
+                    if _eval_ell_diff_single(lb, exp_neg_abs, pi_hat, om_pi_hat, s * s, c * c) < tail_cut:
+                        break
+            step *= 2.0
+
+    left_pts = []
+    left_hit_boundary = theta_hat == 0.0
+    if theta_hat > 0.0:
+        step = 1.5 * sigma
+        prev = theta_hat
+        for _ in range(80):
+            nxt = max(0.0, theta_hat - step)
+            if nxt < prev:
+                left_pts.append(nxt)
+                prev = nxt
+                if nxt <= 0.0:
+                    left_hit_boundary = True
+                    break
+                if step >= 9.0 * sigma:
+                    s, c = math.sin(nxt), math.cos(nxt)
+                    if _eval_ell_diff_single(lb, exp_neg_abs, pi_hat, om_pi_hat, s * s, c * c) < tail_cut:
+                        break
+            step *= 2.0
+    left_pts.reverse()
+    pts = left_pts + right_pts
+
+    if left_hit_boundary and pts[0] == 0.0 and b_max > 2.0 and len(pts) >= 2:
+        bend0 = math.atan(math.exp(-0.5 * min(b_max, 60.0)))
+        hi0 = pts[1]
+        floor0 = max(bend0 * 0.5, 1e-15) if theta_hat == 0.0 else max(bend0 * 0.5, hi0 * 1e-12, 1e-15)
+        if floor0 < hi0 * 0.5:
+            extra = []
+            cur = hi0 * 0.25 if bend0 < hi0 * 0.5 else min(hi0 * 0.5, bend0)
+            while cur > floor0:
+                extra.append(cur)
+                cur *= 0.25
+            if extra:
+                pts = [0.0] + list(reversed(extra)) + pts[1:]
+
+    if right_hit_boundary and pts[-1] == half_pi and b_min < -2.0 and len(pts) >= 2:
+        bend1 = math.atan(math.exp(0.5 * max(b_min, -60.0)))
+        phi_lo = half_pi - pts[-2]
+        floor1 = max(bend1 * 0.5, 1e-15) if theta_hat == half_pi else max(bend1 * 0.5, phi_lo * 1e-12, 1e-15)
+        if floor1 < phi_lo * 0.5:
+            extra = []
+            cur = phi_lo * 0.25 if bend1 < phi_lo * 0.5 else min(phi_lo * 0.5, bend1)
+            while cur > floor1:
+                extra.append(half_pi - cur)
+                cur *= 0.25
+            if extra:
+                pts = pts[:-1] + extra + [half_pi]
+
+    n_sub = len(pts) - 1
+    n_gl = _GL_X24.shape[0]
+    m_nodes = n_sub * n_gl
+    pi_arr = np.empty(m_nodes, dtype=np.float64)
+    om_pi_arr = np.empty(m_nodes, dtype=np.float64)
+    wt_arr = np.empty(m_nodes, dtype=np.float64)
+    idx = 0
+    for k in range(n_sub):
+        a = pts[k]
+        b = pts[k + 1]
+        mid = 0.5 * (a + b)
+        half = 0.5 * (b - a)
+        if a > quarter_pi:
+            phi_mid = 0.5 * ((half_pi - b) + (half_pi - a))
+            for i in range(n_gl):
+                phi = phi_mid - half * _GL_X24[i]
+                s, c = math.cos(phi), math.sin(phi)
+                pi_arr[idx] = s * s
+                om_pi_arr[idx] = c * c
+                wt_arr[idx] = half * _GL_W24[i]
+                idx += 1
         else:
-            hi = mid
-    prevalence = (lo + hi) / 2
-    if prevalence < SITE_ERROR_PREVALENCE_BOUNDARY:
-        prevalence = 0.0
-    if prevalence > 1 - SITE_ERROR_PREVALENCE_BOUNDARY:
-        prevalence = 1.0
-    with np.errstate(divide="ignore"):
-        gain = float(np.logaddexp(np.log1p(-prevalence), np.log(prevalence) + log_bayes).sum())
-    return prevalence, gain
+            for i in range(n_gl):
+                th = mid + half * _GL_X24[i]
+                s, c = math.sin(th), math.cos(th)
+                pi_arr[idx] = s * s
+                om_pi_arr[idx] = c * c
+                wt_arr[idx] = half * _GL_W24[i]
+                idx += 1
+
+    diffs = _eval_ell_diff_batch(lb, exp_neg_abs, pi_hat, om_pi_hat, pi_arr, om_pi_arr)
+    peak_diff = float(np.max(diffs))
+    integral = float(np.sum(wt_arr * np.exp(diffs - peak_diff)))
+    lbf_j = float(l_max + peak_diff + math.log(integral * (2.0 / math.pi)))
+    return prevalence, lbf_j
+
+
+def jeffreys_log_bf(log_bayes) -> float:
+    """Exact parameter-free 1D Jeffreys marginal log Bayes factor for a vector of per-site log BFs."""
+    return _prevalence_and_lbf(log_bayes)[1]
 
 
 def fit_site_error(painting, positions, counts, cohort, eligible, read_model, parameters, map_work, miss=None,
@@ -255,8 +907,8 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
         )
 
     list(map_work(score, blocks))
-    prevalence, gain = _prevalence(log_bayes)
-    if gain <= parameters.site_error_bic_penalty * np.log(max(1, n_sites)):
+    prevalence, gain = _prevalence_and_lbf(log_bayes)
+    if n_sites == 0 or gain <= 0.0:
         prevalence = 0.0
     direction = np.full(n_sites, -1, dtype=np.int8)
     rate = np.zeros(n_sites)

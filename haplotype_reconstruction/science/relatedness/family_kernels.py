@@ -13,32 +13,19 @@ from ...core.kernels import kernel
 from .pair_index import pair_indices
 from .parameters import LOG_ZERO, SCALE_EXPONENT, SCREEN_FLOOR, SCREEN_SITE_TILE
 
-_b1C = numba.types.Array(numba.boolean, 1, "C", readonly=False)
-_float323C = numba.types.Array(numba.float32, 3, "C", readonly=False)
-_float641C = numba.types.Array(numba.float64, 1, "C", readonly=False)
-_float642C = numba.types.Array(numba.float64, 2, "C", readonly=False)
-_float643C = numba.types.Array(numba.float64, 3, "C", readonly=False)
-_int641C = numba.types.Array(numba.int64, 1, "C", readonly=False)
-_int642C = numba.types.Array(numba.int64, 2, "C", readonly=False)
-
 _SCREEN_FLOOR = SCREEN_FLOOR
 _SCALE_UP = 2.0**SCALE_EXPONENT
 _SCALE_DOWN = 2.0**-SCALE_EXPONENT
 _LOG_SCALE = float(SCALE_EXPONENT) * np.log(2.0)
 
 
-@kernel(overloads=((numba.float64,) * 5,), inline="always", cache=True, nogil=True)
+@kernel(overloads="f64*5", inline="always", cache=True, nogil=True)
 def _family_value(member_sum, change, sign, parent_u, parent_v):
     """The single L13 genotype expression, without a per-site temporary allocation."""
     return (parent_u + parent_v) + (member_sum + sign * change)
 
 
-@kernel(
-    overloads=((_float641C, _float641C, numba.float64, _float641C, _float641C),),
-    inline="always",
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[1], f64[1], f64, f64[1], f64[1]", inline="always", cache=True, nogil=True)
 def _family_site(S, D, sign, Au, Av):
     """L13: member sum first; retain the genotype, exponential and site reduction orders."""
     best = LOG_ZERO
@@ -56,30 +43,7 @@ def _family_site(S, D, sign, Au, Av):
     return best + np.log(acc)
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            numba.float64,
-            _float642C,
-            _float642C,
-            numba.types.literal(0),
-            numba.int64,
-        ),
-        (
-            _float642C,
-            _float642C,
-            numba.float64,
-            _float642C,
-            _float642C,
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], f64, f64[2], f64[2], lit(0)|i64, i64", cache=True, nogil=True)
 def family_loglik(S, D, sign, Au, Av, lo, hi):
     """sum over sites [lo, hi) of log sum_{g_u, g_v} exp(Au[g_u] + Av[g_v] + (S + sign D)[3 g_u + g_v]): a full-sib
     family with parent laws Au, Av whose members' child terms sum to S (D added or removed without a copy)."""
@@ -89,26 +53,7 @@ def family_loglik(S, D, sign, Au, Av, lo, hi):
     return total
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            _float642C,
-            numba.types.literal(0),
-            numba.int64,
-        ),
-        (
-            _float642C,
-            _float642C,
-            _float642C,
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2]*3, lit(0)|i64, i64", cache=True, nogil=True)
 def half_sib_loglik(SF, SG, logpi, lo, hi):
     """Two latent-parent families sharing ONE latent parent u (their other parents independent): per site
     log sum_{g_u} pi(g_u) [sum_{g_v} pi(g_v) exp SF[3 g_u + g_v]] [sum_{g_w} pi(g_w) exp SG[3 g_u + g_w]]."""
@@ -137,21 +82,8 @@ def half_sib_loglik(SF, SG, logpi, lo, hi):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _int642C,
-            _int641C,
-            _float642C,
-            _float643C,
-            numba.int64,
-            numba.int64,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), i64[2], i64[1], f64[2], f64[3], i64, i64, f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def family_logliks(S, slots, families, logpi, logpost, lo, hi, out):
     """out[j] = family_loglik of family families[j] with its slot laws, over sites [lo, hi)."""
@@ -162,20 +94,7 @@ def family_logliks(S, slots, families, logpi, logpost, lo, hi, out):
         out[j] = family_loglik(S[f], S[f], 0.0, Au, Av, lo, hi)
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            _float643C,
-            _b1C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], f64[3], b[1], f64[1]", parallel=True, cache=True, nogil=True)
 def slot_gains(S_f, Au, logpost, allowed, out):
     """out[p] = family_loglik(S_f, Au, logpost[p]) over all sites for each allowed sample p (NaN otherwise): the
     family with its free parent slot filled by sequenced sample p."""
@@ -185,22 +104,8 @@ def slot_gains(S_f, Au, logpost, allowed, out):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float643C,
-            _int642C,
-            _float641C,
-            _float642C,
-            _float643C,
-            _int641C,
-            _int641C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[3], i64[2], f64[1], f64[2], f64[3], i64[1], i64[1], f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def join_entries(S, C, slots, ll, logpi, logpost, families, samples, out):
     """out[t] = family_loglik(S[f] + C[c], f's slot laws) - ll[f] over all sites, f = families[t], c = samples[t]
@@ -214,23 +119,8 @@ def join_entries(S, C, slots, ll, logpi, logpost, families, samples, out):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float643C,
-            _int642C,
-            _float641C,
-            _float642C,
-            _float643C,
-            _int641C,
-            _int641C,
-            _b1C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[3], i64[2], f64[1], f64[2], f64[3], i64[1], i64[1], b[1], f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def leave_entries(S, C, slots, ll, logpi, logpost, families, samples, single, out):
     """out[t] = the change of family f = families[t] when sample c = samples[t] leaves it: -ll[f] for a one-member
@@ -246,21 +136,7 @@ def leave_entries(S, C, slots, ll, logpi, logpost, families, samples, single, ou
             out[t] = family_loglik(S[f], C[samples[t]], -1.0, Au, Av, 0, M) - ll[f]
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float643C,
-            _int641C,
-            _float642C,
-            _float643C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[3], i64[1], f64[2], f64[3], f64[1]", parallel=True, cache=True, nogil=True)
 def member_parent_logliks(S_f, C, members, Au, logpost, out):
     """out[j] = family_loglik(S_f - C[p], Au, logpost[p]) over all sites, p = members[j]: the family without member p
     and with p in its free parent slot."""
@@ -271,21 +147,8 @@ def member_parent_logliks(S_f, C, members, Au, logpost, out):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float641C,
-            _int642C,
-            _int642C,
-            _float642C,
-            _float643C,
-            numba.float64,
-            _float642C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[1], i64[2], i64[2], f64[2], f64[3], f64, f64[2]",
+    parallel=True, cache=True, nogil=True,
 )
 def merge_gains(S, ll, rows, parents, logpi, logpost, tolerance, out):
     """pair_gains for the merge step: out[t, 0] the full-sib merge gain; out[t, 1] the half-sib link gain, evaluated
@@ -304,20 +167,7 @@ def merge_gains(S, ll, rows, parents, logpi, logpost, tolerance, out):
             out[t, 1] = np.nan
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float641C,
-            _int642C,
-            _float642C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="list(f64[2]), f64[1], i64[2], f64[2], f64[1]", parallel=True, cache=True, nogil=True)
 def half_sib_gains(S, ll, rows, logpi, out):
     """out[t] = half_sib_loglik(S[f], S[g]) - ll[f] - ll[g] over all sites, (f, g) = rows[t]."""
     M = logpi.shape[0]
@@ -327,26 +177,8 @@ def half_sib_gains(S, ll, rows, logpi, out):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float643C,
-            _int642C,
-            _int641C,
-            _float641C,
-            _int641C,
-            _float642C,
-            _float643C,
-            numba.int64,
-            numba.int64,
-            _float642C,
-            _float641C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[3], i64[2], i64[1], f64[1], i64[1], f64[2], f64[3], i64, i64, f64[2], f64[1], f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def unit_terms(S, C, slots, families, base, family_of, logpi, logpost, lo, hi, joins, rest, alone):
     """One support unit (sites [lo, hi)): joins[j, c] = family_loglik(S[f] + C[c], f's laws) - base[j] for every
@@ -375,21 +207,8 @@ def unit_terms(S, C, slots, families, base, family_of, logpi, logpost, lo, hi, j
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _int642C,
-            _int641C,
-            _float642C,
-            _float643C,
-            numba.int64,
-            numba.int64,
-            _float642C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), i64[2], i64[1], f64[2], f64[3], i64, i64, f64[2]",
+    parallel=True, cache=True, nogil=True,
 )
 def latent_alternatives(S, slots, families, logpi, logpost, lo, hi, out):
     """out[j, k] = family_loglik of family f = families[j] over sites [lo, hi) with slot k latent and the other slot
@@ -406,18 +225,7 @@ def latent_alternatives(S, slots, families, logpi, logpost, lo, hi, out):
             out[j, k] = family_loglik(S[f], S[f], 0.0, Au, Av, lo, hi)
 
 
-@kernel(
-    overloads=(
-        (
-            _float643C,
-            _float642C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3], f64[2], f64[1]", parallel=True, cache=True, nogil=True)
 def alone_logliks(C, logpi, out):
     """out[c] = family_loglik(C[c], C[c], 0.0, logpi, logpi) over all sites: sample c alone with latent parents."""
     M = C.shape[1]
@@ -425,22 +233,7 @@ def alone_logliks(C, logpi, out):
         out[c] = family_loglik(C[c], C[c], 0.0, logpi, logpi, 0, M)
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            numba.float64,
-            _float642C,
-            _float642C,
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], f64, f64[2], f64[2], i64, i64", parallel=True, cache=True, nogil=True)
 def family_loglik_parallel(S, D, sign, Au, Av, lo, hi):
     """family_loglik with its sites' terms evaluated in parallel and summed in site order (the same value)."""
     n = hi - lo
@@ -454,23 +247,7 @@ def family_loglik_parallel(S, D, sign, Au, Av, lo, hi):
     return total
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _int641C,
-            _float642C,
-            _float642C,
-            _float642C,
-            _float323C,
-            _float642C,
-            _float323C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="list(f64[2]), i64[1], f64[2]*3, f32[3], f64[2], f32[3]", parallel=True, cache=True, nogil=True)
 def screen_shapes(S, families, W2, logpi, m, A, y, Y):
     """For each family f in families (latent slots): m[f, i] = max_k (S[f][i, k] + W2[i, k]) and
     A[f, i, k] = exp(S[f][i, k] + W2[i, k] - m[f, i]) (W2 half the latent pair prior: the full-sib merge screen);
@@ -506,20 +283,7 @@ def screen_shapes(S, families, W2, logpi, m, A, y, Y):
                 Y[f, i, gu] = np.float32(acc)
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float642C,
-            _float642C,
-            numba.int64,
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="list(f64[2]), f64[2], f64[2], i64*3", cache=True, nogil=True)
 def _merge_site(S, W, m, f, g, i):
     """The exact log-domain value of one site of the merged family, relative to m[f, i] + m[g, i]."""
     Sf, Sg = S[f], S[g]
@@ -534,20 +298,7 @@ def _merge_site(S, W, m, f, g, i):
     return best + np.log(acc) - m[f, i] - m[g, i]
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float642C,
-            _float642C,
-            _float323C,
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="list(f64[2]), f64[2], f64[2], f32[3], i64, i64", cache=True, nogil=True)
 def _merge_estimate(S, W, m, A, f, g):
     """sum_i log sum_k A[f, i, k] A[g, i, k], with log-domain sites where the linear sum is too small."""
     M = A.shape[1]
@@ -572,21 +323,8 @@ def _merge_estimate(S, W, m, A, f, g):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float642C,
-            _float642C,
-            _float323C,
-            _float641C,
-            numba.int64,
-            numba.int64,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[2], f64[2], f32[3], f64[1], i64, i64, f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def screen_all(S, W, m, A, base, n, tile, out):
     """out in packed upper-triangle order (f < g < n): the screen's latent full-sib merge gain estimate,
@@ -594,11 +332,18 @@ def screen_all(S, W, m, A, base, n, tile, out):
     x tile families, each tile's rows read once, sites in order."""
     M = A.shape[1]
     tiles = (n + tile - 1) // tile
-    for t in numba.prange(tiles * tiles):
-        a = t // tiles
-        b = t - a * tiles
-        if b < a:
-            continue
+    n_tri = (tiles * (tiles + 1)) // 2
+    tile_a = np.empty(n_tri, dtype=np.int64)
+    tile_b = np.empty(n_tri, dtype=np.int64)
+    pos = 0
+    for a in range(tiles):
+        for b in range(a, tiles):
+            tile_a[pos] = a
+            tile_b[pos] = b
+            pos += 1
+    for t in numba.prange(n_tri):
+        a = tile_a[t]
+        b = tile_b[t]
         f0, f1 = a * tile, min(n, a * tile + tile)
         g0, g1 = b * tile, min(n, b * tile + tile)
         P = np.ones((tile, tile))
@@ -629,21 +374,8 @@ def screen_all(S, W, m, A, base, n, tile, out):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float642C,
-            _float642C,
-            _float323C,
-            _float641C,
-            numba.int64,
-            _int641C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[2], f64[2], f32[3], f64[1], i64, i64[1], f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def screen_one(S, W, m, A, base, f, others, out):
     """out[j] = the screen's estimate of the latent full-sib merge gain of family f and family others[j]."""
@@ -653,22 +385,8 @@ def screen_one(S, W, m, A, base, f, others, out):
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float642C,
-            _float642C,
-            _float642C,
-            _float323C,
-            _float641C,
-            _int641C,
-            _int641C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[2]*3, f32[3], f64[1], i64[1], i64[1], f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def half_screen(S, logpi, pi, y, Y, base, first, second, out):
     """out[t] = the screen's estimate of the half-sib link gain of families f = first[t], g = second[t]:
@@ -725,21 +443,7 @@ def half_screen(S, logpi, pi, y, Y, base, first, second, out):
         out[t] = base[f] + base[g] + np.log(P) + E * _LOG_SCALE + X
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C),
-            _float641C,
-            _int641C,
-            _int641C,
-            _float642C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="list(f64[2]), f64[1], i64[1], i64[1], f64[2], f64[1]", parallel=True, cache=True, nogil=True)
 def full_sib_gains(S, ll, first, second, logpi, out):
     """out[t] = the latent full-sib merge gain of families first[t] < second[t] (pair_gains' first column)."""
     M = logpi.shape[0]
@@ -748,17 +452,7 @@ def full_sib_gains(S, ll, first, second, logpi, out):
         out[t] = family_loglik(S[f], S[g], 1.0, logpi, logpi, 0, M) - ll[f] - ll[g]
 
 
-@kernel(
-    overloads=(
-        (
-            _float643C,
-            _float323C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3], f32[3]", parallel=True, cache=True, nogil=True)
 def posterior_screen(logpost, out):
     """out[p, i, g] = exp(logpost[p, i, g]) in float32: each sample's genotype posterior, for the slot screen."""
     N, M = logpost.shape[0], logpost.shape[1]
@@ -769,20 +463,7 @@ def posterior_screen(logpost, out):
             out[p, i, g] = np.float32(np.exp(logpost[p, i, g]))
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            _float323C,
-            _float643C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], f32[3], f64[3], f64[1]", parallel=True, cache=True, nogil=True)
 def slot_screen(S_f, Au, posterior, logpost, out):
     """out[p] = the screen's estimate of slot_gains' family_loglik(S_f, S_f, 0, Au, logpost[p]) for every sample p:
     sum_i [r_i + log sum_gv posterior[p, i, gv] R[i, gv]], R[i, gv] = sum_gu exp(Au[i, gu] + S_f[i, 3 gu + gv] - r_i)
@@ -840,18 +521,7 @@ def slot_screen(S_f, Au, posterior, logpost, out):
         out[p] = rsum + np.log(P) + E * _LOG_SCALE + X
 
 
-@kernel(
-    overloads=(
-        (
-            _float643C,
-            _float642C,
-            _float323C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3], f64[2], f32[3]", parallel=True, cache=True, nogil=True)
 def sample_screen(C, n, G):
     """n[c, i] = max_k C[c, i, k] and G[c, i, k] = exp(C[c, i, k] - n[c, i]) (float32): each sample's child terms in
     the linear domain, for the join screen."""
@@ -868,20 +538,7 @@ def sample_screen(C, n, G):
             G[c, i, k] = np.float32(np.exp(C[c, i, k] - best))
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            _float642C,
-            _float641C,
-            _float642C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2]*3, f64[1], f64[2]", parallel=True, cache=True, nogil=True)
 def family_screen(S_f, Au, Av, h, H):
     """h[i] = max_k (Au[i, gu] + Av[i, gv] + S_f[i, k]) and H[i, k] = exp(Au + Av + S_f - h[i]) (k = 3 gu + gv): a
     family's terms with its parent laws in the linear domain, for the join screen."""
@@ -900,24 +557,8 @@ def family_screen(S_f, Au, Av, h, H):
 
 
 @kernel(
-    overloads=(
-        (
-            _float642C,
-            _float642C,
-            _float642C,
-            _float641C,
-            _float642C,
-            numba.float64,
-            _float643C,
-            _float642C,
-            _float323C,
-            _float641C,
-            _float641C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="f64[2]*3, f64[1], f64[2], f64, f64[3], f64[2], f32[3], f64[1], f64[1]",
+    parallel=True, cache=True, nogil=True,
 )
 def join_screen(S_f, Au, Av, h, H, base, C, n, G, nsum, out):
     """out[c] = the screen's estimate of join_entries' family_loglik(S_f + C[c], Au, Av) - ll_f for every sample c:
@@ -955,6 +596,99 @@ def join_screen(S_f, Au, Av, h, H, base, C, n, G, nsum, out):
         out[c] = base + nsum[c] + np.log(P) + E * _LOG_SCALE + X
 
 
+@kernel(overloads="i64[1]:ro, i64[1]:ro, i64", cache=True, nogil=True)
+def spaced_sites_kernel(sites, pos, reach_bp):
+    """Bit-exact Numba two-sided inward peeling over >= reach_bp-separated clusters."""
+    n = len(sites)
+    out = np.empty(n, dtype=np.int64)
+    right_buf = np.empty(n, dtype=np.int64)
+    out_n = 0
+    c_s = 0
+    while c_s < n:
+        c_e = c_s + 1
+        while c_e < n and pos[c_e] - pos[c_e - 1] < reach_bp:
+            c_e += 1
+        if c_e - c_s == 1:
+            out[out_n] = sites[c_s]
+            out_n += 1
+            c_s = c_e
+            continue
+        left_n = 0
+        right_n = 0
+        l = c_s
+        r = c_e - 1
+        while l <= r:
+            if l == r:
+                out[out_n] = sites[l]
+                out_n += 1
+                left_n += 1
+                break
+            if pos[r] - pos[l] >= reach_bp:
+                out[out_n] = sites[l]
+                out_n += 1
+                left_n += 1
+                right_buf[right_n] = r
+                right_n += 1
+                next_l = l + 1
+                while next_l <= r and pos[next_l] - pos[l] < reach_bp:
+                    next_l += 1
+                next_r = r - 1
+                while next_r >= l and pos[r] - pos[next_r] < reach_bp:
+                    next_r -= 1
+                l = next_l
+                r = next_r
+            else:
+                span_rem = pos[r] - pos[l]
+                min_d = -1
+                first_t = -1
+                last_t = -1
+                n_tied = 0
+                for k in range(l, r + 1):
+                    d = abs(2 * (pos[k] - pos[l]) - span_rem)
+                    if min_d < 0 or d < min_d:
+                        min_d = d
+                        first_t = k
+                        last_t = k
+                        n_tied = 1
+                    elif d == min_d:
+                        last_t = k
+                        n_tied += 1
+                if n_tied == 1:
+                    out[out_n] = sites[first_t]
+                    out_n += 1
+                    left_n += 1
+                elif left_n == 0:
+                    lg = pos[c_s] - pos[c_s - 1] if c_s > 0 else (1 << 62)
+                    rg = pos[c_e] - pos[c_e - 1] if c_e < n else (1 << 62)
+                    rd = pos[n - 1] - pos[c_e - 1]
+                    ld = pos[c_s] - pos[0]
+                    rn = n - c_e
+                    ln = c_s
+                    pick_right = False
+                    if rg != lg:
+                        pick_right = rg > lg
+                    elif rd != ld:
+                        pick_right = rd > ld
+                    elif rn != ln:
+                        pick_right = rn > ln
+                    else:
+                        for ii in range((n + 1) // 2):
+                            d_r = pos[n - 1] - pos[n - 1 - ii]
+                            d_l = pos[ii] - pos[0]
+                            if d_r != d_l:
+                                pick_right = d_r > d_l
+                                break
+                    out[out_n] = sites[last_t if pick_right else first_t]
+                    out_n += 1
+                    left_n += 1
+                break
+        for k in range(right_n - 1, -1, -1):
+            out[out_n] = sites[right_buf[k]]
+            out_n += 1
+        c_s = c_e
+    return out[:out_n]
+
+
 __all__ = [
     "family_loglik",
     "half_sib_loglik",
@@ -980,4 +714,5 @@ __all__ = [
     "sample_screen",
     "family_screen",
     "join_screen",
+    "spaced_sites_kernel",
 ]

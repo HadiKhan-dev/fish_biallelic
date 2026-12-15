@@ -108,6 +108,12 @@ class EvaluationTask:
     requested: tuple[str, ...]
     parent_counts: np.ndarray | None = None
 
+    def product_names(self) -> tuple[str, ...]:
+        """All stage products this task may read (including automatic family_phase/recombination)."""
+        automatic = self.requested in (("available",), ("all",))
+        downstream = tuple(stage for stage in ("family_phase", "recombination") if automatic or stage in self.requested)
+        return (*self.founder_stages, *downstream)
+
     def working_set_bytes(self, truth_bytes: int, product_bytes: Sequence[int]) -> int:
         """Report the carried decoded-record estimate with its fixed worker allowance."""
         return (truth_bytes + max(product_bytes, default=0)) * 5 // 4 + TASK_ALLOWANCE_BYTES
@@ -139,73 +145,22 @@ def _load_phase_arrays(reader: EvaluationReader, contig: str) -> PhaseArrays | N
 
 def evaluate_task(task: EvaluationTask, reader: EvaluationReader) -> ChromosomeEvaluation:
     """Load and release each stage product one at a time while scoring a contig."""
-    from ..core.errors import InputError
-    from .evaluate import (
-        REPORTED_INTERVAL_COLUMNS,
-        _phase_shares,
-        map_counts,
-        phase_scores,
-        prepare_founder_truth,
-        score_founder_stage,
-        true_crossover_events,
-        true_switch_events,
-    )
+    from .evaluate import _score_contig_products
 
     truth = reader.simulation_truth(task.contig)
     if getattr(reader, "truth_sidecar", None) is not None:
         return _evaluate_projected(task, reader, truth)
-
-    automatic = task.requested in (("available",), ("all",))
-    if tuple(truth.sample_ids) != tuple(task.names):
-        raise InputError(f"{task.contig}: simulation truth sample axis differs")
-    founders_rows: list[MetricRow] = []
-    component_rows: list[MetricRow] = []
-    matching_rows: list[MetricRow] = []
-    phase_groups: list[MetricRow] = []
-    skipped: list[str] = []
-    if task.founder_stages:
-        prepared_truth = prepare_founder_truth(truth)
-        for stage in task.founder_stages:
-            stage_panels = reader.stage_panels(task.contig, stage)
-            summary, components, matches = score_founder_stage(
-                stage, stage_panels, contig=task.contig, prepared_truth=prepared_truth
-            )
-            del stage_panels
-            founders_rows.append(summary)
-            component_rows.extend(components)
-            matching_rows.extend(matches)
-        del prepared_truth
-    row: MetricRow = dict(contig=task.contig, sites=len(truth.positions))
-    reported: dict[str, Any] = {}
-    if automatic or "family_phase" in task.requested:
-        phase = _load_phase_arrays(reader, task.contig)
-        if phase is not None:
-            columns, phase_groups = phase_scores(
-                phase, truth, task.names, task.parent_counts, contig=task.contig
-            )
-            del phase
-            row.update(columns)
-            _phase_shares(row)
-        elif not automatic:
-            raise InputError(f"{task.contig}: no completed family phase")
-        else:
-            skipped.append(f"{task.contig}/family_phase")
-    if automatic or "recombination" in task.requested:
-        recombination = reader.recombination(task.contig)
-        if recombination is not None:
-            switches = None if truth.structure is None else true_switch_events(truth.crossovers, truth.structure)
-            map_metrics = map_counts(
-                recombination, true_crossover_events(truth.crossovers), task.names, switches
-            )
-            del recombination
-            reported = {key: map_metrics.pop(key) for key in REPORTED_INTERVAL_COLUMNS}
-            row.update(map_metrics)
-        elif not automatic:
-            raise InputError(f"{task.contig}: no completed recombination map")
-        else:
-            skipped.append(f"{task.contig}/recombination")
-    row.update(reported)
-    return ChromosomeEvaluation(row, founders_rows, component_rows, matching_rows, phase_groups, skipped)
+    return _score_contig_products(
+        task.contig,
+        truth,
+        task.names,
+        task.requested,
+        task.founder_stages,
+        load_panels=lambda stage: reader.stage_panels(task.contig, stage),
+        load_phase=lambda: _load_phase_arrays(reader, task.contig),
+        load_recombination=lambda: reader.recombination(task.contig),
+        parent_counts=task.parent_counts,
+    )
 
 
 class _TruthEvaluationReader:
@@ -270,98 +225,99 @@ def plan_evaluation(reader, *, truth=None, stages=("available",), contigs=None):
     return report, tasks, evaluation_reader
 
 
-def _evaluate_projected(task, reader, truth, founders=None, phase=None, recombination=None):
-    """Use two independent truth views without changing any scoring arithmetic.
-
-    Streams each stage one at a time when not preloaded, and reuses the projected truth
-    across family_phase and recombination whenever their position and sample axes match.
-    """
+def _validate_projected_axes(truth: ContigTruth, sites: np.ndarray, sample_ids: Sequence[str]) -> np.ndarray:
+    """Validate projected position/sample axes against truth and return sample row indices."""
     from ..core.errors import InputError
-    from ..results.truth import project_truth
-    from .evaluate import evaluate_chromosome, prepare_founder_truth, score_founder_stage
 
-    founders_rows: list[MetricRow] = []
-    component_rows: list[MetricRow] = []
-    matching_rows: list[MetricRow] = []
-    if founders is None:
-        if task.founder_stages:
-            prepared_truth = prepare_founder_truth(truth)
-            for stage in task.founder_stages:
-                stage_panels = reader.stage_panels(task.contig, stage)
-                summary, components, matches = score_founder_stage(
-                    stage, stage_panels, contig=task.contig, prepared_truth=prepared_truth
-                )
-                del stage_panels
-                founders_rows.append(summary)
-                component_rows.extend(components)
-                matching_rows.extend(matches)
-            del prepared_truth
-        row: MetricRow = dict(contig=task.contig, sites=len(truth.positions))
-    else:
-        full = evaluate_chromosome(
-            ChromosomeInput(task.contig, truth, founders), truth.sample_ids, task.founder_stages or ("pedigree",)
-        )
-        row = dict(full.chromosome)
-        founders_rows, component_rows, matching_rows = full.founders, full.components, full.matches
+    sites_arr = np.asarray(sites)
+    if sites_arr.ndim != 1 or not np.issubdtype(sites_arr.dtype, np.integer):
+        raise InputError("projected truth requires 1D integer positions")
+    if len(sites_arr) > 1 and not bool(np.all(sites_arr[1:] > sites_arr[:-1])):
+        raise InputError("projected positions must be strictly increasing")
+    truth_pos = np.asarray(truth.positions)
+    if len(sites_arr):
+        cols = np.searchsorted(truth_pos, sites_arr)
+        if np.any(cols >= len(truth_pos)) or not np.array_equal(truth_pos[cols], sites_arr):
+            raise InputError("run sites are absent from observation truth")
+    names = tuple(map(str, sample_ids))
+    if len(set(names)) != len(names):
+        raise InputError("projected truth requires unique sample identifiers")
+    by_name = {name: idx for idx, name in enumerate(truth.sample_ids)}
+    missing = [name for name in names if name not in by_name]
+    if missing:
+        raise InputError("run samples absent from observation truth")
+    return np.asarray([by_name[name] for name in names], dtype=np.int64)
 
+
+def _evaluate_projected(task: EvaluationTask, reader: EvaluationReader, truth: ContigTruth) -> ChromosomeEvaluation:
+    """Score VCF-route products against a bound truth sidecar without deep-copying full truth arrays."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ..core.errors import InputError
+    from .evaluate import _phase_shares, _score_founder_stages, _score_recombination, phase_scores
+
+    founders_rows, component_rows, matching_rows = _score_founder_stages(
+        task.contig, truth, task.founder_stages, lambda stage: reader.stage_panels(task.contig, stage)
+    )
+    row: MetricRow = dict(contig=task.contig, sites=len(truth.positions))
     phase_groups: list[MetricRow] = []
     skipped: list[str] = []
     axes = reader.observation_axes(task.contig)
-    # The native route's columns (docs/user/outputs.md): ``sites`` stays the truth marker count (full.chromosome) and
-    # the truth sites absent from the analysed axis are site_qc_removed_sites (only when some are, so the totals and
-    # the interpretation say that every count is over the kept sites); qc_removed_positions lists them.
-    removed = np.setdiff1d(truth.positions, axes.positions)
-    row["qc_removed_positions"] = removed.tolist()
-    if len(removed):
-        row["site_qc_removed_sites"] = len(removed)
+    axes_positions = np.asarray(axes.positions)
     automatic = task.requested in (("available",), ("all",))
-    projected = None
-    projected_positions: np.ndarray | None = None
-    projected_names: tuple[str, ...] | None = None
+    reported: MetricRow = {}
+    phase_scored = False
 
     if automatic or "family_phase" in task.requested:
-        loaded_phase = _load_phase_arrays(reader, task.contig) if phase is None else phase
+        loaded_phase = _load_phase_arrays(reader, task.contig)
         if loaded_phase is not None:
-            names = tuple(loaded_phase["sample_ids"])
+            names = tuple(map(str, loaded_phase["sample_ids"]))
             phase_positions = np.asarray(loaded_phase["positions"])
-            projected = project_truth(truth, phase_positions, names)
-            projected_positions = phase_positions
-            projected_names = names
+            sample_rows = _validate_projected_axes(truth, phase_positions, names)
+            if names == tuple(truth.sample_ids):
+                phase_truth: Any = truth
+            else:
+                sub_structure = (
+                    None
+                    if truth.structure is None
+                    else replace(truth.structure, sample_carries=truth.structure.sample_carries[sample_rows])
+                )
+                phase_truth = SimpleNamespace(
+                    positions=truth.positions,
+                    alleles=truth.alleles[sample_rows],
+                    structure=sub_structure,
+                )
             counts = None
             if task.parent_counts is not None:
                 by_name = dict(zip(task.names, task.parent_counts, strict=True))
                 counts = np.asarray([by_name[name] for name in names], np.int64)
-            scored = evaluate_chromosome(
-                ChromosomeInput(task.contig, projected, {}, loaded_phase), names, ("family_phase",), parent_counts=counts
-            )
-            del loaded_phase
-            row.update({key: value for key, value in scored.chromosome.items() if key != "sites"})
-            phase_groups.extend(scored.phase_groups)
+            columns, phase_groups = phase_scores(loaded_phase, phase_truth, names, counts, contig=task.contig)
+            del loaded_phase, phase_truth
+            row.update(columns)
+            _phase_shares(row)
+            phase_scored = True
         elif not automatic:
             raise InputError(f"{task.contig}: no completed family phase")
         else:
             skipped.append(f"{task.contig}/family_phase")
 
+    if not phase_scored:
+        removed_count = len(truth.positions) - len(axes_positions)
+        if removed_count:
+            row["site_qc_removed_sites"] = int(removed_count)
+
     if automatic or "recombination" in task.requested:
-        loaded_recomb = reader.recombination(task.contig) if recombination is None else recombination
+        loaded_recomb = reader.recombination(task.contig)
         if loaded_recomb is not None:
-            names = tuple(loaded_recomb.sample_ids)
-            if (
-                projected is None
-                or projected_names != names
-                or projected_positions is None
-                or not np.array_equal(projected_positions, axes.positions)
-            ):
-                projected = project_truth(truth, axes.positions, names)
-            scored = evaluate_chromosome(
-                ChromosomeInput(task.contig, projected, {}, recombination=loaded_recomb), names, ("recombination",)
-            )
+            names = tuple(map(str, loaded_recomb.sample_ids))
+            _validate_projected_axes(truth, axes_positions, names)
+            map_metrics, reported = _score_recombination(loaded_recomb, truth, names, filter_children=set(names))
             del loaded_recomb
-            # sites stays the truth marker count, as on the native route.
-            row.update({key: value for key, value in scored.chromosome.items() if key != "sites"})
+            row.update(map_metrics)
         elif not automatic:
             raise InputError(f"{task.contig}: no completed recombination map")
         else:
             skipped.append(f"{task.contig}/recombination")
-    del projected
+    row.update(reported)
     return ChromosomeEvaluation(row, founders_rows, component_rows, matching_rows, phase_groups, skipped)

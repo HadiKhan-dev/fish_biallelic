@@ -232,6 +232,13 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
         sample_sites.append(sites)
         sample_em.append(emissions)
 
+    from haplotype_reconstruction.science.assembly.parameters import SEQUENCE_MISMATCH_RATE
+
+    mis_pen = math.log((1.0 - SEQUENCE_MISMATCH_RATE) / SEQUENCE_MISMATCH_RATE)
+    unk_pen = math.log(2.0 * (1.0 - SEQUENCE_MISMATCH_RATE))
+    lex_tol = 1e-11
+    kept_sites = [f for f in range(length) if bool(kept[f])]
+
     out = []
     for row in tested:
         row = int(row)
@@ -241,7 +248,9 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
             out.append((math.inf, 0.0))
             continue
         e_r = [0.0] * length
-        e_null = [[0.0] * length for _ in range(alt_rows)]
+        hom_er = [[0.0] * length for _ in range(alt_rows)]
+        hom_ex = [[0.0] * length for _ in range(alt_rows)]
+        nonhom_ex = [[0.0] * length for _ in range(alt_rows)]
         n_f = [0] * length
         for s in range(evidence.shape[0]):
             for j, f in enumerate(sample_sites[s]):
@@ -259,107 +268,120 @@ def reference_mosaic_evidence(evidence, kept, partial, hazards, coded, tested, a
                     xa = int(alternative[x, f])
                     ex = sample_em[s][j][code(xa, xa if double else pa)]
                     if (not double) and ra >= 0 and xa >= 0 and pa >= 0 and ra == pa and xa != pa:
-                        en = max(ex, er)
+                        hom_er[x][f] += er
+                        hom_ex[x][f] += ex
                     else:
-                        en = ex
-                    e_null[x][f] += en
+                        nonhom_ex[x][f] += ex
+        e_null = [[nonhom_ex[x][f] + max(hom_er[x][f], hom_ex[x][f]) for f in range(length)] for x in range(alt_rows)]
         cov = [f for f in range(length) if n_f[f] > 0]
         if not cov:
             out.append((0.0, 0.0))
             continue
-        dp = [e_null[x][cov[0]] / n_f[cov[0]] for x in others]
-        z_back = [[0] * ka for _ in range(len(cov))]
         step_c = [0.0] * len(cov)
         for idx in range(1, len(cov)):
             f_prev, f = cov[idx - 1], cov[idx]
             mass = sum(hazards[k] for k in range(f_prev + 1, f + 1))
             rho = max(-math.expm1(-mass), FLOOR)
-            c = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
-            step_c[idx] = c
-            top_i = max(range(ka), key=lambda i: (dp[i], -i))
-            top_v = dp[top_i]
-            nxt = []
+            step_c[idx] = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
+
+        dp = [e_null[x][cov[0]] / n_f[cov[0]] for x in others]
+        z_back = [[i for i in range(ka)] for _ in range(len(cov))]
+        for idx in range(1, len(cov)):
+            f = cov[idx]
+            c = step_c[idx]
+            bp = max(dp)
+            tp = lex_tol * (1.0 + abs(bp)) if math.isfinite(bp) else 0.0
+            bx = next(i for i in range(ka) if dp[i] >= bp - tp) if math.isfinite(bp) else 0
+            sw = (bp - c) if math.isfinite(bp) else -math.inf
+            nxt = [-math.inf] * ka
             for i, x in enumerate(others):
                 stay = dp[i]
-                sw = top_v - c
-                if sw > stay:
-                    best_v, src = sw, top_i
+                top = max(sw, stay)
+                if not math.isfinite(top):
+                    continue
+                tx = lex_tol * (1.0 + abs(top))
+                if sw > stay + tx:
+                    best_v, src = top, bx
                 else:
-                    best_v, src = stay, i
+                    best_v, src = top, i
                 z_back[idx][i] = src
-                nxt.append(best_v + e_null[x][f] / n_f[f])
+                nxt[i] = best_v + e_null[x][f] / n_f[f]
             dp = nxt
-        cur = max(range(ka), key=lambda i: (dp[i], -i))
+        be = max(dp)
+        te = lex_tol * (1.0 + abs(be))
+        cur_i = next(i for i in range(ka) if dp[i] >= be - te)
         z_seq = [0] * len(cov)
         for idx in range(len(cov) - 1, -1, -1):
-            z_seq[idx] = others[cur]
+            z_seq[idx] = others[cur_i]
             if idx:
-                cur = z_back[idx][cur]
+                cur_i = z_back[idx][cur_i]
         g_val = sum(e_r[f] - e_null[z_seq[idx]][f] for idx, f in enumerate(cov))
         sw_val = sum(step_c[idx] for idx in range(1, len(cov)) if z_seq[idx] != z_seq[idx - 1])
 
-        seq_sites = [f for f in range(length) if n_f[f] > 0 or (bool(kept[f]) and int(coded[row, f]) >= 0)]
-        if any(bool(kept[f]) and int(coded[row, f]) >= 0 for f in seq_sites):
-            from haplotype_reconstruction.science.assembly.parameters import SEQUENCE_MISMATCH_RATE
-
-            mis_pen = math.log((1.0 - SEQUENCE_MISMATCH_RATE) / SEQUENCE_MISMATCH_RATE)
-            unk_pen = math.log(2.0 * (1.0 - SEQUENCE_MISMATCH_RATE))
-            lex_tol = 1e-11
-
+        if kept_sites:
             def seq_emit(x_row, f_site):
-                if not bool(kept[f_site]):
-                    return 0.0
                 ra = int(coded[row, f_site])
-                if ra < 0:
-                    return 0.0
                 xa = int(alternative[x_row, f_site])
                 if xa == ra:
                     return 0.0
-                return -mis_pen if xa >= 0 else -unk_pen
+                return -unk_pen if (ra < 0 or xa < 0) else -mis_pen
 
-            dp_s = [seq_emit(x, seq_sites[0]) for x in others]
-            dp_d = [e_null[x][seq_sites[0]] if n_f[seq_sites[0]] > 0 else 0.0 for x in others]
-            s_back = [[0] * ka for _ in range(len(seq_sites))]
-            for idx in range(1, len(seq_sites)):
-                f_prev, f = seq_sites[idx - 1], seq_sites[idx]
+            dp_s = [seq_emit(x, kept_sites[0]) for x in others]
+            dp_d = [e_null[x][kept_sites[0]] if n_f[kept_sites[0]] > 0 else 0.0 for x in others]
+            s_back = [[i for i in range(ka)] for _ in range(len(kept_sites))]
+            for idx in range(1, len(kept_sites)):
+                f_prev, f = kept_sites[idx - 1], kept_sites[idx]
                 mass = sum(hazards[k] for k in range(f_prev + 1, f + 1))
                 rho = max(-math.expm1(-mass), FLOOR)
                 c = 0.0 if rho >= 1.0 else (math.log1p(-rho * (1.0 - 1.0 / ka)) - math.log(rho) + math.log(ka))
                 max_seq = max(dp_s)
-                tol_prev = lex_tol * (1.0 + abs(max_seq))
-                top_i = max(
-                    (i for i in range(ka) if dp_s[i] >= max_seq - tol_prev),
-                    key=lambda i: (dp_d[i], -i),
-                )
-                top_s, top_d = dp_s[top_i], dp_d[top_i]
-                sw_s = top_s - c
-                nxt_s, nxt_d = [], []
+                if math.isfinite(max_seq):
+                    tol_prev = lex_tol * (1.0 + abs(max_seq))
+                    bd = max(dp_d[i] for i in range(ka) if dp_s[i] >= max_seq - tol_prev)
+                    td = lex_tol * (1.0 + abs(bd)) if math.isfinite(bd) else 0.0
+                    top_i = next(i for i in range(ka) if dp_s[i] >= max_seq - tol_prev and dp_d[i] >= bd - td)
+                    sw_s = dp_s[top_i] - c
+                    sw_d = dp_d[top_i]
+                else:
+                    top_i = 0
+                    sw_s = -math.inf
+                    sw_d = -math.inf
+                nxt_s = [-math.inf] * ka
+                nxt_d = [-math.inf] * ka
                 for i, x in enumerate(others):
                     stay_s, stay_d = dp_s[i], dp_d[i]
-                    tol_x = lex_tol * (1.0 + max(abs(sw_s), abs(stay_s)))
-                    if sw_s > stay_s + tol_x or (abs(sw_s - stay_s) <= tol_x and top_d > stay_d):
-                        best_s, best_d, src = sw_s, top_d, top_i
+                    top_s = max(sw_s, stay_s)
+                    if not math.isfinite(top_s):
+                        continue
+                    tol_x = lex_tol * (1.0 + abs(top_s))
+                    if math.isfinite(sw_s) and math.isfinite(stay_s) and abs(sw_s - stay_s) <= tol_x:
+                        td = lex_tol * (1.0 + abs(max(sw_d, stay_d)))
+                        is_sw = sw_d > stay_d + td
+                    else:
+                        is_sw = sw_s > stay_s + tol_x
+                    if is_sw:
+                        best_s, best_d, src = sw_s, sw_d, top_i
                     else:
                         best_s, best_d, src = stay_s, stay_d, i
                     s_back[idx][i] = src
-                    nxt_s.append(best_s + seq_emit(x, f))
-                    nxt_d.append(best_d + (e_null[x][f] if n_f[f] > 0 else 0.0))
+                    nxt_s[i] = best_s + seq_emit(x, f)
+                    nxt_d[i] = best_d + (e_null[x][f] if n_f[f] > 0 else 0.0)
                 dp_s, dp_d = nxt_s, nxt_d
             max_end = max(dp_s)
             tol_end = lex_tol * (1.0 + abs(max_end))
-            cur_s = max(
-                (i for i in range(ka) if dp_s[i] >= max_end - tol_end),
-                key=lambda i: (dp_d[i], -i),
-            )
-            z_s = [0] * len(seq_sites)
-            for idx in range(len(seq_sites) - 1, -1, -1):
-                z_s[idx] = others[cur_s]
+            best_ed = max(dp_d[i] for i in range(ka) if dp_s[i] >= max_end - tol_end)
+            tol_ed = lex_tol * (1.0 + abs(best_ed)) if math.isfinite(best_ed) else 0.0
+            cur_si = next(i for i in range(ka) if dp_s[i] >= max_end - tol_end and dp_d[i] >= best_ed - tol_ed)
+            z_s = [0] * len(kept_sites)
+            for idx in range(len(kept_sites) - 1, -1, -1):
+                z_s[idx] = others[cur_si]
                 if idx:
-                    cur_s = s_back[idx][cur_s]
-            z_on_cov = [z_s[idx] for idx, f in enumerate(seq_sites) if n_f[f] > 0]
+                    cur_si = s_back[idx][cur_si]
+            z_on_cov = [z_s[idx] for idx, f in enumerate(kept_sites) if n_f[f] > 0]
             g_seq = sum(e_r[f] - e_null[z_on_cov[c_i]][f] for c_i, f in enumerate(cov))
             sw_seq = sum(step_c[c_i] for c_i in range(1, len(cov)) if z_on_cov[c_i] != z_on_cov[c_i - 1])
-            if g_seq < g_val or (g_seq == g_val and sw_seq < sw_val):
+            tol_cmp = lex_tol * (1.0 + max(abs(g_val), abs(g_seq)))
+            if g_seq < g_val - tol_cmp or (abs(g_seq - g_val) <= tol_cmp and sw_seq < sw_val):
                 g_val, sw_val = g_seq, sw_seq
 
         out.append((g_val, sw_val))

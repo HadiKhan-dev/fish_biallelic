@@ -54,8 +54,10 @@ samples. Every sample's chain is its own (samples run in parallel).
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -66,31 +68,6 @@ from .window import capacity, cover, locate, site_cost, site_logs, sites_of
 # Largest pair-dosage strip (sites x states int8) allocated by chunked panel scoring
 # (matches messages.DOSAGE_BYTES so pair tables stay L3-resident and concurrent waves fit memory).
 SCORE_DOSAGE_BYTES = 32 * 1024**2
-
-_B = types.boolean
-_I16 = types.int16
-_I64 = types.int64
-_F32 = types.float32
-_F64 = types.float64
-_B_1 = types.Array(_B, 1, "C", readonly=False)
-_B_1_RO = types.Array(_B, 1, "C", readonly=True)
-_F32_2 = types.Array(_F32, 2, "C", readonly=False)
-_F32_3 = types.Array(_F32, 3, "C", readonly=False)
-_F32_3_RO = types.Array(_F32, 3, "C", readonly=True)
-_F64_1 = types.Array(_F64, 1, "C", readonly=False)
-_F64_1_RO = types.Array(_F64, 1, "C", readonly=True)
-_F64_3 = types.Array(_F64, 3, "C", readonly=False)
-_I16_2 = types.Array(_I16, 2, "C", readonly=False)
-_I64_1 = types.Array(_I64, 1, "C", readonly=False)
-_WIN_TUP3 = types.Tuple((_F32_3, _B_1, _B_1, _F64_1, _F64_3, _F64_3, _I64_1, _F32_2, _I64_1, _B))
-_WIN_TUP4 = types.Tuple((_F32_3_RO, _B_1, _B_1, _F64_1, _F64_3, _F64_3, _I64_1, _F32_2, _I64_1, _B))
-_WIN_TUP5 = types.Tuple((_F32_3_RO, _B_1_RO, _B_1_RO, _F64_1_RO, _F64_3, _F64_3, _I64_1, _F32_2, _I64_1, _B))
-_SCORE_CHUNKED_OVERLOADS = (
-    (_I16_2, _WIN_TUP3, _I64, _I64, _I64),
-    (_I16_2, _WIN_TUP4, _I64, _I64, _I64),
-    (_I16_2, _WIN_TUP5, _I64, _I64, _I64),
-)
-
 
 
 @kernel(overloads=overloads_for(__name__, "pair_code7"), cache=True, inline="always", nogil=True)
@@ -312,52 +289,6 @@ def transition_lex(row, cst, c, R, Rc):
             row[q + t] = both if take else v
             cst[q + t] = both_c if take else k
         q += K - a
-
-
-@kernel(overloads=overloads_for(__name__, "transition_count"), cache=True, inline="always", nogil=True)
-def transition_count(row, cnt, c, R, Rc):
-    """transition_lex() with integer homologue-switch counts as the secondary key (the fit tie
-    prior: fewest exact-optimal switches). Rc: int64 (K,)."""
-    if not c < np.inf:
-        return
-    K = len(R)
-    G = -np.inf
-    Gc = 0
-    for x in range(K):
-        R[x] = -np.inf
-        Rc[x] = 0
-    q = 0
-    for a in range(K):
-        for b in range(a, K):
-            v = row[q]
-            k = cnt[q]
-            if v > G or (v == G and k < Gc):
-                G = v
-                Gc = k
-            if v > R[a] or (v == R[a] and k < Rc[a]):
-                R[a] = v
-                Rc[a] = k
-            if v > R[b] or (v == R[b] and k < Rc[b]):
-                R[b] = v
-                Rc[b] = k
-            q += 1
-    both = G - 2.0 * c
-    q = 0
-    for a in range(K):
-        for b in range(a, K):
-            v = row[q]
-            k = cnt[q]
-            if R[b] > R[a] or (R[b] == R[a] and Rc[b] < Rc[a]):
-                w, wc = R[b] - c, Rc[b] + 1
-            else:
-                w, wc = R[a] - c, Rc[a] + 1
-            if w > v or (w == v and wc < k):
-                v, k = w, wc
-            if both > v or (both == v and Gc + 2 < k):
-                v, k = both, Gc + 2
-            row[q] = v
-            cnt[q] = k
-            q += 1
 
 
 @kernel(overloads=overloads_for(__name__, "emit"), cache=True, inline="always", nogil=True)
@@ -697,8 +628,9 @@ def normalise(row):
     """Subtract the maximum (returned) so a block-boundary message has maximum 0; x - x = +0, so
     normalised messages hold no negative zero and equal values are equal bits."""
     m = row_max(row)
-    for q in range(len(row)):
-        row[q] -= m
+    if math.isfinite(m):
+        for q in range(len(row)):
+            row[q] -= m
     return m
 
 
@@ -732,25 +664,80 @@ def score_dosages(dosages, win, s0, s1):
 @kernel(overloads=overloads_for(__name__, "score_direct"), cache=True, parallel=True, nogil=True)
 def score_direct(haps, win, s0, s1):
     """Per-sample F_s of samples [s0, s1) without a dosage table (O(threads x Q) memory; the same
-    arithmetic)."""
+    arithmetic, fused transition + emission)."""
     sites = sites_of(win)
-    first, second = unordered_pairs(len(haps))
-    rows = np.zeros((s1 - s0, len(first)))
+    founders = len(haps)
+    first, second = unordered_pairs(founders)
+    states = len(first)
+    rows = np.zeros((s1 - s0, states))
     step = capacity(win)
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
         cover(win, lo, hi, s0, s1, False)
         for s in prange(s0, s1):
             row = rows[s - s0]
-            R = np.empty(len(haps))
+            R = np.empty(founders)
+            Rn = np.empty(founders)
             e = np.empty(7)
+            ec = np.empty(7)
+            scanned = False
             for j in range(lo, hi):
                 f, k, r = locate(win, s, j)
                 if not site_logs(win, s, f, k, r, e):
                     continue
-                transition(row, site_cost(win, s, f, k, r), R)
-                for q in range(len(first)):
-                    row[q] += e[pair_code7(haps[first[q], j], haps[second[q], j])] - CENTER
+                centred(e, ec)
+                c = site_cost(win, s, f, k, r)
+                if c < np.inf:
+                    if not scanned:
+                        founder_maxima(row, R)
+                    overall = R[0]
+                    for x in range(1, founders):
+                        if R[x] > overall:
+                            overall = R[x]
+                    base = overall - 2.0 * c
+                    for x in range(founders):
+                        Rn[x] = -np.inf
+                    q = 0
+                    for a in range(founders):
+                        ha = haps[a, j]
+                        ra = R[a] - c
+                        m = Rn[a]
+                        for t in range(founders - a):
+                            v = row[q + t]
+                            if ra > v:
+                                v = ra
+                            rb = R[a + t] - c
+                            if rb > v:
+                                v = rb
+                            if base > v:
+                                v = base
+                            v += ec[pair_code7(ha, haps[a + t, j])]
+                            row[q + t] = v
+                            if v > m:
+                                m = v
+                            if v > Rn[a + t]:
+                                Rn[a + t] = v
+                        Rn[a] = m
+                        q += founders - a
+                else:
+                    for x in range(founders):
+                        Rn[x] = -np.inf
+                    q = 0
+                    for a in range(founders):
+                        ha = haps[a, j]
+                        m = Rn[a]
+                        for t in range(founders - a):
+                            v = row[q + t] + ec[pair_code7(ha, haps[a + t, j])]
+                            row[q + t] = v
+                            if v > m:
+                                m = v
+                            if v > Rn[a + t]:
+                                Rn[a + t] = v
+                        Rn[a] = m
+                        q += founders - a
+                for x in range(founders):
+                    R[x] = Rn[x]
+                scanned = True
     answer = np.empty(s1 - s0)
     for s in prange(s0, s1):
         answer[s - s0] = row_max(rows[s - s0])
@@ -922,7 +909,16 @@ def score_switches_direct(haps, win, s0, s1):
     return scores, switches
 
 
-@kernel(overloads=_SCORE_CHUNKED_OVERLOADS, cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        "i16[2], "
+        "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+        "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+        "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
+        "i64*3"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def score_chunked(haps, win, s0, s1, strip_bytes):
     """Per-sample F_s of samples [s0, s1) building pair_dosages in <= strip_bytes L3-resident strips."""
     sites = sites_of(win)
@@ -958,6 +954,7 @@ def score_panel(haps, win, ranges, table_bytes, team):
     table_bytes, score_direct runs with zero dosage-table bytes. All routes give bitwise equal values."""
     founders, sites = haps.shape
     states = founders * (founders + 1) // 2
+    ranges = tuple(ranges)
     answer = np.empty(win[0].shape[0])
     if sites * states > table_bytes:
         for s0, s1, threads in ranges:
@@ -967,7 +964,9 @@ def score_panel(haps, win, ranges, table_bytes, team):
     strip_bytes = min(int(table_bytes), SCORE_DOSAGE_BYTES)
     if sites * states <= strip_bytes:
         first, second = unordered_pairs(founders)
-        dosages = pair_dosages(haps, first, second, 0, sites)
+        dos_threads = max((threads for _, _, threads in ranges), default=1)
+        with team.scope(dos_threads):
+            dosages = pair_dosages(haps, first, second, 0, sites)
         for s0, s1, threads in ranges:
             with team.scope(threads):
                 answer[s0:s1] = score_dosages(dosages, win, s0, s1)
@@ -990,7 +989,6 @@ __all__ = [
     "transition",
     "lex_better",
     "transition_lex",
-    "transition_count",
     "emit",
     "founder_maxima",
     "centred",

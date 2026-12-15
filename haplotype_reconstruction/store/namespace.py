@@ -13,7 +13,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from .container import CheckpointFile
+from .container import CheckpointFile, _index
+
+
+def _is_reserved_namespace_key(key: str) -> bool:
+    return key == "analysis" or key.startswith("analysis/")
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,11 @@ class StoreLocation(os.PathLike):
     manifest_fields: dict
     prefixes: tuple[str, ...] = ()
 
+    def __post_init__(self):
+        ns = str(self.namespace)
+        if not ns or "/" in ns or "\\" in ns or ns in (".", ".."):
+            raise ValueError(f"invalid checkpoint namespace: {self.namespace!r}")
+
     def __fspath__(self):
         return self.root
 
@@ -33,7 +42,10 @@ class _Names(Mapping):
         self.records, self.file = records, file
 
     def __getitem__(self, key):
-        return self.records[self.file.physical_key(key)]
+        key_str = str(key)
+        if _is_reserved_namespace_key(key_str):
+            raise KeyError(key)
+        return self.records[self.file.physical_key(key_str)]
 
     def __iter__(self):
         for key in self.records:
@@ -51,7 +63,10 @@ class NamespacedFile(CheckpointFile):
 
     def __init__(self, *args, location: StoreLocation, **kwargs):
         super().__init__(*args, **kwargs)
-        self.prefix = "analysis/" + location.namespace + "/"
+        ns = str(location.namespace)
+        if not ns or "/" in ns or "\\" in ns or ns in (".", ".."):
+            raise ValueError(f"invalid checkpoint namespace: {location.namespace!r}")
+        self.prefix = "analysis/" + ns + "/"
         self.scoped_keys = frozenset((*location.keys, *location.prefixes))
         self.scoped_prefixes = tuple(prefix + "/" for prefix in location.prefixes)
 
@@ -59,10 +74,22 @@ class NamespacedFile(CheckpointFile):
         return key in self.scoped_keys or key.startswith(self.scoped_prefixes)
 
     def physical_key(self, key):
-        return self.prefix + key if self.is_scoped(key) else key
+        key_str = str(key)
+        if _is_reserved_namespace_key(key_str):
+            raise ValueError(f"reserved namespace prefix in checkpoint key: {key!r}")
+        return self.prefix + key_str if self.is_scoped(key_str) else key_str
 
     def info(self, key):
+        if _is_reserved_namespace_key(str(key)):
+            return None
         return super().info(self.physical_key(key))
+
+    def _lookup_many(self, keys):
+        index = _index(self.path)
+        with index.lock:
+            self._refresh(index)
+            names = _Names(index.records, self)
+            return {key: names.get(key) for key in keys}
 
     def _records_snapshot(self):
         records, verified = super()._records_snapshot()

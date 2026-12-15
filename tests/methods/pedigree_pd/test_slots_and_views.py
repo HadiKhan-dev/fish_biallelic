@@ -17,14 +17,14 @@ from haplotype_reconstruction.store.container import CheckpointFile, CheckpointM
 
 
 def _edges(pairs, sample_ids, orientation):
-    parents_mat = np.asarray(pairs, dtype=np.int64)
+    parents_mat, _, _ = orientation.orient(np.asarray(pairs, dtype=np.int64))
     children, slot_index = np.nonzero(parents_mat >= 0)
     parents = parents_mat[children, slot_index].astype(np.int64)
-    slot_index = slots.orient_edges(parents, children.astype(np.int64), slot_index.astype(np.int64), orientation)
-    order = np.lexsort((slot_index, children))
-    children, parents, slot_index = children[order].astype(np.int64), parents[order], slot_index[order]
     minimum = np.sum(parents_mat >= 0, axis=1, dtype=np.int64)
-    return ParentEdges(tuple(sample_ids), parents, children, slot_index, minimum, np.full(len(sample_ids), 2, dtype=np.int64))
+    return ParentEdges(
+        tuple(sample_ids), parents, children.astype(np.int64), slot_index.astype(np.int64),
+        minimum, np.full(len(sample_ids), 2, dtype=np.int64),
+    )
 
 
 @pytest.mark.method_unit("pd24")

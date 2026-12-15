@@ -44,10 +44,10 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...contracts.painting import state_alt_probabilities
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from ..painting.parameters import INFORMATIVE_SPREAD
 from ..shared.cohort import gather_laws
 from ..shared.observation import misread_unordered
@@ -55,31 +55,20 @@ from ..shared.observation import misread_unordered
 __all__ = ["design_effects", "painting_mixed", "held_out_pair_masses", "held_out_masses", "carrier_pairs",
            "carrier_labels", "carrier_masses"]
 
-def _ro(dtype, ndim):
-    return types.Array(dtype, ndim, "C", readonly=True, aligned=True)
-
-
 # Every kernel input is a read-only C-contiguous view (_frozen): frozen painting records (states, bins, the stored
 # pairs) and freshly computed arrays then share one declared layout, so the warm-up compiles the signature the refit
 # calls (4.34 review B #1).
-_OVERLOADS = {
-    "_site_log_factor": (
-        (_ro(types.float64, 3), types.int64, types.int64, types.float64, types.float64, types.boolean, types.float64,
-         types.float64),
-    ),
-    "_painting_mixed": (
-        (_ro(types.float64, 3), _ro(types.int64, 1), _ro(types.float64, 3), _ro(types.boolean, 2), types.float64,
-         types.float64, _ro(types.int64, 1)),
-    ),
-    "_held_out_kernel": (
-        (_ro(types.float64, 3), _ro(types.boolean, 2), _ro(types.float64, 2), _ro(types.float64, 1),
-         _ro(types.int64, 1), _ro(types.float64, 2), _ro(types.uint8, 4), _ro(types.float32, 3),
-         _ro(types.int64, 3), types.float64),
-    ),
-    "_carrier_bin_masses": (
-        (_ro(types.uint8, 4), _ro(types.float32, 3), _ro(types.int64, 3)),
-    ),
-}
+_OVERLOADS = overload_table(
+    {
+        "_site_log_factor": "f64[3]:ro, i64*2, f64*2, b, f64*2",
+        "_painting_mixed": "f64[3]:ro, i64[1]:ro, f64[3]:ro, b[2]:ro, f64*2, i64[1]:ro",
+        "_held_out_kernel": (
+            "f64[3]:ro, b[2]:ro, f64[2]:ro, f64[1]:ro, i64[1]:ro, "
+            "f64[2]:ro, u8[4]:ro, f32[3]:ro, i64[3]:ro, f64"
+        ),
+        "_carrier_bin_masses": "u8[4]:ro, f32[3]:ro, i64[3]:ro",
+    }
+)
 
 
 def _frozen(array, dtype):
@@ -163,9 +152,9 @@ def _held_out_kernel(mixed, observed, alt, background, site_bin, divisor, pair_s
                 if s0 == a1 or s1 == a1:
                     row1 += term
             if not held:
-                out[sample, site, 0] = pair
-                out[sample, site, 1] = row0
-                out[sample, site, 2] = row1
+                out[sample, site, 0] = min(1.0, pair)
+                out[sample, site, 1] = min(1.0, row0)
+                out[sample, site, 2] = min(1.0, row1)
                 continue
             if remainder > 0.0:
                 factor = _site_log_factor(mixed, sample, site, background[site], background[site], False,
@@ -421,7 +410,7 @@ def _carrier_bin_masses(pair_states, pair_masses, carriers):
                     row0 += mass
                 if s0 == a1 or s1 == a1:
                     row1 += mass
-            out[sample, b, 0] = pair
-            out[sample, b, 1] = row0
-            out[sample, b, 2] = row1
+            out[sample, b, 0] = min(1.0, pair)
+            out[sample, b, 1] = min(1.0, row0)
+            out[sample, b, 2] = min(1.0, row1)
     return out

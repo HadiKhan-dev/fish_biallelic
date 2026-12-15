@@ -34,9 +34,9 @@ from numpy.typing import NDArray
 from scipy.special import expit
 
 from ...contracts.selection import PathFit
-from ...core.ties import TieCensus, census
+from ...core.ties import TieCensus, census, fixed_policy
 from .objective import ContextFounders, edit_ball_code, regularizer
-from .parameters import EXACT_FIRST_UPDATE_MAX_K, FLIP_TIE, PathSearchParameters
+from .parameters import EXACT_FIRST_UPDATE_MAX_K, FLIP_TIE, FREQ_TAIL_COUNTS_GAIN, PathSearchParameters
 from ..shared.copying_model import COUNTS, EXACT, FLIPS, PathState, PathWorkspace, PreparedBlock, WorkspaceBuffers
 
 __all__ = [
@@ -63,14 +63,15 @@ def tied_within(values: NDArray[np.float64], tie: float = FLIP_TIE, *, reverse: 
     return np.flatnonzero(flat >= best - tie * abs(best))
 
 
-def _tied_move(panel, frequencies, moves, workspace, objective):
+def _tied_move(panel, frequencies, moves, workspace, objective, tolerance=1e-6):
     """Among tied GEM moves ((founder, sites to flip), gains within FLIP_TIE), the one whose flipped
     panel has the best exact objective, as (founder, changed, trial panel, trial log likelihood).
     Moves that duplicate a row are skipped ("collision" when every move does). Objectives within
-    FLIP_TIE x |best objective gain| of the best are tied: if they lead to one panel (the same rows
-    and frequencies in canonical order, i.e. a relabelling) any of them is that move; if they lead
-    to different panels, None (the data cannot decide: the caller stops the ascent, keep-current
-    being the stated prior)."""
+    FLIP_TIE x |best objective gain| of the best are tied: when multiple distinct moves tie (e.g.,
+    independent or unobserved prior flips across founders with f != 0.5), test flipping the entire
+    tie class simultaneously (row-permutation invariant) and accept if it avoids row collisions and
+    improves strictly over every single tied move; otherwise return None (mutually-exclusive tie:
+    keep-current)."""
     candidates = []
     for founder, changed in moves:
         trial = panel.copy()
@@ -84,20 +85,29 @@ def _tied_move(panel, frequencies, moves, workspace, objective):
         return "collision"
     best = max(candidate[0] for candidate in candidates)
     tied = [candidate for candidate in candidates if candidate[0] >= best - FLIP_TIE * abs(best)]
-    identities = set()
-    for _gain, _founder, _changed, trial, _score in tied:
-        rows, mass = canonical(trial, frequencies)
-        identities.add((rows.tobytes(), mass.tobytes()))
-    if len(identities) > 1:
-        return None
-    _gain, founder, changed, trial, score = tied[0]
-    return founder, changed, trial, score
+    if len(tied) == 1:
+        _gain, founder, changed, trial, score = tied[0]
+        return founder, changed, trial, score
+    combined = np.zeros(panel.shape, dtype=bool)
+    for _gain, founder, changed, _trial, _score in tied:
+        combined[founder, changed] = True
+    trial_all = np.where(combined, 1 - panel, panel)
+    if not has_duplicate_rows(trial_all):
+        all_score = workspace.state(trial_all, frequencies, COUNTS)["log_likelihood"]
+        all_gain = (
+            all_score
+            + regularizer(trial_all, frequencies, site_frequency=workspace.prepared.site_frequency)
+            - objective
+        )
+        if all_gain > tolerance and all_gain > best + max(tolerance, FLIP_TIE * abs(best)):
+            return -1, combined, trial_all, all_score
+    return None
 
 
 def canonical_order(panel: NDArray[np.int64]) -> np.ndarray:
     """Permutation putting distinct binary rows in lexicographic order (stable)."""
     panel = np.asarray(panel)
-    if len(panel) <= 1:
+    if len(panel) <= 1 or panel.shape[1] == 0:
         return np.arange(len(panel))
     return np.lexsort(panel.T[::-1])
 
@@ -350,7 +360,9 @@ def _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace
     return None
 
 
-def _context_snaps(panel, frequencies, score, workspace, context, selection, search_config):
+def _context_snaps(
+    panel, frequencies, score, workspace, context, selection, search_config, *, reverse: bool = False
+):
     """Selection-aware one-bit completion of a context round's fit.
 
     The GEM climbs the context-free objective, so an allele the data do not inform (exact one-bit likelihood gain
@@ -361,10 +373,11 @@ def _context_snaps(panel, frequencies, score, workspace, context, selection, sea
     edit-code saving of that matched pair, log V(n_f, d) - log V(n_f, d - 1): the current description stays feasible
     after the flip, so the selection value rises by at least the bound. A step needs the largest bound above the
     decision tolerance; the bounds within the tolerance of that largest one are one tie class (one band, not a chain),
-    decided by content: the flip whose resulting panel, rows in canonical order, has the smallest bytes (streamed:
-    only that trial is kept). Its bound is strictly positive and the step is accepted only if the recomputed value
-    rises. Flips that would make two rows equal are not proposed (changing K belongs to the outer search). Each step
-    solves one matching and scores one panel, O(K^3 + K L), plus O(K L log K) per tie-class member.
+    decided by content: the flip whose resulting panel, rows in canonical order, has the smallest bytes (largest under
+    ``reverse=True``; streamed: only that trial is kept). Its bound is strictly positive and the step is accepted only
+    if the recomputed value rises. Flips that would make two rows equal are not proposed (changing K belongs to the
+    outer search). Each step solves one matching and scores one panel, O(K^3 + K L), plus O(K L log K) per tie-class
+    member.
 
     The proposals are taken together when they can be, at most one per site (the largest bound; a site
     whose two largest bounds lie within the tolerance keeps its alleles): the bounds of different sites add for the
@@ -376,6 +389,7 @@ def _context_snaps(panel, frequencies, score, workspace, context, selection, sea
     Returns (panel, frequencies, log likelihood, selection value, snaps, tied steps) or None when no step is
     taken; snaps counts flipped alleles."""
     tolerance = search_config.decision_tolerance
+    snap_reverse = fixed_policy("selection.fit.snap", tolerance, reverse=reverse).reverse
     value = selection(panel, frequencies, score)
     snaps = tied_steps = 0
     rows, length = panel.shape
@@ -439,7 +453,7 @@ def _context_snaps(panel, frequencies, score, workspace, context, selection, sea
                 key = panel[canonical_order(panel)].tobytes()
                 panel[k, site] = 1 - panel[k, site]
                 members += 1
-                if best_key is None or key < best_key:
+                if best_key is None or (key > best_key if snap_reverse else key < best_key):
                     best_key, best_move = key, (k, site)
         tied_steps += int(members > 1)
         trial = panel.copy()
@@ -500,10 +514,13 @@ def fit_fixed(
     # a start's frequencies are a guess (uniform, or a drop's, merge's or add's rescaling), and flips chosen at them
     # can lead the ascent to a worse fixed point; the first flips use the gains at the first EM frequencies.
     gem = False
+    in_freq_tail = False
     trial_score: float | None
     founder: int | np.integer
-    for update in range(search_config.update_backstop(len(panel), panel.shape[1])):
+    backstop = search_config.update_backstop(len(panel), panel.shape[1])
+    for update in range(backstop):
         if gem:
+            in_freq_tail = False
             state = workspace.state(panel, frequencies, FLIPS)
             expected = state["flip_gains"]
             positive = np.where(expected > tolerance, expected, 0.0)
@@ -540,8 +557,8 @@ def fit_fixed(
                             continue
                 # Every gaining site tied, a row collision, or (rounding) no rise: the single-founder GEM step at
                 # fixed frequencies. Tied founders: the data decide by the exact objective after each
-                # founder's flip; a remaining tie between different panels stops the ascent here (keep-current, a
-                # stated prior), never a row-order choice.
+                # founder's flip; additive simultaneous flips resolve symmetric prior/independent ties, while a
+                # remaining mutually-exclusive tie stops the ascent here (keep-current, a stated prior).
                 founders = tied_within(sums)
                 trial = trial_score = None
                 if len(founders) == 1:
@@ -555,10 +572,23 @@ def fit_fixed(
                     trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
                 else:
                     moves = [(int(a), positive[int(a)] > 0) for a in founders]
-                    choice = _tied_move(panel, frequencies, moves, workspace, objective)
+                    choice = _tied_move(panel, frequencies, moves, workspace, objective, tolerance=tolerance)
                     if choice == "collision":
                         termination = "row_collision_requires_outer_selection"
                         break
+                    if choice is None:
+                        # Mixed-tie fallback: flip all purely-prior tied sites simultaneously so undetermined
+                        # alleles still move to the cohort's more frequent allele (ls03).
+                        prior_mask = (positive > 0) & (np.abs(state["data_flip_gains"]) <= tolerance)
+                        if prior_mask.any():
+                            trial_prior = np.where(prior_mask, 1 - panel, panel)
+                            if not has_duplicate_rows(trial_prior):
+                                prior_score = workspace.state(trial_prior, frequencies, COUNTS)["log_likelihood"]
+                                prior_obj = prior_score + regularizer(
+                                    trial_prior, frequencies, site_frequency=prepared.site_frequency
+                                )
+                                if prior_obj > objective + tolerance:
+                                    choice = (-1, prior_mask, trial_prior, prior_score)
                     if choice is None:
                         converged = True
                         termination = "tied_flips"
@@ -574,13 +604,12 @@ def fit_fixed(
                         best = (value, panel.copy(), frequencies.copy(), score, update)
                 continue
         # A state without positive expected flip gains: a frequency EM step, then the flip check at the new
-        # frequencies; a frequency-only tail checks flips after every iterate. The step's E-step computes the
-        # exact one-bit gains in the same pass (a stationary state needs them; a FLIPS pass would be redone at
-        # EXACT), except at the first update of a panel with more than EXACT_FIRST_UPDATE_MAX_K founders. Every level
-        # computes its lower statistics identically, so the level choice changes no value, only which passes run.
+        # frequencies. Once in a stationary frequency-only tail with gain > FREQ_TAIL_COUNTS_GAIN, use COUNTS
+        # (1.8x faster than EXACT) until frequency_gain drops to FREQ_TAIL_COUNTS_GAIN, then re-verify EXACT.
         state = workspace.state(panel, frequencies, COUNTS)
         trial_frequencies = _map_frequencies(state, len(panel))
-        level = EXACT if (update or len(panel) <= EXACT_FIRST_UPDATE_MAX_K) else FLIPS
+        use_counts_tail = in_freq_tail and (update + 1 < backstop)
+        level = COUNTS if use_counts_tail else (EXACT if (update or len(panel) <= EXACT_FIRST_UPDATE_MAX_K) else FLIPS)
         trial_score = workspace.state(panel, trial_frequencies, level)["log_likelihood"]
         trial_objective = trial_score + regularizer(panel, trial_frequencies, site_frequency=prepared.site_frequency)
         frequency_gain = 0.0
@@ -592,9 +621,15 @@ def fit_fixed(
                 value = selection(panel, frequencies, score)
                 if value > best[0]:
                     best = (value, panel.copy(), frequencies.copy(), score, update)
+        if use_counts_tail:
+            if frequency_gain > FREQ_TAIL_COUNTS_GAIN:
+                continue
+            in_freq_tail = False
+            level = EXACT
         state = workspace.state(panel, frequencies, level)
         gains = state["flip_gains"]
         if (gains > tolerance).any():
+            in_freq_tail = False
             gem = True  # the next update's joint step uses these statistics
             continue
         # A conditional one-bit improvement can escape a stationary GEM point (checked with the exact marginal
@@ -606,10 +641,12 @@ def fit_fixed(
         cells = [int(cell) for cell in tied_within(exact) if exact.flat[int(cell)] > tolerance]
         if not cells:
             if frequency_gain > tolerance:
+                in_freq_tail = frequency_gain > FREQ_TAIL_COUNTS_GAIN
                 continue
             converged = True
             termination = "conditional_fixed_point"
             break
+        in_freq_tail = False
         trial = trial_score = None
         batch = _batch_escape(panel, frequencies, exact, tolerance, workspace, objective)
         if batch is not None:
@@ -625,7 +662,7 @@ def fit_fixed(
                 one = np.zeros(panel.shape[1], dtype=bool)
                 one[site] = True
                 moves.append((int(a), one))
-            choice = _tied_move(panel, frequencies, moves, workspace, objective)
+            choice = _tied_move(panel, frequencies, moves, workspace, objective, tolerance=tolerance)
             if choice == "collision":
                 termination = "row_collision_requires_outer_selection"
                 break
@@ -668,7 +705,9 @@ def fit_fixed(
             objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     snaps = snap_ties = 0
     if selection is not None and context is not None and len(context):
-        snapped = _context_snaps(panel, frequencies, score, workspace, context, selection, search_config)
+        snapped = _context_snaps(
+            panel, frequencies, score, workspace, context, selection, search_config, reverse=reverse
+        )
         if snapped is not None:
             panel, frequencies, score, selected_selection, snaps, snap_ties = snapped
             converged = False

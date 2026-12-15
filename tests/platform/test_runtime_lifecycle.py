@@ -106,7 +106,7 @@ def task_reply(task, value, duration, *, thread_usage=((1, 1.0), (2, 1.0)), wait
     )
 
 
-def test_invocation_records_nested_stage_stack_products_and_each_task_attempt(tmp_path, caplog):
+def test_invocation_records_each_task_attempt_and_summaries(tmp_path, caplog):
     target = tmp_path / "invocation.log"
     task = Task(
         TaskKey("fixture", "parent", "c1"),
@@ -117,37 +117,19 @@ def test_invocation_records_nested_stage_stack_products_and_each_task_attempt(tm
     )
     child = Task(TaskKey("fixture", "child", "c1"), echo, (1,))
     with records.record_run(tmp_path, "run", target) as run:
-        with run.stage("outer", None):
-            with run.stage("inner", "c1"):
-                assert run.current_contig() == "c1"
-                run.publish(force=True)
-                view = json.loads(run.path.read_text())
-                assert [stage["stage"] for stage in view["active_stages"]] == ["outer", "inner"]
-                run.task_finished(task, task_reply(task, Deferred("write claim"), 2.0, thread_usage=()))
-                run.task_finished(task, task_reply(task, Expansion((child,), task), 4.0))
-                for _ in range(10):
-                    run.task_finished(child, task_reply(child, 1, 2.0, wait=2.0))
-            assert run.current_contig() is None
-            product = {"rows": [9]}
-            run.add_product("synthetic", "c1", product)
-            product["rows"].append(13)
-            run.published({"c1:primary": "a" * 64})
+        run.task_finished(task, task_reply(task, Deferred("write claim"), 2.0, thread_usage=()))
+        run.task_finished(task, task_reply(task, Expansion((child,), task), 4.0))
+        for _ in range(10):
+            run.task_finished(child, task_reply(child, 1, 2.0, wait=2.0))
+        run.published({"c1:primary": "a" * 64})
         run.clean_stop()
 
     loaded = json.loads(run.path.read_text())
     from haplotype_reconstruction.core.release import writer_release
 
     assert loaded["release"] == writer_release()
-    assert loaded["state"] == "clean_stop" and loaded["active_stages"] == []
-    assert run.snapshot().document()["state"] == "clean_stop"
-    assert loaded["products"] == {"synthetic": {"c1": {"rows": [9]}}}
+    assert loaded["state"] == "clean_stop"
     assert loaded["published_identities"] == {"c1:primary": "a" * 64}
-    inner, outer = loaded["stages"]
-    assert (inner["stage"], outer["stage"]) == ("inner", "outer")
-    assert outer["inclusive_seconds"] >= inner["inclusive_seconds"] > 0
-    assert outer["inclusive_seconds"] == pytest.approx(
-        outer["exclusive_seconds"] + inner["inclusive_seconds"], abs=1e-8, rel=0.0
-    )  # Same measured intervals accumulated as float64.
     assert sum("checkpoint storage is limiting throughput" in event.message for event in caplog.records) == 1
 
     data = records.task_summaries(loaded)["fixture"]
@@ -178,15 +160,14 @@ def test_invocation_records_nested_stage_stack_products_and_each_task_attempt(tm
         (KeyboardInterrupt("fixture signal"), "interrupted"),
     ],
 )
-def test_invocation_failure_and_interrupt_keep_task_and_stage_records(tmp_path, error, state):
+def test_invocation_failure_and_interrupt_keep_task_records(tmp_path, error, state):
     key = TaskKey("fixture", "stopped", "c1")
     with pytest.raises(type(error), match="fixture"):
         with records.record_run(tmp_path, "run", tmp_path / "log") as run:
-            with run.stage("step", "c1"):
-                records.record_task_failure(key, error)
-                raise error
+            records.record_task_failure(key, error)
+            raise error
     data = json.loads(run.path.read_text())
-    assert data["state"] == state and data["stages"][0]["state"] == state
+    assert data["state"] == state
     assert data["error"] == f"{type(error).__name__}: {error}"
     assert records.task_summaries(data)["fixture"]["failures"] == 1
     (failed,) = records.record_tasks(run.path)

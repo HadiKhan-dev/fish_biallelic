@@ -1,6 +1,6 @@
 """Build the exact founder-visible evidence used throughout assembly.
 
-Owns masking, the centred observation view, float32 casting and depth-row content keys (U01).
+Owns masking, the centred observation view, and float32 casting (U01).
 Memory allocation/attachment and record decoding belong to the stage adapter.
 Method: docs/methods/assembly.md#evidence.
 
@@ -53,14 +53,13 @@ from __future__ import annotations
 
 from ..shared.observation import misread_unordered
 
-import hashlib
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numpy.typing import NDArray
 
 from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
@@ -69,22 +68,9 @@ from haplotype_reconstruction.contracts.roles import freeze_record_arrays
 from haplotype_reconstruction.core.immutable import declare_immutable
 from haplotype_reconstruction.core.kernels import kernel
 
-_READ_F64 = tuple(types.Array(types.float64, 3, "C", readonly=r) for r in (False, True))
-_READ_BOOL2 = tuple(types.Array(types.boolean, 2, "C", readonly=r) for r in (False, True))
-_READ_BOOL1 = tuple(types.Array(types.boolean, 1, "C", readonly=r) for r in (False, True))
-_READ_LOO = tuple(types.Array(types.float32, 3, "C", readonly=r) for r in (False, True))
-a32 = types.float32[:, :, ::1]
-bo = types.boolean[:, ::1]
-
 
 @kernel(
-    overloads=tuple(
-        (f64, b2, b1, q, types.float64, types.float64, a32, a32, bo)
-        for f64 in _READ_F64
-        for b2 in _READ_BOOL2
-        for b1 in _READ_BOOL1
-        for q in _READ_LOO
-    ),
+    overloads="f64[3]:?, b[2]:?, b[1]:?, f32[3]:?, f64*2, f32[3]*2, b[2]",
     parallel=True,
     cache=True,
     nogil=True,
@@ -125,13 +111,7 @@ def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, ne
 
 
 @kernel(
-    overloads=tuple(
-        (f64, b2, b1, q, types.float64, types.float64, a32, a32)
-        for f64 in _READ_F64
-        for b2 in _READ_BOOL2
-        for b1 in _READ_BOOL1
-        for q in _READ_LOO
-    ),
+    overloads="f64[3]:?, b[2]:?, b[1]:?, f32[3]:?, f64*2, f32[3]*2",
     parallel=True,
     cache=True,
     nogil=True,
@@ -175,12 +155,7 @@ def _fill_views_borrowed(likelihoods, observed, kept, cohort, epsilon, allele_mi
 
 
 @kernel(
-    overloads=tuple(
-        (f64, b1, q, types.int64[::1], bo)
-        for f64 in _READ_F64
-        for b1 in _READ_BOOL1
-        for q in _READ_LOO
-    ),
+    overloads="f64[3]:?, b[1]:?, f32[3]:?, i64[1], b[2]",
     parallel=True,
     cache=True,
     nogil=True,
@@ -206,26 +181,13 @@ def _clear_zero_background(likelihoods, kept, cohort, falsified, seen):
                 seen[sample, site] = False
 
 
-_READ_F32 = tuple(types.Array(types.float32, 3, "C", readonly=r) for r in (False, True))
-_READ_OPERATORS = tuple(types.Array(types.float64, 4, "C", readonly=r) for r in (False, True))
-_READ_LAWS = tuple(types.Array(types.float64, 3, "C", readonly=r) for r in (False, True))
-_READ_STAY = tuple(types.Array(types.float32, 2, "C", readonly=r) for r in (False, True))
-s32 = types.float32[:, ::1]
-
 READ_CLASSES = 3
 """Classes of the read chain the correction reads (science.shared.reads at minor = 0): 0 reads of both homologues,
 1 and 2 reads of one homologue only."""
 
 
 @kernel(
-    overloads=tuple(
-        (view, b1, b1b, operators, laws, s32, s32)
-        for view in _READ_F32
-        for b1 in _READ_BOOL1
-        for b1b in _READ_BOOL1
-        for operators in _READ_OPERATORS
-        for laws in _READ_LAWS
-    ),
+    overloads="f32[3]:?, b[1]:?*2, f64[4]:?, f64[3]:?, f32[2]*2",
     parallel=True,
     cache=True,
     nogil=True,
@@ -285,13 +247,7 @@ def _read_stay(scoring, objective, uncorrected, operators, laws, phi_left, phi_r
 
 
 @kernel(
-    overloads=tuple(
-        (f64, q, sl, sr, types.float64, types.float64, a32, types.int64[::1], types.float64[::1])
-        for f64 in _READ_F64
-        for q in _READ_LOO
-        for sl in _READ_STAY
-        for sr in _READ_STAY
-    ),
+    overloads="f64[3]:?, f32[3]:?, f32[2]:?*2, f64*2, f32[3], i64[1], f64[1]",
     parallel=True,
     cache=True,
     nogil=True,
@@ -373,6 +329,7 @@ class ReadMemory:
     objective: NDArray[np.bool_]
     operators: Callable[[int, int], tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]]
     report: Callable[[dict], None] | None = None
+    pilot_width: int = 33
 
 
 def correct_scoring(likelihoods, loo, scoring, memory: ReadMemory, first: int, epsilon: float, allele_misread: float):
@@ -420,32 +377,68 @@ def _borrowed(observed: np.ndarray) -> np.ndarray:
     return view
 
 
-def depth_row_keys(counts, observed, kept, *, map_work=map):
-    """Unseeded SHA256 of each founder-visible int64 total-depth vector, for the rows of ``counts`` int[n, L, 2].
+DEPTH_ROWS = 32  # upper cap on rows per evidence batch (scratch bound only)
+DEFAULT_PILOT_WIDTH = 33  # upper pilot width of adaptive_offset_operators
+DEFAULT_DEPTH_BUDGET_BYTES = 2 << 30  # per-contig evidence batch scratch cap (2 GiB)
 
-    Non-discovery and unobserved cells are zero. Canonical little-endian bytes make the exact
-    integer content independent of machine byte order. Neither likelihoods nor sample labels enter.
-    Depths are summed DEPTH_ROWS rows at a time to bound scratch storage; the caller
-    supplies the ordered map over independent row hashes.
+
+def _available_memory_bytes() -> int | None:
+    """Best-effort live available RAM (respecting Linux cgroup v1/v2 limits if present); pure stdlib."""
+    avail: int | None = None
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    for limit_path, usage_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            with open(limit_path, encoding="ascii") as lf, open(usage_path, encoding="ascii") as uf:
+                raw_lim = lf.read().strip()
+                if raw_lim == "max":
+                    continue
+                lim = int(raw_lim)
+                if lim <= 0 or lim >= (1 << 60):
+                    continue
+                used = int(uf.read().strip())
+                cg_avail = max(0, lim - used)
+                avail = cg_avail if avail is None else min(avail, cg_avail)
+                break
+        except (OSError, ValueError):
+            continue
+    return avail
+
+
+def depth_batch_rows(
+    sites: int,
+    *,
+    pilot_width: int = DEFAULT_PILOT_WIDTH,
+    budget_bytes: int | None = None,
+    read_memory: bool = True,
+) -> int:
+    """Dynamic sample-batch size in [1, DEPTH_ROWS] bounded by live memory headroom (A36-14b).
+
+    With read-sharing correction active, ``adaptive_offset_operators`` allocates three float64
+    ``[rows, L, pilot_width]`` buffers (``3 * L * pilot_width * 8`` bytes per row); without it,
+    ``CodedLikelihoods.gather`` allocates ``float64[rows, L, 3]`` (``3 * L * 8`` bytes per row).
+    Pure execution scratch sizing: never alters any numerical value.
     """
-    excluded = ~np.asarray(kept, dtype=bool)
-    keys: list[bytes] = []
-    for first in range(0, observed.shape[0], DEPTH_ROWS):
-        stop = min(observed.shape[0], first + DEPTH_ROWS)
-        depth = np.asarray(counts[first:stop]).sum(axis=2, dtype=np.int64).astype("<i8", copy=False)
-        depth[~np.asarray(observed[first:stop], dtype=bool)] = 0
-        depth[:, excluded] = 0
-        rows = [np.ascontiguousarray(row) for row in depth]
-        keys.extend(map_work(_sha256, rows))
-        del depth, rows
-    return tuple(keys)
-
-
-DEPTH_ROWS = 32  # rows per evidence batch (scratch bound only)
-
-
-def _sha256(row):
-    return hashlib.sha256(row).digest()
+    n_sites = max(0, int(sites))
+    if n_sites == 0:
+        return DEPTH_ROWS
+    if budget_bytes is None:
+        avail = _available_memory_bytes()
+        budget = DEFAULT_DEPTH_BUDGET_BYTES if avail is None else min(DEFAULT_DEPTH_BUDGET_BYTES, avail // 8)
+    else:
+        budget = max(0, int(budget_bytes))
+    width = max(1, int(pilot_width)) if read_memory else 1
+    per_row = max(1, 3 * n_sites * width * 8)
+    return max(1, min(DEPTH_ROWS, budget // per_row))
 
 
 def _default_allocate(shape: tuple[int, ...], dtype: Any, _role: str) -> np.ndarray:
@@ -488,9 +481,6 @@ class AssemblyEvidence:
     observed: NDArray[np.bool_]
     kept: NDArray[np.bool_]
     identity: str
-    depth_keys: tuple[bytes, ...] | None = field(default=None, repr=False)
-    cohort: NDArray[np.float64] | None = field(default=None, repr=False)
-    """Optional float64 [L, 3] cohort genotype frequencies (unused by assembly joins; None by default)."""
     corrected: bool = False
     """Whether scoring carries the read-sharing correction: some cell of the view differs from the centred view
     (neutral). The linker then reads neutral, and the join and the refinement surrogate charge the
@@ -510,14 +500,12 @@ class AssemblyEvidence:
 
     @property
     def nbytes(self) -> int:
-        keys = 0 if self.depth_keys is None else sum(map(len, self.depth_keys))
         neutral = (
             0
             if self.neutral is None or np.shares_memory(self.neutral, self.scoring)
             else self.neutral.nbytes
         )
-        cohort = 0 if self.cohort is None else self.cohort.nbytes
-        return int(neutral + self.scoring.nbytes + self.observed.nbytes + keys + cohort)
+        return int(neutral + self.scoring.nbytes + self.observed.nbytes)
 
     def founder_evidence(self) -> SelectionEvidence:
         """Borrow the neutral view before its final-assembly lifetime ends."""
@@ -538,26 +526,31 @@ class AssemblyEvidence:
         kept,
         identity: str,
         *,
-        counts=None,
-        depth_keys=None,
-        cohort=None,
         loo,
         outlier_rate: float,
         allele_misread: float = 0.0,
         memory: ReadMemory | None = None,
         allocate: Callable[[tuple[int, ...], Any, str], np.ndarray] | None = None,
         scoring_identity: str | None = None,
+        budget_bytes: int | None = None,
     ) -> AssemblyEvidence:
         """Build the exact centred float32 views (module docstring) from normalised likelihoods, their observed flags,
         the kept sites, the compact leave-one-out laws ``loo`` and the run's ``outlier_rate``. ``memory``: the read
         chain of the scoring view's read-sharing correction (None: scoring aliases neutral, saving a full copy).
-        ``allocate``: optional ``(shape, dtype, role) -> ndarray`` allocator (stage shared memory); ``scoring_identity``:
-        optional verified upstream identity of the scoring tensor."""
+        ``allocate``: optional ``(shape, dtype, role) -> ndarray`` allocator (stage shared memory);
+        ``scoring_identity``: optional verified upstream identity of the scoring tensor; ``budget_bytes``: optional
+        live scratch budget for sizing the sample batch (pure execution sizing, bit-identical output)."""
         loo = np.ascontiguousarray(loo, dtype=np.float32)
         epsilon = float(outlier_rate)
         if loo.shape != (*likelihoods.shape[:2], 2) or not 0.0 <= epsilon < 1.0:
             raise ValueError("assembly evidence needs every site's cohort genotype frequencies and a rate in [0, 1)")
         alloc = _default_allocate if allocate is None else allocate
+        batch_rows = depth_batch_rows(
+            likelihoods.shape[1],
+            pilot_width=memory.pilot_width if memory is not None else 1,
+            budget_bytes=budget_bytes,
+            read_memory=memory is not None,
+        )
         # The observed flags of the views are (observed & kept) with non-positive background cells
         # cleared. When every site is kept and every active cell has background > 0 they ARE the input
         # flags, borrowed read-only with zero [N, L] bool allocation; if any active cell has
@@ -567,14 +560,12 @@ class AssemblyEvidence:
             scoring = alloc(likelihoods.shape, np.float32, "scoring")
             neutral = scoring if memory is None else alloc(likelihoods.shape, np.float32, "neutral")
             seen = None if borrow else np.empty(observed.shape, dtype=np.bool_)
-            if depth_keys is None and counts is not None:
-                depth_keys = depth_row_keys(counts, observed, kept)
-            # Gather and fill DEPTH_ROWS samples at a time so the sample-parallel kernel has
-            # work for its team while the decoded slice stays small.
+            # Gather and fill batch_rows samples at a time so the sample-parallel kernel has
+            # work for its team while the decoded/offset scratch stays within headroom.
             kept_c = np.ascontiguousarray(kept, dtype=np.bool_)
             parts = []
-            for first in range(0, likelihoods.shape[0], DEPTH_ROWS):
-                stop = min(likelihoods.shape[0], first + DEPTH_ROWS)
+            for first in range(0, likelihoods.shape[0], batch_rows):
+                stop = min(likelihoods.shape[0], first + batch_rows)
                 values = likelihoods.gather(slice(first, stop), slice(None))
                 if borrow:
                     falsified = _fill_views_borrowed(
@@ -623,15 +614,14 @@ class AssemblyEvidence:
             for array in owned:
                 _freeze_owned(array)
             return cls(
-                np.asarray(positions), neutral, scoring, seen, np.asarray(kept), str(identity), depth_keys,
-                cohort=cohort, corrected=changed, scoring_identity=scoring_identity,
+                np.asarray(positions), neutral, scoring, seen, np.asarray(kept), str(identity),
+                corrected=changed, scoring_identity=scoring_identity,
             )
         observed = dense_observed(observed)
         likelihoods = np.ascontiguousarray(likelihoods, dtype=np.float64)
         kept = np.ascontiguousarray(kept, dtype=np.bool_)
         observed = np.ascontiguousarray(observed, dtype=np.bool_)
-        if depth_keys is None and counts is not None:
-            depth_keys = depth_row_keys(counts, observed, kept)
+        borrow = isinstance(observed, np.ndarray) and bool(np.all(kept))
         scoring = alloc(likelihoods.shape, np.float32, "scoring")
         neutral = scoring if memory is None else alloc(likelihoods.shape, np.float32, "neutral")
         if borrow:
@@ -651,13 +641,13 @@ class AssemblyEvidence:
             borrowed_seen = False
         changed = False
         if memory is not None:
-            # DEPTH_ROWS samples at a time: the chain's operators are 72 bytes per sample-site
+            # batch_rows samples at a time: bounded by live headroom (adaptive_offset_operators scratch).
             parts = [
                 correct_scoring(
-                    likelihoods[first : first + DEPTH_ROWS], loo[first : first + DEPTH_ROWS],
-                    scoring[first : first + DEPTH_ROWS], memory, first, epsilon, allele_misread,
+                    likelihoods[first : first + batch_rows], loo[first : first + batch_rows],
+                    scoring[first : first + batch_rows], memory, first, epsilon, allele_misread,
                 )
-                for first in range(0, likelihoods.shape[0], DEPTH_ROWS)
+                for first in range(0, likelihoods.shape[0], batch_rows)
             ]
             _report(memory, likelihoods.shape[0], parts)
             changed = sum(part[2] for part in parts) > 0
@@ -669,29 +659,8 @@ class AssemblyEvidence:
         for array in owned:
             _freeze_owned(array)  # owned and filled once
         return cls(
-            np.asarray(positions), neutral, scoring, seen, kept, str(identity), depth_keys,
-            cohort=cohort, corrected=changed, scoring_identity=scoring_identity,
-        )
-
-    @classmethod
-    def from_contig(
-        cls, evidence, identity: str, *, outlier_rate: float, allele_misread: float = 0.0, counts=None, depth_keys=None
-    ) -> AssemblyEvidence:
-        """Build centred assembly views from a ContigEvidence; ``outlier_rate`` the run's rate before the
-        calibration barrier. Dead counts/cohort are not decoded or hashed unless explicitly supplied."""
-        source = replace(evidence, counts=None) if evidence.counts is not None else evidence
-        founder = source.founder_view()
-        return cls.from_likelihoods(
-            founder.positions,
-            founder.likelihoods,
-            founder.observed,
-            founder.discovery_sites,
-            identity,
-            counts=counts,
-            depth_keys=depth_keys,
-            cohort=None,
-            loo=evidence.loo_frequencies,
-            outlier_rate=outlier_rate, allele_misread=allele_misread,
+            np.asarray(positions), neutral, scoring, seen, kept, str(identity),
+            corrected=changed, scoring_identity=scoring_identity,
         )
 
 
@@ -708,8 +677,6 @@ class AssemblyEvidenceSource:
     observed: NDArray[np.bool_] | PairArray
     kept: NDArray[np.bool_]
     identity: str
-    depth_keys: tuple[bytes, ...] | None
-    cohort: NDArray[np.float64] | None
     loo: NDArray[np.float32]
     outlier_rate: float
     allele_misread: float = 0.0
@@ -723,21 +690,21 @@ class AssemblyEvidenceSource:
         *,
         allocate: Callable[[tuple[int, ...], Any, str], np.ndarray] | None = None,
         scoring_identity: str | None = None,
+        budget_bytes: int | None = None,
     ) -> AssemblyEvidence:
         """The views; ``memory``: the read chain of the scoring view's read-sharing correction (assembly's roles
-        pass it; local selection reads the uncorrected views). Dead depth_keys and cohort are omitted."""
+        pass it; local selection reads the uncorrected views)."""
         return AssemblyEvidence.from_likelihoods(
             self.positions,
             self.likelihoods,
             self.observed,
             self.kept,
             self.identity,
-            depth_keys=None,
-            cohort=None,
             loo=self.loo,
             outlier_rate=self.outlier_rate,
             allele_misread=self.allele_misread,
             memory=memory,
             allocate=allocate,
             scoring_identity=scoring_identity,
+            budget_bytes=budget_bytes,
         )

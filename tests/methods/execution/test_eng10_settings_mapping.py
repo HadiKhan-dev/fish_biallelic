@@ -132,7 +132,6 @@ def test_settings_reach_their_declared_stage_fields(path, tmp_path):
     assert configs.painting.foreign_read_share == 0.2  # stored and read back: exact
     assert configs.relatedness.rate_estimate == "ignore"
     assert configs.relatedness.source_populations == 2
-    assert configs.pedigree.map_scale.mode == "ignore"
     assert configs.export.full_length is False
     # The share is declared, never estimated: without the option the setting's default applies.
     default = stage_configs(load_settings(path, cwd=tmp_path))

@@ -323,14 +323,11 @@ class AssemblyParameters:
         the expected number of ancestry changes of a homologue across them (the copying rate x their mean span in
         Morgans) stays within this value: max(1, 1 + floor(recombination_tolerance / (COPYING_RATE x mean
         component span in Morgans))). Level 1 uses every gap. A proposal limit.
-    read_classes: read-state classes per sample of the final assembly's tail exchange (science.assembly.
-        tail_exchange; 3, the default, 5, 7, 9 = 2 minor + 3 as in the painting; 1 = assembly reads no read state).
-        The move prices every exchange of two founder rows' tails by the cohort's read-state likelihood at the
-        painting's path strength (PaintingParameters.path_divisor) and read-state settings. With more than one
-        class every role's scoring view also takes the read-sharing correction (science.assembly.evidence), always
-        from the three-class chain, and the join and the refinement surrogate charge the copying cost alone
-        (path_strength). With 1 the tail exchange is off, the scoring view is the centred view itself and both keep
-        the shared path divisor.
+    read_classes: read-state classes per sample for assembly's read-sharing correction (3, the default, 5, 7, 9 =
+        2 minor + 3 as in the painting; 1 = assembly reads no read state). With more than one class every role's
+        scoring view takes the bidirectional read-sharing correction (science.assembly.evidence) from the
+        three-class chain, and the join and the refinement surrogate charge the copying cost alone (path_strength).
+        With 1 the scoring view is the centred view itself and both keep the shared path divisor.
     """
 
     batch_size: int = field(
@@ -371,14 +368,10 @@ class AssemblyParameters:
         metadata={
             "units": "classes",
             "provenance": (
-                "Three classes (reads of homologue 1 only, of both, of homologue 2 only) commit the chimeric-join "
-                "repairs of the long-read truth designs; more classes cost as their square; 1 switches the move "
-                "off. On by default since release 4.29: with the copying process's own switch costs the "
-                "site-independent objective accepts some joins that most of the cohort contradicts (a junction "
-                "carried by 11 homologues against 24), and this move, which carries a sample's reads across "
-                "sites, undoes them on the known-truth designs. Its acceptance rule is an empirical hurdle, and "
-                "from the true panel of one simulated chromosome it committed a wrong exchange across a "
-                "high-recombination chromosome end (release 4.28)."
+                "Three classes (reads of homologue 1 only, of both, of homologue 2 only) drive assembly's "
+                "bidirectional read-sharing correction on the scoring view (science.assembly.evidence); 1 "
+                "switches read-sharing off and keeps the shared path divisor. Retained at 3 (1, 3, 5, 7, 9 "
+                "accepted for compatibility) after retiring the post-refinement tail exchange (v4.45.0)."
             ),
         },
     )
@@ -489,7 +482,7 @@ LINKER_LANE_WIDTH = 32
 LINKER_MIN_ROUND_CELLS = 50000
 LINKER_MAX_PRODUCT_LOG_RANGE = 500.0
 LINKER_PROPAGATION_PRODUCT_FOUNDERS = 16
-LINKER_EDGE_PRODUCT_FOUNDERS = 32
+LINKER_EDGE_PRODUCT_FOUNDERS = 12
 
 # --- Diplotype and site exchange settings (science.assembly.exchange) -------------------------------------------
 
@@ -526,6 +519,12 @@ GAP_REFIT_ZERO_CARRIER_MASS = 0.25
 # block to rescue a trapped IBD twin after cavity-zipper convergence, alongside whole-block cavity excess >=
 # GAP_REFIT_ESTABLISHED_CARRIERS and strictly positive whole-block delta_own and delta_mix.
 GAP_REFIT_RESCUE_FLANK_EXCESS = 1.0
+# Per-site noise floor (nats/site; e^2 ~= 7.4x odds) subtracted before summing whole-block cavity allele-flip
+# opposition favouring 1 - h[r, f] over h[r, f] in the post-convergence rescue guard (v4.45.0 M-B06 Part A).
+GAP_REFIT_RESCUE_SITE_FLIP_FLOOR = 2.0
+# Carrier-mass fraction of whole-block cavity excess below which a hurt_base cell with zero site-flip opposition is
+# treated as a garbage-collector selection artifact rather than a chimeric contradiction (v4.45.0 M-B06 Part A).
+GAP_REFIT_RESCUE_HURT_MASS_RATIO = 0.20
 # Maximum own Morgan span per cavity HMM sub-bin (0.50 cM = 0.005 M; release 4.40 H5): dense WGS blocks
 # (<= 0.50 cM) keep 1 sub-bin identically (100% no-op), while wide sparse blocks (4-10 cM) subdivide symmetrically.
 GAP_REFIT_CAVITY_MAX_BIN_MORGANS = 0.005
@@ -604,6 +603,29 @@ class GapRefitParameters:
                 "benchmark + 54-case synthetic truth check: -36,575 missing alleles and +4,501 represented calls "
                 "across 14 real runs including 2 -> 0 unmasked on suite_core chr4, while cutting synthetic "
                 "false-unmasking FP from 112 to 14 with 0 added FN)."
+            ),
+        },
+    )
+    rescue_site_flip_floor: float = field(
+        default=GAP_REFIT_RESCUE_SITE_FLIP_FLOOR,
+        metadata={
+            "units": "nats per site",
+            "provenance": (
+                "Per-site noise floor (2.0 nats, e^2 ~= 7.4x odds) subtracted from each site's cavity allele-flip "
+                "log-odds before summing the whole-block site-flip opposition pos_flip_excess used by the "
+                "post-convergence trapped-IBD rescue guard (v4.45.0 M-B06 Part A founder gate), so diffuse "
+                "genotyping noise does not accumulate into an apparent contradiction on long blocks."
+            ),
+        },
+    )
+    rescue_hurt_mass_ratio: float = field(
+        default=GAP_REFIT_RESCUE_HURT_MASS_RATIO,
+        metadata={
+            "units": "fraction of whole-block cavity excess carrier mass",
+            "provenance": (
+                "A hurt_base cell with pos_flip_excess <= 0 and base carrier mass below 0.20 * max(C_exc, 1e-6) "
+                "is treated as a garbage-collector selection artifact rather than a chimeric contradiction and "
+                "does not veto the rescue (v4.45.0 M-B06 Part A strict hurt guard)."
             ),
         },
     )

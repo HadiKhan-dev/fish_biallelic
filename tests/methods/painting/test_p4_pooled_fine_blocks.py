@@ -56,33 +56,36 @@ def _make_shard(rng, positions_per_sample):
 
 
 def _legacy_pool_positions(shards_by_contig, contigs):
-    """Reference legacy int64 bp-position pooling (coarse-aligned per contig)."""
+    """Reference per-contig symmetric fine-block pooling (coarse-aligned per contig, A37-11)."""
     shard_counts = [np.diff(shards_by_contig[c]["offsets"]) for c in contigs]
     counts = np.sum(shard_counts, axis=0, dtype=np.int64)
     offsets = np.r_[0, counts.cumsum()]
     cursor = offsets[:-1].copy()
     coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
-    positions = np.empty(offsets[-1], dtype=np.int64)
+    fine_blocks = np.empty(offsets[-1], dtype=np.int32)
+    fine_w = observation_fit.SANDWICH_WINDOWS_BP[0]
     coarse = observation_fit.SANDWICH_WINDOWS_BP[-1]
-    pos_origin = 0
+    ratio = coarse // fine_w
+    fine_origin = 0
     for c, lengths in zip(contigs, shard_counts, strict=True):
         shard = shards_by_contig[c]
         local_offsets = shard["offsets"]
         lo_all, hi_all = int(local_offsets[0]), int(local_offsets[-1])
         if hi_all > lo_all:
             active_pos = shard["positions"][lo_all:hi_all]
-            pos_base = int(active_pos.min())
+            pos_min, pos_max = int(active_pos.min()), int(active_pos.max())
             for start, lo, hi in zip(cursor, local_offsets[:-1], local_offsets[1:], strict=True):
                 if hi <= lo:
                     continue
                 stop = start + hi - lo
                 coefficients[start:stop] = shard["coefficients"][lo:hi]
-                positions[start:stop] = shard["positions"][lo:hi] - pos_base + pos_origin
-            span_bp = int(active_pos.max()) - pos_base
-            pos_origin += coarse * (span_bp // coarse + 1)
+                fb_slice, _ = observation_fit.symmetric_fine_blocks(
+                    shard["positions"][lo:hi], pos_min, pos_max, fine_w, coarse
+                )
+                fine_blocks[start:stop] = fb_slice + fine_origin
+            fine_origin += ratio * ((pos_max - pos_min) // coarse + 1)
         cursor += lengths
-    markers = np.zeros(offsets[-1], dtype=np.int32)
-    return observation_fit.Cells(coefficients, offsets, markers, positions)
+    return observation_fit.Cells(coefficients, offsets, fine_blocks=fine_blocks)
 
 
 def _assert_fits_equivalent(fit_a, fit_b):
@@ -170,10 +173,8 @@ def test_pooled_fine_blocks_match_legacy_positions_across_boundaries_gaps_empty_
         legacy = _legacy_pool_positions(shards, order)
         np.testing.assert_array_equal(pooled.offsets, legacy.offsets)
         np.testing.assert_array_equal(pooled.coefficients, legacy.coefficients)
-        # Verify fine_blocks matches legacy positions // 50_000 exactly!
-        np.testing.assert_array_equal(
-            pooled.fine_blocks, (legacy.positions // observation_fit.SANDWICH_WINDOWS_BP[0]).astype(np.int32)
-        )
+        # Verify fine_blocks matches reference per-contig symmetric fine blocks exactly!
+        np.testing.assert_array_equal(pooled.fine_blocks, legacy.fine_blocks)
 
         fit_p4 = observation_fit.fit(pooled, 0.01)
         fit_legacy = observation_fit.fit(legacy, 0.01)
@@ -182,7 +183,7 @@ def test_pooled_fine_blocks_match_legacy_positions_across_boundaries_gaps_empty_
 
 
 def test_sampling_uncertainty_mid_coarse_block_offset_and_empty_fine_blocks():
-    """Mid-coarse-block starting positions (fine_blocks not aligned to 0 mod 10) match legacy positions identically."""
+    """Mid-coarse-block starting positions match symmetric fine_blocks identically (int32 & int64)."""
     rng = np.random.default_rng(44102)
     n_samples, n_sites = 4, 260
     gl, obs = B.likelihoods_from_dosage(rng, rng.integers(0, 3, size=(n_samples, n_sites)), depth=4.0)
@@ -190,12 +191,15 @@ def test_sampling_uncertainty_mid_coarse_block_offset_and_empty_fine_blocks():
     sites = np.arange(n_sites, dtype=np.int64)
     sums = pred.astype(np.float64).sum(axis=0)
     fine_w = observation_fit.SANDWICH_WINDOWS_BP[0]
+    coarse_w = observation_fit.SANDWICH_WINDOWS_BP[-1]
 
     for start_bp in (175_000, 675_000, 1_499_999):
         positions = start_bp + np.arange(n_sites, dtype=np.int64) * 7_500
         cells_pos = observation_fit.collect_cells(gl, obs, sites, pred, sums, n_samples, positions=positions)
-        fb_i32 = (cells_pos.positions // fine_w).astype(np.int32)
-        fb_i64 = (cells_pos.positions // fine_w).astype(np.int64)
+        pmin, pmax = int(cells_pos.positions.min()), int(cells_pos.positions.max())
+        fb_raw, _ = observation_fit.symmetric_fine_blocks(cells_pos.positions, pmin, pmax, fine_w, coarse_w)
+        fb_i32 = fb_raw.astype(np.int32)
+        fb_i64 = fb_raw.astype(np.int64)
         cells_fb32 = observation_fit.Cells(cells_pos.coefficients, cells_pos.offsets, fine_blocks=fb_i32)
         cells_fb64 = observation_fit.Cells(cells_pos.coefficients, cells_pos.offsets, fine_blocks=fb_i64)
 
@@ -245,8 +249,10 @@ def test_pooled_fine_blocks_int32_overflow_guard(monkeypatch):
     )
     pooled_ok, _ = calibration_tasks._pooled_cells(None, {}, ("c_edge",))
     assert pooled_ok.fine_blocks.dtype == np.int32
-    assert int(pooled_ok.fine_blocks[0]) == 0
-    assert int(pooled_ok.fine_blocks[1]) == edge_span // fine_w
+    expected_fb, _ = observation_fit.symmetric_fine_blocks(
+        np.array([0, edge_span], dtype=np.int64), 0, edge_span, fine_w, coarse_w
+    )
+    np.testing.assert_array_equal(pooled_ok.fine_blocks, expected_fb.astype(np.int32))
 
     # Single-contig overflow:
     shards_over_single = {

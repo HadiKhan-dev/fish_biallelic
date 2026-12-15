@@ -207,8 +207,8 @@ class GeneticMapSection:
         "With veto (default) or ignore, use the configured map throughout. With adopt, the early estimate "
         "from relatedness can replace the fallback rate when its quality checks pass, the supplied rate lies "
         "outside the estimated 95 % interval and at least five informative families contributed. This affects "
-        "map-free contigs and stretches beyond file knots. Distances within knots are unchanged. The later "
-        "painting estimate is diagnostic. All modes use the same pedigree decision on the prepared data.",
+        "map-free contigs and stretches beyond file knots. Distances within knots are unchanged. All modes use "
+        "the same pedigree decision on the prepared data.",
         ("veto", "ignore", "adopt"),
     )
 
@@ -218,13 +218,11 @@ class AssemblySection:
     read_classes: int = setting(
         3,
         "int",
-        "Read-state classes per sample in the final assembly's tail exchange (1, 3, 5, 7 or 9, as in the "
-        "painting). 3 is the default; 1 switches the move off. With 3 or more, after founder refinement the "
-        "assembly prices every exchange of two founder rows' tails by how well the cohort's reads fit, carrying "
-        "each sample's reads across neighbouring sites, and undoes a join the reads contradict (a chimeric "
-        "founder row). The assembly's objective counts every site as an independent observation; this move is "
-        "where the dependence of a sample's reads across sites enters. Its acceptance rule is an empirical "
-        "hurdle (methods: founder refinement, tail exchange). Cost grows as classes squared.",
+        "Read-state classes per sample for assembly's read-sharing correction (1, 3, 5, 7 or 9, as in the "
+        "painting). 3 is the default; 1 switches the read-sharing correction off so the scoring view stays the "
+        "centred view with the shared path divisor. With 3 or more, every assembly role applies the bidirectional "
+        "three-class read-sharing correction to its scoring view (methods: assembly, read sharing) so the joins "
+        "and refinement surrogate charge the copying model's own switch cost.",
         (1, 3, 5, 7, 9),
     )
 
@@ -702,18 +700,26 @@ def schema_fields(cls) -> list:
     return [item for item in fields(cls) if "kind" in item.metadata]
 
 
+_REGION_KEYS = ("contig", "start", "end", "factor")
+_VARIANT_KEYS = ("kind", "contig", "start", "end", "target", "carriers")
+
+
 def to_dict(value) -> Any:
     """Plain data (paths as strings, None as "") of a config object."""
     if hasattr(value, "__dataclass_fields__"):
-        return {
-            item.name: (
-                {name: to_dict(v) for name, v in getattr(value, item.name)}
-                if item.metadata["kind"] in (*NAMED_SECTIONS, "counts")
-                or (item.metadata["kind"] == "lengths" and isinstance(getattr(value, item.name), tuple))
-                else to_dict(getattr(value, item.name))
-            )
-            for item in schema_fields(type(value))
-        }
+        result = {}
+        for item in schema_fields(type(value)):
+            kind = item.metadata["kind"]
+            attr = getattr(value, item.name)
+            if kind in (*NAMED_SECTIONS, "counts") or (kind == "lengths" and isinstance(attr, tuple)):
+                result[item.name] = {name: to_dict(v) for name, v in attr}
+            elif kind == "regions":
+                result[item.name] = [dict(zip(_REGION_KEYS, r, strict=True)) for r in attr]
+            elif kind == "variants":
+                result[item.name] = [dict(zip(_VARIANT_KEYS, (*r[:5], list(r[5])), strict=True)) for r in attr]
+            else:
+                result[item.name] = to_dict(attr)
+        return result
     if isinstance(value, tuple):
         return [to_dict(item) for item in value]
     if isinstance(value, Path):
@@ -764,6 +770,13 @@ __all__ = [
     "RecombinationSection",
     "ExportSection",
     "SimulationReadsSection",
+    "SimulationGenomeSection",
+    "SimulationSitesSection",
+    "SimulationPopulationSection",
+    "SimulationSourceSection",
+    "SimulationStockSection",
+    "SimulationArtefactsSection",
+    "SimulationStructureSection",
     "SimulationSection",
     "schema_fields",
     "to_dict",

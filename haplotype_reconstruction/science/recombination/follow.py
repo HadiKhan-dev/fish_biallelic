@@ -6,6 +6,7 @@ not the full read posterior. No exposure crosses a reset or excluded order zone.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -15,43 +16,33 @@ from ...contracts.pedigree import ParentEdges
 from ...contracts.phase import PhasedSamples
 from ...contracts.recombination import AppliedBreakpoints, Recombination, RecombinationSummary
 from ...core.errors import InvariantError
+from ...core.kernels import kernel, overload_table
 from . import junctions as junction_report
 from .junctions import contig_breakpoints
-from .map import aggregate_map, genetic_coordinates, map_bins, posterior_intervals
+from .map import (
+    _EMPTY_F1,
+    _add_point,
+    _ro,
+    aggregate_map,
+    genetic_knots,
+    map_bins,
+)
 from .parameters import RecombinationParameters
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from numpy.typing import NDArray
 
-    from ...contracts.recombination import RecombinationMap
-
     _Breakpoints = tuple[NDArray[np.int64], NDArray[np.int64], tuple[str, ...]]
-    # schema_field is keyword-only at runtime; mypy cannot see through its helper.
-    _RecombinationFactory = Callable[
-        [
-            str,
-            tuple[str, ...],
-            NDArray[np.int64],
-            NDArray[np.int64],
-            NDArray[np.int64],
-            NDArray[np.int64],
-            NDArray[np.float64],
-            NDArray[np.int64],
-            NDArray[np.bool_],
-            NDArray[np.int64],
-            NDArray[np.float64],
-            NDArray[np.int64],
-            NDArray[np.float64],
-            NDArray[np.float64],
-            RecombinationMap,
-            tuple[junction_report.JunctionLocus, ...],
-            AppliedBreakpoints | None,
-            RecombinationSummary,
-        ],
-        Recombination,
-    ]
+
+_OVERLOADS = overload_table(
+    {
+        "_chain_bin_segments": "i64[1]:ro*2, i32[1]:ro",
+        "_follow_and_posterior_all": (
+            "i8[2]:ro, f32[2]:ro|f64[2]:ro, b[2]:ro, b[1]:ro, "
+            "f64[1]:ro*3, i64[1]:ro, f64[1]:ro, f64, b, f64[1]:ro*3"
+        ),
+    }
+)
 
 
 def packed(rows, columns):
@@ -65,28 +56,56 @@ def packed(rows, columns):
     return offsets, values.reshape(-1, columns)
 
 
-def chain_bins(phase, segments):
+@kernel(overloads=_OVERLOADS["_chain_bin_segments"], cache=True, nogil=True)
+def _chain_bin_segments(first, last, segments):
+    """Assign each painting bin its unique non-negative segment id, or -1 if empty/mixed/excluded."""
+    n_bins = len(first)
+    out = np.full(n_bins, -1, dtype=np.int64)
+    for b in range(n_bins):
+        f = first[b]
+        l = last[b]
+        if l >= f:
+            v = segments[f]
+            if v >= 0:
+                same = True
+                for k in range(f + 1, l + 1):
+                    if segments[k] != v:
+                        same = False
+                        break
+                if same:
+                    out[b] = v
+    return out
+
+
+def chain_bins(phase, segments, *, bin_edges=None):
     """(left, right, centre bp float64 [M], segment int64 [M], reset bool [M]) of the chain arrays' painting bins:
     each bin's half-open bp range and centre (family phase's bin_centers: the mean position of its sites, which the
     meiosis transitions use), the segment of its sites on the decoded axis ``segments`` (-1 when its sites fall in
     two segments or in an excluded breakpoint zone), and where a new segment starts."""
-    edges = [phase.component_bin_edges(c) for c in range(len(phase.bin_edge_offsets) - 1)]
-    left = np.concatenate([e[:-1] for e in edges]).astype(np.float64) if edges else np.zeros(0)
-    right = np.concatenate([e[1:] for e in edges]).astype(np.float64) if edges else np.zeros(0)
+    edges = (
+        [phase.component_bin_edges(c) for c in range(len(phase.bin_edge_offsets) - 1)]
+        if bin_edges is None
+        else bin_edges
+    )
+    left_i = np.concatenate([e[:-1] for e in edges]).astype(np.int64) if edges else np.zeros(0, dtype=np.int64)
+    right_i = np.concatenate([e[1:] for e in edges]).astype(np.int64) if edges else np.zeros(0, dtype=np.int64)
     positions = np.asarray(phase.positions, dtype=np.int64)
-    first = np.searchsorted(positions, left, side="left")
-    last = np.searchsorted(positions, right, side="left") - 1
-    segment = np.full(len(left), -1, dtype=np.int64)
-    for b in range(len(left)):
-        if last[b] >= first[b]:
-            values = segments[first[b] : last[b] + 1]
-            same = values[0] >= 0 and np.all(values == values[0])
-            if same:
-                segment[b] = values[0]
-    reset = np.ones(len(left), dtype=bool)
+    first = np.searchsorted(positions, left_i, side="left")
+    last = np.searchsorted(positions, right_i, side="left") - 1
+    segment = _chain_bin_segments(
+        _ro(first, np.int64),
+        _ro(last, np.int64),
+        _ro(segments, np.int32),
+    )
+    reset = np.ones(len(left_i), dtype=bool)
     reset[1:] = segment[1:] != segment[:-1]
-    result = left, right, np.asarray(phase.bin_centers, dtype=np.float64), segment, reset
-    return result
+    return (
+        left_i.astype(np.float64),
+        right_i.astype(np.float64),
+        np.asarray(phase.bin_centers, dtype=np.float64),
+        segment,
+        reset,
+    )
 
 
 def follow_chain(source, support, reset, left, right, centres, segment):
@@ -102,7 +121,7 @@ def follow_chain(source, support, reset, left, right, centres, segment):
     previous = -1
     for b in np.flatnonzero(released):
         if previous >= 0 and stretch[b] == stretch[previous]:
-            followed[previous + 1 : b + 1] = True
+            followed[previous : b + 1] = True
             part = float(segment[b])
             merge = bool(spans and spans[-1][1] == centres[previous] and spans[-1][2] == part)
             if merge:
@@ -116,10 +135,7 @@ def follow_chain(source, support, reset, left, right, centres, segment):
                 )
                 reported.append((int(left[previous]), int(right[b]) - 1))
         previous = b
-    inside = followed.copy()
-    starts = np.flatnonzero(followed & ~np.r_[False, followed[:-1]])
-    inside[np.clip(starts - 1, 0, None)] = True
-    counts = (int(released.sum()), int(inside.sum()), int(np.sum(inside & ~released)))
+    counts = (int(released.sum()), int(followed.sum()), int(np.sum(followed & ~released)))
     markers = np.flatnonzero(released)
     marker_reset = np.ones(len(markers), dtype=bool)
     marker_reset[1:] = stretch[markers[1:]] != stretch[markers[:-1]]
@@ -134,6 +150,160 @@ def follow_chain(source, support, reset, left, right, centres, segment):
     )
 
     return result
+
+
+@kernel(overloads=_OVERLOADS["_follow_and_posterior_all"], cache=True, nogil=True)
+def _follow_and_posterior_all(
+    chain_source,
+    chain_support,
+    chain_reset,
+    segment_reset,
+    left,
+    right,
+    centres,
+    segment,
+    bins,
+    rate,
+    has_map,
+    centre_genetic,
+    knots,
+    knot_genetic,
+):
+    """Fused two-pass follow_chain + posterior_intervals + packed across all edges.
+
+    Pass 1 counts per-edge crossovers, callable spans, marker_counts and accumulates expected/exposure
+    using a monotonic bin pointer with a single-bin fast path (scientifically identical to calling
+    follow_chain + posterior_intervals + packed per edge). Pass 2 fills exact-sized packed tables.
+    """
+    n_edges, n_bins_chain = chain_source.shape
+    n_map_bins = len(bins) - 1
+    expected = np.zeros((n_edges, n_map_bins), dtype=np.float64)
+    exposure = np.zeros((n_edges, n_map_bins), dtype=np.float64)
+    marker_counts = np.zeros((n_edges, 3), dtype=np.int64)
+    co_counts = np.zeros(n_edges, dtype=np.int64)
+    sp_counts = np.zeros(n_edges, dtype=np.int64)
+
+    for edge in range(n_edges):
+        stretch = 0
+        prev_b = -1
+        prev_stretch = -1
+        prev_source = -1
+        in_span = False
+        n_rel = 0
+        n_inside = 0
+        n_unres = 0
+        bin_idx = 0
+        for b in range(n_bins_chain):
+            if chain_reset[edge, b] or segment_reset[b]:
+                stretch += 1
+            src = chain_source[edge, b]
+            seg = segment[b]
+            if src >= 0 and seg >= 0:
+                n_rel += 1
+                if prev_b >= 0 and stretch == prev_stretch:
+                    if not in_span:
+                        sp_counts[edge] += 1
+                        n_inside += 1
+                        in_span = True
+                    n_inside += b - prev_b
+                    n_unres += b - prev_b - 1
+                    changed = src != prev_source
+                    if changed:
+                        co_counts[edge] += 1
+                    l_pos = centres[prev_b]
+                    r_pos = centres[b]
+                    dist = r_pos - l_pos
+                    if dist <= 0.0:
+                        if changed and n_map_bins > 0:
+                            _add_point(bins, expected[edge], l_pos, 1.0)
+                    else:
+                        lam = (centre_genetic[b] - centre_genetic[prev_b]) if has_map else (rate * dist)
+                        tangent = math.tanh(lam)
+                        odd_mean = lam / tangent if lam > 0.0 else 1.0
+                        exp_val = odd_mean if changed else (lam * tangent)
+                        if n_map_bins > 0:
+                            if bin_idx > 0 and bins[bin_idx] > l_pos:
+                                bin_idx = max(0, np.searchsorted(bins, l_pos, side="right") - 1)
+                            while bin_idx + 1 < n_map_bins and bins[bin_idx + 1] <= l_pos:
+                                bin_idx += 1
+                            if bins[bin_idx] <= l_pos and r_pos <= bins[bin_idx + 1]:
+                                expected[edge, bin_idx] += exp_val
+                                exposure[edge, bin_idx] += dist
+                            else:
+                                idx = bin_idx
+                                uniform = (not has_map) or (lam <= 0.0)
+                                dens = (exp_val / dist) if uniform else (exp_val / lam)
+                                while idx < n_map_bins and bins[idx] < r_pos:
+                                    a = l_pos if l_pos > bins[idx] else bins[idx]
+                                    c = r_pos if r_pos < bins[idx + 1] else bins[idx + 1]
+                                    if c > a:
+                                        if uniform:
+                                            expected[edge, idx] += dens * (c - a)
+                                        else:
+                                            mass = np.interp(c, knots, knot_genetic) - np.interp(
+                                                a, knots, knot_genetic
+                                            )
+                                            expected[edge, idx] += dens * mass
+                                        exposure[edge, idx] += c - a
+                                    idx += 1
+                else:
+                    in_span = False
+                prev_b = b
+                prev_stretch = stretch
+                prev_source = src
+        marker_counts[edge, 0] = n_rel
+        marker_counts[edge, 1] = n_inside
+        marker_counts[edge, 2] = n_unres
+
+    co_offsets = np.zeros(n_edges + 1, dtype=np.int64)
+    sp_offsets = np.zeros(n_edges + 1, dtype=np.int64)
+    for edge in range(n_edges):
+        co_offsets[edge + 1] = co_offsets[edge] + co_counts[edge]
+        sp_offsets[edge + 1] = sp_offsets[edge] + sp_counts[edge]
+
+    co_rows = np.empty((co_offsets[n_edges], 5), dtype=np.float64)
+    rep_rows = np.empty((co_offsets[n_edges], 2), dtype=np.int64)
+    sp_rows = np.empty((sp_offsets[n_edges], 3), dtype=np.float64)
+
+    for edge in range(n_edges):
+        stretch = 0
+        prev_b = -1
+        prev_stretch = -1
+        prev_source = -1
+        co_i = co_offsets[edge]
+        sp_i = sp_offsets[edge]
+        has_open_span = False
+        for b in range(n_bins_chain):
+            if chain_reset[edge, b] or segment_reset[b]:
+                stretch += 1
+            src = chain_source[edge, b]
+            seg = segment[b]
+            if src >= 0 and seg >= 0:
+                if prev_b >= 0 and stretch == prev_stretch:
+                    if has_open_span:
+                        sp_rows[sp_i - 1, 1] = centres[b]
+                    else:
+                        sp_rows[sp_i, 0] = centres[prev_b]
+                        sp_rows[sp_i, 1] = centres[b]
+                        sp_rows[sp_i, 2] = float(seg)
+                        sp_i += 1
+                        has_open_span = True
+                    if src != prev_source:
+                        co_rows[co_i, 0] = centres[prev_b]
+                        co_rows[co_i, 1] = centres[b]
+                        co_rows[co_i, 2] = float(chain_support[edge, prev_b])
+                        co_rows[co_i, 3] = float(chain_support[edge, b])
+                        co_rows[co_i, 4] = float(seg)
+                        rep_rows[co_i, 0] = np.int64(left[prev_b])
+                        rep_rows[co_i, 1] = np.int64(right[b]) - 1
+                        co_i += 1
+                else:
+                    has_open_span = False
+                prev_b = b
+                prev_stretch = stretch
+                prev_source = src
+
+    return co_offsets, co_rows, rep_rows, sp_offsets, sp_rows, marker_counts, expected, exposure
 
 
 def map_chromosome(
@@ -167,50 +337,43 @@ def map_chromosome(
             positions, components, breakpoints, bin_edges
         )
     parents, children, slots = (np.asarray(x, dtype=np.int64) for x in (edges.parents, edges.children, edges.slots))
-    left, right, centres, segment, segment_reset = chain_bins(phase, segments)
+    left, right, centres, segment, segment_reset = chain_bins(phase, segments, bin_edges=bin_edges)
     if len(positions):
         bins = map_bins(positions, segments, config.bin_bp)
-        genetic, knots, knot_genetic = genetic_coordinates(positions, chromosome_map)
+        knots, knot_genetic = genetic_knots(positions, chromosome_map)
     else:
         bins = np.zeros(1, dtype=np.float64)
-        genetic, knots, knot_genetic = None, None, None
-    centre_genetic = None if knots is None else np.interp(centres, knots, knot_genetic)
-    rate = chromosome_map.fallback_rate_per_bp
-    events, reported, spans = [], [], []
-    marker_counts = np.zeros((len(parents), 3), dtype=np.int64)
-    expected = np.zeros((len(parents), len(bins) - 1))
-    exposure = np.zeros_like(expected)
-    for edge in range(len(parents)):
-        called, report, callable_spans, counts, (markers, marker_reset, parity) = follow_chain(
-            np.asarray(phase.chain_source[edge]),
-            np.asarray(phase.chain_support[edge]),
-            np.asarray(phase.chain_reset[edge]) | segment_reset,
-            left,
-            right,
-            centres,
-            segment,
-        )
-        if centre_genetic is None:
-            soft = posterior_intervals(centres[markers], marker_reset, parity, bins, rate)
-        else:
-            soft = posterior_intervals(
-                centres[markers],
-                marker_reset,
-                parity,
-                bins,
-                rate,
-                centre_genetic[markers],
-                knots,
-                knot_genetic,
-            )
-        events.append(called)
-        reported.append(report)
-        spans.append(callable_spans)
-        expected[edge], exposure[edge] = soft[0], soft[1]
-        marker_counts[edge] = counts
-    crossover_offsets, crossover_rows = packed(events, 5)
-    callable_offsets, callable_rows = packed(spans, 3)
-    reported_rows = np.concatenate(reported).astype(np.int64) if reported else np.zeros((0, 2), dtype=np.int64)
+        knots, knot_genetic = None, None
+    has_map = knots is not None
+    centre_genetic = np.interp(centres, knots, knot_genetic) if has_map else _EMPTY_F1
+    rate = float(chromosome_map.fallback_rate_per_bp)
+    support_arr = np.asarray(phase.chain_support)
+    support_dtype = np.float32 if support_arr.dtype == np.float32 else np.float64
+    (
+        crossover_offsets,
+        crossover_rows,
+        reported_rows,
+        callable_offsets,
+        callable_rows,
+        marker_counts,
+        expected,
+        exposure,
+    ) = _follow_and_posterior_all(
+        _ro(phase.chain_source, np.int8),
+        _ro(support_arr, support_dtype),
+        _ro(phase.chain_reset, np.bool_),
+        _ro(segment_reset, np.bool_),
+        _ro(left, np.float64),
+        _ro(right, np.float64),
+        _ro(centres, np.float64),
+        _ro(segment, np.int64),
+        _ro(bins, np.float64),
+        rate,
+        has_map,
+        _ro(centre_genetic, np.float64) if has_map else _EMPTY_F1,
+        _ro(knots, np.float64) if has_map else _EMPTY_F1,
+        _ro(knot_genetic, np.float64) if has_map else _EMPTY_F1,
+    )
     curve = aggregate_map(bins, crossover_rows, callable_rows, expected, exposure, knots, knot_genetic)
     applied = None
     if origin is not None:
@@ -258,25 +421,23 @@ def map_chromosome(
         sum(locus.flagged for locus in loci),
         bool(phase.diagnostics.converged),
     )
-    product = cast("_RecombinationFactory", Recombination)(
-        phase.contig,
-        names,
-        parents,
-        children,
-        slots,
-        crossover_offsets,
-        crossover_rows,
-        reported_rows,
-        reversed_calls,
-        callable_offsets,
-        callable_rows,
-        marker_counts,
-        expected,
-        exposure,
-        curve,
-        loci,
-        applied,
-        summary,
+    return Recombination(
+        contig=phase.contig,
+        sample_ids=names,
+        edge_parent=parents,
+        edge_child=children,
+        edge_slot=slots,
+        crossover_offsets=crossover_offsets,
+        crossovers=crossover_rows,
+        reported_intervals=reported_rows,
+        in_reversed_segment=reversed_calls,
+        callable_offsets=callable_offsets,
+        callable_spans=callable_rows,
+        marker_counts=marker_counts,
+        expected_crossovers=expected,
+        exposure=exposure,
+        map=curve,
+        junctions=loci,
+        order_breakpoints=applied,
+        summary=summary,
     )
-
-    return product

@@ -191,7 +191,7 @@ class _Partition:
         first, second = np.array(first, dtype=np.int64).reshape(-1), np.array(second, dtype=np.int64).reshape(-1)
         full = self.class_values(FAMILY_FAMILY, first, second) - self.ll[first] - self.ll[second]
         entry = np.full(len(first), -np.inf)
-        positive = np.flatnonzero(full > 0)
+        positive = np.flatnonzero(full > self.parameters.gain_tolerance)
         if len(positive):
             half = self.class_half_sib_gains(first[positive], second[positive])
             entry[positive] = np.where(full[positive] > half, full[positive], -np.inf)
@@ -724,13 +724,16 @@ class _Partition:
         self.sync_pairs(targets[near], np.full(int(near.sum()), c, dtype=np.int64))
         joins = np.full(len(targets), np.nan)
         joins[near] = self.join[targets[near], c]
-        values = np.concatenate(([leave + self.solo[c]], leave + joins))
+        alone = leave + self.solo[c]
+        values = np.concatenate(([alone], leave + joins))
+        if alone >= float(np.nanmax(values)) - self.parameters.gain_tolerance:
+            return float(alone), -1
 
         def keyed(j):
-            return ((int(self.evidence_rank[c]),), (-1, -1)) if j == 0 else self.key(int(targets[j - 1]))
+            return self.key(int(targets[j - 1]))
 
         j = _top_keyed(values, keyed, self.parameters.gain_tolerance)
-        return float(values[j]), (-1 if j == 0 else int(targets[j - 1]))
+        return float(values[j]), int(targets[j - 1])
 
 
 __all__ = []

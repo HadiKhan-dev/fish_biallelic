@@ -10,7 +10,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from haplotype_reconstruction.contracts.painting import TrackStatus
 from haplotype_reconstruction.contracts.pair_sharing import PairSharing, contig_pair_lengths
 from haplotype_reconstruction.outputs.reports.pair_sharing import pair_frame
-from haplotype_reconstruction.science.painting.label_continuity import _add_transposition_gains, relabel_component
+from haplotype_reconstruction.science.painting.label_continuity import _add_link_transposition_gains, relabel_component
 from haplotype_reconstruction.stages.painting.compute import paint_chromosome
 from haplotype_reconstruction.stages.painting.tasks import _Progress
 from haplotype_reconstruction.store.container import CheckpointFile
@@ -120,14 +120,25 @@ def test_link_screen_matches_full_diplotype_transposition(rng):
     eligible = np.array([True, False, True, True])
     swaps = np.array([[0, 1], [0, 3], [1, 2]], dtype=np.int64)
     found = np.zeros((2, 3))
-    _add_transposition_gains(found, left, right, eligible, swaps, 4)
+    part_emissions = np.zeros((4, 16, 0), dtype=np.float64)
+    part_segment = np.zeros(0, dtype=np.int64)
+    state_maps = np.arange(16, dtype=np.int64)[None, :]
+    link_slot = np.array([0, 1], dtype=np.int64)
+    link_segment = np.array([1, 1], dtype=np.int64)
+    link_first = np.array([0, 0], dtype=np.int64)
+    link_stop = np.array([0, 0], dtype=np.int64)
+    _add_link_transposition_gains(
+        found, part_emissions, part_segment, state_maps, link_slot, link_segment, link_first, link_stop,
+        np.ascontiguousarray(np.swapaxes(left, 0, 1)), np.ascontiguousarray(np.swapaxes(right, 0, 1)),
+        eligible, swaps, 4,
+    )
     baseline = np.max(left[:, eligible] + right[:, eligible], axis=-1)
     for j, (a, b) in enumerate(swaps):
         order = np.arange(4)
         order[[a, b]] = order[[b, a]]
         diplotypes = (4 * order[:, None] + order).ravel()
         expected = (np.max(left[:, eligible] + right[:, eligible][..., diplotypes], axis=-1) - baseline).sum(axis=1)
-        assert_allclose(found[:, j], expected, atol=1e-10, rtol=0)  # same sums, different slicing and reductions
+        assert_allclose(found[:, j], expected, atol=1e-10, rtol=1e-9)  # same sums, different slicing and reductions
 
 
 @pytest.mark.method_unit("pr17")

@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import math
 
-from numba import types
 
 from ...core.kernels import kernel
 from .parameters import UNKNOWN_ALLELE_PRIOR
@@ -64,12 +63,7 @@ centred by log(1 / 3)) kept as the owner allowed, a stand-in for correlated mode
 process). While it binds, a discordant site costs CENTRED_FLOOR rather than log eps."""
 
 
-@kernel(
-    overloads=tuple((a, b, types.boolean) for a in (types.int8, types.int64) for b in (types.int8, types.int64)),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="i8|i64, i8|i64, b", cache=True, inline="always", nogil=True)
 def pair_code(first, second, same_source):
     """Code of an ordered founder pair at one site from its alleles (0, 1 or -1 = unknown).
 
@@ -85,10 +79,11 @@ def pair_code(first, second, same_source):
 
 
 @kernel(
-    overloads=tuple((p, p, p, c) for p in (types.float32, types.float64) for c in (types.int8, types.int64)),
-    cache=True,
-    inline="always",
-    nogil=True,
+    overloads=(
+        "f32*3, i8|i64",
+        "f64*3, i8|i64",
+    ),
+    cache=True, inline="always", nogil=True,
 )
 def predictive_likelihood(p0, p1, p2, code):
     """P(observation | pair class ``code``) from the genotype likelihoods p0, p1, p2 of dosages 0, 1, 2."""
@@ -107,7 +102,13 @@ def predictive_likelihood(p0, p1, p2, code):
     return UNKNOWN_ALLELE_PRIOR * (p0 + p2)
 
 
-@kernel(overloads=tuple((p, p, p) for p in (types.float32, types.float64)), cache=True, inline="always", nogil=True)
+@kernel(
+    overloads=(
+        "f32*3",
+        "f64*3",
+    ),
+    cache=True, inline="always", nogil=True,
+)
 def centred_likelihoods(p0, p1, p2):
     """(informative, p0, p1, p2): a sample's centred likelihoods at a site (module docstring), returned unchanged
     (never renormalised: their scale is the cohort likelihood); informative is False when the three are equal (the
@@ -117,8 +118,12 @@ def centred_likelihoods(p0, p1, p2):
     return True, p0, p1, p2
 
 
-@kernel(overloads=((types.float32,), (types.float64,)), cache=True, inline="always", nogil=True)
+@kernel(overloads="f32|f64", cache=True, inline="always", nogil=True)
 def robust_log_likelihood(likelihood):
     """max(log P~, CENTRED_FLOOR): the robust site term of a pair class whose centred likelihood is P~ (module
     docstring; the outlier mixture is already in the centred view)."""
+    if math.isnan(likelihood):
+        return likelihood
+    if likelihood <= 0.0:
+        return CENTRED_FLOOR
     return max(math.log(likelihood), CENTRED_FLOOR)

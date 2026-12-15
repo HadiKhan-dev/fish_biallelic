@@ -188,9 +188,11 @@ library rate `e` to `e + (1 − 2e)h`. The opposite homozygote and the native
 heterozygote balance and dispersion retain their original laws. The slab gives
 equal weight to both directions and the eight dyadic values of `h` from
 `1/1024` to `1/8`. Family phase sums the log likelihood ratios over eligible
-libraries and fits the slab prevalence by maximizing the contig's marginal
-likelihood. The slab is retained only when its gain exceeds half the log of the
-number of kept sites. A direction needs a strict posterior majority and uses
+libraries, fits the slab prevalence by maximizing the contig's marginal
+likelihood, and retains the slab only when the exact parameter-free 1D Jeffreys
+marginal log Bayes factor `log BF_J = log((2 / π) ∫_0^(π/2) exp(ℓ(sin² θ)) dθ)`
+under the `Beta(1/2, 1/2)` prior on `π = sin² θ` is strictly positive (with
+`L > 0`). A direction needs a strict posterior majority and uses
 its conditional posterior mean rate. Cost (4.36): O(N L (P + R)) per contig for N
 libraries, L kept sites, P = 4 stored pairs per bin and R = 16 alternatives, each
 cell's alternatives scored under both homozygote priors.
@@ -205,7 +207,7 @@ and cohort frequencies, which can themselves use the focal reads.
 
 Implementation: [science/phase/site_error.py](../../haplotype_reconstruction/science/phase/site_error.py), [stages/phase/tasks.py](../../haplotype_reconstruction/stages/phase/tasks.py).
 
-Parameters by name: `site_error_rates`, `site_error_bic_penalty`, `site_error_direction_posterior`, `SITE_ERROR_BATCH`, `SITE_ERROR_BISECTIONS`, `SITE_ERROR_PREVALENCE_BOUNDARY`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
+Parameters by name: `site_error_rates`, `site_error_direction_posterior`, `SITE_ERROR_BATCH`, `SITE_ERROR_BISECTIONS`, `SITE_ERROR_PREVALENCE_BOUNDARY`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 
 <a id="fp14"></a>
 ## fp14 Panel-allele uncertainty (prior, carrier evidence, flips, own terms)

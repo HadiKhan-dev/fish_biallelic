@@ -7,8 +7,6 @@ the top faithful pair masses (contracts.painting.ComponentPainting).
 
 from __future__ import annotations
 
-import os
-import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
@@ -17,20 +15,35 @@ import numpy as np
 
 from ...contracts.assembly import AssemblyProduct, JoinSummaryView
 from ...contracts.painting import (
-    PAINTING_SCHEMA, PAINTING_SUMMARY_SCHEMA, Painting, PaintingSummary, painting_from_payload, painting_to_payload,
+    PAINTING_SCHEMA,
+    PAINTING_SUMMARY_SCHEMA,
+    LabelContinuity,
+    Painting,
+    PaintingSummary,
+    painting_from_payload,
+    painting_to_payload,
 )
 from ...contracts.panels import FounderComponent, PreparedPanel
 from ...contracts.payload import from_payload, to_payload
 from ...contracts.roles import require_schema
 from ...core.errors import InputError, InvariantError
-from ...core.ties import TieCounts, TieSettings
+from ...core.ties import TieSettings
+from ...science.painting.parameters import PaintingParameters
 from ...store.container import CheckpointFile
 from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.store import CheckpointStore
+from ..record_support import (
+    DerivationCache,
+    TieSource,
+    included_contigs,
+    manifest_policy_and_ties,
+    record_progress,
+    stage_derivation,
+    validated_contig,
+)
 
 __all__ = [
     "PAINTING",
-    "reference_key",
     "SUMMARY",
     "CACHE",
     "DIAGNOSTICS",
@@ -47,11 +60,9 @@ DIAGNOSTICS = "painting/diagnostics"
 IDENTITY = "identity/painting"
 SCHEMA = PAINTING_SCHEMA  # the painting product's payload version (contracts.painting)
 Assembly = tuple[tuple[PreparedPanel, ...], tuple[FounderComponent, ...]]
-
-
-from ...science.painting.parameters import PaintingParameters
-from ...store.identity import code_dependency_identity, pin_generation
-from ...store.protocol import Derivation
+# A23-S3: root on tasks/records rather than the whole science.painting package so unrelated
+# calibration/contamination/observation_fit modules do not enter painting's code-dependency closure.
+_CODE_ROOTS = ("stages.painting.tasks", "stages.painting.records")
 
 
 def derivation(
@@ -68,20 +79,20 @@ def derivation(
     numerical_policy: NumericalPolicy | None = None,
 ) -> str:
     """Bind scientific inputs and convention; exclude cache, batches and thread counts."""
-    return Derivation(
-        code_dependency_identity(("science.painting", "stages.painting.tasks", "stages.painting.records")),
+    return stage_derivation(
+        _CODE_ROOTS,
         dict(parameters=parameters, contig=contig, sample_ids=sample_ids),
-        numerical_policy or NumericalPolicy.current(),
-        dict(assembly_final=assembly_identity, evidence=evidence_identity, payload=payload_identity, map=map_identity, calibration=calibration_identity),
-        tie_reverse=ties.reverse,
-        tie_keep=ties.keep,
+        dict(
+            assembly_final=assembly_identity,
+            evidence=evidence_identity,
+            payload=payload_identity,
+            map=map_identity,
+            calibration=calibration_identity,
+        ),
+        policy=numerical_policy,
+        reverse=ties.reverse,
+        keep=ties.keep,
     ).identity
-
-
-def reference_key(parameters: PaintingParameters) -> str:
-    """Compatibility alias: the retired ``painting/reference`` product maps to ``PAINTING``."""
-    del parameters
-    return PAINTING
 
 
 def progress(file: CheckpointFile) -> dict[str, Any]:
@@ -90,12 +101,7 @@ def progress(file: CheckpointFile) -> dict[str, Any]:
     This is work status only; the result reader checks schema and compatibility
     with the independently bound request before exposing scientific products.
     """
-    info = file.info(PAINTING)
-    return dict(
-        stage=PAINTING,
-        complete=info is not None,
-        **({} if info is None else dict(decoded_bytes=info.decoded_bytes)),
-    )
+    return record_progress(file, PAINTING)
 
 
 class Adapter:
@@ -135,10 +141,14 @@ def write(
 
 def load(
     file: CheckpointFile, identity: str, *, assembly: Assembly | None = None, emissions: bool = True,
-    key: str = PAINTING,
+    genotypes: bool = True, key: str = PAINTING,
 ) -> Painting | None:
     """Read a matching product; assembly reconstructs panels, emissions adds the cache."""
-    names = ("schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "genotype_laws", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor")
+    names: tuple[str, ...] = (
+        "schema", "contig", "sample_ids", "parameters", "components", "label_continuity",
+        *(("genotype_laws",) if genotypes else ()),
+        "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor",
+    )
     record = read_items(file, key, identity, names + (("rows",) if assembly is not None else ()))
     if record is None:
         return None
@@ -149,17 +159,6 @@ def load(
             require_schema(cache.payload, SCHEMA)
             payload["packed_emissions"] = cache.payload["packed_emissions"]
     return Adapter().decode(payload, assembly=assembly)
-
-
-@dataclass(frozen=True)
-class TieSource:
-    """The explicit painting group of the shared diagnostic report protocol."""
-
-    record_group: str
-    counters: tuple[TieCounts, ...]
-    discovery: tuple[object, ...] = ()
-    refinement_agreement: tuple[bool | None, ...] = ()
-    count_calls: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -187,17 +186,28 @@ class Reader:
     feedback_searches: tuple[tuple[int, int, int, JoinSummaryView], ...] = ()
     key: str = PAINTING
     schema: int = SCHEMA
+    genotypes: bool = True
 
     @property
     def items(self) -> tuple[str, ...] | None:
         if self.product == "summary":
             return None
-        names = ("schema", "contig", "sample_ids", "parameters", "components", "label_continuity", "genotype_laws", "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor")
+        if self.product == "tie_sources":
+            return ("schema", "label_continuity")
+        names: tuple[str, ...] = (
+            "schema", "contig", "sample_ids", "parameters", "components", "label_continuity",
+            *(("genotype_laws",) if self.genotypes else ()),
+            "robustness_epsilon", "allele_misread", "emission_divisor", "path_divisor",
+        )
         return names + (("rows",) if self.assembly is not None else ())
 
     def decode(self, payload: Mapping[str, Any]) -> Painting | PaintingSummary | PaintingReport | tuple[TieSource, ...]:
         if self.product == "summary":
             return from_payload(PaintingSummary, payload)
+        if self.product == "tie_sources":
+            require_schema(payload, self.schema)
+            continuity = tuple(from_payload(LabelContinuity, item) for item in payload["label_continuity"])
+            return (TieSource("painting", tuple(outcome.tie_events for outcome in continuity)),)
         data = dict(payload)
         if self.packed_emissions is not None:
             data["packed_emissions"] = self.packed_emissions
@@ -206,74 +216,36 @@ class Reader:
             if self.positions is None or self.observed is None:
                 raise InvariantError("painting report requires checked evidence arrays")
             return PaintingReport(painting, self.positions, self.observed, self.searches, self.feedback_searches)
-        if self.product == "tie_sources":
-            return (TieSource("painting", tuple(outcome.tie_events for outcome in painting.label_continuity)),)
         return painting
 
 
-def _path_inode(path: os.PathLike[str] | str) -> int:
-    """Inode of ``path`` or -1 when absent, separating a container recreated at the same path."""
-    try:
-        return os.stat(path).st_ino
-    except OSError:
-        return -1
-
-
-# One contig's bound upstream per process: (run directory, run container inode, record-reuse pin generation, contig,
-# contig container inode) -> (manifest, bound_upstream's value), and the lock its first binding holds. Published
-# records never change, the manifest binds every setting the identities derive from, the inodes separate containers
-# recreated at the same path, and the pin generation fixes the code identities (store.identity). Every contig's
-# painting identity includes the run calibration's, which derives from every analysed contig's assembly: unshared,
-# each painting reader bound every contig again (contigs squared bindings, each a chain of header reads back to
-# discovery, in every process that reads paintings: a pedigree step, a report, an evaluation).
-_UPSTREAM: dict[tuple[str, int, int, str, int], tuple[Any, tuple[str, str, str, str, str]]] = {}
-_UPSTREAM_LOCKS: dict[tuple[str, int, int, str, int], threading.Lock] = {}
-_UPSTREAM_GUARD = threading.Lock()
+_UPSTREAM: DerivationCache[tuple[str, str, str, str, str]] = DerivationCache(require_fixed=False)
+_EXPECTED: DerivationCache[Reader] = DerivationCache()
 
 
 def bound_upstream(
     store: CheckpointStore, manifest: Mapping[str, Any], contig: str
 ) -> tuple[str, str, str, str, str] | None:
     """(assembly key, assembly identity, evidence key, evidence identity, working-map identity) of one contig, from
-    its checked final-assembly and evidence readers; None while either is unpublished (never remembered).
-
-    A thread binding a contig holds that contig's lock, so concurrent readers of several contigs (threaded_each)
-    bind each contig once: the binding reads only its own contig, hence no thread waits while holding a lock that
-    another needs."""
+    its checked final-assembly and evidence readers; None while either is unpublished (never remembered)."""
     from ..assembly import records as assembly_records
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import map_identity
 
-    key = (*run_binding(store), contig, _path_inode(store.contig(contig).path))
-    with _UPSTREAM_GUARD:
-        lock = _UPSTREAM_LOCKS.setdefault(key, threading.Lock())
-    with lock:
-        cached = _UPSTREAM.get(key)
-        if cached is not None and (cached[0] is manifest or cached[0] == manifest):
-            return cached[1]
+    def _compute() -> tuple[str, str, str, str, str] | None:
         assembled = assembly_records.result_reader(store, manifest, product="assembly", contig=contig)
         evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
         if assembled is None or evidence is None:
             return None
-        bound = (assembled.key, assembled.identity, evidence.key, evidence.identity, map_identity(store, manifest, contig))
-        _UPSTREAM[key] = (manifest, bound)
-        return bound
+        return (
+            assembled.key,
+            assembled.identity,
+            evidence.key,
+            evidence.identity,
+            map_identity(store, manifest, contig),
+        )
 
-
-def run_binding(store: CheckpointStore) -> tuple[str, int, int]:
-    """The per-process cache key of a run folder's derived identities: (run directory, its run container's inode,
-    record-reuse pin generation). Published records never change and the pin generation fixes the code identities the
-    derivations bind; the inode separates a run folder made again at the same path. Callers also check the manifest."""
-    return os.path.realpath(store.root), _path_inode(store.run.path), pin_generation()
-
-
-# Painting requests this process derived: run_binding + (contig, contig_inode, product) -> (manifest, Reader). The identity is a
-# pure function of the manifest, the checked upstream headers (bound_upstream, and the assembly, evidence and run
-# calibration publications, which never change once published) and the contig's bound payload; a failed check
-# raises and is never remembered. The contamination decision, the refit priors and the run calibration bind every
-# contig's painting, so a pedigree task derived these requests 138 times on TroMau (each re-reading headers).
-_EXPECTED: dict[tuple, tuple[Any, Reader]] = {}
-_EXPECTED_GUARD = threading.Lock()
+    return _UPSTREAM.get_or_compute(store, manifest, (contig,), _compute, contig=contig)
 
 
 def expected(
@@ -288,21 +260,15 @@ def expected(
     Never read an expected identity from this product's own envelope. Physical
     cache presence is independent of the scientific identity and its schema. Derived once per process and run
     folder (_EXPECTED)."""
-    contig_inode = (
-        -1
-        if contig is None or contig not in manifest.get("contigs", ())
-        else _path_inode(store.contig(contig).path)
+    bound_contig = contig if contig is not None and contig in manifest.get("contigs", ()) else None
+    return _EXPECTED.get_or_compute(
+        store,
+        manifest,
+        (contig, product),
+        lambda: _derive_expected(store, manifest, product=product, contig=contig),
+        contig=bound_contig,
+        contigs=included_contigs(manifest),
     )
-    key = (*run_binding(store), contig, contig_inode, product)
-    with _EXPECTED_GUARD:
-        cached = _EXPECTED.get(key)
-    if cached is not None and (cached[0] is manifest or cached[0] == manifest):
-        return cached[1]
-    request = _derive_expected(store, manifest, product=product, contig=contig)
-    if request is not None:
-        with _EXPECTED_GUARD:
-            _EXPECTED[key] = (manifest, request)
-    return request
 
 
 def _derive_expected(
@@ -313,10 +279,7 @@ def _derive_expected(
     contig: str | None = None,
 ) -> Reader | None:
     """expected, derived afresh."""
-    from ...science.painting.parameters import PaintingParameters
-
-    if contig is None or contig not in manifest["contigs"]:
-        raise InputError("painting reader requires a bound contig")
+    contig = validated_contig(manifest, contig, "painting")
     if product not in ("painting", "reference", "summary", "tie_sources", "painting_report"):
         raise InputError(f"unsupported painting reader product {product!r}")
     file = store.contig(contig)
@@ -330,8 +293,9 @@ def _derive_expected(
     if checked_assembly is None or checked_evidence is None:
         raise InvariantError("painting upstream publication is incomplete")
     parameters = from_payload(PaintingParameters, manifest["parameters"]["painting"])
-    settings = manifest["ties"]
+    policy, ties = manifest_policy_and_ties(manifest)
     from . import calibration_records
+
     calibrated = calibration_records.result_reader(store, manifest)
     if calibrated is None:
         raise InvariantError("painting requires run calibration; run haplotypes calibrate after all assemblies")
@@ -344,12 +308,16 @@ def _derive_expected(
         payload_identity=bound_payload_identity(file),
         map_identity=working_map,
         calibration_identity=calibrated.identity,
-        ties=TieSettings(reverse=bool(settings["reverse"]), keep=tuple(settings["keep"])),
-        numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
+        ties=ties,
+        numerical_policy=policy,
     )
     key = SUMMARY if product == "summary" else PAINTING
-    return Reader(expected_identity, product, key=key,
-                  schema=PAINTING_SUMMARY_SCHEMA if product == "summary" else PAINTING_SCHEMA)
+    return Reader(
+        expected_identity,
+        product,
+        key=key,
+        schema=PAINTING_SUMMARY_SCHEMA if product == "summary" else PAINTING_SCHEMA,
+    )
 
 
 def result_reader(
@@ -360,17 +328,21 @@ def result_reader(
     contig: str | None = None,
     panels: bool = True,
     emissions: bool = True,
+    genotypes: bool = True,
 ) -> Reader | None:
     """Attach requested panel/cache views to the shared expected publication."""
     from ..assembly import records as assembly_records
     from ..evidence import records as evidence_records
 
+    contig = validated_contig(manifest, contig, "painting")
+    if product not in ("painting", "reference", "summary", "tie_sources", "painting_report"):
+        raise InputError(f"unsupported painting reader product {product!r}")
     file = store.contig(contig)
     if not file.has(PAINTING):
         return None
     request = expected(store, manifest, product=product, contig=contig)
     expected_identity = request.identity
-    if not file.has(request.key):
+    if read_items(file, request.key, expected_identity, ("schema",)) is None:
         return None
     if product == "summary":
         return request
@@ -416,8 +388,9 @@ def result_reader(
             observed=arrays["observed"],
             searches=histories[0],
             feedback_searches=histories[1] + histories[2],
+            genotypes=genotypes,
         )
-    return Reader(expected_identity, product, assembly, packed, key=request.key)
+    return Reader(expected_identity, product, assembly, packed, key=request.key, genotypes=genotypes)
 
 
 __all__ += ["Reader", "TieSource", "PaintingReport", "result_reader"]

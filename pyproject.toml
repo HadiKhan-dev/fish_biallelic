@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "haplotype-reconstruction"
-version = "4.44.0"
+version = "4.45.0"
 description = "Founder-haplotype reconstruction, pedigree, phase and recombination maps for experimental crosses"
 readme = "README.md"
 license = "MIT"
@@ -21,7 +21,6 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 # Reference-only envelope; exact tested pins are in requirements-tested.txt.
-# hdbscan remains required by discovery's imported MST implementation.
 dependencies = [
   "numpy>=2.5.4",
   "numba>=0.68.0",
@@ -32,7 +31,6 @@ dependencies = [
   "blosc2>=4.14.1",
   "matplotlib>=3.11.2",
   "threadpoolctl>=3.7.0",
-  "hdbscan>=0.8.44",
 ]
 
 [project.urls]

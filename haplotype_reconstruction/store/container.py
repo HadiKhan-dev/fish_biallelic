@@ -34,6 +34,8 @@ trailers (never payloads), and refresh incrementally from the last indexed end. 
 from __future__ import annotations
 
 import fcntl
+import io
+import json
 import os
 import shutil
 import struct
@@ -43,7 +45,7 @@ import time
 import warnings
 import zlib
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -80,12 +82,20 @@ _TRAILER = struct.Struct("<8sQQI")
 _U32 = struct.Struct("<I")
 _BATCH_HEADER_SIZE = _BATCH.size + _U32.size
 
-# Positional reads while indexing start small and double (up to the maximum) while records are small enough to
-# be read in passing; a large record's trailer read also covers the next header.
-_SCAN_WINDOW = 64 << 10
-_SCAN_WINDOW_MAX = 1 << 20
+# Positional reads while indexing start small and double up to the cap while records are tightly packed;
+# jumping across payloads larger than _SCAN_GROW_AHEAD resets to the small window so scans avoid pulling
+# megabytes of compressed payloads into Python bytes.
+_SCAN_WINDOW = 8 << 10
+_SCAN_WINDOW_MAX = 64 << 10
+_SCAN_GROW_AHEAD = 16 << 10
+_DATA_END_CHUNK = 64 << 10
 
 _MAX_KEY_BYTES = 0xFFFF
+
+# Cross-process / multi-thread group commit under lock contention (requests <= 4 MiB, swept batch <= 32 MiB).
+_GC_REQ_MAGIC = b"HRCKREQ1"
+_GC_MAX_REQ_BYTES = 4 << 20
+_GC_MAX_BATCH_BYTES = 32 << 20
 
 
 class CheckpointMismatch(RuntimeError):
@@ -112,30 +122,141 @@ class Encoded:
         self.spool.close()
 
 
-@dataclass(frozen=True)
 class RecordInfo:
     """Index entry of one committed record; reading it needs no payload access.
 
     ``identity`` (32 hex digits) is unique to this committed record (a rewrite, even with the same content, gets
     a new one). It is a physical storage token only; store.protocol carries the deterministic derivation used
-    downstream. ``decoded_bytes`` counts decoded array
-    buffers plus pickle metadata, not the peak memory of a consumer.
+    downstream. ``decoded_bytes`` counts decoded array buffers plus pickle metadata, not the peak memory of a
+    consumer. ``written_utc`` is formatted lazily from the raw UNIX timestamp to keep container scans fast.
     """
 
-    key: str
-    seq: int
-    offset: int
-    stored_bytes: int
-    decoded_bytes: int
-    written_utc: str
-    identity: str
-    payload_offset: int = field(repr=False)
-    metadata_offset: int = field(repr=False)
-    n_buffers: int = field(repr=False)
+    __slots__ = (
+        "key",
+        "seq",
+        "offset",
+        "stored_bytes",
+        "decoded_bytes",
+        "_written",
+        "identity",
+        "payload_offset",
+        "metadata_offset",
+        "n_buffers",
+    )
+
+    def __init__(
+        self,
+        key: str,
+        seq: int,
+        offset: int,
+        stored_bytes: int,
+        decoded_bytes: int,
+        written_utc: str | float,
+        identity: str,
+        payload_offset: int,
+        metadata_offset: int,
+        n_buffers: int,
+    ) -> None:
+        object.__setattr__(self, "key", key)
+        object.__setattr__(self, "seq", seq)
+        object.__setattr__(self, "offset", offset)
+        object.__setattr__(self, "stored_bytes", stored_bytes)
+        object.__setattr__(self, "decoded_bytes", decoded_bytes)
+        object.__setattr__(self, "_written", written_utc)
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "payload_offset", payload_offset)
+        object.__setattr__(self, "metadata_offset", metadata_offset)
+        object.__setattr__(self, "n_buffers", n_buffers)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    @property
+    def written_utc(self) -> str:
+        written = self._written
+        return written if isinstance(written, str) else _utc(written)
 
     @property
     def payload_end(self) -> int:
         return self.payload_offset + self.stored_bytes
+
+    def _to_row(self) -> list[Any]:
+        return [
+            self.key,
+            self.seq,
+            self.offset,
+            self.stored_bytes,
+            self.decoded_bytes,
+            self.written_utc,
+            self.identity,
+            self.payload_offset,
+            self.metadata_offset,
+            self.n_buffers,
+        ]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, RecordInfo):
+            return NotImplemented
+        if (
+            self.key != other.key
+            or self.seq != other.seq
+            or self.offset != other.offset
+            or self.stored_bytes != other.stored_bytes
+            or self.decoded_bytes != other.decoded_bytes
+            or self.identity != other.identity
+            or self.payload_offset != other.payload_offset
+            or self.metadata_offset != other.metadata_offset
+            or self.n_buffers != other.n_buffers
+        ):
+            return False
+        a, b = self._written, other._written
+        if a == b:
+            return True
+        return self.written_utc == other.written_utc
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.key,
+                self.seq,
+                self.offset,
+                self.stored_bytes,
+                self.decoded_bytes,
+                self.written_utc,
+                self.identity,
+                self.payload_offset,
+                self.metadata_offset,
+                self.n_buffers,
+            )
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"RecordInfo(key={self.key!r}, seq={self.seq!r}, offset={self.offset!r}, "
+            f"stored_bytes={self.stored_bytes!r}, decoded_bytes={self.decoded_bytes!r}, "
+            f"written_utc={self.written_utc!r}, identity={self.identity!r})"
+        )
+
+    def __getstate__(self) -> tuple[Any, ...]:
+        return (
+            self.key,
+            self.seq,
+            self.offset,
+            self.stored_bytes,
+            self.decoded_bytes,
+            self._written,
+            self.identity,
+            self.payload_offset,
+            self.metadata_offset,
+            self.n_buffers,
+        )
+
+    def __setstate__(self, state: tuple[Any, ...]) -> None:
+        for slot, value in zip(self.__slots__, state, strict=True):
+            object.__setattr__(self, slot, value)
 
 
 @dataclass
@@ -177,9 +298,13 @@ def _timed_lock(lock):
 
 
 def _fsync(fd):
+    """Flush data and retrieval-critical metadata (size/extents) via fdatasync when available."""
     start = time.perf_counter()
     try:
-        os.fsync(fd)
+        if hasattr(os, "fdatasync"):
+            os.fdatasync(fd)
+        else:
+            os.fsync(fd)
     finally:
         _record_publish_time("fsync_seconds", time.perf_counter() - start)
 
@@ -190,7 +315,6 @@ class _Index:
     def __init__(self):
         self.lock = threading.Lock()
         self.append_lock = threading.Lock()
-        self.sync_lock = threading.Lock()
         self.reset(None)
 
     def reset(self, inode):
@@ -200,12 +324,14 @@ class _Index:
         self.durable_end = 0
         self.records = {}
         self.header = None
+        self.stat_size = 0
+        self.ctime_ns = 0
+        self.mtime_ns = 0
         self.verified = True
 
 
 _INDEXES: dict[str, _Index] = {}
 _INDEXES_GUARD = threading.Lock()
-_INDEX_PID = None
 
 
 def _forget_indexes():
@@ -215,20 +341,17 @@ def _forget_indexes():
     _INDEXES_GUARD = threading.Lock()
 
 
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_indexes)
+
+
 def forget_index(path) -> None:
     """Drop this process's index of a removed container (a unit's progress records, store.progress)."""
-    if _INDEX_PID == os.getpid():
-        with _INDEXES_GUARD:
-            _INDEXES.pop(os.path.abspath(os.fspath(path)), None)
+    with _INDEXES_GUARD:
+        _INDEXES.pop(os.path.abspath(os.fspath(path)), None)
 
 
 def _index(path):
-    # Reset before taking inherited locks; import itself installs no process hooks.
-    global _INDEX_PID
-    pid = os.getpid()
-    if _INDEX_PID != pid:
-        _forget_indexes()
-        _INDEX_PID = pid
     with _INDEXES_GUARD:
         index = _INDEXES.get(path)
         if index is None:
@@ -254,7 +377,11 @@ class _Window:
         relative = offset - self.start
         if relative < 0 or relative + count > len(self.data):
             ahead = offset - (self.start + len(self.data))
-            self.span = min(2 * self.span, _SCAN_WINDOW_MAX) if 0 <= ahead < self.span else _SCAN_WINDOW
+            self.span = (
+                min(2 * self.span, _SCAN_WINDOW_MAX)
+                if 0 <= ahead < min(self.span, _SCAN_GROW_AHEAD)
+                else _SCAN_WINDOW
+            )
             self.start = offset
             target = min(max(count, self.span), self.size - offset)
             first = os.pread(self.fd, target, offset)
@@ -286,14 +413,32 @@ def _data_end(fd, start):
     the last byte the caller believes in, never taken from the attribute.
     """
     position = start - 1 if start else 0
-    count = len(os.pread(fd, _SCAN_WINDOW, position))
+    count = len(os.pread(fd, _DATA_END_CHUNK, position))
     if start and not count:
         return None
     position += count
     while count:
-        count = len(os.pread(fd, _SCAN_WINDOW, position))
+        count = len(os.pread(fd, _DATA_END_CHUNK, position))
         position += count
     return position
+
+
+def _read_file_identity(fd) -> str | None:
+    """Read the 16-byte container file_identity from byte 0 (or None if missing/invalid)."""
+    need = _FILE_HEADER.size
+    parts = []
+    got = 0
+    while got < need:
+        chunk = os.pread(fd, need - got, got)
+        if not chunk:
+            return None
+        parts.append(chunk)
+        got += len(chunk)
+    fixed = parts[0] if len(parts) == 1 else b"".join(parts)
+    magic, _version, _kind, file_identity, _name_length = _FILE_HEADER.unpack(fixed)
+    if magic != _FILE_MAGIC:
+        return None
+    return file_identity.hex()
 
 
 def _file_header(kind, name, file_identity):
@@ -371,7 +516,6 @@ def _parse_batch(window, offset, expected_seq, path, *, match_last_seq=False):
     toc_bytes = window.read(batch_payload_start + toc_offset, toc_len)
     if toc_bytes is None or zlib.crc32(toc_bytes) != toc_crc:
         raise ValueError(f"{path}: corrupt checkpoint container (corrupt batch TOC at byte {offset})")
-    written_utc = _utc(written)
     infos = []
     pos = 0
     expected_rel = 0
@@ -400,7 +544,7 @@ def _parse_batch(window, offset, expected_seq, path, *, match_last_seq=False):
                 offset=offset,
                 stored_bytes=stored,
                 decoded_bytes=decoded,
-                written_utc=written_utc,
+                written_utc=written,
                 identity=identity.hex(),
                 payload_offset=batch_payload_start + rel_payload_offset,
                 metadata_offset=metadata_offset,
@@ -462,7 +606,7 @@ def _parse_record(window, offset, expected_seq, path):
         offset=offset,
         stored_bytes=stored,
         decoded_bytes=decoded,
-        written_utc=_utc(written),
+        written_utc=written,
         identity=identity.hex(),
         payload_offset=payload_offset,
         metadata_offset=metadata_offset,
@@ -588,6 +732,49 @@ def _torn_batch_prefix(window, offset, batch_hdr, end_seq, rec_length, expected_
     )
 
 
+def _has_valid_trailer_in(window, start, size):
+    """Whether any CRC-valid committed trailer appears in [start, size)."""
+    trailer_size = _TRAILER.size + _U32.size
+    if size - start < trailer_size:
+        return False
+    chunk_step = 64 << 10
+    pos = start
+    while pos < size:
+        read_len = min(chunk_step + trailer_size, size - pos)
+        buf = window.read(pos, read_len)
+        if not buf:
+            break
+        idx = buf.find(_TRAILER_MAGIC)
+        while idx >= 0:
+            candidate = buf[idx : idx + trailer_size]
+            if len(candidate) == trailer_size:
+                end_magic, end_seq, rec_length, _hdr_crc = _TRAILER.unpack(candidate[: -_U32.size])
+                if (
+                    end_magic == _TRAILER_MAGIC
+                    and end_seq >= 1
+                    and rec_length >= _BATCH_HEADER_SIZE + trailer_size
+                    and zlib.crc32(candidate[: -_U32.size]) == _U32.unpack(candidate[-_U32.size :])[0]
+                ):
+                    return True
+            idx = buf.find(_TRAILER_MAGIC, idx + 1)
+        if pos + read_len >= size:
+            break
+        pos += chunk_step
+    return False
+
+
+def _all_zero_from(window, start, size):
+    """Whether [start, size) is empty or contains only zero bytes."""
+    chunk_step = 64 << 10
+    pos = start
+    while pos < size:
+        buf = window.read(pos, min(chunk_step, size - pos))
+        if buf is None or any(buf):
+            return False
+        pos += len(buf)
+    return True
+
+
 def _torn(fd, offset, size, expected_seq=None):
     """Whether the bytes from ``offset`` to EOF are an interrupted append.
 
@@ -595,7 +782,8 @@ def _torn(fd, offset, size, expected_seq=None):
     only then writes the single validating header, so an interruption leaves a zero header, a trailing
     incomplete record or batch header at EOF, a partially committed single or batch header backed by its
     durable trailer, or a valid header whose trailer is missing/zero after a node crash. A damaged committed
-    header retains its complete CRC and is refused.
+    header retains its complete CRC, and any mid-file corruption followed by an intact committed record is
+    refused.
     """
     window = _Window(fd, size)
     tail_bytes = size - offset
@@ -605,11 +793,13 @@ def _torn(fd, offset, size, expected_seq=None):
         return False
     eof = _eof_trailer(window, offset, size)
     if not any(batch_hdr):
-        if eof is not None and (eof[0] < 2 or (expected_seq is not None and eof[0] == expected_seq)):
-            fixed = window.read(offset, min(_RECORD.size, tail_bytes))
-            after_fixed = window.read(offset + _RECORD.size, 1 + _U32.size)
-            return fixed is not None and not any(fixed) and (after_fixed is None or not any(after_fixed))
-        return True
+        if eof is not None:
+            if eof[0] < 2 or (expected_seq is not None and eof[0] == expected_seq):
+                fixed = window.read(offset, min(_RECORD.size, tail_bytes))
+                after_fixed = window.read(offset + _RECORD.size, 1 + _U32.size)
+                return fixed is not None and not any(fixed) and (after_fixed is None or not any(after_fixed))
+            return True
+        return not _has_valid_trailer_in(window, offset + len(batch_hdr), size)
     if len(batch_hdr) < _BATCH_HEADER_SIZE:
         # A trailing incomplete fixed header at EOF (1 <= tail < _BATCH_HEADER_SIZE): must begin with
         # a valid prefix (or zero-padded partial magic) of _RECORD_MAGIC or _BATCH_MAGIC.
@@ -660,7 +850,9 @@ def _torn(fd, offset, size, expected_seq=None):
         if zlib.crc32(batch_hdr[: _BATCH.size]) != _U32.unpack(batch_hdr[_BATCH.size :])[0]:
             return False
         trailer = window.read(trailer_offset, trailer_size)
-        return trailer is None or not any(trailer)
+        if trailer is None:
+            return True
+        return not any(trailer) and _all_zero_from(window, trailer_offset + trailer_size, size)
 
     # Single-record (_RECORD_MAGIC) torn-tail recovery.
     fixed = window.read(offset, min(_RECORD.size, tail_bytes))
@@ -763,8 +955,10 @@ def _torn(fd, offset, size, expected_seq=None):
     ):
         return False
     trailer_offset = offset + _RECORD.size + key_length + _U32.size + stored
-    trailer = window.read(trailer_offset, _TRAILER.size + _U32.size)
-    return trailer is None or not any(trailer)
+    trailer = window.read(trailer_offset, trailer_size)
+    if trailer is None:
+        return True
+    return not any(trailer) and _all_zero_from(window, trailer_offset + trailer_size, size)
 
 
 def _pwrite_all(fd, data, offset):
@@ -781,6 +975,8 @@ class CheckpointFile:
     Cheap and picklable (a path plus settings); the record index is cached per process. ``nthreads`` is the
     default CPU budget for encoding and decoding, ``clevel`` the default ZSTD level of puts.
     """
+
+    _group_commit_enabled: bool = True
 
     def __init__(self, path, *, kind, name="", nthreads=1, clevel=codec.CLEVEL):
         if kind not in CONTAINER_KINDS:
@@ -844,37 +1040,72 @@ class CheckpointFile:
         ``fd``: the descriptor used to establish the end of data as reads see it (_data_end), never taken
         from a possibly lagging size attribute; also refuses any unverified status-index snapshot.
         Without it the size attribute bounds the scan, and a reader may see the file one append behind.
-        Complete records are never removed (torn-tail recovery only discards what no index holds), so a
-        size below the indexed end of the same file is a lagging attribute: the index is kept. Under the
-        lock the last indexed byte must still be readable.
+        Tracks ``(st_dev, st_ino)`` plus the 16-byte ``file_identity`` embedded in ``_FILE_HEADER`` so
+        ext4 inode reuse resets stale cache entries while keeping zero extra opens on warm unchanged
+        containers and preserving lagging-``st_size`` tolerance for the same file.
         """
         try:
             status = os.stat(self.path) if fd is None else os.fstat(fd)
         except FileNotFoundError:
             index.reset(None)
             return 0
-        if status.st_ino != index.inode or (fd is not None and not index.verified):
-            index.reset(status.st_ino)
-        size = max(status.st_size, index.end)
-        if fd is not None:
-            end = _data_end(fd, size)
-            if end is None and size > index.end:
-                # The attribute is ahead of the data: another node has just discarded a torn tail.
-                end = _data_end(fd, index.end)
-            if end is None:
-                raise ValueError(
-                    f"{self.path}: checkpoint container is shorter than its indexed records "
-                    f"(indexed to byte {index.end}); refusing to continue"
-                )
-            size = end
-        if size > index.end:
-            if fd is None:
-                with open(self.path, "rb") as handle:
-                    _scan(index, handle.fileno(), size, self.path)
-            else:
-                _scan(index, fd, size, self.path)
+        file_id = (status.st_dev, status.st_ino)
+        if file_id != index.inode or (fd is not None and not index.verified):
+            index.reset(file_id)
+
+        opened = None
+        try:
+            if index.header is not None:
+                if fd is not None:
+                    if _read_file_identity(fd) != index.header["identity"]:
+                        index.reset(file_id)
+                elif (
+                    status.st_size != index.stat_size
+                    or status.st_ctime_ns != index.ctime_ns
+                    or status.st_mtime_ns != index.mtime_ns
+                ):
+                    opened = open(self.path, "rb")
+                    if _read_file_identity(opened.fileno()) != index.header["identity"]:
+                        index.reset(file_id)
+
+            size = max(status.st_size, index.end)
+            if fd is not None:
+                end = _data_end(fd, size)
+                if end is None and size > index.end:
+                    # The attribute is ahead of the data: another node has just discarded a torn tail.
+                    end = _data_end(fd, index.end)
+                if end is None:
+                    raise ValueError(
+                        f"{self.path}: checkpoint container is shorter than its indexed records "
+                        f"(indexed to byte {index.end}); refusing to continue"
+                    )
+                size = end
+                if size == 0:
+                    raise ValueError(f"{self.path}: not a checkpoint container (empty file)")
+            elif size == 0:
+                return 0
+
+            if size > index.end:
+                if fd is None:
+                    if opened is None:
+                        opened = open(self.path, "rb")
+                    _scan(index, opened.fileno(), size, self.path)
+                else:
+                    _scan(index, fd, size, self.path)
+            index.stat_size = max(status.st_size, index.end)
+            index.ctime_ns = status.st_ctime_ns
+            index.mtime_ns = status.st_mtime_ns
+        finally:
+            if opened is not None:
+                opened.close()
         self._check_header(index)
         return size
+
+    def _lookup_many(self, keys):
+        index = _index(self.path)
+        with index.lock:
+            self._refresh(index)
+            return {key: index.records.get(key) for key in keys}
 
     def _records_snapshot(self):
         index = _index(self.path)
@@ -933,31 +1164,18 @@ class CheckpointFile:
 
         threads = codec.cpu_threads(self.nthreads if nthreads is None else nthreads)
         with open(self.path, "rb") as handle:
-            if check is not None:
-                with codec._record_check(check):
-                    reader = ArrayReader(
-                        handle,
-                        info.payload_offset,
-                        info.payload_end,
-                        info.payload_offset + info.metadata_offset,
-                        info.n_buffers,
-                        tuple(items),
-                        threads,
-                        f"{self.label}:{info.key}",
-                        path=path,
-                    )
-            else:
-                reader = ArrayReader(
-                    handle,
-                    info.payload_offset,
-                    info.payload_end,
-                    info.payload_offset + info.metadata_offset,
-                    info.n_buffers,
-                    tuple(items),
-                    threads,
-                    f"{self.label}:{info.key}",
-                    path=path,
-                )
+            reader = ArrayReader(
+                handle,
+                info.payload_offset,
+                info.payload_end,
+                info.payload_offset + info.metadata_offset,
+                info.n_buffers,
+                tuple(items),
+                threads,
+                f"{self.label}:{info.key}",
+                path=path,
+                check=check,
+            )
             try:
                 yield reader
             finally:
@@ -1018,10 +1236,21 @@ class CheckpointFile:
             raise
         return Encoded(spool, metadata_offset, n_buffers, decoded)
 
+    def _prepare_physical_key(self, key: str) -> str:
+        phys = self.physical_key(key) if hasattr(self, "physical_key") else str(key)
+        key_bytes = phys.encode()
+        if not key_bytes or len(key_bytes) > _MAX_KEY_BYTES:
+            raise ValueError(f"invalid checkpoint record key: {key!r}")
+        return phys
+
     def put(self, key, payload, *, nthreads=None, clevel=None) -> RecordInfo:
         """Append a record superseding any earlier ``key``; return its RecordInfo (durable on return)."""
-        with self.encode(payload, nthreads=nthreads, clevel=clevel) as encoded, self._append_lock() as (fd, index):
-            return self._append(fd, index, key, encoded, None, None)
+        if not self._group_commit_enabled:
+            with self.encode(payload, nthreads=nthreads, clevel=clevel) as encoded, self._append_lock() as (fd, index):
+                return self._append(fd, index, key, encoded, None, None)
+        phys_key = self._prepare_physical_key(key)
+        with self.encode(payload, nthreads=nthreads, clevel=clevel) as encoded:
+            return self._commit_group(((str(key), phys_key, None, encoded),), check_derivations=False)[0]
 
     def put_many(self, items, *, nthreads=None, clevel=None) -> tuple[RecordInfo, ...]:
         """Append a batch of ``(key, payload)`` records under one append lock, ``flock`` and durable sync.
@@ -1033,22 +1262,514 @@ class CheckpointFile:
         entries = tuple(items)
         if not entries:
             return ()
+        prepared_keys = []
         for key, _payload in entries:
             key_bytes = str(key).encode()
             if not key_bytes or len(key_bytes) > _MAX_KEY_BYTES:
                 raise ValueError(f"invalid checkpoint record key: {key!r}")
+            prepared_keys.append((str(key), self._prepare_physical_key(key)))
         with ExitStack() as stack:
-            encoded_items = [
+            group_entries = [
                 (
-                    key,
+                    logical_key,
+                    phys_key,
+                    None,
                     payload
                     if isinstance(payload, Encoded)
                     else stack.enter_context(self.encode(payload, nthreads=nthreads, clevel=clevel)),
                 )
-                for key, payload in entries
+                for (logical_key, phys_key), (_key, payload) in zip(prepared_keys, entries, strict=True)
             ]
+            if not self._group_commit_enabled:
+                with self._append_lock() as (fd, index):
+                    return self._append_many(
+                        fd, index, [(k, enc) for k, _pk, _id, enc in group_entries], None, None
+                    )
+            return self._commit_group(tuple(group_entries), check_derivations=False)
+
+    def _commit_published(
+        self, items: list[tuple[str, str, Encoded]]
+    ) -> tuple[RecordInfo, ...]:
+        """Commit pre-encoded ``(logical_key, derivation_identity, encoded)`` publications with group commit."""
+        group_entries = tuple(
+            (str(key), self._prepare_physical_key(key), str(identity), encoded)
+            for key, identity, encoded in items
+        )
+        return self._commit_group(group_entries, check_derivations=True)
+
+    @staticmethod
+    def _encoded_size(encoded: Encoded) -> int:
+        encoded.spool.seek(0, os.SEEK_END)
+        return encoded.spool.tell()
+
+    def _gc_prefix(self) -> tuple[str, str]:
+        directory, basename = os.path.split(self.path)
+        return directory, f".{basename}.gc."
+
+    def _gc_pending_path(self) -> str:
+        directory, prefix = self._gc_prefix()
+        return os.path.join(directory, f"{prefix}pending.tmp")
+
+    def _touch_gc_pending(self) -> None:
+        pending_path = self._gc_pending_path()
+        try:
+            fd = os.open(pending_path, os.O_CREAT | os.O_WRONLY, 0o666)
+            os.close(fd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _write_gc_request(
+        stage_path: str, req_path: str, entries: tuple[tuple[str, str, str | None, Encoded], ...], check_derivations: bool
+    ) -> None:
+        meta_items = []
+        payload_chunks: list[bytes] = []
+        for logical_key, phys_key, identity, encoded in entries:
+            encoded.spool.seek(0)
+            raw = encoded.spool.read()
+            payload_chunks.append(raw)
+            meta_items.append(
+                [logical_key, phys_key, identity, encoded.metadata_offset, encoded.n_buffers, encoded.decoded, len(raw)]
+            )
+        meta_bytes = json.dumps({"pub": check_derivations, "items": meta_items}, separators=(",", ":")).encode()
+        body = _GC_REQ_MAGIC + _U32.pack(len(meta_bytes)) + meta_bytes + b"".join(payload_chunks)
+        packet = body + _U32.pack(zlib.crc32(body))
+        try:
+            with open(stage_path, "wb") as handle:
+                handle.write(packet)
+            os.replace(stage_path, req_path)
+        except BaseException:
+            try:
+                os.unlink(stage_path)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _read_gc_request(req_path: str):
+        with open(req_path, "rb") as handle:
+            data = handle.read()
+        if len(data) < len(_GC_REQ_MAGIC) + 2 * _U32.size or data[: len(_GC_REQ_MAGIC)] != _GC_REQ_MAGIC:
+            raise ValueError("corrupt group-commit request header")
+        expected_crc = _U32.unpack(data[-_U32.size :])[0]
+        if zlib.crc32(data[: -_U32.size]) != expected_crc:
+            raise ValueError("corrupt group-commit request checksum")
+        meta_len = _U32.unpack_from(data, len(_GC_REQ_MAGIC))[0]
+        meta_start = len(_GC_REQ_MAGIC) + _U32.size
+        meta_end = meta_start + meta_len
+        if meta_end > len(data) - _U32.size:
+            raise ValueError("truncated group-commit request metadata")
+        meta = json.loads(data[meta_start:meta_end].decode())
+        check_derivations = bool(meta["pub"])
+        pos = meta_end
+        entries = []
+        total_payload = 0
+        for logical_key, phys_key, identity, meta_off, n_buffers, decoded, raw_len in meta["items"]:
+            end_pos = pos + raw_len
+            if end_pos > len(data) - _U32.size:
+                raise ValueError("truncated group-commit request payload")
+            raw_slice = data[pos:end_pos]
+            pos = end_pos
+            total_payload += raw_len
+            entries.append((logical_key, phys_key, identity, Encoded(io.BytesIO(raw_slice), meta_off, n_buffers, decoded)))
+        return check_derivations, tuple(entries), total_payload
+
+    @staticmethod
+    def _write_gc_done(reply_path: str, done_path: str, status: str, payload: Any) -> None:
+        encoded = json.dumps([status, payload], separators=(",", ":")).encode()
+        try:
+            with open(reply_path, "wb") as handle:
+                handle.write(encoded)
+            os.replace(reply_path, done_path)
+        except BaseException:
+            try:
+                os.unlink(reply_path)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _consume_gc_done(done_path: str) -> tuple[tuple[RecordInfo, ...], int] | None:
+        try:
+            with open(done_path, "rb") as handle:
+                data = handle.read()
+        except FileNotFoundError:
+            return None
+        try:
+            os.unlink(done_path)
+        except FileNotFoundError:
+            pass
+        status, payload = json.loads(data.decode())
+        if status == "mismatch":
+            raise CheckpointMismatch(payload)
+        if status == "error":
+            raise RuntimeError(payload)
+        if isinstance(payload, dict):
+            rows = payload["infos"]
+            committed_end = int(payload["end"])
+        else:
+            rows = payload
+            committed_end = 0
+        return tuple(RecordInfo(*row) for row in rows), committed_end
+
+    def _apply_gc_done(
+        self,
+        index,
+        done: tuple[tuple[RecordInfo, ...], int],
+        *,
+        fd: int | None = None,
+    ) -> tuple[RecordInfo, ...]:
+        """Bring this process's index past the leader's commit offset so read-your-own-writes
+        survives a lagging parallel-FS st_size attribute."""
+        infos, committed_end = done
+        with index.lock:
+            stale = index.end < committed_end or any(
+                (existing := index.records.get(info.key)) is None or info.seq > existing.seq
+                for info in infos
+            )
+        if stale:
+            if fd is not None:
+                with index.lock:
+                    self._refresh(index, fd)
+            else:
+                self._refresh_reads()
+        return infos
+
+    def _check_existing_publication(self, handle, info: RecordInfo, expected: str, label: str) -> None:
+        saved = self._decode(handle, info, 1, items=("publication_schema", "derivation"))
+        if not isinstance(saved, dict) or saved.get("publication_schema") != 1:
+            raise CheckpointMismatch(f"{label}: not a supported 4.0 publication")
+        actual = saved.get("derivation")
+        if actual != expected:
+            raise CheckpointMismatch(f"{label}: derivation {actual} differs from expected {expected}")
+
+    def _refresh_and_recover_locked(self, fd, index) -> None:
+        """Refresh index from ``fd``, discard a genuine torn tail, and mark existing records durable."""
+        with index.lock:
+            size = self._refresh(index, fd)
+            if index.header is None:
+                raise ValueError(f"{self.path}: not a checkpoint container (missing header)")
+            if size > index.end:
+                if not _torn(fd, index.end, size, index.next_seq):
+                    raise ValueError(
+                        f"{self.path}: corrupt checkpoint container at byte {index.end} "
+                        "(not an interrupted append); refusing to truncate"
+                    )
+                os.ftruncate(fd, index.end)
+                warnings.warn(
+                    f"{self.path}: discarded an incomplete record "
+                    f"({size - index.end} bytes) left by an interrupted writer",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            index.durable_end = max(index.durable_end, index.end)
+
+    def _execute_group_locked(
+        self,
+        fd,
+        index,
+        leader_entries: tuple[tuple[str, str, str | None, Encoded], ...],
+        leader_check_derivations: bool,
+        sweep_peers: bool,
+    ) -> tuple[RecordInfo, ...]:
+        """Apply leader's request (if non-empty) plus any queued peer requests under one ``flock`` and sync."""
+        self._refresh_and_recover_locked(fd, index)
+
+        # Each request is (peer_paths_or_None, check_derivations, entries).
+        requests: list[tuple[tuple[str, str, str] | None, bool, tuple[tuple[str, str, str | None, Encoded], ...]]] = []
+        if leader_entries:
+            requests.append((None, leader_check_derivations, leader_entries))
+        corrupt_peers: list[tuple[str, str, str, str]] = []
+        remaining_peers = False
+        if sweep_peers:
+            directory, prefix = self._gc_prefix()
+            # Unlink pending marker BEFORE scandir so any peer staging concurrently re-creates it.
+            try:
+                os.unlink(self._gc_pending_path())
+            except FileNotFoundError:
+                pass
+            batch_bytes = sum(self._encoded_size(enc) for _, _, _, enc in leader_entries)
+            try:
+                peer_names = sorted(
+                    entry.name
+                    for entry in os.scandir(directory)
+                    if entry.name.startswith(prefix) and entry.name.endswith(".req.tmp")
+                )
+            except OSError:
+                peer_names = []
+            for name in peer_names:
+                req_path = os.path.join(directory, name)
+                stem = name[: -len(".req.tmp")]
+                reply_path = os.path.join(directory, stem + ".reply.tmp")
+                done_path = os.path.join(directory, stem + ".done.tmp")
+                try:
+                    peer_pub, peer_entries, peer_bytes = self._read_gc_request(req_path)
+                except FileNotFoundError:
+                    continue
+                except Exception as error:
+                    corrupt_peers.append((req_path, reply_path, done_path, str(error)))
+                    continue
+                if batch_bytes + peer_bytes > _GC_MAX_BATCH_BYTES and requests:
+                    remaining_peers = True
+                    break
+                batch_bytes += peer_bytes
+                requests.append(((req_path, reply_path, done_path), peer_pub, peer_entries))
+            if remaining_peers:
+                self._touch_gc_pending()
+
+        if not requests and not corrupt_peers:
+            return ()
+
+        # Validate & stage all requests atomically per request.
+        to_append: list[tuple[str, Encoded]] = []
+        # Map physical key -> (derivation_id, slot_index_in_to_append) for staged publications.
+        staged_pub: dict[str, tuple[str, int]] = {}
+        raw_touched: set[str] = set()
+        # Per-request resolution plan: (peer_paths, outcome_kind, plan_or_msg)
+        # plan_or_msg for "ok" is list of ("existing", RecordInfo) | ("slot", int).
+        plans: list[tuple[tuple[str, str, str] | None, str, Any]] = []
+        deferred_any = False
+        read_handle = None
+        try:
+            for peer_paths, check_derivations, req_entries in requests:
+                if not check_derivations:
+                    # Raw put/put_many: if a peer touches a key already staged for publication in this batch,
+                    # defer that peer to the next lock holder to keep semantics strictly ordered.
+                    if peer_paths is not None and any(pk in staged_pub for _, pk, _, _ in req_entries):
+                        deferred_any = True
+                        continue
+                    req_plan = []
+                    for _logical, phys_key, _id, enc in req_entries:
+                        slot = len(to_append)
+                        to_append.append((phys_key, enc))
+                        raw_touched.add(phys_key)
+                        req_plan.append(("slot", slot))
+                    plans.append((peer_paths, "ok", req_plan))
+                    continue
+
+                # Derivation-checked publish / publish_many: check all keys before staging any.
+                if peer_paths is not None and any(pk in raw_touched for _, pk, _, _ in req_entries):
+                    deferred_any = True
+                    continue
+                req_plan = []
+                new_items: list[tuple[str, str, Encoded]] = []
+                local_staged: dict[str, tuple[str, int]] = {}
+                mismatch_msg: str | None = None
+                try:
+                    for logical_key, phys_key, expected_id, enc in req_entries:
+                        assert expected_id is not None
+                        existing = index.records.get(phys_key)
+                        if existing is not None:
+                            if read_handle is None:
+                                read_handle = open(self.path, "rb")
+                            self._check_existing_publication(
+                                read_handle, existing, expected_id, f"{self.label}:{logical_key}"
+                            )
+                            req_plan.append(("existing", existing))
+                        elif phys_key in staged_pub:
+                            prev_id, prev_slot = staged_pub[phys_key]
+                            if prev_id != expected_id:
+                                raise CheckpointMismatch(
+                                    f"{self.label}:{logical_key}: derivation {prev_id} differs from expected {expected_id}"
+                                )
+                            req_plan.append(("slot", prev_slot))
+                        elif phys_key in local_staged:
+                            prev_id, prev_slot = local_staged[phys_key]
+                            if prev_id != expected_id:
+                                raise CheckpointMismatch(
+                                    f"{self.label}:{logical_key}: derivation {prev_id} differs from expected {expected_id}"
+                                )
+                            req_plan.append(("slot", prev_slot))
+                        else:
+                            slot = len(to_append) + len(new_items)
+                            local_staged[phys_key] = (expected_id, slot)
+                            new_items.append((phys_key, expected_id, enc))
+                            req_plan.append(("slot", slot))
+                except CheckpointMismatch as error:
+                    mismatch_msg = str(error)
+
+                if mismatch_msg is not None:
+                    plans.append((peer_paths, "mismatch", mismatch_msg))
+                else:
+                    for phys_key, expected_id, enc in new_items:
+                        slot = len(to_append)
+                        to_append.append((phys_key, enc))
+                        staged_pub[phys_key] = (expected_id, slot)
+                    plans.append((peer_paths, "ok", req_plan))
+        finally:
+            if read_handle is not None:
+                read_handle.close()
+
+        if deferred_any:
+            self._touch_gc_pending()
+
+        appended: tuple[RecordInfo, ...] = ()
+        if to_append:
+            appended = self._append_records(fd, index, to_append, None, None)
+
+        # Deliver results to peers only AFTER _append_records (and its durable _sync) has succeeded.
+        for req_path, reply_path, done_path, err_msg in corrupt_peers:
+            self._write_gc_done(reply_path, done_path, "error", err_msg)
+            try:
+                os.unlink(req_path)
+            except FileNotFoundError:
+                pass
+
+        leader_result: tuple[RecordInfo, ...] = ()
+        leader_mismatch: str | None = None
+        for peer_paths, outcome, payload in plans:
+            if outcome == "mismatch":
+                if peer_paths is None:
+                    leader_mismatch = payload
+                else:
+                    req_path, reply_path, done_path = peer_paths
+                    self._write_gc_done(reply_path, done_path, "mismatch", payload)
+                    try:
+                        os.unlink(req_path)
+                    except FileNotFoundError:
+                        pass
+                continue
+            infos = tuple(info if kind == "existing" else appended[info] for kind, info in payload)
+            if peer_paths is None:
+                leader_result = infos
+            else:
+                req_path, reply_path, done_path = peer_paths
+                self._write_gc_done(
+                    reply_path,
+                    done_path,
+                    "ok",
+                    {"end": int(index.end), "infos": [info._to_row() for info in infos]},
+                )
+                try:
+                    os.unlink(req_path)
+                except FileNotFoundError:
+                    pass
+
+        if leader_mismatch is not None:
+            raise CheckpointMismatch(leader_mismatch)
+        return leader_result
+
+    def _commit_group(
+        self,
+        entries: tuple[tuple[str, str, str | None, Encoded], ...],
+        *,
+        check_derivations: bool,
+    ) -> tuple[RecordInfo, ...]:
+        """Commit encoded records, using zero-overhead direct path when uncontended and
+        cross-process/thread group commit when the container lock is contended."""
+        if not self._group_commit_enabled or not os.path.exists(self.path):
             with self._append_lock() as (fd, index):
-                return self._append_many(fd, index, encoded_items, None, None)
+                phys_index = getattr(index, "physical", index)
+                return self._execute_group_locked(fd, phys_index, entries, check_derivations, sweep_peers=False)
+
+        total_bytes = sum(self._encoded_size(enc) for _, _, _, enc in entries)
+        if total_bytes > _GC_MAX_REQ_BYTES:
+            with self._append_lock() as (fd, index):
+                phys_index = getattr(index, "physical", index)
+                return self._execute_group_locked(fd, phys_index, entries, check_derivations, sweep_peers=False)
+
+        index = _index(self.path)
+        # Lockless pre-refresh outside flock so cold workers never scan megabytes while blocking peers.
+        with index.lock:
+            if not index.verified:
+                index.reset(None)
+            self._refresh(index)
+
+        # Fast uncontended attempt: non-blocking append_lock + non-blocking flock.
+        got_thread_lock = index.append_lock.acquire(blocking=False)
+        fd = None
+        if got_thread_lock:
+            try:
+                if not os.path.exists(self.path):
+                    self._create()
+                fd = os.open(self.path, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    fd = None
+                else:
+                    # Idempotent LOCK_EX call (1 us) keeps blocking-flock observers consistent.
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        sweep_now = os.path.exists(self._gc_pending_path())
+                        return self._execute_group_locked(
+                            fd, index, entries, check_derivations, sweep_peers=sweep_now
+                        )
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+                index.append_lock.release()
+
+        # Contended path: stage our pre-encoded request so the next leader sweeps all queued peers into one
+        # atomic _BATCH_MAGIC append. Waiters poll .done.tmp (1 us, zero flock needed once served) and try
+        # LOCK_EX | LOCK_NB every ~1 ms so exactly one waiter becomes leader the instant the active lock clears.
+        directory, prefix = self._gc_prefix()
+        token = f"{time.monotonic_ns():020x}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}"
+        stage_path = os.path.join(directory, f"{prefix}{token}.stage.tmp")
+        req_path = os.path.join(directory, f"{prefix}{token}.req.tmp")
+        done_path = os.path.join(directory, f"{prefix}{token}.done.tmp")
+        try:
+            self._write_gc_request(stage_path, req_path, entries, check_derivations)
+            self._touch_gc_pending()
+        except OSError:
+            # Staging failed (e.g. read-only dir): fall back to ordinary blocking append lock.
+            with self._append_lock() as (blk_fd, blk_index):
+                phys_index = getattr(blk_index, "physical", blk_index)
+                return self._execute_group_locked(blk_fd, phys_index, entries, check_derivations, sweep_peers=False)
+
+        wait_start = time.perf_counter()
+        delay = 0.0005
+        fd = None
+        try:
+            while True:
+                done_result = self._consume_gc_done(done_path)
+                if done_result is not None:
+                    _record_publish_time("lock_wait_seconds", time.perf_counter() - wait_start)
+                    return self._apply_gc_done(index, done_result)
+                if index.append_lock.acquire(blocking=False):
+                    try:
+                        done_result = self._consume_gc_done(done_path)
+                        if done_result is not None:
+                            _record_publish_time("lock_wait_seconds", time.perf_counter() - wait_start)
+                            return self._apply_gc_done(index, done_result)
+                        if not os.path.exists(self.path):
+                            self._create()
+                        fd = os.open(self.path, os.O_RDWR)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            os.close(fd)
+                            fd = None
+                        else:
+                            _record_publish_time("lock_wait_seconds", time.perf_counter() - wait_start)
+                            try:
+                                done_result = self._consume_gc_done(done_path)
+                                if done_result is not None:
+                                    return self._apply_gc_done(index, done_result, fd=fd)
+                                try:
+                                    os.unlink(req_path)
+                                except FileNotFoundError:
+                                    pass
+                                return self._execute_group_locked(
+                                    fd, index, entries, check_derivations, sweep_peers=True
+                                )
+                            finally:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                            fd = None
+                        index.append_lock.release()
+                time.sleep(delay)
+                if delay < 0.002:
+                    delay = min(0.002, delay * 1.5)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def put_once(self, key, payload, *, nthreads=None):
         """Bind ``key`` to a JSON-compatible payload, exactly once; return the bound payload.
@@ -1100,6 +1821,11 @@ class CheckpointFile:
         Duplicate publications also sync if needed before returning.
         """
         index = _index(self.path)
+        if os.path.exists(self.path):
+            with index.lock:
+                if not index.verified:
+                    index.reset(None)
+                self._refresh(index)
         fd = None
         try:
             with _timed_lock(index.append_lock):
@@ -1110,21 +1836,7 @@ class CheckpointFile:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 _record_publish_time("lock_wait_seconds", time.perf_counter() - start)
                 try:
-                    with index.lock:
-                        size = self._refresh(index, fd)
-                        if size > index.end:
-                            if not _torn(fd, index.end, size, index.next_seq):
-                                raise ValueError(
-                                    f"{self.path}: corrupt checkpoint container at byte {index.end} "
-                                    "(not an interrupted append); refusing to truncate"
-                                )
-                            os.ftruncate(fd, index.end)
-                            warnings.warn(
-                                f"{self.path}: discarded an incomplete record "
-                                f"({size - index.end} bytes) left by an interrupted writer",
-                                RuntimeWarning,
-                                stacklevel=2,
-                            )
+                    self._refresh_and_recover_locked(fd, index)
                     yield fd, index
                     with index.lock:
                         end = index.end
@@ -1139,16 +1851,15 @@ class CheckpointFile:
 
     def _sync(self, fd, index, end):
         """Make complete headers up to ``end`` durable while holding ``append_lock`` and ``flock``."""
-        with _timed_lock(index.sync_lock):
-            with index.lock:
-                if index.durable_end >= end:
-                    return
-                covered = max(index.end, end)
-                inode = index.inode
-            _fsync(fd)
-            with index.lock:
-                if index.inode == inode:
-                    index.durable_end = max(index.durable_end, covered)
+        with index.lock:
+            if index.durable_end >= end:
+                return
+            covered = max(index.end, end)
+            inode = index.inode
+        _fsync(fd)
+        with index.lock:
+            if index.inode == inode:
+                index.durable_end = max(index.durable_end, covered)
 
     def _append_records(self, fd, index, items, nthreads, clevel) -> tuple[RecordInfo, ...]:
         if not items:
@@ -1210,16 +1921,20 @@ class CheckpointFile:
                 offset=offset,
                 stored_bytes=stored,
                 decoded_bytes=decoded,
-                written_utc=_utc(written),
+                written_utc=written,
                 identity=identity.hex(),
                 payload_offset=payload_offset,
                 metadata_offset=metadata_offset - payload_offset,
                 n_buffers=n_buffers,
             )
+            st = os.fstat(fd)
             with index.lock:
                 index.records[info.key] = info
                 index.next_seq = seq + 1
                 index.end = end
+                index.stat_size = max(st.st_size, end)
+                index.ctime_ns = st.st_ctime_ns
+                index.mtime_ns = st.st_mtime_ns
             return (info,)
 
         count = len(prepared)
@@ -1229,7 +1944,6 @@ class CheckpointFile:
         base_seq = seq
         batch_payload_start = batch_offset + _BATCH_HEADER_SIZE
         written = time.time()
-        written_utc = _utc(written)
         toc_parts: list[bytes] = []
         infos: list[RecordInfo] = []
         with open(fd, "r+b", closefd=False) as handle:
@@ -1269,7 +1983,7 @@ class CheckpointFile:
                         offset=batch_offset,
                         stored_bytes=stored,
                         decoded_bytes=decoded,
-                        written_utc=written_utc,
+                        written_utc=written,
                         identity=identity.hex(),
                         payload_offset=item_payload_offset,
                         metadata_offset=item_metadata_offset,
@@ -1296,6 +2010,7 @@ class CheckpointFile:
         # Make the validating batch header durable under append_lock + flock BEFORE mutating the in-process index.
         self._sync(fd, index, end)
         infos_tuple = tuple(infos)
+        st = os.fstat(fd)
         # Absolute, not incremental: a reader thread of this process may have indexed the batch
         # already (its scan holds only index.lock).
         with index.lock:
@@ -1303,6 +2018,9 @@ class CheckpointFile:
                 index.records[info.key] = info
             index.next_seq = base_seq + count
             index.end = end
+            index.stat_size = max(st.st_size, end)
+            index.ctime_ns = st.st_ctime_ns
+            index.mtime_ns = st.st_mtime_ns
         return infos_tuple
 
     def _append_many(self, fd, index, items, nthreads, clevel) -> tuple[RecordInfo, ...]:

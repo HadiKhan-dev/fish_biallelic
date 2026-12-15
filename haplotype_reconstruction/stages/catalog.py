@@ -136,7 +136,7 @@ STAGES = {
             "science.assembly.kernel_inventory",
             "science.evidence.likelihoods",
             "contracts.painting",
-            "science.painting",  # the tail exchange's read model (stages.assembly.tail_exchange)
+            "science.painting",  # the scoring view's read-sharing chain (stages.assembly.read_memory)
             "science.shared.calibration",
         ),
         kernels=(
@@ -304,12 +304,9 @@ STAGES = {
         "stages.pedigree.tasks",
         "stages.pedigree.records",
         "pedigree",
-        owners=("stages.pedigree.prepare", "stages.pedigree.map_scale", "stages.pedigree.decision"),
+        owners=("stages.pedigree.prepare", "stages.pedigree.decision"),
         kernel_roots=(
             "science.pedigree.budget",
-            "science.pedigree.map_scale_kernels",
-            "science.pedigree.map_scale",
-            "science.pedigree.map_scale_reads",
             "science.pedigree.junctions",
             "science.pedigree.prepare",
             "science.painting",

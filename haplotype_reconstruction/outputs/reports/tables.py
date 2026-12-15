@@ -7,12 +7,14 @@ them.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import math
 import shutil
 import sys
 import tempfile
+import threading
 from collections.abc import Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -23,6 +25,10 @@ import numpy as np
 from ...core.columns import column_name
 from ...core.files import atomic_path
 from ...core.files import temporary_path as temporary_path  # temporary_path remains available to callers
+
+_CSV_LIMIT_LOCK = threading.Lock()
+_CSV_LIMIT_ACTIVE = 0
+_CSV_LIMIT_SAVED: int | None = None
 
 
 def json_cells(frame):
@@ -46,11 +52,11 @@ def write_frame(path, frame, *, sep: str = ",") -> Path:
 
 
 def write_rows(path, rows, *, columns=None, sep: str = ",") -> Path:
-    """Write row dicts (or dataclasses) as a table; ``columns`` fixes the header of an empty table."""
+    """Write row dicts (or dataclasses) as a table; ``columns`` enforces column order and header."""
     import pandas as pd
 
     rows = [asdict(cast(Any, row)) if is_dataclass(row) else dict(row) for row in rows]
-    frame = pd.DataFrame(rows, columns=None if rows or columns is None else list(columns))
+    frame = pd.DataFrame(rows, columns=None if columns is None else list(columns))
     return write_frame(path, json_cells(frame), sep=sep)
 
 
@@ -76,16 +82,31 @@ def contig_part(output, family, contig, frames):
     paths = {}
     try:
         for name, frame in frames.items():
-            frame = frame.copy()
-            if "contig" not in frame:
-                frame.insert(0, "contig", contig)
+            encoded = json_cells(frame)
+            if "contig" not in encoded:
+                encoded.insert(0, "contig", contig)
             else:
-                frame = frame[["contig", *(name for name in frame if name != "contig")]]
-            paths[name] = write_frame(directory / f"{name}.csv", json_cells(frame))
+                encoded = encoded[["contig", *(col for col in encoded if col != "contig")]]
+            paths[name] = write_frame(directory / f"{name}.csv", encoded)
     except BaseException:
-        shutil.rmtree(directory)
+        shutil.rmtree(directory, ignore_errors=True)
         raise
     return contig, paths
+
+
+def stream_concat_csv(paths: Sequence[Path], target: Path, header: bytes) -> None:
+    """Stream identical-header CSV parts into ``target`` without re-parsing, ensuring trailing newlines."""
+    with target.open("wb") as handle:
+        handle.write(header)
+        for part in paths:
+            with part.open("rb") as source:
+                source.readline()  # skip verified identical header
+                last = b""
+                while chunk := source.read(1 << 20):
+                    handle.write(chunk)
+                    last = chunk[-1:]
+                if last and last != b"\n":
+                    handle.write(b"\n")
 
 
 def _same_header(paths: Sequence[Path]) -> bytes | None:
@@ -108,12 +129,33 @@ def _same_header(paths: Sequence[Path]) -> bytes | None:
     return header
 
 
+@contextlib.contextmanager
+def _raised_csv_field_limit(paths: Sequence[Path]):
+    """Raise ``csv.field_size_limit`` safely across concurrent readers and restore after the last reader exits."""
+    global _CSV_LIMIT_ACTIVE, _CSV_LIMIT_SAVED
+    raised = False
+    with _CSV_LIMIT_LOCK:
+        effective_limit = _CSV_LIMIT_SAVED if _CSV_LIMIT_ACTIVE > 0 and _CSV_LIMIT_SAVED is not None else csv.field_size_limit()
+        if any(part.stat().st_size >= effective_limit for part in paths):
+            if _CSV_LIMIT_ACTIVE == 0:
+                _CSV_LIMIT_SAVED = effective_limit
+                csv.field_size_limit(sys.maxsize)
+            _CSV_LIMIT_ACTIVE += 1
+            raised = True
+    try:
+        yield
+    finally:
+        if raised:
+            with _CSV_LIMIT_LOCK:
+                _CSV_LIMIT_ACTIVE -= 1
+                if _CSV_LIMIT_ACTIVE == 0 and _CSV_LIMIT_SAVED is not None:
+                    csv.field_size_limit(_CSV_LIMIT_SAVED)
+                    _CSV_LIMIT_SAVED = None
+
+
 def _concat_csv_columns(paths: Sequence[Path], target: Path) -> None:
     """Merge per-contig CSV parts with heterogeneous headers via union-of-columns DictWriter."""
-    limit = csv.field_size_limit()
-    raised = any(part.stat().st_size >= limit for part in paths)
-    previous = csv.field_size_limit(sys.maxsize) if raised else None
-    try:
+    with _raised_csv_field_limit(paths):
         columns: dict[str, None] = {}
         for part in paths:
             with part.open(newline="") as handle:
@@ -124,9 +166,6 @@ def _concat_csv_columns(paths: Sequence[Path], target: Path) -> None:
             for part in paths:
                 with part.open(newline="") as source:
                     writer.writerows(csv.DictReader(source))
-    finally:
-        if previous is not None:
-            csv.field_size_limit(previous)
 
 
 def write_contig_tables(output, family, parts):
@@ -146,23 +185,13 @@ def write_contig_tables(output, family, parts):
             header = _same_header(paths)
             with atomic_path(path) as temporary:
                 if header is not None:
-                    with temporary.open("wb") as handle:
-                        handle.write(header)
-                        for part in paths:
-                            with part.open("rb") as source:
-                                source.readline()  # skip verified identical header
-                                last = b""
-                                while chunk := source.read(1 << 20):
-                                    handle.write(chunk)
-                                    last = chunk[-1:]
-                                if last and last != b"\n":
-                                    handle.write(b"\n")
+                    stream_concat_csv(paths, temporary, header)
                 else:
                     _concat_csv_columns(paths, temporary)
             written.append(path)
     finally:
         for parent in {Path(path).parent for _, paths in parts for path in paths.values()}:
-            shutil.rmtree(parent)
+            shutil.rmtree(parent, ignore_errors=True)
     return written
 
 

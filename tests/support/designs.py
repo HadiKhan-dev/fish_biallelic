@@ -303,16 +303,16 @@ def _merge(base: dict, extra: dict) -> None:
 _EQUIV = dict(contigs=3, length_bp=35_000_000, sites=500)
 
 DESIGNS = {
-    # Main known-truth design (from probe2 d6x25_1500_s404): every stage, 116/120 true pedigree edges, 0 false, ~79% phased.
-    "core": Design("core", contigs=6, length_bp=25_000_000, sites=1500, seed=404, cost=3.0),
-    # ~1x depth, the supported floor, sized so pedigree is assessable (4 x 30 Mb = 6 M).
-    "lowdepth": Design("lowdepth", contigs=4, length_bp=30_000_000, sites=1500, seed=401,
+    # Main known-truth design (d6x25_1500; seed 404 -> 604 in 4.45 after A34-P02 draw_sites RNG shift): every stage, 120/120 true pedigree edges, 0 false, ~99.2% phased.
+    "core": Design("core", contigs=6, length_bp=25_000_000, sites=1500, seed=604, cost=3.0),
+    # ~1x depth, the supported floor, sized so pedigree is assessable (4 x 30 Mb = 6 M; seed 401 -> 501 in 4.45).
+    "lowdepth": Design("lowdepth", contigs=4, length_bp=30_000_000, sites=1500, seed=501,
                        settings={"simulation.depth": 1.0}, cost=2.5),
-    # Long reads (foreign-read class, read sharing, pedigree assessable).
-    "longread": Design("longread", contigs=4, length_bp=30_000_000, sites=1500, seed=402, preset="long_read_cohort",
+    # Long reads (foreign-read class, read sharing, pedigree assessable; seed 402 -> 502 in 4.45).
+    "longread": Design("longread", contigs=4, length_bp=30_000_000, sites=1500, seed=502, preset="long_read_cohort",
                        cost=2.5),
-    # Unsampled parents (~65% observed): exercises missing-parent states and the sibling guard.
-    "structure": Design("structure", contigs=4, length_bp=30_000_000, sites=1500, seed=405,
+    # Unsampled parents (~65% observed): exercises missing-parent states, sibling guard & a second-parent set (seed 405 -> 905 in 4.45).
+    "structure": Design("structure", contigs=4, length_bp=30_000_000, sites=1500, seed=905,
                         settings={"simulation.observed_fraction": 0.65}, cost=2.5),
     "equiv": Design("equiv", **_EQUIV),
     "equiv_scatter": Design("equiv_scatter", **_EQUIV, steps="scatter", cost=4.5),

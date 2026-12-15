@@ -82,6 +82,7 @@ from .count_step import (
     count_step,
     final_census,
     record_count_family,
+    seed_step,
 )
 from .diagnostics import (
     CountCensus,
@@ -91,7 +92,16 @@ from .diagnostics import (
     _plain,
     append_event,
 )
-from .moves import MOVES_PER_CHUNK, REPLACE, SPLICE, Moves, best_improvement, lower_bounds, replaced_row
+from .moves import (
+    MOVES_PER_CHUNK,
+    REPLACE,
+    SPLICE,
+    Moves,
+    best_improvement,
+    improvement_cutoff,
+    lower_bounds,
+    replaced_row,
+)
 from .moves import improves as _improves
 from .proposals import (
     ScoredEdits,
@@ -103,6 +113,7 @@ from .proposals import (
     fixed_paint_delta,
     greedy_permutations,
     local_candidates,
+    pack_static_totals,
     prepare_candidate_scores,
     replacement_candidates,
     static_replacement_gains,
@@ -321,11 +332,12 @@ _UNSAVED = frozenset(
         "sweep_backstop",
         "count_backstop",
         "static_totals",
+        "_static_flat",
         "_pool_key",
     }
 )
-# CountStep attributes a snapshot does not hold: its callbacks into the search, lock, shared tie counter and the
-# constants of the join (the rest, its exact-score counters and birth memo, is saved).
+# CountStep attributes a snapshot does not hold: its callbacks into the search, lock, shared tie counter, the
+# constants of the join, and its recomputable birth memo (only exact-score counters are saved).
 _COUNT_STEP_UNSAVED = frozenset(
     {
         "tie_settings",
@@ -345,6 +357,9 @@ _COUNT_STEP_UNSAVED = frozenset(
         "tie_counter",
         "label",
         "admits",
+        "_memo",
+        "_memo_context",
+        "_memo_bytes",
     }
 )
 
@@ -401,7 +416,7 @@ class PanelSearch:
         founder_code: count_criterion.FounderCode,
         founder_gate: FounderGate | None = None,
         claim_threads: Callable[[], int] | None = None,
-        map_tasks: Callable[[Callable, list, int], list] | None = None,
+        map_tasks: Callable[[Callable, list], list] | None = None,
         label: str | None = None,
         counter: ties.TieCounter | None = None,
         linkage: Callable[[Path], float] | None = None,
@@ -603,6 +618,7 @@ class PanelSearch:
         self.sizes = [self.start_size]
         self.cleanup_steps: set[int] = set()
         self.static_totals = [self.layout.block(j).sum(axis=2) for j in range(self.blocks)]
+        self._static_flat = pack_static_totals(self.static_totals)
         self._set_pool(self.original_pool)
         if self.initial_family is not None:
             self.events.append(
@@ -657,20 +673,27 @@ class PanelSearch:
         links = None
         if link is not None and self.linkage is not None and result.tied_winner:
             links = [link(item) for item in items]
+        symmetric = (
+            tie_rules.symmetric_members(result, links, contents=contents, reverse=self.tie_settings.reverse)
+            if result.tied_winner
+            else []
+        )
         if result.tied_winner:
             # Fully symmetric for the data (log likelihood and linker score tied): decided by content, counted,
             # and the tied alternatives released in the search events.
-            symmetric = tie_rules.symmetric_members(result, links, reverse=self.tie_settings.reverse)
+            # When distinct items settle to the identical panel (e.g. duplicate seeds), no panel tie exists.
+            distinct_symmetric = bool(symmetric) and (
+                panel is None or len({tie_rules.panel_key(panel(items[i])) for i in symmetric}) > 1
+            )
             with self.tie_lock:
-                self.tie_counter.note(kind + ".symmetric", inside_tie=bool(symmetric))
-                if symmetric and panel is None:
+                self.tie_counter.note(kind + ".symmetric", inside_tie=distinct_symmetric)
+                if distinct_symmetric and panel is None:
                     append_event(
                         self,
                         dict(stage="symmetric_tie", kind=kind, alternatives=sorted(contents[m] for m in symmetric)),
                         census_key,
                     )
         order = tie_rules.linkage_order(result, links, contents, reverse=self.tie_settings.reverse)
-        symmetric = tie_rules.symmetric_members(result, links, reverse=self.tie_settings.reverse)
         if panel is not None and symmetric:
             winner = self.prefer_panels(
                 kind, [panel(items[i]) for i in symmetric], [values[i] for i in symmetric], census_key
@@ -836,17 +859,11 @@ class PanelSearch:
         """Return independent seed results in input order using the caller's mapper.
 
         The default evaluates in order on the caller's current team. A stage may
-        supply an in-process map that binds a child team for each item. This
-        declared working set never changes a scientific candidate or decision.
+        supply an in-process map that binds a child team for each item.
         """
-        task_bytes = (
-            8 * self.samples * self.total_bins * (max(self.block_sizes) + 2)
-            + (1 << 26)
-            + 8 * self.samples * MOVES_PER_CHUNK
-        )
         if self._map_tasks is None:
             return [function(item) for item in items]
-        return list(self._map_tasks(function, items, task_bytes))
+        return list(self._map_tasks(function, items))
 
     # -- objective -----------------------------------------------------------------------------
 
@@ -874,6 +891,17 @@ class PanelSearch:
             reverse=self.tie_settings.reverse if reverse is None else reverse,
         )
 
+    def _paint_both(self, paths, penalty) -> tuple[np.ndarray, np.ndarray, bool]:
+        """Both reverse=False and reverse=True Viterbi paintings of a panel in one forward pass."""
+        self.claim()
+        return objective.painting_both(
+            self.layout,
+            self.rows(paths),
+            penalty,
+            self.config.tensor_budget_mb,
+            self.claim,
+        )
+
     def _exact(self, trial):
         trial_scores = self._score(trial)
         trial_ll = float(trial_scores.sum())
@@ -899,8 +927,8 @@ class PanelSearch:
             return self.original_pool
         key = (quota, tuple(sorted(overrides.items())))
         if key not in self.beam_cache:
-            if len(self.beam_cache) >= BEAM_RUNS_KEPT:
-                self.beam_cache.clear()
+            while len(self.beam_cache) >= BEAM_RUNS_KEPT:
+                self.beam_cache.pop(next(iter(self.beam_cache)))
 
             beam = self.beam_runner(quota, overrides)
             if isinstance(beam, CartesianBeamFamily):
@@ -986,6 +1014,15 @@ class PanelSearch:
         if slots is not None:
             replacing = moves.kind == REPLACE
             bounds[replacing & ~np.isin(moves.first_removed, list(slots))] = np.inf
+        elif len(panel) > 0:
+            uncovered = ~np.any(forwards.index >= 0, axis=0)
+            if np.any(uncovered):
+                threshold, bound_eps = improvement_cutoff(-2.0 * panel_ll)
+                single_row = (moves.second_removed < 0) & (moves.first_removed >= 0)
+                flat_uncovered = single_row & (bounds > -threshold + bound_eps)
+                if np.any(flat_uncovered):
+                    idx = np.flatnonzero(flat_uncovered)
+                    bounds[idx[uncovered[moves.first_removed[idx]]]] = np.inf
         combined = self.candidates if not pool_offset else self.candidates + list(pool)
         cache = {}
         sparse = dict(scores=0, samples=0)
@@ -1150,20 +1187,13 @@ class PanelSearch:
         )
         return values, True
 
-    def _painting_proposals(self, panel, local, eligible, convention):
-        """The proposals of the painting-dependent generators (replace, local, one-sided, splices,
-        switch splices, cycles) from the panel's Viterbi paintings with the traceback tie convention
-        ``convention`` (_tier1_sweep merges both conventions). Returns (proposals by kind,
-        local edits screened)."""
+    def _painted_proposals(self, panel, local, eligible, painted):
+        """Proposals depending on the primary Viterbi painting (replace, local, onesided, splice, cycle)."""
         k = len(panel)
         blocks = self.blocks
-        candidates = self.candidates
         candidate_array = self.candidate_array
-        proposals = {
-            kind: [] for kind in ("replace", "local", "onesided", "splice", "switch_splice", "switch_cycle", "cycle")
-        }
+        proposals: dict[str, Any] = {kind: [] for kind in ("replace", "local", "onesided", "splice", "cycle")}
         offsets = self.layout.offsets
-        painted = self._paint(panel, self.penalty, reverse=convention)
         fields = []
         corrections = []
         for b in range(blocks):
@@ -1173,13 +1203,12 @@ class PanelSearch:
             )
             fields.append(unary)
             corrections.append(pair)
-        gains = np.zeros((k, len(candidates)))
+        gains = np.zeros((k, len(self.candidates)))
         for b in range(blocks):
             gains += fields[b][:, candidate_array[:, b]]
         proposals["replace"] = replacement_candidates(gains, eligible)
         proposals["local"] = local_candidates(fields, local)
         local_screened = len(proposals["local"])
-        exploratory = self._paint(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty, reverse=convention)
         preference = np.zeros((k, k))
         pair_gain = np.zeros((k, k))
         for boundary in range(blocks - 1, 0, -1):
@@ -1192,16 +1221,6 @@ class PanelSearch:
             proposals["splice"].extend(
                 boundary_proposals(delta, boundary, None, "splice", reverse=self.tie_settings.reverse)
             )
-            votes = boundary_vote_matrix(exploratory, int(offsets[boundary]), k)
-            switch_gain = votes + votes.T - np.diag(votes)[:, None] - np.diag(votes)[None, :]
-            proposals["switch_splice"].extend(
-                boundary_proposals(switch_gain, boundary, None, "splice", reverse=self.tie_settings.reverse)
-            )
-            # Both tie conventions of the greedy and cycle permutations (an order-invariant union).
-            for permutation in greedy_permutations(votes):
-                if np.any(permutation != np.arange(k)):
-                    gain = float(votes[np.arange(k), permutation].sum() - np.trace(votes))
-                    proposals["switch_cycle"].append((gain, ("cycle", boundary, tuple(map(int, permutation)))))
             for permutation in cycle_permutations(preference):
                 if np.any(permutation != np.arange(k)):
                     new = local.copy()
@@ -1212,8 +1231,68 @@ class PanelSearch:
                             self.layout.block(b), painted[:, offsets[b] : offsets[b + 1]], local[:, b], new[:, b], k
                         )
                     proposals["cycle"].append((float(gain), ("cycle", boundary, tuple(map(int, permutation)))))
-        del candidates
         return proposals, local_screened
+
+    def _exploratory_proposals(self, panel, exploratory):
+        """Proposals depending on the exploratory (lower-penalty) painting (switch_splice, switch_cycle)."""
+        k = len(panel)
+        blocks = self.blocks
+        offsets = self.layout.offsets
+        proposals: dict[str, Any] = {"switch_splice": [], "switch_cycle": []}
+        for boundary in range(blocks - 1, 0, -1):
+            votes = boundary_vote_matrix(exploratory, int(offsets[boundary]), k)
+            switch_gain = votes + votes.T - np.diag(votes)[:, None] - np.diag(votes)[None, :]
+            proposals["switch_splice"].extend(
+                boundary_proposals(switch_gain, boundary, None, "splice", reverse=self.tie_settings.reverse)
+            )
+            # Both tie conventions of the greedy permutation (an order-invariant union).
+            for permutation in greedy_permutations(votes):
+                if np.any(permutation != np.arange(k)):
+                    gain = float(votes[np.arange(k), permutation].sum() - np.trace(votes))
+                    proposals["switch_cycle"].append((gain, ("cycle", boundary, tuple(map(int, permutation)))))
+        return proposals
+
+    def _painting_proposals(self, panel, local, eligible, convention):
+        """The proposals of the painting-dependent generators (replace, local, one-sided, splices,
+        switch splices, cycles) from the panel's Viterbi paintings with the traceback tie convention
+        ``convention`` (_tier1_sweep merges both conventions). Returns (proposals by kind,
+        local edits screened)."""
+        painted = self._paint(panel, self.penalty, reverse=convention)
+        proposals, local_screened = self._painted_proposals(panel, local, eligible, painted)
+        exploratory = self._paint(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty, reverse=convention)
+        proposals.update(self._exploratory_proposals(panel, exploratory))
+        return proposals, local_screened
+
+    def _truncate_proxy(self, decision_kind, items, values, contents, quota):
+        """Tie-class truncate a sequence of proxy-scored items to ``quota`` (whole cut class, <= 2q)."""
+        scale = max(abs(v) for v in values)
+        quantum = ties.quantum("join_proxy", scale)
+        result = ties.tie_classes(
+            values,
+            quantum,
+            content=contents,
+            descending=True,
+            reverse=self.tie_settings.reverse,
+        )
+        ties.add_decision(
+            self.tie_counter,
+            decision_kind,
+            result,
+            values,
+            quantum,
+            ties.motion("join_proxy", scale),
+            descending=True,
+            cut=quota,
+        )
+        order_idx = np.asarray(result.order, dtype=np.int64)
+        kept_idx = truncate_tier1_order(
+            np.asarray(values, dtype=np.float64),
+            order_idx,
+            np.asarray(result.classes, dtype=np.int64)[order_idx],
+            quota,
+            quantum,
+        )
+        return [items[int(i)] for i in kept_idx]
 
     def _tier1_sweep(self, panel, panel_scores, panel_ll):
         """One bounded sweep at ``panel``: the best improving admissible move among the top
@@ -1233,6 +1312,7 @@ class PanelSearch:
         proposal_counts = {}
         eligible_mask = np.zeros(len(candidates), dtype=bool)
         eligible_mask[eligible] = True
+        self.claim()
         novelty, novelty_scored = candidate_novelty(
             local, candidate_array, self.penalty, panel_scores, eligible_mask, workspace=self.candidate_workspace
         )
@@ -1259,35 +1339,10 @@ class PanelSearch:
             self._census("assembly.join_novelty.band", f"{sweep_key}", near[:16])
         novel = []
         if novel_items:
-            scale = float(max(novelty[c] for c in novel_items))
             values = [float(novelty[c]) for c in novel_items]
-            quantum = ties.quantum("join_proxy", scale)
-            result = ties.tie_classes(
-                values,
-                quantum,
-                content=[candidates[c] for c in novel_items],
-                descending=True,
-                reverse=self.tie_settings.reverse,
+            novel = self._truncate_proxy(
+                "assembly.join_novelty", novel_items, values, [candidates[c] for c in novel_items], quota
             )
-            ties.add_decision(
-                self.tie_counter,
-                "assembly.join_novelty",
-                result,
-                values,
-                quantum,
-                ties.motion("join_proxy", scale),
-                descending=True,
-                cut=quota,
-            )
-            order_idx = np.asarray(result.order, dtype=np.int64)
-            kept_idx = truncate_tier1_order(
-                np.asarray(values, dtype=np.float64),
-                order_idx,
-                np.asarray(result.classes, dtype=np.int64)[order_idx],
-                quota,
-                quantum,
-            )
-            novel = [novel_items[int(i)] for i in kept_idx]
             self._census(
                 "assembly.join_novelty", f"{sweep_key}", sorted(-float(novelty[c]) for c in novel_items)[: 4 * quota]
             )
@@ -1303,8 +1358,13 @@ class PanelSearch:
                 proposals["novel_replace"].append(
                     (float(novelty[c] * (0.5 + similarity[founder])), ("replace", int(founder), int(c)))
                 )
+        self.claim()
         static_gains = static_replacement_gains(
-            local, candidate_array, totals=self.static_totals, workspace=self.candidate_workspace
+            local,
+            candidate_array,
+            totals=self.static_totals,
+            workspace=self.candidate_workspace,
+            flat_totals=self._static_flat,
         )
         wide_quota = 2 * quota
         proposals["static_replace"] = replacement_candidates(static_gains, eligible)
@@ -1313,12 +1373,13 @@ class PanelSearch:
         proposal_counts["splice"] = (blocks - 1) * k * (k - 1) // 2
         proposal_counts["switch_splice"] = proposal_counts["splice"]
         # Painting-dependent generators under both traceback tie conventions: the Viterbi
-        # painting's choice among equal-score states is a convention, so the proposals of both paintings are
-        # merged, the larger proxy of a repeated edit kept: the union does not depend on the order.
-        merged = {}
-        for convention in (False, True):
-            generated, local_screened = self._painting_proposals(panel, local, eligible, convention)
-            proposal_counts["local"] = local_screened
+        # painting's choice among equal-score states is a convention, so both paintings are computed
+        # in one forward pass and the second generator pass is skipped whenever both paintings agree.
+        painted_f, painted_t, painted_diff = self._paint_both(panel, self.penalty)
+        expl_f, expl_t, expl_diff = self._paint_both(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty)
+        merged: dict[str, Any] = {}
+
+        def _merge_generated(generated):
             for kind, items in generated.items():
                 if isinstance(items, ScoredEdits):
                     if kind in merged:
@@ -1330,6 +1391,16 @@ class PanelSearch:
                 for gain, description in items:
                     if description not in bucket or gain > bucket[description]:
                         bucket[description] = gain
+
+        generated, local_screened = self._painted_proposals(panel, local, eligible, painted_f)
+        proposal_counts["local"] = local_screened
+        _merge_generated(generated)
+        if painted_diff:
+            generated_t, _ = self._painted_proposals(panel, local, eligible, painted_t)
+            _merge_generated(generated_t)
+        _merge_generated(self._exploratory_proposals(panel, expl_f))
+        if expl_diff:
+            _merge_generated(self._exploratory_proposals(panel, expl_t))
         for kind, bucket in merged.items():
             if isinstance(bucket, ScoredEdits):
                 proposals[kind] = bucket
@@ -1361,35 +1432,10 @@ class PanelSearch:
                         top = np.sort(neg)
                     self._census("assembly.join_proposals", f"{sweep_key}/{kind}", top.tolist())
             elif items:
-                scale = max(abs(float(item[0])) for item in items)
                 values = [float(item[0]) for item in items]
-                quantum = ties.quantum("join_proxy", scale)
-                result = ties.tie_classes(
-                    values,
-                    quantum,
-                    content=[item[1] for item in items],
-                    descending=True,
-                    reverse=self.tie_settings.reverse,
+                ranked = self._truncate_proxy(
+                    "assembly.join_proposals", items, values, [item[1] for item in items], quota
                 )
-                ties.add_decision(
-                    self.tie_counter,
-                    "assembly.join_proposals",
-                    result,
-                    values,
-                    quantum,
-                    ties.motion("join_proxy", scale),
-                    descending=True,
-                    cut=quota,
-                )
-                order_idx = np.asarray(result.order, dtype=np.int64)
-                kept_idx = truncate_tier1_order(
-                    np.asarray(values, dtype=np.float64),
-                    order_idx,
-                    np.asarray(result.classes, dtype=np.int64)[order_idx],
-                    quota,
-                    quantum,
-                )
-                ranked = [items[int(i)] for i in kept_idx]
                 if len(items) > quota:
                     self._census(
                         "assembly.join_proposals",
@@ -1606,20 +1652,34 @@ class PanelSearch:
                 continue
             # A tier-1 stall: count decisions first (re-certification only once they are quiescent).
             stall_forwards = self.panel_forwards(self.selected)
+            events_before = len(self.events)
             if count_step(self, stall_forwards):
                 loop.phase_sweeps = 0
                 continue
+            stall_trap = any(
+                e.get("trap_indicators", 0) > 0 for e in self.events[events_before:] if e.get("stage") == "count_birth"
+            )
             # Tier 2 at the stall, on C0 plus the beam with the panel's multiplicity.
             pool_before = len(self.candidates)
             pool = self._extension_pool(loop.quota, self.selected)
             # A fresh list with identical ordered content adds no count evidence.
             if pool != self.candidates:
+                old_set = set(self.candidates)
+                added_paths = [path for path in pool if path not in old_set]
                 self._set_pool(pool)
                 loop.largest_pool = max(loop.largest_pool, len(self.candidates))
-                # The pool grew: births by its new paths are count moves of this stall too.
-                if count_step(self, stall_forwards):
-                    loop.phase_sweeps = 0
-                    continue
+                # The pool grew: test only newly added paths for birth (deaths already ran on this panel).
+                if added_paths:
+                    events_before = len(self.events)
+                    if count_step(self, stall_forwards, pool=added_paths):
+                        loop.phase_sweeps = 0
+                        continue
+                    if any(
+                        e.get("trap_indicators", 0) > 0
+                        for e in self.events[events_before:]
+                        if e.get("stage") == "count_birth"
+                    ):
+                        stall_trap = True
             loop.tier2_passes += 1
             best_move, record, forwards = self.certify(
                 self.selected, self.candidates, 0, True, self.capacity, key=f"t2/{loop.tier2_passes}"
@@ -1637,8 +1697,9 @@ class PanelSearch:
                 loop.phase_sweeps += 1
                 apply_same_count(self, best_move[3], best_move[4][1])
                 continue
-            # Same-count certified and count-quiescent: duplicate-seed births (the chimera trap).
-            if count_step(self, forwards, seeds=True):
+            # Same-count certified and count-quiescent: duplicate-seed births only if the stall's
+            # prior birth pass saw trap indicators (skip redundant deaths/birth on unchanged panel).
+            if stall_trap and not self.births_frozen and seed_step(self):
                 loop.phase_sweeps = 0
                 continue
             # Pool saturation: certify only when no doubled quota up to the ladder top adds an
@@ -1745,7 +1806,7 @@ def search_panel(
     founder_code: count_criterion.FounderCode,
     founder_gate: FounderGate | None = None,
     claim_threads: Callable[[], int] | None = None,
-    map_tasks: Callable[[Callable, list, int], list] | None = None,
+    map_tasks: Callable[[Callable, list], list] | None = None,
     label: str | None = None,
     counter: ties.TieCounter | None = None,
     linkage: Callable[[Path], float] | None = None,
@@ -1848,10 +1909,9 @@ def search_panel(
     # immutable layout directly for finalist priors rather than depending on that
     # partially constructed mutable search.
     def minimum_switches(panel):
+        nonlocal shared_layout
         if last_search is not None:
             return last_search.minimum_switch_count(panel)
-        if claim_threads is not None:
-            claim_threads()
         binning = emissions.morgan_join_bins(
             inputs.blocks,
             genetic_map,
@@ -1866,6 +1926,10 @@ def search_panel(
             reference_morgans=config.length_reference_morgans,
             reference_sites=config.length_reference_sites,
         )
+        if shared_layout is None:
+            shared_layout = emissions.binned_emissions(inputs, binning, claim_threads or numba.get_num_threads)
+        if claim_threads is not None:
+            claim_threads()
         return int(
             objective.minimum_switches(
                 *shared_layout.arrays(),

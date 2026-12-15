@@ -15,7 +15,6 @@ from haplotype_reconstruction.science.evidence.quality.parameters import (
     SiteQualityParameters,
 )
 from haplotype_reconstruction.science.evidence.quality.site_quality import (
-    _GAMMALN,
     _balance_beta_kernel,
     _balance_gamma_ratio_remainder,
     _balance_mixture,
@@ -63,7 +62,7 @@ def test_negative_binomial_values_are_the_log_pmf(rng):
     lam, kap = rng.uniform(0, 3, size=50), rng.uniform(1, 20, size=50)
     lw = special.gammaln(w + 1)
     rate, shape = 0.03, 2.5
-    got = _negative_binomial_values(w, lam, kap, lw, rate, shape, float(special.gammaln(shape)), _GAMMALN)
+    got = _negative_binomial_values(w, lam, kap, lw, rate, shape, float(special.gammaln(shape)))
     mu = lam + kap * rate
     # Tolerance above float ULP/FMA/SIMD drift, well below log-pmf decision scale.
     assert_allclose(got, stats.nbinom.logpmf(w, shape, shape / (shape + mu)), rtol=1e-9, atol=1e-10)

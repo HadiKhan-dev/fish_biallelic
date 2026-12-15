@@ -64,14 +64,20 @@ from haplotype_reconstruction.science.phase.release import (
 from haplotype_reconstruction.science.phase.switch_refine import (
     NEG,
     SwitchRefineContext,
+    _EMPTY_F2,
+    _EMPTY_F2_W,
+    _EMPTY_F3_W,
+    _EMPTY_F4_W,
+    _EMPTY_I1_W,
+    _EMPTY_I32_2_RO,
+    _EMPTY_I32_RO,
     _NEG_GUARD,
     _ONE_MINUS_EPS,
     _boundary_step_log_dense,
-    _site_zone_fb_dense,
-    _site_zone_fb_log_dense,
-    _site_zone_fb_onthefly,
-    _site_zone_fb_onthefly_log,
-    _zone_sector_boundaries,
+    _site_em_tile_inplace,
+    _site_zone_fb_gauge_onthefly,
+    _site_zone_fb_gauge_onthefly_log,
+    _zone_gauge_boundaries,
     component_site_morgans,
     contract_site_zone_meiosis,
     refine_sample_posteriors,
@@ -79,6 +85,111 @@ from haplotype_reconstruction.science.phase.switch_refine import (
 from haplotype_reconstruction.stages.phase.records import canonical_component_inputs
 from tests.methods.phase import _fp_builders as fb
 from tests.methods.phase.test_switch_refine import _swap_component_inputs
+
+
+def _onehot_parent_homs(labels: np.ndarray, S: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build exact one-hot (p_h0, p_h1) of shape (W, S) from copy-state label indices."""
+    W = labels.shape[0]
+    p_h0 = np.zeros((W, S), dtype=np.float64)
+    p_h1 = np.zeros((W, S), dtype=np.float64)
+    rows = np.arange(W)
+    p_h0[rows, labels[:, 0]] = 1.0
+    p_h1[rows, labels[:, 1]] = 1.0
+    return p_h0, p_h1
+
+
+def _run_g1_fb(
+    kind0: int,
+    kind1: int,
+    p0_h0: np.ndarray,
+    p0_h1: np.ndarray,
+    p1_h0: np.ndarray,
+    p1_h1: np.ndarray,
+    alleles_z: np.ndarray,
+    flips_z: np.ndarray,
+    own_state_z: np.ndarray,
+    own_flip_z: np.ndarray,
+    gl_z: np.ndarray,
+    cohort_z: np.ndarray,
+    temper_z: np.ndarray,
+    eps_em: float,
+    allele_misread: float,
+    init_log: np.ndarray,
+    end_log: np.ndarray,
+    r_site: np.ndarray,
+    d_site: np.ndarray,
+    fail_rate: float,
+    fail_len: float,
+    ldest: np.ndarray,
+    *,
+    use_log: bool = False,
+    child_em: np.ndarray | None = None,
+    sb_local: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Single-gauge wrapper around live _site_zone_fb_gauge_onthefly[_log]."""
+    r_w = np.require(r_site, dtype=np.float64, requirements=("C", "W"))
+    d_w = np.require(d_site, dtype=np.float64, requirements=("C", "W"))
+    il_g = np.require(init_log[:, :, None], dtype=np.float64, requirements=("C", "W"))
+    el_g = np.require(end_log[:, :, None], dtype=np.float64, requirements=("C", "W"))
+    cem = _EMPTY_F4_W if child_em is None else np.require(child_em, dtype=np.float64, requirements=("C", "W"))
+    sbl = _EMPTY_I1_W if sb_local is None else np.require(sb_local, dtype=np.int64, requirements=("C", "W"))
+    fn = _site_zone_fb_gauge_onthefly_log if use_log else _site_zone_fb_gauge_onthefly
+    post_g, lz = fn(
+        kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1,
+        alleles_z, flips_z, own_state_z, own_flip_z,
+        gl_z, cohort_z, temper_z, eps_em, allele_misread,
+        il_g, el_g, r_w, r_w, d_w, fail_rate, fail_len, ldest,
+        cem, sbl, _EMPTY_F3_W,
+        _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+    )
+    return np.ascontiguousarray(post_g[:, :, :, 0], dtype=np.float64), lz
+
+
+def _run_g1_flat(
+    W: int, S: int, init_log: np.ndarray, end_log: np.ndarray, r_site: np.ndarray, d_site: np.ndarray,
+    kind0: int, kind1: int, fail_rate: float, fail_len: float, ldest: np.ndarray, *, use_log: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Single-gauge flat-site helper wrapping live _site_zone_fb_gauge_onthefly[_log]."""
+    p_h = np.full((W, S), 1.0 / S, dtype=np.float64)
+    p0 = (p_h, p_h) if kind0 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+    p1 = (p_h, p_h) if kind1 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+    return _run_g1_fb(
+        kind0, kind1, p0[0], p0[1], p1[0], p1[1],
+        np.zeros((S, W), dtype=np.int8), np.zeros((S, W), dtype=np.float64),
+        np.full((2, W), -1, dtype=np.int64), np.zeros((2, W), dtype=np.float64),
+        np.ones((W, 3), dtype=np.float32), np.full((W, 3), 1.0 / 3.0, dtype=np.float64), np.ones(W, dtype=np.float64),
+        0.0, 0.0, init_log, end_log, r_site, d_site, fail_rate, fail_len, ldest, use_log=use_log,
+    )
+
+
+def _materialise_em(
+    kind0: int, kind1: int, p0_h0: np.ndarray, p0_h1: np.ndarray, p1_h0: np.ndarray, p1_h1: np.ndarray,
+    alleles_z: np.ndarray, flips_z: np.ndarray, own_state_z: np.ndarray, own_flip_z: np.ndarray,
+    gl_z: np.ndarray, cohort_z: np.ndarray, temper_z: np.ndarray, eps_em: float, allele_misread: float,
+) -> np.ndarray:
+    """Materialise dense (W, n0, n1) log emissions matching _site_em_tile_inplace for brute-force oracle checks."""
+    S, W = alleles_z.shape
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    e_dep = 1.0 - math.sqrt(1.0 - eps_em) if eps_em > 0.0 else 0.0
+    a_keep = 1.0 - e_dep
+    em = np.zeros((W, n0, n1), dtype=np.float64)
+    rat = np.empty((S, S), dtype=np.float64)
+    row0 = np.empty(S, dtype=np.float64)
+    row1 = np.empty(S, dtype=np.float64)
+    floc = np.empty(S, dtype=np.float64)
+    tile = np.zeros((n0, n1), dtype=np.float64)
+    for i in range(W):
+        is_flat = _site_em_tile_inplace(
+            tile, rat, row0, row1, np.int64(i), kind0, kind1,
+            p0_h0, p0_h1, p1_h0, p1_h1,
+            alleles_z, flips_z, own_state_z, own_flip_z,
+            gl_z, cohort_z, temper_z, a_keep, e_dep, allele_misread, floc,
+            _EMPTY_I32_RO, _EMPTY_F2, _EMPTY_I32_2_RO, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0,
+        )
+        if not is_flat:
+            em[i] = tile
+    return em
 
 
 # ---------------------------------------------------------------------------- Brute-force O(W * n0^2 * n1^2) oracle
@@ -449,14 +560,14 @@ def test_c3b_unlinked_left_end_2pct_bg_ldest_and_mirror_symmetry():
     # Direct boundary + FB on [lo_b=0..1] matches LabelModel fb_post[0:2] to float64 precision!
     ld3 = np.ascontiguousarray(model.ldest, dtype=np.float64)
     init_u = np.ascontiguousarray(ld3[:, None] + ld3[None, :], dtype=np.float64)
-    secs = _zone_sector_boundaries(
+    il_g, el_g = _zone_gauge_boundaries(
         0, 1, 0, 2, B, B, alpha, beta, tables.emissions, tables.gauge_transition,
         tables.labels0, tables.labels1, 0, 0, S, refine,
         float(model.config.failure_rate), float(model.config.failure_length), ld3,
         init_prior=init_u,
     )
-    post_01, _ = _site_zone_fb_dense(
-        np.zeros((2, S, S), dtype=np.float64), secs[0][0], secs[0][1],
+    post_01, _ = _run_g1_flat(
+        2, S, il_g[:, :, 0], el_g[:, :, 0],
         np.array([r_step], dtype=np.float64), np.array([d_step], dtype=np.float64),
         0, 0, float(model.config.failure_rate), float(model.config.failure_length), ld3,
     )
@@ -518,13 +629,22 @@ def test_c3b_unlinked_left_end_2pct_bg_ldest_and_mirror_symmetry():
                     )
                     assert_allclose(got, ref, rtol=1e-9, atol=1e-10)
 
-    # Part C: Exact chromosome-mirror symmetry across all 4 (kind0, kind1), W=135 crossing checkpoint stride, 2% BG
+    # Part C: Exact chromosome-mirror symmetry across all 4 (kind0, kind1), W=525 crossing checkpoint stride=512, 2% BG
     rng = np.random.default_rng(44103)
-    W_m = 135
+    W_m = 525
     d_m = np.ascontiguousarray(rng.uniform(0.0, 0.015, size=W_m - 1), dtype=np.float64)
     d_m[0] = 0.0
     r_m = np.ascontiguousarray(np.clip(0.5 * (-np.expm1(-2.0 * d_m)), MEIOSIS_SWITCH_MINIMUM, 0.5), dtype=np.float64)
     r_m[50] = 0.5  # protected interval
+    al_m = np.ascontiguousarray(rng.integers(0, 2, size=(S, W_m), dtype=np.int8))
+    fl_m = np.ascontiguousarray(rng.uniform(0.0, 0.04, size=(S, W_m)), dtype=np.float64)
+    os_m = np.full((2, W_m), -1, dtype=np.int64)
+    of_m = np.zeros((2, W_m), dtype=np.float64)
+    gl_m = np.ascontiguousarray(rng.uniform(0.02, 1.0, size=(W_m, 3)).astype(np.float32))
+    coh_m = np.ascontiguousarray(rng.dirichlet([2.0, 2.0, 2.0], size=W_m), dtype=np.float64)
+    tmp_m = np.ascontiguousarray(rng.uniform(1.0, 2.5, size=W_m), dtype=np.float64)
+    p_h0_m = np.ascontiguousarray(rng.dirichlet(np.ones(S), size=W_m), dtype=np.float64)
+    p_h1_m = np.ascontiguousarray(rng.dirichlet(np.ones(S), size=W_m), dtype=np.float64)
     init_copy = float(np.log((1.0 - share) / 2.0))
     init_bottom = float(np.log(share))
     d_bl, d_br = 0.004, 0.009
@@ -541,24 +661,34 @@ def test_c3b_unlinked_left_end_2pct_bg_ldest_and_mirror_symmetry():
                     stat[s0, s1] = i0 + slot_init(k1, s1, init_copy, init_bottom, ld3)
             raw_l = rng.normal(0.0, 1.5, size=(n0, n1))
             raw_r = rng.normal(0.0, 1.5, size=(n0, n1))
-            em_m = np.ascontiguousarray(rng.normal(0.0, 1.5, size=(W_m, n0, n1)), dtype=np.float64)
             init_f = _boundary_step_log_dense(
                 np.ascontiguousarray(stat + raw_l), k0, k1, r_bl, d_bl, fail_rate, fail_len, ld3, False
             )
             end_f = _boundary_step_log_dense(
                 np.ascontiguousarray(raw_r), k0, k1, r_br, d_br, fail_rate, fail_len, ld3, True
             )
-            pf, _ = _site_zone_fb_dense(em_m, init_f, end_f, r_m, d_m, k0, k1, fail_rate, fail_len, ld3)
+            p0f = (p_h0_m, p_h1_m) if k0 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+            p1f = (p_h0_m, p_h1_m) if k1 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+            pf, _ = _run_g1_fb(
+                k0, k1, p0f[0], p0f[1], p1f[0], p1f[1],
+                al_m, fl_m, os_m, of_m, gl_m, coh_m, tmp_m, 0.005, 0.002,
+                init_f, end_f, r_m, d_m, fail_rate, fail_len, ld3,
+            )
             init_r = _boundary_step_log_dense(
                 np.ascontiguousarray(stat + raw_r), k0, k1, r_br, d_br, fail_rate, fail_len, ld3, False
             )
             end_r = _boundary_step_log_dense(
                 np.ascontiguousarray(raw_l), k0, k1, r_bl, d_bl, fail_rate, fail_len, ld3, True
             )
-            pr, _ = _site_zone_fb_dense(
-                np.ascontiguousarray(em_m[::-1]), init_r, end_r,
-                np.ascontiguousarray(r_m[::-1]), np.ascontiguousarray(d_m[::-1]),
-                k0, k1, fail_rate, fail_len, ld3,
+            p0r = (np.ascontiguousarray(p_h0_m[::-1]), np.ascontiguousarray(p_h1_m[::-1])) if k0 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+            p1r = (np.ascontiguousarray(p_h0_m[::-1]), np.ascontiguousarray(p_h1_m[::-1])) if k1 == 1 else (_EMPTY_F2_W, _EMPTY_F2_W)
+            pr, _ = _run_g1_fb(
+                k0, k1, p0r[0], p0r[1], p1r[0], p1r[1],
+                np.ascontiguousarray(al_m[:, ::-1]), np.ascontiguousarray(fl_m[:, ::-1]),
+                os_m, of_m, np.ascontiguousarray(gl_m[::-1]), np.ascontiguousarray(coh_m[::-1]),
+                np.ascontiguousarray(tmp_m[::-1]), 0.005, 0.002,
+                init_r, end_r, np.ascontiguousarray(r_m[::-1]), np.ascontiguousarray(d_m[::-1]),
+                fail_rate, fail_len, ld3,
             )
             # Detailed balance makes forward and reversed posteriors identical up to float64 accumulation order.
             assert_allclose(pr[::-1], pf, rtol=1e-9, atol=1e-10)
@@ -579,8 +709,8 @@ def test_c5_repros_17state_loso_leakage_and_tied_tier_collapse():
     init_17 = np.ascontiguousarray(np.where(p17 > 0.0, np.log(np.maximum(p17, 1e-300)), NEG), dtype=np.float64)
     end_17 = np.zeros((S + 2, S), dtype=np.float64)
     ld18 = np.full(S, -math.log(float(S)), dtype=np.float64)
-    post_17, _ = _site_zone_fb_dense(
-        np.zeros((1, S + 2, S), dtype=np.float64), init_17, end_17,
+    post_17, _ = _run_g1_flat(
+        1, S, init_17, end_17,
         np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), 1, 0, cfg.failure_rate, cfg.failure_length, ld18,
     )
     assert_allclose(float(post_17[0, 0, :16].sum()), 0.98, rtol=1e-9, atol=1e-10)
@@ -597,11 +727,19 @@ def test_c5_repros_17state_loso_leakage_and_tied_tier_collapse():
     p_prior[0, :16] = 0.5 / 16.0
     p_prior[0, 16] = 0.5
     init_l = np.ascontiguousarray(np.where(p_prior > 0.0, np.log(np.maximum(p_prior, 1e-300)), NEG), dtype=np.float64)
-    em_l = np.zeros((1, S + 2, S), dtype=np.float64)
-    em_l[0, 0, 16] = math.log(9.4e-5)  # strong focal-site 0/0 GL (MUST be left out by LOSO!)
-    post_l, _ = _site_zone_fb_dense(
-        em_l, init_l, np.zeros((S + 2, S), dtype=np.float64),
-        np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), 1, 0, cfg.failure_rate, cfg.failure_length, ld18,
+    al_1 = np.zeros((S, 1), dtype=np.int8)
+    al_1[16, 0] = 1
+    p0_1 = np.zeros((1, S), dtype=np.float64)
+    p0_1[0, 0] = 1.0
+    p1_1 = np.zeros((1, S), dtype=np.float64)
+    p1_1[0, 17] = 1.0
+    post_l, _ = _run_g1_fb(
+        1, 0, p0_1, p1_1, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_1, np.zeros((S, 1), dtype=np.float64), np.full((2, 1), -1, dtype=np.int64), np.zeros((2, 1), dtype=np.float64),
+        np.array([[1.0, 9.4e-5, 1e-6]], dtype=np.float32), np.full((1, 3), 1.0 / 3.0, dtype=np.float64),
+        np.ones(1, dtype=np.float64), 0.0, 0.0,
+        init_l, np.zeros((S + 2, S), dtype=np.float64),
+        np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), cfg.failure_rate, cfg.failure_length, ld18,
     )
     assert_allclose(float(post_l[0, 0, :16].sum()), 0.5, rtol=1e-9, atol=1e-10)
     assert_allclose(float(post_l[0, 0, 16]), 0.5, rtol=1e-9, atol=1e-10)
@@ -660,20 +798,20 @@ def test_c5_repros_17state_loso_leakage_and_tied_tier_collapse():
         bin_centers=site_pos_l.astype(np.float64),
     )
     # Run exact site-zone FB on the 1-bin zone [1..1] using external bin 0 and bin 2 anchors!
-    secs_l = _zone_sector_boundaries(
+    il_l_g, el_l_g = _zone_gauge_boundaries(
         1, 1, 1, 2, B_l, L_l, a_l, b_l, t_l.emissions, t_l.gauge_transition, None, None, 1, 0, S, refine_l,
         cfg.failure_rate, cfg.failure_length, np.ascontiguousarray(model_l.ldest, dtype=np.float64),
     )
-    lab0_1 = np.ascontiguousarray(t_l.labels0[1:2], dtype=np.int64)
-    lab1_1 = np.empty((0, 0), dtype=np.int64)
+    p0_h0_1, p0_h1_1 = _onehot_parent_homs(np.ascontiguousarray(t_l.labels0[1:2], dtype=np.int64), S)
     fl_1 = np.zeros((S, 1), dtype=np.float64)
     os_1 = np.full((2, 1), -1, dtype=np.int64)
     of_1 = np.zeros((2, 1), dtype=np.float64)
     coh_1 = np.full((1, 3), 1.0 / 3.0, dtype=np.float64)
-    post_zone_1, _ = _site_zone_fb_onthefly(
-        1, 0, lab0_1, lab1_1, np.ascontiguousarray(alleles_l[:, 1:2]), fl_1, os_1, of_1,
+    post_zone_1, _ = _run_g1_fb(
+        1, 0, p0_h0_1, p0_h1_1, _EMPTY_F2_W, _EMPTY_F2_W,
+        np.ascontiguousarray(alleles_l[:, 1:2]), fl_1, os_1, of_1,
         np.ascontiguousarray(gl_l[1:2]), coh_1, np.ones(1, dtype=np.float64), 0.0, 0.0,
-        secs_l[0][0], secs_l[0][1], np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64),
+        il_l_g[:, :, 0], el_l_g[:, :, 0], np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64),
         cfg.failure_rate, cfg.failure_length, np.ascontiguousarray(model_l.ldest, dtype=np.float64),
     )
     # Exact LOSO prior at site 1 is 0.50 on 0/0 and 0.50 on 0/1 (NOT 0.999906 leaked!).
@@ -721,13 +859,23 @@ def test_c5_bruteforce_o_w_s4_parity_edge_cases_and_log_fallback():
     ldest = np.ascontiguousarray(np.log(dest), dtype=np.float64)
     fail_rate, fail_len = 0.2, 0.0025
 
-    # 1. Brute-force & 3-chunk checkpoint parity across all 4 (kind0, kind1) and W in {0,1,2,7,127,128,129,256,257}
+    # 1. Brute-force & 3-chunk checkpoint parity across all 4 (kind0, kind1) and W crossing stride=512
     for kind0 in (0, 1):
         for kind1 in (0, 1):
             n0 = S + 2 if kind0 == 1 else S
             n1 = S + 2 if kind1 == 1 else S
-            for W in (0, 1, 2, 7, 127, 128, 129, 256, 257):
-                em = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(W, n0, n1)), dtype=np.float64)
+            for W in (0, 1, 2, 7, 511, 512, 513, 1024, 1025):
+                al_w = np.ascontiguousarray(rng.integers(-1, 2, size=(S, W), dtype=np.int8))
+                fl_w = np.ascontiguousarray(rng.uniform(0.0, 0.04, size=(S, W)), dtype=np.float64)
+                os_w = np.full((2, W), -1, dtype=np.int64)
+                of_w = np.zeros((2, W), dtype=np.float64)
+                gl_w = np.ascontiguousarray(rng.uniform(0.02, 1.0, size=(W, 3)).astype(np.float32))
+                coh_w = np.ascontiguousarray(rng.dirichlet([2.0, 2.0, 2.0], size=W), dtype=np.float64) if W > 0 else np.empty((0, 3), dtype=np.float64)
+                tmp_w = np.ascontiguousarray(rng.uniform(1.0, 2.5, size=W), dtype=np.float64)
+                p0_h0 = np.ascontiguousarray(rng.dirichlet(np.ones(S), size=W), dtype=np.float64) if (kind0 == 1 and W > 0) else _EMPTY_F2_W
+                p0_h1 = np.ascontiguousarray(rng.dirichlet(np.ones(S), size=W), dtype=np.float64) if (kind0 == 1 and W > 0) else _EMPTY_F2_W
+                p1_h0 = np.ascontiguousarray(rng.dirichlet(np.ones(S), size=W), dtype=np.float64) if (kind1 == 1 and W > 0) else _EMPTY_F2_W
+                p1_h1 = np.ascontiguousarray(rng.dirichlet(np.ones(S), size=W), dtype=np.float64) if (kind1 == 1 and W > 0) else _EMPTY_F2_W
                 init_log = np.ascontiguousarray(rng.normal(-5.0, 4.0, size=(n0, n1)), dtype=np.float64)
                 end_log = np.ascontiguousarray(rng.normal(-5.0, 4.0, size=(n0, n1)), dtype=np.float64)
                 init_log[0, 0] = NEG
@@ -756,19 +904,27 @@ def test_c5_bruteforce_o_w_s4_parity_edge_cases_and_log_fallback():
                         # Tolerance well above float64 logsumexp reduction ULP and well below any decision scale.
                         assert_allclose(got_b, ref_b, rtol=1e-9, atol=1e-10)
 
-                log_p, log_lz = _site_zone_fb_log_dense(
-                    em, init_log, end_log, r_site, d_site, kind0, kind1, fail_rate, fail_len, ldest
+                log_p, log_lz = _run_g1_fb(
+                    kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1,
+                    al_w, fl_w, os_w, of_w, gl_w, coh_w, tmp_w, 0.005, 0.002,
+                    init_log, end_log, r_site, d_site, fail_rate, fail_len, ldest, use_log=True,
                 )
-                lin_p, lin_lz = _site_zone_fb_dense(
-                    em, init_log, end_log, r_site, d_site, kind0, kind1, fail_rate, fail_len, ldest
+                lin_p, lin_lz = _run_g1_fb(
+                    kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1,
+                    al_w, fl_w, os_w, of_w, gl_w, coh_w, tmp_w, 0.005, 0.002,
+                    init_log, end_log, r_site, d_site, fail_rate, fail_len, ldest, use_log=False,
                 )
                 # Linear and exact log-space factorized kernels agree across all W including 2- and 3-chunk strides
-                # (127, 128, 129, 256, 257); tolerance well above float64 exp/log/rescaling ULP drift.
+                # (511, 512, 513, 1024, 1025); tolerance well above float64 exp/log/rescaling ULP drift.
                 assert_allclose(lin_p, log_p, rtol=1e-9, atol=1e-10)
                 assert_allclose(lin_lz, log_lz, rtol=1e-9, atol=1e-10)
 
                 # Brute-force O(W * n0^2 * n1^2) oracle check on small W (keeps unit test < 1 s!)
                 if W <= 7:
+                    em = _materialise_em(
+                        kind0, kind1, p0_h0, p0_h1, p1_h0, p1_h1,
+                        al_w, fl_w, os_w, of_w, gl_w, coh_w, tmp_w, 0.005, 0.002,
+                    )
                     ref_p, ref_lz = _brute_force_fb(
                         em, init_log, end_log, r_site, d_site, kind0, kind1, fail_rate, fail_len, ldest
                     )
@@ -779,19 +935,29 @@ def test_c5_bruteforce_o_w_s4_parity_edge_cases_and_log_fallback():
                     assert_allclose(lin_lz, ref_lz, rtol=1e-9, atol=1e-10)
 
     # 2. Automatic log-space fallbacks: r_site == 0.0, zero-mass ldest[-1] == NEG, -1000-nat clash,
-    #    site-0 / site-(W-1) NEG emissions (zero LOSO leakage), and huge unnormalized GL [1e30, 0, 0]!
+    #    site-0 / site-(W-1) extreme emission LOSO guard, and huge unnormalized GL [1e30, 0, 0]!
     S4 = 4
     ld4 = np.ascontiguousarray(np.log(destination_law(S4, 0.05)), dtype=np.float64)
     W6 = 6
-    em4 = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(W6, S4, S4)), dtype=np.float64)
+    al4 = np.ascontiguousarray(rng.integers(0, 2, size=(S4, W6), dtype=np.int8))
+    fl4 = np.zeros((S4, W6), dtype=np.float64)
+    os4 = np.full((2, W6), -1, dtype=np.int64)
+    of4 = np.zeros((2, W6), dtype=np.float64)
+    gl4 = np.ascontiguousarray(rng.uniform(0.02, 1.0, size=(W6, 3)).astype(np.float32))
+    coh4 = np.full((W6, 3), 1.0 / 3.0, dtype=np.float64)
+    tmp4 = np.ones(W6, dtype=np.float64)
     il4 = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(S4, S4)), dtype=np.float64)
     el4 = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(S4, S4)), dtype=np.float64)
 
     # 2a: r == 0.0 (tolerance well above float64 log-domain reduction ULP drift)
     r_z = np.zeros(W6 - 1, dtype=np.float64)
     d_z = np.zeros(W6 - 1, dtype=np.float64)
+    em4 = _materialise_em(0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, al4, fl4, os4, of4, gl4, coh4, tmp4, 0.005, 0.0)
     ref_p, ref_lz = _brute_force_fb(em4, il4, el4, r_z, d_z, 0, 0, fail_rate, fail_len, ld4)
-    got_p, got_lz = _site_zone_fb_dense(em4, il4, el4, r_z, d_z, 0, 0, fail_rate, fail_len, ld4)
+    got_p, got_lz = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al4, fl4, os4, of4, gl4, coh4, tmp4, 0.005, 0.0, il4, el4, r_z, d_z, fail_rate, fail_len, ld4,
+    )
     assert_allclose(got_p, ref_p, rtol=1e-9, atol=1e-10)
     assert_allclose(got_lz, ref_lz, rtol=1e-9, atol=1e-10)
 
@@ -799,63 +965,98 @@ def test_c5_bruteforce_o_w_s4_parity_edge_cases_and_log_fallback():
     ld_zero = np.ascontiguousarray(np.array([math.log(0.5), math.log(0.3), math.log(0.2), NEG]), dtype=np.float64)
     r_pos = np.full(W6 - 1, 0.02, dtype=np.float64)
     d_pos = np.full(W6 - 1, 0.02, dtype=np.float64)
-    em_hl = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(W6, S4 + 2, S4)), dtype=np.float64)
+    p0_hl = np.ascontiguousarray(rng.dirichlet(np.ones(S4), size=W6), dtype=np.float64)
+    p1_hl = np.ascontiguousarray(rng.dirichlet(np.ones(S4), size=W6), dtype=np.float64)
     il_hl = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(S4 + 2, S4)), dtype=np.float64)
     el_hl = np.ascontiguousarray(rng.normal(0.0, 2.0, size=(S4 + 2, S4)), dtype=np.float64)
+    em_hl = _materialise_em(1, 0, p0_hl, p1_hl, _EMPTY_F2_W, _EMPTY_F2_W, al4, fl4, os4, of4, gl4, coh4, tmp4, 0.005, 0.0)
     ref_p, ref_lz = _brute_force_fb(em_hl, il_hl, el_hl, r_pos, d_pos, 1, 0, fail_rate, fail_len, ld_zero)
-    got_p, got_lz = _site_zone_fb_dense(em_hl, il_hl, el_hl, r_pos, d_pos, 1, 0, fail_rate, fail_len, ld_zero)
+    got_p, got_lz = _run_g1_fb(
+        1, 0, p0_hl, p1_hl, _EMPTY_F2_W, _EMPTY_F2_W,
+        al4, fl4, os4, of4, gl4, coh4, tmp4, 0.005, 0.0, il_hl, el_hl, r_pos, d_pos, fail_rate, fail_len, ld_zero,
+    )
     assert_allclose(got_p, ref_p, rtol=1e-9, atol=1e-10)
     assert_allclose(got_lz, ref_lz, rtol=1e-9, atol=1e-10)
 
     # 2c: Extreme -1000-nat clash vs -800-nat init/end (triggers linear normalizer underflow fallback!)
-    em_x = np.zeros((5, S4, S4), dtype=np.float64)
-    em_x[0, 0, 0] = -1000.0
-    em_x[2, :, :] = -900.0
-    em_x[2, 1, 2] = 0.0
+    cem_x = np.zeros((5, S4, S4, 1), dtype=np.float64)
+    cem_x[0, 0, 0, 0] = -1000.0
+    cem_x[2, :, :, 0] = -900.0
+    cem_x[2, 1, 2, 0] = 0.0
+    sb_x = np.arange(5, dtype=np.int64)
     il_x = np.full((S4, S4), -800.0, dtype=np.float64)
     il_x[0, 0] = 0.0
     el_x = np.full((S4, S4), -800.0, dtype=np.float64)
     el_x[2, 3] = 0.0
     r_tiny = np.full(4, 1e-12, dtype=np.float64)
     d_tiny = np.zeros(4, dtype=np.float64)
-    ref_p, ref_lz = _brute_force_fb(em_x, il_x, el_x, r_tiny, d_tiny, 0, 0, fail_rate, fail_len, ld4)
-    got_p, got_lz = _site_zone_fb_dense(em_x, il_x, el_x, r_tiny, d_tiny, 0, 0, fail_rate, fail_len, ld4)
+    got_p, got_lz = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al4[:, :5].copy(), fl4[:, :5].copy(), os4[:, :5].copy(), of4[:, :5].copy(),
+        np.ones((5, 3), dtype=np.float32), coh4[:5].copy(), tmp4[:5].copy(), 0.0, 0.0,
+        il_x, el_x, r_tiny, d_tiny, fail_rate, fail_len, ld4, child_em=cem_x, sb_local=sb_x,
+    )
+    ref_p, ref_lz = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al4[:, :5].copy(), fl4[:, :5].copy(), os4[:, :5].copy(), of4[:, :5].copy(),
+        np.ones((5, 3), dtype=np.float32), coh4[:5].copy(), tmp4[:5].copy(), 0.0, 0.0,
+        il_x, el_x, r_tiny, d_tiny, fail_rate, fail_len, ld4, use_log=True, child_em=cem_x, sb_local=sb_x,
+    )
     assert np.all(np.isfinite(got_p)) and np.all(np.isfinite(got_lz))
     # Tolerance well above float64 logsumexp reduction ULP after extreme dynamic-range fallback.
     assert_allclose(got_p, ref_p, rtol=1e-9, atol=1e-10)
     assert_allclose(got_lz, ref_lz, rtol=1e-9, atol=1e-10)
 
-    # 2d: W=3 with em[0] = NEG (and mirror em[2] = NEG) in _site_zone_fb_dense: zero LOSO leakage at boundary sites!
-    em_n0 = np.ascontiguousarray(rng.normal(0.0, 1.5, size=(3, S4, S4)), dtype=np.float64)
-    em_n0[0, :, :] = NEG
+    # 2d: W=3 with extreme discordant site-0 and site-(W-1) emissions: zero LOSO leakage at boundary sites!
+    al_n = np.ones((S4, 3), dtype=np.int8)
+    gl_n0 = np.array([[1.0, 0.0, 0.0], [0.2, 0.7, 0.1], [0.1, 0.2, 0.7]], dtype=np.float32)
     r_3 = np.full(2, 0.02, dtype=np.float64)
     d_3 = np.full(2, 0.02, dtype=np.float64)
-    log_n0, log_lz_n0 = _site_zone_fb_log_dense(em_n0, il4, el4, r_3, d_3, 0, 0, fail_rate, fail_len, ld4)
-    lin_n0, lin_lz_n0 = _site_zone_fb_dense(em_n0, il4, el4, r_3, d_3, 0, 0, fail_rate, fail_len, ld4)
+    em_n0 = _materialise_em(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_n, fl4[:, :3].copy(), os4[:, :3].copy(), of4[:, :3].copy(), gl_n0, coh4[:3].copy(), tmp4[:3].copy(), 0.0, 0.0,
+    )
+    log_n0, log_lz_n0 = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_n, fl4[:, :3].copy(), os4[:, :3].copy(), of4[:, :3].copy(), gl_n0, coh4[:3].copy(), tmp4[:3].copy(), 0.0, 0.0,
+        il4, el4, r_3, d_3, fail_rate, fail_len, ld4, use_log=True,
+    )
+    lin_n0, lin_lz_n0 = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_n, fl4[:, :3].copy(), os4[:, :3].copy(), of4[:, :3].copy(), gl_n0, coh4[:3].copy(), tmp4[:3].copy(), 0.0, 0.0,
+        il4, el4, r_3, d_3, fail_rate, fail_len, ld4, use_log=False,
+    )
     ref_n0, ref_lz_n0 = _brute_force_fb(em_n0, il4, el4, r_3, d_3, 0, 0, fail_rate, fail_len, ld4)
     assert np.isfinite(lin_lz_n0[0])
-    # Tolerance well above float64 log-domain reduction ULP; verifies exact LOSO posterior at site 0 when em[0] = NEG.
+    # Tolerance well above float64 log-domain reduction ULP; verifies exact LOSO posterior at site 0.
     assert_allclose(float(lin_n0[0].sum()), 1.0, rtol=1e-9, atol=1e-10)
     assert_allclose(lin_n0, log_n0, rtol=1e-9, atol=1e-10)
     assert_allclose(lin_lz_n0, log_lz_n0, rtol=1e-9, atol=1e-10)
     assert_allclose(lin_n0, ref_n0, rtol=1e-9, atol=1e-10)
     assert_allclose(lin_lz_n0, ref_lz_n0, rtol=1e-9, atol=1e-10)
 
-    # Mirror check: em[W - 1] = NEG on end_log support leaves site W - 1 LOSO posterior exact and normalized.
-    em_n2 = np.ascontiguousarray(rng.normal(0.0, 1.5, size=(3, S4, S4)), dtype=np.float64)
+    # Mirror check: extreme discordant site W - 1 on sparse end_log support leaves LOSO posterior exact and normalized.
+    gl_n2 = np.array([[0.1, 0.2, 0.7], [0.2, 0.7, 0.1], [1.0, 0.0, 0.0]], dtype=np.float32)
     el_sub = np.full((S4, S4), NEG, dtype=np.float64)
     el_sub[0, 0] = 0.0
-    em_n2[2, 0, 0] = NEG
-    log_n2, log_lz_n2 = _site_zone_fb_log_dense(em_n2, il4, el_sub, r_3, d_3, 0, 0, fail_rate, fail_len, ld4)
-    lin_n2, lin_lz_n2 = _site_zone_fb_dense(em_n2, il4, el_sub, r_3, d_3, 0, 0, fail_rate, fail_len, ld4)
+    log_n2, log_lz_n2 = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_n, fl4[:, :3].copy(), os4[:, :3].copy(), of4[:, :3].copy(), gl_n2, coh4[:3].copy(), tmp4[:3].copy(), 0.0, 0.0,
+        il4, el_sub, r_3, d_3, fail_rate, fail_len, ld4, use_log=True,
+    )
+    lin_n2, lin_lz_n2 = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_n, fl4[:, :3].copy(), os4[:, :3].copy(), of4[:, :3].copy(), gl_n2, coh4[:3].copy(), tmp4[:3].copy(), 0.0, 0.0,
+        il4, el_sub, r_3, d_3, fail_rate, fail_len, ld4, use_log=False,
+    )
     assert np.isfinite(lin_lz_n2[2])
     # Tolerance well above float64 log-domain reduction ULP; verifies exact LOSO posterior at site W-1.
     assert_allclose(float(lin_n2[2].sum()), 1.0, rtol=1e-9, atol=1e-10)
     assert_allclose(lin_n2, log_n2, rtol=1e-9, atol=1e-10)
     assert_allclose(lin_lz_n2, log_lz_n2, rtol=1e-9, atol=1e-10)
 
-    # 2e: Unnormalized large-scale gl[0] = [1e30, 0, 0] in _site_zone_fb_onthefly (no val/bg underflow to 0.0 -> -inf)
-    #     PLUS direct m0 <= _NEG_GUARD trigger in _site_zone_fb_onthefly dispatching cleanly to log kernel!
+    # 2e: Unnormalized large-scale gl[0] = [1e30, 0, 0] in _site_zone_fb_gauge_onthefly (no val/bg underflow to 0.0)
+    #     PLUS direct m0 <= _NEG_GUARD trigger dispatching cleanly to log kernel!
     al_3 = np.ones((S4, 3), dtype=np.int8)
     fl_3 = np.zeros((S4, 3), dtype=np.float64)
     os_3 = np.full((2, 3), -1, dtype=np.int64)
@@ -863,77 +1064,74 @@ def test_c5_bruteforce_o_w_s4_parity_edge_cases_and_log_fallback():
     gl_3 = np.array([[1e30, 0.0, 0.0], [0.2, 0.7, 0.1], [0.1, 0.2, 0.7]], dtype=np.float32)
     coh_3 = np.full((3, 3), 1.0 / 3.0, dtype=np.float64)
     tmp_3 = np.ones(3, dtype=np.float64)
-    empty_i = np.empty((0, 0), dtype=np.int64)
-    p_huge_lin, lz_huge_lin = _site_zone_fb_onthefly(
-        0, 0, empty_i, empty_i, al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
-        il4, el4, r_3, d_3, fail_rate, fail_len, ld4,
+    p_huge_lin, lz_huge_lin = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
+        il4, el4, r_3, d_3, fail_rate, fail_len, ld4, use_log=False,
     )
-    p_huge_log, lz_huge_log = _site_zone_fb_onthefly_log(
-        0, 0, empty_i, empty_i, al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
-        il4, el4, r_3, d_3, fail_rate, fail_len, ld4,
+    p_huge_log, lz_huge_log = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
+        il4, el4, r_3, d_3, fail_rate, fail_len, ld4, use_log=True,
     )
     assert np.all(np.isfinite(p_huge_lin)) and np.all(np.isfinite(lz_huge_lin))
-    # Tolerance well above float64 exp/log ULP; verifies math.log(val) - math.log(bg) keeps huge GLs finite & exact.
+    # Tolerance well above float64 exp/log ULP; verifies scaled GL keeps huge GLs finite & exact.
     assert_allclose(float(p_huge_lin[0].sum()), 1.0, rtol=1e-9, atol=1e-10)
     assert_allclose(p_huge_lin, p_huge_log, rtol=1e-9, atol=1e-10)
     assert_allclose(lz_huge_lin, lz_huge_log, rtol=1e-9, atol=1e-10)
 
-    # Also exercise the m0 <= _NEG_GUARD dispatch guard in _site_zone_fb_onthefly (all-NEG init_log -> exact parity)
+    # Also exercise the m0 <= _NEG_GUARD dispatch guard (all-NEG init_log -> exact parity)
     il_all_neg = np.full((S4, S4), NEG, dtype=np.float64)
-    p_m0_lin, lz_m0_lin = _site_zone_fb_onthefly(
-        0, 0, empty_i, empty_i, al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
-        il_all_neg, el4, r_3, d_3, fail_rate, fail_len, ld4,
+    p_m0_lin, lz_m0_lin = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
+        il_all_neg, el4, r_3, d_3, fail_rate, fail_len, ld4, use_log=False,
     )
-    p_m0_log, lz_m0_log = _site_zone_fb_onthefly_log(
-        0, 0, empty_i, empty_i, al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
-        il_all_neg, el4, r_3, d_3, fail_rate, fail_len, ld4,
+    p_m0_log, lz_m0_log = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_3, fl_3, os_3, of_3, gl_3, coh_3, tmp_3, 0.0, 0.0,
+        il_all_neg, el4, r_3, d_3, fail_rate, fail_len, ld4, use_log=True,
     )
     # Exact zero-support parity (constructed zero probabilities and NEG sentinels).
     assert_array_equal(p_m0_lin, p_m0_log)
     assert_array_equal(lz_m0_lin, lz_m0_log)
 
-    # 3. On-the-fly linear vs log parity across all 4 (kind0, kind1) at W=257 (3-chunk checkpoint replay!),
+    # 3. On-the-fly linear vs log parity across all 4 (kind0, kind1) at W=525 (multi-chunk checkpoint replay!),
     #    ~40% flat sites, and allele_misread > 0
-    S6, W257 = 6, 257
+    S6, W525 = 6, 525
     ld6 = np.ascontiguousarray(np.log(destination_law(S6, 0.04)), dtype=np.float64)
-    al_z = np.ascontiguousarray(rng.integers(-1, 2, size=(S6, W257), dtype=np.int8))
-    fl_z = np.ascontiguousarray(rng.uniform(0.0, 0.05, size=(S6, W257)), dtype=np.float64)
-    os_z = np.ascontiguousarray(rng.integers(-1, S6, size=(2, W257), dtype=np.int64))
-    of_z = np.ascontiguousarray(rng.uniform(0.0, 0.05, size=(2, W257)), dtype=np.float64)
-    gl_z = np.ascontiguousarray(rng.uniform(0.01, 1.0, size=(W257, 3)).astype(np.float32))
+    al_z = np.ascontiguousarray(rng.integers(-1, 2, size=(S6, W525), dtype=np.int8))
+    fl_z = np.ascontiguousarray(rng.uniform(0.0, 0.05, size=(S6, W525)), dtype=np.float64)
+    os_z = np.ascontiguousarray(rng.integers(-1, S6, size=(2, W525), dtype=np.int64))
+    of_z = np.ascontiguousarray(rng.uniform(0.0, 0.05, size=(2, W525)), dtype=np.float64)
+    gl_z = np.ascontiguousarray(rng.uniform(0.01, 1.0, size=(W525, 3)).astype(np.float32))
     gl_z[::3] = np.float32(1.0 / 3.0)
     gl_z[1::5] = np.float32(0.0)
-    coh_z = np.ascontiguousarray(rng.dirichlet([2.0, 2.0, 2.0], size=W257), dtype=np.float64)
-    tmp_z = np.ascontiguousarray(rng.uniform(1.0, 3.0, size=W257), dtype=np.float64)
-    d257 = np.ascontiguousarray(rng.uniform(0.0, 0.01, size=W257 - 1), dtype=np.float64)
-    r257 = np.ascontiguousarray(np.clip(0.5 * (-np.expm1(-2.0 * d257)), MEIOSIS_SWITCH_MINIMUM, 0.5), dtype=np.float64)
+    coh_z = np.ascontiguousarray(rng.dirichlet([2.0, 2.0, 2.0], size=W525), dtype=np.float64)
+    tmp_z = np.ascontiguousarray(rng.uniform(1.0, 3.0, size=W525), dtype=np.float64)
+    d525 = np.ascontiguousarray(rng.uniform(0.0, 0.01, size=W525 - 1), dtype=np.float64)
+    r525 = np.ascontiguousarray(np.clip(0.5 * (-np.expm1(-2.0 * d525)), MEIOSIS_SWITCH_MINIMUM, 0.5), dtype=np.float64)
 
     for k0 in (0, 1):
         for k1 in (0, 1):
             n0 = S6 + 2 if k0 == 1 else S6
             n1 = S6 + 2 if k1 == 1 else S6
-            lab0 = np.ascontiguousarray(np.tile(np.arange(n0, dtype=np.int64), (W257, 1)))
-            lab1 = np.ascontiguousarray(np.tile(np.arange(n1, dtype=np.int64), (W257, 1)))
-            if k0 == 1:
-                lab0[:, 0] = rng.integers(0, S6, size=W257)
-                lab0[:, 1] = rng.integers(0, S6, size=W257)
-                lab0[:, 2:] = np.arange(S6)[None, :]
-            if k1 == 1:
-                lab1[:, 0] = rng.integers(0, S6, size=W257)
-                lab1[:, 1] = rng.integers(0, S6, size=W257)
-                lab1[:, 2:] = np.arange(S6)[None, :]
+            p0_h0 = np.ascontiguousarray(rng.dirichlet(np.ones(S6), size=W525), dtype=np.float64) if k0 == 1 else _EMPTY_F2_W
+            p0_h1 = np.ascontiguousarray(rng.dirichlet(np.ones(S6), size=W525), dtype=np.float64) if k0 == 1 else _EMPTY_F2_W
+            p1_h0 = np.ascontiguousarray(rng.dirichlet(np.ones(S6), size=W525), dtype=np.float64) if k1 == 1 else _EMPTY_F2_W
+            p1_h1 = np.ascontiguousarray(rng.dirichlet(np.ones(S6), size=W525), dtype=np.float64) if k1 == 1 else _EMPTY_F2_W
             il = np.ascontiguousarray(rng.normal(-2.0, 1.5, size=(n0, n1)), dtype=np.float64)
             el = np.ascontiguousarray(rng.normal(-2.0, 1.5, size=(n0, n1)), dtype=np.float64)
 
-            p_lin, lz_lin = _site_zone_fb_onthefly(
-                k0, k1, lab0, lab1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.005, 0.003,
-                il, el, r257, d257, fail_rate, fail_len, ld6,
+            p_lin, lz_lin = _run_g1_fb(
+                k0, k1, p0_h0, p0_h1, p1_h0, p1_h1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.005, 0.003,
+                il, el, r525, d525, fail_rate, fail_len, ld6, use_log=False,
             )
-            p_log, lz_log = _site_zone_fb_onthefly_log(
-                k0, k1, lab0, lab1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.005, 0.003,
-                il, el, r257, d257, fail_rate, fail_len, ld6,
+            p_log, lz_log = _run_g1_fb(
+                k0, k1, p0_h0, p0_h1, p1_h0, p1_h1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.005, 0.003,
+                il, el, r525, d525, fail_rate, fail_len, ld6, use_log=True,
             )
-            # Tolerance well above float64 linear-vs-log accumulation ULP across 3-chunk replay (W=257).
+            # Tolerance well above float64 linear-vs-log accumulation ULP across multi-chunk replay (W=525).
             assert_allclose(p_lin, p_log, rtol=1e-9, atol=1e-10)
             assert_allclose(lz_lin, lz_log, rtol=1e-9, atol=1e-10)
 
@@ -979,34 +1177,33 @@ def test_c5_k30_scaling_memory_and_numba_overload_audit():
     tmp_z = np.ones(W, dtype=np.float64)
     d_z = np.full(W - 1, 0.001, dtype=np.float64)
     r_z = np.clip(0.5 * (-np.expm1(-2.0 * d_z)), MEIOSIS_SWITCH_MINIMUM, 0.5)
-    empty_i = np.empty((0, 0), dtype=np.int64)
 
     for k0, k1 in ((0, 0), (1, 1)):
         n0 = S + 2 if k0 == 1 else S
         n1 = S + 2 if k1 == 1 else S
-        lab0 = np.ascontiguousarray(np.tile(np.arange(n0, dtype=np.int64), (W, 1))) if k0 == 1 else empty_i
-        lab1 = np.ascontiguousarray(np.tile(np.arange(n1, dtype=np.int64), (W, 1))) if k1 == 1 else empty_i
+        p0_h0 = np.zeros((W, S), dtype=np.float64) if k0 == 1 else _EMPTY_F2_W
+        p0_h1 = np.zeros((W, S), dtype=np.float64) if k0 == 1 else _EMPTY_F2_W
+        p1_h0 = np.zeros((W, S), dtype=np.float64) if k1 == 1 else _EMPTY_F2_W
+        p1_h1 = np.zeros((W, S), dtype=np.float64) if k1 == 1 else _EMPTY_F2_W
         if k0 == 1:
-            lab0[:, 0] = 0
-            lab0[:, 1] = 1
-            lab0[:, 2:] = np.arange(S)[None, :]
+            p0_h0[:, 0] = 1.0
+            p0_h1[:, 1] = 1.0
         if k1 == 1:
-            lab1[:, 0] = 2
-            lab1[:, 1] = 3
-            lab1[:, 2:] = np.arange(S)[None, :]
+            p1_h0[:, 2] = 1.0
+            p1_h1[:, 3] = 1.0
         il = np.zeros((n0, n1), dtype=np.float64)
         el = np.zeros((n0, n1), dtype=np.float64)
 
         # Warm call
-        _ = _site_zone_fb_onthefly(
-            k0, k1, lab0, lab1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.002, 0.0,
+        _ = _run_g1_fb(
+            k0, k1, p0_h0, p0_h1, p1_h0, p1_h1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.002, 0.0,
             il, el, r_z, d_z, 0.2, 0.0025, ld31,
         )
         # Timed & memory-traced warm call
         tracemalloc.start()
         t0 = time.perf_counter()
-        post, _ = _site_zone_fb_onthefly(
-            k0, k1, lab0, lab1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.002, 0.0,
+        post, _ = _run_g1_fb(
+            k0, k1, p0_h0, p0_h1, p1_h0, p1_h1, al_z, fl_z, os_z, of_z, gl_z, coh_z, tmp_z, 0.002, 0.0,
             il, el, r_z, d_z, 0.2, 0.0025, ld31,
         )
         dt = time.perf_counter() - t0
@@ -1020,9 +1217,10 @@ def test_c5_k30_scaling_memory_and_numba_overload_audit():
         assert dt < 1.0, f"K=30 kind=({k0},{k1}) W={W} took {dt:.3f}s"
         assert peak_bytes < 32 * 1024 * 1024, f"K=30 peak memory {peak_bytes / 1e6:.1f} MB >= 32 MB"
 
-    # Also exercise log-fallback path on on-the-fly & dense + all 4 readonly combinations of contract_site_zone_meiosis
-    _ = _site_zone_fb_onthefly(
-        0, 0, empty_i, empty_i, al_z[:, :3].copy(), fl_z[:, :3].copy(), os_z[:, :3].copy(), of_z[:, :3].copy(),
+    # Also exercise log-fallback path + all 4 readonly combinations of contract_site_zone_meiosis
+    _ = _run_g1_fb(
+        0, 0, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+        al_z[:, :3].copy(), fl_z[:, :3].copy(), os_z[:, :3].copy(), of_z[:, :3].copy(),
         gl_z[:3].copy(), coh_z[:3].copy(), tmp_z[:3].copy(), 0.002, 0.0,
         np.zeros((S, S)), np.zeros((S, S)), np.zeros(2), np.zeros(2), 0.2, 0.0025, ld31,
     )

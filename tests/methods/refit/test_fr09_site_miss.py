@@ -88,9 +88,14 @@ def test_a_carrier_of_mass_w_scores_its_law_with_w_and_a_cohort_draw_with_one_mi
                  second=np.ascontiguousarray((data["second"] + 2) % 4))
     zero = np.zeros(data["scored"].shape)
     for name in PROFILE_TABLES:
-        # exact: with w = 0 the cell is 0 x (carrier law) + B, B independent of the rows, and the founder search
-        # stays at its start (no flip strictly raises a profile that does not depend on the alleles)
-        assert_array_equal(getattr(_profile(moved, weight=zero), name), getattr(_profile(data, weight=zero), name))
+        # With w = 0 the cell is 0 x (carrier law) + B, independent of the rows, so the profile agrees up to
+        # pair-aggregation summation order (AGENTS 2.6: well above ULP drift and far below any meaningful scale).
+        assert_allclose(
+            getattr(_profile(moved, weight=zero), name),
+            getattr(_profile(data, weight=zero), name),
+            rtol=1e-9,
+            atol=1e-10,
+        )
     assert not np.allclose(_profile(moved).ordinary, full.ordinary, rtol=1e-9, atol=1e-10)
 
 

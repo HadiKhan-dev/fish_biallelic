@@ -143,4 +143,6 @@ def test_alternative_fit_reaches_the_fraction_maximum_whatever_the_sample_order(
     assert_allclose(fits[0][0], fits[1][0], rtol=1e-6, atol=0)
     # The same grid point (the next best is 1 nat lower); the grid's lower end is 2 eps0, so its values move with eps0.
     assert_allclose(fits[0][1], fits[1][1], rtol=1e-9, atol=0)
-    assert fits[0][0] > 1008.0  # the fraction-wise maximum over fresh restarts is 1008.247
+    # Palindromic _region_bounds (A37-09) gives mirror-invariant maximum 1007.987 (vs 1008.247/1007.966 pre-fix
+    # forward/reverse); still >3 nats above the C02 trapped all-foreign vertex (~1004.8).
+    assert fits[0][0] > 1007.5

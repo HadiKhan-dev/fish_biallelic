@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,13 +73,23 @@ from ...simulation.truth import (
     require_simulation_schema,
     truth_record,
 )
+from ...store.container import CheckpointMismatch
 from ...store.identity import code_dependency_identity
-from ...store.protocol import claim, is_complete, open_windows, publish, read_items, resume
+from ...store.protocol import claim, is_complete, open_windows, publish, read_items
 from ...store.store import CheckpointStore
 from .genetic_map import load_genetic_maps
 from .simulation_records import check_reads, load_manifest, load_reads, load_truth
 
-__all__ = ["SimulationSource", "read_pedigree_table", "load_manifest", "load_truth", "load_reads", "reads_tasks"]
+__all__ = [
+    "SimulationSource",
+    "canonical_simulation_binding",
+    "simulation_binding_for_resolve",
+    "read_pedigree_table",
+    "load_manifest",
+    "load_truth",
+    "load_reads",
+    "reads_tasks",
+]
 
 
 def read_pedigree_table(path: str | Path) -> tuple[PedigreeRow, ...]:
@@ -251,7 +261,7 @@ def _contig_reads(root: str, task: ContigSimulation, identity: str, cores: int) 
                 if not file.has(TRUTH):
                     publish(file, TRUTH, identity, truth_record(truth))
                 else:
-                    resume(file, TRUTH, identity)
+                    is_complete(file, {TRUTH: identity})
                 publish(
                     file,
                     READS,
@@ -261,62 +271,158 @@ def _contig_reads(root: str, task: ContigSimulation, identity: str, cores: int) 
         return task.contig
     blocks = max(1, min(samples, READ_BLOCKS_PER_CORE * int(cores)))
     edges = [round(samples * b / blocks) for b in range(blocks + 1)]
-    shared = share_value(inputs, "simulation-reads")
-    counts_ref, counts = share_output((samples, sites, 2), np.int32, "simulation-read-counts")
-    width = len(str(blocks - 1))
-    subtasks = tuple(
-        Task(
-            TaskKey("simulation", f"reads.{b:0{width}d}", scope=task.contig),
-            _read_block,
-            args=(shared, counts_ref, edges[b], edges[b + 1]),
-            resources=ResourceRequest(working_set_bytes=READS_BYTES_PER_CELL * (edges[b + 1] - edges[b]) * sites),
+    shared: SharedValue | None = None
+    counts: np.ndarray | None = None
+    missed_ref: SharedArrayRef | None = None
+    missed: np.ndarray | None = None
+    retained: ResidentRef | None = None
+    try:
+        shared = share_value(inputs, "simulation-reads")
+        counts_ref, counts = share_output((samples, sites, 2), np.int32, "simulation-read-counts")
+        if task.artefacts.enabled:
+            missed_ref, missed = share_output((samples, sites), np.bool_, "simulation-artefact-missed")
+        width = len(str(blocks - 1))
+        subtasks = tuple(
+            Task(
+                TaskKey("simulation", f"reads.{b:0{width}d}", scope=task.contig),
+                _read_block,
+                args=(
+                    shared,
+                    counts_ref,
+                    edges[b],
+                    edges[b + 1],
+                    None
+                    if missed_ref is None
+                    else (
+                        missed_ref,
+                        task.generating_seed,
+                        task.contig,
+                        task.sample_ids[edges[b] : edges[b + 1]],
+                        task.artefacts,
+                        task.read_model.heterozygote_alt_probability,
+                    ),
+                ),
+                resources=ResourceRequest(working_set_bytes=READS_BYTES_PER_CELL * (edges[b + 1] - edges[b]) * sites),
+            )
+            for b in range(blocks)
+            if edges[b + 1] > edges[b]
         )
-        for b in range(blocks)
-        if edges[b + 1] > edges[b]
-    )
-    retained = retain((task, inputs, shared, counts), "simulation-reads")
-    gather = Task(
-        TaskKey("simulation", "reads.gather", scope=task.contig),
-        _publish_contig,
-        args=(root, retained, identity),
-        depends_on=tuple(t.key for t in subtasks),
-        affinity=task.contig,
-        resources=ResourceRequest(1, max(1, int(cores)), READS_BYTES_PER_CELL * samples * sites),
-        thread_argument="threads",
-    )
-    return Expansion(subtasks, gather)
+        retained = retain((task, inputs, shared, counts, missed), "simulation-reads")
+        gather = Task(
+            TaskKey("simulation", "reads.gather", scope=task.contig),
+            _publish_contig,
+            args=(root, retained, identity),
+            depends_on=tuple(t.key for t in subtasks),
+            affinity=task.contig,
+            resources=ResourceRequest(1, max(1, int(cores)), READS_BYTES_PER_CELL * samples * sites),
+            thread_argument="threads",
+        )
+        return Expansion(subtasks, gather)
+    except BaseException:
+        if retained is not None:
+            release_resident(retained)
+        counts = None
+        missed = None
+        if shared is not None:
+            release_shared_value(shared)
+        release_output("simulation-read-counts", missing_ok=True)
+        release_output("simulation-artefact-missed", missing_ok=True)
+        raise
 
 
-def _rows_into(inputs: ReadInputs, counts_ref: SharedArrayRef, first: int, stop: int) -> int:
+def _rows_into(
+    inputs: ReadInputs,
+    counts_ref: SharedArrayRef,
+    first: int,
+    stop: int,
+    artefact_spec: tuple[Any, ...] | None = None,
+) -> int:
     handle, counts = attach_shared_array(counts_ref)
+    missed_handle = None
+    missed = None
     try:
         read_rows(inputs, first, stop, out=counts[first:stop])
+        if artefact_spec is not None:
+            # A34-P04: apply_artefacts is strictly sample-partition invariant (artefacts.py), so applying it
+            # per sample block inside worker tasks parallelises call-set artefacts linearly across cores and
+            # eliminates the serial full-contig counts.copy() in _publish_contig.
+            from ...simulation.artefacts import apply_artefacts
+
+            missed_ref, seed, contig, sample_ids, model, het_alt_prob = artefact_spec
+            missed_handle, missed = attach_shared_array(missed_ref)
+            if inputs.structure is not None:
+                p0 = inputs.structure.present[first:stop, 0, :]
+                p1 = inputs.structure.present[first:stop, 1, :]
+                ploidy = (p0.astype(np.int8) + p1.astype(np.int8)).astype(np.int8, copy=False)
+                dosage = (
+                    np.where(p0, inputs.hap0[first:stop], np.int8(0))
+                    + np.where(p1, inputs.hap1[first:stop], np.int8(0))
+                ).astype(np.int8, copy=False)
+            else:
+                ploidy = None
+                dosage = (inputs.hap0[first:stop] + inputs.hap1[first:stop]).astype(np.int8, copy=False)
+            transformed = apply_artefacts(
+                dosage,
+                counts[first:stop],
+                inputs.positions,
+                seed,
+                contig,
+                sample_ids,
+                model,
+                heterozygote_alt_probability=het_alt_prob,
+                library_factor=None if inputs.error_factor is None else inputs.error_factor[first:stop],
+                ploidy=ploidy,
+            )
+            counts[first:stop] = transformed.counts
+            assert transformed.missed is not None
+            missed[first:stop] = transformed.missed
     finally:
         del counts
-        close_shared_memory((handle,))
+        if missed is not None:
+            del missed
+        handles = (handle,) if missed_handle is None else (handle, missed_handle)
+        close_shared_memory(handles)
     return stop - first
 
 
-def _read_block(shared: SharedValue, counts_ref: SharedArrayRef, first: int, stop: int) -> int:
-    """Engine subtask: the counts of one block of samples on the shared inputs, written into rows first..stop-1 of
-    the contig's shared int32 [N, L, 2] segment (each block owns its rows); returns its sample count."""
-    return call_shared(shared, _rows_into, counts_ref, first, stop)
+def _read_block(
+    shared: SharedValue,
+    counts_ref: SharedArrayRef,
+    first: int,
+    stop: int,
+    artefact_spec: tuple[Any, ...] | None = None,
+) -> int:
+    """Engine subtask: the counts (and call-set artefacts, when enabled) of one block of samples on the shared
+    inputs, written into rows first..stop-1 of the contig's shared segments (each block owns its rows); returns
+    its sample count."""
+    return call_shared(shared, _rows_into, counts_ref, first, stop, artefact_spec)
 
 
 def _publish_contig(root: str, reference: ResidentRef, identity: str, threads: int = 1) -> str:
     """Gather: publish TRUTH then READS (the blocks' shared counts, in sample order) under the READS claim."""
-    task, inputs, shared, counts = resident_value(reference)
+    task, inputs, shared, counts, missed = resident_value(reference)
     try:
         release_shared_value(shared)
         file = CheckpointStore(root, nthreads=max(1, int(threads))).contig(task.contig)
         with claim(file, READS, identity) as needed:
             if not needed:
                 return task.contig
-            reads, truth = contig_result(task, inputs, counts)
+            if task.artefacts.enabled and missed is not None:
+                from dataclasses import replace as _replace
+
+                from ...simulation.artefacts import ArtefactModel, draw_site_artefacts
+
+                reads, truth = contig_result(_replace(task, artefacts=ArtefactModel(enabled=False)), inputs, counts)
+                systematic_site = draw_site_artefacts(
+                    task.positions, task.generating_seed, task.contig, task.artefacts
+                ).systematic_site
+                truth = _replace(truth, missed=missed, systematic_site=systematic_site)
+            else:
+                reads, truth = contig_result(task, inputs, counts)
             if not file.has(TRUTH):
                 publish(file, TRUTH, identity, truth_record(truth))
             else:
-                resume(file, TRUTH, identity)
+                is_complete(file, {TRUTH: identity})
             publish(
                 file,
                 READS,
@@ -326,8 +432,11 @@ def _publish_contig(root: str, reference: ResidentRef, identity: str, threads: i
             del reads, truth
     finally:
         del counts
+        if missed is not None:
+            del missed
         release_resident(reference)
-        release_output("simulation-read-counts")
+        release_output("simulation-read-counts", missing_ok=True)
+        release_output("simulation-artefact-missed", missing_ok=True)
     return task.contig
 
 
@@ -348,6 +457,63 @@ def reads_tasks(
         )
         for i in order
     )
+
+
+def canonical_simulation_binding(
+    sim: SimulationConfig, *, frozen_upstream: Mapping[str, str] | None = None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Strip filesystem paths and seed from a simulation config and bind referenced file contents by SHA-256.
+
+    When ``frozen_upstream`` is supplied (read-only checks of an already-initialized run), missing external
+    input files fall back to the digests frozen in the run manifest while existing files are hashed live.
+    """
+    config = jsonable(sim)
+    config.pop("seed", None)
+    if not sim.reads.allele_misread:
+        config["reads"].pop("allele_misread", None)
+    config.pop("generating_map", None)
+    config["design"].pop("pedigree", None)
+    config["source"].pop("file", None)
+    if (
+        frozen_upstream is not None
+        and sim.generating_map is not None
+        and not Path(sim.generating_map).is_file()
+        and "generating_map" in frozen_upstream
+    ):
+        upstream: dict[str, str] = dict(generating_map=frozen_upstream["generating_map"])
+    else:
+        maps = load_genetic_maps(sim.generating_map, sim.generating_rate_cm_per_mb)
+        upstream = dict(generating_map=json_digest(maps.identity()))
+    assert sim.source is not None
+    if sim.source.kind == "file":
+        templates = sim.source.file
+        assert templates is not None
+        paths = [templates / f"{c}.npz" for c in sim.contigs]
+        if frozen_upstream is not None and not all(p.is_file() for p in paths) and "templates" in frozen_upstream:
+            upstream["templates"] = frozen_upstream["templates"]
+            if "source_metadata" in frozen_upstream:
+                upstream["source_metadata"] = frozen_upstream["source_metadata"]
+        else:
+            digests = {
+                c: hashlib.sha256((templates / f"{c}.npz").read_bytes()).hexdigest() for c in sim.contigs
+            }
+            upstream["templates"] = json_digest(digests)
+            metadata = templates / "haplotypes.tsv"
+            if metadata.exists():
+                upstream["source_metadata"] = hashlib.sha256(metadata.read_bytes()).hexdigest()
+    if sim.sites is not None and sim.sites.positions is not None:
+        config["sites"].pop("positions", None)
+        if frozen_upstream is not None and not Path(sim.sites.positions).is_file() and "positions" in frozen_upstream:
+            upstream["positions"] = frozen_upstream["positions"]
+        else:
+            upstream["positions"] = hashlib.sha256(sim.sites.positions.read_bytes()).hexdigest()
+    if sim.design.pedigree is not None:
+        config.pop("cohorts", None)
+        if frozen_upstream is not None and not Path(sim.design.pedigree).is_file() and "pedigree" in frozen_upstream:
+            upstream["pedigree"] = frozen_upstream["pedigree"]
+        else:
+            upstream["pedigree"] = hashlib.sha256(sim.design.pedigree.read_bytes()).hexdigest()
+    return config, upstream
 
 
 class SimulationSource:
@@ -373,31 +539,7 @@ class SimulationSource:
             raise SettingsError("init must bind the simulation seed before requesting its identity")
         if self._identity is not None:
             return self._identity
-        config = jsonable(self.config)
-        if not self.config.reads.allele_misread:
-            config["reads"].pop("allele_misread", None)
-        config.pop("generating_map")
-        config["design"].pop("pedigree", None)
-        maps = load_genetic_maps(self.config.generating_map, self.config.generating_rate_cm_per_mb)
-        config["source"].pop("file", None)
-        upstream = dict(generating_map=json_digest(maps.identity()))
-        assert self.config.source is not None
-        if self.config.source.kind == "file":
-            templates = self.config.source.file
-            assert templates is not None
-            digests = {
-                c: hashlib.sha256((templates / f"{c}.npz").read_bytes()).hexdigest() for c in self.config.contigs
-            }
-            upstream["templates"] = json_digest(digests)
-            metadata = templates / "haplotypes.tsv"
-            if metadata.exists():
-                upstream["source_metadata"] = hashlib.sha256(metadata.read_bytes()).hexdigest()
-        if self.config.sites is not None and self.config.sites.positions is not None:
-            config["sites"].pop("positions", None)
-            upstream["positions"] = hashlib.sha256(self.config.sites.positions.read_bytes()).hexdigest()
-        if self.config.design.pedigree is not None:
-            config.pop("cohorts")
-            upstream["pedigree"] = hashlib.sha256(self.config.design.pedigree.read_bytes()).hexdigest()
+        config, upstream = canonical_simulation_binding(self.config)
         code = code_dependency_identity(
             ("haplotype_reconstruction.stages.inputs.simulation", "haplotype_reconstruction.simulation.source")
         )
@@ -413,13 +555,24 @@ class SimulationSource:
         return json_digest(dict(source=self.identity(), contig=contig))
 
     def is_materialised(self, store: CheckpointStore) -> bool:
-        """Return whether every configured contig has a completed simulation."""
+        """Return whether every configured contig has a completed simulation matching this configuration."""
         manifest = load_manifest(store)
-        return (
-            manifest is not None
-            and manifest.state == COMPLETE
-            and all(store.contig(c).has(READS) for c in self.contigs())
-        )
+        if manifest is None or manifest.state != COMPLETE:
+            return False
+        if self.config.seed is not None and self.config.seed != manifest.seed:
+            return False
+        saved_seed, saved_identity = self._seed, self._identity
+        try:
+            if self._seed != manifest.seed:
+                self._seed = manifest.seed
+                self._identity = None
+            if manifest.identity != self.identity():
+                return False
+            return all(is_complete(store.contig(c), {READS: self.payload_identity(c)}) for c in self.contigs())
+        except CheckpointMismatch:
+            return False
+        finally:
+            self._seed, self._identity = saved_seed, saved_identity
 
     def sample_ids(self) -> tuple[str, ...]:
         """Return the observed pedigree order; explicit tables permit this before init."""
@@ -466,6 +619,9 @@ class SimulationSource:
         if np.any(sites >= len(available)) or not np.array_equal(available[sites], positions):
             raise InvariantError(f"{contig}: requested export positions are not simulated sites")
         by_name = {name: i for i, name in enumerate(tuple(record.payload["sample_ids"]))}
+        missing = [name for name in samples if name not in by_name]
+        if missing:
+            raise InputError(f"{contig}: export samples are absent from the simulated reads: {', '.join(missing)}")
         rows = np.asarray([by_name[name] for name in samples], dtype=np.int64)
         if not len(sites) or not len(rows):
             zeros = np.zeros(len(sites), dtype=np.int64)
@@ -520,6 +676,10 @@ class SimulationSource:
         team = int(cores if cores is not None else budget.threads() if hasattr(budget, "threads") else budget)
         manifest = load_manifest(store)
         if manifest is not None:
+            if self.config.seed is not None and self.config.seed != manifest.seed:
+                raise SettingsError(
+                    f"{store.root}: recorded simulation was made for another seed ({manifest.seed}); use a new output root"
+                )
             if self._seed != manifest.seed:
                 self._identity = None
             self._seed = manifest.seed
@@ -601,6 +761,41 @@ class SimulationSource:
         store.run.put(MANIFEST, manifest.record())
         self._manifest = manifest
         return manifest
+
+
+def simulation_binding_for_resolve(
+    settings: Any,
+    *,
+    realised_seed: int,
+    contigs: tuple[str, ...],
+    frozen_manifest: Mapping[str, Any] | None = None,
+) -> tuple[SimulationConfig, dict[str, Any]]:
+    """Build the typed SimulationConfig and its path-free content binding for stages.configure.resolve."""
+    from dataclasses import replace as _replace
+
+    frozen_sim = None if frozen_manifest is None else frozen_manifest.get("simulation")
+    frozen_upstream = frozen_sim.get("upstream") if isinstance(frozen_sim, Mapping) else None
+    positions_path = settings.simulation.sites.positions
+    missing_positions = (
+        frozen_upstream is not None
+        and positions_path is not None
+        and not Path(positions_path).is_file()
+        and "positions" in frozen_upstream
+    )
+    if missing_positions:
+        # SimulationConfig.__post_init__ reads sites.positions from disk; substitute a placeholder count
+        # only to validate the remaining fields, then restore the exact positions-mode canonical document.
+        temp_sites = _replace(settings.simulation.sites, count=1, positions=None)
+        temp_settings = _replace(settings, simulation=_replace(settings.simulation, sites=temp_sites))
+        sim = _replace(simulation_config(temp_settings, realised_seed=realised_seed), contigs=contigs)
+        config, upstream = canonical_simulation_binding(sim, frozen_upstream=frozen_upstream)
+        config["sites"]["count"] = None
+        config["sites"].pop("positions", None)
+        upstream["positions"] = frozen_upstream["positions"]
+        return sim, dict(config=config, seed=realised_seed, upstream=upstream)
+    sim = _replace(simulation_config(settings, realised_seed=realised_seed), contigs=contigs)
+    config, upstream = canonical_simulation_binding(sim, frozen_upstream=frozen_upstream)
+    return sim, dict(config=config, seed=realised_seed, upstream=upstream)
 
 
 def simulation_config(settings: Any, *, realised_seed: int | None = None) -> SimulationConfig:

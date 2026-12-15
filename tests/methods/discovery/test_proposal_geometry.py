@@ -40,7 +40,7 @@ def test_equal_weight_density_merges_are_order_independent_and_a_single_point_is
     np.fill_diagonal(distance, 0.0)
 
     def groups(order):
-        labels, stranded, hierarchy = residual.level_hdbscan(distance[np.ix_(order, order)], 2, 1, False)
+        labels, stranded, hierarchy = residual.level_density_cluster(distance[np.ix_(order, order)], 2, 1, False)
         members = {frozenset(order[labels == label]) for label in set(labels) - {-1}}
         assert not stranded.any()
         return members, {frozenset(order[list(group)]) for group in hierarchy}
@@ -49,7 +49,7 @@ def test_equal_weight_density_merges_are_order_independent_and_a_single_point_is
     normal = groups(np.arange(6))
     assert normal[0] == {first, second}
     assert groups(np.array([4, 2, 3, 0, 5, 1])) == normal
-    assert_array_equal(residual.exact_hdbscan_labels(np.zeros((1, 1)), 2, 1, False), [-1])
+    assert_array_equal(residual.exact_density_labels(np.zeros((1, 1)), 2, 1, False), [-1])
 
 
 @pytest.mark.method_unit("di12")
@@ -144,13 +144,12 @@ def test_equal_dominant_partners_both_route_one_residual_and_missing_sites_add_n
     rows = np.array([[0, 1], [1, 0]], dtype=np.int64)
     args = (np.array([[0.25, 0.5, 0.25]]), np.array([0, 0, 1]), np.array([0, 1, 1]), 2,
             gl, observed, rows, 0.75, 0.6, 0.01, 0.01)
-    sample, subtracted, _, weight, alt, hard, compatible, odds, membership = residual._residual_records(*args, False)
+    sample, subtracted, weight, alt, hard, compatible, odds, membership = residual._residual_records(*args)
     assert_array_equal(sample, [0, 0])
     assert_array_equal(subtracted, [0, 1])
     assert_array_equal(weight, [1.0, 1.0])  # exactly one expected copy per row
     assert_array_equal(membership, np.ones((2, 2)))
     assert residual._partner_routes(subtracted, membership) == {(0, 0): (0,), (0, 1): (0,), (1, 0): (1,), (1, 1): (1,)}
-    assert_array_equal(residual._residual_records(*args, True)[-1], membership)
     assert_array_equal(hard, [[1, -1], [0, -1]])
     assert_array_equal(compatible, [[True, False], [True, False]])
     assert_array_equal(odds[:, 1], [0, 0])  # missing cells carry the neutral log odds
@@ -189,7 +188,9 @@ def test_soft_consensus_caps_each_sample_and_hardens_identical_seeds_once():
 @pytest.mark.method_unit("di20")
 def test_birth_delete_replacements_screen_distinct_same_count_starts():
     rows, _, _, config, workspace = _two_founders()
-    parent = _fit(workspace, rows[:1])
+    # A12-08c: replacements excludes parent.key itself; keep parent distinct from both birth rows (0 EM steps).
+    alt_parent_row = np.array([[0, 1, 0, 1, 0, 1, 0, 1]], dtype=np.int64)
+    parent = canonical_solution(fit_starts(workspace, [alt_parent_row], 0)[0], workspace)
     birth = _fit(workspace, rows)
     search = replace(config.search, replacement_screen_width=1)
     omissions = []
@@ -197,5 +198,9 @@ def test_birth_delete_replacements_screen_distinct_same_count_starts():
                                             replace(config, search=search), omissions=omissions)
     assert omitted == 1
     assert children and all(child.k == 1 for child in children)
-    assert_array_equal(children[0].haplotypes, rows[:1])
+    assert all(child.key != parent.key for child in children)
     assert [(row["cause"], row["count"]) for row in omissions] == [("replacement_screen_ranked_truncation", 1)]
+    # When parent is a row of birth, parent.key itself is never emitted as its own replacement.
+    parent_in_birth = _fit(workspace, rows[:1])
+    own_children, _ = moves.replacements(workspace, parent_in_birth, [birth], config)
+    assert all(child.key != parent_in_birth.key for child in own_children)

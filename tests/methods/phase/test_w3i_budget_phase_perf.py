@@ -39,16 +39,11 @@ from haplotype_reconstruction.science.painting.parameters import PaintingParamet
 from haplotype_reconstruction.science.pedigree import budget
 from haplotype_reconstruction.science.pedigree.budget import (
     cluster,
-    competition,
-    decide,
     directional,
-    individual,
-    lineage,
-    occupancy,
-    panel,
-    postgraph,
-    resolution,
-    second,
+    graph_release,
+    preprocessing,
+    scan,
+    second_set,
 )
 from haplotype_reconstruction.science.pedigree.budget.parameters import ER_COVERAGE, H_SCALE
 from haplotype_reconstruction.science.phase import component as phase_component_mod
@@ -580,11 +575,11 @@ def _build_canonical_multicomponent_records(seed: int = 314, n_components: int =
 
 
 def test_b080_directional_absence_and_observe_exact_equivalence():
-    """Parallel directional.absence + _observe_into match serial reference and are thread-count invariant."""
+    """Parallel directional._absence_core + _observe_into match serial reference and are thread-count invariant."""
     local, raw, sizes = _synthetic_budget_panel(seed=101, n_f2=16, n_orphans=6, b=90)
-    local_r, raw_r, sizes_r = resolution.reduced(local, raw, sizes)
+    local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    stats = panel.scan(local_r, raw_r, ends)
+    stats = scan.scan(local_r, raw_r, ends)
     d = stats[1]
     edges = np.full((len(raw_r), 2), -1, dtype=np.int32)
     edges[4:8, 0] = 0
@@ -595,16 +590,14 @@ def test_b080_directional_absence_and_observe_exact_equivalence():
     prev_threads = numba.get_num_threads()
     try:
         numba.set_num_threads(1)
-        s1 = directional.absence(d, raw_r, ends, edges, b2, t2)
         er = directional.error_rates(raw_r, ends)
-        s1_cached = directional.absence(d, raw_r, ends, edges, b2, t2, er)
+        s1 = directional._absence_core(d, raw_r, ends, edges, b2, t2, er)
         numba.set_num_threads(min(2, numba.config.NUMBA_NUM_THREADS))
-        s2 = directional.absence(d, raw_r, ends, edges, b2, t2, er)
+        s2 = directional._absence_core(d, raw_r, ends, edges, b2, t2, er)
     finally:
         numba.set_num_threads(prev_threads)
 
-    # Same per-sample arithmetic across threads and cached error_rates (1e-10 well above float64 ULP drift).
-    assert_allclose(s1, s1_cached, rtol=1e-9, atol=1e-10)
+    # Same per-sample arithmetic across threads (1e-10 well above float64 ULP drift).
     assert_allclose(s1, s2, rtol=1e-9, atol=1e-10)
     # Direct observe() matches _observe_into() exactly.
     counts = directional.observations(raw_r)
@@ -616,17 +609,16 @@ def test_b080_directional_absence_and_observe_exact_equivalence():
 
 
 def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
-    """Streaming parallel cluster.describe matches dense (N,N,13) reference and eliminates the O(N^2*13) allocation."""
+    """Streaming parallel cluster._describe_core matches dense (N,N,13) ref and avoids the O(N^2*13) allocation."""
     local, raw, sizes = _synthetic_budget_panel(seed=102, n_f2=14, n_orphans=6, b=75)
-    local_r, raw_r, sizes_r = resolution.reduced(local, raw, sizes)
+    local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    d = panel.scan(local_r, raw_r, ends)[1]
+    d = scan.scan(local_r, raw_r, ends)[1]
     n, b, _ = raw_r.shape
     h = 3
-    edges = np.full((n, 2), -1, dtype=np.int32)
 
-    # Independent dense (n, n, 13) reference matching pre-B-080 cluster.describe.
-    m = cluster.signatures(raw_r, ends)
+    # Independent dense (n, n, 13) reference matching pre-B-080 cluster._describe_core.
+    m = cluster.signatures(raw_r)
     x_ref = np.zeros((n, 12))
     y_ref = np.zeros((n, n, 13))
     for i in range(n):
@@ -683,7 +675,7 @@ def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
         weak = near = support = 0.0
         least, gate = 1.0, 1.0
         for j in range(n):
-            if i == j or edges[j, 0] == i or edges[j, 1] == i:
+            if i == j:
                 continue
             q = y_ref[i, j]
             if q[3] <= 0:
@@ -703,76 +695,53 @@ def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
             z_ref[i, 72:85] = y_ref[i, top]
             z_ref[i, 85:97] = x_ref[top]
         z_ref[i, 97] = np.max(m[:, 2])
-        z_ref[i, 98] = int(top >= 0 and gate > 0 and edges[i, 0] < 0)
+        z_ref[i, 98] = int(top >= 0 and gate > 0)
 
-    z_act = cluster.describe(d, raw_r, ends, edges, h)
-    z_cached = cluster.describe(d, raw_r, ends, edges, h, m)
+    z_act = cluster._describe_core(d, m, h, b)
     # Streaming rows eliminate (N,N,13) allocation; continuous features match within 1e-9/1e-10.
     assert_allclose(z_act, z_ref, rtol=1e-9, atol=1e-10)
-    assert_allclose(z_cached, z_ref, rtol=1e-9, atol=1e-10)
 
     # Verify memory on N=250: old (250, 250, 13) float64 array alone would be 6.5 MB; streaming uses < 1 MB!
     n_big = 250
     d_big = np.ones((n_big, n_big, 8), dtype=np.int32)
     m_big = np.zeros((n_big, 18), dtype=np.float64)
-    e_big = np.full((n_big, 2), -1, dtype=np.int32)
-    cluster._describe_core(d_big, m_big, e_big, 3, 20)  # warmup
+    cluster._describe_core(d_big, m_big, 3, 20)  # warmup
     tracemalloc.start()
-    cluster._describe_core(d_big, m_big, e_big, 3, 20)
+    cluster._describe_core(d_big, m_big, 3, 20)
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert peak < 2 * 1024 * 1024, f"cluster._describe_core allocated {peak} bytes (expected <2 MiB)"
 
 
 def test_b080_second_propose_csr_and_parallel_exact_equivalence():
-    """second.propose CSR feasibility + parallel batch/profile paths match serial reference identically."""
+    """second_set.propose parallel batch/profile paths match serial/uncached reference identically."""
     local, raw, sizes = _synthetic_budget_panel(seed=103, n_f2=20, n_orphans=4, b=75)
-    local_r, raw_r, sizes_r = resolution.reduced(local, raw, sizes)
+    local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     b_r = local_r.shape[1]
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    stats = panel.scan(local_r, raw_r, ends)
-    x = panel.observed(*stats[:7], b_r, 3)
+    stats = scan.scan(local_r, raw_r, ends)
+    x = scan.observed(*stats[:7], b_r, 3)
     n = len(raw_r)
 
-    # Build a 3-generation edge graph so indirect descendants are exercised by _feasible_csr vs feasible.
     edges = np.full((n, 2), -1, dtype=np.int32)
     edges[4:10, 0] = 0
     edges[4:10, 1] = 1
     edges[10:28, 0] = 4
     edges[10:28, 1] = 7
-    child_deg = np.zeros(n, np.int32)
-    for i in range(n):
-        for k in range(2):
-            if edges[i, k] >= 0:
-                child_deg[edges[i, k]] += 1
-    child_off = np.zeros(n + 1, np.int32)
-    child_off[1:] = np.cumsum(child_deg)
-    child_idx = np.empty(child_off[n], np.int32)
-    cur = child_off[:-1].copy()
-    for i in range(n):
-        for k in range(2):
-            if edges[i, k] >= 0:
-                child_idx[cur[edges[i, k]]] = i
-                cur[edges[i, k]] += 1
-    rng = np.random.default_rng(7)
-    for child in (0, 4, 10, 20):
-        for _ in range(10):
-            mem = rng.random(n) < 0.15
-            assert bool(second.feasible(edges, child, mem)) == bool(second._feasible_csr(child_off, child_idx, child, mem))
 
     # Exercise both m_targets < 16 (_profile_par) and m_targets >= 16 (_propose_batch_par) with & without cached exp.
     er = directional.error_rates(raw_r, ends)
-    sig = cluster.signatures(raw_r, ends)
-    lp = lineage.paths(x, stats[0], stats[1], 3, b_r)
-    exp = lineage.exposure_from_tables(x, stats[0], stats[1], b_r, lp, er, sig)
+    sig = cluster.signatures(raw_r)
+    lp = graph_release.paths(x, stats[0])
+    exp = graph_release.exposure_from_tables(x, stats[0], stats[1], b_r, lp, er, sig)
     for target_slice in (slice(10, 14), slice(10, 28)):
         kind = np.full(n, -1, dtype=np.int32)
         kind[4:10] = 0
         kind[target_slice] = 3
         e_test = edges.copy()
         e_test[target_slice, 1] = -1
-        m_unc, s_unc = second.propose(x, stats[0], stats[1], 3, b_r, raw_r, ends, kind, e_test)
-        m_cac, s_cac = second.propose(x, stats[0], stats[1], 3, b_r, raw_r, ends, kind, e_test, exp)
+        m_unc, s_unc = second_set.propose(x, stats[0], stats[1], b_r, raw_r, ends, kind, e_test)
+        m_cac, s_cac = second_set.propose(x, stats[0], stats[1], b_r, raw_r, ends, kind, e_test, exp)
         assert_array_equal(m_unc, m_cac)
         # Scores are smooth exponentials of shared exposure terms; 1e-9/1e-10 accommodates reduction-order ULP drift.
         assert_allclose(s_unc, s_cac, rtol=1e-9, atol=1e-10)
@@ -784,10 +753,10 @@ def test_b080_exposure_descriptors_and_predict_dedup_exact_equivalence(monkeypat
     curves = model_data.tables()
     model = model_data.models()
 
-    # Count top-level Python calls to error_rates and signatures inside panel.predict().
+    # Count top-level Python calls to error_rates and signatures inside budget.predict().
     counts = {"er": 0, "sig": 0}
-    orig_er = panel.error_rates
-    orig_sig = panel.signatures
+    orig_er = budget.error_rates
+    orig_sig = budget.signatures
 
     def count_er(*a, **k):
         counts["er"] += 1
@@ -797,46 +766,28 @@ def test_b080_exposure_descriptors_and_predict_dedup_exact_equivalence(monkeypat
         counts["sig"] += 1
         return orig_sig(*a, **k)
 
-    monkeypatch.setattr(panel, "error_rates", count_er)
-    monkeypatch.setattr(panel, "signatures", count_sig)
+    monkeypatch.setattr(budget, "error_rates", count_er)
+    monkeypatch.setattr(budget, "signatures", count_sig)
     claims = budget.predict(local, raw, sizes, 3, curves=curves, model=model)
     assert counts["er"] == 1
     assert counts["sig"] == 1
 
-    # Compare against independent uncached decide() + release() + competition.exposure + individual.descriptors.
-    local_r, raw_r, sizes_r = resolution.reduced(local, raw, sizes)
+    # Compare against independent uncached decide() + release().
+    local_r, raw_r, sizes_r = preprocessing.reduced(local, raw, sizes)
     b_r = local_r.shape[1]
     ends = np.cumsum(sizes_r, dtype=np.int64)
-    flat, reuse = occupancy.occupancy(raw_r, ends)
-    stats = panel.scan(local_r, raw_r, ends)
+    flat, reuse = preprocessing.occupancy(raw_r, ends)
+    stats = scan.scan(local_r, raw_r, ends)
     er = orig_er(raw_r, ends)
-    sig = orig_sig(raw_r, ends)
-    x = panel.observed(*stats[:7], b_r, 3, np.ascontiguousarray(er[:, ER_COVERAGE]))
+    x = scan.observed(*stats[:7], b_r, 3, np.ascontiguousarray(er[:, ER_COVERAGE]))
     n = len(raw_r)
     row = np.arange(n)
     donor = x[:, 78].astype(int)
     co = np.column_stack([a[row, donor] for a in stats[7:]]) / b_r
     co[donor < 0] = 0.0
 
-    lp = lineage.paths(x, stats[0], stats[1], 3, b_r)
-    exp_ref = competition.exposure(x, stats[0], stats[1], 3, b_r, raw_r, ends)
-    exp_new = lineage.exposure_from_tables(x, stats[0], stats[1], b_r, lp, er, sig)
-    for k in range(3):
-        assert_allclose(exp_new[k], exp_ref[k], rtol=1e-9, atol=1e-10)
-    assert_allclose(exp_new[3], exp_ref[3], rtol=1e-9, atol=1e-10)
-
-    w_ref, av_ref = individual.descriptors(
-        x, stats[0], stats[1], 3, b_r, flat, reuse, raw_r, ends, co, np.zeros((n, 4)), np.full((n, 2), -1, dtype=np.int32)
-    )
-    w_new, av_new = postgraph._descriptors_cached(
-        x, stats[0], stats[1], 3, b_r, flat, reuse, raw_r, ends, co, np.zeros((n, 4)), np.full((n, 2), -1, dtype=np.int32),
-        lp, np.zeros((n, 28)), np.zeros(n, np.bool_), np.full(n, -1, np.int64),
-    )
-    assert_array_equal(av_new, av_ref)
-    assert_allclose(w_new, w_ref, rtol=1e-9, atol=1e-10)
-
-    res_unc = decide.decide(x, stats[0], stats[1], 3, b_r, flat, reuse, co, raw_r, ends, curves, model)
-    ss_unc, sr_unc = second.release(x, stats[0], stats[1], 3, b_r, raw_r, ends, res_unc[0], res_unc[1], curves[7])
+    res_unc = graph_release.decide(x, stats[0], stats[1], 3, b_r, flat, reuse, co, raw_r, ends, curves, model)
+    ss_unc, sr_unc = second_set.release(x, stats[0], stats[1], b_r, raw_r, ends, res_unc[0], res_unc[1], curves[7])
     assert_array_equal(claims.kind, res_unc[0])
     assert_array_equal(claims.edges, res_unc[1])
     assert_array_equal(claims.second_set, ss_unc)

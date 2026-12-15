@@ -94,14 +94,12 @@ def prepare_candidate_scores(layout, candidates):
     search's EmissionLayout): (layout, order, common)."""
     # lexsort's final key is primary: first block first, without changing
     # candidate output order or the forward floating-point operation order.
-    order = np.lexsort(candidates[:, ::-1].T)
+    order = np.lexsort(candidates[:, ::-1].T) if len(candidates) else np.zeros(0, np.int64)
     common = np.zeros(len(order), np.int64)
-    for index in range(1, len(order)):
-        prior, current = candidates[order[index - 1]], candidates[order[index]]
-        length = 0
-        while length < candidates.shape[1] and prior[length] == current[length]:
-            length += 1
-        common[index] = length
+    if len(order) > 1 and candidates.shape[1] > 0:
+        ordered = candidates[order]
+        equal = ordered[1:] == ordered[:-1]
+        common[1:] = np.where(equal.all(axis=1), candidates.shape[1], np.argmin(equal, axis=1))
     return layout, order, common
 
 
@@ -189,10 +187,11 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
 
 
 def _cut_boundary_gaps(scores, order, ordered_classes, quota, quantum, motion_value):
-    """Decision-relevant boundary gaps entering and leaving the cut class at ``quota``.
+    """Decision-relevant boundary gaps entering, inside and leaving the cut class at ``quota``.
 
     Matches :func:`haplotype_reconstruction.core.ties.relevant_boundaries` for ``descending=True,
-    cut=quota``: only the at-most-two gaps adjacent to ``cut_class`` affect the truncation decision.
+    cut=quota``: the gaps entering and leaving ``cut_class`` plus the consecutive distinct-value gaps inside it
+    (v4.45.0 I01 fix of ``relevant_boundaries``, which previously omitted the intra-class gaps) decide the truncation.
     """
     if motion_value is None or quota <= 0 or quota >= len(order):
         return ()
@@ -212,6 +211,14 @@ def _cut_boundary_gaps(scores, order, ordered_classes, quota, quantum, motion_va
         gap = float(np.min(cut_scores) - np.max(scores[order[stop:next_stop]]))
         if math.isfinite(gap) and abs(gap - quantum) <= guard:
             events.append(gap)
+    if len(cut_scores) >= 2:
+        # Ascending in the descending-negated space of relevant_boundaries: -max(cut) ... -min(cut).
+        members = np.sort(-np.asarray(cut_scores, dtype=np.float64))
+        for i in range(1, len(members)):
+            if members[i] != members[i - 1]:
+                gap = float(members[i] - members[i - 1])
+                if math.isfinite(gap) and abs(gap - quantum) <= guard:
+                    events.append(gap)
     return tuple(events)
 
 
@@ -388,6 +395,9 @@ def conditional_fields(emission, painted, local_paths, panel_size, local_k):
                 a = local_paths[first]
                 b = local_paths[second]
                 p_ab = pair_index(a, b)
+                base_acc = 0.0
+                for t in range(site, end):
+                    base_acc += np.float64(emission[sample, p_ab, t])
                 if first == second:
                     for candidate in range(local_k):
                         if candidate == a:
@@ -395,32 +405,30 @@ def conditional_fields(emission, painted, local_paths, panel_size, local_k):
                         p_cc = pair_index(candidate, candidate)
                         acc = 0.0
                         for t in range(site, end):
-                            acc += np.float64(emission[sample, p_cc, t]) - np.float64(emission[sample, p_ab, t])
-                        batch_unary[local_s, first, candidate] += acc
+                            acc += np.float64(emission[sample, p_cc, t])
+                        batch_unary[local_s, first, candidate] += acc - base_acc
                 else:
                     for candidate in range(local_k):
                         if candidate != a:
                             p_cb = pair_index(candidate, b)
                             acc = 0.0
                             for t in range(site, end):
-                                acc += np.float64(emission[sample, p_cb, t]) - np.float64(emission[sample, p_ab, t])
-                            batch_unary[local_s, first, candidate] += acc
+                                acc += np.float64(emission[sample, p_cb, t])
+                            batch_unary[local_s, first, candidate] += acc - base_acc
                         if candidate != b:
                             p_ac = pair_index(a, candidate)
                             acc = 0.0
                             for t in range(site, end):
-                                acc += np.float64(emission[sample, p_ac, t]) - np.float64(emission[sample, p_ab, t])
-                            batch_unary[local_s, second, candidate] += acc
+                                acc += np.float64(emission[sample, p_ac, t])
+                            batch_unary[local_s, second, candidate] += acc - base_acc
                     p_aa = pair_index(a, a)
                     p_bb = pair_index(b, b)
-                    p_acc = 0.0
+                    aa_acc = 0.0
+                    bb_acc = 0.0
                     for t in range(site, end):
-                        p_acc += (
-                            2.0 * np.float64(emission[sample, p_ab, t])
-                            - np.float64(emission[sample, p_aa, t])
-                            - np.float64(emission[sample, p_bb, t])
-                        )
-                    batch_pair[local_s, first, second] += p_acc
+                        aa_acc += np.float64(emission[sample, p_aa, t])
+                        bb_acc += np.float64(emission[sample, p_bb, t])
+                    batch_pair[local_s, first, second] += 2.0 * base_acc - aa_acc - bb_acc
                 site = end
         for founder in prange(panel_size):
             for local_s in range(b_len):
@@ -521,7 +529,16 @@ def _stream_static_gains(flat, start, haps, local, candidates, order, common, be
     return gains.T
 
 
-def static_replacement_gains(local, candidates, *, totals, workspace):
+def pack_static_totals(totals):
+    """Flatten immutable per-block bin-summed totals once for reuse across sweeps: (flat, start, haps)."""
+    haps = np.asarray([(math.isqrt(8 * total.shape[1] + 1) - 1) // 2 for total in totals], dtype=np.int64)
+    start = np.zeros(len(totals), dtype=np.int64)
+    start[1:] = np.cumsum([total.size for total in totals])[:-1]
+    flat = np.concatenate([np.ascontiguousarray(total).ravel() for total in totals])
+    return flat, start, haps
+
+
+def static_replacement_gains(local, candidates, *, totals, workspace, flat_totals=None):
     """Exact all-replacement gains in the *no-switch* proposal objective.
 
     This allows pair reassignment, unlike fixed-painting deltas. Only two
@@ -547,10 +564,7 @@ def static_replacement_gains(local, candidates, *, totals, workspace):
     # The kernel reads the block totals as one flat array: taking a block's array out of a
     # typed List in its inner loop would update that array's reference count, an atomic shared
     # by all threads, which made the kernel slower with more threads than with one.
-    haps = np.asarray([(math.isqrt(8 * total.shape[1] + 1) - 1) // 2 for total in totals], dtype=np.int64)
-    start = np.zeros(len(totals), dtype=np.int64)
-    start[1:] = np.cumsum([total.size for total in totals])[:-1]
-    flat = np.concatenate([np.ascontiguousarray(total).ravel() for total in totals])
+    flat, start, haps = pack_static_totals(totals) if flat_totals is None else flat_totals
     return _stream_static_gains(flat, start, haps, local, candidates, order, common, best, excluded, chunks)
 
 
@@ -646,25 +660,28 @@ def boundary_vote_matrix(sample_paths, boundary_bin, k):
     """W[i, j]: strand units on path i at bin boundary_bin - 1 and on path j at bin boundary_bin
     (each sample contributes its two strands; unordered painted pairs aligned by maximum shared strands)."""
     votes = np.zeros((k, k), dtype=np.float64)
-    for s in range(sample_paths.shape[0]):
-        pre = int(sample_paths[s, boundary_bin - 1])
-        post = int(sample_paths[s, boundary_bin])
-        pre_a, pre_b = pre // k, pre % k
-        post_a, post_b = post // k, post % k
-        direct = int(pre_a == post_a) + int(pre_b == post_b)
-        crossed = int(pre_a == post_b) + int(pre_b == post_a)
-        if direct > crossed or pre_a == pre_b or post_a == post_b:
-            votes[pre_a, post_a] += 1.0
-            votes[pre_b, post_b] += 1.0
-        elif crossed > direct:
-            votes[pre_a, post_b] += 1.0
-            votes[pre_b, post_a] += 1.0
-        else:
-            # Ambiguous 2-strand switch ({w, x} -> {y, z}, all distinct): split symmetrically for label invariance.
-            votes[pre_a, post_a] += 0.5
-            votes[pre_b, post_b] += 0.5
-            votes[pre_a, post_b] += 0.5
-            votes[pre_b, post_a] += 0.5
+    if boundary_bin <= 0 or boundary_bin >= sample_paths.shape[1] or sample_paths.shape[0] == 0:
+        return votes
+    pre = sample_paths[:, boundary_bin - 1]
+    post = sample_paths[:, boundary_bin]
+    pre_a, pre_b = pre // k, pre % k
+    post_a, post_b = post // k, post % k
+    direct = (pre_a == post_a).astype(np.int8) + (pre_b == post_b).astype(np.int8)
+    crossed = (pre_a == post_b).astype(np.int8) + (pre_b == post_a).astype(np.int8)
+    m_dir = (direct > crossed) | (pre_a == pre_b) | (post_a == post_b)
+    m_cro = (~m_dir) & (crossed > direct)
+    m_amb = (~m_dir) & (~m_cro)
+    if np.any(m_dir):
+        np.add.at(votes, (pre_a[m_dir], post_a[m_dir]), 1.0)
+        np.add.at(votes, (pre_b[m_dir], post_b[m_dir]), 1.0)
+    if np.any(m_cro):
+        np.add.at(votes, (pre_a[m_cro], post_b[m_cro]), 1.0)
+        np.add.at(votes, (pre_b[m_cro], post_a[m_cro]), 1.0)
+    if np.any(m_amb):
+        np.add.at(votes, (pre_a[m_amb], post_a[m_amb]), 0.5)
+        np.add.at(votes, (pre_b[m_amb], post_b[m_amb]), 0.5)
+        np.add.at(votes, (pre_a[m_amb], post_b[m_amb]), 0.5)
+        np.add.at(votes, (pre_b[m_amb], post_a[m_amb]), 0.5)
     return votes
 
 
@@ -680,6 +697,7 @@ __all__ = [
     "boundary_proposals",
     "conditional_fields",
     "fixed_paint_delta",
+    "pack_static_totals",
     "static_replacement_gains",
     "cycle_permutations",
     "greedy_permutations",

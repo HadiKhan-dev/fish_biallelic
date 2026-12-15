@@ -30,21 +30,19 @@ class ReleasedSites:
     """
 
     schema: int = schema_field(1)
-    contig: str = record_field("obs", dtype="str")
-    positions: NDArray[np.int64] = record_field("obs", axes=("M",), units="bp", dtype="int64")
-    kept: NDArray[np.bool_] = record_field("call", axes=("M",), dtype="bool")
-    removed_bits: NDArray[np.uint8] = record_field("call", axes=("M",), dtype="uint8")
-    ref: NDArray[np.str_] = record_field("obs", axes=("M",), dtype="<U1")
-    alt: NDArray[np.str_] = record_field("obs", axes=("M",), dtype="<U1")
-    common: NDArray[np.int8] = record_field("call", axes=("M",), dtype="int8")
-    common_counts: Mapping[str, int] = record_field(
-        "report", units="count", dtype="Mapping[str, int]", default_factory=dict
-    )
-    contig_length: int | None = record_field("obs", units="bp", dtype="int64 | None", default=None)
-    site_filter: str = record_field("call", dtype="str", default="unknown")
-    applied_rules: tuple[str, ...] = record_field("call", dtype="str", default=())
-    dropped: Mapping[str, int] = record_field("obs", units="count", dtype="Mapping[str, int]", default_factory=dict)
-    synthetic: bool = record_field("obs", dtype="bool", default=False)
+    contig: str = record_field("obs")
+    positions: NDArray[np.int64] = record_field("obs", units="bp")
+    kept: NDArray[np.bool_] = record_field("call")
+    removed_bits: NDArray[np.uint8] = record_field("call")
+    ref: NDArray[np.str_] = record_field("obs")
+    alt: NDArray[np.str_] = record_field("obs")
+    common: NDArray[np.int8] = record_field("call")
+    common_counts: Mapping[str, int] = record_field("report", units="count", default_factory=dict)
+    contig_length: int | None = record_field("obs", units="bp", default=None)
+    site_filter: str = record_field("call", default="unknown")
+    applied_rules: tuple[str, ...] = record_field("call", default=())
+    dropped: Mapping[str, int] = record_field("obs", units="count", default_factory=dict)
+    synthetic: bool = record_field("obs", default=False)
 
     def __post_init__(self) -> None:
         for name in ("positions", "kept", "removed_bits", "ref", "alt", "common"):

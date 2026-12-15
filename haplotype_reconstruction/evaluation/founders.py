@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numba.typed import List
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
@@ -63,80 +63,20 @@ _SUMMED = (
 )
 
 
-@kernel(
-    overloads=((types.int64[::1], types.int64[::1], types.int64[::1], types.int64, types.int64),),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
-def _ancestry_mask(events, counts, offsets, founder_count, sites):
-    result = np.empty((founder_count, sites), dtype=np.bool_)
-    tiles = (sites + _SITE_TILE - 1) // _SITE_TILE
-    for task in prange(founder_count * tiles):
-        founder, tile = task // tiles, task % tiles
-        left, right = tile * _SITE_TILE, min(sites, (tile + 1) * _SITE_TILE)
-        first, last = offsets[founder], offsets[founder + 1]
-        cursor = first + np.searchsorted(events[first:last], left, side="right")
-        active = counts[cursor - 1] if cursor > first else 0
-        for site in range(left, right):
-            while cursor < last and events[cursor] <= site:
-                active = counts[cursor]
-                cursor += 1
-            result[founder, site] = active > 0
-    return result
-
-
 def represented_ancestry(painting, positions, founder_count: int) -> np.ndarray:
     """bool [F, L]: founder f is present in a sampled homologue at marker l.
 
     Painting bounds are half-open marker-index intervals, including the terminal
     marker through end=len(positions). Presence is independent of identifiability.
     """
-    positions = np.asarray(positions)
-    starts = np.asarray(painting.start, dtype=np.int64)
-    ends = np.asarray(painting.end, dtype=np.int64)
-    endpoints: list[list[int]] = [[] for _ in range(founder_count)]
-    changes: list[list[int]] = [[] for _ in range(founder_count)]
-    for left, right, first_hap, second_hap in zip(
-        starts.tolist(),
-        ends.tolist(),
-        np.asarray(painting.hap1).tolist(),
-        np.asarray(painting.hap2).tolist(),
-        strict=True,
-    ):
-        for founder in {first_hap, second_hap}:
-            if 0 <= founder < founder_count:
-                endpoints[founder].extend((left, right))
-                changes[founder].extend((1, -1))
-    offsets = np.zeros(founder_count + 1, dtype=np.int64)
-    event_parts, count_parts = [], []
-    for founder in range(founder_count):
-        event = np.asarray(endpoints[founder], dtype=np.int64)
-        change = np.asarray(changes[founder], dtype=np.int64)
-        order = np.argsort(event, kind="stable")
-        event_parts.append(event[order])
-        count_parts.append(np.cumsum(change[order]))
-        offsets[founder + 1] = offsets[founder] + len(event)
-    events = np.concatenate(event_parts) if event_parts else np.empty(0, dtype=np.int64)
-    counts = np.concatenate(count_parts) if count_parts else np.empty(0, dtype=np.int64)
-    return _ancestry_mask(events, counts, offsets, founder_count, len(positions))
+    from .identity import copy_counts
+
+    return copy_counts(painting, positions, founder_count) > 0
 
 
 @kernel(
-    overloads=tuple(
-        (
-            types.ListType(types.Array(types.int8, 2, "C", readonly=panel_readonly)),
-            types.ListType(types.int64[::1]),
-            types.Array(types.int8, 2, "C", readonly=truth_readonly),
-            types.boolean[:, ::1],
-            types.int64[:, ::1],
-        )
-        for panel_readonly in (False, True)
-        for truth_readonly in (False, True)
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(i8[2])|list(i8[2]:ro), list(i64[1]), i8[2]:?, b[2], i64[2]",
+    parallel=True, cache=True, nogil=True,
 )
 def _count_tiles(panels, indices, truth, represented, tasks):
     # Columns: called errors, represented called, represented errors,
@@ -170,9 +110,7 @@ def _count_tiles(panels, indices, truth, represented, tasks):
     return parts, missing
 
 
-@kernel(
-    overloads=((types.int64[:, :, ::1], types.int64[::1], types.int64[::1]),), parallel=True, cache=True, nogil=True
-)
+@kernel(overloads="i64[3], i64[1], i64[1]", parallel=True, cache=True, nogil=True)
 def _reduce_tiles(parts, missing_parts, row_offsets):
     counts = np.zeros((len(row_offsets) - 1, parts.shape[1], 4), dtype=np.int64)
     missing = np.zeros(len(row_offsets) - 1, dtype=np.int64)
@@ -185,7 +123,7 @@ def _reduce_tiles(parts, missing_parts, row_offsets):
     return counts, missing
 
 
-@kernel(overloads=((types.ListType(types.int64[::1]), types.boolean[:, ::1]),), parallel=True, cache=True, nogil=True)
+@kernel(overloads="list(i64[1]), b[2]", parallel=True, cache=True, nogil=True)
 def _represented_counts(indices, represented):
     counts = np.zeros((len(indices), len(represented)), dtype=np.int64)
     for task in prange(len(indices) * len(represented)):
@@ -198,32 +136,19 @@ def _represented_counts(indices, represented):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            types.ListType(types.Array(types.int8, 2, "C", readonly=panel_readonly)),
-            types.ListType(types.int64[::1]),
-            types.Array(types.int8, 2, "C", readonly=truth_readonly),
-            types.int64[:, ::1],
-            types.float64,
-        )
-        for panel_readonly in (False, True)
-        for truth_readonly in (False, True)
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(i8[2])|list(i8[2]:ro), list(i64[1]), i8[2]:?, i64[2], f64",
+    parallel=True, cache=True, nogil=True,
 )
-def _segment_rows(panels, indices, truth, tasks, switch_cost):
+def _segment_rows_t(panels, indices, truth_t, tasks, switch_cost):
     """Per row, the Viterbi truth-founder path minimising mismatches + cost x switches.
 
-    Returns mismatches and label switches along that path using O(F) forward-only DP
-    (carrying mismatch and switch counts directly on each founder state instead of
-    an O(sites * F) backpointer table). Ties keep the current label, then the lowest
-    founder index. An infinite cost reproduces the whole-component nearest-founder
-    error count.
+    Uses transposed truth ``truth_t`` [L, F] for contiguous inner-loop founder access and
+    updates ``cost``/``err``/``sw`` in-place in O(F) scratch memory. Ties keep the current
+    label, then the lowest founder index. An infinite cost reproduces the whole-component
+    nearest-founder error count.
     """
     result = np.zeros((len(tasks), 2), dtype=np.int64)
-    founders = truth.shape[0]
+    founders = truth_t.shape[1]
     for task in prange(len(tasks)):
         component, row = tasks[task]
         calls, index = panels[component], indices[component]
@@ -231,36 +156,37 @@ def _segment_rows(panels, indices, truth, tasks, switch_cost):
         if sites == 0 or founders == 0:
             continue
         cost = np.zeros(founders, dtype=np.float64)
-        following = np.empty(founders, dtype=np.float64)
         err = np.zeros(founders, dtype=np.int64)
-        next_err = np.empty(founders, dtype=np.int64)
         sw = np.zeros(founders, dtype=np.int64)
-        next_sw = np.empty(founders, dtype=np.int64)
         for site in range(sites):
             best = 0
+            best_cost = cost[0]
             for founder in range(1, founders):
-                if cost[founder] < cost[best]:
+                c = cost[founder]
+                if c < best_cost:
+                    best_cost = c
                     best = founder
             call = calls[row, site]
             idx_site = index[site]
-            best_cost = cost[best]
             best_err = err[best]
             best_sw = sw[best]
             move = best_cost + switch_cost
-            for founder in range(founders):
-                mismatch = 1 if (call >= 0 and call != truth[founder, idx_site]) else 0
-                if move < cost[founder]:
-                    following[founder] = move + mismatch
-                    next_err[founder] = best_err + mismatch
-                    next_sw[founder] = best_sw + (1 if (site > 0 and best != founder) else 0)
-                else:
-                    following[founder] = cost[founder] + mismatch
-                    next_err[founder] = err[founder] + mismatch
-                    next_sw[founder] = sw[founder]
-            for founder in range(founders):
-                cost[founder] = following[founder]
-                err[founder] = next_err[founder]
-                sw[founder] = next_sw[founder]
+            if call >= 0:
+                for founder in range(founders):
+                    mismatch = 1 if call != truth_t[idx_site, founder] else 0
+                    if move < cost[founder]:
+                        cost[founder] = move + mismatch
+                        err[founder] = best_err + mismatch
+                        sw[founder] = best_sw + (1 if (site > 0 and best != founder) else 0)
+                    else:
+                        cost[founder] += mismatch
+                        err[founder] += mismatch
+            else:
+                for founder in range(founders):
+                    if move < cost[founder]:
+                        cost[founder] = move
+                        err[founder] = best_err
+                        sw[founder] = best_sw + (1 if (site > 0 and best != founder) else 0)
         founder = 0
         for other in range(1, founders):
             if cost[other] < cost[founder]:
@@ -270,7 +196,12 @@ def _segment_rows(panels, indices, truth, tasks, switch_cost):
     return result
 
 
-def _segment_panels(panels, indices, truth, switch_cost=SEGMENT_SWITCH_COST):
+def _segment_rows(panels, indices, truth, tasks, switch_cost):
+    """Per row, the Viterbi truth-founder path minimising mismatches + cost x switches (truth [F, L])."""
+    return _segment_rows_t(panels, indices, np.ascontiguousarray(truth.T, dtype=np.int8), tasks, switch_cost)
+
+
+def _segment_panels(panels, indices, truth, switch_cost=SEGMENT_SWITCH_COST, *, truth_t=None):
     """Segment-wise (mismatches, label switches) summed per component."""
     if not panels:
         return np.zeros((0, 2), dtype=np.int64)
@@ -280,10 +211,11 @@ def _segment_panels(panels, indices, truth, switch_cost=SEGMENT_SWITCH_COST):
         packed_indices.append(np.ascontiguousarray(index, dtype=np.int64))
         tasks.extend((component, row) for row in range(len(calls)))
         owners.extend([component] * len(calls))
-    rows = _segment_rows(
+    transposed = np.ascontiguousarray(truth.T, dtype=np.int8) if truth_t is None else truth_t
+    rows = _segment_rows_t(
         packed_panels,
         packed_indices,
-        np.ascontiguousarray(truth, dtype=np.int8),
+        transposed,
         np.asarray(tasks, dtype=np.int64).reshape(-1, 2),
         float(switch_cost),
     )
@@ -391,6 +323,7 @@ def evaluate_founders(
     *,
     contig: str,
     stage: str,
+    truth_t: NDArray[np.int8] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Compare one stage's founder panels of a chromosome with the true founder haplotypes.
 
@@ -411,13 +344,15 @@ def evaluate_founders(
         raise InputError("require -1/0/1 calls and complete 0/1 founder truth")
     if represented.shape != truth.shape:
         raise InputError("ancestry representation mask has the wrong axes")
-    for sites, calls in panels:
+    for panel_index, (sites, calls) in enumerate(panels):
         sites = np.asarray(sites, dtype=np.int64)
         calls = np.asarray(calls, dtype=np.int8)
         if calls.ndim != 2 or calls.shape[1] != len(sites) or (calls.size and (calls.min() < -1 or calls.max() > 1)):
             raise InputError(f"{contig}/{stage}: founder call and position axes are inconsistent")
         if len(sites) == 0:
             continue
+        if len(sites) > 1 and not bool(np.all(sites[1:] > sites[:-1])):
+            raise InputError(f"{contig}/{stage}: founder panel sites must be strictly increasing")
         index = np.searchsorted(positions, sites)
         if np.any(index >= len(positions)) or not np.array_equal(positions[index], sites):
             raise InputError(f"{contig}: founder truth and reconstruction positions differ")
@@ -426,23 +361,23 @@ def evaluate_founders(
         covered[index] = True
         calls_list.append(calls)
         indices.append(index)
-        spans.append((int(sites[0]), int(sites[-1]), len(sites)))
+        spans.append((panel_index, int(sites[0]), int(sites[-1]), len(sites)))
     counts, missing, rep_counts = _count_panels(calls_list, indices, truth, represented)
-    segments = _segment_panels(calls_list, indices, truth)
-    for component, (first, last, component_sites) in enumerate(spans):
+    segments = _segment_panels(calls_list, indices, truth, truth_t=truth_t)
+    for seq_idx, (component, first, last, component_sites) in enumerate(spans):
         metrics, component_matches = _compare_counts(
-            counts[component],
-            missing[component],
-            rep_counts[component],
+            counts[seq_idx],
+            missing[seq_idx],
+            rep_counts[seq_idx],
             component_sites,
-            order=_content_order(calls_list[component]),
+            order=_content_order(calls_list[seq_idx]),
         )
         # Split nearest-founder errors into wrong alleles under segment-wise
         # labels and the remainder charged for chimeric row segments.
-        segment_errors, segment_switches = map(int, segments[component])
+        segment_errors, segment_switches = map(int, segments[seq_idx])
         # the segment-wise cost, with one label switch per row charged at every component start after the
         # chromosome's first (module docstring).
-        switches = segment_switches + (len(calls_list[component]) if component else 0)
+        switches = segment_switches + (len(calls_list[seq_idx]) if seq_idx else 0)
         rows.append(
             dict(
                 contig=contig,

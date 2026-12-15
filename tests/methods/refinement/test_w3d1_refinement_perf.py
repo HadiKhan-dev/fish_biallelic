@@ -626,7 +626,7 @@ def test_b183_shared_sweep0_stage1_chunked_parity():
 
 
 def test_b184_option_scores_shared_dosage_table_parity():
-    """option_scores matches per-option _block_sample_scores reference across deletion and full blocks."""
+    """option_scores matches per-option direct DP reference across deletion and full blocks."""
     from numba.typed import List as TypedList
 
     syn = B.make_component(1840, founders=4, blocks=6, sites=7, samples=16, missing=0.1, uncalled=0.1, extra_rows=1)
@@ -636,6 +636,45 @@ def test_b184_option_scores_shared_dosage_table_parity():
     target = 3
     # Even blocks have 4 rows (= target+1 -> deletion options); odd blocks have 5 rows (non-deletion full option).
     mixed_leaves = TypedList([np.ascontiguousarray(ws.leaves[b][:4] if b % 2 == 0 else ws.leaves[b]) for b in range(ws.blocks)])
+
+    def _ref_block_option(leaf, win, lo, hi, omit):
+        rows = np.array([r for r in range(len(leaf)) if r != omit], dtype=np.int64)
+        sub = np.ascontiguousarray(leaf[rows], dtype=np.int16)
+        k_sub = len(sub)
+        first_s, second_s = unordered_pairs(k_sub)
+        q_sub = len(first_s)
+        out = np.zeros(ws.samples, dtype=np.float64)
+        e = np.empty(7, dtype=np.float64)
+        for s in range(ws.samples):
+            row = np.zeros(q_sub, dtype=np.float64)
+            started = False
+            for j in range(lo, hi):
+                f_site, col_i, row_i = window.locate(win, s, j)
+                if not window.site_logs(win, s, f_site, col_i, row_i, e):
+                    continue
+                if started:
+                    c = float(window.site_cost(win, s, f_site, col_i, row_i))
+                    if np.isfinite(c):
+                        f_max = np.full(k_sub, -np.inf)
+                        g_max = float(row.max())
+                        for z in range(q_sub):
+                            a, b_f = int(first_s[z]), int(second_s[z])
+                            v = row[z]
+                            if v > f_max[a]:
+                                f_max[a] = v
+                            if v > f_max[b_f]:
+                                f_max[b_f] = v
+                        nxt = np.empty(q_sub, dtype=np.float64)
+                        for z in range(q_sub):
+                            a, b_f = int(first_s[z]), int(second_s[z])
+                            nxt[z] = max(row[z], max(f_max[a], f_max[b_f]) - c, g_max - 2.0 * c)
+                        row = nxt
+                for z in range(q_sub):
+                    code = int(objective.pair_code7(sub[first_s[z], j - lo], sub[second_s[z], j - lo]))
+                    row[z] += float(e[code])
+                started = True
+            out[s] = float(row.max()) if started else 0.0
+        return out
 
     res_win = eng.window(eng.forward, target, budget)
     stream_win = _make_streaming_win(ws, target, cap_sites=15, reverse=False)
@@ -653,11 +692,11 @@ def test_b184_option_scores_shared_dosage_table_parity():
             if r_b == target + 1:
                 assert int(opt_off[b + 1]) - o0 == r_b
                 for rem in range(r_b):
-                    ref = count._block_sample_scores(leaf, win, lo, hi, rem)
+                    ref = _ref_block_option(leaf, win, lo, hi, rem)
                     assert_allclose(sigma[o0 + rem], ref, rtol=1e-9, atol=1e-10)
             else:
                 assert int(opt_off[b + 1]) - o0 == 1
-                ref = count._block_sample_scores(leaf, win, lo, hi, -1)
+                ref = _ref_block_option(leaf, win, lo, hi, -1)
                 assert_allclose(sigma[o0], ref, rtol=1e-9, atol=1e-10)
     assert_allclose(sigmas[0], sigmas[1], rtol=1e-9, atol=1e-10)
 

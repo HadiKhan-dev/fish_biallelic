@@ -7,7 +7,7 @@ Owns:
   unobserved/uniform-GL sites).
 - ``partition_blocks``: deterministic two-tier desert-guarded, gap-aware, tail-balanced Morgan
   and information partitioning of contig sites into complete non-overlapping ``[start, stop)``
-  spans covering ``[0, L)``.
+  spans covering ``[0, L)``, by O(N) chromosome-mirror-symmetric two-ended local peeling.
 - ``hmm_bin_layout``, ``chunk_layout``, ``edge_penalties``: decoupled Option 4B Morgan HMM bins
   (``Delta M <= max_bin_morgans``) with exact per-edge copying-process switch penalties and
   execution-only ``<= 8``-site ``uint8`` chunks.
@@ -50,7 +50,7 @@ def partition_blocks(
 ) -> np.ndarray:
     """int64[B, 2]: complete non-overlapping ``[start, stop)`` discovery-block spans covering ``[0, L)``.
 
-    Chromosome-mirror-symmetric two-tier desert-guarded, gap-aware Morgan and information
+    O(N) chromosome-mirror-symmetric two-tier desert-guarded, gap-aware Morgan and information
     partitioner that strictly enforces ``max_total_span = max_total_site_factor * max_sites``:
     1. Splits first at non-discovery deserts ``> max_total_span`` (forbidding any merge across them),
        then pre-splits at hard deserts (``> hard_desert_morgans``) with round-based symmetric
@@ -59,14 +59,18 @@ def partition_blocks(
     2. Splits symmetrically at soft deserts (``> soft_desert_morgans``) in descending gap order
        whenever every resulting sub-segment satisfies ``count >= min_sites`` and
        ``info >= soft_desert_info_fraction * min_information_nats``.
-    3. Inside each remaining segment, computes a mirror-invariant target block count ``B`` honoring
-       ``min_sites``, ``max_sites``, ``min_information_nats``, ``target_morgans``, and
-       ``max_total_span``, places ``B - 1`` cuts symmetrically from both ends (bumping even ties to
-       odd symmetric splits), and recursively bisects symmetrically if any block still exceeds
-       ``max_sites`` or ``max_total_span``.
-    4. Maps discovery boundaries back to ``[0, L)`` via symmetric genetic-midpoint run splitting
-       (falling back to exact integer physical midpoint on flat 0-cM intervals, and breaking odd
-       midpoint runs mirror-antisymmetrically toward the smaller adjacent block).
+    3. Inside each remaining segment, peels blocks symmetrically from both ends in O(log N) per cut
+       using precomputed forward/reverse cumulative information and Morgan arrays with ``searchsorted``:
+       each end closes independently by its local stopping rule (``min_sites``, ``min_information_nats``,
+       ``target_morgans``, ``max_sites``, ``max_total_span``) — never gated by the remaining segment's
+       total site span and never starving hotspots via a global coldspot/hotspot block budget.
+       Pure coldspot cores (where no Morgan closure can fire) split into balanced cap-respecting blocks;
+       when the two peels meet or leave an underpowered middle crumb, the core is balanced symmetrically
+       into 1, 2, or 3 blocks (bumping even palindrome ties to odd symmetric splits), and any remaining
+       cap-exceeding block is recursively bisected symmetrically.
+    4. Maps discovery boundaries back to ``[0, L)`` in O(B log N) via symmetric genetic-midpoint
+       run splitting (falling back to exact integer physical midpoint on flat 0-cM intervals, and
+       breaking odd midpoint runs mirror-antisymmetrically toward the smaller adjacent block).
     """
     cfg = BlockPartitionParameters() if params is None else params
     pos = np.asarray(positions, dtype=np.int64)
@@ -90,8 +94,19 @@ def partition_blocks(
         m_all = np.asarray(genetic_map, dtype=np.float64)
     info_all = np.asarray(site_info, dtype=np.float64)
 
-    m = np.ascontiguousarray(m_all[disc_idx], dtype=np.float64)
+    m = np.ascontiguousarray(m_all[disc_idx] - m_all[disc_idx[0]], dtype=np.float64)
+    m_rev = np.ascontiguousarray(m[-1] - m[::-1], dtype=np.float64)
+    idx_fwd = np.ascontiguousarray(disc_idx - disc_idx[0], dtype=np.int64)
+    idx_rev = np.ascontiguousarray(disc_idx[-1] - disc_idx[::-1], dtype=np.int64)
+
     info = np.where(info_all[disc_idx] < _INFO_ZERO_SNAP, 0.0, info_all[disc_idx]).astype(np.float64, copy=False)
+    pref_info = np.empty(n_disc + 1, dtype=np.float64)
+    pref_info[0] = 0.0
+    np.cumsum(info, out=pref_info[1:])
+
+    pref_info_rev = np.empty(n_disc + 1, dtype=np.float64)
+    pref_info_rev[0] = 0.0
+    np.cumsum(info[::-1], out=pref_info_rev[1:])
 
     l_target = float(cfg.target_morgans)
     i_min = float(cfg.min_information_nats)
@@ -102,11 +117,20 @@ def partition_blocks(
 
     span_scale = max(1.0, float(m[-1] - m[0]))
     eps_m = _COORD_ULP_SNAP * span_scale
-    info_scale = max(1.0, float(math.fsum(info.tolist())))
+    info_scale = max(1.0, 0.5 * (float(pref_info[n_disc]) + float(pref_info_rev[n_disc])))
     eps_i = _BOUNDARY_ULP_SNAP * info_scale
 
     def _seg_info(lo: int, hi: int) -> float:
-        return float(math.fsum(info[lo:hi].tolist()))
+        # Exact mirror-symmetric O(1) info query (a + b == b + a in IEEE-754).
+        return 0.5 * (
+            float(pref_info[hi] - pref_info[lo]) + float(pref_info_rev[n_disc - lo] - pref_info_rev[n_disc - hi])
+        )
+
+    def _seg_span(lo: int, hi: int) -> float:
+        # Exact mirror-symmetric O(1) Morgan span query.
+        if hi - lo <= 1:
+            return 0.0
+        return 0.5 * (float(m[hi - 1] - m[lo]) + float(m_rev[n_disc - 1 - lo] - m_rev[n_disc - hi]))
 
     # Step 0: Never allow any merge or block to span across a single non-discovery desert > max_total_span.
     nd_cuts = [int(c) for c in (np.flatnonzero(np.diff(disc_idx) > max_total_span) + 1)]
@@ -216,12 +240,11 @@ def partition_blocks(
                 chosen = tier
             else:
                 r = len(tier)
-                for p in range(r // 2):
-                    pair = [tier[p], tier[r - 1 - p]]
-                    if _valid_cuts(pair):
-                        chosen = pair
-                        break
-                if chosen is None and (r % 2 == 1) and _valid_cuts([tier[r // 2]]):
+                # Every c in tier already passes [lo, c] and [c, hi]; any inner pair [tier[p], tier[r-1-p]]
+                # for p >= 1 is strictly nested in [tier[0], tier[-1]], so only the outermost pair can pass.
+                if r >= 2 and _valid_cuts([tier[0], tier[-1]]):
+                    chosen = [tier[0], tier[-1]]
+                elif (r % 2 == 1) and _valid_cuts([tier[r // 2]]):
                     chosen = [tier[r // 2]]
             if chosen is not None:
                 out: list[tuple[int, int]] = []
@@ -238,145 +261,124 @@ def partition_blocks(
     for s_lo, s_hi in hard_segs:
         soft_segs.extend(_split_soft_deserts(s_lo, s_hi))
 
-    # Step 3: Within-segment mirror-symmetric partitioning + strict m_max / max_total_span cap enforcement.
-    def _greedy_count(lo: int, hi: int, *, reverse: bool) -> int:
+    # Step 3: O(N) mirror-symmetric local Morgan peeling + balanced coldspot/core splitting.
+    def _local_peel_one(
+        m_arr: np.ndarray,
+        pref_arr: np.ndarray,
+        idx_arr: np.ndarray,
+        lo: int,
+        hi: int,
+    ) -> tuple[int, bool]:
+        """O(log N) exact local peel from ``lo`` inside ``[lo, hi)``. Returns ``(k, closed_by_morgan)``."""
         n_loc = hi - lo
         if n_loc <= 1:
-            return 1
-        if reverse:
-            m_loc = m[hi - 1] - m[lo:hi][::-1]
-            info_loc = info[lo:hi][::-1]
-            idx_loc = disc_idx[hi - 1] - disc_idx[lo:hi][::-1]
-        else:
-            m_loc = m[lo:hi] - m[lo]
-            info_loc = info[lo:hi]
-            idx_loc = disc_idx[lo:hi] - disc_idx[lo]
-        blocks_loc: list[list[int]] = []
-        a = 0
-        while a < n_loc:
-            if n_loc - a <= 1:
-                blocks_loc.append([a, n_loc])
-                break
-            j = a
-            cum_info = float(info_loc[a])
-            while j + 1 < n_loc and (j - a + 1) < m_min:
-                if int(idx_loc[j + 1] - idx_loc[a]) > max_total_span:
-                    break
-                j += 1
-                cum_info += float(info_loc[j])
-            while j + 1 < n_loc:
-                count = (j - a) + 1
-                if count >= m_max:
-                    break
-                if int(idx_loc[j + 1] - idx_loc[a]) > max_total_span:
-                    break
-                next_span = float(m_loc[j + 1] - m_loc[a])
-                cur_span = float(m_loc[j] - m_loc[a])
-                if cum_info >= i_min - eps_i and (next_span > l_target + eps_m or cur_span >= l_target - eps_m):
-                    break
-                j += 1
-                cum_info += float(info_loc[j])
-            blocks_loc.append([a, j + 1])
-            a = j + 1
-        if len(blocks_loc) >= 2:
-            prev_a, _ = blocks_loc[-2]
-            last_a, last_b = blocks_loc[-1]
-            last_count = last_b - last_a
-            last_info = float(math.fsum(info_loc[last_a:last_b].tolist()))
-            last_span = float(m_loc[last_b - 1] - m_loc[last_a])
-            underpowered = (
-                last_info < i_min - eps_i
-                or last_count < m_min
-                or (l_target > 0.0 and last_span < 0.5 * l_target - eps_m)
-            )
-            if underpowered:
-                comb_count = last_b - prev_a
-                comb_all_span = int(idx_loc[last_b - 1] - idx_loc[prev_a])
-                comb_span = float(m_loc[last_b - 1] - m_loc[prev_a])
-                comb_info = float(math.fsum(info_loc[prev_a:last_b].tolist()))
-                if (
-                    comb_count <= m_max
-                    and comb_all_span <= max_total_span
-                    and (
-                        last_count < m_min
-                        or comb_span <= tail_factor * l_target + eps_m
-                        or comb_info <= tail_factor * i_min + eps_i
-                    )
-                ):
-                    blocks_loc[-2] = [prev_a, last_b]
-                    blocks_loc.pop()
-        return len(blocks_loc)
+            return n_loc, False
+        idx_win = idx_arr[lo:hi]
+        max_k_all = int(idx_win.searchsorted(idx_arr[lo] + max_total_span, side="right"))
+        max_k = max(1, min(m_max, n_loc, max_k_all))
+        min_k = min(m_min, max_k)
+        if min_k >= max_k:
+            return max_k, False
 
-    def _peel_length(m_loc: np.ndarray, info_loc: np.ndarray, idx_loc: np.ndarray, rem: int) -> int:
-        n_loc = len(m_loc)
+        if i_min <= eps_i:
+            k_info = 1
+        else:
+            p_win = pref_arr[lo + 1 : lo + max_k + 1]
+            idx_i = int(p_win.searchsorted(float(pref_arr[lo]) + i_min - eps_i, side="left"))
+            k_info = idx_i + 1 if idx_i < max_k else max_k + 1
+
+        if k_info < max_k:
+            m_win = m_arr[lo : lo + max_k]
+            m0 = float(m_arr[lo])
+            k_next = int(m_win.searchsorted(m0 + l_target + eps_m, side="right"))
+            idx_cur = int(m_win.searchsorted(m0 + l_target - eps_m, side="left"))
+            k_cur = idx_cur + 1 if idx_cur < max_k else max_k + 1
+            k_m = k_next if k_next < k_cur else k_cur
+            k_stop = max(min_k, k_info, k_m)
+            if k_stop < max_k:
+                return k_stop, True
+
+        return max_k, False
+
+    def _equal_peel_one(
+        m_arr: np.ndarray,
+        pref_arr: np.ndarray,
+        idx_arr: np.ndarray,
+        lo: int,
+        hi: int,
+        rem: int,
+        *,
+        use_morgan: bool = False,
+    ) -> int:
+        """O(log N) balanced equal-share peel of ``1 / rem`` of ``[lo, hi)`` from ``lo``."""
+        n_loc = hi - lo
         min_unit = m_min if n_loc >= rem * m_min else 1
         max_k_sym = max(1, (n_loc - (rem - 2) * min_unit) // 2)
-        max_k_all = max(1, int(np.searchsorted(idx_loc, max_total_span, side="right")))
+        max_k_all = max(1, int(idx_arr[lo:hi].searchsorted(idx_arr[lo] + max_total_span, side="right")))
         max_k = max(1, min(m_max, max_k_sym, max_k_all))
         min_k = min(min_unit, max_k)
-        tot_span = float(m_loc[-1])
-        tot_info = float(math.fsum(info_loc.tolist()))
-        tot_all = int(idx_loc[-1])
+        if min_k >= max_k:
+            return max_k
 
-        if tot_span > l_target + eps_m and tot_all <= max_total_span:
-            j = min_k - 1
-            cum_info = float(math.fsum(info_loc[: j + 1].tolist()))
-            closed_by_morgan = False
-            while j + 1 < max_k:
-                next_span = float(m_loc[j + 1])
-                cur_span = float(m_loc[j])
-                if cum_info >= i_min - eps_i and (next_span > l_target + eps_m or cur_span >= l_target - eps_m):
-                    closed_by_morgan = True
-                    break
-                j += 1
-                cum_info += float(info_loc[j])
-            if closed_by_morgan:
-                return j + 1
-
-        # Equal-share peel for coldspots, non-discovery span caps, or non-Morgan-bounded segments.
         target_cnt = n_loc / float(rem)
-        if tot_all > max_total_span and n_loc <= m_max:
-            target_all = tot_all / float(rem)
-            best_k = min_k
+        tot_all = int(idx_arr[hi - 1] - idx_arr[lo])
+        tot_span = float(m_arr[hi - 1] - m_arr[lo])
+        tot_info = float(pref_arr[hi] - pref_arr[lo])
+
+        def _pick_closest_arr(arr_win: np.ndarray, target_val: float, tol: float) -> int:
+            pos_r = int(arr_win.searchsorted(target_val, side="left"))
             best_err = math.inf
-            best_cnt_err = math.inf
-            for k_cand in range(min_k, max_k + 1):
-                err = abs(float(idx_loc[k_cand - 1]) - target_all)
-                cnt_err = abs(float(k_cand) - target_cnt)
-                if err < best_err - 1e-12 or (abs(err - best_err) <= 1e-12 and cnt_err < best_cnt_err - 1e-12):
-                    best_err = err
-                    best_cnt_err = cnt_err
-                    best_k = k_cand
-            return best_k
+            if pos_r < len(arr_win):
+                best_err = abs(float(arr_win[pos_r]) - target_val)
+            if pos_r > 0:
+                err_l = abs(float(arr_win[pos_r - 1]) - target_val)
+                if err_l < best_err:
+                    best_err = err_l
+            lo_t = max(0, int(arr_win.searchsorted(target_val - best_err - tol, side="left")))
+            hi_t = min(len(arr_win) - 1, int(arr_win.searchsorted(target_val + best_err + tol, side="right")) - 1)
+            t_ideal = target_cnt - min_k
+            t_pick = int(math.floor(t_ideal + 0.5))
+            if abs((t_pick - 1) - t_ideal) <= abs(t_pick - t_ideal) + 1e-12:
+                t_pick -= 1
+            t_pick = max(lo_t, min(hi_t, t_pick))
+            return min_k + t_pick
+
+        if use_morgan and tot_span > eps_m:
+            target_m = float(m_arr[lo]) + tot_span / float(rem)
+            return _pick_closest_arr(m_arr[lo + min_k - 1 : lo + max_k], target_m, eps_m)
+
+        if tot_all > max_total_span and n_loc <= m_max:
+            target_all = float(idx_arr[lo]) + tot_all / float(rem)
+            return _pick_closest_arr(idx_arr[lo + min_k - 1 : lo + max_k], target_all, 1e-12)
 
         if tot_info > eps_i:
-            target_info = tot_info / float(rem)
-            prefix = np.cumsum(info_loc)
-            best_k = min_k
-            best_err = math.inf
-            best_cnt_err = math.inf
-            for k_cand in range(min_k, max_k + 1):
-                err = abs(float(prefix[k_cand - 1]) - target_info)
-                cnt_err = abs(float(k_cand) - target_cnt)
-                if err < best_err - eps_i or (abs(err - best_err) <= eps_i and cnt_err < best_cnt_err - 1e-12):
-                    best_err = err
-                    best_cnt_err = cnt_err
-                    best_k = k_cand
-            return best_k
+            target_info = float(pref_arr[lo]) + tot_info / float(rem)
+            return _pick_closest_arr(pref_arr[lo + min_k : lo + max_k + 1], target_info, eps_i)
 
         k_eq = int(math.floor(target_cnt + 0.5))
         return max(min_k, min(max_k, k_eq))
 
-    def _peel_pair(lo: int, hi: int, rem: int) -> tuple[int, int]:
-        m_fwd = m[lo:hi] - m[lo]
-        info_fwd = info[lo:hi]
-        idx_fwd = disc_idx[lo:hi] - disc_idx[lo]
-        m_rev = m[hi - 1] - m[lo:hi][::-1]
-        info_rev = info[lo:hi][::-1]
-        idx_rev = disc_idx[hi - 1] - disc_idx[lo:hi][::-1]
-        k_l = _peel_length(m_fwd, info_fwd, idx_fwd, rem)
-        k_r = _peel_length(m_rev, info_rev, idx_rev, rem)
+    def _equal_peel_pair(lo: int, hi: int, rem: int, *, use_morgan: bool = False) -> tuple[int, int]:
+        k_l = _equal_peel_one(m, pref_info, idx_fwd, lo, hi, rem, use_morgan=use_morgan)
+        k_r = _equal_peel_one(m_rev, pref_info_rev, idx_rev, n_disc - hi, n_disc - lo, rem, use_morgan=use_morgan)
         return lo + k_l, hi - k_r
+
+    def _cap_block_count(lo: int, hi: int) -> int:
+        """Mirror-invariant O(B log N) cap-only block count for a coldspot/cap-limited segment."""
+
+        def _one_dir(idx_arr: np.ndarray, a0: int, b0: int) -> int:
+            cnt = 0
+            a = a0
+            while a < b0:
+                max_k_all = int(idx_arr[a:b0].searchsorted(idx_arr[a] + max_total_span, side="right"))
+                step = max(1, min(m_max, b0 - a, max_k_all))
+                a += step
+                cnt += 1
+            return max(1, cnt)
+
+        bf = _one_dir(idx_fwd, lo, hi)
+        br = _one_dir(idx_rev, n_disc - hi, n_disc - lo)
+        return max(1, min(bf, br))
 
     def _symmetric_bisect(lo: int, hi: int, *, cap_priority: bool) -> list[int]:
         n_loc = hi - lo
@@ -385,90 +387,68 @@ def partition_blocks(
         if n_loc == 2:
             return [lo + 1]
 
-        # Symmetric prefix (from lo) and suffix (from hi) info arrays avoid summation-order asymmetry.
-        prefix_info = np.empty(n_loc + 1, dtype=np.float64)
-        suffix_info = np.empty(n_loc + 1, dtype=np.float64)
-        prefix_info[0] = 0.0
-        suffix_info[n_loc] = 0.0
-        acc = 0.0
-        for idx in range(n_loc):
-            acc += float(info[lo + idx])
-            prefix_info[idx + 1] = acc
-        acc = 0.0
-        for idx in range(n_loc - 1, -1, -1):
-            acc += float(info[lo + idx])
-            suffix_info[idx] = acc
+        c_arr = np.arange(lo + 1, hi, dtype=np.int64)
+        cnt_l = c_arr - lo
+        cnt_r = hi - c_arr
+        info_l = pref_info[c_arr] - pref_info[lo]
+        info_r = pref_info_rev[n_disc - c_arr] - pref_info_rev[n_disc - hi]
+        span_l = m[c_arr - 1] - m[lo]
+        span_r = m_rev[n_disc - 1 - c_arr] - m_rev[n_disc - hi]
+        all_l = disc_idx[c_arr - 1] - disc_idx[lo]
+        all_r = disc_idx[hi - 1] - disc_idx[c_arr]
 
-        cuts = list(range(lo + 1, hi))
+        mask = np.ones(len(c_arr), dtype=np.bool_)
         if not cap_priority:
-            valid_caps = [
-                c
-                for c in cuts
-                if (c - lo) <= m_max
-                and (hi - c) <= m_max
-                and (int(disc_idx[c - 1]) - int(disc_idx[lo])) <= max_total_span
-                and (int(disc_idx[hi - 1]) - int(disc_idx[c])) <= max_total_span
-            ]
-            if valid_caps:
-                cuts = valid_caps
-            valid_min = [c for c in cuts if (c - lo) >= m_min and (hi - c) >= m_min]
-            if valid_min:
-                cuts = valid_min
+            vc = (cnt_l <= m_max) & (cnt_r <= m_max) & (all_l <= max_total_span) & (all_r <= max_total_span)
+            if vc.any():
+                mask &= vc
+            vm = mask & (cnt_l >= m_min) & (cnt_r >= m_min)
+            if vm.any():
+                mask = vm
         else:
             all_over = (int(disc_idx[hi - 1]) - int(disc_idx[lo])) > max_total_span
             cnt_over = n_loc > m_max
             if all_over:
-                min_max_all = min(
-                    max(int(disc_idx[c - 1]) - int(disc_idx[lo]), int(disc_idx[hi - 1]) - int(disc_idx[c]))
-                    for c in cuts
-                )
-                cuts = [
-                    c
-                    for c in cuts
-                    if max(int(disc_idx[c - 1]) - int(disc_idx[lo]), int(disc_idx[hi - 1]) - int(disc_idx[c]))
-                    == min_max_all
-                ]
-            if cnt_over and len(cuts) > 1:
-                min_max_cnt = min(max(c - lo, hi - c) for c in cuts)
-                cuts = [c for c in cuts if max(c - lo, hi - c) == min_max_cnt]
+                max_all = np.maximum(all_l, all_r)
+                mask &= max_all == max_all[mask].min()
+            if cnt_over and int(mask.sum()) > 1:
+                max_cnt = np.maximum(cnt_l, cnt_r)
+                mask &= max_cnt == max_cnt[mask].min()
 
-        # Criterion 1: minimize shortfall below i_min on the weaker half.
-        if len(cuts) > 1:
-            deficits = [max(0.0, i_min - min(float(prefix_info[c - lo]), float(suffix_info[c - lo]))) for c in cuts]
-            best_def = min(deficits)
-            cuts = [c for c, d in zip(cuts, deficits, strict=True) if d <= best_def + eps_i]
+        if int(mask.sum()) > 1:
+            deficits = np.maximum(0.0, i_min - np.minimum(info_l, info_r))
+            best_def = float(deficits[mask].min())
+            mask &= deficits <= best_def + eps_i
 
-        # Criterion 2: minimize max(span_l, span_r).
-        if len(cuts) > 1:
-            max_spans = [max(float(m[c - 1] - m[lo]), float(m[hi - 1] - m[c])) for c in cuts]
-            best_ms = min(max_spans)
-            cuts = [c for c, ms in zip(cuts, max_spans, strict=True) if ms <= best_ms + eps_m]
+        if int(mask.sum()) > 1:
+            max_spans = np.maximum(span_l, span_r)
+            best_ms = float(max_spans[mask].min())
+            mask &= max_spans <= best_ms + eps_m
 
-        # Criterion 3: minimize |span_l - span_r|.
-        if len(cuts) > 1:
-            diff_spans = [abs(float(m[c - 1] - m[lo]) - float(m[hi - 1] - m[c])) for c in cuts]
-            best_ds = min(diff_spans)
-            cuts = [c for c, ds in zip(cuts, diff_spans, strict=True) if ds <= best_ds + eps_m]
+        if int(mask.sum()) > 1:
+            diff_spans = np.abs(span_l - span_r)
+            best_ds = float(diff_spans[mask].min())
+            mask &= diff_spans <= best_ds + eps_m
 
-        # Criterion 4: minimize |info_l - info_r|.
-        if len(cuts) > 1:
-            diff_infos = [abs(float(prefix_info[c - lo]) - float(suffix_info[c - lo])) for c in cuts]
-            best_di = min(diff_infos)
-            cuts = [c for c, di in zip(cuts, diff_infos, strict=True) if di <= best_di + eps_i]
+        if int(mask.sum()) > 1:
+            diff_infos = np.abs(info_l - info_r)
+            best_di = float(diff_infos[mask].min())
+            mask &= diff_infos <= best_di + eps_i
 
-        # Criterion 5: minimize |cnt_l - cnt_r| (exact integer).
-        if len(cuts) > 1:
-            diff_cnts = [abs((c - lo) - (hi - c)) for c in cuts]
-            best_dc = min(diff_cnts)
-            cuts = [c for c, dc in zip(cuts, diff_cnts, strict=True) if dc == best_dc]
+        if int(mask.sum()) > 1:
+            diff_cnts = np.abs(cnt_l - cnt_r)
+            best_dc = int(diff_cnts[mask].min())
+            mask &= diff_cnts == best_dc
 
-        if len(cuts) == 1:
-            return cuts
+        chosen_cuts = c_arr[mask]
+        if len(chosen_cuts) == 1:
+            return [int(chosen_cuts[0])]
         # Exact mirror-symmetric tie on an even split: bump symmetrically to 3 balanced pieces.
-        c_l, c_r = _peel_pair(lo, hi, 3)
+        use_m = _seg_span(lo, hi) > l_target + eps_m
+        c_l, c_r = _equal_peel_pair(lo, hi, 3, use_morgan=use_m)
         if lo < c_l < c_r < hi:
             return [c_l, c_r]
-        return [min(cuts), max(cuts)]
+        return [int(chosen_cuts[0]), int(chosen_cuts[-1])]
 
     def _enforce_caps(lo: int, hi: int) -> list[tuple[int, int]]:
         if (hi - lo) <= 1:
@@ -484,41 +464,137 @@ def partition_blocks(
         out.extend(_enforce_caps(prev, hi))
         return out
 
+    def _can_bisect_within_caps(lo: int, hi: int) -> bool:
+        n_loc = hi - lo
+        if n_loc < 2 * m_min or n_loc > 2 * m_max:
+            return False
+        c_lo = max(lo + m_min, hi - m_max)
+        c_hi = min(hi - m_min, lo + m_max)
+        if c_lo > c_hi:
+            return False
+        max_k_all_l = int(idx_fwd[lo:hi].searchsorted(idx_fwd[lo] + max_total_span, side="right"))
+        max_k_all_r = int(
+            idx_rev[n_disc - hi : n_disc - lo].searchsorted(idx_rev[n_disc - hi] + max_total_span, side="right")
+        )
+        c_hi = min(c_hi, lo + max_k_all_l)
+        c_lo = max(c_lo, hi - max_k_all_r)
+        return c_lo <= c_hi
+
+    def _split_coldspot(lo: int, hi: int) -> list[int]:
+        """Split a non-Morgan-bounded segment ``[lo, hi)`` symmetrically into balanced cap-respecting blocks."""
+        n_loc = hi - lo
+        if n_loc <= m_max and (int(disc_idx[hi - 1]) - int(disc_idx[lo])) <= max_total_span:
+            return []
+        b_target = _cap_block_count(lo, hi)
+        if b_target <= 1:
+            return []
+        cur_lo, cur_hi, rem = lo, hi, b_target
+        l_cuts: list[int] = []
+        r_cuts: list[int] = []
+        while rem >= 3 and (cur_hi - cur_lo) >= 3:
+            c_l, c_r = _equal_peel_pair(cur_lo, cur_hi, rem, use_morgan=False)
+            if not (cur_lo < c_l < c_r < cur_hi):
+                break
+            l_cuts.append(c_l)
+            r_cuts.append(c_r)
+            cur_lo, cur_hi = c_l, c_r
+            rem -= 2
+        m_cuts: list[int] = []
+        if rem == 2 and (cur_hi - cur_lo) >= 2:
+            m_cuts = _symmetric_bisect(cur_lo, cur_hi, cap_priority=False)
+        return l_cuts + m_cuts + r_cuts[::-1]
+
+    def _tail_merges(t_lo: int, t_hi: int, seg_span: float, seg_info: float) -> bool:
+        """Whether an underpowered tail ``[t_lo, t_hi)`` merges into its enclosing segment."""
+        t_cnt = t_hi - t_lo
+        if t_cnt < m_min:
+            return True
+        t_info = _seg_info(t_lo, t_hi)
+        t_span = _seg_span(t_lo, t_hi)
+        underpowered = t_info < i_min - eps_i or (l_target > 0.0 and t_span < 0.5 * l_target - eps_m)
+        if not underpowered:
+            return False
+        return (l_target > 0.0 and seg_span <= tail_factor * l_target + eps_m) or (
+            seg_info <= tail_factor * i_min + eps_i
+        )
+
     all_blocks: list[tuple[int, int]] = []
     for seg_lo, seg_hi in soft_segs:
-        b_fwd = _greedy_count(seg_lo, seg_hi, reverse=False)
-        b_rev = _greedy_count(seg_lo, seg_hi, reverse=True)
-        b_target = max(1, min(b_fwd, b_rev))
-        if b_target <= 1:
-            raw_blocks = [(seg_lo, seg_hi)]
-        else:
-            cur_lo, cur_hi, rem = seg_lo, seg_hi, b_target
-            left_cuts: list[int] = []
-            right_cuts: list[int] = []
-            while rem >= 3 and (cur_hi - cur_lo) >= 3:
-                c_l, c_r = _peel_pair(cur_lo, cur_hi, rem)
-                if not (cur_lo < c_l < c_r < cur_hi):
+        cur_lo, cur_hi = seg_lo, seg_hi
+        left_cuts: list[int] = []
+        right_cuts: list[int] = []
+        mid_cuts: list[int] = []
+
+        while cur_hi - cur_lo >= 2:
+            n_loc = cur_hi - cur_lo
+            seg_span = _seg_span(cur_lo, cur_hi)
+            seg_info = _seg_info(cur_lo, cur_hi)
+
+            # Pure coldspot or below-i_min core: no Morgan closure can occur; split symmetrically by caps/info.
+            if not ((seg_span >= l_target - eps_m) and (seg_info >= i_min - eps_i)):
+                mid_cuts = _split_coldspot(cur_lo, cur_hi)
+                break
+
+            k_l, closed_l = _local_peel_one(m, pref_info, idx_fwd, cur_lo, cur_hi)
+            k_r, closed_r = _local_peel_one(m_rev, pref_info_rev, idx_rev, n_disc - cur_hi, n_disc - cur_lo)
+
+            # Case 1: Both ends span the entire remaining segment -> 1 block.
+            if k_l >= n_loc and k_r >= n_loc:
+                break
+
+            # Case 2: Peels touch or overlap -> 1 block (when tail-merge/min_sites holds) or 2 balanced blocks.
+            if cur_lo + k_l >= cur_hi - k_r:
+                fits_caps = (n_loc <= m_max) and ((int(disc_idx[cur_hi - 1]) - int(disc_idx[cur_lo])) <= max_total_span)
+
+                if fits_caps and (
+                    n_loc < 2 * m_min
+                    or _tail_merges(cur_lo + k_l, cur_hi, seg_span, seg_info)
+                    or _tail_merges(cur_lo, cur_hi - k_r, seg_span, seg_info)
+                ):
                     break
-                left_cuts.append(c_l)
-                right_cuts.append(c_r)
-                cur_lo, cur_hi = c_l, c_r
-                rem -= 2
-            mid_cuts: list[int] = []
-            if rem == 2 and (cur_hi - cur_lo) >= 2:
                 mid_cuts = _symmetric_bisect(cur_lo, cur_hi, cap_priority=False)
-            cuts_all = left_cuts + mid_cuts + right_cuts[::-1]
-            raw_blocks = []
-            prev = seg_lo
-            for cut in cuts_all:
-                raw_blocks.append((prev, cut))
-                prev = cut
-            raw_blocks.append((prev, seg_hi))
+                break
+
+            # Case 3: Non-empty middle [m_lo, m_hi) remains; avoid leaving an underpowered middle crumb.
+            m_lo = cur_lo + k_l
+            m_hi = cur_hi - k_r
+            m_cnt = m_hi - m_lo
+            m_span = _seg_span(m_lo, m_hi)
+            m_info = _seg_info(m_lo, m_hi)
+            mid_underpowered = m_cnt < m_min or (
+                m_info < i_min - eps_i and (l_target <= 0.0 or m_span < 0.5 * l_target - eps_m)
+            )
+            if mid_underpowered:
+                if _can_bisect_within_caps(cur_lo, cur_hi) and (
+                    (l_target > 0.0 and seg_span <= 2.0 * tail_factor * l_target + eps_m)
+                    or (seg_info <= 2.0 * tail_factor * i_min + eps_i)
+                ):
+                    mid_cuts = _symmetric_bisect(cur_lo, cur_hi, cap_priority=False)
+                else:
+                    use_m = (closed_l or closed_r) and (seg_span > l_target + eps_m)
+                    c_l, c_r = _equal_peel_pair(cur_lo, cur_hi, 3, use_morgan=use_m)
+                    if cur_lo < c_l < c_r < cur_hi:
+                        mid_cuts = [c_l, c_r]
+                    else:
+                        mid_cuts = _symmetric_bisect(cur_lo, cur_hi, cap_priority=False)
+                break
+
+            left_cuts.append(m_lo)
+            right_cuts.append(m_hi)
+            cur_lo, cur_hi = m_lo, m_hi
+
+        cuts_all = left_cuts + mid_cuts + right_cuts[::-1]
+        prev = seg_lo
+        raw_blocks: list[tuple[int, int]] = []
+        for cut in cuts_all:
+            raw_blocks.append((prev, cut))
+            prev = cut
+        raw_blocks.append((prev, seg_hi))
         for b_lo, b_hi in raw_blocks:
             all_blocks.extend(_enforce_caps(b_lo, b_hi))
 
-    # Step 4: Map discovery boundaries back to complete [0, l_all) spans via mirror-symmetric midpoint
-    # (genetic midpoint when genetic span > eps_m, exact physical midpoint on flat 0-cM intervals, and
-    # mirror-antisymmetric assignment of an exact odd middle site).
+    # Step 4: O(B log N) mapping of discovery boundaries back to complete [0, l_all) spans via
+    # mirror-symmetric midpoint.
     n_b = len(all_blocks)
     spans = np.empty((n_b, 2), dtype=np.int64)
     spans[0, 0] = 0
@@ -534,33 +610,20 @@ def partition_blocks(
         else:
             if float(m_all[j_r] - m_all[j_l]) <= eps_m:
                 two_p_mid = int(pos[j_l]) + int(pos[j_r])
-                first_ge = j_r
-                first_gt = j_r
-                for k in range(j_l + 1, j_r):
-                    two_p = 2 * int(pos[k])
-                    if first_ge == j_r and two_p >= two_p_mid:
-                        first_ge = k
-                    if two_p > two_p_mid:
-                        first_gt = k
-                        break
+                p_sub = pos[j_l + 1 : j_r]
+                first_ge = j_l + 1 + int(p_sub.searchsorted((two_p_mid + 1) // 2, side="left"))
+                first_gt = j_l + 1 + int(p_sub.searchsorted((two_p_mid // 2) + 1, side="left"))
             else:
                 m_mid = 0.5 * (float(m_all[j_l]) + float(m_all[j_r]))
-                first_ge = j_r
-                first_gt = j_r
-                for k in range(j_l + 1, j_r):
-                    val = float(m_all[k])
-                    if first_ge == j_r and val >= m_mid - eps_m:
-                        first_ge = k
-                    if val > m_mid + eps_m:
-                        first_gt = k
-                        break
+                m_sub = m_all[j_l + 1 : j_r]
+                first_ge = j_l + 1 + int(m_sub.searchsorted(m_mid - eps_m, side="left"))
+                first_gt = j_l + 1 + int(m_sub.searchsorted(m_mid + eps_m, side="right"))
             mid_sum = first_ge + first_gt
             if mid_sum % 2 == 0:
                 cut = mid_sum // 2
             else:
                 k_mid = mid_sum // 2
                 assign_left: bool | None = None
-                # 1. Assign to the smaller adjacent block by (discovery count, information).
                 left_cnt = left_hi - left_lo
                 right_cnt = right_hi - right_lo
                 if left_cnt != right_cnt:
@@ -572,16 +635,14 @@ def partition_blocks(
                         assign_left = True
                     elif right_info < left_info - eps_i:
                         assign_left = False
-                # 2. Physical distance from k_mid to j_l vs j_r.
                 if assign_left is None:
                     d_l = int(pos[k_mid]) - int(pos[j_l])
                     d_r = int(pos[j_r]) - int(pos[k_mid])
                     if d_l != d_r:
                         assign_left = d_l < d_r
-                # 3. Adjacent block genetic and physical spans.
                 if assign_left is None:
-                    l_mspan = float(m[left_hi - 1] - m[left_lo])
-                    r_mspan = float(m[right_hi - 1] - m[right_lo])
+                    l_mspan = _seg_span(left_lo, left_hi)
+                    r_mspan = _seg_span(right_lo, right_hi)
                     if l_mspan < r_mspan - eps_m:
                         assign_left = True
                     elif r_mspan < l_mspan - eps_m:
@@ -591,7 +652,6 @@ def partition_blocks(
                     r_pspan = int(pos[disc_idx[right_hi - 1]]) - int(pos[disc_idx[right_lo]])
                     if l_pspan != r_pspan:
                         assign_left = l_pspan < r_pspan
-                # 4. Contig position balance and outward scan (resolves every non-palindrome mirror-symmetrically).
                 if assign_left is None:
                     l_rem = k_mid
                     r_rem = (l_all - 1) - k_mid

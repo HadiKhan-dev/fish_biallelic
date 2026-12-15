@@ -3,7 +3,6 @@
 import math
 
 import numpy as np
-from numba import types
 
 from ...core.kernels import kernel
 from ..shared.cohort import dosage_window
@@ -14,18 +13,7 @@ from .parameters import RELEASE_WINDOW
 from .window import site_windows
 
 
-@kernel(
-    overloads=(
-        (
-            types.int64[:, :, ::1],
-            types.int8[:, :, ::1],
-            types.int64[::1],
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[3], i8[3], i64[1], i64", cache=True, nogil=True)
 def _tied_passages(labels, sources, parents, child):
     """Consecutive distinct, fully copied anchors around at least one equal-label bin."""
     bins = labels.shape[2]
@@ -51,29 +39,23 @@ def _tied_passages(labels, sources, parents, child):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            types.int64[:, :, ::1],
-            types.int64[::1],
-            types.Array(types.int8, 2, allele_layout),
-            types.float32[:, ::1],
-            types.float64[:, ::1],
-            types.float64,
-            types.float64[:, ::1],
-            types.int64[:, ::1],
-            types.float64[:, ::1],
-            types.float64,
-        )
-        for allele_layout in ("C", "F")
-    ),
-    cache=True,
-    nogil=True,
+    overloads="i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
+    cache=True, nogil=True,
 )
 def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_flip, allele_misread=0.0):
     """Sum own-site log likelihoods for the four source pairs."""
     em = np.zeros((len(labels), 4), np.float64)
     p = np.empty((2, 2))
     for i, b in enumerate(bins):
+        if labels[b, 0, 0] == labels[b, 0, 1] and labels[b, 1, 0] == labels[b, 1, 1]:
+            continue
+        g0, g1, g2 = float(gl[i, 0]), float(gl[i, 1]), float(gl[i, 2])
+        if (
+            not (math.isfinite(g0) and math.isfinite(g1) and math.isfinite(g2))
+            or (g0 == g1 and g1 == g2)
+            or (g0 <= 0.0 and g1 <= 0.0 and g2 <= 0.0)
+        ):
+            continue
         valid = True
         for k in range(2):
             for h in range(2):
@@ -86,47 +68,31 @@ def _bin_evidence(labels, bins, alleles, gl, cohort, eps, flips, own_state, own_
                     if own_state[t, i] == z:
                         f = own_flip[t, i]
                 p[k, h] = 1 - f if a == 1 else f
-        if not valid:
+        if not valid or (p[0, 0] == p[0, 1] and p[1, 0] == p[1, 1]):
             continue
-        g0, g1, g2 = float(gl[i, 0]), float(gl[i, 1]), float(gl[i, 2])
         background = cohort[i, 0] * g0 + cohort[i, 1] * g1 + cohort[i, 2] * g2
         g0, g1, g2 = misread_unordered(g0, g1, g2, allele_misread)
         for h in range(4):
             u, v = p[0, h // 2], p[1, h % 2]
             # Symmetric arithmetic for exact exchangeability of the two copies.
             mass = (1 - u) * (1 - v) * g0 + ((1 - u) * v + u * (1 - v)) * g1 + u * v * g2
-            em[b, h] += math.log((1 - eps) * mass + eps * background)
+            val = (1 - eps) * mass + eps * background
+            em[b, h] += math.log(val if val > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
     return em
 
 
 @kernel(
-    overloads=tuple(
+    overloads=(
         (
-            types.int64[:, :, ::1],
-            types.int64[::1],
-            types.Array(types.int8, 2, allele_layout),
-            types.float32[:, ::1],
-            types.float64[:, ::1],
-            types.float64,
-            types.float64[:, ::1],
-            types.int64[:, ::1],
-            types.float64[:, ::1],
-            types.float64,
-            types.Array(types.int32, 1, "C", readonly=y_ro, aligned=True),
-            types.Array(types.float64, 2, "C", readonly=y_ro, aligned=True),
-            types.Array(types.int32, 2, "C", readonly=y_ro, aligned=True),
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-            types.float64,
-        )
-        for allele_layout in ("C", "F")
-        for y_ro in (True, False)
+            "i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64, i32[1]:ro, "
+            "f64[2]:ro, i32[2]:ro, f64*6"
+        ),
+        (
+            "i64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64, i32[1], f64[2], "
+            "i32[2], f64*6"
+        ),
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _bin_evidence_yield(
     labels,
@@ -156,6 +122,8 @@ def _bin_evidence_yield(
     conc = 1.0 / inverse if use_bb else 0.0
     lgamma_conc = math.lgamma(conc) if use_bb else 0.0
     for i, b in enumerate(bins):
+        if labels[b, 0, 0] == labels[b, 0, 1] and labels[b, 1, 0] == labels[b, 1, 1]:
+            continue
         valid = True
         for k in range(2):
             for h in range(2):
@@ -172,8 +140,6 @@ def _bin_evidence_yield(
             continue
         g0, g1, g2 = float(gl[i, 0]), float(gl[i, 1]), float(gl[i, 2])
         q0, q1, q2 = cohort[i, 0], cohort[i, 1], cohort[i, 2]
-        background = (q0 * g0 + q2 * g2) + q1 * g1
-        t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
         slot = site_slot[i]
         use_y = False
         ref = np.int64(0)
@@ -255,28 +221,26 @@ def _bin_evidence_yield(
                 val = (1.0 - eps) * mass + eps * bg_c
                 em[b, h] += math.log(val if val > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
         else:
+            if (
+                not (math.isfinite(g0) and math.isfinite(g1) and math.isfinite(g2))
+                or (g0 == g1 and g1 == g2)
+                or (g0 <= 0.0 and g1 <= 0.0 and g2 <= 0.0)
+                or (p[0, 0] == p[0, 1] and p[1, 0] == p[1, 1])
+            ):
+                continue
+            background = (q0 * g0 + q2 * g2) + q1 * g1
+            t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
             for h in range(4):
                 h0, h1 = h // 2, h % 2
                 u, v = p[0, h0], p[1, h1]
                 # Symmetric arithmetic for exact exchangeability of the two copies.
                 mass = ((1.0 - u) * (1.0 - v) * t0 + u * v * t2) + ((1.0 - u) * v + u * (1.0 - v)) * t1
-                em[b, h] += math.log((1.0 - eps) * mass + eps * background)
+                val = (1.0 - eps) * mass + eps * background
+                em[b, h] += math.log(val if val > YIELD_LOG_FLOOR else YIELD_LOG_FLOOR)
     return em
 
 
-@kernel(
-    overloads=(
-        (
-            types.float64[:, ::1],
-            types.float64[:, ::1],
-            types.int64[:, :, ::1],
-            types.int64[:, ::1],
-            types.int64[:, ::1],
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], i64[3], i64[2], i64[2]", cache=True, nogil=True)
 def _continuation_odds(em, switch, labels, focal, pairs):
     """Log odds for matching versus differing endpoint reversals, using both flanks."""
     B = len(em)
@@ -290,7 +254,11 @@ def _continuation_odds(em, switch, labels, focal, pairs):
                 )
     alpha = np.empty_like(em)
     beta = np.empty_like(em)
-    alpha[0] = em[0] - max(em[0])  # uniform initial law, normalized by a common constant
+    m0 = float(np.max(em[0]))
+    if math.isfinite(m0):
+        alpha[0] = em[0] - m0  # uniform initial law, normalized by a common constant
+    else:
+        alpha[0] = -np.inf
     beta[-1] = 0.0
     for j in range(1, B):
         b = B - 1 - j
@@ -302,8 +270,16 @@ def _continuation_odds(em, switch, labels, focal, pairs):
                 g = np.logaddexp(g, trans[b, h, a] + em[b + 1, a] + beta[b + 1, a])
             alpha[j, h] = f + em[j, h]
             beta[b, h] = g
-        alpha[j] -= max(alpha[j])
-        beta[b] -= max(beta[b])
+        ma = float(np.max(alpha[j]))
+        if math.isfinite(ma):
+            alpha[j] -= ma
+        else:
+            alpha[j] = -np.inf
+        mb = float(np.max(beta[b]))
+        if math.isfinite(mb):
+            beta[b] -= mb
+        else:
+            beta[b] = -np.inf
     margins = np.empty(len(pairs))
     for i, (left, right) in enumerate(pairs):
         # Two restricted forwards share every normalization constant.
@@ -320,14 +296,21 @@ def _continuation_odds(em, switch, labels, focal, pairs):
                     for a in range(4):
                         f = np.logaddexp(f, m[u, a] + trans[b - 1, a, h])
                     n[u, h] = f + em[b, h]
-            m[:] = n - np.max(n)
+            mn = float(np.max(n))
+            if math.isfinite(mn):
+                m[:] = n - mn
+            else:
+                m[:] = -np.inf
         mass = np.full(2, -np.inf)
         for h in range(4):
             for u in range(2):
                 if labels[right, 0, h // 2] == focal[u, right] and labels[right, 1, h % 2] == focal[1 - u, right]:
                     for v in range(2):
                         mass[u ^ v] = np.logaddexp(mass[u ^ v], m[v, h] + beta[right, h])
-        margins[i] = mass[0] - mass[1]
+        if mass[0] == -np.inf and mass[1] == -np.inf:
+            margins[i] = -np.inf
+        else:
+            margins[i] = mass[0] - mass[1]
     return margins
 
 
@@ -363,6 +346,7 @@ def transmission_breaks(model, child, ctx, flips):
 
     # Native release maps independent child/solve pairs in parallel. Within each
     # pair the recursions depend on adjacent bins, and passages have disjoint interiors.
+    eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
     emissions = np.zeros((model.B, 4), np.float64)
     windows = site_windows(ctx.site_bin, window=RELEASE_WINDOW) if ctx.windowed else ((0, len(ctx.site_bin)),)
     for left, right in windows:
@@ -380,7 +364,7 @@ def transmission_breaks(model, child, ctx, flips):
                 win_alleles,
                 ctx.site_gl[left:right],
                 win_cohort,
-                ctx.robust_epsilon,
+                eps_rel,
                 *win_flips,
                 ctx.allele_misread,
                 y_slot[left:right],
@@ -400,11 +384,11 @@ def transmission_breaks(model, child, ctx, flips):
                 win_alleles,
                 ctx.site_gl[left:right],
                 win_cohort,
-                ctx.robust_epsilon,
+                eps_rel,
                 *win_flips,
                 ctx.allele_misread,
             )
     odds = _continuation_odds(emissions, switch, labels, fitted, passages)
     posterior = ctx.config.set_posterior
     threshold = math.log(posterior / (1 - posterior))
-    return tuple(sorted({int(b) for left, right in passages[odds < threshold] for b in (left + 1, right)}))
+    return tuple(sorted({int(b) for left, right in passages[~(odds >= threshold)] for b in (left + 1, right)}))

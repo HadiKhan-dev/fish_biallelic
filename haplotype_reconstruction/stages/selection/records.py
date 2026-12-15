@@ -10,7 +10,7 @@ Method: docs/methods/local_selection.md#records.14.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
@@ -30,10 +30,17 @@ from ...science.assembly.parameters import AssemblyParameters
 from ...science.discovery.parameters import DiscoveryParameters
 from ...science.selection.parameters import SelectionParameters
 from ...science.selection.rounds import BlockSelection
+from ...science.selection.run import round_names
 from ...store.container import CheckpointFile
-from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, is_complete, publish, read_items, resume
+from ...store.protocol import NumericalPolicy, is_complete, publish, read_items, resume
 from ...store.store import CheckpointStore
+from ..record_support import (
+    TieSource,
+    manifest_policy_and_ties,
+    require_header,
+    stage_derivation,
+    validated_contig,
+)
 
 __all__ = [
     "ROUNDS",
@@ -56,7 +63,9 @@ if TYPE_CHECKING:
     from ...science.selection.context_refit import RefitFinished
 
 
-ROUNDS = ("initial", "l1", "l2")
+# Round names of the default SelectionParameters.context_levels (("initial", "l1", "l2") for the default two context
+# rounds); runs with longer context_levels derive theirs through round_names(parameters.context_levels).
+ROUNDS = round_names()
 SCHEMA = 1
 
 
@@ -97,14 +106,24 @@ def round_identity(
     )
     if round_name != "initial":
         assert assembly_parameters is not None
+        # Match stages/assembly/records.py CONTEXT role exclusions: context assembly never reads
+        # refinement or minimum_levels, and ignores read_classes when read_classes == 1.
+        excluded = {"refinement", "minimum_levels"}
+        read_classes = (
+            getattr(assembly_parameters, "read_classes", 1)
+            if is_dataclass(assembly_parameters)
+            else assembly_parameters.get("read_classes", 1)
+        )
+        if read_classes == 1:
+            excluded.add("read_classes")
         settings["assembly"] = (
             {
                 item.name: getattr(assembly_parameters, item.name)
                 for item in fields(assembly_parameters)
-                if item.name not in ("refinement", "read_classes")  # read_classes: the final role's tail exchange
+                if item.name not in excluded
             }
             if is_dataclass(assembly_parameters)
-            else {key: value for key, value in assembly_parameters.items() if key not in ("refinement", "read_classes")}
+            else {key: value for key, value in assembly_parameters.items() if key not in excluded}
         )
         roots.extend(
             (
@@ -114,13 +133,13 @@ def round_identity(
                 "haplotype_reconstruction.science.assembly.hierarchy.batch",
             )
         )
-    return Derivation(
-        code_dependency_identity(roots),
+    return stage_derivation(
+        roots,
         settings,
-        numerical_policy or NumericalPolicy.current(),
         upstream,
-        tie_reverse=reverse,
-        tie_keep=tie_keep,
+        policy=numerical_policy,
+        reverse=reverse,
+        keep=tie_keep,
     ).identity
 
 
@@ -170,6 +189,7 @@ class SelectionRecords:
     contig: str
     round_name: str
     identity: str
+    final_round: str = ROUNDS[-1]
 
     def key(self, kind: str, index: int | None = None) -> str:
         unit = self.contig if index is None else f"{self.contig}:{index:06d}"
@@ -178,9 +198,9 @@ class SelectionRecords:
     def derivation(self, kind: str, index: int | None = None) -> str:
         return json_digest(dict(round=self.identity, record=kind, index=index, schema=SCHEMA))
 
-    def load_refit(self, index: int) -> RefitFinished | None:
+    def load_refit(self, index: int, *, reader: Any = None) -> RefitFinished | None:
         """Restore one context component's exact worker reply under the round binding."""
-        saved = resume(self.file, self.key("refit", index), self.derivation("refit", index))
+        saved = resume(self.file, self.key("refit", index), self.derivation("refit", index), reader=reader)
         if saved is None:
             return None
         value = saved.payload
@@ -191,9 +211,17 @@ class SelectionRecords:
                 changes, fills, sites, founders, value["report"])
 
     def save_refit(self, result: RefitFinished) -> None:
-        """Publish only after the whole context refit component has finished."""
+        """Publish only after the whole context refit component has finished.
+
+        Drops the three unread per-proposal diagnostic arrays (posterior_alt, support, unknown_slots) before
+        serialization so selection/refit/* does not persist duplicate dead bytes (A13-S1).
+        """
         index, proposals, changes, fills, sites, founders, report = result
-        payload = dict(schema=SCHEMA, index=index, proposals=[to_payload(item) for item in proposals],
+        trimmed = [
+            replace(item, posterior_alt=None, support=None, unknown_slots=None)
+            for item in proposals
+        ]
+        payload = dict(schema=SCHEMA, index=index, proposals=[to_payload(item) for item in trimmed],
                        counts=(changes, fills, sites, founders), report=report)
         publish(self.file, self.key("refit", index), self.derivation("refit", index), payload)
 
@@ -206,7 +234,7 @@ class SelectionRecords:
 
     def save_block(self, selection: BlockSelection) -> None:
         index = selection.index
-        if self.round_name != "l2":
+        if self.round_name != self.final_round:
             if selection.memo is None:
                 raise InvariantError(f"selection {self.contig}/{self.round_name}/{index} has no required memo")
             publish(
@@ -225,23 +253,23 @@ class SelectionRecords:
         )
         publish(self.file, self.key("block", index), self.derivation("block", index), payload)
 
-    def load_memo(self, index: int) -> SelectionMemo:
+    def load_memo(self, index: int, *, reader: Any = None) -> SelectionMemo:
         """Read one prior block's exact state at its consumer, without the other blocks' memos."""
-        stored = resume(self.file, self.key("memo", index), self.derivation("memo", index))
+        stored = resume(self.file, self.key("memo", index), self.derivation("memo", index), reader=reader)
         if stored is None:
             raise InvariantError(f"selection block {index} exists without its {self.round_name} memo")
         return from_payload(SelectionMemo, stored.payload)
 
-    def load_block(self, index: int, *, memos: bool = True) -> BlockSelection | None:
-        saved = resume(self.file, self.key("block", index), self.derivation("block", index))
+    def load_block(self, index: int, *, memos: bool = True, reader: Any = None) -> BlockSelection | None:
+        saved = resume(self.file, self.key("block", index), self.derivation("block", index), reader=reader)
         if saved is None:
             return None
         payload = saved.payload
         if payload["schema"] != SCHEMA:
             raise InvariantError(f"selection block schema {payload['schema']} != {SCHEMA}")
         memo = None
-        if memos and self.round_name != "l2":
-            memo = self.load_memo(index)
+        if memos and self.round_name != self.final_round:
+            memo = self.load_memo(index, reader=reader)
         return BlockSelection(
             index=index,
             panel=decode_panel(payload["panel"]),
@@ -253,7 +281,7 @@ class SelectionRecords:
 
     def complete(self, indices: tuple[int, ...]) -> None:
         expected = {self.key("block", index): self.derivation("block", index) for index in indices}
-        if self.round_name != "l2":
+        if self.round_name != self.final_round:
             expected.update({self.key("memo", index): self.derivation("memo", index) for index in indices})
         if self.round_name != "initial":
             expected[self.key("proposals")] = self.derivation("proposals")
@@ -276,7 +304,7 @@ class SelectionRecords:
         if payload["schema"] != SCHEMA:
             raise InvariantError("selection completion schema mismatch")
         expected = {self.key("block", int(i)): self.derivation("block", int(i)) for i in payload["indices"]}
-        if self.round_name != "l2":
+        if self.round_name != self.final_round:
             expected.update({self.key("memo", int(i)): self.derivation("memo", int(i)) for i in payload["indices"]})
         if self.round_name != "initial":
             expected[self.key("proposals")] = self.derivation("proposals")
@@ -288,17 +316,17 @@ class SelectionRecords:
 
     def load_selections(self, *, memos: bool = True) -> tuple[BlockSelection, ...]:
         """The completed round's block selections (with their memos unless ``memos=False``), each checked against its
-        record identity as it is read. A projection: records the completion promises but this load does not read (the
-        proposals; the memos when not loaded) are not checked here; selected() checks the whole completion."""
+        record identity as it is read via one batched container snapshot/handle."""
         selected = self.selected(verify=False)
         if selected is None:
             raise InvariantError(f"selection {self.contig}/{self.round_name} is incomplete")
         values = []
-        for index in selected["indices"]:
-            value = self.load_block(int(index), memos=memos)
-            if value is None:
-                raise InvariantError(f"selection {self.contig}/{self.round_name} completion has missing records")
-            values.append(value)
+        with self.file.batch() as reader:
+            for index in selected["indices"]:
+                value = self.load_block(int(index), memos=memos, reader=reader)
+                if value is None:
+                    raise InvariantError(f"selection {self.contig}/{self.round_name} completion has missing records")
+                values.append(value)
         return tuple(values)
 
     def load_panels(self) -> tuple[LocalPanel, ...]:
@@ -316,17 +344,6 @@ class SelectionRecords:
                     raise InvariantError(f"selection {self.contig}/{self.round_name} completion has missing records")
                 result.append(decode_panel(saved.payload["panel"]))
         return tuple(result)
-
-
-@dataclass(frozen=True)
-class TieSource:
-    """Selection's explicit group in the shared diagnostic reporting protocol."""
-
-    record_group: str
-    counters: tuple
-    discovery: tuple = ()
-    refinement_agreement: tuple = ()
-    count_calls: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -412,7 +429,6 @@ def expected(
     stage readers verify them from the same manifest. No selection envelope supplies
     an expected identity. Finished panel views do not decode outcomes or memo fits.
     """
-    from ...contracts.roles import require_schema
     from ...core.errors import InputError
     from ...science.assembly.parameters import AssemblyParameters
     from ...science.discovery.parameters import DiscoveryParameters
@@ -421,12 +437,13 @@ def expected(
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import map_identity
 
-    if contig is None or contig not in manifest["contigs"]:
-        raise InputError("selection reader requires a bound contig")
+    contig = validated_contig(manifest, contig, "selection")
     if product not in ("selected", "selection", "stage_panels", "tie_sources", "refit_summary", "join_searches"):
         raise InputError(f"unsupported selection reader product {product!r}")
-    name = "l2" if stage is None else stage.removeprefix("local_selection_")
-    if name not in ROUNDS:
+    parameters = from_payload(SelectionParameters, manifest["parameters"]["local_selection"])
+    rounds = round_names(parameters.context_levels)
+    name = rounds[-1] if stage is None else stage.removeprefix("local_selection_")
+    if name not in rounds:
         raise InputError(f"unsupported selection round {name!r}")
     file = store.contig(contig)
     if upstream is None:
@@ -435,15 +452,11 @@ def expected(
         if evidence is None or discovery is None:
             raise InvariantError("selection requires published evidence and discovery")
         for request in (evidence, discovery):
-            saved = read_items(file, request.key, request.identity, ("schema",))
-            if saved is None:
-                raise InvariantError("selection upstream publication is incomplete")
-            require_schema(saved.payload, request.schema)
+            require_header(file, request.key, request.identity, schemas=request.schema, context="selection")
         upstream = dict(evidence=evidence.identity, discovery=discovery.identity)
-    parameters = from_payload(SelectionParameters, manifest["parameters"]["local_selection"])
     discovery_parameters = from_payload(DiscoveryParameters, manifest["parameters"]["discovery"])
     assembly_parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
-    settings = manifest["ties"]
+    policy, ties = manifest_policy_and_ties(manifest)
     genetic_map = map_identity(store, manifest, contig)
     from ...store.protocol import bound_payload_identity
     from ..assembly import records as assembly_records
@@ -451,8 +464,8 @@ def expected(
 
     identities, scopes, context_by_round = dict(upstream), [], {}
     payload_id = bound_payload_identity(file)
-    policy = NumericalPolicy(**manifest["numerical_policy"])
-    for index, round_name in enumerate(ROUNDS):
+    final_round = rounds[-1]
+    for index, round_name in enumerate(rounds):
         round_upstream = dict(identities)
         if round_name != "initial":
             context_scope = assembly_records.expected(
@@ -477,28 +490,42 @@ def expected(
             genetic_map,
             round_upstream,
             assembly_parameters if round_name != "initial" else None,
-            reverse=bool(settings["reverse"]),
-            tie_keep=tuple(settings["keep"]),
+            reverse=ties.reverse,
+            tie_keep=ties.keep,
             numerical_policy=policy,
         )
-        scopes.append(SelectionRecords(file, contig, round_name, expected))
+        scopes.append(SelectionRecords(file, contig, round_name, expected, final_round=final_round))
         identities = dict(identities, previous_round=expected)
     context_scopes = []
     if product in ("tie_sources", "join_searches"):
-        for round_name in ROUNDS[1:]:
+        for round_name in rounds[1:]:
             prefix = context_assembly_prefix(round_name)
             if not file.has(prefix + "/" + COMPLETION):
                 continue
             context_scopes.append(context_by_round[round_name])
-    return Reader(tuple(scopes), ROUNDS.index(name), product, context_scopes=tuple(context_scopes))
+    return Reader(tuple(scopes), rounds.index(name), product, context_scopes=tuple(context_scopes))
 
 
 def result_reader(store, manifest, *, product, contig=None, stage=None, upstream=None):
     """Expose a selected publication through the same expected round scopes."""
-    name = "l2" if stage is None else stage.removeprefix("local_selection_")
+    if stage is None:
+        levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
+        name = round_names(levels)[-1]
+    else:
+        name = stage.removeprefix("local_selection_")
     if contig is None or not store.contig(contig).has(f"selection/selected/{contig}/{name}"):
         return None
     return expected(store, manifest, product=product, contig=contig, stage=stage, upstream=upstream)
+
+
+def _is_round_name(name: str) -> bool:
+    """True for "initial" and context rounds "l<level>" (round_names)."""
+    return name == "initial" or (name.startswith("l") and name[1:].isdigit())
+
+
+def _round_order(name: str) -> tuple[int, int]:
+    """Scientific order of round names: "initial" first, then context rounds by assembly level."""
+    return (0, 0) if name == "initial" else (1, int(name[1:]))
 
 
 def progress(file: CheckpointFile) -> dict[str, Any]:
@@ -511,7 +538,7 @@ def progress(file: CheckpointFile) -> dict[str, Any]:
     rounds = {key.rsplit("/", 1)[1] for key in keys if key.startswith("selection/selected/")}
     return dict(
         published=keys,
-        rounds=tuple(name for name in ROUNDS if name in rounds),
+        rounds=tuple(sorted((name for name in rounds if _is_round_name(name)), key=_round_order)),
         blocks=sum(key.startswith("selection/block/") for key in keys),
         memos=sum(key.startswith("selection/memo/") for key in keys),
     )

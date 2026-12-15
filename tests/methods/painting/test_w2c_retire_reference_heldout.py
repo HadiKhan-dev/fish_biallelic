@@ -190,9 +190,9 @@ def test_fine_painting_leaves_held_out_none_and_preserves_calls_and_checkpoint_c
 def test_no_painting_reference_task_scheduled_or_written(tmp_path):
     assert not hasattr(painting_records, "REFERENCE")
     assert not hasattr(painting_records, "reference_derivation")
+    assert not hasattr(painting_records, "reference_key")
     params = PaintingParameters()
     assert params.reference_grid is False
-    assert painting_records.reference_key(params) == painting_records.PAINTING
 
     context = SimpleNamespace(
         root=str(tmp_path),
@@ -277,7 +277,7 @@ def test_records_reference_alias_matches_fine_painting_and_repaint(monkeypatch, 
     assert ref_alias.key == painting_records.PAINTING
     assert ref_alias.identity == fine.identity
 
-    # repaint.expected and stages/pedigree/map_scale's repaint.derivation(reference.identity, ...) agree exactly.
+    # repaint.expected and stages/pedigree/records's repaint.derivation(reference.identity, ...) agree exactly.
     rep = painting_repaint.expected(store, manifest, product="refit_reference", contig=contig)
     via_alias = painting_repaint.derivation(
         ref_alias.identity,

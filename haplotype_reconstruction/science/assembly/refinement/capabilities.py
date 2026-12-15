@@ -45,14 +45,11 @@ class RefinementExecution(Protocol):
         function: Callable[[_T], _R],
         items: Iterable[_T],
         *,
-        item_bytes: Sequence[int] | None = None,
         label: str = "",
     ) -> list[_R]: ...
-    def reserve(self, size: int, *, label: str = "") -> AbstractContextManager[None]: ...
     def concurrent(
         self,
         functions: Sequence[Callable[[RefinementExecution], _R]],
-        sizes: int | Sequence[int] = 0,
         *,
         label: str = "",
         caps: Sequence[int] | None = None,

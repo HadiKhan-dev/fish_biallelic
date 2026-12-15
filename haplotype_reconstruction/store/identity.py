@@ -16,6 +16,7 @@ import contextvars
 import functools
 import hashlib
 import os
+import threading
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -271,44 +272,145 @@ def _is_type_checking(test: ast.expr) -> bool:
     )
 
 
+_CONTINUATION_WORDS = frozenset(("elif", "else", "except", "finally"))
+_COMPOUND_STMTS = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.With,
+    ast.AsyncWith,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+)
+_TRY_STMTS = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+
+
+def _parse_import_prefix(text: str, filename: str) -> ast.Module | None:
+    """Parse the smallest valid top-level prefix guaranteed to contain every import / import_module in ``text``.
+
+    Returns ``None`` when ASCII ``text`` contains no ``"import"`` substring at all (neither ``import``/``from``
+    statements nor ``*import_module`` calls can appear). For non-ASCII text, parses the full source to avoid
+    any NFKC identifier edge case. If a candidate prefix cuts inside a multiline string, parenthesised
+    expression or dangling decorator, ``ast.parse`` raises ``SyntaxError`` and we fall back to full ``text``.
+    """
+    if not text.isascii():
+        return ast.parse(text, filename=filename)
+    idx = text.rfind("import")
+    if idx < 0:
+        return None
+    eol = text.find("\n", idx)
+    if eol != -1 and eol + 1 < len(text):
+        pos = eol + 1
+        n = len(text)
+        prev_line = text[text.rfind("\n", 0, idx) + 1 : eol]
+        cut = -1
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                nl = n
+            line = text[pos:nl]
+            if (
+                line
+                and line[0] not in (" ", "\t", "#", ")", "]", "}", "\r")
+                and not prev_line.rstrip("\r").endswith("\\")
+                and not line.startswith(('"""', "'''"))
+            ):
+                head = line.split(None, 1)[0].rstrip(":(")
+                if head not in _CONTINUATION_WORDS:
+                    cut = pos
+                    break
+            prev_line = line
+            pos = nl + 1
+        if cut > 0:
+            try:
+                return ast.parse(text[:cut], filename=filename)
+            except SyntaxError:
+                pass
+    return ast.parse(text, filename=filename)
+
+
 @functools.cache
 def _import_records(text: str, restricted: bool, filename: str) -> tuple[tuple, ...]:
-    """The import statements and literal import_module calls of one source text, in traversal order.
+    """The import statements and literal import_module calls of one source text.
 
-    A pure function of the text (parsing dominated every closure: about 1 s per stage root set, recomputed for
-    every result reader). Keyed by content, so an edited source is parsed again. ``restricted`` skips function
-    bodies (the root initializer's lazy exports). The bodies of ``if TYPE_CHECKING:`` blocks are never followed.
+    A pure function of the text (parsing dominated every closure: recomputed for every result reader). Keyed by
+    content, so an edited source is parsed again. ``restricted`` skips function bodies (the root initializer's lazy
+    exports). The bodies of ``if TYPE_CHECKING:`` blocks are never followed.
+
+    Uses prefix truncation past the last ``"import"`` occurrence (falling back to full parse on SyntaxError) and
+    statement-only AST traversal whenever ``"import_module"`` is absent (A32-16).
     """
-    tree = ast.parse(text, filename=filename)
-    nodes: list[ast.AST] = []
-    todo: list[ast.AST] = [tree]
-    while todo:
-        node = todo.pop()
-        nodes.append(node)
-        if restricted and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            continue
-        if isinstance(node, ast.If) and _is_type_checking(node.test):
-            # Imports for type checkers only: the body never executes, so it cannot change what a stage computes.
-            # Followed, every stage task's annotation import of the run configuration put every stage's parameter
-            # module into every stage's code identity.
-            todo.extend(node.orelse)
-            continue
-        todo.extend(ast.iter_child_nodes(node))
+    tree = _parse_import_prefix(text, filename)
+    if tree is None:
+        return ()
     records: list[tuple] = []
-    for node in nodes:
-        if isinstance(node, ast.Import):
-            records.append(("import", tuple(alias.name for alias in node.names)))
-        elif isinstance(node, ast.ImportFrom):
-            records.append(("from", node.module or "", node.level, tuple(alias.name for alias in node.names)))
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "import_module"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            records.append(("call", node.args[0].value))
+    if not text.isascii() or "import_module" in text:
+        todo: list[ast.AST] = [tree]
+        while todo:
+            node = todo.pop()
+            if restricted and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.If) and _is_type_checking(node.test):
+                # Imports for type checkers only: the body never executes, so it cannot change what a stage computes.
+                todo.extend(node.orelse)
+                continue
+            if isinstance(node, ast.Import):
+                records.append(("import", tuple(alias.name for alias in node.names)))
+            elif isinstance(node, ast.ImportFrom):
+                records.append(("from", node.module or "", node.level, tuple(alias.name for alias in node.names)))
+            elif isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+                or (isinstance(node.func, ast.Name) and node.func.id == "import_module")
+            ):
+                name_node = node.args[0] if node.args else None
+                package_node = node.args[1] if len(node.args) >= 2 else None
+                for kw in node.keywords:
+                    if kw.arg == "name":
+                        name_node = kw.value
+                    elif kw.arg == "package":
+                        package_node = kw.value
+                if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
+                    pkg_val = (
+                        package_node.value
+                        if isinstance(package_node, ast.Constant) and isinstance(package_node.value, str)
+                        else None
+                    )
+                    records.append(("call", name_node.value, pkg_val))
+            todo.extend(ast.iter_child_nodes(node))
+        return tuple(records)
+
+    # Statement-only walk: ast.Import and ast.ImportFrom can only appear in statement suites.
+    todo_stmts: list[ast.stmt] = list(tree.body)
+    while todo_stmts:
+        stmt = todo_stmts.pop()
+        if restricted and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(stmt, ast.Import):
+            records.append(("import", tuple(alias.name for alias in stmt.names)))
+        elif isinstance(stmt, ast.ImportFrom):
+            records.append(("from", stmt.module or "", stmt.level, tuple(alias.name for alias in stmt.names)))
+        elif isinstance(stmt, ast.If):
+            if _is_type_checking(stmt.test):
+                # Imports for type checkers only: the body never executes, so it cannot change what a stage computes.
+                todo_stmts.extend(stmt.orelse)
+            else:
+                todo_stmts.extend(stmt.body)
+                todo_stmts.extend(stmt.orelse)
+        elif isinstance(stmt, _COMPOUND_STMTS):
+            todo_stmts.extend(stmt.body)
+            orelse = getattr(stmt, "orelse", None)
+            if orelse:
+                todo_stmts.extend(orelse)
+        elif isinstance(stmt, _TRY_STMTS):
+            todo_stmts.extend(stmt.body)
+            todo_stmts.extend(stmt.orelse)
+            todo_stmts.extend(stmt.finalbody)
+            for handler in stmt.handlers:
+                todo_stmts.extend(handler.body)
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                todo_stmts.extend(case.body)
     return tuple(records)
 
 
@@ -391,7 +493,8 @@ def _dependency_closure(modules: tuple[str, ...], root: Path) -> tuple[str, ...]
                 names = [stem] + [f"{stem}.{alias}" for alias in aliases if alias != "*"]
             else:
                 name = data[0]
-                names = [_resolve_relative(name, package) if name.startswith(".") else name]
+                call_package = data[1] if len(data) > 1 and data[1] is not None else package
+                names = [_resolve_relative(name, call_package) if name.startswith(".") else name]
             root_attribute = root.name in names and not (
                 kind == "from" and all(path_of(f"{root.name}.{alias}") is not None for alias in aliases)
             )
@@ -439,27 +542,64 @@ def code_dependency_identity(
     if root == PACKAGE_ROOT and _SOURCES_FIXED:
         return _installed_identity(frozenset(modules))
     if root == PACKAGE_ROOT:
-        with _call_snapshot(root):
-            sources = cast(dict[Path, bytes], _snapshot(root))
-            return _editable_identity(frozenset(modules), sources)
+        return _editable_identity(frozenset(modules))
     return _hashed_closure(modules, root)
 
 
-# Keep one editable package snapshot, shared by all of its cached root sets.
-_EDITABLE: tuple[dict[Path, bytes], dict[frozenset[str], CodeIdentity]] | None = None
+def _package_stat_signature(root: Path) -> dict[Path, tuple[int, int, int, int, int]]:
+    """Collect (dev, ino, size, mtime_ns, ctime_ns) for every .py file under ``root`` without reading contents."""
+    result: dict[Path, tuple[int, int, int, int, int]] = {}
+    stack = [os.fspath(root)]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if name != "__pycache__":
+                        stack.append(entry.path)
+                elif name.endswith(".py"):
+                    st = entry.stat(follow_symlinks=True)
+                    result[Path(entry.path)] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return result
 
 
-def _editable_identity(modules: frozenset[str], sources: dict[Path, bytes]) -> CodeIdentity:
+# Keep one stat-validated editable package snapshot, shared by all of its cached root sets.
+_EDITABLE_LOCK = threading.Lock()
+_EDITABLE: (
+    tuple[dict[Path, tuple[int, int, int, int, int]], dict[Path, bytes], dict[frozenset[str], CodeIdentity]] | None
+) = None
+
+
+def _editable_identity(modules: frozenset[str]) -> CodeIdentity:
     global _EDITABLE
-    snapshot = _EDITABLE
-    if snapshot is None or snapshot[0] != sources:
-        snapshot = sources, {}
-        _EDITABLE = snapshot
-    # Keep the memo paired with this call's bytes even if another thread encounters a newer revision.
-    identities = snapshot[1]
-    if modules not in identities:
-        identities[modules] = _hashed_snapshot(tuple(modules), PACKAGE_ROOT)
-    return identities[modules]
+    stat_sig = _package_stat_signature(PACKAGE_ROOT)
+    with _EDITABLE_LOCK:
+        snapshot = _EDITABLE
+        if snapshot is not None and snapshot[0] == stat_sig:
+            sources, identities = snapshot[1], snapshot[2]
+            if modules in identities:
+                return identities[modules]
+        else:
+            old_sig = snapshot[0] if snapshot is not None else {}
+            old_sources = snapshot[1] if snapshot is not None else {}
+            changed = [path for path, sig in stat_sig.items() if old_sig.get(path) != sig]
+            if not old_sources:
+                sources = _read_sources(PACKAGE_ROOT)
+            else:
+                sources = {path: old_sources[path] for path in stat_sig if path in old_sources and old_sig.get(path) == stat_sig[path]}
+                for path in changed:
+                    sources[path] = path.read_bytes()
+            identities = {}
+            _EDITABLE = (stat_sig, sources, identities)
+    token = _CALL_SOURCES.set((PACKAGE_ROOT, sources))
+    try:
+        computed = _hashed_snapshot(tuple(modules), PACKAGE_ROOT)
+    finally:
+        _CALL_SOURCES.reset(token)
+    with _EDITABLE_LOCK:
+        identities[modules] = computed
+    return computed
 
 
 @functools.cache

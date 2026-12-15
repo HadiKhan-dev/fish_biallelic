@@ -24,10 +24,10 @@ from ...core.ties import TieCount, TieCounts
 from ...science.evidence.parameters import EvidenceParameters
 from ...science.evidence.run import PreparedEvidence
 from ...store.container import CheckpointFile, RecordInfo
-from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, bound_payload_identity, publish, read_items, resume
+from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.protocol import open_windows as record_windows
 from ...store.store import CheckpointStore
+from ..record_support import manifest_policy_and_ties, stage_derivation
 
 __all__ = [
     "EVIDENCE",
@@ -41,7 +41,6 @@ __all__ = [
     "load_search_alleles_reversed",
     "load_observed",
     "load_observed_counts",
-    "load_dense",
     "open_arrays",
     "complete",
     "progress",
@@ -58,6 +57,15 @@ ARRAYS = (
 )
 
 
+_CODE_ROOTS = (
+    "stages.evidence.tasks",
+    "stages.evidence.records",
+    "stages.inputs.vcf",
+    "stages.inputs.sources",
+    "science.evidence.run",
+)
+
+
 def identity(
     parameters: EvidenceParameters,
     payload_identity: str,
@@ -67,20 +75,12 @@ def identity(
     numerical_policy: NumericalPolicy | None = None,
 ) -> str:
     """Derivation of evidence from content, with no path, time or scheduling dependence."""
-    return Derivation(
-        code=code_dependency_identity(
-            (
-                "stages.evidence.tasks",
-                "stages.evidence.records",
-                "stages.inputs.vcf",
-                "stages.inputs.sources",
-                "science.evidence.run",
-            )
-        ),
-        parameters=dict(evidence=parameters, sample_ids=tuple(sample_ids)),
-        numerical_policy=numerical_policy or NumericalPolicy.current(),
-        inputs={"payload": payload_identity},
-        tie_reverse=reverse,
+    return stage_derivation(
+        _CODE_ROOTS,
+        dict(evidence=parameters, sample_ids=tuple(sample_ids)),
+        {"payload": payload_identity},
+        policy=numerical_policy,
+        reverse=reverse,
         schema=SCHEMA,
     ).identity
 
@@ -266,13 +266,10 @@ def load(file: CheckpointFile, *, counts: bool = False, expected_identity: str |
 
 
 def _layout(file: CheckpointFile, expected_identity: str | None) -> tuple[int, str]:
-    record = read_items(file, EVIDENCE, _identity(file, expected_identity), ("schema",))
+    record = read_items(file, EVIDENCE, _identity(file, expected_identity), ("schema", "gl_encoding"))
     if record is None:
         raise KeyError(EVIDENCE)
     version = require_schema(record.payload, SCHEMA)
-    record = read_items(file, EVIDENCE, _identity(file, expected_identity), ("gl_encoding",))
-    if record is None:
-        raise KeyError(EVIDENCE)
     encoding = record.payload["gl_encoding"]
     if encoding not in ("dense", "coded", "paired"):
         raise InputError(f"unsupported GL encoding {encoding!r}")
@@ -305,22 +302,18 @@ def load_likelihoods(file: CheckpointFile, *, expected_identity: str) -> np.ndar
     return _decode_gl(record.payload, encoding)
 
 
-def load_arrays(
+def _load_arrays_with_layout(
     file: CheckpointFile,
     names: Sequence[str],
-    *,
-    expected_identity: str | None = None,
-    out: Mapping[str, np.ndarray] | None = None,
+    expected_identity: str | None,
+    out: Mapping[str, np.ndarray] | None,
+    layout_info: tuple[int, str] | None,
 ) -> dict[str, np.ndarray]:
-    """Decode selected evidence arrays, optionally directly into caller-owned destinations.
-
-    The container's configured decoder team is used.
-    """
     names = tuple(names)
     unknown = sorted(set(names) - set(ARRAYS))
     if unknown:
         raise KeyError(f"not evidence arrays: {unknown}")
-    version, encoding = _layout(file, expected_identity)
+    version, encoding = _layout(file, expected_identity) if layout_info is None else layout_info
     projections = tuple(
         name
         for name in names
@@ -335,7 +328,9 @@ def load_arrays(
     require_schema(record.payload, version)
     arrays = {name: record.payload[name] for name in plain}
     if projections:
-        with open_arrays(file, projections, expected_identity=_identity(file, expected_identity)) as windows:
+        with _open_arrays_with_layout(
+            file, projections, expected_identity=_identity(file, expected_identity), layout_info=(version, encoding)
+        ) as windows:
             for name in projections:
                 source = windows[name]
                 value = None if out is None else out.get(name)
@@ -353,30 +348,18 @@ def load_arrays(
     return arrays
 
 
-def load_dense(file: CheckpointFile, *, counts: bool = False, expected_identity: str) -> ContigEvidence:
-    """One dense logical projection, read without a resident coded/dense twin.
+def load_arrays(
+    file: CheckpointFile,
+    names: Sequence[str],
+    *,
+    expected_identity: str | None = None,
+    out: Mapping[str, np.ndarray] | None = None,
+) -> dict[str, np.ndarray]:
+    """Decode selected evidence arrays, optionally directly into caller-owned destinations.
 
-    Whole-contig kernels (phase, founder refit, exclusion) keep their original
-    memory path even for a mixed record. Other consumers retain compact sources.
+    The container's configured decoder team is used.
     """
-    version, _ = _layout(file, expected_identity)
-    header = read_items(
-        file, EVIDENCE, expected_identity,
-        ("schema", "contig", "sample_ids", "payload_identity", "search_alleles_reversed"),
-    )
-    if header is None:
-        raise KeyError(EVIDENCE)
-    names = tuple(name for name in ARRAYS if counts or name != "counts")
-    arrays = load_arrays(file, names, expected_identity=expected_identity)
-    return ContigEvidence(
-        schema=version,
-        contig=header.payload["contig"],
-        sample_ids=tuple(header.payload["sample_ids"]),
-        payload_identity=header.payload["payload_identity"],
-        search_alleles_reversed=header.payload.get("search_alleles_reversed", False),
-        counts=arrays.pop("counts", None),
-        **arrays,
-    )
+    return _load_arrays_with_layout(file, names, expected_identity, out, None)
 
 
 class _TableWindows:
@@ -425,6 +408,14 @@ class _TableWindows:
         return rows[inverse]
 
 
+def _contiguous_sample_range(samples: slice, n_samples: int) -> tuple[int, int]:
+    """Resolve a contiguous unit-stride sample slice into clamped [first, stop) bounds."""
+    first, stop, step = samples.indices(n_samples)
+    if step != 1:
+        raise ValueError(f"strided sample slices are not supported (got step={step})")
+    return first, max(first, stop)
+
+
 class LikelihoodWindows:
     """Evidence-owned coded GL window adapter; never escape its open context."""
 
@@ -455,7 +446,7 @@ class LikelihoodWindows:
     def resident_bytes(self, n_columns: int, samples: slice = slice(None)) -> int:
         """Bytes of resident_columns over ``n_columns`` sites for ``samples``: their dictionaries (pairs and values,
         32 bytes a row), each coded sample's codes (1, 2 or 4 bytes a site) and each dense sample's rows (24 bytes)."""
-        first, stop, _ = samples.indices(len(self.widths))
+        first, stop = _contiguous_sample_range(samples, len(self.widths))
         widths = np.asarray(self.widths[first:stop], dtype=np.int64)
         rows = int(self.offsets[stop]) - int(self.offsets[first])
         return 32 * rows + int(n_columns) * (int(np.sum(widths)) + 24 * int(np.sum(widths == 0)))
@@ -468,7 +459,7 @@ class LikelihoodWindows:
         if self.reader.closed:
             raise ValueError("window reader is closed")
         columns = np.asarray(columns, dtype=np.int64)
-        first, stop, _ = samples.indices(len(self.widths))
+        first, stop = _contiguous_sample_range(samples, len(self.widths))
         widths = np.array(self.widths[first:stop], dtype=np.uint8)
         source_rows = np.asarray(self.rows[first:stop], dtype=np.int64)
         rows = np.zeros(len(widths), dtype=np.int64)
@@ -519,7 +510,7 @@ class PairWindows:
     def resident_bytes(self, n_columns: int, samples: slice = slice(None)) -> int:
         """Bytes of resident_columns' own rows (the dense fallback rows of ``samples``) over ``n_columns`` sites; the
         codes and dictionaries belong to the likelihoods' copy."""
-        first, stop, _ = samples.indices(len(self.source.widths))
+        first, stop = _contiguous_sample_range(samples, len(self.source.widths))
         dense = int(np.sum(np.asarray(self.source.widths[first:stop]) == 0))
         return int(n_columns) * dense * self.dtype.itemsize * (2 if self.kind == "counts" else 1)
 
@@ -531,16 +522,21 @@ class PairWindows:
         if self.source.reader.closed:
             raise ValueError("window reader is closed")
         columns = np.asarray(columns, dtype=np.int64)
-        first, stop, _ = samples.indices(len(self.source.widths))
+        first, stop = _contiguous_sample_range(samples, len(self.source.widths))
         widths = np.asarray(self.source.widths[first:stop])
         rows = np.asarray(self.source.rows[first:stop], dtype=np.int64)
         return PairArray(source, _window_rows(self.dense, rows[widths == 0], columns), self.kind)
 
 
 @contextmanager
-def open_arrays(file: CheckpointFile, names: Sequence[str], *, expected_identity: str) -> Iterator[dict[str, Any]]:
-    """Checked GL/count/mask windows; paired fields share physical codes."""
-    version, encoding = _layout(file, expected_identity)
+def _open_arrays_with_layout(
+    file: CheckpointFile,
+    names: Sequence[str],
+    *,
+    expected_identity: str,
+    layout_info: tuple[int, str] | None,
+) -> Iterator[dict[str, Any]]:
+    version, encoding = _layout(file, expected_identity) if layout_info is None else layout_info
     projections = tuple(
         name
         for name in names
@@ -575,15 +571,22 @@ def open_arrays(file: CheckpointFile, names: Sequence[str], *, expected_identity
         yield logical
 
 
+@contextmanager
+def open_arrays(file: CheckpointFile, names: Sequence[str], *, expected_identity: str) -> Iterator[dict[str, Any]]:
+    """Checked GL/count/mask windows; paired fields share physical codes."""
+    with _open_arrays_with_layout(file, names, expected_identity=expected_identity, layout_info=None) as logical:
+        yield logical
+
+
 def load_observed(file: CheckpointFile, *, expected_identity: str, likelihoods: Any = None) -> np.ndarray | PairArray:
     """Borrow supplied GL codes; mask-only callers stream one dense mask.
 
     Never read an unused GL table/dense fallback merely to retain mask flags.
     Bounded mask-only consumers should use open_arrays instead.
     """
-    _, encoding = _layout(file, expected_identity)
+    version, encoding = _layout(file, expected_identity)
     if encoding != "paired" or not isinstance(likelihoods, CodedLikelihoods):
-        return load_arrays(file, ("observed",), expected_identity=expected_identity)["observed"]
+        return _load_arrays_with_layout(file, ("observed",), expected_identity, None, (version, encoding))["observed"]
     source = likelihoods
     record = read_items(file, EVIDENCE, expected_identity, ("observed_dense",))
     if record is None:
@@ -676,12 +679,12 @@ def expected(
     file = store.contig(contig)
     consumed = bound_payload_identity(file)
     parameters = from_payload(EvidenceParameters, manifest["parameters"]["evidence"])
-    policy = NumericalPolicy(**manifest["numerical_policy"])
+    policy, ties = manifest_policy_and_ties(manifest)
     derivation = identity(
         parameters,
         consumed,
         tuple(manifest["sample_ids"]),
-        reverse=bool(manifest["ties"]["reverse"]),
+        reverse=ties.reverse,
         numerical_policy=policy,
     )
     return Reader(derivation, product, counts)

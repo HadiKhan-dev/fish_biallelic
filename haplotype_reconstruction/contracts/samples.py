@@ -9,16 +9,16 @@ import numpy as np
 from ..core.errors import InvariantError
 from ..core.ties import run_sample_order
 
-__all__ = ["SAMPLE_ORDER_RULE", "INPUT_ORDER_KEY", "run_sample_order", "recorded_input_order", "input_rows"]
+__all__ = ["SAMPLE_ORDER_RULE", "run_sample_order", "recorded_input_order", "input_rows"]
 SAMPLE_ORDER_RULE = "sample-name-v1"
-INPUT_ORDER_KEY = "input_sample_ids"
+_INPUT_ORDER_KEY = "input_sample_ids"
 
 
 def recorded_input_order(manifest: Mapping | None) -> tuple[str, ...] | None:
     """The input sample order a run manifest records (``manifest["source"]["input_sample_ids"]``), or None for
     runs without the canonical order (their records are in input order)."""
     source = (manifest or {}).get("source") or {}
-    ids = source.get(INPUT_ORDER_KEY)
+    ids = source.get(_INPUT_ORDER_KEY)
     return None if ids is None else tuple(str(name) for name in ids)
 
 

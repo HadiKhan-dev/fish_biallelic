@@ -120,6 +120,7 @@ def refine(
     no scientific effect); direct replay may request it for any component.
     """
     from haplotype_reconstruction.engine.graph import ResourceRequest, Task
+    from haplotype_reconstruction.engine.lanes import minimum_teams
     from haplotype_reconstruction.science.assembly.refinement.costs import component_task_bytes, component_work
     from haplotype_reconstruction.science.assembly.refinement.run import bin_floor, macro_context
     from haplotype_reconstruction.stages.framework import Expansion
@@ -141,66 +142,85 @@ def refine(
         preserve_self_gate=bool(state.level == 1 and joined.record.stop_reason is None),
     )
     records = None if session.records is None else session.records.scoped(refined_key(state.level))
-    tasks = []
     results: list[Any] = []
+    pending_specs: list[tuple[int, FounderComponent, tuple[PreparedPanel, ...], Any, tuple, RecordCapability | None, Any, int, int]] = []
     started = perf_counter()
-    for number, component in enumerate(joined.components):
-        name = f"{number:05d}"
-        panels = tuple(state.prepared[component.start : component.stop])
-        context = macro_context(component, state.l1_context)
-        incoming = tuple(
-            dict(f)
-            for f in joined.release_alternatives
-            if int(f["start"]) < component.stop and int(f["stop"]) > component.start
-        )
-        bound = None
-        if records is not None:
-            identity = component_derivation(
-                records.identity,
-                component,
-                level=state.level,
-                context=context,
-                parameters=settings,
+    samples = int(session.inputs.evidence.samples)
+    batch_ctx = records.file.batch() if (records is not None and joined.components) else nullcontext()
+    with batch_ctx:
+        for number, component in enumerate(joined.components):
+            name = f"{number:05d}"
+            panels = tuple(state.prepared[component.start : component.stop])
+            context = macro_context(component, state.l1_context)
+            incoming = tuple(
+                dict(f)
+                for f in joined.release_alternatives
+                if int(f["start"]) < component.stop and int(f["stop"]) > component.start
             )
-            bound = RecordCapability(records.file, records.prefix, identity)
-            saved = bound.load(name)
-            if saved is not None:
-                results.append(_decode_component(saved))
-                continue
-        key = replace(session.parent, unit=f"{session.parent.unit}.refine{state.level}.{name}")
-        work = component_work(session.inputs.evidence.samples, sum(panel.sites for panel in panels), component.founders)
+            bound = None
+            if records is not None:
+                identity = component_derivation(
+                    records.identity,
+                    component,
+                    level=state.level,
+                    context=context,
+                    parameters=settings,
+                )
+                bound = RecordCapability(records.file, records.prefix, identity)
+                saved = bound.load(name)
+                if saved is not None:
+                    results.append(_decode_component(saved))
+                    continue
+            key = replace(session.parent, unit=f"{session.parent.unit}.refine{state.level}.{name}")
+            work = component_work(samples, sum(panel.sites for panel in panels), component.founders)
+            # Useful parallelism width for a component: sample-parallel HMM sweeps + K concurrent deletion refits.
+            width = max(1, min(session.max_cores, max(samples, int(component.founders) * 2)))
+            pending_specs.append((number, component, panels, context, incoming, bound, key, work, width))
+            results.append(ResultRef(key))
+    if not pending_specs:
+        return _gather_level(settings, results, records, started)
+    # Give solo/tail straggler components a minimum team sized to their useful width (A35-04 / A35-12)
+    # and submit heaviest components first while preserving genomic component order in `results`.
+    works = [spec[7] for spec in pending_specs]
+    widths = [spec[8] for spec in pending_specs]
+    teams = minimum_teams(works, widths, session.max_cores)
+    tasks = []
+    for spec, team in sorted(
+        zip(pending_specs, teams, strict=True), key=lambda pair: (-pair[0][7], pair[0][0])
+    ):
+        number, component, panels, context, incoming, bound, key, work, width = spec
         working = component_task_bytes(
             panels,
-            session.inputs.evidence.samples,
+            samples,
             component.founders,
             config,
             context=context,
-            cores=session.max_cores,
+            cores=min(session.max_cores, max(team, width)),
             incoming=incoming,
         )
-        task = Task(
-            key,
-            _component_stage,
-            args=(
-                number,
-                component,
-                panels,
-                session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref,
-                context,
-                settings,
-                bound,
-                incoming,
-            ),
-            kwargs=dict(record_fits=work >= FIT_RECORD_WORK),
-            resources=ResourceRequest(1, session.max_cores, working_set_bytes=working, cost=work),
-            # Components are independent (each records its own scope): not pinned, so they run side by side across
-            # the contig's lane rather than one at a time on the parent's worker.
-            thread_argument="cores",
+        tasks.append(
+            Task(
+                key,
+                _component_stage,
+                args=(
+                    number,
+                    component,
+                    panels,
+                    session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref,
+                    context,
+                    settings,
+                    bound,
+                    incoming,
+                ),
+                kwargs=dict(record_fits=work >= FIT_RECORD_WORK),
+                resources=ResourceRequest(
+                    team, max(team, session.max_cores), working_set_bytes=working, cost=work, width=width
+                ),
+                # Components are independent (each records its own scope): not pinned, so they run side by side across
+                # the contig's lane rather than one at a time on the parent's worker.
+                thread_argument="cores",
+            )
         )
-        tasks.append(task)
-        results.append(ResultRef(key))
-    if not tasks:
-        return _gather_level(settings, results, records, started)
     gather = Task(
         replace(session.parent, unit=f"{session.parent.unit}.refine{state.level}.components"),
         _gather_level,

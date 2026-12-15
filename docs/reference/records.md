@@ -8,59 +8,59 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `RefinementCounterAccess`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `fine` | `int` | state | () | 1 | int64 | True | `required` |
-| `coarse` | `int` | state | () | 1 | int64 | True | `required` |
-| `exchange` | `int` | state | () | 1 | int64 | True | `required` |
-| `fine_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `coarse_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `exchange_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `evaluated` | `int` | state | () | 1 | int64 | True | `required` |
-| `false_positive` | `int` | state | () | 1 | int64 | True | `required` |
-| `guard_rejected` | `int` | state | () | 1 | int64 | True | `required` |
-| `guard_shared_tests` | `int` | state | () | 1 | int64 | True | `required` |
-| `guard_relaxed` | `int` | state | () | 1 | int64 | True | `required` |
-| `guard_shared_switches` | `float` | state | () | nats | float64 | True | `required` |
-| `guard_traced_blocks` | `int` | state | () | 1 | int64 | True | `required` |
-| `chain_blocks` | `int` | state | () | 1 | int64 | True | `required` |
-| `ahead_blocks` | `int` | state | () | 1 | int64 | True | `required` |
-| `changed_blocks` | `int` | state | () | 1 | int64 | True | `required` |
-| `exchange_tie` | `int` | state | () | 1 | int64 | True | `required` |
-| `content_tie` | `int` | state | () | 1 | int64 | True | `required` |
-| `tie_wide` | `int` | state | () | 1 | int64 | True | `required` |
-| `content_rounds` | `int` | state | () | 1 | int64 | True | `required` |
-| `round_cap` | `int` | state | () | 1 | int64 | True | `required` |
-| `stale_evaluated` | `int` | state | () | 1 | int64 | True | `required` |
-| `exchange_cap` | `int` | state | () | 1 | int64 | True | `required` |
-| `lex_items` | `int` | state | () | 1 | int64 | True | `required` |
-| `lex_abort` | `int` | state | () | 1 | int64 | True | `required` |
-| `bridge` | `int` | state | () | 1 | int64 | True | `required` |
-| `bridge_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `escape` | `int` | state | () | 1 | int64 | True | `required` |
-| `escape_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `escape_offers` | `int` | state | () | 1 | int64 | True | `required` |
-| `escape_windows` | `int` | state | () | 1 | int64 | True | `required` |
-| `escape_beam_cut` | `int` | state | () | 1 | int64 | True | `required` |
-| `escape_beam_binding` | `int` | state | () | 1 | int64 | True | `required` |
-| `long` | `int` | state | () | 1 | int64 | True | `required` |
-| `long_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `long_offers` | `int` | state | () | 1 | int64 | True | `required` |
-| `long_windows` | `int` | state | () | 1 | int64 | True | `required` |
-| `long_beam_cut` | `int` | state | () | 1 | int64 | True | `required` |
-| `long_beam_binding` | `int` | state | () | 1 | int64 | True | `required` |
-| `long_candidates` | `int` | state | () | 1 | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `fine` | `int` | state | 1 | True | `required` |
+| `coarse` | `int` | state | 1 | True | `required` |
+| `exchange` | `int` | state | 1 | True | `required` |
+| `fine_gain` | `float` | state | nats | True | `required` |
+| `coarse_gain` | `float` | state | nats | True | `required` |
+| `exchange_gain` | `float` | state | nats | True | `required` |
+| `evaluated` | `int` | state | 1 | True | `required` |
+| `false_positive` | `int` | state | 1 | True | `required` |
+| `guard_rejected` | `int` | state | 1 | True | `required` |
+| `guard_shared_tests` | `int` | state | 1 | True | `required` |
+| `guard_relaxed` | `int` | state | 1 | True | `required` |
+| `guard_shared_switches` | `float` | state | nats | True | `required` |
+| `guard_traced_blocks` | `int` | state | 1 | True | `required` |
+| `chain_blocks` | `int` | state | 1 | True | `required` |
+| `ahead_blocks` | `int` | state | 1 | True | `required` |
+| `changed_blocks` | `int` | state | 1 | True | `required` |
+| `exchange_tie` | `int` | state | 1 | True | `required` |
+| `content_tie` | `int` | state | 1 | True | `required` |
+| `tie_wide` | `int` | state | 1 | True | `required` |
+| `content_rounds` | `int` | state | 1 | True | `required` |
+| `round_cap` | `int` | state | 1 | True | `required` |
+| `stale_evaluated` | `int` | state | 1 | True | `required` |
+| `exchange_cap` | `int` | state | 1 | True | `required` |
+| `lex_items` | `int` | state | 1 | True | `required` |
+| `lex_abort` | `int` | state | 1 | True | `required` |
+| `bridge` | `int` | state | 1 | True | `required` |
+| `bridge_gain` | `float` | state | nats | True | `required` |
+| `escape` | `int` | state | 1 | True | `required` |
+| `escape_gain` | `float` | state | nats | True | `required` |
+| `escape_offers` | `int` | state | 1 | True | `required` |
+| `escape_windows` | `int` | state | 1 | True | `required` |
+| `escape_beam_cut` | `int` | state | 1 | True | `required` |
+| `escape_beam_binding` | `int` | state | 1 | True | `required` |
+| `long` | `int` | state | 1 | True | `required` |
+| `long_gain` | `float` | state | nats | True | `required` |
+| `long_offers` | `int` | state | 1 | True | `required` |
+| `long_windows` | `int` | state | 1 | True | `required` |
+| `long_beam_cut` | `int` | state | 1 | True | `required` |
+| `long_beam_binding` | `int` | state | 1 | True | `required` |
+| `long_candidates` | `int` | state | 1 | True | `required` |
 
 ## assembly.WindowOrdinal
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `fit` | `int` | state | () | 1 | int64 | True | `required` |
-| `direction` | `int` | state | () | 1 | int64 | True | `required` |
-| `sweep` | `int` | state | () | 1 | int64 | True | `required` |
-| `template` | `int` | state | () | 1 | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `fit` | `int` | state | 1 | True | `required` |
+| `direction` | `int` | state | 1 | True | `required` |
+| `sweep` | `int` | state | 1 | True | `required` |
+| `template` | `int` | state | 1 | True | `required` |
 
 ## assembly.WindowWorkCounters
 
@@ -68,26 +68,26 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `RefinementCounterAccess`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `window_work_limits` | `int` | state | () | 1 | int | True | `required` |
-| `window_work_calls` | `int` | state | () | 1 | int | True | `required` |
-| `window_work_units` | `int` | state | () | 1 | int | True | `required` |
-| `window_work_retries` | `int` | state | () | 1 | int | True | `required` |
-| `window_work_discarded_focals` | `int` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `window_work_limits` | `int` | state | 1 | True | `required` |
+| `window_work_calls` | `int` | state | 1 | True | `required` |
+| `window_work_units` | `int` | state | 1 | True | `required` |
+| `window_work_retries` | `int` | state | 1 | True | `required` |
+| `window_work_discarded_focals` | `int` | state | 1 | True | `required` |
 
 ## assembly.WindowWorkShape
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `samples` | `int` | state | () | 1 | int | True | `required` |
-| `units` | `int` | state | () | 1 | int | True | `required` |
-| `bins` | `int` | state | () | 1 | int | True | `required` |
-| `founders` | `int` | state | () | 1 | int | True | `required` |
-| `alphabet` | `int` | state | () | 1 | int | True | `required` |
-| `height` | `int` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `samples` | `int` | state | 1 | True | `required` |
+| `units` | `int` | state | 1 | True | `required` |
+| `bins` | `int` | state | 1 | True | `required` |
+| `founders` | `int` | state | 1 | True | `required` |
+| `alphabet` | `int` | state | 1 | True | `required` |
+| `height` | `int` | state | 1 | True | `required` |
 
 ## assembly.WindowAccount
 
@@ -95,40 +95,40 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `RefinementCounterAccess`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `status` | `int` | state | () | 1 | int | True | `required` |
-| `work_limit` | `bool` | state | () | 1 | bool | True | `required` |
-| `work_phase` | `int` | state | () | 1 | int | True | `required` |
-| `work_retries` | `int` | state | () | 1 | int | True | `required` |
-| `work_discarded` | `int` | state | () | 1 | int | True | `required` |
-| `account_scope` | `str` | state | () | 1 | str | True | `required` |
-| `work_budget` | `int` | state | () | 1 | int | True | `required` |
-| `work_used` | `int` | state | () | 1 | int | True | `required` |
-| `phase_work` | `tuple[int, ...]` | state | ('16',) | 1 | int | True | `required` |
-| `work_quantum` | `int` | state | () | 1 | int | True | `required` |
-| `work_used_units` | `int` | state | () | 1 | int | True | `required` |
-| `phase_work_units` | `tuple[int, ...]` | state | ('16',) | 1 | int | True | `required` |
-| `work_coefficient` | `int` | state | () | 1 | int | True | `required` |
-| `work_shape` | `WindowWorkShape` | state | () | 1 | WindowWorkShape | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `status` | `int` | state | 1 | True | `required` |
+| `work_limit` | `bool` | state | 1 | True | `required` |
+| `work_phase` | `int` | state | 1 | True | `required` |
+| `work_retries` | `int` | state | 1 | True | `required` |
+| `work_discarded` | `int` | state | 1 | True | `required` |
+| `account_scope` | `str` | state | 1 | True | `required` |
+| `work_budget` | `int` | state | 1 | True | `required` |
+| `work_used` | `int` | state | 1 | True | `required` |
+| `phase_work` | `tuple[int, ...]` | state | 1 | True | `required` |
+| `work_quantum` | `int` | state | 1 | True | `required` |
+| `work_used_units` | `int` | state | 1 | True | `required` |
+| `phase_work_units` | `tuple[int, ...]` | state | 1 | True | `required` |
+| `work_coefficient` | `int` | state | 1 | True | `required` |
+| `work_shape` | `WindowWorkShape` | state | 1 | True | `required` |
 
 ## assembly.WindowRangeAlphabet
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `encoding` | `str` | state | () | 1 | str | True | `required` |
-| `sizes` | `tuple[int, ...]` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `encoding` | `str` | state | 1 | True | `required` |
+| `sizes` | `tuple[int, ...]` | state | 1 | True | `required` |
 
 ## assembly.WindowPathAlphabet
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `encoding` | `str` | state | () | 1 | str | True | `required` |
-| `paths` | `tuple[tuple[tuple[int, ...], ...], ...]` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `encoding` | `str` | state | 1 | True | `required` |
+| `paths` | `tuple[tuple[tuple[int, ...], ...], ...]` | state | 1 | True | `required` |
 
 ## assembly.WindowDomain
 
@@ -136,295 +136,295 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `RefinementCounterAccess`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `kind` | `str` | state | () | 1 | str | True | `required` |
-| `block_start` | `int` | state | () | block | int64 | True | `required` |
-| `block_stop` | `int` | state | () | block | int64 | True | `required` |
-| `source_component_start` | `int` | state | () | block | int64 | True | `required` |
-| `source_component_stop` | `int` | state | () | block | int64 | True | `required` |
-| `source_panel` | `tuple[tuple[int, ...], ...]` | state | () | 1 | int64 | True | `required` |
-| `focals` | `tuple[int, ...]` | state | () | 1 | int64 | True | `required` |
-| `unit_spans` | `tuple[tuple[int, int], ...]` | state | () | block | int64 | True | `required` |
-| `alphabet` | `WindowRangeAlphabet &#124; WindowPathAlphabet` | state | () | 1 | WindowAlphabet | True | `required` |
-| `paths_per_focal` | `int` | state | () | 1 | int64 | True | `required` |
-| `convention_reversed` | `bool` | state | () | 1 | bool | True | `required` |
-| `complete_conditional_domain` | `bool` | state | () | 1 | bool | True | `required` |
-| `evaluated` | `bool` | state | () | 1 | bool | True | `required` |
-| `meaning` | `str` | state | () | 1 | str | True | `required` |
-| `account` | `WindowAccount` | state | () | 1 | WindowAccount | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `kind` | `str` | state | 1 | True | `required` |
+| `block_start` | `int` | state | block | True | `required` |
+| `block_stop` | `int` | state | block | True | `required` |
+| `source_component_start` | `int` | state | block | True | `required` |
+| `source_component_stop` | `int` | state | block | True | `required` |
+| `source_panel` | `tuple[tuple[int, ...], ...]` | state | 1 | True | `required` |
+| `focals` | `tuple[int, ...]` | state | 1 | True | `required` |
+| `unit_spans` | `tuple[tuple[int, int], ...]` | state | block | True | `required` |
+| `alphabet` | `WindowRangeAlphabet &#124; WindowPathAlphabet` | state | 1 | True | `required` |
+| `paths_per_focal` | `int` | state | 1 | True | `required` |
+| `convention_reversed` | `bool` | state | 1 | True | `required` |
+| `complete_conditional_domain` | `bool` | state | 1 | True | `required` |
+| `evaluated` | `bool` | state | 1 | True | `required` |
+| `meaning` | `str` | state | 1 | True | `required` |
+| `account` | `WindowAccount` | state | 1 | True | `required` |
 
 ## assembly.JoinSettings
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `linker` | `LinkerParameters` | state | () | 1 | LinkerParameters | True | `required` |
-| `join` | `JoinParameters` | state | () | 1 | JoinParameters | True | `required` |
-| `count_rule` | `CountRuleParameters` | state | () | 1 | CountRuleParameters | True | `required` |
-| `recombination_tolerance` | `float` | state | () | 1 | float64 | True | `required` |
-| `level_one` | `bool` | state | () | 1 | bool | True | `required` |
-| `genetic_map` | `ChromosomeGeneticMap` | state | () | 1 | ChromosomeGeneticMap | True | `required` |
-| `reverse` | `bool` | state | () | 1 | bool | True | `False` |
-| `tie_keep` | `tuple[str, ...]` | state | () | 1 | tuple[str, ...] | True | `()` |
-| `corrected` | `bool` | state | () | 1 | bool | True | `False` |
-| `census` | `Callable[[TieCensus], None] &#124; None` | diagnostic | () | 1 | census capability | False | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `linker` | `LinkerParameters` | state | 1 | True | `required` |
+| `join` | `JoinParameters` | state | 1 | True | `required` |
+| `count_rule` | `CountRuleParameters` | state | 1 | True | `required` |
+| `recombination_tolerance` | `float` | state | 1 | True | `required` |
+| `level_one` | `bool` | state | 1 | True | `required` |
+| `genetic_map` | `ChromosomeGeneticMap` | state | 1 | True | `required` |
+| `reverse` | `bool` | state | 1 | True | `False` |
+| `tie_keep` | `tuple[str, ...]` | state | 1 | True | `()` |
+| `corrected` | `bool` | state | 1 | True | `False` |
+| `census` | `Callable[[TieCensus], None] &#124; None` | diagnostic | 1 | False | `None` |
 
 ## assembly.JoinInputs
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `blocks` | `tuple[ComponentPanel, ...]` | state | () | 1 | tuple[ComponentPanel, ...] | True | `required` |
-| `gl` | `NDArray[np.float32]` | evidence | ('S', 'L', '3') | 1 | float32 | True | `required` |
-| `offsets` | `NDArray[np.int64]` | state | ('n+1',) | site | int64 | True | `required` |
-| `samples` | `NDArray[np.int64]` | state | ('S',) | 1 | int64 | True | `required` |
-| `cohort` | `NDArray[np.float64] &#124; None` | state | ('L', '3') | probability | float64 | True | `None` |
-| `plain` | `NDArray[np.float32] &#124; NDArray[np.float64] &#124; None` | evidence | ('N', 'L_contig', '3') | 1 | float32 | True | `None` |
-| `columns` | `NDArray[np.int64] &#124; None` | state | ('L',) | site | int64 | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `blocks` | `tuple[ComponentPanel, ...]` | state | 1 | True | `required` |
+| `gl` | `NDArray[np.float32]` | evidence | 1 | True | `required` |
+| `offsets` | `NDArray[np.int64]` | state | site | True | `required` |
+| `samples` | `NDArray[np.int64]` | state | 1 | True | `required` |
+| `cohort` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
+| `plain` | `NDArray[np.float32] &#124; NDArray[np.float64] &#124; None` | evidence | 1 | True | `None` |
+| `columns` | `NDArray[np.int64] &#124; None` | state | site | True | `None` |
 
 ## assembly.ReleaseFamily
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `start` | `int` | state | () | block | int64 | True | `required` |
-| `stop` | `int` | state | () | block | int64 | True | `required` |
-| `panels` | `tuple[NDArray[np.int32], ...]` | call | ('A', 'K_a', 'B') | 1 | int32 | True | `required` |
-| `reason` | `str` | state | () | 1 | str | True | `required` |
-| `status` | `str` | state | () | 1 | str | True | `required` |
-| `unresolved_search` | `bool` | state | () | 1 | bool | True | `required` |
-| `source_decision` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `objective` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `values` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `minimum_switches` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `representative_prior` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `replay_panels` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `cycle_excluded_panels` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `selected_panel` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `source_passes` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `enumeration_scope` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `source_replay_complete` | `bool &#124; None` | state | () | 1 | bool | True | `None` |
-| `source_search_certified` | `bool &#124; None` | state | () | 1 | bool | True | `None` |
-| `source_choices` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `shadow` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `shadow_alternatives` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `count_unverified` | `bool &#124; None` | diagnostic | () | 1 | bool | True | `None` |
-| `cause` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `domain_size` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `evaluated` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `scope` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `source_count_key` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `source_count_kind` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `source_count_round` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `source_role` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `source_fit` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `source_reason` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `scores` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `branch` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `input_families` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `joint_combinations` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `lost_usable_sites` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `usable_site_reference` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `source_level` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `window_domains` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `window_domains_scope` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `domain_basis` | `Any` | state | () | 1 | source provenance | True | `None` |
-| `_present` | `tuple[str, ...]` | state | () | 1 | tuple[str, ...] | True | `()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `start` | `int` | state | block | True | `required` |
+| `stop` | `int` | state | block | True | `required` |
+| `panels` | `tuple[NDArray[np.int32], ...]` | call | 1 | True | `required` |
+| `reason` | `str` | state | 1 | True | `required` |
+| `status` | `str` | state | 1 | True | `required` |
+| `unresolved_search` | `bool` | state | 1 | True | `required` |
+| `source_decision` | `str &#124; None` | state | 1 | True | `None` |
+| `objective` | `str &#124; None` | state | 1 | True | `None` |
+| `values` | `Any` | state | 1 | True | `None` |
+| `minimum_switches` | `Any` | state | 1 | True | `None` |
+| `representative_prior` | `str &#124; None` | state | 1 | True | `None` |
+| `replay_panels` | `Any` | state | 1 | True | `None` |
+| `cycle_excluded_panels` | `Any` | state | 1 | True | `None` |
+| `selected_panel` | `Any` | state | 1 | True | `None` |
+| `source_passes` | `Any` | state | 1 | True | `None` |
+| `enumeration_scope` | `Any` | state | 1 | True | `None` |
+| `source_replay_complete` | `bool &#124; None` | state | 1 | True | `None` |
+| `source_search_certified` | `bool &#124; None` | state | 1 | True | `None` |
+| `source_choices` | `Any` | state | 1 | True | `None` |
+| `shadow` | `Any` | state | 1 | True | `None` |
+| `shadow_alternatives` | `Any` | state | 1 | True | `None` |
+| `count_unverified` | `bool &#124; None` | diagnostic | 1 | True | `None` |
+| `cause` | `str &#124; None` | state | 1 | True | `None` |
+| `domain_size` | `int &#124; None` | state | 1 | True | `None` |
+| `evaluated` | `int &#124; None` | state | 1 | True | `None` |
+| `scope` | `Any` | state | 1 | True | `None` |
+| `source_count_key` | `Any` | state | 1 | True | `None` |
+| `source_count_kind` | `str &#124; None` | state | 1 | True | `None` |
+| `source_count_round` | `int &#124; None` | state | 1 | True | `None` |
+| `source_role` | `str &#124; None` | state | 1 | True | `None` |
+| `source_fit` | `Any` | state | 1 | True | `None` |
+| `source_reason` | `str &#124; None` | state | 1 | True | `None` |
+| `scores` | `Any` | state | 1 | True | `None` |
+| `branch` | `str &#124; None` | state | 1 | True | `None` |
+| `input_families` | `Any` | state | 1 | True | `None` |
+| `joint_combinations` | `int &#124; None` | state | 1 | True | `None` |
+| `lost_usable_sites` | `int &#124; None` | state | 1 | True | `None` |
+| `usable_site_reference` | `str &#124; None` | state | 1 | True | `None` |
+| `source_level` | `int &#124; None` | state | 1 | True | `None` |
+| `window_domains` | `Any` | state | 1 | True | `None` |
+| `window_domains_scope` | `Any` | state | 1 | True | `None` |
+| `domain_basis` | `Any` | state | 1 | True | `None` |
+| `_present` | `tuple[str, ...]` | state | 1 | True | `()` |
 
 ## assembly.JoinTask
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `index` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `components` | `tuple[FounderComponent, ...]` | state | () | 1 | tuple[FounderComponent, ...] | True | `required` |
-| `prepared` | `tuple[PreparedPanel, ...]` | state | () | 1 | tuple[PreparedPanel, ...] | True | `required` |
-| `samples` | `NDArray[np.int64]` | state | ('S',) | 1 | int64 | True | `required` |
-| `settings` | `JoinSettings` | state | () | 1 | JoinSettings | True | `required` |
-| `branches` | `tuple[tuple[FounderComponent, ...], ...]` | state | () | 1 | tuple[tuple[FounderComponent, ...], ...] | True | `()` |
-| `branch_sources` | `tuple[ReleaseFamily, ...]` | state | () | 1 | tuple[ReleaseFamily, ...] | True | `()` |
-| `common_mask_lost` | `int` | state | () | 1 | int64 | True | `0` |
-| `common_usable` | `tuple[NDArray[np.bool_], ...]` | state | () | 1 | tuple[NDArray[np.bool_], ...] | True | `()` |
-| `common_usable_lost` | `int` | state | () | 1 | int64 | True | `0` |
-| `overflow` | `bool` | state | () | 1 | bool | True | `False` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `index` | `int` | diagnostic | 1 | True | `required` |
+| `components` | `tuple[FounderComponent, ...]` | state | 1 | True | `required` |
+| `prepared` | `tuple[PreparedPanel, ...]` | state | 1 | True | `required` |
+| `samples` | `NDArray[np.int64]` | state | 1 | True | `required` |
+| `settings` | `JoinSettings` | state | 1 | True | `required` |
+| `branches` | `tuple[tuple[FounderComponent, ...], ...]` | state | 1 | True | `()` |
+| `branch_sources` | `tuple[ReleaseFamily, ...]` | state | 1 | True | `()` |
+| `common_mask_lost` | `int` | state | 1 | True | `0` |
+| `common_usable` | `tuple[NDArray[np.bool_], ...]` | state | 1 | True | `()` |
+| `common_usable_lost` | `int` | state | 1 | True | `0` |
+| `overflow` | `bool` | state | 1 | True | `False` |
 
 ## assembly.JoinRecord
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `index` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `rows` | `NDArray[np.int32]` | state | ('K', 'B') | 1 | int32 | True | `required` |
-| `log_likelihood` | `float` | state | () | nats | float64 | True | `required` |
-| `summary` | `JoinSummaryView &#124; None` | state | () | 1 | JoinSummary | True | `required` |
-| `seconds` | `float` | diagnostic | () | s | float64 | True | `0.0` |
-| `release_alternatives` | `tuple[ReleaseFamily, ...]` | state | () | 1 | tuple[ReleaseFamily, ...] | True | `()` |
-| `minimum_switches` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `shadow` | `Mapping[str, Any] &#124; None` | state | () | 1 | Mapping[str, Any] &#124; None | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `index` | `int` | diagnostic | 1 | True | `required` |
+| `rows` | `NDArray[np.int32]` | state | 1 | True | `required` |
+| `log_likelihood` | `float` | state | nats | True | `required` |
+| `summary` | `JoinSummaryView &#124; None` | state | 1 | True | `required` |
+| `seconds` | `float` | diagnostic | s | True | `0.0` |
+| `release_alternatives` | `tuple[ReleaseFamily, ...]` | state | 1 | True | `()` |
+| `minimum_switches` | `int &#124; None` | state | 1 | True | `None` |
+| `shadow` | `Mapping[str, Any] &#124; None` | state | 1 | True | `None` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.LevelRecord
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `level` | `int` | state | () | 1 | int64 | True | `required` |
-| `batch_size` | `int` | state | () | 1 | int64 | True | `required` |
-| `components_before` | `int` | state | () | 1 | int64 | True | `required` |
-| `components_after` | `int` | state | () | 1 | int64 | True | `required` |
-| `stop_reason` | `str &#124; None` | state | () | 1 | str | True | `required` |
-| `plan` | `tuple[tuple[int, int, str &#124; None], ...]` | state | () | 1 | tuple[tuple[int, int, str &#124; None], ...] | True | `required` |
-| `joins` | `tuple[JoinSummaryView, ...]` | state | ('J',) | 1 | JoinSummary | True | `required` |
-| `log_likelihoods` | `tuple[float, ...]` | state | () | nats | tuple[float, ...] | True | `required` |
-| `reused_joins` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `boundary_joint` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `required` |
-| `refinement` | `Mapping[str, Any] &#124; None` | state | () | 1 | LevelSummary payload | True | `None` |
-| `elapsed_seconds` | `float` | diagnostic | () | s | float64 | True | `0.0` |
-| `refinement_elapsed_seconds` | `float &#124; None` | diagnostic | () | s | float64 | True | `None` |
-| `shadows` | `tuple[Mapping[str, Any], ...]` | diagnostic | () | 1 | tuple[Mapping[str, Any], ...] | True | `()` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `level` | `int` | state | 1 | True | `required` |
+| `batch_size` | `int` | state | 1 | True | `required` |
+| `components_before` | `int` | state | 1 | True | `required` |
+| `components_after` | `int` | state | 1 | True | `required` |
+| `stop_reason` | `str &#124; None` | state | 1 | True | `required` |
+| `plan` | `tuple[tuple[int, int, str &#124; None], ...]` | state | 1 | True | `required` |
+| `joins` | `tuple[JoinSummaryView, ...]` | state | 1 | True | `required` |
+| `log_likelihoods` | `tuple[float, ...]` | state | nats | True | `required` |
+| `reused_joins` | `int` | diagnostic | 1 | True | `required` |
+| `boundary_joint` | `tuple[int, ...]` | state | 1 | True | `required` |
+| `refinement` | `Mapping[str, Any] &#124; None` | state | 1 | True | `None` |
+| `elapsed_seconds` | `float` | diagnostic | s | True | `0.0` |
+| `refinement_elapsed_seconds` | `float &#124; None` | diagnostic | s | True | `None` |
+| `shadows` | `tuple[Mapping[str, Any], ...]` | diagnostic | 1 | True | `()` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.ReleaseAxes
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `start` | `int` | state | () | block | int64 | True | `required` |
-| `stop` | `int` | state | () | block | int64 | True | `required` |
-| `rows` | `NDArray[np.int32]` | state | ('K', 'B') | 1 | int32 | True | `required` |
-| `atomic_offsets` | `NDArray[np.int64]` | state | ('B',) | site | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `start` | `int` | state | block | True | `required` |
+| `stop` | `int` | state | block | True | `required` |
+| `rows` | `NDArray[np.int32]` | state | 1 | True | `required` |
+| `atomic_offsets` | `NDArray[np.int64]` | state | site | True | `required` |
 
 ## assembly.ReleaseSegment
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | True | `required` |
-| `calls` | `NDArray[np.int8]` | call | ('K', 'L') | 1 | int8 | True | `required` |
-| `source_component` | `int` | call | () | 1 | int64 | True | `required` |
-| `segment_index` | `int` | call | () | 1 | int64 | True | `required` |
-| `block_start` | `int` | call | () | block | int64 | True | `required` |
-| `block_stop` | `int` | call | () | block | int64 | True | `required` |
-| `source_founder_rows` | `tuple[int, ...]` | call | () | 1 | tuple[int, ...] | True | `required` |
-| `ambiguity` | `tuple[Mapping[str, Any], ...]` | call | () | 1 | tuple[Mapping[str, Any], ...] | True | `required` |
-| `continuation_unverified` | `tuple[Mapping[str, Any], ...]` | call | () | 1 | tuple[Mapping[str, Any], ...] | True | `required` |
-| `count_unverified` | `tuple[Mapping[str, Any], ...]` | diagnostic | () | 1 | tuple[Mapping[str, Any], ...] | True | `required` |
-| `withheld_ambiguous_alleles` | `int` | call | () | 1 | int64 | True | `required` |
-| `r5_withheld_rows` | `tuple[int, ...]` | call | () | 1 | tuple[int, ...] | True | `required` |
-| `first_position` | `int` | report | () | bp | int64 | True | `required` |
-| `last_position` | `int` | report | () | bp | int64 | True | `required` |
-| `markers` | `int` | report | () | 1 | int64 | True | `required` |
-| `called_alleles` | `int` | report | () | 1 | int64 | True | `required` |
-| `missing_alleles` | `int` | report | () | 1 | int64 | True | `required` |
-| `withheld_unobserved_alleles` | `int` | report | () | 1 | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `calls` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `source_component` | `int` | call | 1 | True | `required` |
+| `segment_index` | `int` | call | 1 | True | `required` |
+| `block_start` | `int` | call | block | True | `required` |
+| `block_stop` | `int` | call | block | True | `required` |
+| `source_founder_rows` | `tuple[int, ...]` | call | 1 | True | `required` |
+| `ambiguity` | `tuple[Mapping[str, Any], ...]` | call | 1 | True | `required` |
+| `continuation_unverified` | `tuple[Mapping[str, Any], ...]` | call | 1 | True | `required` |
+| `count_unverified` | `tuple[Mapping[str, Any], ...]` | diagnostic | 1 | True | `required` |
+| `withheld_ambiguous_alleles` | `int` | call | 1 | True | `required` |
+| `r5_withheld_rows` | `tuple[int, ...]` | call | 1 | True | `required` |
+| `first_position` | `int` | report | bp | True | `required` |
+| `last_position` | `int` | report | bp | True | `required` |
+| `markers` | `int` | report | 1 | True | `required` |
+| `called_alleles` | `int` | report | 1 | True | `required` |
+| `missing_alleles` | `int` | report | 1 | True | `required` |
+| `withheld_unobserved_alleles` | `int` | report | 1 | True | `required` |
 
 ## assembly.FounderIdentityFlag
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `export_component` | `int` | report | () | 1 | int64 | True | `required` |
-| `founder_row` | `int` | report | () | 1 | int64 | True | `required` |
-| `source_component` | `int` | report | () | 1 | int64 | True | `required` |
-| `source_row` | `int` | report | () | 1 | int64 | True | `required` |
-| `block` | `int` | report | () | block | int64 | True | `required` |
-| `left_position` | `int` | report | () | bp | int64 | True | `required` |
-| `right_position` | `int` | report | () | bp | int64 | True | `required` |
-| `left_local_row` | `int` | report | () | 1 | int64 | True | `required` |
-| `right_local_row` | `int` | report | () | 1 | int64 | True | `required` |
-| `left_partner_component` | `int` | report | () | 1 | int64 | True | `required` |
-| `left_partners` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `right_partners` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `at_release_break` | `bool` | report | () | 1 | bool | True | `required` |
-| `reason` | `str` | report | () | 1 | str | True | `'local_duplicate_partner_change'` |
-| `method` | `str` | report | () | 1 | str | True | `'duplicate-partner-v1'` |
-| `status` | `str` | report | () | 1 | str | True | `'diagnostic_only'` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `export_component` | `int` | report | 1 | True | `required` |
+| `founder_row` | `int` | report | 1 | True | `required` |
+| `source_component` | `int` | report | 1 | True | `required` |
+| `source_row` | `int` | report | 1 | True | `required` |
+| `block` | `int` | report | block | True | `required` |
+| `left_position` | `int` | report | bp | True | `required` |
+| `right_position` | `int` | report | bp | True | `required` |
+| `left_local_row` | `int` | report | 1 | True | `required` |
+| `right_local_row` | `int` | report | 1 | True | `required` |
+| `left_partner_component` | `int` | report | 1 | True | `required` |
+| `left_partners` | `tuple[int, ...]` | report | 1 | True | `required` |
+| `right_partners` | `tuple[int, ...]` | report | 1 | True | `required` |
+| `at_release_break` | `bool` | report | 1 | True | `required` |
+| `reason` | `str` | report | 1 | True | `'local_duplicate_partner_change'` |
+| `method` | `str` | report | 1 | True | `'duplicate-partner-v1'` |
+| `status` | `str` | report | 1 | True | `'diagnostic_only'` |
 
 ## assembly.FounderRelease
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `segments` | `tuple[ReleaseSegment, ...]` | call | () | 1 | tuple[ReleaseSegment, ...] | True | `required` |
-| `carrier_withheld_by_component` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `unobserved_founder_alleles` | `int` | report | () | 1 | int64 | True | `required` |
-| `founder_continuity_breaks` | `int` | call | () | 1 | int64 | True | `required` |
-| `assembly_ambiguous_alleles` | `int` | call | () | 1 | int64 | True | `required` |
-| `assembly_ambiguity_metadata` | `str` | call | () | 1 | str | True | `required` |
-| `assembly_continuation_unverified_records` | `int` | call | () | 1 | int64 | True | `required` |
-| `assembly_count_unverified_records` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `identity_flags` | `tuple[FounderIdentityFlag, ...]` | report | () | 1 | tuple[FounderIdentityFlag, ...] | True | `()` |
-| `refit_ambiguous_alleles` | `int` | report | () | 1 | int64 | True | `0` |
-| `work_counters` | `Mapping[str, int]` | diagnostic | () | 1 | Mapping[str, int] | True | `dict()` |
-| `status` | `str` | call | () | 1 | str | True | `'recorded'` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `segments` | `tuple[ReleaseSegment, ...]` | call | 1 | True | `required` |
+| `carrier_withheld_by_component` | `tuple[int, ...]` | report | 1 | True | `required` |
+| `unobserved_founder_alleles` | `int` | report | 1 | True | `required` |
+| `founder_continuity_breaks` | `int` | call | 1 | True | `required` |
+| `assembly_ambiguous_alleles` | `int` | call | 1 | True | `required` |
+| `assembly_ambiguity_metadata` | `str` | call | 1 | True | `required` |
+| `assembly_continuation_unverified_records` | `int` | call | 1 | True | `required` |
+| `assembly_count_unverified_records` | `int` | diagnostic | 1 | True | `required` |
+| `identity_flags` | `tuple[FounderIdentityFlag, ...]` | report | 1 | True | `()` |
+| `refit_ambiguous_alleles` | `int` | report | 1 | True | `0` |
+| `work_counters` | `Mapping[str, int]` | diagnostic | 1 | True | `dict()` |
+| `status` | `str` | call | 1 | True | `'recorded'` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.CompletionProduct
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `prepared` | `tuple[PreparedPanel, ...]` | call | () | 1 | tuple[PreparedPanel, ...] | True | `required` |
-| `summary` | `Mapping[str, Any]` | report | () | 1 | Mapping[str, Any] | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `prepared` | `tuple[PreparedPanel, ...]` | call | 1 | True | `required` |
+| `summary` | `Mapping[str, Any]` | report | 1 | True | `required` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.JoinedLevel
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `components` | `tuple[FounderComponent, ...]` | state | () | 1 | tuple[FounderComponent, ...] | True | `required` |
-| `record` | `LevelRecord` | state | () | 1 | LevelRecord | True | `required` |
-| `release_alternatives` | `tuple[ReleaseFamily, ...]` | state | () | 1 | tuple[ReleaseFamily, ...] | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `components` | `tuple[FounderComponent, ...]` | state | 1 | True | `required` |
+| `record` | `LevelRecord` | state | 1 | True | `required` |
+| `release_alternatives` | `tuple[ReleaseFamily, ...]` | state | 1 | True | `required` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.RefinedLevel
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `components` | `tuple[FounderComponent, ...]` | state | () | 1 | tuple[FounderComponent, ...] | True | `required` |
-| `summary` | `Mapping[str, Any]` | report | () | 1 | Mapping[str, Any] | True | `required` |
-| `release_alternatives` | `tuple[ReleaseFamily, ...]` | state | () | 1 | tuple[ReleaseFamily, ...] | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `components` | `tuple[FounderComponent, ...]` | state | 1 | True | `required` |
+| `summary` | `Mapping[str, Any]` | report | 1 | True | `required` |
+| `release_alternatives` | `tuple[ReleaseFamily, ...]` | state | 1 | True | `required` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.AssemblyProduct
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `components` | `tuple[FounderComponent, ...]` | call | () | 1 | tuple[FounderComponent, ...] | True | `required` |
-| `levels` | `tuple[LevelRecord, ...]` | report | () | 1 | tuple[LevelRecord, ...] | True | `required` |
-| `release_alternatives` | `tuple[ReleaseFamily, ...]` | call | () | 1 | tuple[ReleaseFamily, ...] | True | `required` |
-| `prepared` | `tuple[PreparedPanel, ...]` | call | () | 1 | tuple[PreparedPanel, ...] | False | `()` |
-| `exchange` | `Mapping[str, Any] &#124; None` | call | () | 1 | Mapping[str, Any] &#124; None | False | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `components` | `tuple[FounderComponent, ...]` | call | 1 | True | `required` |
+| `levels` | `tuple[LevelRecord, ...]` | report | 1 | True | `required` |
+| `release_alternatives` | `tuple[ReleaseFamily, ...]` | call | 1 | True | `required` |
+| `prepared` | `tuple[PreparedPanel, ...]` | call | 1 | False | `()` |
+| `exchange` | `Mapping[str, Any] &#124; None` | call | 1 | False | `None` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.WeakJunction
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `first` | `int` | report | () | block | int | True | `required` |
-| `last` | `int` | report | () | block | int | True | `required` |
-| `pair` | `tuple[int, int]` | report | () | 1 | int | True | `required` |
-| `best_gain` | `float` | report | () | nats | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `first` | `int` | report | block | True | `required` |
+| `last` | `int` | report | block | True | `required` |
+| `pair` | `tuple[int, int]` | report | 1 | True | `required` |
+| `best_gain` | `float` | report | nats | True | `required` |
 
 ## assembly.FitAcceptanceTotals
 
@@ -432,43 +432,43 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `RefinementCounterAccess`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `fine` | `int` | state | () | 1 | int | True | `required` |
-| `coarse` | `int` | state | () | 1 | int | True | `required` |
-| `exchange` | `int` | state | () | 1 | int | True | `required` |
-| `bridge` | `int` | state | () | 1 | int | True | `required` |
-| `escape` | `int` | state | () | 1 | int | True | `required` |
-| `long` | `int` | state | () | 1 | int | True | `required` |
-| `fine_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `coarse_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `exchange_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `bridge_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `escape_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `long_gain` | `float` | state | () | nats | float64 | True | `required` |
-| `long_offers` | `int` | state | () | 1 | int | True | `required` |
-| `escape_offers` | `int` | state | () | 1 | int | True | `required` |
-| `escape_windows` | `int` | state | () | 1 | int | True | `required` |
-| `escape_beam_cut` | `int` | state | () | 1 | int | True | `required` |
-| `escape_beam_binding` | `int` | state | () | 1 | int | True | `required` |
-| `long_windows` | `int` | state | () | 1 | int | True | `required` |
-| `long_beam_cut` | `int` | state | () | 1 | int | True | `required` |
-| `long_beam_binding` | `int` | state | () | 1 | int | True | `required` |
-| `long_candidates` | `int` | state | () | 1 | int | True | `required` |
-| `evaluated` | `int` | state | () | 1 | int | True | `required` |
-| `false_positive` | `int` | state | () | 1 | int | True | `required` |
-| `guard_rejected` | `int` | state | () | 1 | int | True | `required` |
-| `guard_shared_tests` | `int` | state | () | 1 | int | True | `required` |
-| `guard_relaxed` | `int` | state | () | 1 | int | True | `required` |
-| `guard_shared_switches` | `float` | state | () | nats | float64 | True | `required` |
-| `guard_traced_blocks` | `int` | state | () | 1 | int | True | `required` |
-| `changed_blocks` | `int` | state | () | 1 | int | True | `required` |
-| `content_rounds` | `int` | state | () | 1 | int | True | `required` |
-| `round_cap` | `int` | state | () | 1 | int | True | `required` |
-| `stale_evaluated` | `int` | state | () | 1 | int | True | `required` |
-| `exchange_cap` | `int` | state | () | 1 | int | True | `required` |
-| `lex_items` | `int` | state | () | 1 | int | True | `required` |
-| `lex_abort` | `int` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `fine` | `int` | state | 1 | True | `required` |
+| `coarse` | `int` | state | 1 | True | `required` |
+| `exchange` | `int` | state | 1 | True | `required` |
+| `bridge` | `int` | state | 1 | True | `required` |
+| `escape` | `int` | state | 1 | True | `required` |
+| `long` | `int` | state | 1 | True | `required` |
+| `fine_gain` | `float` | state | nats | True | `required` |
+| `coarse_gain` | `float` | state | nats | True | `required` |
+| `exchange_gain` | `float` | state | nats | True | `required` |
+| `bridge_gain` | `float` | state | nats | True | `required` |
+| `escape_gain` | `float` | state | nats | True | `required` |
+| `long_gain` | `float` | state | nats | True | `required` |
+| `long_offers` | `int` | state | 1 | True | `required` |
+| `escape_offers` | `int` | state | 1 | True | `required` |
+| `escape_windows` | `int` | state | 1 | True | `required` |
+| `escape_beam_cut` | `int` | state | 1 | True | `required` |
+| `escape_beam_binding` | `int` | state | 1 | True | `required` |
+| `long_windows` | `int` | state | 1 | True | `required` |
+| `long_beam_cut` | `int` | state | 1 | True | `required` |
+| `long_beam_binding` | `int` | state | 1 | True | `required` |
+| `long_candidates` | `int` | state | 1 | True | `required` |
+| `evaluated` | `int` | state | 1 | True | `required` |
+| `false_positive` | `int` | state | 1 | True | `required` |
+| `guard_rejected` | `int` | state | 1 | True | `required` |
+| `guard_shared_tests` | `int` | state | 1 | True | `required` |
+| `guard_relaxed` | `int` | state | 1 | True | `required` |
+| `guard_shared_switches` | `float` | state | nats | True | `required` |
+| `guard_traced_blocks` | `int` | state | 1 | True | `required` |
+| `changed_blocks` | `int` | state | 1 | True | `required` |
+| `content_rounds` | `int` | state | 1 | True | `required` |
+| `round_cap` | `int` | state | 1 | True | `required` |
+| `stale_evaluated` | `int` | state | 1 | True | `required` |
+| `exchange_cap` | `int` | state | 1 | True | `required` |
+| `lex_items` | `int` | state | 1 | True | `required` |
+| `lex_abort` | `int` | state | 1 | True | `required` |
 
 ## assembly.FitWorkCounters
 
@@ -476,268 +476,268 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `RefinementCounterAccess`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `windows` | `int` | state | () | 1 | int | True | `0` |
-| `templates_solved` | `int` | state | () | 1 | int | True | `0` |
-| `templates_reused` | `int` | state | () | 1 | int | True | `0` |
-| `dp` | `int` | state | () | 1 | int | True | `0` |
-| `fixing_dps` | `int` | state | () | 1 | int | True | `0` |
-| `beam_truncations` | `int` | state | () | 1 | int | True | `0` |
-| `beam_fallbacks` | `int` | state | () | 1 | int | True | `0` |
-| `guard_shared_tests` | `int` | state | () | 1 | int | True | `0` |
-| `guard_traced_blocks` | `int` | state | () | 1 | int | True | `0` |
-| `content_rounds` | `int` | state | () | 1 | int | True | `0` |
-| `round_cap` | `int` | state | () | 1 | int | True | `0` |
-| `stale_evaluated` | `int` | state | () | 1 | int | True | `0` |
-| `exchange_cap` | `int` | state | () | 1 | int | True | `0` |
-| `escape_windows` | `int` | state | () | 1 | int | True | `0` |
-| `escape_beam_cut` | `int` | state | () | 1 | int | True | `0` |
-| `escape_beam_binding` | `int` | state | () | 1 | int | True | `0` |
-| `long_windows` | `int` | state | () | 1 | int | True | `0` |
-| `long_beam_cut` | `int` | state | () | 1 | int | True | `0` |
-| `long_beam_binding` | `int` | state | () | 1 | int | True | `0` |
-| `long_candidates` | `int` | state | () | 1 | int | True | `0` |
-| `lex_items` | `int` | state | () | 1 | int | True | `0` |
-| `lex_abort` | `int` | state | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `windows` | `int` | state | 1 | True | `0` |
+| `templates_solved` | `int` | state | 1 | True | `0` |
+| `templates_reused` | `int` | state | 1 | True | `0` |
+| `dp` | `int` | state | 1 | True | `0` |
+| `fixing_dps` | `int` | state | 1 | True | `0` |
+| `beam_truncations` | `int` | state | 1 | True | `0` |
+| `beam_fallbacks` | `int` | state | 1 | True | `0` |
+| `guard_shared_tests` | `int` | state | 1 | True | `0` |
+| `guard_traced_blocks` | `int` | state | 1 | True | `0` |
+| `content_rounds` | `int` | state | 1 | True | `0` |
+| `round_cap` | `int` | state | 1 | True | `0` |
+| `stale_evaluated` | `int` | state | 1 | True | `0` |
+| `exchange_cap` | `int` | state | 1 | True | `0` |
+| `escape_windows` | `int` | state | 1 | True | `0` |
+| `escape_beam_cut` | `int` | state | 1 | True | `0` |
+| `escape_beam_binding` | `int` | state | 1 | True | `0` |
+| `long_windows` | `int` | state | 1 | True | `0` |
+| `long_beam_cut` | `int` | state | 1 | True | `0` |
+| `long_beam_binding` | `int` | state | 1 | True | `0` |
+| `long_candidates` | `int` | state | 1 | True | `0` |
+| `lex_items` | `int` | state | 1 | True | `0` |
+| `lex_abort` | `int` | state | 1 | True | `0` |
 
 ## assembly.FitSummary
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `label` | `str` | state | () | 1 | str | True | `required` |
-| `founders` | `int` | call | () | 1 | int | True | `required` |
-| `F0` | `float` | state | () | nats | float64 | True | `required` |
-| `F` | `float` | state | () | nats | float64 | True | `required` |
-| `converged` | `bool` | call | () | 1 | bool | True | `required` |
-| `sweeps` | `int` | state | () | 1 | int | True | `required` |
-| `first` | `str` | state | () | 1 | str | True | `required` |
-| `F_fwd` | `float` | state | () | nats | float64 | True | `required` |
-| `F_rev` | `float &#124; None` | state | () | nats | float64 | True | `required` |
-| `max_frontier` | `int` | state | () | 1 | int | True | `required` |
-| `frontier_fallbacks` | `int` | state | () | 1 | int | True | `required` |
-| `accepted` | `FitAcceptanceTotals` | state | () | 1 | FitAcceptanceTotals | True | `required` |
-| `max_deviation` | `float` | state | () | nats | float64 | True | `required` |
-| `tied_panels` | `tuple[tuple[tuple[int, ...], ...], ...]` | state | ('A', 'K', 'B') | 1 | int64 | True | `()` |
-| `tied_scores` | `tuple[float, ...]` | state | ('A',) | nats | float64 | True | `()` |
-| `tied_switches` | `tuple[int, ...]` | state | ('A',) | switch | int64 | True | `()` |
-| `minimum_switches` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `work_counters` | `FitWorkCounters` | state | () | 1 | FitWorkCounters | True | `FitWorkCounters()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `label` | `str` | state | 1 | True | `required` |
+| `founders` | `int` | call | 1 | True | `required` |
+| `F0` | `float` | state | nats | True | `required` |
+| `F` | `float` | state | nats | True | `required` |
+| `converged` | `bool` | call | 1 | True | `required` |
+| `sweeps` | `int` | state | 1 | True | `required` |
+| `first` | `str` | state | 1 | True | `required` |
+| `F_fwd` | `float` | state | nats | True | `required` |
+| `F_rev` | `float &#124; None` | state | nats | True | `required` |
+| `max_frontier` | `int` | state | 1 | True | `required` |
+| `frontier_fallbacks` | `int` | state | 1 | True | `required` |
+| `accepted` | `FitAcceptanceTotals` | state | 1 | True | `required` |
+| `max_deviation` | `float` | state | nats | True | `required` |
+| `tied_panels` | `tuple[tuple[tuple[int, ...], ...], ...]` | state | 1 | True | `()` |
+| `tied_scores` | `tuple[float, ...]` | state | nats | True | `()` |
+| `tied_switches` | `tuple[int, ...]` | state | switch | True | `()` |
+| `minimum_switches` | `int &#124; None` | state | 1 | True | `None` |
+| `work_counters` | `FitWorkCounters` | state | 1 | True | `FitWorkCounters()` |
 
 ## assembly.Fit
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `rows` | `NDArray[np.int64]` | call | ('K', 'B') | 1 | int64 | True | `required` |
-| `summary` | `FitSummary` | state | () | 1 | FitSummary | True | `required` |
-| `weak_junctions` | `tuple[WeakJunction, ...]` | state | () | 1 | tuple[WeakJunction, ...] | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `rows` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `summary` | `FitSummary` | state | 1 | True | `required` |
+| `weak_junctions` | `tuple[WeakJunction, ...]` | state | 1 | True | `required` |
 
 ## assembly.CountDecisionRecord
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `kind` | `str` | state | () | 1 | str | True | `required` |
-| `round` | `str` | state | () | 1 | str | True | `required` |
-| `founders` | `int` | call | () | 1 | int | True | `required` |
-| `skipped_by_bound` | `bool` | state | () | 1 | bool | True | `required` |
-| `accept_larger` | `bool` | call | () | 1 | bool | True | `required` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
-| `bound` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `optimistic_score` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `per_sample_gain_bound` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `per_sample_gain_bound_sample` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `band_bound` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `margin` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `band` | `tuple[float, float] &#124; None` | state | () | nats | tuple[float, float] &#124; None | True | `None` |
-| `refitted` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `()` |
-| `candidate_F` | `tuple &#124; None` | state | () | 1 | tuple &#124; None | True | `None` |
-| `selected` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `selected_F` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `runner_up_margin` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `criterion` | `dict[str, Any] &#124; None` | state | () | 1 | dict[str, Any] &#124; None | True | `None` |
-| `without_sequence` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `()` |
-| `shadow_cells` | `int` | state | () | 1 | int | True | `0` |
-| `shadow_alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `count_unverified` | `tuple` | diagnostic | () | 1 | tuple | True | `()` |
-| `hidden_sequence_failures` | `tuple &#124; None` | state | () | 1 | tuple &#124; None | True | `None` |
-| `larger_fit` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `smaller_fit` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `tied_candidates` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `competitive_fits` | `tuple[str, ...]` | state | ('C',) | 1 | str | True | `()` |
-| `fit_family_evaluations` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `selected_refit_panel` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `tie_decisions` | `tuple &#124; None` | state | () | 1 | tuple &#124; None | True | `None` |
-| `tie_decisions_agree` | `bool &#124; None` | state | () | 1 | bool | True | `None` |
-| `ambiguous_k` | `bool` | state | () | 1 | bool | True | `False` |
-| `alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `unresolved_panels` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `prior` | `str &#124; None` | call | () | 1 | str | True | `None` |
-| `continuation_key` | `str &#124; None` | state | () | 1 | str | True | `None` |
-| `continuation_replayed` | `bool` | state | () | 1 | bool | True | `False` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `3` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `kind` | `str` | state | 1 | True | `required` |
+| `round` | `str` | state | 1 | True | `required` |
+| `founders` | `int` | call | 1 | True | `required` |
+| `skipped_by_bound` | `bool` | state | 1 | True | `required` |
+| `accept_larger` | `bool` | call | 1 | True | `required` |
+| `ambiguous` | `bool` | call | 1 | True | `required` |
+| `bound` | `str &#124; None` | state | 1 | True | `None` |
+| `optimistic_score` | `float &#124; None` | state | nats | True | `None` |
+| `per_sample_gain_bound` | `float &#124; None` | state | nats | True | `None` |
+| `per_sample_gain_bound_sample` | `int &#124; None` | state | 1 | True | `None` |
+| `band_bound` | `float &#124; None` | state | nats | True | `None` |
+| `margin` | `float &#124; None` | state | nats | True | `None` |
+| `band` | `tuple[float, float] &#124; None` | state | nats | True | `None` |
+| `refitted` | `tuple[int, ...]` | state | 1 | True | `()` |
+| `candidate_F` | `tuple &#124; None` | state | 1 | True | `None` |
+| `selected` | `int &#124; None` | state | 1 | True | `None` |
+| `selected_F` | `float &#124; None` | state | nats | True | `None` |
+| `runner_up_margin` | `float &#124; None` | state | nats | True | `None` |
+| `criterion` | `dict[str, Any] &#124; None` | state | 1 | True | `None` |
+| `without_sequence` | `tuple[int, ...]` | state | 1 | True | `()` |
+| `shadow_cells` | `int` | state | 1 | True | `0` |
+| `shadow_alternatives` | `tuple` | state | 1 | True | `()` |
+| `count_unverified` | `tuple` | diagnostic | 1 | True | `()` |
+| `hidden_sequence_failures` | `tuple &#124; None` | state | 1 | True | `None` |
+| `larger_fit` | `str &#124; None` | state | 1 | True | `None` |
+| `smaller_fit` | `str &#124; None` | state | 1 | True | `None` |
+| `tied_candidates` | `tuple` | state | 1 | True | `()` |
+| `competitive_fits` | `tuple[str, ...]` | state | 1 | True | `()` |
+| `fit_family_evaluations` | `tuple` | state | 1 | True | `()` |
+| `selected_refit_panel` | `tuple` | state | 1 | True | `()` |
+| `tie_decisions` | `tuple &#124; None` | state | 1 | True | `None` |
+| `tie_decisions_agree` | `bool &#124; None` | state | 1 | True | `None` |
+| `ambiguous_k` | `bool` | state | 1 | True | `False` |
+| `alternatives` | `tuple` | state | 1 | True | `()` |
+| `unresolved_panels` | `tuple` | state | 1 | True | `()` |
+| `prior` | `str &#124; None` | call | 1 | True | `None` |
+| `continuation_key` | `str &#124; None` | state | 1 | True | `None` |
+| `continuation_replayed` | `bool` | state | 1 | True | `False` |
+| `schema` | `int` | diagnostic | 1 | True | `3` |
 
 ## assembly.BestFReplacement
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `from_fit` | `str` | state | () | 1 | str | True | `required` |
-| `to_fit` | `str` | state | () | 1 | str | True | `required` |
-| `gain` | `float` | state | () | nats | float64 | True | `required` |
-| `recorded` | `tuple[Mapping[str, Any], ...]` | state | () | 1 | recorded count comparisons | True | `required` |
-| `deletion_vs_best_smaller` | `dict[str, Any] &#124; None` | state | () | 1 | dict[str, Any] &#124; None | True | `required` |
-| `addition_vs_best_larger` | `dict[str, Any] &#124; None` | state | () | 1 | dict[str, Any] &#124; None | True | `required` |
-| `own_deletion_test` | `dict[str, Any] &#124; None` | state | () | 1 | dict[str, Any] &#124; None | True | `required` |
-| `fails_own_deletion_test` | `bool &#124; None` | state | () | 1 | bool | True | `required` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `from_fit` | `str` | state | 1 | True | `required` |
+| `to_fit` | `str` | state | 1 | True | `required` |
+| `gain` | `float` | state | nats | True | `required` |
+| `recorded` | `tuple[Mapping[str, Any], ...]` | state | 1 | True | `required` |
+| `deletion_vs_best_smaller` | `dict[str, Any] &#124; None` | state | 1 | True | `required` |
+| `addition_vs_best_larger` | `dict[str, Any] &#124; None` | state | 1 | True | `required` |
+| `own_deletion_test` | `dict[str, Any] &#124; None` | state | 1 | True | `required` |
+| `fails_own_deletion_test` | `bool &#124; None` | state | 1 | True | `required` |
+| `ambiguous` | `bool` | call | 1 | True | `required` |
 
 ## assembly.CountPass
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `rows` | `NDArray[np.int64]` | call | ('K', 'B') | 1 | int64 | True | `required` |
-| `scores` | `NDArray[np.float64]` | state | ('N',) | nats | float64 | True | `required` |
-| `F` | `float` | state | () | nats | float64 | True | `required` |
-| `founders_before` | `int` | state | () | 1 | int | True | `required` |
-| `fits` | `tuple[FitSummary, ...]` | state | () | 1 | FitSummary | True | `required` |
-| `decisions` | `tuple[CountDecisionRecord, ...]` | state | () | 1 | tuple[CountDecisionRecord, ...] | True | `required` |
-| `final_fit` | `str` | call | () | 1 | str | True | `required` |
-| `weak_junctions` | `tuple[WeakJunction, ...]` | state | () | 1 | WeakJunction | True | `required` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
-| `best_f_replacement` | `BestFReplacement &#124; None` | state | () | 1 | BestFReplacement &#124; None | True | `required` |
-| `live_alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `unresolved_alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `continuation_families` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `count_unverified` | `tuple` | diagnostic | () | 1 | tuple | True | `()` |
-| `branch_evaluations` | `int` | state | () | 1 | int | True | `1` |
-| `branch_reused_fits` | `int` | state | () | 1 | int | True | `0` |
-| `branch_status` | `str` | call | () | 1 | str | True | `'none'` |
-| `selected_branch` | `str &#124; None` | call | () | 1 | str | True | `None` |
-| `input_F0` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `count_continuations` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `count_branch_evaluations` | `int` | state | () | 1 | int | True | `0` |
-| `branch_replays` | `int` | state | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `rows` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `scores` | `NDArray[np.float64]` | state | nats | True | `required` |
+| `F` | `float` | state | nats | True | `required` |
+| `founders_before` | `int` | state | 1 | True | `required` |
+| `fits` | `tuple[FitSummary, ...]` | state | 1 | True | `required` |
+| `decisions` | `tuple[CountDecisionRecord, ...]` | state | 1 | True | `required` |
+| `final_fit` | `str` | call | 1 | True | `required` |
+| `weak_junctions` | `tuple[WeakJunction, ...]` | state | 1 | True | `required` |
+| `ambiguous` | `bool` | call | 1 | True | `required` |
+| `best_f_replacement` | `BestFReplacement &#124; None` | state | 1 | True | `required` |
+| `live_alternatives` | `tuple` | state | 1 | True | `()` |
+| `unresolved_alternatives` | `tuple` | state | 1 | True | `()` |
+| `continuation_families` | `tuple` | state | 1 | True | `()` |
+| `count_unverified` | `tuple` | diagnostic | 1 | True | `()` |
+| `branch_evaluations` | `int` | state | 1 | True | `1` |
+| `branch_reused_fits` | `int` | state | 1 | True | `0` |
+| `branch_status` | `str` | call | 1 | True | `'none'` |
+| `selected_branch` | `str &#124; None` | call | 1 | True | `None` |
+| `input_F0` | `float &#124; None` | state | nats | True | `None` |
+| `count_continuations` | `tuple` | state | 1 | True | `()` |
+| `count_branch_evaluations` | `int` | state | 1 | True | `0` |
+| `branch_replays` | `int` | state | 1 | True | `0` |
 
 ## assembly.ComponentRefinement
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `component` | `int` | state | () | 1 | int | True | `required` |
-| `start` | `int` | state | () | 1 | int | True | `required` |
-| `stop` | `int` | state | () | 1 | int | True | `required` |
-| `changed` | `bool` | call | () | 1 | bool | True | `required` |
-| `reason` | `str &#124; None` | call | () | 1 | str | True | `required` |
-| `founders_before` | `int` | state | () | 1 | int | True | `required` |
-| `founders` | `int` | call | () | 1 | int | True | `required` |
-| `F0` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `F` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `changed_local_rows` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `bin_size` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `coarse_units` | `int &#124; None` | state | () | 1 | int | True | `None` |
-| `path_code` | `float &#124; None` | state | () | nats | float64 | True | `None` |
-| `decisions` | `tuple[CountDecisionRecord, ...]` | state | () | 1 | CountDecisionRecord | True | `()` |
-| `fits` | `tuple[FitSummary, ...]` | state | () | 1 | FitSummary | True | `()` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `False` |
-| `final_fit` | `str &#124; None` | call | () | 1 | str | True | `None` |
-| `best_f_replacement` | `BestFReplacement &#124; None` | state | () | 1 | BestFReplacement &#124; None | True | `None` |
-| `weak_label_junctions` | `tuple[WeakJunction, ...]` | state | () | 1 | WeakJunction | True | `()` |
-| `elapsed_seconds` | `float` | diagnostic | () | seconds | float64 | True | `0.0` |
-| `tie_events` | `dict[str, Any]` | state | () | 1 | dict[str, Any] | True | `dict()` |
-| `alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `release_alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `input_alternatives` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `branch_evaluations` | `int` | state | () | 1 | int | True | `1` |
-| `branch_reused_fits` | `int` | state | () | 1 | int | True | `0` |
-| `branch_status` | `str` | call | () | 1 | str | True | `'none'` |
-| `selected_branch` | `str &#124; None` | call | () | 1 | str | True | `None` |
-| `count_continuations` | `tuple` | state | () | 1 | tuple | True | `()` |
-| `count_branch_evaluations` | `int` | state | () | 1 | int | True | `0` |
-| `branch_replays` | `int` | state | () | 1 | int | True | `0` |
-| `work_counters` | `dict[str, Any]` | state | () | 1 | dict[str, Any] | True | `dict()` |
-| `polish` | `dict[str, Any]` | state | () | 1 | dict[str, Any] | True | `dict()` |
-| `window_stop` | `WindowStop &#124; None` | report | () | 1 | WindowStop &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `component` | `int` | state | 1 | True | `required` |
+| `start` | `int` | state | 1 | True | `required` |
+| `stop` | `int` | state | 1 | True | `required` |
+| `changed` | `bool` | call | 1 | True | `required` |
+| `reason` | `str &#124; None` | call | 1 | True | `required` |
+| `founders_before` | `int` | state | 1 | True | `required` |
+| `founders` | `int` | call | 1 | True | `required` |
+| `F0` | `float &#124; None` | state | nats | True | `None` |
+| `F` | `float &#124; None` | state | nats | True | `None` |
+| `changed_local_rows` | `int &#124; None` | state | 1 | True | `None` |
+| `bin_size` | `int &#124; None` | state | 1 | True | `None` |
+| `coarse_units` | `int &#124; None` | state | 1 | True | `None` |
+| `path_code` | `float &#124; None` | state | nats | True | `None` |
+| `decisions` | `tuple[CountDecisionRecord, ...]` | state | 1 | True | `()` |
+| `fits` | `tuple[FitSummary, ...]` | state | 1 | True | `()` |
+| `ambiguous` | `bool` | call | 1 | True | `False` |
+| `final_fit` | `str &#124; None` | call | 1 | True | `None` |
+| `best_f_replacement` | `BestFReplacement &#124; None` | state | 1 | True | `None` |
+| `weak_label_junctions` | `tuple[WeakJunction, ...]` | state | 1 | True | `()` |
+| `elapsed_seconds` | `float` | diagnostic | seconds | True | `0.0` |
+| `tie_events` | `dict[str, Any]` | state | 1 | True | `dict()` |
+| `alternatives` | `tuple` | state | 1 | True | `()` |
+| `release_alternatives` | `tuple` | state | 1 | True | `()` |
+| `input_alternatives` | `tuple` | state | 1 | True | `()` |
+| `branch_evaluations` | `int` | state | 1 | True | `1` |
+| `branch_reused_fits` | `int` | state | 1 | True | `0` |
+| `branch_status` | `str` | call | 1 | True | `'none'` |
+| `selected_branch` | `str &#124; None` | call | 1 | True | `None` |
+| `count_continuations` | `tuple` | state | 1 | True | `()` |
+| `count_branch_evaluations` | `int` | state | 1 | True | `0` |
+| `branch_replays` | `int` | state | 1 | True | `0` |
+| `work_counters` | `dict[str, Any]` | state | 1 | True | `dict()` |
+| `polish` | `dict[str, Any]` | state | 1 | True | `dict()` |
+| `window_stop` | `WindowStop &#124; None` | report | 1 | True | `None` |
 
 ## assembly.LevelSummary
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `level` | `int` | state | () | 1 | int | True | `required` |
-| `min_sites_per_bin` | `int` | state | () | 1 | int | True | `required` |
-| `elapsed_seconds` | `float` | diagnostic | () | seconds | float64 | True | `required` |
-| `components` | `int` | state | () | 1 | int | True | `required` |
-| `fits` | `int` | state | () | 1 | int | True | `required` |
-| `nonconverged_fits` | `int` | state | () | 1 | int | True | `required` |
-| `max_sweeps` | `int` | state | () | 1 | int | True | `required` |
-| `mean_sweeps` | `float` | state | () | 1 | float64 | True | `required` |
-| `max_frontier` | `int` | state | () | 1 | int | True | `required` |
-| `frontier_fallbacks` | `int` | state | () | 1 | int | True | `required` |
-| `best_f_replacements` | `int` | state | () | 1 | int | True | `required` |
-| `weak_label_junctions` | `int` | state | () | 1 | int | True | `required` |
-| `deletions_without_sequence` | `int` | state | () | 1 | int | True | `required` |
-| `decided_by_sequence_part` | `int` | state | () | 1 | int | True | `required` |
-| `hidden_sequence_failures` | `int` | state | () | 1 | int | True | `required` |
-| `ambiguous_count_calls` | `tuple[Mapping[str, Any], ...]` | state | () | 1 | ambiguous count comparisons | True | `required` |
-| `work_counters` | `dict[str, Any]` | state | () | 1 | dict[str, Any] | True | `dict()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `level` | `int` | state | 1 | True | `required` |
+| `min_sites_per_bin` | `int` | state | 1 | True | `required` |
+| `elapsed_seconds` | `float` | diagnostic | seconds | True | `required` |
+| `components` | `int` | state | 1 | True | `required` |
+| `fits` | `int` | state | 1 | True | `required` |
+| `nonconverged_fits` | `int` | state | 1 | True | `required` |
+| `max_sweeps` | `int` | state | 1 | True | `required` |
+| `mean_sweeps` | `float` | state | 1 | True | `required` |
+| `max_frontier` | `int` | state | 1 | True | `required` |
+| `frontier_fallbacks` | `int` | state | 1 | True | `required` |
+| `best_f_replacements` | `int` | state | 1 | True | `required` |
+| `weak_label_junctions` | `int` | state | 1 | True | `required` |
+| `deletions_without_sequence` | `int` | state | 1 | True | `required` |
+| `decided_by_sequence_part` | `int` | state | 1 | True | `required` |
+| `hidden_sequence_failures` | `int` | state | 1 | True | `required` |
+| `ambiguous_count_calls` | `tuple[Mapping[str, Any], ...]` | state | 1 | True | `required` |
+| `work_counters` | `dict[str, Any]` | state | 1 | True | `dict()` |
 
 ## assembly.FitOrdinalBinding
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `ordinal` | `int` | state | () | 1 | int | True | `required` |
-| `label` | `str` | state | () | 1 | str | True | `required` |
-| `input_panel` | `tuple[tuple[int, ...], ...]` | state | () | 1 | int | True | `required` |
-| `kind` | `str` | state | () | 1 | str | True | `required` |
-| `branch` | `str &#124; None` | state | () | 1 | str | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `ordinal` | `int` | state | 1 | True | `required` |
+| `label` | `str` | state | 1 | True | `required` |
+| `input_panel` | `tuple[tuple[int, ...], ...]` | state | 1 | True | `required` |
+| `kind` | `str` | state | 1 | True | `required` |
+| `branch` | `str &#124; None` | state | 1 | True | `required` |
 
 ## assembly.LogicalWindowReceipt
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `ordinal` | `WindowOrdinal` | state | () | 1 | WindowOrdinal | True | `required` |
-| `account` | `WindowAccount &#124; None` | state | () | 1 | WindowAccount &#124; None | True | `required` |
-| `reused` | `bool` | state | () | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `ordinal` | `WindowOrdinal` | state | 1 | True | `required` |
+| `account` | `WindowAccount &#124; None` | state | 1 | True | `required` |
+| `reused` | `bool` | state | 1 | True | `required` |
 
 ## assembly.PhysicalWindowWork
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `window_work_limits` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `window_work_calls` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `window_work_units` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `window_work_retries` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `window_work_discarded_focals` | `int` | diagnostic | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `window_work_limits` | `int` | diagnostic | 1 | True | `required` |
+| `window_work_calls` | `int` | diagnostic | 1 | True | `required` |
+| `window_work_units` | `int` | diagnostic | 1 | True | `required` |
+| `window_work_retries` | `int` | diagnostic | 1 | True | `required` |
+| `window_work_discarded_focals` | `int` | diagnostic | 1 | True | `required` |
 
 ## assembly.WindowStop
 
 Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconstruction/contracts/assembly.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `first` | `WindowOrdinal` | state | () | 1 | WindowOrdinal | True | `required` |
-| `fits` | `tuple[FitOrdinalBinding, ...]` | state | () | 1 | tuple[FitOrdinalBinding, ...] | True | `required` |
-| `prefix` | `tuple[LogicalWindowReceipt, ...]` | state | () | 1 | tuple[LogicalWindowReceipt, ...] | True | `required` |
-| `work` | `WindowWorkCounters` | state | () | 1 | WindowWorkCounters | True | `required` |
-| `domain` | `WindowDomain` | report | () | 1 | WindowDomain | True | `required` |
-| `physical_work` | `PhysicalWindowWork` | diagnostic | () | 1 | PhysicalWindowWork | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `first` | `WindowOrdinal` | state | 1 | True | `required` |
+| `fits` | `tuple[FitOrdinalBinding, ...]` | state | 1 | True | `required` |
+| `prefix` | `tuple[LogicalWindowReceipt, ...]` | state | 1 | True | `required` |
+| `work` | `WindowWorkCounters` | state | 1 | True | `required` |
+| `domain` | `WindowDomain` | report | 1 | True | `required` |
+| `physical_work` | `PhysicalWindowWork` | diagnostic | 1 | True | `required` |
 
 ## assembly.SweepHistory
 
@@ -745,1468 +745,946 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 
 Extends `AcceptanceCounters`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sweep` | `int` | state | () | 1 | int | True | `required` |
-| `reverse` | `bool` | state | () | 1 | bool | True | `required` |
-| `F` | `float` | state | () | nats | float64 | True | `required` |
-| `dF` | `float` | state | () | nats | float64 | True | `required` |
-| `dF_accounted` | `float` | state | () | nats | float64 | True | `required` |
-| `deviation` | `float` | state | () | nats | float64 | True | `required` |
-| `accepted` | `int` | state | () | 1 | int | True | `required` |
-| `proposals` | `Mapping[str, Any]` | state | () | 1 | Mapping | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sweep` | `int` | state | 1 | True | `required` |
+| `reverse` | `bool` | state | 1 | True | `required` |
+| `F` | `float` | state | nats | True | `required` |
+| `dF` | `float` | state | nats | True | `required` |
+| `dF_accounted` | `float` | state | nats | True | `required` |
+| `deviation` | `float` | state | nats | True | `required` |
+| `accepted` | `int` | state | 1 | True | `required` |
+| `proposals` | `Mapping[str, Any]` | state | 1 | True | `required` |
 
 ## contigs.AnalysisContigs
 
 Source: [haplotype_reconstruction/contracts/contigs.py](../../haplotype_reconstruction/contracts/contigs.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `configured` | `tuple[str, ...]` | — | () | 1 | See type | True | `required` |
-| `excluded` | `tuple[str, ...]` | — | () | 1 | See type | True | `()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `configured` | `tuple[str, ...]` | — | 1 | True | `required` |
+| `excluded` | `tuple[str, ...]` | — | 1 | True | `()` |
 
 ## discovery.DiscoveryPlan
 
 Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `2` |
-| `blocks` | `int` | state | () | block | int | True | `required` |
-| `block_spans` | `NDArray[np.int64]` | state | ('B', '2') | site | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `2` |
+| `blocks` | `int` | state | block | True | `required` |
+| `block_spans` | `NDArray[np.int64]` | state | site | True | `required` |
 
 ## discovery.DiscoveryOmission
 
 Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `kind` | `str` | state | () | 1 | str | True | `required` |
-| `cause` | `str` | state | () | 1 | str | True | `required` |
-| `count` | `int` | state | () | count | int | True | `required` |
-| `scope` | `str` | state | () | 1 | str | True | `required` |
-| `count_kind` | `str` | state | () | 1 | str | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `kind` | `str` | state | 1 | True | `required` |
+| `cause` | `str` | state | 1 | True | `required` |
+| `count` | `int` | state | count | True | `required` |
+| `scope` | `str` | state | 1 | True | `required` |
+| `count_kind` | `str` | state | 1 | True | `required` |
 
 ## discovery.DiscoverySearchStatus
 
 Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `k_values` | `NDArray[np.int16]` | state | ('R',) | 1 | int16 | True | `required` |
-| `k_log_scores` | `NDArray[np.float64]` | state | ('R',) | nats | float64 | True | `required` |
-| `natural_k_ceiling` | `int` | state | () | 1 | int | True | `required` |
-| `expansions` | `int` | state | () | 1 | int | True | `required` |
-| `data_starts` | `int` | state | () | 1 | int | True | `required` |
-| `exact_scores` | `int` | state | () | 1 | int | True | `required` |
-| `exact_score_cache_hits` | `int` | state | () | 1 | int | True | `required` |
-| `residual_calls` | `int` | state | () | 1 | int | True | `required` |
-| `residual_rows` | `int` | state | () | 1 | int | True | `required` |
-| `limits` | `tuple[str, ...]` | state | () | 1 | tuple[str, ...] | True | `required` |
-| `heuristic_gauge_cuts` | `bool` | state | () | 1 | bool | True | `required` |
-| `stop_reason` | `str` | state | () | 1 | str | True | `required` |
-| `certified` | `bool` | state | () | 1 | bool | True | `required` |
-| `tie_quantum` | `float` | state | () | nats | float64 | True | `0.0` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `False` |
-| `tied_alternatives` | `int` | call | () | 1 | int | True | `0` |
-| `score_margin` | `float` | state | () | nats | float64 | True | `math.inf` |
-| `search_incomplete` | `bool` | state | () | 1 | bool | True | `False` |
-| `omissions` | `tuple[DiscoveryOmission, ...]` | state | () | 1 | tuple[DiscoveryOmission, ...] | True | `()` |
-| `unresolved` | `bool` | call | () | 1 | bool | True | `False` |
-| `archive_max_k` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
-| `shadow_merged` | `bool` | state | () | 1 | bool | True | `False` |
-| `shadow_merge_delta_nats` | `float` | state | () | nats | float64 | True | `0.0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `k_values` | `NDArray[np.int16]` | state | 1 | True | `required` |
+| `k_log_scores` | `NDArray[np.float64]` | state | nats | True | `required` |
+| `natural_k_ceiling` | `int` | state | 1 | True | `required` |
+| `expansions` | `int` | state | 1 | True | `required` |
+| `data_starts` | `int` | state | 1 | True | `required` |
+| `exact_scores` | `int` | state | 1 | True | `required` |
+| `exact_score_cache_hits` | `int` | state | 1 | True | `required` |
+| `residual_calls` | `int` | state | 1 | True | `required` |
+| `residual_rows` | `int` | state | 1 | True | `required` |
+| `limits` | `tuple[str, ...]` | state | 1 | True | `required` |
+| `heuristic_gauge_cuts` | `bool` | state | 1 | True | `required` |
+| `stop_reason` | `str` | state | 1 | True | `required` |
+| `certified` | `bool` | state | 1 | True | `required` |
+| `tie_quantum` | `float` | state | nats | True | `0.0` |
+| `ambiguous` | `bool` | call | 1 | True | `False` |
+| `tied_alternatives` | `int` | call | 1 | True | `0` |
+| `score_margin` | `float` | state | nats | True | `math.inf` |
+| `search_incomplete` | `bool` | state | 1 | True | `False` |
+| `omissions` | `tuple[DiscoveryOmission, ...]` | state | 1 | True | `()` |
+| `unresolved` | `bool` | call | 1 | True | `False` |
+| `archive_max_k` | `int &#124; None` | state | 1 | True | `None` |
+| `shadow_merged` | `bool` | state | 1 | True | `False` |
+| `shadow_merge_delta_nats` | `float` | state | nats | True | `0.0` |
 
 ## discovery.DiscoveredBlock
 
 Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `block` | `int` | obs | () | 1 | int | True | `required` |
-| `site_start` | `int` | obs | () | 1 | int | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | True | `required` |
-| `kept` | `NDArray[np.bool_]` | obs | ('L',) | 1 | bool | True | `required` |
-| `latent` | `NDArray[np.int8]` | state | ('K', 'L_kept') | 1 | int8 | True | `required` |
-| `calls` | `NDArray[np.int8]` | call | ('K', 'L') | 1 | int8 | True | `required` |
-| `alt_probability` | `NDArray[np.float64]` | state | ('K', 'L') | probability | float64 | True | `required` |
-| `support` | `NDArray[np.int32]` | report | ('K', 'L') | count | int32 | True | `required` |
-| `unknown_mass` | `float` | state | () | 1 | float | True | `required` |
-| `unknown_copies` | `float` | state | () | count | float64 | True | `required` |
-| `copies` | `int` | state | () | count | int | True | `required` |
-| `nll` | `float` | state | () | nats | float64 | True | `required` |
-| `search` | `DiscoverySearchStatus` | state | () | 1 | DiscoverySearchStatus | True | `required` |
-| `latent_unknown` | `NDArray[np.bool_] &#124; None` | state | ('K', 'L_kept') | 1 | bool | True | `None` |
-| `tied_panels` | `tuple[NDArray[np.int8], ...]` | call | ('T', 'K', 'L_kept') | 1 | tuple[int8] | True | `()` |
-| `tied_panel_nll` | `NDArray[np.float64]` | state | ('T',) | nats | float64 | True | `lambda: np.empty(0, np.float64)()` |
-| `tied_unknown` | `tuple[NDArray[np.bool_], ...]` | call | ('T', 'K', 'L_kept') | 1 | tuple[bool] | True | `()` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
-| `tied_alternatives` | `int` | call | () | 1 | int | True | `required` |
-| `unresolved` | `bool` | call | () | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `block` | `int` | obs | 1 | True | `required` |
+| `site_start` | `int` | obs | 1 | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `kept` | `NDArray[np.bool_]` | obs | 1 | True | `required` |
+| `latent` | `NDArray[np.int8]` | state | 1 | True | `required` |
+| `calls` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `alt_probability` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `support` | `NDArray[np.int32]` | report | count | True | `required` |
+| `unknown_mass` | `float` | state | 1 | True | `required` |
+| `unknown_copies` | `float` | state | count | True | `required` |
+| `copies` | `int` | state | count | True | `required` |
+| `nll` | `float` | state | nats | True | `required` |
+| `search` | `DiscoverySearchStatus` | state | 1 | True | `required` |
+| `latent_unknown` | `NDArray[np.bool_] &#124; None` | state | 1 | True | `None` |
+| `tied_panels` | `tuple[NDArray[np.int8], ...]` | call | 1 | True | `()` |
+| `tied_panel_nll` | `NDArray[np.float64]` | state | nats | True | `lambda: np.empty(0, np.float64)()` |
+| `tied_unknown` | `tuple[NDArray[np.bool_], ...]` | call | 1 | True | `()` |
+| `ambiguous` | `bool` | call | 1 | True | `required` |
+| `tied_alternatives` | `int` | call | 1 | True | `required` |
+| `unresolved` | `bool` | call | 1 | True | `required` |
 
 ## discovery.DiscoveryBlockResult
 
 Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `BLOCK_SCHEMA` |
-| `block` | `int` | state | () | block | int | True | `required` |
-| `kind` | `Literal['uninformative', 'discovered']` | state | () | 1 | str | True | `required` |
-| `result` | `DiscoveredBlock &#124; None` | state | () | 1 | DiscoveredBlock &#124; None | True | `required` |
-| `unknown_copies` | `float` | state | () | count | float64 | True | `required` |
-| `copies` | `int` | state | () | count | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `BLOCK_SCHEMA` |
+| `block` | `int` | state | block | True | `required` |
+| `kind` | `Literal['uninformative', 'discovered']` | state | 1 | True | `required` |
+| `result` | `DiscoveredBlock &#124; None` | state | 1 | True | `required` |
+| `unknown_copies` | `float` | state | count | True | `required` |
+| `copies` | `int` | state | count | True | `required` |
 
 ## discovery.UnexplainedCopyEstimate
 
 Source: [haplotype_reconstruction/contracts/discovery.py](../../haplotype_reconstruction/contracts/discovery.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `unknown_copies` | `float` | state | () | count | float64 | True | `required` |
-| `copies` | `int` | state | () | count | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `unknown_copies` | `float` | state | count | True | `required` |
+| `copies` | `int` | state | count | True | `required` |
 
 ## evidence.ContigEvidence
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `4` |
-| `payload_identity` | `str` | obs | () | 1 | str | True | `required` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | True | `required` |
-| `counts` | `NDArray[np.int32] &#124; PairArray &#124; None` | obs | ('N', 'L', '2') | reads | int32 | True | `required` |
-| `likelihoods` | `NDArray[np.float64] &#124; CodedLikelihoods` | evidence | ('N', 'L', '3') | probability | float64 | True | `required` |
-| `observed` | `NDArray[np.bool_] &#124; PairArray` | evidence | ('N', 'L') | 1 | bool | True | `required` |
-| `discovery_sites` | `NDArray[np.bool_]` | state | ('L',) | 1 | bool | True | `required` |
-| `founder_excluded` | `NDArray[np.bool_]` | state | ('N',) | 1 | bool | True | `required` |
-| `site_information` | `NDArray[np.float64]` | evidence | ('L',) | nats | float64 | True | `required` |
-| `cohort_frequencies` | `NDArray[np.float64] &#124; None` | state | ('L', '3') | probability | float64 | True | `None` |
-| `loo_frequencies` | `NDArray[np.float32] &#124; None` | state | ('N', 'L', '2') | probability | float32 | True | `None` |
-| `search_alleles_reversed` | `bool` | obs | () | 1 | bool | True | `False` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `4` |
+| `payload_identity` | `str` | obs | 1 | True | `required` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `counts` | `NDArray[np.int32] &#124; PairArray &#124; None` | obs | reads | True | `required` |
+| `likelihoods` | `NDArray[np.float64] &#124; CodedLikelihoods` | evidence | probability | True | `required` |
+| `observed` | `NDArray[np.bool_] &#124; PairArray` | evidence | 1 | True | `required` |
+| `discovery_sites` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `founder_excluded` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `site_information` | `NDArray[np.float64]` | evidence | nats | True | `required` |
+| `cohort_frequencies` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
+| `loo_frequencies` | `NDArray[np.float32] &#124; None` | state | probability | True | `None` |
+| `search_alleles_reversed` | `bool` | obs | 1 | True | `False` |
 
 ## evidence.FixedFitDetails
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `error` | `float` | state | () | probability | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `error` | `float` | state | probability | True | `required` |
 
 ## evidence.SharedStart
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `initial` | `tuple[float, ...]` | state | () | 1 | tuple[float, ...] | True | `required` |
-| `em_log_likelihood` | `float &#124; None` | state | () | nats | float &#124; None | True | `None` |
-| `em_iterations` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
-| `train_log_likelihood` | `float &#124; None` | state | () | nats | float &#124; None | True | `None` |
-| `polish_iterations` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
-| `polish_converged` | `bool &#124; None` | state | () | 1 | bool &#124; None | True | `None` |
-| `polish_termination` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `failure` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `phase` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `em_vector` | `tuple[float, ...] &#124; None` | state | () | 1 | tuple[float, ...] &#124; None | True | `None` |
-| `vector` | `tuple[float, ...] &#124; None` | state | () | 1 | tuple[float, ...] &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `initial` | `tuple[float, ...]` | state | 1 | True | `required` |
+| `em_log_likelihood` | `float &#124; None` | state | nats | True | `None` |
+| `em_iterations` | `int &#124; None` | state | 1 | True | `None` |
+| `train_log_likelihood` | `float &#124; None` | state | nats | True | `None` |
+| `polish_iterations` | `int &#124; None` | state | 1 | True | `None` |
+| `polish_converged` | `bool &#124; None` | state | 1 | True | `None` |
+| `polish_termination` | `str &#124; None` | state | 1 | True | `None` |
+| `failure` | `str &#124; None` | state | 1 | True | `None` |
+| `phase` | `str &#124; None` | state | 1 | True | `None` |
+| `em_vector` | `tuple[float, ...] &#124; None` | state | 1 | True | `None` |
+| `vector` | `tuple[float, ...] &#124; None` | state | 1 | True | `None` |
 
 ## evidence.SharedDistance
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `first` | `int` | state | () | 1 | int | True | `required` |
-| `second` | `int` | state | () | 1 | int | True | `required` |
-| `shared` | `float` | state | () | 1 | float64 | True | `required` |
-| `nuisance` | `float` | state | () | 1 | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `first` | `int` | state | 1 | True | `required` |
+| `second` | `int` | state | 1 | True | `required` |
+| `shared` | `float` | state | 1 | True | `required` |
+| `nuisance` | `float` | state | 1 | True | `required` |
 
 ## evidence.SharedFitDiagnostics
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `starts` | `tuple[SharedStart, ...]` | state | () | 1 | tuple[SharedStart, ...] | True | `required` |
-| `pairwise_distances` | `tuple[SharedDistance, ...]` | state | () | 1 | tuple[SharedDistance, ...] | True | `required` |
-| `reason` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `successful_start_indices` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `()` |
-| `best_successful_start` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
-| `likelihood_tie_nats` | `float &#124; None` | state | () | nats | float &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `starts` | `tuple[SharedStart, ...]` | state | 1 | True | `required` |
+| `pairwise_distances` | `tuple[SharedDistance, ...]` | state | 1 | True | `required` |
+| `reason` | `str &#124; None` | state | 1 | True | `None` |
+| `successful_start_indices` | `tuple[int, ...]` | state | 1 | True | `()` |
+| `best_successful_start` | `int &#124; None` | state | 1 | True | `None` |
+| `likelihood_tie_nats` | `float &#124; None` | state | nats | True | `None` |
 
 ## evidence.StationaryStart
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `train_log_likelihood` | `float` | state | () | nats | float64 | True | `required` |
-| `em_iterations` | `int` | state | () | 1 | int | True | `required` |
-| `polish_iterations` | `int` | state | () | 1 | int | True | `required` |
-| `polish_converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `polish_termination` | `str` | state | () | 1 | str | True | `required` |
-| `gradient_max` | `float` | state | () | 1 | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `train_log_likelihood` | `float` | state | nats | True | `required` |
+| `em_iterations` | `int` | state | 1 | True | `required` |
+| `polish_iterations` | `int` | state | 1 | True | `required` |
+| `polish_converged` | `bool` | state | 1 | True | `required` |
+| `polish_termination` | `str` | state | 1 | True | `required` |
+| `gradient_max` | `float` | state | 1 | True | `required` |
 
 ## evidence.SharedFitDetails
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `message` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `iterations` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `train_log_likelihood` | `float` | state | () | nats | float64 | True | `required` |
-| `failed_starts` | `tuple[str, ...]` | state | () | 1 | tuple[str, ...] | True | `required` |
-| `starts_in_band` | `int` | report | () | 1 | int | True | `required` |
-| `stationary_relative_distance` | `float` | report | () | 1 | float64 | True | `required` |
-| `stationary_shared_relative_distance` | `float` | report | () | 1 | float64 | True | `required` |
-| `stationary_nuisance_relative_distance` | `float` | report | () | 1 | float64 | True | `required` |
-| `stationary_shared_resolution` | `float` | report | () | 1 | float64 | True | `required` |
-| `stationary_nuisance_resolution` | `float` | report | () | 1 | float64 | True | `required` |
-| `stationary_representative` | `str` | report | () | 1 | str | True | `required` |
-| `stationary_sample_order` | `str` | report | () | 1 | str | True | `required` |
-| `stationary_starts` | `tuple[StationaryStart, ...]` | state | () | 1 | tuple[StationaryStart, ...] | True | `required` |
-| `fit_diagnostics` | `SharedFitDiagnostics` | state | () | 1 | SharedFitDiagnostics | True | `lambda: SharedFitDiagnostics(starts=(), pairwise_distances=())()` |
-| `shared_fit_warning` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `shared_fit_diagnostics` | `SharedFitDiagnostics &#124; None` | state | () | 1 | SharedFitDiagnostics &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `message` | `str` | diagnostic | 1 | True | `required` |
+| `iterations` | `int` | diagnostic | 1 | True | `required` |
+| `train_log_likelihood` | `float` | state | nats | True | `required` |
+| `failed_starts` | `tuple[str, ...]` | state | 1 | True | `required` |
+| `starts_in_band` | `int` | report | 1 | True | `required` |
+| `stationary_relative_distance` | `float` | report | 1 | True | `required` |
+| `stationary_shared_relative_distance` | `float` | report | 1 | True | `required` |
+| `stationary_nuisance_relative_distance` | `float` | report | 1 | True | `required` |
+| `stationary_shared_resolution` | `float` | report | 1 | True | `required` |
+| `stationary_nuisance_resolution` | `float` | report | 1 | True | `required` |
+| `stationary_representative` | `str` | report | 1 | True | `required` |
+| `stationary_sample_order` | `str` | report | 1 | True | `required` |
+| `stationary_starts` | `tuple[StationaryStart, ...]` | state | 1 | True | `required` |
+| `fit_diagnostics` | `SharedFitDiagnostics` | state | 1 | True | `lambda: SharedFitDiagnostics(starts=(), pairwise_distances=())()` |
+| `shared_fit_warning` | `str &#124; None` | state | 1 | True | `None` |
+| `shared_fit_diagnostics` | `SharedFitDiagnostics &#124; None` | state | 1 | True | `None` |
 
 ## evidence.PooledFitDetails
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_fit_failures` | `int` | state | () | 1 | int | True | `required` |
-| `polish_failures` | `int` | state | () | 1 | int | True | `required` |
-| `hyper_mean` | `NDArray[np.float64]` | state | ('2',) | 1 | float64 | True | `required` |
-| `hyper_variance` | `NDArray[np.float64]` | state | ('2',) | 1 | float64 | True | `required` |
-| `identifiable_sample_effects` | `tuple[int, int]` | report | () | 1 | tuple[int, int] | True | `required` |
-| `approximation` | `str` | report | () | 1 | str | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_fit_failures` | `int` | state | 1 | True | `required` |
+| `polish_failures` | `int` | state | 1 | True | `required` |
+| `hyper_mean` | `NDArray[np.float64]` | state | 1 | True | `required` |
+| `hyper_variance` | `NDArray[np.float64]` | state | 1 | True | `required` |
+| `identifiable_sample_effects` | `tuple[int, int]` | report | 1 | True | `required` |
+| `approximation` | `str` | report | 1 | True | `required` |
 
 ## evidence.JointFitDetails
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `hyper_mean` | `NDArray[np.float64]` | state | ('2',) | 1 | float64 | True | `required` |
-| `hyper_variance` | `NDArray[np.float64]` | state | ('2',) | 1 | float64 | True | `required` |
-| `polish_steps` | `int` | state | () | 1 | int | True | `required` |
-| `polish_converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `polish_shift` | `float` | report | () | 1 | float64 | True | `required` |
-| `message` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `iterations` | `int` | diagnostic | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `hyper_mean` | `NDArray[np.float64]` | state | 1 | True | `required` |
+| `hyper_variance` | `NDArray[np.float64]` | state | 1 | True | `required` |
+| `polish_steps` | `int` | state | 1 | True | `required` |
+| `polish_converged` | `bool` | state | 1 | True | `required` |
+| `polish_shift` | `float` | report | 1 | True | `required` |
+| `message` | `str` | diagnostic | 1 | True | `required` |
+| `iterations` | `int` | diagnostic | 1 | True | `required` |
 
 ## evidence.ReadModelFit
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `name` | `str` | call | () | 1 | str | True | `required` |
-| `error_logit` | `NDArray[np.float64]` | state | ('N',) | logit | float64 | True | `required` |
-| `balance_logit` | `NDArray[np.float64]` | state | ('N',) | logit | float64 | True | `required` |
-| `log_concentration` | `float &#124; None` | state | () | 1 | float &#124; None | True | `required` |
-| `mixing` | `NDArray[np.float64]` | state | ('N', '2') | logit | float64 | True | `required` |
-| `success` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `details` | `FixedFitDetails &#124; SharedFitDetails &#124; PooledFitDetails &#124; JointFitDetails` | state | () | 1 | FixedFitDetails &#124; SharedFitDetails &#124; PooledFitDetails &#124; JointFitDetails | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `name` | `str` | call | 1 | True | `required` |
+| `error_logit` | `NDArray[np.float64]` | state | logit | True | `required` |
+| `balance_logit` | `NDArray[np.float64]` | state | logit | True | `required` |
+| `log_concentration` | `float &#124; None` | state | 1 | True | `required` |
+| `mixing` | `NDArray[np.float64]` | state | logit | True | `required` |
+| `success` | `bool` | diagnostic | 1 | True | `required` |
+| `details` | `FixedFitDetails &#124; SharedFitDetails &#124; PooledFitDetails &#124; JointFitDetails` | state | 1 | True | `required` |
 
 ## evidence.ReadModelComparison
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `candidate` | `str` | report | () | 1 | str | True | `required` |
-| `against` | `str` | report | () | 1 | str | True | `required` |
-| `gain` | `float` | report | () | nats | float64 | True | `required` |
-| `standard_error` | `float` | report | () | nats | float64 | True | `required` |
-| `blocks` | `int` | report | () | 1 | int | True | `required` |
-| `z` | `float` | report | () | 1 | float64 | True | `required` |
-| `accepted` | `bool` | call | () | 1 | bool | True | `required` |
-| `exposure` | `int` | report | () | count | int | True | `required` |
-| `largest_block_share` | `float` | report | () | share | float64 | True | `required` |
-| `exposure_centred_error` | `float` | report | () | nats | float64 | True | `required` |
-| `leave_one_out_flips` | `int` | report | () | count | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `candidate` | `str` | report | 1 | True | `required` |
+| `against` | `str` | report | 1 | True | `required` |
+| `gain` | `float` | report | nats | True | `required` |
+| `standard_error` | `float` | report | nats | True | `required` |
+| `blocks` | `int` | report | 1 | True | `required` |
+| `z` | `float` | report | 1 | True | `required` |
+| `accepted` | `bool` | call | 1 | True | `required` |
+| `exposure` | `int` | report | count | True | `required` |
+| `largest_block_share` | `float` | report | share | True | `required` |
+| `exposure_centred_error` | `float` | report | nats | True | `required` |
+| `leave_one_out_flips` | `int` | report | count | True | `required` |
 
 ## evidence.ReadModelDecision
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `applied` | `bool` | call | () | 1 | bool | True | `required` |
-| `selected` | `str &#124; None` | call | () | 1 | str &#124; None | True | `required` |
-| `fallback_reason` | `str &#124; None` | call | () | 1 | str &#124; None | True | `required` |
-| `fold_observations` | `tuple[int, ...]` | report | () | count | tuple[int, ...] | True | `required` |
-| `observations_used` | `int` | report | () | count | int | True | `required` |
-| `high_depth_excluded` | `int` | report | () | count | int | True | `required` |
-| `candidates` | `Mapping[str, ReadModelFit]` | state | () | 1 | Mapping[str, ReadModelFit] | True | `dict()` |
-| `scores` | `Mapping[str, tuple[float, float &#124; None]]` | report | () | nats | Mapping[str, tuple[float, float &#124; None]] | True | `dict()` |
-| `complex_fit_failure` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `shared_fit_warning` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `shared_fit_diagnostics` | `SharedFitDiagnostics &#124; None` | state | () | 1 | SharedFitDiagnostics &#124; None | True | `None` |
-| `comparisons` | `tuple[ReadModelComparison, ...]` | report | () | 1 | tuple[ReadModelComparison, ...] | True | `()` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
-| `model` | `str` | report | () | 1 | str | True | `'heldout-read-model-v7'` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `applied` | `bool` | call | 1 | True | `required` |
+| `selected` | `str &#124; None` | call | 1 | True | `required` |
+| `fallback_reason` | `str &#124; None` | call | 1 | True | `required` |
+| `fold_observations` | `tuple[int, ...]` | report | count | True | `required` |
+| `observations_used` | `int` | report | count | True | `required` |
+| `high_depth_excluded` | `int` | report | count | True | `required` |
+| `candidates` | `Mapping[str, ReadModelFit]` | state | 1 | True | `dict()` |
+| `scores` | `Mapping[str, tuple[float, float &#124; None]]` | report | nats | True | `dict()` |
+| `complex_fit_failure` | `str &#124; None` | state | 1 | True | `None` |
+| `shared_fit_warning` | `str &#124; None` | state | 1 | True | `None` |
+| `shared_fit_diagnostics` | `SharedFitDiagnostics &#124; None` | state | 1 | True | `None` |
+| `comparisons` | `tuple[ReadModelComparison, ...]` | report | 1 | True | `()` |
+| `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
+| `model` | `str` | report | 1 | True | `'heldout-read-model-v7'` |
 
 ## evidence.InheritedSegment
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `partner` | `int` | report | () | 1 | int | True | `required` |
-| `start` | `int` | report | () | bp | int | True | `required` |
-| `end` | `int` | report | () | bp | int | True | `required` |
-| `events` | `float` | report | () | 1 | float64 | True | `required` |
-| `cells` | `int` | report | () | 1 | int | True | `required` |
-| `minor_read_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `partner_minor_read_fraction` | `float &#124; None` | report | () | 1 | float64 &#124; None | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `partner` | `int` | report | 1 | True | `required` |
+| `start` | `int` | report | bp | True | `required` |
+| `end` | `int` | report | bp | True | `required` |
+| `events` | `float` | report | 1 | True | `required` |
+| `cells` | `int` | report | 1 | True | `required` |
+| `minor_read_fraction` | `float` | report | 1 | True | `required` |
+| `partner_minor_read_fraction` | `float &#124; None` | report | 1 | True | `required` |
 
 ## evidence.SampleQualityDecision
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `applied` | `bool` | report | () | 1 | bool | True | `required` |
-| `reason` | `str &#124; None` | report | () | 1 | str &#124; None | True | `required` |
-| `passing_sites` | `int` | report | () | 1 | int | True | `required` |
-| `heterozygote_balance` | `float` | report | () | 1 | float | True | `required` |
-| `balance_interval` | `tuple[float, float]` | state | ('2',) | 1 | tuple[float,float] | True | `required` |
-| `balance_reason` | `str &#124; None` | report | () | 1 | str &#124; None | True | `required` |
-| `error_rate` | `float` | report | () | 1 | float | True | `required` |
-| `flagged` | `NDArray[np.bool_]` | call | ('N',) | 1 | bool | True | `required` |
-| `lrt` | `NDArray[np.float64]` | report | ('N',) | nats | float64 | True | `required` |
-| `plain_lrt` | `NDArray[np.float64]` | report | ('N',) | nats | float64 | True | `required` |
-| `foreign_fraction` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `foreign_share` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `heterozygote_fit` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `heterozygote_dispersion` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `error_fit` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `artefact_share` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `artefact_peak` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `detection_limit_same_population` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `detection_limit_divergent` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `detection_limit_same_population_capped` | `NDArray[np.bool_]` | report | ('N',) | 1 | bool | True | `required` |
-| `detection_limit_divergent_capped` | `NDArray[np.bool_]` | report | ('N',) | 1 | bool | True | `required` |
-| `c_pop` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
-| `observed_cells` | `NDArray[np.int64]` | report | ('N',) | count | int64 | True | `required` |
-| `eligible_cells` | `NDArray[np.int64]` | report | ('N',) | count | int64 | True | `required` |
-| `eligible_windows` | `NDArray[np.float64]` | report | ('N',) | 1 | float64 | True | `required` |
-| `minor_cells` | `NDArray[np.int64]` | report | ('N',) | count | int64 | True | `required` |
-| `near_private_cells` | `NDArray[np.int64]` | report | ('N',) | count | int64 | True | `required` |
-| `significance_threshold` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
-| `minimum_fraction` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
-| `fraction_ceiling` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
-| `carrier_level` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
-| `artefact_regions` | `int` | report | () | 1 | int | True | `required` |
-| `segments` | `tuple[InheritedSegment, ...]` | report | () | 1 | tuple[InheritedSegment, ...] | True | `()` |
-| `config` | `Any` | report | () | 1 | SampleQualityParameters | True | `_default_sample_quality_parameters()` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
-| `version` | `str` | report | () | 1 | str | True | `'private-allele-artefact-mixture-qc-v7'` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `applied` | `bool` | report | 1 | True | `required` |
+| `reason` | `str &#124; None` | report | 1 | True | `required` |
+| `passing_sites` | `int` | report | 1 | True | `required` |
+| `heterozygote_balance` | `float` | report | 1 | True | `required` |
+| `balance_interval` | `tuple[float, float]` | state | 1 | True | `required` |
+| `balance_reason` | `str &#124; None` | report | 1 | True | `required` |
+| `error_rate` | `float` | report | 1 | True | `required` |
+| `flagged` | `NDArray[np.bool_]` | call | 1 | True | `required` |
+| `lrt` | `NDArray[np.float64]` | report | nats | True | `required` |
+| `plain_lrt` | `NDArray[np.float64]` | report | nats | True | `required` |
+| `foreign_fraction` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `foreign_share` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `heterozygote_fit` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `heterozygote_dispersion` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `error_fit` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `artefact_share` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `artefact_peak` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `detection_limit_same_population` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `detection_limit_divergent` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `detection_limit_same_population_capped` | `NDArray[np.bool_]` | report | 1 | True | `required` |
+| `detection_limit_divergent_capped` | `NDArray[np.bool_]` | report | 1 | True | `required` |
+| `c_pop` | `float &#124; None` | report | 1 | True | `required` |
+| `observed_cells` | `NDArray[np.int64]` | report | count | True | `required` |
+| `eligible_cells` | `NDArray[np.int64]` | report | count | True | `required` |
+| `eligible_windows` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `minor_cells` | `NDArray[np.int64]` | report | count | True | `required` |
+| `near_private_cells` | `NDArray[np.int64]` | report | count | True | `required` |
+| `significance_threshold` | `float &#124; None` | report | 1 | True | `required` |
+| `minimum_fraction` | `float &#124; None` | report | 1 | True | `required` |
+| `fraction_ceiling` | `float &#124; None` | report | 1 | True | `required` |
+| `carrier_level` | `float &#124; None` | report | 1 | True | `required` |
+| `artefact_regions` | `int` | report | 1 | True | `required` |
+| `segments` | `tuple[InheritedSegment, ...]` | report | 1 | True | `()` |
+| `config` | `Any` | report | 1 | True | `_default_sample_quality_parameters()` |
+| `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
+| `version` | `str` | report | 1 | True | `'private-allele-artefact-mixture-qc-v7'` |
 
 ## evidence.DepthCore
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `mode` | `float` | report | () | 1 | float64 | True | `required` |
-| `sd_left` | `float` | report | () | 1 | float64 | True | `required` |
-| `sd_right` | `float` | report | () | 1 | float64 | True | `required` |
-| `core_weight` | `float` | report | () | 1 | float64 | True | `required` |
-| `low` | `float` | report | () | 1 | float64 | True | `required` |
-| `high` | `float` | report | () | 1 | float64 | True | `required` |
-| `poisson_sd` | `float` | report | () | 1 | float64 | True | `required` |
-| `peak_density` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `tied_mode` | `bool &#124; None` | report | () | 1 | bool &#124; None | True | `None` |
-| `bins` | `int &#124; None` | report | () | 1 | int &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `mode` | `float` | report | 1 | True | `required` |
+| `sd_left` | `float` | report | 1 | True | `required` |
+| `sd_right` | `float` | report | 1 | True | `required` |
+| `core_weight` | `float` | report | 1 | True | `required` |
+| `low` | `float` | report | 1 | True | `required` |
+| `high` | `float` | report | 1 | True | `required` |
+| `poisson_sd` | `float` | report | 1 | True | `required` |
+| `peak_density` | `float &#124; None` | report | 1 | True | `None` |
+| `tied_mode` | `bool &#124; None` | report | 1 | True | `None` |
+| `bins` | `int &#124; None` | report | 1 | True | `None` |
 
 ## evidence.HeterogeneityCore
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `mode` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `sd_log_left` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `sd_log_right` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `high` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `core_weight` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `applied` | `bool &#124; None` | report | () | 1 | bool &#124; None | True | `None` |
-| `reason` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `mode` | `float &#124; None` | report | 1 | True | `None` |
+| `sd_log_left` | `float &#124; None` | report | 1 | True | `None` |
+| `sd_log_right` | `float &#124; None` | report | 1 | True | `None` |
+| `high` | `float &#124; None` | report | 1 | True | `None` |
+| `core_weight` | `float &#124; None` | report | 1 | True | `None` |
+| `applied` | `bool &#124; None` | report | 1 | True | `None` |
+| `reason` | `str &#124; None` | report | 1 | True | `None` |
 
 ## evidence.ErrorMSteps
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `stationary` | `int` | report | () | count | int | True | `0` |
-| `precision` | `int` | report | () | count | int | True | `0` |
-| `line_search` | `int` | report | () | count | int | True | `0` |
-| `iterations` | `int` | report | () | count | int | True | `0` |
-| `worst_gradient` | `float` | report | () | 1 | float64 | True | `0.0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `stationary` | `int` | report | count | True | `0` |
+| `precision` | `int` | report | count | True | `0` |
+| `line_search` | `int` | report | count | True | `0` |
+| `iterations` | `int` | report | count | True | `0` |
+| `worst_gradient` | `float` | report | 1 | True | `0.0` |
 
 ## evidence.ErrorMixture
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `applied` | `bool` | report | () | 1 | bool | True | `required` |
-| `eps0` | `float &#124; None` | state | () | 1 | float &#124; None | True | `None` |
-| `pi_clean` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `eps1` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `shape` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `iterations` | `int &#124; None` | report | () | 1 | int &#124; None | True | `None` |
-| `m_steps` | `ErrorMSteps &#124; None` | report | () | 1 | ErrorMSteps &#124; None | True | `None` |
-| `heterozygote_leakage` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `clean_leakage` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `reason` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `applied` | `bool` | report | 1 | True | `required` |
+| `eps0` | `float &#124; None` | state | 1 | True | `None` |
+| `pi_clean` | `float &#124; None` | report | 1 | True | `None` |
+| `eps1` | `float &#124; None` | report | 1 | True | `None` |
+| `shape` | `float &#124; None` | report | 1 | True | `None` |
+| `iterations` | `int &#124; None` | report | 1 | True | `None` |
+| `m_steps` | `ErrorMSteps &#124; None` | report | 1 | True | `None` |
+| `heterozygote_leakage` | `float &#124; None` | report | 1 | True | `None` |
+| `clean_leakage` | `float &#124; None` | report | 1 | True | `None` |
+| `reason` | `str &#124; None` | report | 1 | True | `None` |
 
 ## evidence.BalanceStart
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `start` | `tuple[float, ...]` | state | () | 1 | tuple[float, ...] | True | `required` |
-| `parameters` | `tuple[float, ...]` | state | () | 1 | tuple[float, ...] | True | `required` |
-| `objective` | `float` | state | () | 1 | float64 | True | `required` |
-| `projected_gradient` | `float` | state | () | 1 | float64 | True | `required` |
-| `converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `retries` | `int` | state | () | 1 | int | True | `required` |
-| `polish_iterations` | `int` | state | () | 1 | int | True | `required` |
-| `minimum_curvature` | `float &#124; None` | state | () | 1 | float64 &#124; None | True | `required` |
-| `optimizer_success` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `message` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `iterations` | `int` | diagnostic | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `start` | `tuple[float, ...]` | state | 1 | True | `required` |
+| `parameters` | `tuple[float, ...]` | state | 1 | True | `required` |
+| `objective` | `float` | state | 1 | True | `required` |
+| `projected_gradient` | `float` | state | 1 | True | `required` |
+| `converged` | `bool` | state | 1 | True | `required` |
+| `retries` | `int` | state | 1 | True | `required` |
+| `polish_iterations` | `int` | state | 1 | True | `required` |
+| `minimum_curvature` | `float &#124; None` | state | 1 | True | `required` |
+| `optimizer_success` | `bool` | diagnostic | 1 | True | `required` |
+| `message` | `str` | diagnostic | 1 | True | `required` |
+| `iterations` | `int` | diagnostic | 1 | True | `required` |
 
 ## evidence.BalanceMixture
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `applied` | `bool` | report | () | 1 | bool | True | `required` |
-| `h0` | `float` | state | () | probability | float64 | True | `required` |
-| `artefact_mean` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
-| `reason` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `model` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `h0_source` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `pi_clean` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `clean_inverse_concentration` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `clean_sd` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `artefact_inverse_concentration` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `artefact_sd` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `binomial_sd_at_median_reads` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `separation_scale` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `objective` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `projected_gradient` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `clean_binomial` | `bool &#124; None` | report | () | 1 | bool &#124; None | True | `None` |
-| `artefact_binomial` | `bool &#124; None` | report | () | 1 | bool &#124; None | True | `None` |
-| `clean_concentration` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `artefact_concentration` | `float &#124; None` | report | () | 1 | float &#124; None | True | `None` |
-| `starts` | `tuple[BalanceStart, ...]` | state | () | 1 | tuple[BalanceStart, ...] | True | `()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `applied` | `bool` | report | 1 | True | `required` |
+| `h0` | `float` | state | probability | True | `required` |
+| `artefact_mean` | `float &#124; None` | state | probability | True | `None` |
+| `reason` | `str &#124; None` | state | 1 | True | `None` |
+| `model` | `str &#124; None` | report | 1 | True | `None` |
+| `h0_source` | `str &#124; None` | report | 1 | True | `None` |
+| `pi_clean` | `float &#124; None` | report | 1 | True | `None` |
+| `clean_inverse_concentration` | `float &#124; None` | report | 1 | True | `None` |
+| `clean_sd` | `float &#124; None` | report | 1 | True | `None` |
+| `artefact_inverse_concentration` | `float &#124; None` | report | 1 | True | `None` |
+| `artefact_sd` | `float &#124; None` | report | 1 | True | `None` |
+| `binomial_sd_at_median_reads` | `float &#124; None` | report | 1 | True | `None` |
+| `separation_scale` | `float &#124; None` | report | 1 | True | `None` |
+| `objective` | `float &#124; None` | report | 1 | True | `None` |
+| `projected_gradient` | `float &#124; None` | report | 1 | True | `None` |
+| `clean_binomial` | `bool &#124; None` | report | 1 | True | `None` |
+| `artefact_binomial` | `bool &#124; None` | report | 1 | True | `None` |
+| `clean_concentration` | `float &#124; None` | report | 1 | True | `None` |
+| `artefact_concentration` | `float &#124; None` | report | 1 | True | `None` |
+| `starts` | `tuple[BalanceStart, ...]` | state | 1 | True | `()` |
 
 ## evidence.SiteQualityFit
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `records` | `int &#124; None` | report | () | 1 | int &#124; None | True | `None` |
-| `samples` | `int &#124; None` | report | () | 1 | int &#124; None | True | `None` |
-| `snp` | `int &#124; None` | report | () | 1 | int &#124; None | True | `None` |
-| `depth` | `DepthCore &#124; None` | report | () | 1 | DepthCore &#124; None | True | `None` |
-| `heterogeneity` | `HeterogeneityCore &#124; None` | report | () | 1 | HeterogeneityCore &#124; None | True | `None` |
-| `error` | `ErrorMixture &#124; None` | state | () | 1 | ErrorMixture &#124; None | True | `None` |
-| `balance` | `BalanceMixture &#124; None` | state | () | 1 | BalanceMixture &#124; None | True | `None` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `records` | `int &#124; None` | report | 1 | True | `None` |
+| `samples` | `int &#124; None` | report | 1 | True | `None` |
+| `snp` | `int &#124; None` | report | 1 | True | `None` |
+| `depth` | `DepthCore &#124; None` | report | 1 | True | `None` |
+| `heterogeneity` | `HeterogeneityCore &#124; None` | report | 1 | True | `None` |
+| `error` | `ErrorMixture &#124; None` | state | 1 | True | `None` |
+| `balance` | `BalanceMixture &#124; None` | state | 1 | True | `None` |
+| `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
 
 ## evidence.SiteQualityDecision
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `enabled` | `bool` | call | () | 1 | bool | True | `required` |
-| `applied` | `bool` | call | () | 1 | bool | True | `required` |
-| `reason` | `str &#124; None` | call | () | 1 | str &#124; None | True | `required` |
-| `kept` | `NDArray[np.bool_]` | call | ('M_in',) | 1 | bool_ | True | `required` |
-| `rule_bits` | `NDArray[np.uint8] &#124; None` | call | ('M_in',) | 1 | uint8 &#124; None | True | `None` |
-| `applied_rules` | `tuple[str, ...]` | call | () | 1 | tuple[str, ...] | True | `()` |
-| `flagged` | `Mapping[str, int]` | report | () | 1 | Mapping[str, int] | True | `dict()` |
-| `removed_only_by` | `Mapping[str, int]` | report | () | 1 | Mapping[str, int] | True | `dict()` |
-| `parameters` | `SiteQualityFit` | state | () | 1 | SiteQualityFit | True | `SiteQualityFit()` |
-| `r5_excluded_samples` | `int` | report | () | 1 | int | True | `0` |
-| `version` | `str` | report | () | 1 | str | True | `'self-calibrated-site-quality-v4'` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `enabled` | `bool` | call | 1 | True | `required` |
+| `applied` | `bool` | call | 1 | True | `required` |
+| `reason` | `str &#124; None` | call | 1 | True | `required` |
+| `kept` | `NDArray[np.bool_]` | call | 1 | True | `required` |
+| `rule_bits` | `NDArray[np.uint8] &#124; None` | call | 1 | True | `None` |
+| `applied_rules` | `tuple[str, ...]` | call | 1 | True | `()` |
+| `flagged` | `Mapping[str, int]` | report | 1 | True | `dict()` |
+| `removed_only_by` | `Mapping[str, int]` | report | 1 | True | `dict()` |
+| `parameters` | `SiteQualityFit` | state | 1 | True | `SiteQualityFit()` |
+| `r5_excluded_samples` | `int` | report | 1 | True | `0` |
+| `version` | `str` | report | 1 | True | `'self-calibrated-site-quality-v4'` |
 
 ## evidence.EvidenceDecisions
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `input_positions` | `NDArray[np.int64]` | obs | ('M_in',) | bp | int64 | True | `required` |
-| `dropped` | `Mapping[str, int]` | report | () | 1 | Mapping[str, int] | True | `required` |
-| `site_quality` | `SiteQualityDecision` | call | () | 1 | SiteQualityDecision | True | `required` |
-| `sample_quality` | `SampleQualityDecision &#124; None` | call | () | 1 | SampleQualityDecision &#124; None | True | `required` |
-| `read_model` | `ReadModelDecision` | call | () | 1 | ReadModelDecision | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `input_positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `dropped` | `Mapping[str, int]` | report | 1 | True | `required` |
+| `site_quality` | `SiteQualityDecision` | call | 1 | True | `required` |
+| `sample_quality` | `SampleQualityDecision &#124; None` | call | 1 | True | `required` |
+| `read_model` | `ReadModelDecision` | call | 1 | True | `required` |
 
 ## evidence.EvidenceDiagnostics
 
 Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconstruction/contracts/evidence.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `timings` | `Mapping[str, float]` | diagnostic | () | seconds | Mapping[str, float] | True | `dict()` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `timings` | `Mapping[str, float]` | diagnostic | seconds | True | `dict()` |
+| `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
 
 ## genetic_map.ChromosomeGeneticMap
 
 Source: [haplotype_reconstruction/contracts/genetic_map.py](../../haplotype_reconstruction/contracts/genetic_map.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | state | () | 1 | str | True | `required` |
-| `positions_bp` | `NDArray[np.float64]` | state | ('M',) | bp | float64 | True | `None` |
-| `map_cm` | `NDArray[np.float64]` | state | ('M',) | cM | float64 | True | `None` |
-| `default_rate_cm_per_mb` | `float` | state | () | cM/Mb | float64 | True | `DEFAULT_RATE_CM_PER_MB` |
-| `_morgans` | `NDArray[np.float64]` | state | ('M',) | Morgans | float64 | False | `required` |
-| `_digest` | `str` | state | () | 1 | str | False | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | state | 1 | True | `required` |
+| `positions_bp` | `NDArray[np.float64]` | state | bp | True | `None` |
+| `map_cm` | `NDArray[np.float64]` | state | cM | True | `None` |
+| `default_rate_cm_per_mb` | `float` | state | cM/Mb | True | `DEFAULT_RATE_CM_PER_MB` |
+| `_morgans` | `NDArray[np.float64]` | state | Morgans | False | `required` |
+| `_digest` | `str` | state | 1 | False | `required` |
 
 ## genetic_map.GeneticMapSet
 
 Source: [haplotype_reconstruction/contracts/genetic_map.py](../../haplotype_reconstruction/contracts/genetic_map.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `maps` | `Mapping[str, ChromosomeGeneticMap]` | state | () | 1 | Mapping[str, ChromosomeGeneticMap] | True | `dict()` |
-| `default_rate_cm_per_mb` | `float` | state | () | cM/Mb | float64 | True | `DEFAULT_RATE_CM_PER_MB` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `maps` | `Mapping[str, ChromosomeGeneticMap]` | state | 1 | True | `dict()` |
+| `default_rate_cm_per_mb` | `float` | state | cM/Mb | True | `DEFAULT_RATE_CM_PER_MB` |
 
 ## likelihoods.CodedLikelihoods
 
 Source: [haplotype_reconstruction/contracts/likelihoods.py](../../haplotype_reconstruction/contracts/likelihoods.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sites` | `int` | state | () | 1 | int | True | `required` |
-| `widths` | `np.ndarray` | state | ('N',) | 1 | uint8 | True | `required` |
-| `rows` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `offsets` | `np.ndarray` | state | ('N+1',) | 1 | int64 | True | `required` |
-| `pairs` | `np.ndarray` | obs | ('D', '2') | reads | int32 | True | `required` |
-| `values` | `np.ndarray` | evidence | ('D', '3') | probability | float64 | True | `required` |
-| `codes8` | `np.ndarray` | state | ('N8', 'L') | 1 | uint8 | True | `required` |
-| `codes16` | `np.ndarray` | state | ('N16', 'L') | 1 | uint16 | True | `required` |
-| `codes32` | `np.ndarray` | state | ('N32', 'L') | 1 | uint32 | True | `required` |
-| `dense` | `np.ndarray` | evidence | ('Ndense', 'L', '3') | probability | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sites` | `int` | state | 1 | True | `required` |
+| `widths` | `np.ndarray` | state | 1 | True | `required` |
+| `rows` | `np.ndarray` | state | 1 | True | `required` |
+| `offsets` | `np.ndarray` | state | 1 | True | `required` |
+| `pairs` | `np.ndarray` | obs | reads | True | `required` |
+| `values` | `np.ndarray` | evidence | probability | True | `required` |
+| `codes8` | `np.ndarray` | state | 1 | True | `required` |
+| `codes16` | `np.ndarray` | state | 1 | True | `required` |
+| `codes32` | `np.ndarray` | state | 1 | True | `required` |
+| `dense` | `np.ndarray` | evidence | probability | True | `required` |
 
 ## likelihoods.LikelihoodSlice
 
 Source: [haplotype_reconstruction/contracts/likelihoods.py](../../haplotype_reconstruction/contracts/likelihoods.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `source` | `CodedLikelihoods` | — | () | 1 | See type | True | `required` |
-| `start` | `int` | — | () | 1 | See type | True | `required` |
-| `stop` | `int` | — | () | 1 | See type | True | `required` |
-
-## map_scale.MapScaleEstimate
-
-Source: [haplotype_reconstruction/contracts/map_scale.py](../../haplotype_reconstruction/contracts/map_scale.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `mode` | `str` | obs | () | 1 | str | True | `required` |
-| `working_rate_cm_per_mb` | `float` | obs | () | cM/Mb | float64 | True | `required` |
-| `map_free_contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `file_contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `estimate_cm_per_mb` | `float` | call | () | cM/Mb | float64 | True | `required` |
-| `interval_low_cm_per_mb` | `float` | call | () | cM/Mb | float64 | True | `required` |
-| `interval_high_cm_per_mb` | `float` | call | () | cM/Mb | float64 | True | `required` |
-| `at_grid_edge` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `expected_events` | `float` | diagnostic | () | crossovers | float64 | True | `required` |
-| `material_units` | `int` | diagnostic | () | count | int64 | True | `required` |
-| `frame_morgans` | `float` | diagnostic | () | Morgans | float64 | True | `required` |
-| `frames` | `int` | diagnostic | () | count | int64 | True | `required` |
-| `targets` | `int` | diagnostic | () | count | int64 | True | `required` |
-| `consistent` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `maximum_z` | `float` | diagnostic | () | 1 | float64 | True | `required` |
-| `critical_z` | `float` | diagnostic | () | 1 | float64 | True | `required` |
-| `dispersion` | `float` | diagnostic | () | 1 | float64 | True | `required` |
-| `adopted` | `bool` | call | () | 1 | bool | True | `required` |
-| `gate_reason` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `usable` | `bool` | call | () | 1 | bool | True | `required` |
-| `usable_reason` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `route` | `str` | call | () | 1 | str | True | `required` |
-| `route_reason` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `family` | `NDArray[np.int64]` | diagnostic | ('F',) | 1 | int64 | True | `required` |
-| `family_estimate_cm_per_mb` | `NDArray[np.float64]` | diagnostic | ('F',) | cM/Mb | float64 | True | `required` |
-| `family_events` | `NDArray[np.float64]` | diagnostic | ('F',) | crossovers | float64 | True | `required` |
-| `family_z` | `NDArray[np.float64]` | diagnostic | ('F',) | 1 | float64 | True | `required` |
-| `family_status` | `tuple[str, ...]` | diagnostic | ('F',) | 1 | str | True | `required` |
-| `guard_pair_excluded` | `int` | diagnostic | () | count | int64 | True | `required` |
-| `guard_target_removed` | `int` | diagnostic | () | count | int64 | True | `required` |
-| `file_ratio` | `float` | diagnostic | () | 1 | float64 | True | `required` |
-| `file_ratio_low` | `float` | diagnostic | () | 1 | float64 | True | `required` |
-| `file_ratio_high` | `float` | diagnostic | () | 1 | float64 | True | `required` |
-| `file_ratio_events` | `float` | diagnostic | () | crossovers | float64 | True | `required` |
-| `warning` | `str` | report | () | 1 | str | True | `required` |
-
-## map_scale.MaterialChoice
-
-Source: [haplotype_reconstruction/contracts/map_scale.py](../../haplotype_reconstruction/contracts/map_scale.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `route` | `str` | call | () | 1 | str | True | `required` |
-| `mode` | `str` | obs | () | 1 | str | True | `required` |
-| `working_morgans` | `float` | obs | () | Morgans | float64 | True | `required` |
-| `estimate_morgans` | `float` | obs | () | Morgans | float64 | True | `required` |
-| `estimate_low_morgans` | `float` | obs | () | Morgans | float64 | True | `required` |
-| `estimate_high_morgans` | `float` | obs | () | Morgans | float64 | True | `required` |
-| `working_regime` | `str` | report | () | 1 | str | True | `required` |
-| `estimate_regime` | `str` | report | () | 1 | str | True | `required` |
-| `applied_regime` | `str` | call | () | 1 | str | True | `required` |
-| `veto_regime` | `str` | call | () | 1 | str | True | `required` |
-| `withheld_calls` | `int` | report | () | count | int64 | True | `0` |
-| `withheld_edges` | `int` | report | () | count | int64 | True | `0` |
-| `added_calls` | `int` | report | () | count | int64 | True | `0` |
-| `added_edges` | `int` | report | () | count | int64 | True | `0` |
-| `vetoed_calls` | `int` | report | () | count | int64 | True | `0` |
-| `vetoed_edges` | `int` | report | () | count | int64 | True | `0` |
-| `straddles` | `tuple[float, ...]` | report | () | Morgans | tuple[float, ...] | True | `()` |
-| `statement` | `str` | report | () | 1 | str | True | `''` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `source` | `CodedLikelihoods` | — | 1 | True | `required` |
+| `start` | `int` | — | 1 | True | `required` |
+| `stop` | `int` | — | 1 | True | `required` |
 
 ## observations.PairArray
 
 Source: [haplotype_reconstruction/contracts/observations.py](../../haplotype_reconstruction/contracts/observations.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `source` | `CodedLikelihoods` | evidence | () | 1 | CodedLikelihoods | True | `required` |
-| `dense` | `np.ndarray` | obs | () | 1 | ndarray | True | `required` |
-| `kind` | `ObservationKind` | state | () | 1 | str | True | `required` |
-| `excluded` | `np.ndarray &#124; None` | state | () | 1 | bool | True | `None` |
-| `start` | `int` | state | () | 1 | int | True | `0` |
-| `stop` | `int &#124; None` | state | () | 1 | int &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `source` | `CodedLikelihoods` | evidence | 1 | True | `required` |
+| `dense` | `np.ndarray` | obs | 1 | True | `required` |
+| `kind` | `ObservationKind` | state | 1 | True | `required` |
+| `excluded` | `np.ndarray &#124; None` | state | 1 | True | `None` |
+| `start` | `int` | state | 1 | True | `0` |
+| `stop` | `int &#124; None` | state | 1 | True | `None` |
 
 ## painting.PaintedChunk
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `start` | `int` | call | () | bp | int | False | `required` |
-| `end` | `int` | call | () | bp | int | False | `required` |
-| `labels` | `tuple[int, int]` | call | ('2',) | 1 | int | False | `required` |
-| `members` | `tuple[tuple[int, ...], tuple[int, ...]]` | call | ('2',) | 1 | tuple[int] | False | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `start` | `int` | call | bp | False | `required` |
+| `end` | `int` | call | bp | False | `required` |
+| `labels` | `tuple[int, int]` | call | 1 | False | `required` |
+| `members` | `tuple[tuple[int, ...], tuple[int, ...]]` | call | 1 | False | `required` |
 
 ## painting.PaintingStates
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `site_indices` | `NDArray[np.int64]` | state | ('L_s',) | site | int64 | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L_s',) | bp | int64 | True | `required` |
-| `named_alleles` | `NDArray[np.int8]` | state | ('C', 'L_s') | 1 | int8 | True | `required` |
-| `classes` | `tuple[tuple[int, ...], ...]` | state | ('C',) | 1 | tuple[int] | True | `required` |
-| `background_frequency` | `NDArray[np.float64]` | state | ('L_s',) | probability | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `site_indices` | `NDArray[np.int64]` | state | site | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `named_alleles` | `NDArray[np.int8]` | state | 1 | True | `required` |
+| `classes` | `tuple[tuple[int, ...], ...]` | state | 1 | True | `required` |
+| `background_frequency` | `NDArray[np.float64]` | state | probability | True | `required` |
 
 ## painting.PaintingBins
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `starts` | `NDArray[np.int64]` | state | ('B',) | site | int64 | True | `required` |
-| `stops` | `NDArray[np.int64]` | state | ('B',) | site | int64 | True | `required` |
-| `centers` | `NDArray[np.float64]` | state | ('B',) | bp | float64 | True | `required` |
-| `edges` | `NDArray[np.int64]` | state | ('B+1',) | bp | int64 | True | `required` |
-| `window_index` | `NDArray[np.int64]` | state | ('B',) | window | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `starts` | `NDArray[np.int64]` | state | site | True | `required` |
+| `stops` | `NDArray[np.int64]` | state | site | True | `required` |
+| `centers` | `NDArray[np.float64]` | state | bp | True | `required` |
+| `edges` | `NDArray[np.int64]` | state | bp | True | `required` |
+| `window_index` | `NDArray[np.int64]` | state | window | True | `required` |
 
 ## painting.PaintingTransitions
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `n_states` | `int` | state | () | 1 | int | True | `required` |
-| `reset` | `NDArray[np.float64]` | state | ('B-1',) | probability | float64 | True | `required` |
-| `destination` | `NDArray[np.float64]` | state | ('S',) | probability | float64 | True | `required` |
-| `switch_rate` | `float` | state | () | Morgan^-1 | float64 | True | `0.0` |
-| `error_share` | `float` | state | () | probability | float64 | True | `0.0` |
-| `error_rate` | `float` | state | () | per bp | float64 | True | `0.0` |
-| `site_correlation` | `float` | state | () | 1 | float | True | `0.0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `n_states` | `int` | state | 1 | True | `required` |
+| `reset` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `destination` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `switch_rate` | `float` | state | Morgan^-1 | True | `0.0` |
+| `error_share` | `float` | state | probability | True | `0.0` |
+| `error_rate` | `float` | state | per bp | True | `0.0` |
+| `site_correlation` | `float` | state | 1 | True | `0.0` |
 
 ## painting.ComponentPainting
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `panel` | `ComponentPanel &#124; None` | state | () | 1 | ComponentPanel &#124; None | False | `None` |
-| `states` | `PaintingStates` | state | () | 1 | PaintingStates | True | `required` |
-| `bins` | `PaintingBins` | state | () | 1 | PaintingBins | True | `required` |
-| `transitions` | `PaintingTransitions` | state | () | 1 | PaintingTransitions | True | `required` |
-| `local_keys` | `NDArray[np.int32]` | state | ('B', 'S') | 1 | int32 | True | `required` |
-| `eligible` | `NDArray[np.bool_]` | state | ('N',) | 1 | bool | True | `required` |
-| `labels` | `NDArray[np.int32]` | call | ('N', '2', 'B') | 1 | int32 | True | `required` |
-| `classes` | `NDArray[np.int32]` | call | ('N', '2', 'B') | 1 | int32 | True | `required` |
-| `status` | `NDArray[np.uint8]` | call | ('N', '2', 'B') | 1 | uint8 | True | `required` |
-| `direct` | `NDArray[np.bool_]` | call | ('N', '2', 'B') | 1 | bool | True | `required` |
-| `member_ids` | `NDArray[np.int32]` | call | ('N', '2', 'B') | 1 | int32 | True | `required` |
-| `member_sets` | `tuple[tuple[int, ...], ...]` | call | () | 1 | tuple[int] | True | `required` |
-| `switch_counts` | `NDArray[np.int64]` | call | ('N',) | 1 | int64 | True | `required` |
-| `published_status` | `NDArray[np.uint8] &#124; None` | call | ('N', '2', 'B') | 1 | uint8 | True | `None` |
-| `published_member_ids` | `NDArray[np.int32] &#124; None` | call | ('N', '2', 'B') | 1 | int32 | True | `None` |
-| `packed_emissions` | `NDArray[np.float64] &#124; None` | state | ('N', 'S*(S+1)/2', 'B') | nats | float64 | False | `None` |
-| `label_error` | `NDArray[np.float32] &#124; None` | report | ('N', 'B', '3') | probability | float32 | True | `None` |
-| `genotype_laws` | `NDArray[np.float32] &#124; None` | state | ('N', 'L', '2') | probability | float32 | False | `None` |
-| `paths` | `NDArray[np.int8] &#124; None` | call | ('N', '2', 'B') | 1 | int8 | True | `None` |
-| `pair_states` | `NDArray[np.uint8] &#124; None` | state | ('N', 'B', 'P', '2') | 1 | uint8 | True | `None` |
-| `pair_masses` | `NDArray[np.float32] &#124; None` | state | ('N', 'B', 'P') | probability | float32 | True | `None` |
-| `held_out_cells` | `NDArray[np.int32] &#124; None` | call | ('K', '2') | 1 | int32 | True | `None` |
-| `held_out_rows` | `NDArray[np.int16] &#124; None` | call | ('K', '2') | 1 | int16 | True | `None` |
-| `held_out_routes` | `NDArray[np.int64] &#124; None` | report | ('3',) | cells | int64 | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `panel` | `ComponentPanel &#124; None` | state | 1 | False | `None` |
+| `states` | `PaintingStates` | state | 1 | True | `required` |
+| `bins` | `PaintingBins` | state | 1 | True | `required` |
+| `transitions` | `PaintingTransitions` | state | 1 | True | `required` |
+| `local_keys` | `NDArray[np.int32]` | state | 1 | True | `required` |
+| `eligible` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `labels` | `NDArray[np.int32]` | call | 1 | True | `required` |
+| `classes` | `NDArray[np.int32]` | call | 1 | True | `required` |
+| `status` | `NDArray[np.uint8]` | call | 1 | True | `required` |
+| `direct` | `NDArray[np.bool_]` | call | 1 | True | `required` |
+| `member_ids` | `NDArray[np.int32]` | call | 1 | True | `required` |
+| `member_sets` | `tuple[tuple[int, ...], ...]` | call | 1 | True | `required` |
+| `switch_counts` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `published_status` | `NDArray[np.uint8] &#124; None` | call | 1 | True | `None` |
+| `published_member_ids` | `NDArray[np.int32] &#124; None` | call | 1 | True | `None` |
+| `packed_emissions` | `NDArray[np.float64] &#124; None` | state | nats | False | `None` |
+| `label_error` | `NDArray[np.float32] &#124; None` | report | probability | True | `None` |
+| `genotype_laws` | `NDArray[np.float32] &#124; None` | state | probability | False | `None` |
+| `paths` | `NDArray[np.int8] &#124; None` | call | 1 | True | `None` |
+| `pair_states` | `NDArray[np.uint8] &#124; None` | state | 1 | True | `None` |
+| `pair_masses` | `NDArray[np.float32] &#124; None` | state | probability | True | `None` |
+| `held_out_cells` | `NDArray[np.int32] &#124; None` | call | 1 | True | `None` |
+| `held_out_rows` | `NDArray[np.int16] &#124; None` | call | 1 | True | `None` |
+| `held_out_routes` | `NDArray[np.int64] &#124; None` | report | cells | True | `None` |
 
 ## painting.RelabelMove
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `atomic_span` | `int` | state | () | 1 | int | True | `required` |
-| `position` | `int` | call | () | bp | int | True | `required` |
-| `rows` | `tuple[int, int]` | call | ('2',) | 1 | int | True | `required` |
-| `score_gain_switches` | `float` | state | () | switch | float64 | True | `required` |
-| `painted_switch_change` | `int` | state | () | switch | int | True | `required` |
-| `winners` | `tuple[int, ...]` | call | () | 1 | tuple[int] | True | `required` |
-| `losers` | `tuple[int, ...]` | call | () | 1 | tuple[int] | True | `required` |
-| `winners_forward` | `int` | state | () | 1 | int | True | `0` |
-| `winners_reverse` | `int` | state | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `atomic_span` | `int` | state | 1 | True | `required` |
+| `position` | `int` | call | bp | True | `required` |
+| `rows` | `tuple[int, int]` | call | 1 | True | `required` |
+| `score_gain_switches` | `float` | state | switch | True | `required` |
+| `painted_switch_change` | `int` | state | switch | True | `required` |
+| `winners` | `tuple[int, ...]` | call | 1 | True | `required` |
+| `losers` | `tuple[int, ...]` | call | 1 | True | `required` |
+| `winners_forward` | `int` | state | 1 | True | `0` |
+| `winners_reverse` | `int` | state | 1 | True | `0` |
 
 ## painting.LabelContinuity
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `accepted` | `bool` | call | () | 1 | bool | True | `required` |
-| `reason` | `str` | state | () | 1 | str | True | `required` |
-| `link_points` | `int` | state | () | 1 | int | True | `required` |
-| `movable_rows` | `int` | state | () | 1 | int | True | `required` |
-| `switch_unit_nats` | `float &#124; None` | state | () | nats | float64 &#124; None | True | `required` |
-| `switches_before` | `int &#124; None` | state | () | 1 | int &#124; None | True | `required` |
-| `switches_after` | `int &#124; None` | state | () | 1 | int &#124; None | True | `required` |
-| `candidate_checks` | `int` | state | () | 1 | int | True | `required` |
-| `moves` | `tuple[RelabelMove, ...]` | state | () | 1 | tuple[RelabelMove, ...] | True | `required` |
-| `row_maps` | `NDArray[np.int64] &#124; None` | call | ('A', 'K') | 1 | int64 | True | `required` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
-| `check_budget_reached` | `bool` | report | () | 1 | bool | True | `False` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `accepted` | `bool` | call | 1 | True | `required` |
+| `reason` | `str` | state | 1 | True | `required` |
+| `link_points` | `int` | state | 1 | True | `required` |
+| `movable_rows` | `int` | state | 1 | True | `required` |
+| `switch_unit_nats` | `float &#124; None` | state | nats | True | `required` |
+| `switches_before` | `int &#124; None` | state | 1 | True | `required` |
+| `switches_after` | `int &#124; None` | state | 1 | True | `required` |
+| `candidate_checks` | `int` | state | 1 | True | `required` |
+| `moves` | `tuple[RelabelMove, ...]` | state | 1 | True | `required` |
+| `row_maps` | `NDArray[np.int64] &#124; None` | call | 1 | True | `required` |
+| `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
+| `check_budget_reached` | `bool` | report | 1 | True | `False` |
 
 ## painting.Painting
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `PAINTING_SCHEMA` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `components` | `tuple[ComponentPainting, ...]` | call | ('C',) | 1 | ComponentPainting | True | `required` |
-| `label_continuity` | `tuple[LabelContinuity, ...]` | call | ('C',) | 1 | LabelContinuity | True | `required` |
-| `parameters` | `PaintingParameters` | state | () | 1 | PaintingParameters | True | `required` |
-| `robustness_epsilon` | `float` | state | () | probability | float64 | True | `required` |
-| `emission_divisor` | `float` | state | () | 1 | float64 | True | `required` |
-| `path_divisor` | `float` | state | () | 1 | float64 | True | `required` |
-| `allele_misread` | `float` | state | () | probability | float64 | True | `0.0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `PAINTING_SCHEMA` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `components` | `tuple[ComponentPainting, ...]` | call | 1 | True | `required` |
+| `label_continuity` | `tuple[LabelContinuity, ...]` | call | 1 | True | `required` |
+| `parameters` | `PaintingParameters` | state | 1 | True | `required` |
+| `robustness_epsilon` | `float` | state | probability | True | `required` |
+| `emission_divisor` | `float` | state | 1 | True | `required` |
+| `path_divisor` | `float` | state | 1 | True | `required` |
+| `allele_misread` | `float` | state | probability | True | `0.0` |
 
 ## painting.ComponentShape
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `founders` | `int` | report | () | 1 | int | True | `required` |
-| `classes` | `int` | report | () | 1 | int | True | `required` |
-| `states` | `int` | report | () | 1 | int | True | `required` |
-| `sites` | `int` | report | () | 1 | int | True | `required` |
-| `bins` | `int` | report | () | 1 | int | True | `required` |
-| `packed_emissions` | `bool` | report | () | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `founders` | `int` | report | 1 | True | `required` |
+| `classes` | `int` | report | 1 | True | `required` |
+| `states` | `int` | report | 1 | True | `required` |
+| `sites` | `int` | report | 1 | True | `required` |
+| `bins` | `int` | report | 1 | True | `required` |
+| `packed_emissions` | `bool` | report | 1 | True | `required` |
 
 ## painting.PaintingSummary
 
 Source: [haplotype_reconstruction/contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `PAINTING_SUMMARY_SCHEMA` |
-| `contig` | `str` | report | () | 1 | str | True | `required` |
-| `samples` | `int` | report | () | 1 | int | True | `required` |
-| `components` | `tuple[ComponentShape, ...]` | report | () | 1 | tuple[ComponentShape, ...] | True | `required` |
-| `eligible_pairs` | `int` | report | () | 1 | int | True | `required` |
-| `relabel_moves` | `int` | report | () | 1 | int | True | `required` |
-| `switches_before` | `int` | report | () | 1 | int | True | `required` |
-| `switches_after` | `int` | report | () | 1 | int | True | `required` |
-| `robustness_epsilon` | `float` | report | () | probability | float64 | True | `required` |
-| `emission_divisor` | `float` | state | () | 1 | float64 | True | `required` |
-| `path_divisor` | `float` | state | () | 1 | float64 | True | `required` |
-| `switch_intervals` | `int` | report | () | 1 | int | True | `0` |
-| `interval_track_bins` | `int` | report | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `PAINTING_SUMMARY_SCHEMA` |
+| `contig` | `str` | report | 1 | True | `required` |
+| `samples` | `int` | report | 1 | True | `required` |
+| `components` | `tuple[ComponentShape, ...]` | report | 1 | True | `required` |
+| `eligible_pairs` | `int` | report | 1 | True | `required` |
+| `relabel_moves` | `int` | report | 1 | True | `required` |
+| `switches_before` | `int` | report | 1 | True | `required` |
+| `switches_after` | `int` | report | 1 | True | `required` |
+| `robustness_epsilon` | `float` | report | probability | True | `required` |
+| `emission_divisor` | `float` | state | 1 | True | `required` |
+| `path_divisor` | `float` | state | 1 | True | `required` |
+| `switch_intervals` | `int` | report | 1 | True | `0` |
+| `interval_track_bins` | `int` | report | 1 | True | `0` |
 
 ## pair_sharing.PairSharing
 
 Source: [haplotype_reconstruction/contracts/pair_sharing.py](../../haplotype_reconstruction/contracts/pair_sharing.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | False | `required` |
-| `contigs` | `tuple[str, ...]` | obs | ('C',) | 1 | str | False | `required` |
-| `lengths` | `NDArray[np.float64]` | report | ('P', '6') | Morgans | float64 | False | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | False | `required` |
+| `contigs` | `tuple[str, ...]` | obs | 1 | False | `required` |
+| `lengths` | `NDArray[np.float64]` | report | Morgans | False | `required` |
 
 ## panels.PreparedPanel
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `block` | `int` | state | () | block | int | True | `required` |
-| `site_start` | `int` | state | () | site | int | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | True | `required` |
-| `kept` | `NDArray[np.bool_]` | state | ('L',) | 1 | bool | True | `required` |
-| `released` | `NDArray[np.int8]` | call | ('R', 'L') | 1 | int8 | True | `required` |
-| `inference` | `NDArray[np.int8]` | state | ('R', 'L') | 1 | int8 | True | `required` |
-| `alt_probability` | `NDArray[np.float64]` | state | ('R', 'L') | probability | float64 | True | `required` |
-| `support` | `NDArray[np.float64]` | report | ('R', 'L') | count | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `block` | `int` | state | block | True | `required` |
+| `site_start` | `int` | state | site | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `kept` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `released` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `inference` | `NDArray[np.int8]` | state | 1 | True | `required` |
+| `alt_probability` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `support` | `NDArray[np.float64]` | report | count | True | `required` |
 
 ## panels.CountStepDecision
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `kind` | `str` | call | () | 1 | str | True | `required` |
-| `founders` | `int` | call | () | 1 | int | True | `required` |
-| `accept_larger` | `bool` | call | () | 1 | bool | True | `required` |
-| `skipped_by_bound` | `bool` | call | () | 1 | bool | True | `required` |
-| `margin` | `float &#124; None` | call | () | nats | float &#124; None | True | `required` |
-| `band` | `tuple[float, float] &#124; None` | call | () | nats | tuple[float, float] &#124; None | True | `required` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `kind` | `str` | call | 1 | True | `required` |
+| `founders` | `int` | call | 1 | True | `required` |
+| `accept_larger` | `bool` | call | 1 | True | `required` |
+| `skipped_by_bound` | `bool` | call | 1 | True | `required` |
+| `margin` | `float &#124; None` | call | nats | True | `required` |
+| `band` | `tuple[float, float] &#124; None` | call | nats | True | `required` |
+| `ambiguous` | `bool` | call | 1 | True | `required` |
 
 ## panels.CountCall
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `founders` | `int &#124; None` | call | () | 1 | int &#124; None | True | `required` |
-| `founders_before` | `int &#124; None` | call | () | 1 | int &#124; None | True | `required` |
-| `ambiguous` | `bool` | call | () | 1 | bool | True | `required` |
-| `decisions` | `tuple[CountStepDecision, ...]` | call | () | 1 | tuple[CountStepDecision, ...] | True | `required` |
-| `reason` | `str &#124; None` | call | () | 1 | str &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `founders` | `int &#124; None` | call | 1 | True | `required` |
+| `founders_before` | `int &#124; None` | call | 1 | True | `required` |
+| `ambiguous` | `bool` | call | 1 | True | `required` |
+| `decisions` | `tuple[CountStepDecision, ...]` | call | 1 | True | `required` |
+| `reason` | `str &#124; None` | call | 1 | True | `None` |
 
 ## panels.FounderComponent
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `start` | `int` | call | () | block | int | True | `required` |
-| `stop` | `int` | call | () | block | int | True | `required` |
-| `rows` | `NDArray[np.int32]` | call | ('K', 'B') | 1 | int32 | True | `required` |
-| `break_before` | `str &#124; None` | call | () | 1 | str &#124; None | True | `None` |
-| `break_after` | `str &#124; None` | call | () | 1 | str &#124; None | True | `None` |
-| `count_call` | `CountCall &#124; None` | call | () | 1 | CountCall &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `start` | `int` | call | block | True | `required` |
+| `stop` | `int` | call | block | True | `required` |
+| `rows` | `NDArray[np.int32]` | call | 1 | True | `required` |
+| `break_before` | `str &#124; None` | call | 1 | True | `None` |
+| `break_after` | `str &#124; None` | call | 1 | True | `None` |
+| `count_call` | `CountCall &#124; None` | call | 1 | True | `None` |
 
 ## panels.ComponentPanel
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `index` | `int` | state | () | 1 | int | False | `required` |
-| `start` | `int` | call | () | block | int | False | `required` |
-| `stop` | `int` | call | () | block | int | False | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | False | `required` |
-| `released` | `NDArray[np.int8]` | call | ('K', 'L') | 1 | int8 | False | `required` |
-| `inference` | `NDArray[np.int8]` | state | ('K', 'L') | 1 | int8 | False | `required` |
-| `kept` | `NDArray[np.bool_]` | state | ('L',) | 1 | bool | False | `required` |
-| `alt_probability` | `NDArray[np.float64]` | state | ('K', 'L') | probability | float64 | False | `required` |
-| `support` | `NDArray[np.float64]` | report | ('K', 'L') | count | float64 | False | `required` |
-| `atomic_offsets` | `NDArray[np.int64]` | state | ('B',) | site | int64 | False | `required` |
-| `atomic_site_starts` | `NDArray[np.int64]` | state | ('B',) | site | int64 | False | `required` |
-| `rows` | `NDArray[np.int32]` | call | ('K', 'B') | 1 | int32 | False | `required` |
-| `break_before` | `str &#124; None` | call | () | 1 | str &#124; None | False | `None` |
-| `break_after` | `str &#124; None` | call | () | 1 | str &#124; None | False | `None` |
-| `count_call` | `CountCall &#124; None` | call | () | 1 | CountCall &#124; None | False | `None` |
-| `cohort_alt` | `NDArray[np.float64] &#124; None` | state | ('L',) | probability | float64 &#124; None | False | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `index` | `int` | state | 1 | False | `required` |
+| `start` | `int` | call | block | False | `required` |
+| `stop` | `int` | call | block | False | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | False | `required` |
+| `released` | `NDArray[np.int8]` | call | 1 | False | `required` |
+| `inference` | `NDArray[np.int8]` | state | 1 | False | `required` |
+| `kept` | `NDArray[np.bool_]` | state | 1 | False | `required` |
+| `alt_probability` | `NDArray[np.float64]` | state | probability | False | `required` |
+| `support` | `NDArray[np.float64]` | report | count | False | `required` |
+| `atomic_offsets` | `NDArray[np.int64]` | state | site | False | `required` |
+| `atomic_site_starts` | `NDArray[np.int64]` | state | site | False | `required` |
+| `rows` | `NDArray[np.int32]` | call | 1 | False | `required` |
+| `break_before` | `str &#124; None` | call | 1 | False | `None` |
+| `break_after` | `str &#124; None` | call | 1 | False | `None` |
+| `count_call` | `CountCall &#124; None` | call | 1 | False | `None` |
+| `cohort_alt` | `NDArray[np.float64] &#124; None` | state | probability | False | `None` |
 
 ## panels.LocalPanel
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `block` | `int` | state | () | block | int | True | `required` |
-| `site_start` | `int` | state | () | site | int | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | True | `required` |
-| `kept` | `NDArray[np.bool_]` | state | ('L',) | 1 | bool | True | `required` |
-| `calls` | `NDArray[np.int8]` | call | ('K', 'L') | 1 | int8 | True | `required` |
-| `alt_probability` | `NDArray[np.float64]` | state | ('K', 'L') | probability | float64 | True | `required` |
-| `support` | `NDArray[np.float64]` | report | ('K', 'L') | count | float64 | True | `required` |
-| `has_depth` | `NDArray[np.bool_]` | state | ('N',) | 1 | bool | True | `required` |
-| `unknown_slots` | `NDArray[np.int8]` | state | ('N',) | count | int8 | True | `required` |
-| `unknown_mass` | `float` | state | () | 1 | float | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `block` | `int` | state | block | True | `required` |
+| `site_start` | `int` | state | site | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `kept` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `calls` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `alt_probability` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `support` | `NDArray[np.float64]` | report | count | True | `required` |
+| `has_depth` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `unknown_slots` | `NDArray[np.int8]` | state | count | True | `required` |
+| `unknown_mass` | `float` | state | 1 | True | `required` |
 
 ## panels.PartnerChange
 
 Source: [haplotype_reconstruction/contracts/panels.py](../../haplotype_reconstruction/contracts/panels.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `row` | `int` | report | () | 1 | int | True | `required` |
-| `block` | `int` | report | () | block | int | True | `required` |
-| `left_local_row` | `int` | report | () | 1 | int | True | `required` |
-| `right_local_row` | `int` | report | () | 1 | int | True | `required` |
-| `left_partners` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `right_partners` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-
-## pedigree.CandidatePanel
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `trios` | `np.ndarray` | state | ('T', '3') | 1 | int64 | True | `required` |
-| `screen_scores` | `np.ndarray` | report | ('N', 'N') | 1 | float64 | True | `required` |
-| `capped_children` | `tuple[int, ...]` | report | ('C',) | 1 | int64 | True | `()` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-
-## pedigree.LabelAllowances
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `mismatch` | `float` | state | () | probability | float | True | `required` |
-| `pair_error` | `float` | state | () | probability | float | True | `required` |
-| `estimated` | `bool` | state | () | 1 | bool | True | `required` |
-| `linked_pairs` | `int` | report | () | 1 | int | True | `required` |
-| `pair_bins` | `float` | report | () | painting bins | float | True | `required` |
-| `incompatible_bins` | `float` | report | () | painting bins | float | True | `required` |
-| `chance_exposure` | `float` | report | () | painting bins | float | True | `required` |
-| `mismatch_grid` | `tuple[float, ...]` | report | () | probability | tuple[float, ...] | True | `required` |
-| `profile_log_likelihood` | `tuple[float, ...]` | report | () | nats | tuple[float, ...] | True | `required` |
-| `refined_mismatch` | `float` | report | () | probability | float | True | `required` |
-| `resolution_floor` | `float` | report | () | probability | float | True | `required` |
-
-## pedigree.GenomeScores
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-Decision input: the run's material units, summed from every informative contig's pieces (not a record). contigs: one name per material unit (H rows, "unit:<k>"); real_contigs: the informative contigs (C) in configured order. Each unit is consecutive working-map material of about 1 Morgan (MaterialParameters) and may straddle components and contigs; every array below carries the leading unit axis H. edges: int64 [E, 2] the eligible (child, parent) edges, child-major with parents ascending (np.argwhere(eligibility.parents)). one, edge_matched and edge_exposed are float64 [H, E] on this axis. zero float64 [H, N]; two, pair_explained, pair_exposed float64 [H, T] (panel rows); total_bins float64 [H] (trapezoidal Morgan-weighted nominal painting bins conserving L / nominal_morgans, with genome-wide zero-span uniform fallback); informative_markers int64 [H]; junctions / callable_bins float64 [H, N]; junction_dyads int64 [D, 2] and transmission_log_likelihood float64 [H, D] in nats (sums of the pieces' per-bin increments); working_morgans float64 [H]: each unit's working length (Morgans of the configured working map: sum of -0.5 ln(1 - 2 theta) over its selector boundaries); it sets the unit's direction failure probability (orientation.unit_failure) and is reported. material_morgans: U, the working Morgans of the informative components. regime: "standard" or "low_material" (material.classify of regime_basis_morgans). regime_morgans: the Morgans the regime reads when the material choice applies the estimated map's regime (regimes.material_choice); NaN: U itself. pieces / piece_contig / piece_unit: every contig-component piece of the units (report and audit only). contig_*: per informative contig sums of the pieces (reports: evidence summary, painted junction rates).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `panel` | `CandidatePanel` | evidence | () | 1 | CandidatePanel | True | `required` |
-| `edges` | `np.ndarray` | evidence | ('E', '2') | 1 | int64 | True | `required` |
-| `zero` | `np.ndarray` | evidence | ('H', 'N') | nats | float64 | True | `required` |
-| `one` | `np.ndarray` | evidence | ('H', 'E') | nats | float64 | True | `required` |
-| `two` | `np.ndarray` | evidence | ('H', 'T') | nats | float64 | True | `required` |
-| `edge_matched` | `np.ndarray` | evidence | ('H', 'E') | painting bins | float64 | True | `required` |
-| `edge_exposed` | `np.ndarray` | evidence | ('H', 'E') | painting bins | float64 | True | `required` |
-| `pair_explained` | `np.ndarray` | evidence | ('H', 'T') | painting bins | float64 | True | `required` |
-| `pair_exposed` | `np.ndarray` | evidence | ('H', 'T') | painting bins | float64 | True | `required` |
-| `total_bins` | `np.ndarray` | evidence | ('H',) | painting bins | float64 | True | `required` |
-| `junctions` | `np.ndarray` | evidence | ('H', 'N') | painting bins | float64 | True | `required` |
-| `callable_bins` | `np.ndarray` | evidence | ('H', 'N') | painting bins | float64 | True | `required` |
-| `informative_markers` | `np.ndarray` | obs | ('H',) | 1 | int64 | True | `required` |
-| `junction_dyads` | `np.ndarray` | evidence | ('D', '2') | 1 | int64 | True | `required` |
-| `transmission_log_likelihood` | `np.ndarray` | evidence | ('H', 'D') | nats | float64 | True | `required` |
-| `working_morgans` | `np.ndarray` | evidence | ('H',) | Morgans | float64 | True | `required` |
-| `material_morgans` | `float` | state | () | Morgans | float | True | `required` |
-| `regime` | `str` | state | () | 1 | str | True | `'standard'` |
-| `regime_morgans` | `float` | state | () | Morgans | float | True | `float('nan')` |
-| `real_contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `()` |
-| `pieces` | `tuple[MapBlock, ...]` | obs | () | 1 | tuple[MapBlock, ...] | True | `()` |
-| `piece_contig` | `np.ndarray &#124; None` | obs | ('P',) | 1 | int64 | True | `None` |
-| `piece_unit` | `np.ndarray &#124; None` | obs | ('P',) | 1 | int64 | True | `None` |
-| `piece_bins` | `np.ndarray &#124; None` | obs | ('P',) | 1 | int64 | True | `None` |
-| `piece_markers` | `np.ndarray &#124; None` | obs | ('P',) | 1 | int64 | True | `None` |
-| `contig_junctions` | `np.ndarray &#124; None` | report | ('C', 'N') | 1 | float64 | True | `None` |
-| `contig_callable_bins` | `np.ndarray &#124; None` | report | ('C', 'N') | 1 | float64 | True | `None` |
-| `contig_total_bins` | `np.ndarray &#124; None` | report | ('C',) | 1 | float64 | True | `None` |
-| `contig_working_morgans` | `np.ndarray &#124; None` | report | ('C',) | Morgans | float64 | True | `None` |
-| `contig_markers` | `np.ndarray &#124; None` | report | ('C',) | 1 | int64 | True | `None` |
-| `chromosome_summary` | `tuple[ChromosomeSummaryView, ...]` | obs | () | 1 | tuple[ChromosomeSummaryView, ...] | True | `()` |
-| `transmission_grid` | `np.ndarray &#124; None` | evidence | ('H', 'D', 'G') | nats | float64 | True | `None` |
-| `pair_incompatible` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
-| `pair_chance_exposure` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
-| `pair_bins` | `np.ndarray &#124; None` | evidence | ('H', 'D') | painting bins | float64 | True | `None` |
-| `label_allowances` | `LabelAllowances &#124; None` | state | () | 1 | LabelAllowances &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `row` | `int` | report | 1 | True | `required` |
+| `block` | `int` | report | block | True | `required` |
+| `left_local_row` | `int` | report | 1 | True | `required` |
+| `right_local_row` | `int` | report | 1 | True | `required` |
+| `left_partners` | `tuple[int, ...]` | report | 1 | True | `required` |
+| `right_partners` | `tuple[int, ...]` | report | 1 | True | `required` |
 
 ## pedigree.PedigreeCalls
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `state` | `np.ndarray` | call | ('N',) | 1 | int8 | True | `required` |
-| `parents` | `np.ndarray` | call | ('N', '2') | 1 | int64 | True | `required` |
-| `status` | `tuple[str, ...]` | call | () | 1 | tuple[str, ...] | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `state` | `np.ndarray` | call | 1 | True | `required` |
+| `parents` | `np.ndarray` | call | 1 | True | `required` |
+| `status` | `tuple[str, ...]` | call | 1 | True | `required` |
 
 ## pedigree.ParentEdges
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `parents` | `np.ndarray` | call | ('Q',) | 1 | int64 | True | `required` |
-| `children` | `np.ndarray` | call | ('Q',) | 1 | int64 | True | `required` |
-| `slots` | `np.ndarray` | call | ('Q',) | 1 | int64 | True | `required` |
-| `observed_parent_minimum` | `np.ndarray` | call | ('N',) | 1 | int64 | True | `required` |
-| `observed_parent_maximum` | `np.ndarray` | call | ('N',) | 1 | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `parents` | `np.ndarray` | call | 1 | True | `required` |
+| `children` | `np.ndarray` | call | 1 | True | `required` |
+| `slots` | `np.ndarray` | call | 1 | True | `required` |
+| `observed_parent_minimum` | `np.ndarray` | call | 1 | True | `required` |
+| `observed_parent_maximum` | `np.ndarray` | call | 1 | True | `required` |
 
 ## pedigree.MaterialReach
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `informative_morgans` | `float` | obs | () | Morgans | float | True | `required` |
-| `informative_units` | `int` | obs | () | 1 | int | True | `required` |
-| `regime` | `str` | report | () | 1 | str | True | `required` |
-| `assessable` | `bool` | report | () | 1 | bool | True | `required` |
-| `unit_morgans` | `float` | report | () | Morgans | float | True | `required` |
-| `assessable_morgans` | `float &#124; None` | report | () | Morgans | float &#124; None | True | `required` |
-| `standard_morgans` | `float &#124; None` | report | () | Morgans | float &#124; None | True | `required` |
-| `statement` | `str` | report | () | 1 | str | True | `required` |
-
-## pedigree.Alternatives
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `rows` | `np.ndarray` | state | ('A', '3') | 1 | int64 | True | `required` |
-| `states` | `np.ndarray` | state | ('A',) | 1 | int8 | True | `required` |
-| `child_rows` | `tuple[np.ndarray, ...]` | state | ('N', 'A_child') | 1 | int64 | True | `required` |
-| `m0_row` | `np.ndarray` | state | ('A',) | 1 | int64 | True | `required` |
-| `panel_row` | `np.ndarray` | state | ('A',) | 1 | int64 | True | `required` |
-| `log_likelihoods` | `np.ndarray` | state | ('C', 'A') | nats | float64 | True | `required` |
-| `full_counts` | `np.ndarray` | state | ('N', '3') | 1 | int64 | True | `required` |
-| `scored_counts` | `np.ndarray` | state | ('N', '3') | 1 | int64 | True | `required` |
-
-## pedigree.JunctionEvidence
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `junctions` | `np.ndarray` | evidence | ('H', 'N') | painting bins | float64 | True | `required` |
-| `callable_bins` | `np.ndarray` | evidence | ('H', 'N') | painting bins | float64 | True | `required` |
-| `total_bins` | `np.ndarray` | evidence | ('H',) | painting bins | float64 | True | `required` |
-| `pair_child` | `np.ndarray` | evidence | ('U',) | 1 | int64 | True | `required` |
-| `pair_parent` | `np.ndarray` | evidence | ('U',) | 1 | int64 | True | `required` |
-| `pair_log_odds` | `np.ndarray` | evidence | ('H', 'U') | nats | float64 | True | `required` |
-| `compared` | `np.ndarray` | evidence | ('H', 'U') | 1 | bool | True | `required` |
-| `window` | `np.ndarray &#124; None` | evidence | ('H',) | 1 | int64 | True | `None` |
-| `window_cap` | `float` | evidence | () | nats | float | True | `float('inf')` |
-| `reliability` | `float` | state | () | probability | float | True | `1.0` |
-| `coin_share` | `float` | state | () | probability | float | True | `0.0` |
-| `pair_failure` | `float` | state | () | probability | float | True | `0.0` |
-| `reference_pairs` | `int` | evidence | () | 1 | int | True | `0` |
-| `reference_units` | `int` | evidence | () | 1 | int | True | `0` |
-| `pair_log_cosh` | `np.ndarray &#124; None` | evidence | ('H', 'U') | nats | float64 | False | `None` |
-
-## pedigree.Orientation
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `order_probability` | `np.ndarray` | state | ('N', 'N') | 1 | float64 | True | `required` |
-| `log_odds` | `np.ndarray` | state | ('N', 'N') | nats | float64 | True | `required` |
-| `adjusted_burden` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `callability` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-
-## pedigree.ExposureEvidence
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `edge_exposed` | `np.ndarray` | evidence | ('H', 'E') | painting bins | float64 | True | `required` |
-| `pair_exposed` | `np.ndarray` | evidence | ('H', 'T') | painting bins | float64 | True | `required` |
-| `total_bins` | `np.ndarray` | evidence | ('H',) | painting bins | float64 | True | `required` |
-| `edge_present` | `np.ndarray` | evidence | ('ceil(H/64)', 'E') | 1 | uint64 | True | `required` |
-| `pair_present` | `np.ndarray` | evidence | ('ceil(H/64)', 'T') | 1 | uint64 | True | `required` |
-| `row_edges` | `np.ndarray` | evidence | ('A', '2') | 1 | int64 | True | `required` |
-
-## pedigree.OmissionTotals
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `genetic` | `np.ndarray` | evidence | ('A',) | nats | float64 | True | `required` |
-| `edge_exposed` | `np.ndarray` | evidence | ('E',) | 1 | float64 | True | `required` |
-| `pair_exposed` | `np.ndarray` | evidence | ('T',) | 1 | float64 | True | `required` |
-| `total_bins` | `float` | evidence | () | 1 | float | True | `required` |
-| `edge_units` | `np.ndarray` | evidence | ('E',) | 1 | float64 | True | `required` |
-| `pair_units` | `np.ndarray` | evidence | ('T',) | 1 | float64 | True | `required` |
-| `junctions` | `np.ndarray` | evidence | ('N',) | 1 | float64 | True | `required` |
-| `callable_bins` | `np.ndarray` | evidence | ('N',) | 1 | float64 | True | `required` |
-| `pair_log_odds` | `np.ndarray` | evidence | ('U',) | 1 | float64 | True | `required` |
-| `order_statistics` | `np.ndarray` | evidence | ('N', 'N', '4') | 1 | float64 | True | `required` |
-| `pair_log_cosh` | `np.ndarray &#124; None` | evidence | ('U',) | nats | float64 | False | `None` |
-
-## pedigree.DecisionInputs
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `alternatives` | `Alternatives` | evidence | () | 1 | Alternatives | True | `required` |
-| `exposure` | `ExposureEvidence` | evidence | () | 1 | ExposureEvidence | True | `required` |
-| `junctions` | `JunctionEvidence` | evidence | () | 1 | JunctionEvidence | True | `required` |
-| `regime` | `str` | state | () | 1 | str | True | `'standard'` |
-| `omission_totals` | `OmissionTotals &#124; None` | evidence | () | 1 | OmissionTotals &#124; None | True | `None` |
-| `sample_order` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-
-## pedigree.Selection
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `state_log_evidence` | `np.ndarray` | state | ('N', '3') | nats | float64 | True | `required` |
-| `state_scores` | `np.ndarray` | state | ('N', '3') | nats | float64 | True | `required` |
-| `state_support` | `np.ndarray` | state | ('N', '3') | 1 | float64 | True | `required` |
-| `decision_scores` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
-| `priors` | `np.ndarray` | state | ('N', '3') | 1 | float64 | True | `required` |
-| `local_state` | `np.ndarray` | state | ('N',) | 1 | int8 | True | `required` |
-| `local_row` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `graph_row` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `order_restricted` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `direction_resolved` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `role_probability` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `state_margin` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
-| `identity_margin` | `np.ndarray` | state | ('N',) | nats | float64 | True | `required` |
-| `unresolved_reason` | `tuple[str &#124; None, ...]` | state | () | 1 | tuple[str &#124; None, ...] | True | `required` |
-
-## pedigree.EdgeCounts
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `keys` | `np.ndarray` | call | ('Q',) | 1 | int64 | True | `required` |
-| `values` | `np.ndarray` | call | ('Q',) | 1 | int64 | True | `required` |
-| `samples` | `int` | call | () | 1 | int | True | `required` |
-
-## pedigree.SupportCounts
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `local_configuration` | `np.ndarray` | call | ('A',) | 1 | int64 | True | `required` |
-| `graph_configuration` | `np.ndarray` | call | ('A',) | 1 | int64 | True | `required` |
-| `local_state` | `np.ndarray` | call | ('N', '3') | 1 | int64 | True | `required` |
-| `local_parent` | `EdgeCounts` | call | () | 1 | EdgeCounts | True | `required` |
-| `graph_parent` | `EdgeCounts` | call | () | 1 | EdgeCounts | True | `required` |
-| `fits` | `int` | call | () | 1 | int | True | `required` |
-
-## pedigree.Resampling
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `bootstrap` | `SupportCounts` | call | () | 1 | SupportCounts | True | `required` |
-| `loco` | `SupportCounts` | call | () | 1 | SupportCounts | True | `required` |
-| `multiplicities` | `np.ndarray` | call | ('R', 'C') | 1 | float64 | True | `required` |
-| `worker_count` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `bootstrap_order_restricted` | `int` | diagnostic | () | 1 | int | True | `0` |
-| `loco_order_restricted` | `int` | diagnostic | () | 1 | int | True | `0` |
-
-## pedigree.ChildEvidence
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `local_parents` | `np.ndarray` | state | ('N', '2') | 1 | int64 | True | `required` |
-| `graph_parents` | `np.ndarray` | state | ('N', '2') | 1 | int64 | True | `required` |
-| `graph_state` | `np.ndarray` | state | ('N',) | 1 | int8 | True | `required` |
-| `graph_conflict` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `informative_units` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `state_bootstrap` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `state_loco` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `configuration_bootstrap` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `configuration_loco` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `configuration_graph_bootstrap` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `configuration_graph_loco` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `parent_bootstrap` | `np.ndarray` | state | ('N', '2') | 1 | float64 | True | `required` |
-| `parent_loco` | `np.ndarray` | state | ('N', '2') | 1 | float64 | True | `required` |
-| `graph_parent_bootstrap` | `np.ndarray` | state | ('N', '2') | 1 | float64 | True | `required` |
-| `graph_parent_loco` | `np.ndarray` | state | ('N', '2') | 1 | float64 | True | `required` |
-| `graph_configuration_bootstrap` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `graph_configuration_loco` | `np.ndarray` | state | ('N',) | 1 | float64 | True | `required` |
-| `orientation_resolved` | `np.ndarray` | state | ('N', '2') | 1 | bool | True | `required` |
-
-## pedigree.ConfigurationCalls
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `state` | `np.ndarray` | call | ('N',) | 1 | int8 | True | `required` |
-| `row` | `np.ndarray` | call | ('N',) | 1 | int64 | True | `required` |
-| `status` | `tuple[str, ...]` | call | () | 1 | tuple[str, ...] | True | `required` |
-| `state_pass` | `np.ndarray &#124; None` | call | ('N',) | 1 | bool | True | `None` |
-| `identity_pass` | `np.ndarray &#124; None` | call | ('N',) | 1 | bool | True | `None` |
-| `orientation_withheld` | `np.ndarray &#124; None` | call | ('N',) | 1 | bool | True | `None` |
-| `parent_flags` | `np.ndarray &#124; None` | call | ('N', '2') | 1 | bool | True | `None` |
-
-## pedigree.PartialEdges
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `parents` | `np.ndarray` | call | ('N', '2') | 1 | int64 | True | `required` |
-| `supported` | `np.ndarray` | call | ('N', '2') | 1 | bool | True | `required` |
-| `exact` | `np.ndarray` | call | ('N',) | 1 | bool | True | `required` |
-| `count_minimum` | `np.ndarray` | call | ('N',) | 1 | int64 | True | `required` |
-| `count_maximum` | `np.ndarray` | call | ('N',) | 1 | int64 | True | `required` |
-| `state` | `np.ndarray` | call | ('N',) | 1 | int8 | True | `required` |
-| `status` | `tuple[str, ...]` | call | () | 1 | tuple[str, ...] | True | `required` |
-| `release_evidence` | `tuple[str, ...]` | call | () | 1 | tuple[str, ...] | True | `required` |
-
-## pedigree.CandidateSets
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `parents` | `np.ndarray` | report | ('N', '2') | 1 | int64 | True | `required` |
-| `side_candidates` | `tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]` | report | () | 1 | tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] | True | `required` |
-| `configurations` | `tuple[tuple[tuple[int, ...], ...], ...]` | report | () | 1 | tuple[tuple[tuple[int, ...], ...], ...] | True | `required` |
-| `exact` | `np.ndarray` | report | ('N',) | 1 | bool | True | `required` |
-| `status` | `tuple[str, ...]` | report | () | 1 | tuple[str, ...] | True | `required` |
-
-## pedigree.CountDiagnostic
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `child` | `int` | state | () | 1 | int | True | `required` |
-| `eligible_candidates` | `int` | state | () | count | int | True | `required` |
-| `compatible` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `required` |
-| `reverse` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `required` |
-| `remaining` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `required` |
-| `weakest_log_e` | `float` | report | () | nats | float | True | `required` |
-| `threshold_log_e` | `float` | state | () | nats | float | True | `required` |
-| `complete_evidence` | `bool` | state | () | 1 | bool | True | `required` |
-| `released` | `bool` | call | () | 1 | bool | True | `required` |
-| `uses_supported_directions` | `bool` | state | () | 1 | bool | True | `required` |
-| `weakest_lower` | `float &#124; None` | report | () | nats | float &#124; None | True | `None` |
-| `weakest_upper` | `float &#124; None` | report | () | nats | float &#124; None | True | `None` |
-| `weakest_exact` | `bool &#124; None` | report | () | 1 | bool &#124; None | True | `None` |
-
-## pedigree.CountRelease
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `calls` | `ConfigurationCalls` | call | () | 1 | ConfigurationCalls | True | `required` |
-| `partial` | `PartialEdges` | call | () | 1 | PartialEdges | True | `required` |
-| `released` | `np.ndarray` | call | ('N',) | 1 | bool | True | `required` |
-| `kept` | `tuple[tuple[int, ...], ...]` | call | () | 1 | tuple[tuple[int, ...], ...] | True | `required` |
-| `records` | `tuple[CountDiagnostic, ...]` | state | () | 1 | tuple[CountDiagnostic, ...] | True | `required` |
-| `dyads` | `np.ndarray` | call | ('D', '2') | 1 | int64 | True | `required` |
-| `log_e` | `np.ndarray` | call | ('D',) | nats | float64 | True | `required` |
-| `observed_sites` | `np.ndarray` | obs | ('D',) | 1 | int64 | True | `required` |
-| `log_e_upper` | `np.ndarray &#124; None` | call | ('D',) | nats | float64 | True | `None` |
-| `certifiable` | `np.ndarray &#124; None` | call | ('D',) | 1 | bool | True | `None` |
-
-## pedigree.Decision
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `scores` | `GenomeScores` | state | () | 1 | GenomeScores | True | `required` |
-| `eligibility` | `ParentEligibility` | state | () | 1 | ParentEligibility | True | `required` |
-| `inputs` | `DecisionInputs` | state | () | 1 | DecisionInputs | True | `required` |
-| `full` | `Selection` | state | () | 1 | Selection | True | `required` |
-| `orientation` | `Orientation` | state | () | 1 | Orientation | True | `required` |
-| `adjusted` | `tuple[np.ndarray, np.ndarray]` | state | ('score_kind', 'A') | nats | float64 | True | `required` |
-| `trace` | `DecisionTrace` | state | () | 1 | DecisionTrace | True | `required` |
-| `resampling` | `Resampling` | state | () | 1 | Resampling | True | `required` |
-| `informative` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `evidence` | `ChildEvidence` | state | () | 1 | ChildEvidence | True | `required` |
-| `calls` | `ConfigurationCalls` | state | () | 1 | ConfigurationCalls | True | `required` |
-| `complete` | `ConfigurationCalls` | state | () | 1 | ConfigurationCalls | True | `required` |
-| `partial` | `PartialEdges` | state | () | 1 | PartialEdges | True | `required` |
-| `candidates` | `CandidateSets` | state | () | 1 | CandidateSets | True | `required` |
-| `reach` | `MaterialReach` | state | () | 1 | MaterialReach | True | `required` |
-| `birth_order` | `BirthOrderRecord` | state | () | 1 | BirthOrderRecord | True | `required` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `required` |
-| `informative_units` | `np.ndarray` | state | ('N',) | units | float64 | True | `required` |
-| `informative_morgans` | `np.ndarray` | report | ('N',) | Morgans | float64 | True | `required` |
-
-## pedigree.EdgeFamily
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `parent` | `int` | state | () | 1 | int | True | `required` |
-| `child` | `int` | state | () | 1 | int | True | `required` |
-| `supported` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `required` |
-| `dropped` | `tuple[tuple[int, str], ...]` | state | () | 1 | tuple[tuple[int, str], ...] | True | `required` |
-| `tested` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `required` |
-| `ring` | `tuple[int, ...]` | state | () | 1 | tuple[int, ...] | True | `()` |
-
-## pedigree.GuardVote
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `family` | `EdgeFamily` | state | () | 1 | EdgeFamily | True | `required` |
-| `set_aside` | `int` | state | () | count | int | True | `required` |
-| `against` | `int` | state | () | count | int | True | `required` |
-| `supporting` | `int` | state | () | count | int | True | `required` |
-| `pair_score` | `float` | evidence | () | nats | float64 | True | `required` |
-| `family_score` | `float` | evidence | () | nats | float64 | True | `required` |
-| `score` | `float` | evidence | () | nats | float64 | True | `required` |
-| `relationship_basis` | `str` | call | () | 1 | str | True | `required` |
-| `call` | `str` | call | () | 1 | str | True | `required` |
-| `evidence_call` | `str` | call | () | 1 | str | True | `required` |
-| `withdrawal_iteration` | `int` | state | () | 1 | int | True | `required` |
-| `withholding_basis` | `str` | state | () | 1 | str | True | `required` |
-| `transmission_call` | `str` | call | () | 1 | str | True | `''` |
-| `transmission_witnesses` | `int` | state | () | count | int | True | `0` |
-| `transmission_segments` | `int` | state | () | count | int | True | `0` |
-| `transmission_score` | `float` | evidence | () | nats | float64 | True | `0.0` |
-| `transmission_alternative` | `str` | state | () | 1 | str | True | `''` |
-
-## pedigree.SibshipPrior
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `support_lower` | `np.ndarray` | evidence | ('K',) | share | float64 | True | `required` |
-| `support_upper` | `np.ndarray` | evidence | ('K',) | share | float64 | True | `required` |
-| `pairs` | `np.ndarray` | evidence | ('K',) | count | int64 | True | `required` |
-| `passes` | `np.ndarray` | evidence | ('K',) | count | float64 | True | `required` |
-| `probability` | `np.ndarray` | evidence | ('K',) | probability | float64 | True | `required` |
-| `support_units` | `int` | evidence | () | count | int | True | `required` |
-
-## pedigree.GuardRecord
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `votes` | `tuple[GuardVote, ...]` | state | () | 1 | tuple[GuardVote, ...] | True | `required` |
-| `cleaning_iterations` | `int` | state | () | 1 | int | True | `required` |
-| `cleaning_converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `cleaning_iteration_bound` | `int` | state | () | 1 | int | True | `required` |
-| `sibship` | `SibshipPrior` | evidence | () | 1 | SibshipPrior | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `informative_morgans` | `float` | obs | Morgans | True | `required` |
+| `informative_units` | `int` | obs | 1 | True | `required` |
+| `regime` | `str` | report | 1 | True | `required` |
+| `assessable` | `bool` | report | 1 | True | `required` |
+| `unit_morgans` | `float` | report | Morgans | True | `required` |
+| `assessable_morgans` | `float &#124; None` | report | Morgans | True | `required` |
+| `standard_morgans` | `float &#124; None` | report | Morgans | True | `required` |
+| `statement` | `str` | report | 1 | True | `required` |
 
 ## pedigree.Pedigree
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `informative_contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `omitted` | `dict[str, str]` | call | () | 1 | dict[str, str] | True | `required` |
-| `calls` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
-| `edges` | `ParentEdges` | call | () | 1 | ParentEdges | True | `required` |
-| `complete` | `PedigreeCalls` | call | () | 1 | PedigreeCalls | True | `required` |
-| `reach` | `MaterialReach` | report | () | 1 | MaterialReach | True | `required` |
-| `eligibility` | `EligibilityRecord` | state | () | 1 | EligibilityRecord | True | `required` |
-| `panel` | `CandidatePanel &#124; None` | state | () | 1 | CandidatePanel &#124; None | True | `required` |
-| `support` | `SupportRecord &#124; None` | call | () | 1 | SupportRecord &#124; None | True | `required` |
-| `sibling_guard` | `GuardRecord &#124; None` | call | () | 1 | GuardRecord &#124; None | True | `required` |
-| `views` | `PedigreeViews` | report | () | 1 | PedigreeViews | True | `required` |
-| `birth_order` | `BirthOrderRecord &#124; None` | state | () | 1 | BirthOrderRecord &#124; None | True | `required` |
-| `guard_summary` | `GuardSummary &#124; None` | report | () | 1 | GuardSummary &#124; None | True | `required` |
-| `exclusion` | `ExclusionSummary` | state | () | 1 | ExclusionSummary | True | `required` |
-| `retained` | `PedigreeRetained &#124; None` | state | () | 1 | PedigreeRetained &#124; None | True | `required` |
-| `reports_complete` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `regime` | `str` | state | () | 1 | str | True | `'standard'` |
-| `material` | `MaterialChoice &#124; None` | report | () | 1 | MaterialChoice &#124; None | True | `None` |
-| `map_scale` | `MapScaleEstimate &#124; None` | report | () | 1 | MapScaleEstimate &#124; None | True | `None` |
-| `label_allowances` | `LabelAllowances &#124; None` | report | () | 1 | LabelAllowances &#124; None | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `15` |
-
-## pedigree.PedigreeResult
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `pedigree` | `Pedigree` | state | () | 1 | Pedigree | True | `required` |
-| `decision` | `Decision` | state | () | 1 | Decision | True | `required` |
-| `count_release` | `CountRelease` | state | () | 1 | CountRelease | True | `required` |
-| `orientation_ranks` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `exclusion_summary` | `ExclusionSummary` | state | () | 1 | ExclusionSummary | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `contigs` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `informative_contigs` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `omitted` | `dict[str, str]` | call | 1 | True | `required` |
+| `calls` | `PedigreeCalls` | call | 1 | True | `required` |
+| `edges` | `ParentEdges` | call | 1 | True | `required` |
+| `complete` | `PedigreeCalls` | call | 1 | True | `required` |
+| `reach` | `MaterialReach` | report | 1 | True | `required` |
+| `eligibility` | `EligibilityRecord` | state | 1 | True | `required` |
+| `views` | `PedigreeViews` | report | 1 | True | `required` |
+| `reports_complete` | `bool` | diagnostic | 1 | True | `required` |
+| `regime` | `str` | state | 1 | True | `'standard'` |
+| `schema` | `int` | diagnostic | 1 | True | `16` |
 
 ## pedigree.ParentEligibility
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `children` | `np.ndarray` | state | ('N',) | 1 | bool | True | `required` |
-| `parents` | `np.ndarray` | state | ('N', 'N') | 1 | bool | True | `required` |
-
-## pedigree.BirthOrderRecord
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-Extends `SummaryMapping`.
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `burn_in_sweeps` | `int` | state | () | 1 | int | True | `required` |
-| `full_sweeps` | `int` | state | () | 1 | int | True | `required` |
-| `resampled_sweeps` | `int` | state | () | 1 | int | True | `required` |
-| `full_order_restricted` | `int` | state | () | 1 | int | True | `required` |
-| `bootstrap_order_restricted` | `int` | state | () | 1 | int | True | `required` |
-| `loco_order_restricted` | `int` | state | () | 1 | int | True | `required` |
-| `full_raised_references` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `full_guarded_recomputes` | `int` | diagnostic | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `children` | `np.ndarray` | state | 1 | True | `required` |
+| `parents` | `np.ndarray` | state | 1 | True | `required` |
 
 ## pedigree.EligibilityRecord
 
@@ -2214,1161 +1692,771 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 
 Extends `SummaryMapping`.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `policy` | `str` | state | () | 1 | str | True | `required` |
-| `sample_count` | `int` | state | () | 1 | int | True | `required` |
-| `eligible_child_count` | `int` | state | () | 1 | int | True | `required` |
-| `candidate_parent_sample_count` | `int` | state | () | 1 | int | True | `required` |
-| `minimum_parent_candidates_per_target` | `int` | state | () | 1 | int | True | `required` |
-| `maximum_parent_candidates_per_target` | `int` | state | () | 1 | int | True | `required` |
-| `minimum_parent_pairs_per_target` | `int` | state | () | 1 | int | True | `required` |
-| `maximum_parent_pairs_per_target` | `int` | state | () | 1 | int | True | `required` |
-| `individual_parentage_ground_truth` | `bool` | state | () | 1 | bool | True | `required` |
-| `sample_metadata` | `bool` | state | () | 1 | bool | True | `required` |
-| `parent_slot_basis` | `str` | state | () | 1 | str | True | `required` |
-
-## pedigree.ExclusionSummary
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-Extends `SummaryMapping`.
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `model` | `str` | report | () | 1 | str | True | `required` |
-| `alpha` | `float` | report | () | 1 | float | True | `required` |
-| `unresolved_rate_samples` | `int` | report | () | 1 | int | True | `required` |
-| `conditional_on_supported_edge_directions` | `bool` | report | () | 1 | bool | True | `required` |
-| `candidate_dyads` | `int` | report | () | 1 | int | True | `required` |
-| `contigs` | `int` | obs | () | 1 | int | True | `required` |
-| `status` | `str` | report | () | 1 | str | True | `required` |
-| `released` | `int` | report | () | 1 | int | True | `required` |
-| `chromosomes` | `list[dict[str, str &#124; int &#124; float]] &#124; None` | report | () | 1 | list[dict[str, str &#124; int &#124; float]] &#124; None | True | `None` |
-
-## pedigree.RelativeContrasts
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `pairs` | `np.ndarray` | report | ('Q', '2') | 1 | int64 | True | `required` |
-| `views` | `tuple[tuple[str, ...], ...]` | report | ('Q',) | 1 | tuple[str] | True | `required` |
-| `second_degree` | `np.ndarray` | report | ('Q',) | nats | float64 | True | `required` |
-| `full_sib` | `np.ndarray` | report | ('Q',) | nats | float64 | True | `required` |
-| `usable_chromosomes` | `np.ndarray` | report | ('Q',) | 1 | int64 | True | `required` |
-| `negative_second` | `np.ndarray` | report | ('Q',) | 1 | int64 | True | `required` |
-| `negative_full` | `np.ndarray` | report | ('Q',) | 1 | int64 | True | `required` |
-| `minimum_second` | `np.ndarray` | report | ('Q',) | nats | float64 | True | `required` |
-
-## pedigree.DecisionTrace
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-Extends `SummaryMapping`.
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `genetic` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
-| `structural_state` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
-| `structural_identity` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
-| `testable` | `np.ndarray` | state | ('A',) | 1 | bool | True | `required` |
-| `direction` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
-| `birth_order` | `np.ndarray` | state | ('A',) | nats | float64 | True | `required` |
-| `orientation_log_odds` | `np.ndarray` | state | ('N', 'N') | nats | float64 | True | `required` |
-| `birth_order_sweeps` | `int` | state | () | 1 | int | True | `required` |
-
-## pedigree.ConfigurationSupport
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `state` | `int` | report | () | 1 | int8 | True | `required` |
-| `parents` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `probability` | `float` | report | () | 1 | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `policy` | `str` | state | 1 | True | `required` |
+| `sample_count` | `int` | state | 1 | True | `required` |
+| `eligible_child_count` | `int` | state | 1 | True | `required` |
+| `candidate_parent_sample_count` | `int` | state | 1 | True | `required` |
+| `minimum_parent_candidates_per_target` | `int` | state | 1 | True | `required` |
+| `maximum_parent_candidates_per_target` | `int` | state | 1 | True | `required` |
+| `minimum_parent_pairs_per_target` | `int` | state | 1 | True | `required` |
+| `maximum_parent_pairs_per_target` | `int` | state | 1 | True | `required` |
+| `individual_parentage_ground_truth` | `bool` | state | 1 | True | `required` |
+| `sample_metadata` | `bool` | state | 1 | True | `required` |
+| `parent_slot_basis` | `str` | state | 1 | True | `required` |
 
 ## pedigree.RelationshipView
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `parent1` | `int` | report | () | 1 | int | True | `required` |
-| `parent2` | `int` | report | () | 1 | int | True | `required` |
-| `parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `release_evidence` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `parent_slot_basis` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `parents_before_guard` | `tuple[int, int] &#124; None` | report | () | 1 | tuple[int, int] &#124; None | True | `None` |
-| `relationship_basis` | `str` | report | () | 1 | str | True | `''` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `parent1` | `int` | report | 1 | True | `required` |
+| `parent2` | `int` | report | 1 | True | `required` |
+| `parent_state` | `int` | report | 1 | True | `required` |
+| `observed_parent_count` | `float` | report | 1 | True | `required` |
+| `inference_status` | `str` | report | 1 | True | `required` |
+| `release_evidence` | `str &#124; None` | report | 1 | True | `None` |
+| `parent_slot_basis` | `str &#124; None` | report | 1 | True | `None` |
+| `parents_before_guard` | `tuple[int, int] &#124; None` | report | 1 | True | `None` |
+| `relationship_basis` | `str` | report | 1 | True | `''` |
 
 ## pedigree.PartialRelationshipView
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `parent1` | `int` | report | () | 1 | int | True | `required` |
-| `parent2` | `int` | report | () | 1 | int | True | `required` |
-| `parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `parent1_supported` | `bool` | report | () | 1 | bool | True | `required` |
-| `parent2_supported` | `bool` | report | () | 1 | bool | True | `required` |
-| `exact_configuration_resolved` | `bool` | report | () | 1 | bool | True | `required` |
-| `observed_parent_count_minimum` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count_maximum` | `int` | report | () | 1 | int | True | `required` |
-| `release_evidence` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `parent_slot_basis` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `parents_before_guard` | `tuple[int, int] &#124; None` | report | () | 1 | tuple[int, int] &#124; None | True | `None` |
-| `relationship_basis` | `str` | report | () | 1 | str | True | `''` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `parent1` | `int` | report | 1 | True | `required` |
+| `parent2` | `int` | report | 1 | True | `required` |
+| `parent_state` | `int` | report | 1 | True | `required` |
+| `observed_parent_count` | `float` | report | 1 | True | `required` |
+| `inference_status` | `str` | report | 1 | True | `required` |
+| `parent1_supported` | `bool` | report | 1 | True | `required` |
+| `parent2_supported` | `bool` | report | 1 | True | `required` |
+| `exact_configuration_resolved` | `bool` | report | 1 | True | `required` |
+| `observed_parent_count_minimum` | `int` | report | 1 | True | `required` |
+| `observed_parent_count_maximum` | `int` | report | 1 | True | `required` |
+| `release_evidence` | `str &#124; None` | report | 1 | True | `None` |
+| `parent_slot_basis` | `str &#124; None` | report | 1 | True | `None` |
+| `parents_before_guard` | `tuple[int, int] &#124; None` | report | 1 | True | `None` |
+| `relationship_basis` | `str` | report | 1 | True | `''` |
 
 ## pedigree.CandidateView
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent1` | `int` | report | () | 1 | int | True | `required` |
-| `parent2` | `int` | report | () | 1 | int | True | `required` |
-| `parent1_candidates` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `parent2_candidates` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `configuration_candidates` | `tuple[tuple[int, ...], ...]` | report | () | 1 | tuple[tuple[int, ...], ...] | True | `required` |
-| `exact_configuration_resolved` | `bool` | report | () | 1 | bool | True | `required` |
-| `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `parent1_supported` | `bool` | report | () | 1 | bool | True | `required` |
-| `parent2_supported` | `bool` | report | () | 1 | bool | True | `required` |
-| `observed_parent_count_minimum` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count_maximum` | `int` | report | () | 1 | int | True | `required` |
-| `final_state_call` | `bool` | report | () | 1 | bool | True | `False` |
-| `release_evidence` | `str` | report | () | 1 | str | True | `''` |
-| `parent_slot_basis` | `str &#124; None` | report | () | 1 | str &#124; None | True | `None` |
-| `parents_before_guard` | `tuple[int, int] &#124; None` | report | () | 1 | tuple[int, int] &#124; None | True | `None` |
-
-## pedigree.DiagnosticView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `structure_child_evaluable` | `bool` | report | () | 1 | bool | True | `required` |
-| `structure_selected_row_exposure_testable` | `bool` | report | () | 1 | bool | True | `required` |
-| `structure_selected_row_cx_compatible` | `bool` | report | () | 1 | bool | True | `required` |
-| `structure_parent1_coverage` | `float` | report | () | 1 | float64 | True | `required` |
-| `structure_parent2_coverage` | `float` | report | () | 1 | float64 | True | `required` |
-| `structure_pair_explainability` | `float` | report | () | 1 | float64 | True | `required` |
-| `structure_parent1_direction_probability` | `float` | report | () | 1 | float64 | True | `required` |
-| `structure_parent2_direction_probability` | `float` | report | () | 1 | float64 | True | `required` |
-| `best_m1_parent` | `int` | report | () | 1 | int | True | `required` |
-| `best_m1_conditional_identity_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `best_m2_parent1` | `int` | report | () | 1 | int | True | `required` |
-| `best_m2_parent2` | `int` | report | () | 1 | int | True | `required` |
-| `best_m2_conditional_identity_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `local_parent1` | `int` | report | () | 1 | int | True | `required` |
-| `local_parent2` | `int` | report | () | 1 | int | True | `required` |
-| `eligible_child` | `bool` | report | () | 1 | bool | True | `required` |
-| `eligible_parent_count` | `int` | report | () | 1 | int | True | `required` |
-| `eligible_parent_pair_count` | `int` | report | () | 1 | int | True | `required` |
-| `complete_parent1` | `int` | report | () | 1 | int | True | `required` |
-| `complete_parent2` | `int` | report | () | 1 | int | True | `required` |
-| `selected_parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `local_winner_parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `local_observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `identifiable` | `bool` | report | () | 1 | bool | True | `required` |
-| `dag_displaced` | `bool` | report | () | 1 | bool | True | `required` |
-| `graph_conflict` | `bool` | report | () | 1 | bool | True | `required` |
-| `order_restricted` | `bool` | report | () | 1 | bool | True | `required` |
-| `graph_direction_resolved_alternative` | `bool` | report | () | 1 | bool | True | `required` |
-| `local_parent_role_probability` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_parent_role_probability` | `float` | report | () | 1 | float64 | True | `required` |
-| `raw_ancestry_junction_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `callable_ancestry_haplotype_bin_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `adjusted_ancestry_junction_burden` | `float` | report | () | 1 | float64 | True | `required` |
-| `ancestry_painting_callability_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `informative_unit_count` | `int` | report | () | 1 | int | True | `required` |
-| `informative_morgans` | `float` | report | () | Morgans | float64 | True | `required` |
-| `local_state_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `local_configuration_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `graph_configuration_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_graph_configuration_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_graph_parent1_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_graph_parent2_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent1_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent2_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `local_state_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `local_configuration_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `graph_configuration_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_graph_configuration_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_graph_parent1_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_graph_parent2_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent1_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent2_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `state_winner_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `conditional_identity_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `unconstrained_winner_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `selected_aggregate_utility` | `float` | report | () | nats | float64 | True | `required` |
-| `selected_minus_unconstrained_best` | `float` | report | () | 1 | float64 | True | `required` |
-| `state_log_evidence0` | `float` | report | () | nats | float64 | True | `required` |
-| `state_log_evidence1` | `float` | report | () | nats | float64 | True | `required` |
-| `state_log_evidence2` | `float` | report | () | nats | float64 | True | `required` |
-| `state_support0` | `float` | report | () | 1 | float64 | True | `required` |
-| `state_support1` | `float` | report | () | 1 | float64 | True | `required` |
-| `state_support2` | `float` | report | () | 1 | float64 | True | `required` |
-| `scored_candidate_count2` | `int` | report | () | 1 | int | True | `required` |
-| `m2_candidate_screen_incomplete` | `bool` | report | () | 1 | bool | True | `required` |
-| `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `released_state_call` | `bool` | report | () | 1 | bool | True | `required` |
-| `released_exact_configuration` | `bool` | report | () | 1 | bool | True | `required` |
-| `released_exact_pair` | `bool` | report | () | 1 | bool | True | `required` |
-| `released_parent1` | `bool` | report | () | 1 | bool | True | `required` |
-| `released_parent2` | `bool` | report | () | 1 | bool | True | `required` |
-| `configuration_support_set` | `tuple[ConfigurationSupport, ...]` | report | () | 1 | tuple[ConfigurationSupport, ...] | True | `required` |
-| `parent1_candidate_set` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `parent2_candidate_set` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `evidence_configuration_set` | `tuple[tuple[int, ...], ...]` | report | () | 1 | tuple[tuple[int, ...], ...] | True | `required` |
-| `final_state_call` | `bool` | report | () | 1 | bool | True | `False` |
-| `release_evidence` | `str` | report | () | 1 | str | True | `''` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `parent_state` | `int` | report | 1 | True | `required` |
+| `observed_parent_count` | `float` | report | 1 | True | `required` |
+| `parent1` | `int` | report | 1 | True | `required` |
+| `parent2` | `int` | report | 1 | True | `required` |
+| `parent1_candidates` | `tuple[int, ...]` | report | 1 | True | `required` |
+| `parent2_candidates` | `tuple[int, ...]` | report | 1 | True | `required` |
+| `configuration_candidates` | `tuple[tuple[int, ...], ...]` | report | 1 | True | `required` |
+| `exact_configuration_resolved` | `bool` | report | 1 | True | `required` |
+| `inference_status` | `str` | report | 1 | True | `required` |
+| `parent1_supported` | `bool` | report | 1 | True | `required` |
+| `parent2_supported` | `bool` | report | 1 | True | `required` |
+| `observed_parent_count_minimum` | `int` | report | 1 | True | `required` |
+| `observed_parent_count_maximum` | `int` | report | 1 | True | `required` |
+| `final_state_call` | `bool` | report | 1 | True | `False` |
+| `release_evidence` | `str` | report | 1 | True | `''` |
+| `parent_slot_basis` | `str &#124; None` | report | 1 | True | `None` |
+| `parents_before_guard` | `tuple[int, int] &#124; None` | report | 1 | True | `None` |
 
 ## pedigree.ParentStateView
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `selected_parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `local_winner_parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `local_observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `dag_displaced` | `bool` | report | () | 1 | bool | True | `required` |
-| `graph_conflict` | `bool` | report | () | 1 | bool | True | `required` |
-| `order_restricted` | `bool` | report | () | 1 | bool | True | `required` |
-| `graph_direction_resolved_alternative` | `bool` | report | () | 1 | bool | True | `required` |
-| `selected_parent_role_probability` | `float` | report | () | 1 | float64 | True | `required` |
-| `released_state_call` | `bool` | report | () | 1 | bool | True | `required` |
-| `final_state_call` | `bool` | report | () | 1 | bool | True | `required` |
-| `release_evidence` | `str` | report | () | 1 | str | True | `required` |
-
-## pedigree.CallExplanationView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent1` | `int` | report | () | 1 | int | True | `required` |
-| `parent2` | `int` | report | () | 1 | int | True | `required` |
-| `parent1_candidates` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `parent2_candidates` | `tuple[int, ...]` | report | () | 1 | tuple[int, ...] | True | `required` |
-| `configuration_candidates` | `tuple[tuple[int, ...], ...]` | report | () | 1 | tuple[tuple[int, ...], ...] | True | `required` |
-| `exact_configuration_resolved` | `bool` | report | () | 1 | bool | True | `required` |
-| `inference_status` | `str` | report | () | 1 | str | True | `required` |
-| `parent1_supported` | `bool` | report | () | 1 | bool | True | `required` |
-| `parent2_supported` | `bool` | report | () | 1 | bool | True | `required` |
-| `observed_parent_count_minimum` | `int` | report | () | 1 | int | True | `required` |
-| `observed_parent_count_maximum` | `int` | report | () | 1 | int | True | `required` |
-| `local_winner_parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `selected_parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `local_parent1` | `int` | report | () | 1 | int | True | `required` |
-| `local_parent2` | `int` | report | () | 1 | int | True | `required` |
-| `graph_conflict` | `bool` | report | () | 1 | bool | True | `required` |
-| `state_winner_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `conditional_identity_margin` | `float` | report | () | nats | float64 | True | `required` |
-| `local_state_bootstrap_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `local_state_lobo_fraction` | `float` | report | () | 1 | float64 | True | `required` |
-| `eligible_m2_pairs` | `int` | report | () | 1 | int | True | `required` |
-| `scored_m2_pairs` | `int` | report | () | 1 | int | True | `required` |
-| `incomplete_m2_search` | `bool` | report | () | 1 | bool | True | `required` |
-| `graph_changed_local_configuration` | `bool` | report | () | 1 | bool | True | `required` |
-| `interpretation` | `str` | report | () | 1 | str | True | `required` |
-| `final_state_call` | `bool` | report | () | 1 | bool | True | `False` |
-| `release_evidence` | `str` | report | () | 1 | str | True | `''` |
-
-## pedigree.AlternativeExplanationView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `parent_state` | `int` | report | () | 1 | int | True | `required` |
-| `parent1` | `int` | report | () | 1 | int | True | `required` |
-| `parent2` | `int` | report | () | 1 | int | True | `required` |
-| `local_winner` | `bool` | report | () | 1 | bool | True | `required` |
-| `graph_winner` | `bool` | report | () | 1 | bool | True | `required` |
-| `within_state_rank` | `int &#124; None` | report | () | 1 | int &#124; None | True | `required` |
-| `genetic_log_evidence` | `float` | report | () | nats | float64 | True | `required` |
-| `structural_state_log_evidence` | `float` | report | () | nats | float64 | True | `required` |
-| `structural_identity_eligible` | `bool` | report | () | 1 | bool | True | `required` |
-| `direction_log_contribution` | `float` | report | () | nats | float64 | True | `required` |
-| `birth_order_log_contribution` | `float` | report | () | nats | float64 | True | `required` |
-| `adjusted_state_log_evidence` | `float` | report | () | nats | float64 | True | `required` |
-| `adjusted_identity_log_evidence` | `float` | report | () | nats | float64 | True | `required` |
-| `parent_state_log_prior` | `float` | report | () | nats | float64 | True | `required` |
-| `log_eligible_identity_multiplicity` | `float` | report | () | nats | float64 | True | `required` |
-| `marginal_state_log_evidence` | `float` | report | () | nats | float64 | True | `required` |
-| `graph_decision_utility` | `float` | report | () | nats | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `selected_parent_state` | `int` | report | 1 | True | `required` |
+| `local_winner_parent_state` | `int` | report | 1 | True | `required` |
+| `observed_parent_count` | `float` | report | 1 | True | `required` |
+| `local_observed_parent_count` | `float` | report | 1 | True | `required` |
+| `inference_status` | `str` | report | 1 | True | `required` |
+| `dag_displaced` | `bool` | report | 1 | True | `required` |
+| `graph_conflict` | `bool` | report | 1 | True | `required` |
+| `order_restricted` | `bool` | report | 1 | True | `required` |
+| `graph_direction_resolved_alternative` | `bool` | report | 1 | True | `required` |
+| `selected_parent_role_probability` | `float` | report | 1 | True | `required` |
+| `released_state_call` | `bool` | report | 1 | True | `required` |
+| `final_state_call` | `bool` | report | 1 | True | `required` |
+| `release_evidence` | `str` | report | 1 | True | `required` |
 
 ## pedigree.SearchDiagnosticView
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `eligible_parents` | `int` | report | () | 1 | int | True | `required` |
-| `scored_m2_pairs` | `int` | report | () | 1 | int | True | `required` |
-| `m2_panel_parents` | `int` | report | () | 1 | int | True | `required` |
-| `screen_boundary_rank` | `int` | report | () | 1 | int | True | `required` |
-| `screen_boundary_gap` | `float` | report | () | nats | float64 | True | `required` |
-| `omitted_parent_count` | `int` | report | () | 1 | int | True | `required` |
-| `strongest_omitted_parent` | `int` | report | () | 1 | int | True | `required` |
-| `parent1_screen_rank` | `float` | report | () | 1 | float64 | True | `required` |
-| `parent2_screen_rank` | `float` | report | () | 1 | float64 | True | `required` |
-| `selected_parent_at_screen_boundary` | `bool` | report | () | 1 | bool | True | `required` |
-| `m2_panel_capped` | `bool` | report | () | 1 | bool | True | `False` |
-
-## pedigree.EvidenceSummaryView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | report | () | 1 | str | True | `required` |
-| `informative_markers` | `int` | report | () | 1 | int | True | `required` |
-| `mean_minimum_ancestry_junctions` | `float` | report | () | painting bins | float64 | True | `required` |
-| `mean_callable_haplotype_bins` | `float` | report | () | 1 | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `eligible_parents` | `int` | report | 1 | True | `required` |
+| `scored_m2_pairs` | `int` | report | 1 | True | `required` |
+| `m2_panel_parents` | `int` | report | 1 | True | `required` |
+| `screen_boundary_rank` | `int` | report | 1 | True | `required` |
+| `screen_boundary_gap` | `float` | report | nats | True | `required` |
+| `omitted_parent_count` | `int` | report | 1 | True | `required` |
+| `strongest_omitted_parent` | `int` | report | 1 | True | `required` |
+| `parent1_screen_rank` | `float` | report | 1 | True | `required` |
+| `parent2_screen_rank` | `float` | report | 1 | True | `required` |
+| `selected_parent_at_screen_boundary` | `bool` | report | 1 | True | `required` |
+| `m2_panel_capped` | `bool` | report | 1 | True | `False` |
 
 ## pedigree.ChromosomeSummaryView
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | report | () | 1 | str | True | `required` |
-| `component_count` | `int` | report | () | 1 | int | True | `required` |
-| `scored_component_count` | `int` | report | () | 1 | int | True | `required` |
-| `informative_markers` | `int` | report | () | 1 | int | True | `required` |
-| `omitted_reason` | `str &#124; None` | report | () | 1 | str &#124; None | True | `required` |
-| `configured_morgans` | `float` | report | () | Morgans | float | True | `float('nan')` |
-
-## pedigree.ExclusionEvidenceView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `np.ndarray` | report | ('D',) | 1 | int64 | True | `required` |
-| `candidate_parent` | `np.ndarray` | report | ('D',) | 1 | int64 | True | `required` |
-| `log_e` | `np.ndarray` | report | ('D',) | nats | float64 | True | `required` |
-| `observed_sites` | `np.ndarray` | report | ('D',) | 1 | int64 | True | `required` |
-| `log_e_lower` | `np.ndarray &#124; None` | report | ('D',) | nats | float64 | True | `None` |
-| `log_e_upper` | `np.ndarray &#124; None` | report | ('D',) | nats | float64 | True | `None` |
-| `log_e_exact` | `np.ndarray &#124; None` | report | ('D',) | 1 | bool | True | `None` |
-| `certifiable` | `np.ndarray &#124; None` | report | ('D',) | 1 | bool | True | `None` |
-
-## pedigree.BlockSummaryView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | report | () | 1 | str | True | `required` |
-| `block` | `int` | report | () | 1 | int | True | `required` |
-| `component` | `int` | report | () | 1 | int | True | `required` |
-| `first_bin` | `int` | report | () | 1 | int | True | `required` |
-| `last_bin` | `int` | report | () | 1 | int | True | `required` |
-| `nominal_index` | `int` | report | () | 1 | int | True | `required` |
-| `working_morgans` | `float` | report | () | Morgans | float | True | `required` |
-| `bins` | `int` | report | () | 1 | int | True | `required` |
-| `informative_markers` | `int` | report | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | report | 1 | True | `required` |
+| `component_count` | `int` | report | 1 | True | `required` |
+| `scored_component_count` | `int` | report | 1 | True | `required` |
+| `informative_markers` | `int` | report | 1 | True | `required` |
+| `omitted_reason` | `str &#124; None` | report | 1 | True | `required` |
+| `configured_morgans` | `float` | report | Morgans | True | `float('nan')` |
 
 ## pedigree.SecondParentSet
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | call | () | 1 | int | True | `required` |
-| `anchor` | `int` | call | () | 1 | int | True | `required` |
-| `candidates` | `tuple[int, ...]` | call | () | 1 | tuple[int, ...] | True | `required` |
-| `set_risk` | `float` | call | () | 1 | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | call | 1 | True | `required` |
+| `anchor` | `int` | call | 1 | True | `required` |
+| `candidates` | `tuple[int, ...]` | call | 1 | True | `required` |
+| `set_risk` | `float` | call | 1 | True | `required` |
 
 ## pedigree.BudgetAssessment
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample` | `int` | report | () | 1 | int | True | `required` |
-| `assertion` | `str` | report | () | 1 | str | True | `required` |
-| `release_error_budget` | `float` | report | () | 1 | float64 | True | `required` |
-| `estimated_error` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
-| `pair_risk` | `float` | report | () | 1 | float64 | True | `required` |
-| `zero_risk` | `float` | report | () | 1 | float64 | True | `required` |
-| `single_risk` | `float` | report | () | 1 | float64 | True | `required` |
-| `partial_risk` | `float` | report | () | 1 | float64 | True | `required` |
-| `set_size` | `int` | report | () | 1 | int | True | `required` |
-| `set_risk` | `float &#124; None` | report | () | 1 | float &#124; None | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample` | `int` | report | 1 | True | `required` |
+| `assertion` | `str` | report | 1 | True | `required` |
+| `release_error_budget` | `float` | report | 1 | True | `required` |
+| `estimated_error` | `float &#124; None` | report | 1 | True | `required` |
+| `pair_risk` | `float` | report | 1 | True | `required` |
+| `zero_risk` | `float` | report | 1 | True | `required` |
+| `single_risk` | `float` | report | 1 | True | `required` |
+| `partial_risk` | `float` | report | 1 | True | `required` |
+| `set_size` | `int` | report | 1 | True | `required` |
+| `set_risk` | `float &#124; None` | report | 1 | True | `required` |
 
 ## pedigree.PedigreeViews
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `relationships` | `tuple[RelationshipView, ...]` | report | () | 1 | tuple[RelationshipView, ...] | True | `required` |
-| `partial_relationships` | `tuple[PartialRelationshipView, ...]` | report | () | 1 | tuple[PartialRelationshipView, ...] | True | `required` |
-| `complete_relationships` | `tuple[RelationshipView, ...]` | report | () | 1 | tuple[RelationshipView, ...] | True | `required` |
-| `candidate_sets` | `tuple[CandidateView, ...]` | report | () | 1 | tuple[CandidateView, ...] | True | `required` |
-| `parent_state_calls` | `tuple[ParentStateView, ...]` | report | () | 1 | tuple[ParentStateView, ...] | True | `required` |
-| `diagnostics` | `tuple[DiagnosticView, ...]` | report | () | 1 | tuple[DiagnosticView, ...] | True | `required` |
-| `call_explanations` | `tuple[CallExplanationView, ...]` | report | () | 1 | tuple[CallExplanationView, ...] | True | `required` |
-| `alternative_explanations` | `tuple[AlternativeExplanationView, ...]` | report | () | 1 | tuple[AlternativeExplanationView, ...] | True | `required` |
-| `search_diagnostics` | `tuple[SearchDiagnosticView, ...]` | report | () | 1 | tuple[SearchDiagnosticView, ...] | True | `required` |
-| `exclusion_evidence` | `ExclusionEvidenceView` | report | () | 1 | ExclusionEvidenceView | True | `required` |
-| `exclusion_diagnostics` | `tuple[CountDiagnostic, ...]` | report | () | 1 | tuple[CountDiagnostic, ...] | True | `required` |
-| `evidence_summary` | `tuple[EvidenceSummaryView, ...]` | report | () | 1 | tuple[EvidenceSummaryView, ...] | True | `required` |
-| `chromosome_summary` | `tuple[ChromosomeSummaryView, ...]` | report | () | 1 | tuple[ChromosomeSummaryView, ...] | True | `required` |
-| `relative_contrasts` | `RelativeContrasts &#124; None` | report | () | 1 | RelativeContrasts &#124; None | True | `required` |
-| `sibling_guard` | `GuardView &#124; None` | report | () | 1 | GuardView &#124; None | True | `required` |
-| `exclusion_intervals` | `bool` | report | () | 1 | bool | True | `False` |
-| `regime` | `str` | report | () | 1 | str | True | `'standard'` |
-| `second_parent_sets` | `tuple[SecondParentSet, ...]` | call | () | 1 | tuple[SecondParentSet, ...] | True | `()` |
-| `budget_assessment` | `tuple[BudgetAssessment, ...]` | report | () | 1 | tuple[BudgetAssessment, ...] | True | `()` |
-| `block_summary` | `tuple[BlockSummaryView, ...]` | report | () | 1 | tuple[BlockSummaryView, ...] | True | `()` |
-
-## pedigree.GuardViewRow
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `parent` | `int` | report | () | 1 | int64 | True | `required` |
-| `child` | `int` | report | () | 1 | int64 | True | `required` |
-| `witnesses` | `int` | report | () | 1 | int64 | True | `required` |
-| `set_aside` | `int` | report | () | 1 | int64 | True | `required` |
-| `against` | `int` | report | () | 1 | int64 | True | `required` |
-| `supporting` | `int` | report | () | 1 | int64 | True | `required` |
-| `pair_score` | `float` | report | () | nats | float64 | True | `required` |
-| `family_score` | `float` | report | () | nats | float64 | True | `required` |
-| `score` | `float` | report | () | nats | float64 | True | `required` |
-| `call` | `str` | report | () | 1 | str | True | `required` |
-| `evidence_call` | `str` | report | () | 1 | str | True | `required` |
-| `withdrawal_iteration` | `int` | report | () | 1 | int64 | True | `required` |
-| `withholding_basis` | `str` | report | () | 1 | str | True | `required` |
-| `relationship_basis` | `str` | report | () | 1 | str | True | `required` |
-| `transmission_call` | `str` | report | () | 1 | str | True | `''` |
-| `transmission_witnesses` | `int` | report | () | 1 | int64 | True | `0` |
-| `transmission_segments` | `int` | report | () | 1 | int64 | True | `0` |
-| `transmission_score` | `float` | report | () | nats | float64 | True | `float('nan')` |
-| `transmission_alternative` | `str` | report | () | 1 | str | True | `''` |
-
-## pedigree.GuardView
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `rows` | `tuple[GuardViewRow, ...]` | report | () | 1 | tuple[GuardViewRow, ...] | True | `required` |
-| `cleaning_iterations` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `cleaning_converged` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `cleaning_iteration_bound` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-
-## pedigree.PedigreeRetained
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `decision` | `Decision` | state | () | 1 | Decision | True | `required` |
-| `count_release` | `CountRelease` | state | () | 1 | CountRelease | True | `required` |
-| `orientation_ranks` | `np.ndarray` | state | ('N',) | 1 | int64 | True | `required` |
-| `exclusion_request` | `ExclusionRequest` | state | () | 1 | ExclusionRequest | True | `required` |
-
-## pedigree.RelationshipRequest
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
-| `trios` | `np.ndarray` | state | ('T', '3') | 1 | int64 | True | `required` |
-| `pair_error` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
-| `label_mismatch` | `float &#124; None` | state | () | probability | float &#124; None | True | `None` |
-
-## pedigree.ExclusionRequest
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `dyads` | `np.ndarray` | state | ('D', '2') | 1 | int64 | True | `required` |
-| `target_count` | `int` | state | () | 1 | int64 | True | `required` |
-| `before_edges` | `ParentEdges` | state | () | 1 | ParentEdges | True | `required` |
-| `relationship` | `RelationshipRequest` | state | () | 1 | RelationshipRequest | True | `required` |
-| `log_weights` | `tuple[float, ...]` | state | () | 1 | tuple[float, ...] | True | `()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `relationships` | `tuple[RelationshipView, ...]` | report | 1 | True | `required` |
+| `partial_relationships` | `tuple[PartialRelationshipView, ...]` | report | 1 | True | `required` |
+| `complete_relationships` | `tuple[RelationshipView, ...]` | report | 1 | True | `required` |
+| `candidate_sets` | `tuple[CandidateView, ...]` | report | 1 | True | `required` |
+| `parent_state_calls` | `tuple[ParentStateView, ...]` | report | 1 | True | `required` |
+| `search_diagnostics` | `tuple[SearchDiagnosticView, ...]` | report | 1 | True | `required` |
+| `chromosome_summary` | `tuple[ChromosomeSummaryView, ...]` | report | 1 | True | `required` |
+| `regime` | `str` | report | 1 | True | `'standard'` |
+| `second_parent_sets` | `tuple[SecondParentSet, ...]` | call | 1 | True | `()` |
+| `budget_assessment` | `tuple[BudgetAssessment, ...]` | report | 1 | True | `()` |
 
 ## pedigree.PedigreePrecheck
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `samples` | `int` | obs | () | 1 | int64 | True | `required` |
-| `basis` | `str` | diagnostic | () | 1 | str | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `samples` | `int` | obs | 1 | True | `required` |
+| `basis` | `str` | diagnostic | 1 | True | `required` |
 
 ## pedigree.PreparedComponent
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `named_alleles` | `np.ndarray` | state | ('S-1', 'M') | 1 | int8 | True | `required` |
-| `bin_sizes` | `np.ndarray` | state | ('B',) | 1 | int64 | True | `required` |
-| `selector_switch_probability` | `np.ndarray` | state | ('B-1',) | 1 | float64 | True | `required` |
-| `state_classes` | `np.ndarray` | state | ('N', 'B', '2') | 1 | int16 | True | `required` |
-| `selector_fallback_bp` | `np.ndarray &#124; None` | state | ('B-1',) | bp | float64 | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `named_alleles` | `np.ndarray` | state | 1 | True | `required` |
+| `bin_sizes` | `np.ndarray` | state | 1 | True | `required` |
+| `selector_switch_probability` | `np.ndarray` | state | 1 | True | `required` |
+| `state_classes` | `np.ndarray` | state | 1 | True | `required` |
+| `selector_fallback_bp` | `np.ndarray &#124; None` | state | bp | True | `None` |
 
 ## pedigree.PreparedChromosome
 
 Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | state | () | 1 | str | True | `required` |
-| `component_count` | `int` | state | () | 1 | int64 | True | `required` |
-| `components` | `tuple[PreparedComponent, ...]` | state | ('components',) | 1 | tuple[PreparedComponent, ...] | True | `required` |
-| `omitted_reason` | `str &#124; None` | state | () | 1 | str &#124; None | True | `None` |
-| `configured_morgans` | `float` | state | () | Morgans | float64 | True | `float('nan')` |
-| `search_alleles_reversed` | `bool` | obs | () | 1 | bool | True | `False` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `10` |
-
-## pedigree.MapBlock
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `component` | `int` | obs | () | 1 | int | True | `required` |
-| `first_bin` | `int` | obs | () | 1 | int | True | `required` |
-| `stop_bin` | `int` | obs | () | 1 | int | True | `required` |
-| `working_morgans` | `float` | report | () | Morgans | float | True | `required` |
-| `nominal_index` | `int` | obs | () | 1 | int | True | `required` |
-
-## pedigree.GuardSummary
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `model` | `str` | report | () | 1 | str | True | `required` |
-| `edges` | `int` | report | () | 1 | int64 | True | `required` |
-| `tested` | `int` | report | () | 1 | int64 | True | `required` |
-| `withheld` | `int` | call | () | 1 | int64 | True | `required` |
-| `cleaning_iterations` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `cleaning_converged` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `cleaning_iteration_bound` | `int` | diagnostic | () | 1 | int64 | True | `required` |
-| `prior_veto_abstentions` | `int` | report | () | 1 | int64 | True | `required` |
-| `sibship` | `SibshipPrior` | report | () | 1 | SibshipPrior | True | `required` |
-
-## pedigree.SupportFractions
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `local_configuration` | `np.ndarray` | call | ('A',) | 1 | float64 | True | `required` |
-| `graph_configuration` | `np.ndarray` | call | ('A',) | 1 | float64 | True | `required` |
-| `local_state` | `np.ndarray` | call | ('N', '3') | 1 | float64 | True | `required` |
-| `local_parent` | `np.ndarray` | call | ('Q',) | 1 | float64 | True | `required` |
-| `graph_parent` | `np.ndarray` | call | ('Q',) | 1 | float64 | True | `required` |
-
-## pedigree.SupportRecord
-
-Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconstruction/contracts/pedigree.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `bootstrap` | `SupportCounts` | call | () | 1 | SupportCounts | True | `required` |
-| `loco` | `SupportCounts` | call | () | 1 | SupportCounts | True | `required` |
-| `multiplicities` | `np.ndarray` | call | ('R', 'C') | 1 | float64 | True | `required` |
-| `worker_count` | `int` | diagnostic | () | 1 | int | True | `required` |
-| `bootstrap_order_restricted` | `int` | diagnostic | () | 1 | int | True | `0` |
-| `loco_order_restricted` | `int` | diagnostic | () | 1 | int | True | `0` |
-| `bootstrap_fractions` | `SupportFractions` | call | () | 1 | SupportFractions | True | `required` |
-| `loco_fractions` | `SupportFractions` | call | () | 1 | SupportFractions | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | state | 1 | True | `required` |
+| `component_count` | `int` | state | 1 | True | `required` |
+| `components` | `tuple[PreparedComponent, ...]` | state | 1 | True | `required` |
+| `omitted_reason` | `str &#124; None` | state | 1 | True | `None` |
+| `configured_morgans` | `float` | state | Morgans | True | `float('nan')` |
+| `search_alleles_reversed` | `bool` | obs | 1 | True | `False` |
+| `schema` | `int` | diagnostic | 1 | True | `10` |
 
 ## phase.PhaseObservations
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `positions` | `np.ndarray` | obs | ('L',) | bp | int64 | True | `required` |
-| `absolute_site_indices` | `np.ndarray` | obs | ('L',) | 1 | int64 | True | `required` |
-| `likelihoods` | `np.ndarray` | evidence | ('N', 'L', '3') | 1 | float64 | True | `required` |
-| `observed` | `np.ndarray` | evidence | ('N', 'L') | 1 | bool | True | `required` |
-| `excluded` | `np.ndarray` | call | ('N',) | 1 | bool | True | `required` |
-| `loo_frequencies` | `np.ndarray &#124; PhaseCohortSource` | state | ('N', 'L', '2') | probability | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `positions` | `np.ndarray` | obs | bp | True | `required` |
+| `absolute_site_indices` | `np.ndarray` | obs | 1 | True | `required` |
+| `likelihoods` | `np.ndarray &#124; LikelihoodSlice &#124; CodedLikelihoods &#124; LikelihoodView` | evidence | 1 | True | `required` |
+| `observed` | `np.ndarray &#124; PairArray` | evidence | 1 | True | `required` |
+| `excluded` | `np.ndarray` | call | 1 | True | `required` |
+| `loo_frequencies` | `np.ndarray &#124; PhaseCohortSource` | state | probability | True | `required` |
 
 ## phase.PhaseStates
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `positions` | `np.ndarray` | obs | ('Ls',) | bp | int64 | True | `required` |
-| `named_alleles` | `np.ndarray` | state | ('C', 'Ls') | 1 | int8 | True | `required` |
-| `classes` | `tuple[tuple[int, ...], ...]` | state | ('C',) | 1 | row_indices | True | `required` |
-| `background_frequency` | `np.ndarray` | state | ('Ls',) | 1 | float64 | True | `required` |
-| `n_states` | `int` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `positions` | `np.ndarray` | obs | bp | True | `required` |
+| `named_alleles` | `np.ndarray` | state | 1 | True | `required` |
+| `classes` | `tuple[tuple[int, ...], ...]` | state | 1 | True | `required` |
+| `background_frequency` | `np.ndarray` | state | 1 | True | `required` |
+| `n_states` | `int` | state | 1 | True | `required` |
 
 ## phase.PhaseBins
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `starts` | `np.ndarray` | state | ('M',) | 1 | int64 | True | `required` |
-| `stops` | `np.ndarray` | state | ('M',) | 1 | int64 | True | `required` |
-| `centers` | `np.ndarray` | state | ('M',) | bp | float64 | True | `required` |
-| `edges` | `np.ndarray` | state | ('M+1',) | bp | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `starts` | `np.ndarray` | state | 1 | True | `required` |
+| `stops` | `np.ndarray` | state | 1 | True | `required` |
+| `centers` | `np.ndarray` | state | bp | True | `required` |
+| `edges` | `np.ndarray` | state | bp | True | `required` |
 
 ## phase.PhaseTransitions
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `reset` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
-| `destination` | `np.ndarray` | state | ('S',) | probability | float64 | True | `required` |
-| `site_correlation` | `float` | state | () | 1 | float64 | True | `required` |
-| `switch_rate` | `float` | state | () | Morgan^-1 | float64 | True | `0.0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `reset` | `np.ndarray` | state | probability | True | `required` |
+| `destination` | `np.ndarray` | state | probability | True | `required` |
+| `site_correlation` | `float` | state | 1 | True | `required` |
+| `switch_rate` | `float` | state | Morgan^-1 | True | `0.0` |
 
 ## phase.PhasePainting
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `panel_inference` | `np.ndarray` | state | ('K', 'Lr') | 1 | int8 | True | `required` |
-| `states` | `PhaseStates` | state | () | 1 | PhaseStates | True | `required` |
-| `bins` | `PhaseBins` | state | () | 1 | PhaseBins | True | `required` |
-| `transitions` | `PhaseTransitions` | state | () | 1 | PhaseTransitions | True | `required` |
-| `local_keys` | `np.ndarray` | state | ('M', 'S') | 1 | int32 | True | `required` |
-| `eligible` | `np.ndarray` | call | ('N',) | 1 | bool | True | `required` |
-| `labels` | `np.ndarray` | call | ('N', '2', 'M') | 1 | int32 | True | `required` |
-| `classes` | `np.ndarray` | call | ('N', '2', 'M') | 1 | int32 | True | `required` |
-| `status` | `np.ndarray` | call | ('N', '2', 'M') | 1 | uint8 | True | `required` |
-| `member_ids` | `np.ndarray` | call | ('N', '2', 'M') | 1 | int32 | True | `required` |
-| `member_sets` | `tuple[tuple[int, ...], ...]` | call | () | 1 | row_sets | True | `required` |
-| `packed_emissions` | `np.ndarray &#124; None` | evidence | ('N', 'S*(S+1)/2', 'M') | nats | float64? | True | `required` |
-| `robustness_epsilon` | `float` | state | () | 1 | float64 | True | `required` |
-| `emission_log_floor` | `float` | state | () | nats | float64 | True | `required` |
-| `window_index` | `np.ndarray` | state | ('M',) | window | int64 | True | `required` |
-| `allele_misread` | `float` | state | () | probability | float64 | True | `0.0` |
-| `paths` | `np.ndarray &#124; None` | call | ('N', '2', 'M') | 1 | int8 | True | `None` |
-| `pair_states` | `np.ndarray &#124; None` | state | ('N', 'M', 'P', '2') | 1 | uint8 | True | `None` |
-| `pair_masses` | `np.ndarray &#124; None` | state | ('N', 'M', 'P') | probability | float32 | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `panel_inference` | `np.ndarray` | state | 1 | True | `required` |
+| `states` | `PhaseStates` | state | 1 | True | `required` |
+| `bins` | `PhaseBins` | state | 1 | True | `required` |
+| `transitions` | `PhaseTransitions` | state | 1 | True | `required` |
+| `local_keys` | `np.ndarray` | state | 1 | True | `required` |
+| `eligible` | `np.ndarray` | call | 1 | True | `required` |
+| `labels` | `np.ndarray` | call | 1 | True | `required` |
+| `classes` | `np.ndarray` | call | 1 | True | `required` |
+| `status` | `np.ndarray` | call | 1 | True | `required` |
+| `member_ids` | `np.ndarray` | call | 1 | True | `required` |
+| `member_sets` | `tuple[tuple[int, ...], ...]` | call | 1 | True | `required` |
+| `packed_emissions` | `np.ndarray &#124; None` | evidence | nats | True | `required` |
+| `robustness_epsilon` | `float` | state | 1 | True | `required` |
+| `emission_log_floor` | `float` | state | nats | True | `required` |
+| `window_index` | `np.ndarray` | state | window | True | `required` |
+| `allele_misread` | `float` | state | probability | True | `0.0` |
+| `paths` | `np.ndarray &#124; None` | call | 1 | True | `None` |
+| `pair_states` | `np.ndarray &#124; None` | state | 1 | True | `None` |
+| `pair_masses` | `np.ndarray &#124; None` | state | probability | True | `None` |
 
 ## phase.PhaseRefit
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `positions` | `np.ndarray` | obs | ('Lr',) | bp | int64 | True | `required` |
-| `inference` | `np.ndarray` | state | ('K', 'Lr') | 1 | int8 | True | `required` |
-| `prior_ones` | `int` | state | () | 1 | int64 | True | `required` |
-| `prior_called` | `int` | state | () | 1 | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `positions` | `np.ndarray` | obs | bp | True | `required` |
+| `inference` | `np.ndarray` | state | 1 | True | `required` |
+| `prior_ones` | `int` | state | 1 | True | `required` |
+| `prior_called` | `int` | state | 1 | True | `required` |
 
 ## phase.PhaseRates
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `reset` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
-| `theta_m` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
-| `alpha` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
-| `beta` | `np.ndarray` | state | ('M-1',) | probability | float64 | True | `required` |
-| `destination` | `np.ndarray &#124; None` | state | ('S',) | probability | float64 &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `reset` | `np.ndarray` | state | probability | True | `required` |
+| `theta_m` | `np.ndarray` | state | probability | True | `required` |
+| `alpha` | `np.ndarray` | state | probability | True | `required` |
+| `beta` | `np.ndarray` | state | probability | True | `required` |
+| `destination` | `np.ndarray &#124; None` | state | probability | True | `None` |
 
 ## phase.PhaseMap
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `distance_morgans` | `np.ndarray` | state | ('M-1',) | Morgans | float64 | True | `required` |
-| `protected` | `tuple[tuple[int, int], ...]` | state | ('P', '2') | bp | int64 | True | `required` |
-| `site_cum_morgans` | `np.ndarray &#124; None` | state | ('L',) | Morgans | float64 &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `distance_morgans` | `np.ndarray` | state | Morgans | True | `required` |
+| `protected` | `tuple[tuple[int, int], ...]` | state | bp | True | `required` |
+| `site_cum_morgans` | `np.ndarray &#124; None` | state | Morgans | True | `None` |
 
 ## phase.PhaseInputIdentities
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `evidence` | `str` | state | () | 1 | str | True | `required` |
-| `painting` | `str` | state | () | 1 | str | True | `required` |
-| `refit` | `str` | state | () | 1 | str | True | `required` |
-| `pedigree` | `str` | state | () | 1 | str | True | `required` |
-| `genetic_map` | `str` | state | () | 1 | str | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `evidence` | `str` | state | 1 | True | `required` |
+| `painting` | `str` | state | 1 | True | `required` |
+| `refit` | `str` | state | 1 | True | `required` |
+| `pedigree` | `str` | state | 1 | True | `required` |
+| `genetic_map` | `str` | state | 1 | True | `required` |
 
 ## phase.PhaseComponentInputs
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `identities` | `PhaseInputIdentities &#124; None` | state | () | 1 | PhaseInputIdentities? | True | `None` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `component` | `int` | state | () | 1 | int | True | `required` |
-| `observations` | `PhaseObservations` | evidence | () | 1 | PhaseObservations | True | `required` |
-| `painting` | `PhasePainting` | state | () | 1 | PhasePainting | True | `required` |
-| `refit` | `PhaseRefit` | state | () | 1 | PhaseRefit | True | `required` |
-| `pedigree` | `ParentEdges` | call | () | 1 | ParentEdges | True | `required` |
-| `genetic_map` | `PhaseMap` | state | () | 1 | PhaseMap | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `identities` | `PhaseInputIdentities &#124; None` | state | 1 | True | `None` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `component` | `int` | state | 1 | True | `required` |
+| `observations` | `PhaseObservations` | evidence | 1 | True | `required` |
+| `painting` | `PhasePainting` | state | 1 | True | `required` |
+| `refit` | `PhaseRefit` | state | 1 | True | `required` |
+| `pedigree` | `ParentEdges` | call | 1 | True | `required` |
+| `genetic_map` | `PhaseMap` | state | 1 | True | `required` |
 
 ## phase.PhaseSolve
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `X` | `np.ndarray` | state | ('N', '2', 'M') | 1 | int64 | True | `required` |
-| `V` | `np.ndarray` | state | ('N', '2', 'M') | 1 | int8 | True | `required` |
-| `history` | `tuple[float, ...]` | state | () | nats | float64 | True | `required` |
-| `settled` | `bool` | state | () | 1 | bool | True | `required` |
-| `pairings` | `tuple[tuple[int, int, float], ...]` | state | () | 1 | pairing_gains | True | `required` |
-| `pairing_moves` | `tuple[tuple[int, int, float], ...]` | state | () | 1 | accepted_pairings | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `X` | `NDArray[np.int64]` | state | 1 | True | `required` |
+| `V` | `NDArray[np.int8]` | state | 1 | True | `required` |
+| `history` | `tuple[float, ...]` | state | nats | True | `required` |
+| `settled` | `bool` | state | 1 | True | `required` |
+| `pairings` | `tuple[tuple[int, int, float], ...]` | state | 1 | True | `required` |
+| `pairing_moves` | `tuple[tuple[int, int, float], ...]` | state | 1 | True | `required` |
 
 ## phase.AlleleUncertainty
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `evidence` | `np.ndarray` | state | ('S', 'L') | nats | float64 | True | `required` |
-| `flips` | `np.ndarray` | state | ('S', 'L') | 1 | float64 | True | `required` |
-| `logit_prior` | `float` | state | () | nats | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `evidence` | `np.ndarray` | state | nats | True | `required` |
+| `flips` | `np.ndarray` | state | 1 | True | `required` |
+| `logit_prior` | `float` | state | nats | True | `required` |
 
 ## phase.SampleRelease
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `calls` | `np.ndarray` | call | ('L', '2') | 1 | int8 | True | `required` |
-| `undetermined` | `np.ndarray` | call | ('L',) | 1 | bool | True | `required` |
-| `set_breaks` | `tuple[int, ...]` | call | () | 1 | bin_indices | True | `required` |
-| `scores` | `np.ndarray &#124; None` | report | ('2', 'L') | 1 | float32? | True | `required` |
-| `chain` | `np.ndarray &#124; None` | state | ('2', '2', 'M') | 1 | float64? | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `calls` | `np.ndarray` | call | 1 | True | `required` |
+| `undetermined` | `np.ndarray` | call | 1 | True | `required` |
+| `set_breaks` | `tuple[int, ...]` | call | 1 | True | `required` |
+| `scores` | `np.ndarray &#124; None` | report | 1 | True | `required` |
+| `chain` | `np.ndarray &#124; None` | state | 1 | True | `required` |
 
 ## phase.AgreedRelease
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `calls` | `np.ndarray` | call | ('L', '2') | 1 | int8 | True | `required` |
-| `undetermined` | `np.ndarray` | call | ('L',) | 1 | bool | True | `required` |
-| `set_starts` | `np.ndarray` | call | () | 1 | int64 | True | `required` |
-| `scores` | `np.ndarray &#124; None` | report | ('2', 'L') | 1 | float32? | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `calls` | `np.ndarray` | call | 1 | True | `required` |
+| `undetermined` | `np.ndarray` | call | 1 | True | `required` |
+| `set_starts` | `np.ndarray` | call | 1 | True | `required` |
+| `scores` | `np.ndarray &#124; None` | report | 1 | True | `required` |
 
 ## phase.MeiosisChain
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `source` | `np.ndarray` | state | ('M',) | 1 | int8 | True | `required` |
-| `support` | `np.ndarray` | state | ('M',) | 1 | float32 | True | `required` |
-| `reset` | `np.ndarray` | state | ('M',) | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `source` | `np.ndarray` | state | 1 | True | `required` |
+| `support` | `np.ndarray` | state | 1 | True | `required` |
+| `reset` | `np.ndarray` | state | 1 | True | `required` |
 
 ## phase.PhaseComponentResult
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `solves` | `tuple[PhaseSolve, PhaseSolve]` | state | () | 1 | PhaseSolve[2] | True | `required` |
-| `site_indices` | `np.ndarray` | state | ('L',) | 1 | int64 | True | `required` |
-| `site_bins` | `np.ndarray` | state | ('L',) | 1 | int64 | True | `required` |
-| `site_alleles` | `np.ndarray` | state | ('S', 'L') | 1 | int8 | True | `required` |
-| `uncertainty` | `tuple[AlleleUncertainty, AlleleUncertainty]` | state | () | 1 | AlleleUncertainty[2] | True | `required` |
-| `releases` | `tuple[tuple[SampleRelease, ...], tuple[SampleRelease, ...]]` | call | () | 1 | SampleRelease[2,N] | True | `required` |
-| `agreed` | `tuple[AgreedRelease, ...]` | call | ('N',) | 1 | AgreedRelease | True | `required` |
-| `chains` | `tuple[MeiosisChain, ...]` | state | ('E',) | 1 | MeiosisChain | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `solves` | `tuple[PhaseSolve, PhaseSolve]` | state | 1 | True | `required` |
+| `site_indices` | `np.ndarray` | state | 1 | True | `required` |
+| `site_bins` | `np.ndarray` | state | 1 | True | `required` |
+| `site_alleles` | `np.ndarray` | state | 1 | True | `required` |
+| `uncertainty` | `tuple[AlleleUncertainty, AlleleUncertainty]` | state | 1 | True | `required` |
+| `releases` | `tuple[tuple[SampleRelease, ...], tuple[SampleRelease, ...]]` | call | 1 | True | `required` |
+| `agreed` | `tuple[AgreedRelease, ...]` | call | 1 | True | `required` |
+| `chains` | `tuple[MeiosisChain, ...]` | state | 1 | True | `required` |
 
 ## phase.MirroredSolveDiagnostics
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sweeps` | `int` | report | () | count | int | True | `required` |
-| `settled` | `bool` | state | () | 1 | bool | True | `required` |
-| `objective` | `tuple[float, ...]` | report | () | nats | float64 | True | `required` |
-| `junction_candidates` | `int` | report | () | count | int | True | `required` |
-| `default_settled` | `bool` | state | () | 1 | bool | True | `required` |
-| `default_junction_candidates` | `int` | report | () | count | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sweeps` | `int` | report | count | True | `required` |
+| `settled` | `bool` | state | 1 | True | `required` |
+| `objective` | `tuple[float, ...]` | report | nats | True | `required` |
+| `junction_candidates` | `int` | report | count | True | `required` |
+| `default_settled` | `bool` | state | 1 | True | `required` |
+| `default_junction_candidates` | `int` | report | count | True | `required` |
 
 ## phase.PairingDiagnostics
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `candidates` | `int` | report | () | count | int | True | `required` |
-| `moves` | `int` | report | () | count | int | True | `required` |
-| `mirrored_moves` | `int` | report | () | count | int | True | `required` |
-| `ambiguous` | `int` | report | () | count | int | True | `required` |
-| `breaks` | `int` | report | () | count | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `candidates` | `int` | report | count | True | `required` |
+| `moves` | `int` | report | count | True | `required` |
+| `mirrored_moves` | `int` | report | count | True | `required` |
+| `ambiguous` | `int` | report | count | True | `required` |
+| `breaks` | `int` | report | count | True | `required` |
 
 ## phase.PhaseDiagnostics
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `history_steps` | `tuple[int, ...]` | report | () | count | int | True | `required` |
-| `settled` | `tuple[bool, ...]` | state | () | 1 | bool | True | `required` |
-| `objective` | `tuple[tuple[float, ...], ...]` | report | () | nats | float64 | True | `required` |
-| `junction_candidates` | `tuple[int, ...]` | report | () | count | int | True | `required` |
-| `withheld_joins` | `int` | report | () | count | int | True | `required` |
-| `tie_breaks` | `int` | report | () | count | int | True | `required` |
-| `called_alleles` | `int` | report | () | count | int | True | `required` |
-| `phased_heterozygotes` | `int` | report | () | count | int | True | `required` |
-| `unphased_heterozygotes` | `int` | report | () | count | int | True | `required` |
-| `phase_sets` | `int` | report | () | count | int | True | `required` |
-| `mirrored_solves` | `tuple[MirroredSolveDiagnostics &#124; None, ...]` | report | () | 1 | MirroredSolveDiagnostics? | True | `required` |
-| `pairings` | `tuple[PairingDiagnostics &#124; None, ...]` | report | () | 1 | PairingDiagnostics? | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `history_steps` | `tuple[int, ...]` | report | count | True | `required` |
+| `settled` | `tuple[bool, ...]` | state | 1 | True | `required` |
+| `objective` | `tuple[tuple[float, ...], ...]` | report | nats | True | `required` |
+| `junction_candidates` | `tuple[int, ...]` | report | count | True | `required` |
+| `withheld_joins` | `int` | report | count | True | `required` |
+| `tie_breaks` | `int` | report | count | True | `required` |
+| `called_alleles` | `int` | report | count | True | `required` |
+| `phased_heterozygotes` | `int` | report | count | True | `required` |
+| `unphased_heterozygotes` | `int` | report | count | True | `required` |
+| `phase_sets` | `int` | report | count | True | `required` |
+| `mirrored_solves` | `tuple[MirroredSolveDiagnostics &#124; None, ...]` | report | 1 | True | `required` |
+| `pairings` | `tuple[PairingDiagnostics &#124; None, ...]` | report | 1 | True | `required` |
 
 ## phase.PhasedSamples
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `positions` | `np.ndarray` | obs | ('L',) | bp | int64 | True | `required` |
-| `component_ids` | `np.ndarray` | state | ('L',) | 1 | int32 | True | `required` |
-| `bin_edges` | `np.ndarray` | state | ('M',) | bp | int64 | True | `required` |
-| `bin_edge_offsets` | `np.ndarray` | state | ('C+1',) | 1 | int64 | True | `required` |
-| `bin_centers` | `np.ndarray` | state | ('M-C',) | bp | float64 | True | `required` |
-| `calls` | `np.ndarray` | call | ('N', 'L', '2') | 1 | int8 | True | `required` |
-| `coverage` | `np.ndarray` | call | ('Rc', '2') | 1 | int64 | True | `required` |
-| `coverage_offsets` | `np.ndarray` | call | ('N+1',) | 1 | int64 | True | `required` |
-| `edges_identity` | `str` | state | () | 1 | str | True | `required` |
-| `frame_undetermined` | `np.ndarray` | call | ('N', 'L') | 1 | int8 | True | `required` |
-| `phase_breaks` | `np.ndarray` | call | ('Q',) | 1 | int64 | True | `required` |
-| `phase_break_offsets` | `np.ndarray` | call | ('N+1',) | 1 | int64 | True | `required` |
-| `chain_source` | `np.ndarray` | state | ('E', 'M-C') | 1 | int8 | True | `required` |
-| `chain_support` | `np.ndarray` | state | ('E', 'M-C') | 1 | float32 | True | `required` |
-| `chain_reset` | `np.ndarray` | state | ('E', 'M-C') | 1 | bool | True | `required` |
-| `diagnostics` | `PhaseDiagnostics` | report | () | 1 | PhaseDiagnostics | True | `required` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `positions` | `np.ndarray` | obs | bp | True | `required` |
+| `component_ids` | `np.ndarray` | state | 1 | True | `required` |
+| `bin_edges` | `np.ndarray` | state | bp | True | `required` |
+| `bin_edge_offsets` | `np.ndarray` | state | 1 | True | `required` |
+| `bin_centers` | `np.ndarray` | state | bp | True | `required` |
+| `calls` | `np.ndarray` | call | 1 | True | `required` |
+| `coverage` | `np.ndarray` | call | 1 | True | `required` |
+| `coverage_offsets` | `np.ndarray` | call | 1 | True | `required` |
+| `edges_identity` | `str` | state | 1 | True | `required` |
+| `frame_undetermined` | `np.ndarray` | call | 1 | True | `required` |
+| `phase_breaks` | `np.ndarray` | call | 1 | True | `required` |
+| `phase_break_offsets` | `np.ndarray` | call | 1 | True | `required` |
+| `chain_source` | `np.ndarray` | state | 1 | True | `required` |
+| `chain_support` | `np.ndarray` | state | 1 | True | `required` |
+| `chain_reset` | `np.ndarray` | state | 1 | True | `required` |
+| `diagnostics` | `PhaseDiagnostics` | report | 1 | True | `required` |
+| `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## phase.PhaseComponentState
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `emissions` | `np.ndarray` | evidence | ('N', 'S', 'S', 'M') | nats | float64 | True | `required` |
-| `rates` | `PhaseRates` | state | () | 1 | PhaseRates | True | `required` |
-| `parents` | `np.ndarray` | call | ('N', '2') | 1 | int64 | True | `required` |
-| `junctions` | `tuple[tuple[tuple[int, int, int, int], ...], ...]` | state | () | 1 | junctions[2] | True | `required` |
-| `withheld` | `dict[int, tuple[int, ...]]` | call | () | 1 | sample_bin_indices | True | `required` |
-| `pairing` | `dict[int, tuple[int, ...]]` | call | () | 1 | sample_bin_indices | True | `required` |
-| `break_bins` | `tuple[tuple[int, ...], ...]` | call | () | 1 | sample_bin_indices | True | `required` |
-| `tie_cuts` | `tuple[tuple[int, ...], ...]` | call | () | 1 | sample_bin_indices | True | `required` |
-| `starts` | `tuple[tuple[np.ndarray, np.ndarray], ...]` | state | () | 1 | reset_and_blocked[N,M] | True | `required` |
-| `result` | `PhaseComponentResult` | call | () | 1 | PhaseComponentResult | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `emissions` | `np.ndarray` | evidence | nats | True | `required` |
+| `rates` | `PhaseRates` | state | 1 | True | `required` |
+| `parents` | `np.ndarray` | call | 1 | True | `required` |
+| `junctions` | `tuple[tuple[tuple[int, int, int, int], ...], ...]` | state | 1 | True | `required` |
+| `withheld` | `dict[int, tuple[int, ...]]` | call | 1 | True | `required` |
+| `pairing` | `dict[int, tuple[int, ...]]` | call | 1 | True | `required` |
+| `break_bins` | `tuple[tuple[int, ...], ...]` | call | 1 | True | `required` |
+| `tie_cuts` | `tuple[tuple[int, ...], ...]` | call | 1 | True | `required` |
+| `starts` | `tuple[tuple[np.ndarray, np.ndarray], ...]` | state | 1 | True | `required` |
+| `result` | `PhaseComponentResult` | call | 1 | True | `required` |
 
 ## phase.ReleaseTables
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `emissions` | `np.ndarray` | state | () | nats | float64 | True | `required` |
-| `transition0` | `np.ndarray` | state | () | nats | float64 | True | `required` |
-| `transition1` | `np.ndarray` | state | () | nats | float64 | True | `required` |
-| `gauge_transition` | `np.ndarray` | state | () | nats | float64 | True | `required` |
-| `labels0` | `np.ndarray` | state | () | 1 | int64 | True | `required` |
-| `labels1` | `np.ndarray` | state | () | 1 | int64 | True | `required` |
-| `kinds` | `np.ndarray` | state | () | 1 | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `emissions` | `np.ndarray` | state | nats | True | `required` |
+| `transition0` | `np.ndarray` | state | nats | True | `required` |
+| `transition1` | `np.ndarray` | state | nats | True | `required` |
+| `gauge_transition` | `np.ndarray` | state | nats | True | `required` |
+| `labels0` | `np.ndarray` | state | 1 | True | `required` |
+| `labels1` | `np.ndarray` | state | 1 | True | `required` |
+| `kinds` | `np.ndarray` | state | 1 | True | `required` |
 
 ## phase.PhaseSummary
 
 Source: [haplotype_reconstruction/contracts/phase.py](../../haplotype_reconstruction/contracts/phase.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `samples` | `int` | report | () | count | int64 | True | `required` |
-| `sites` | `int` | report | () | count | int64 | True | `required` |
-| `components` | `int` | report | () | count | int64 | True | `required` |
-| `sweeps` | `int` | report | () | count | int64 | True | `required` |
-| `settled` | `bool` | report | () | 1 | bool | True | `required` |
-| `objective` | `float` | report | () | nats | float64 | True | `required` |
-| `junction_candidates` | `int` | report | () | count | int64 | True | `required` |
-| `withheld_joins` | `int` | report | () | count | int64 | True | `required` |
-| `tie_breaks` | `int` | report | () | count | int64 | True | `required` |
-| `called_alleles` | `int` | report | () | count | int64 | True | `required` |
-| `phased_heterozygotes` | `int` | report | () | count | int64 | True | `required` |
-| `unphased_heterozygotes` | `int` | report | () | count | int64 | True | `required` |
-| `phase_sets` | `int` | report | () | count | int64 | True | `required` |
-| `elapsed_seconds` | `float &#124; None` | diagnostic | () | seconds | float64 &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | obs | 1 | True | `required` |
+| `samples` | `int` | report | count | True | `required` |
+| `sites` | `int` | report | count | True | `required` |
+| `components` | `int` | report | count | True | `required` |
+| `sweeps` | `int` | report | count | True | `required` |
+| `settled` | `bool` | report | 1 | True | `required` |
+| `objective` | `float` | report | nats | True | `required` |
+| `junction_candidates` | `int` | report | count | True | `required` |
+| `withheld_joins` | `int` | report | count | True | `required` |
+| `tie_breaks` | `int` | report | count | True | `required` |
+| `called_alleles` | `int` | report | count | True | `required` |
+| `phased_heterozygotes` | `int` | report | count | True | `required` |
+| `unphased_heterozygotes` | `int` | report | count | True | `required` |
+| `phase_sets` | `int` | report | count | True | `required` |
+| `elapsed_seconds` | `float &#124; None` | diagnostic | seconds | True | `None` |
 
 ## recombination.RecombinationMap
 
 Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_reconstruction/contracts/recombination.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `edges_bp` | `NDArray[np.float64]` | report | ('Bm+1',) | bp | float64 | True | `required` |
-| `crossover_count` | `NDArray[np.float64]` | report | ('Bm',) | count | float64 | True | `required` |
-| `exposure_meiosis_bp` | `NDArray[np.float64]` | report | ('Bm',) | meiosis-bp | float64 | True | `required` |
-| `expected_crossovers` | `NDArray[np.float64]` | report | ('Bm',) | count | float64 | True | `required` |
-| `called_exposure_meiosis_bp` | `NDArray[np.float64]` | report | ('Bm',) | meiosis-bp | float64 | True | `required` |
-| `called_rate_cM_per_Mb` | `NDArray[np.float64]` | report | ('Bm',) | cM/Mb | float64 | True | `required` |
-| `covered_bp` | `NDArray[np.float64]` | report | ('Bm',) | bp | float64 | True | `required` |
-| `effective_meioses` | `NDArray[np.float64]` | report | ('Bm',) | count | float64 | True | `required` |
-| `rate_cM_per_Mb` | `NDArray[np.float64]` | report | ('Bm',) | cM/Mb | float64 | True | `required` |
-| `cM_on_covered_bp` | `NDArray[np.float64]` | report | ('Bm',) | cM | float64 | True | `required` |
-| `cumulative_observed_cM` | `NDArray[np.float64]` | report | ('Bm+1',) | cM | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `edges_bp` | `NDArray[np.float64]` | report | bp | True | `required` |
+| `crossover_count` | `NDArray[np.float64]` | report | count | True | `required` |
+| `exposure_meiosis_bp` | `NDArray[np.float64]` | report | meiosis-bp | True | `required` |
+| `expected_crossovers` | `NDArray[np.float64]` | report | count | True | `required` |
+| `called_exposure_meiosis_bp` | `NDArray[np.float64]` | report | meiosis-bp | True | `required` |
+| `called_rate_cM_per_Mb` | `NDArray[np.float64]` | report | cM/Mb | True | `required` |
+| `covered_bp` | `NDArray[np.float64]` | report | bp | True | `required` |
+| `effective_meioses` | `NDArray[np.float64]` | report | count | True | `required` |
+| `rate_cM_per_Mb` | `NDArray[np.float64]` | report | cM/Mb | True | `required` |
+| `cM_on_covered_bp` | `NDArray[np.float64]` | report | cM | True | `required` |
+| `cumulative_observed_cM` | `NDArray[np.float64]` | report | cM | True | `required` |
 
 ## recombination.JunctionLocus
 
 Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_reconstruction/contracts/recombination.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | report | () | 1 | str | True | `required` |
-| `locus` | `str` | report | () | 1 | str | True | `required` |
-| `left_bp` | `int` | report | () | bp | int | True | `required` |
-| `right_bp` | `int` | report | () | bp | int | True | `required` |
-| `calls_left_bp` | `int` | report | () | bp | int | True | `required` |
-| `calls_right_bp` | `int` | report | () | bp | int | True | `required` |
-| `calls` | `int` | report | () | 1 | int | True | `required` |
-| `parents_with_calls` | `int` | report | () | 1 | int | True | `required` |
-| `odd_meioses` | `int` | report | () | 1 | int | True | `required` |
-| `decidable_meioses` | `int` | report | () | 1 | int | True | `required` |
-| `switch_fraction` | `float` | report | () | 1 | float | True | `required` |
-| `flip_adjusted_switch_fraction` | `float` | report | () | 1 | float | True | `required` |
-| `hotspot_ceiling` | `float` | report | () | 1 | float | True | `required` |
-| `mixed_parents` | `int` | report | () | 1 | int | True | `required` |
-| `all_or_none_parents` | `int` | report | () | 1 | int | True | `required` |
-| `parents` | `str` | report | () | 1 | str | True | `required` |
-| `children` | `str` | report | () | 1 | str | True | `required` |
-| `mixing_log_lr` | `float` | report | () | nats | float | True | `required` |
-| `paired_locus` | `str` | call | () | 1 | str | True | `required` |
-| `paired_odd_meioses` | `int` | report | () | 1 | int | True | `required` |
-| `pairing_log_lr` | `float` | report | () | nats | float | True | `required` |
-| `pairing_tests` | `int` | report | () | 1 | int | True | `required` |
-| `junction_log_lr` | `float` | report | () | nats | float | True | `required` |
-| `flagged` | `bool` | call | () | 1 | bool | True | `required` |
-| `interpretation` | `str` | call | () | 1 | str | True | `required` |
-| `nearest_supplied_breakpoint` | `str` | report | () | 1 | str | True | `required` |
-| `breakpoint_distance_bp` | `float` | report | () | bp | float | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | report | 1 | True | `required` |
+| `locus` | `str` | report | 1 | True | `required` |
+| `left_bp` | `int` | report | bp | True | `required` |
+| `right_bp` | `int` | report | bp | True | `required` |
+| `calls_left_bp` | `int` | report | bp | True | `required` |
+| `calls_right_bp` | `int` | report | bp | True | `required` |
+| `calls` | `int` | report | 1 | True | `required` |
+| `parents_with_calls` | `int` | report | 1 | True | `required` |
+| `odd_meioses` | `int` | report | 1 | True | `required` |
+| `decidable_meioses` | `int` | report | 1 | True | `required` |
+| `switch_fraction` | `float` | report | 1 | True | `required` |
+| `flip_adjusted_switch_fraction` | `float` | report | 1 | True | `required` |
+| `hotspot_ceiling` | `float` | report | 1 | True | `required` |
+| `mixed_parents` | `int` | report | 1 | True | `required` |
+| `all_or_none_parents` | `int` | report | 1 | True | `required` |
+| `parents` | `str` | report | 1 | True | `required` |
+| `children` | `str` | report | 1 | True | `required` |
+| `mixing_log_lr` | `float` | report | nats | True | `required` |
+| `paired_locus` | `str` | call | 1 | True | `required` |
+| `paired_odd_meioses` | `int` | report | 1 | True | `required` |
+| `pairing_log_lr` | `float` | report | nats | True | `required` |
+| `pairing_tests` | `int` | report | 1 | True | `required` |
+| `junction_log_lr` | `float` | report | nats | True | `required` |
+| `flagged` | `bool` | call | 1 | True | `required` |
+| `interpretation` | `str` | call | 1 | True | `required` |
+| `nearest_supplied_breakpoint` | `str` | report | 1 | True | `required` |
+| `breakpoint_distance_bp` | `float` | report | bp | True | `required` |
 
 ## recombination.AppliedBreakpoints
 
 Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_reconstruction/contracts/recombination.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `breakpoints` | `NDArray[np.int64]` | obs | ('Q', '2') | bp | int64 | True | `required` |
-| `reversed_segments` | `NDArray[np.int64]` | obs | ('R', '2') | bp | int64 | True | `required` |
-| `reasons` | `tuple[str, ...]` | obs | () | 1 | str | True | `required` |
-| `masked_sites` | `int` | report | () | site | int | True | `required` |
-| `segment_components` | `NDArray[np.int32]` | state | ('C',) | 1 | int32 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `breakpoints` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `reversed_segments` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `reasons` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `masked_sites` | `int` | report | site | True | `required` |
+| `segment_components` | `NDArray[np.int32]` | state | 1 | True | `required` |
 
 ## recombination.RecombinationSummary
 
 Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_reconstruction/contracts/recombination.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | report | () | 1 | str | True | `required` |
-| `meioses` | `int` | report | () | 1 | int | True | `required` |
-| `observable_meioses` | `int` | report | () | 1 | int | True | `required` |
-| `crossovers` | `int` | report | () | 1 | int | True | `required` |
-| `expected_crossovers` | `float` | report | () | 1 | float | True | `required` |
-| `unresolved_bins` | `int` | report | () | 1 | int | True | `required` |
-| `exposure_meiosis_bp` | `float` | report | () | meiosis-bp | float | True | `required` |
-| `covered_bp` | `float` | report | () | bp | float | True | `required` |
-| `cumulative_observed_cM` | `float` | report | () | cM | float | True | `required` |
-| `uncovered_bins` | `int` | report | () | 1 | int | True | `required` |
-| `order_breakpoints` | `int` | report | () | 1 | int | True | `required` |
-| `order_breakpoint_masked_sites` | `int` | report | () | 1 | int | True | `required` |
-| `junction_loci` | `int` | report | () | 1 | int | True | `required` |
-| `junction_loci_flagged` | `int` | report | () | 1 | int | True | `required` |
-| `family_phase_converged` | `bool` | state | () | 1 | bool | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | report | 1 | True | `required` |
+| `meioses` | `int` | report | 1 | True | `required` |
+| `observable_meioses` | `int` | report | 1 | True | `required` |
+| `crossovers` | `int` | report | 1 | True | `required` |
+| `expected_crossovers` | `float` | report | 1 | True | `required` |
+| `unresolved_bins` | `int` | report | 1 | True | `required` |
+| `exposure_meiosis_bp` | `float` | report | meiosis-bp | True | `required` |
+| `covered_bp` | `float` | report | bp | True | `required` |
+| `cumulative_observed_cM` | `float` | report | cM | True | `required` |
+| `uncovered_bins` | `int` | report | 1 | True | `required` |
+| `order_breakpoints` | `int` | report | 1 | True | `required` |
+| `order_breakpoint_masked_sites` | `int` | report | 1 | True | `required` |
+| `junction_loci` | `int` | report | 1 | True | `required` |
+| `junction_loci_flagged` | `int` | report | 1 | True | `required` |
+| `family_phase_converged` | `bool` | state | 1 | True | `required` |
 
 ## recombination.Recombination
 
 Source: [haplotype_reconstruction/contracts/recombination.py](../../haplotype_reconstruction/contracts/recombination.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `2` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `edge_parent` | `NDArray[np.int64]` | call | ('E',) | 1 | int64 | True | `required` |
-| `edge_child` | `NDArray[np.int64]` | call | ('E',) | 1 | int64 | True | `required` |
-| `edge_slot` | `NDArray[np.int64]` | call | ('E',) | 1 | int64 | True | `required` |
-| `crossover_offsets` | `NDArray[np.int64]` | call | ('E+1',) | 1 | int64 | True | `required` |
-| `crossovers` | `NDArray[np.float64]` | call | ('Q', '5') | bp,bp,probability,probability,index | float64 | True | `required` |
-| `reported_intervals` | `NDArray[np.int64]` | call | ('Q', '2') | bp | int64 | True | `required` |
-| `in_reversed_segment` | `NDArray[np.bool_]` | call | ('Q',) | 1 | bool | True | `required` |
-| `callable_offsets` | `NDArray[np.int64]` | call | ('E+1',) | 1 | int64 | True | `required` |
-| `callable_spans` | `NDArray[np.float64]` | call | ('R', '3') | bp,bp,index | float64 | True | `required` |
-| `marker_counts` | `NDArray[np.int64]` | report | ('E', '3') | 1 | int64 | True | `required` |
-| `expected_crossovers` | `NDArray[np.float64]` | report | ('E', 'Bm') | 1 | float64 | True | `required` |
-| `exposure` | `NDArray[np.float64]` | report | ('E', 'Bm') | meiosis-bp | float64 | True | `required` |
-| `map` | `RecombinationMap` | report | () | 1 | RecombinationMap | True | `required` |
-| `junctions` | `tuple[JunctionLocus, ...]` | report | () | 1 | JunctionLocus | True | `required` |
-| `order_breakpoints` | `AppliedBreakpoints &#124; None` | state | () | 1 | AppliedBreakpoints &#124; None | True | `required` |
-| `summary` | `RecombinationSummary` | report | () | 1 | RecombinationSummary | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `2` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `edge_parent` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `edge_child` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `edge_slot` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `crossover_offsets` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `crossovers` | `NDArray[np.float64]` | call | bp,bp,probability,probability,index | True | `required` |
+| `reported_intervals` | `NDArray[np.int64]` | call | bp | True | `required` |
+| `in_reversed_segment` | `NDArray[np.bool_]` | call | 1 | True | `required` |
+| `callable_offsets` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `callable_spans` | `NDArray[np.float64]` | call | bp,bp,index | True | `required` |
+| `marker_counts` | `NDArray[np.int64]` | report | 1 | True | `required` |
+| `expected_crossovers` | `NDArray[np.float64]` | report | 1 | True | `required` |
+| `exposure` | `NDArray[np.float64]` | report | meiosis-bp | True | `required` |
+| `map` | `RecombinationMap` | report | 1 | True | `required` |
+| `junctions` | `tuple[JunctionLocus, ...]` | report | 1 | True | `required` |
+| `order_breakpoints` | `AppliedBreakpoints &#124; None` | state | 1 | True | `required` |
+| `summary` | `RecombinationSummary` | report | 1 | True | `required` |
 
 ## refit.ComponentRefit
 
 Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `released` | `NDArray[np.int8]` | call | ('K', 'L') | 1 | int8 | True | `required` |
-| `inference` | `NDArray[np.int8]` | state | ('K', 'L') | 1 | int8 | True | `required` |
-| `changed_rows` | `NDArray[np.int64]` | report | ('Q',) | 1 | int64 | True | `required` |
-| `changed_sites` | `NDArray[np.int64]` | report | ('Q',) | site | int64 | True | `required` |
-| `gain_nats` | `NDArray[np.float64]` | report | ('Q',) | nats | float64 | True | `required` |
-| `filled` | `NDArray[np.bool_]` | report | ('Q',) | 1 | bool | True | `required` |
-| `yield_sites` | `NDArray[np.int64] &#124; None` | state | ('A',) | site | int64 | True | `None` |
-| `yield_rho` | `NDArray[np.float64] &#124; None` | state | ('K', 'A') | 1 | float64 | True | `None` |
-| `move_source` | `NDArray[np.uint8] &#124; None` | report | ('Q',) | 1 | uint8 | True | `None` |
-| `yield_reversed_alleles` | `int` | report | () | 1 | int64 | True | `0` |
-| `panel` | `ComponentPanel &#124; None` | state | () | 1 | ComponentPanel &#124; None | False | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `released` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `inference` | `NDArray[np.int8]` | state | 1 | True | `required` |
+| `changed_rows` | `NDArray[np.int64]` | report | 1 | True | `required` |
+| `changed_sites` | `NDArray[np.int64]` | report | site | True | `required` |
+| `gain_nats` | `NDArray[np.float64]` | report | nats | True | `required` |
+| `filled` | `NDArray[np.bool_]` | report | 1 | True | `required` |
+| `yield_sites` | `NDArray[np.int64] &#124; None` | state | site | True | `None` |
+| `yield_rho` | `NDArray[np.float64] &#124; None` | state | 1 | True | `None` |
+| `move_source` | `NDArray[np.uint8] &#124; None` | report | 1 | True | `None` |
+| `yield_reversed_alleles` | `int` | report | 1 | True | `0` |
+| `panel` | `ComponentPanel &#124; None` | state | 1 | False | `None` |
 
 ## refit.SiteMiss
 
 Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sites` | `NDArray[np.int64]` | state | ('M',) | site | int64 | True | `required` |
-| `rates` | `NDArray[np.float64]` | state | ('M',) | probability | float64 | True | `required` |
-| `homozygote_factor` | `float` | state | () | 1 | float64 | True | `0.0` |
-| `class_sites` | `NDArray[np.int64] &#124; None` | state | ('C',) | site | int64 | True | `None` |
-| `class_weights` | `NDArray[np.float64] &#124; None` | state | ('C', 'W') | probability | float64 | True | `None` |
-| `conversion_grid` | `NDArray[np.float64] &#124; None` | state | ('Gc',) | probability | float64 | True | `None` |
-| `misfit_grid` | `NDArray[np.float64] &#124; None` | state | ('Gm',) | probability | float64 | True | `None` |
-| `override_sites` | `NDArray[np.int64] &#124; None` | state | ('C',) | site | int64 | False | `None` |
-| `override_gl` | `NDArray[np.float64] &#124; None` | evidence | ('N', 'C', '3') | probability | float64 | False | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sites` | `NDArray[np.int64]` | state | site | True | `required` |
+| `rates` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `homozygote_factor` | `float` | state | 1 | True | `0.0` |
+| `class_sites` | `NDArray[np.int64] &#124; None` | state | site | True | `None` |
+| `class_weights` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
+| `conversion_grid` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
+| `misfit_grid` | `NDArray[np.float64] &#124; None` | state | probability | True | `None` |
+| `override_sites` | `NDArray[np.int64] &#124; None` | state | site | False | `None` |
+| `override_gl` | `NDArray[np.float64] &#124; None` | evidence | probability | False | `None` |
 
 ## refit.FounderRefit
 
 Source: [haplotype_reconstruction/contracts/refit.py](../../haplotype_reconstruction/contracts/refit.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `7` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `components` | `tuple[ComponentRefit, ...]` | call | ('C',) | 1 | ComponentRefit | True | `required` |
-| `excluded_samples` | `tuple[str, ...]` | state | () | 1 | str | True | `required` |
-| `class_cells` | `np.ndarray &#124; None` | report | ('7',) | 1 | int64 | True | `None` |
-| `class_positive` | `np.ndarray &#124; None` | report | ('7',) | 1 | int64 | True | `None` |
-| `class_discordance` | `np.ndarray &#124; None` | report | ('7',) | 1 | float64 | True | `None` |
-| `class_penalty` | `np.ndarray &#124; None` | report | ('7',) | nats | float64 | True | `None` |
-| `class_bound` | `np.ndarray &#124; None` | report | ('7',) | 1 | bool | True | `None` |
-| `class_changed` | `np.ndarray &#124; None` | report | ('7',) | 1 | int64 | True | `None` |
-| `class_filled` | `np.ndarray &#124; None` | report | ('7',) | 1 | int64 | True | `None` |
-| `guard_sites` | `int` | report | () | 1 | int64 | True | `0` |
-| `eligible_remaining` | `int` | report | () | 1 | int64 | True | `0` |
-| `refused_by_support` | `int` | report | () | 1 | int64 | True | `0` |
-| `eligible_after_fills` | `int` | report | () | 1 | int64 | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `7` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `components` | `tuple[ComponentRefit, ...]` | call | 1 | True | `required` |
+| `excluded_samples` | `tuple[str, ...]` | state | 1 | True | `required` |
+| `class_cells` | `np.ndarray &#124; None` | report | 1 | True | `None` |
+| `class_positive` | `np.ndarray &#124; None` | report | 1 | True | `None` |
+| `class_discordance` | `np.ndarray &#124; None` | report | 1 | True | `None` |
+| `class_penalty` | `np.ndarray &#124; None` | report | nats | True | `None` |
+| `class_bound` | `np.ndarray &#124; None` | report | 1 | True | `None` |
+| `class_changed` | `np.ndarray &#124; None` | report | 1 | True | `None` |
+| `class_filled` | `np.ndarray &#124; None` | report | 1 | True | `None` |
+| `guard_sites` | `int` | report | 1 | True | `0` |
+| `eligible_remaining` | `int` | report | 1 | True | `0` |
+| `refused_by_support` | `int` | report | 1 | True | `0` |
+| `eligible_after_fills` | `int` | report | 1 | True | `0` |
 
 ## relatedness.RecombinationRateEstimate
 
 Source: [haplotype_reconstruction/contracts/relatedness.py](../../haplotype_reconstruction/contracts/relatedness.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `estimate_cm_per_mb` | `float` | diagnostic | () | cM/Mb | float | True | `required` |
-| `interval_low_cm_per_mb` | `float` | diagnostic | () | cM/Mb | float | True | `required` |
-| `interval_high_cm_per_mb` | `float` | diagnostic | () | cM/Mb | float | True | `required` |
-| `interval_kind` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `meioses` | `int` | diagnostic | () | count | int | True | `required` |
-| `determined_sites` | `float` | diagnostic | () | site | float | True | `required` |
-| `error_rate` | `float` | diagnostic | () | share | float | True | `required` |
-| `artefact_rate_per_mb` | `float` | diagnostic | () | 1/Mb | float | True | `required` |
-| `artefact_length_kb` | `float` | diagnostic | () | kb | float | True | `required` |
-| `at_grid_edge` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | ('C',) | 1 | str | True | `required` |
-| `per_chromosome_cm_per_mb` | `NDArray[np.float64]` | diagnostic | ('C',) | cM/Mb | float64 | True | `required` |
-| `family` | `NDArray[np.int64]` | diagnostic | ('R',) | 1 | int64 | True | `required` |
-| `family_members` | `NDArray[np.int64]` | diagnostic | ('R',) | count | int64 | True | `required` |
-| `family_model` | `tuple[str, ...]` | diagnostic | ('R',) | 1 | str | True | `required` |
-| `family_pairs` | `NDArray[np.int64]` | diagnostic | ('R',) | count | int64 | True | `required` |
-| `family_sites` | `NDArray[np.float64]` | diagnostic | ('R',) | site | float64 | True | `required` |
-| `family_estimate_cm_per_mb` | `NDArray[np.float64]` | diagnostic | ('R',) | cM/Mb | float64 | True | `required` |
-| `family_status` | `tuple[str, ...]` | diagnostic | ('R',) | 1 | str | True | `required` |
-| `family_inconsistency` | `NDArray[np.float64]` | diagnostic | ('R',) | nats | float64 | True | `required` |
-| `gate_passed` | `bool` | call | () | 1 | bool | True | `required` |
-| `gate_reason` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `supplied_rate_cm_per_mb` | `float` | obs | () | cM/Mb | float | True | `required` |
-| `rate_estimate` | `str` | obs | () | 1 | str | True | `required` |
-| `map_free_contigs` | `tuple[str, ...]` | obs | () | 1 | str | True | `required` |
-| `decision` | `str` | call | () | 1 | str | True | `required` |
-| `decision_reason` | `str` | diagnostic | () | 1 | str | True | `required` |
-| `working_rate_cm_per_mb` | `float` | call | () | cM/Mb | float | True | `required` |
-| `warning` | `str` | report | () | 1 | str | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `estimate_cm_per_mb` | `float` | diagnostic | cM/Mb | True | `required` |
+| `interval_low_cm_per_mb` | `float` | diagnostic | cM/Mb | True | `required` |
+| `interval_high_cm_per_mb` | `float` | diagnostic | cM/Mb | True | `required` |
+| `interval_kind` | `str` | diagnostic | 1 | True | `required` |
+| `meioses` | `int` | diagnostic | count | True | `required` |
+| `determined_sites` | `float` | diagnostic | site | True | `required` |
+| `error_rate` | `float` | diagnostic | share | True | `required` |
+| `artefact_rate_per_mb` | `float` | diagnostic | 1/Mb | True | `required` |
+| `artefact_length_kb` | `float` | diagnostic | kb | True | `required` |
+| `at_grid_edge` | `bool` | diagnostic | 1 | True | `required` |
+| `contigs` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `per_chromosome_cm_per_mb` | `NDArray[np.float64]` | diagnostic | cM/Mb | True | `required` |
+| `family` | `NDArray[np.int64]` | diagnostic | 1 | True | `required` |
+| `family_members` | `NDArray[np.int64]` | diagnostic | count | True | `required` |
+| `family_model` | `tuple[str, ...]` | diagnostic | 1 | True | `required` |
+| `family_pairs` | `NDArray[np.int64]` | diagnostic | count | True | `required` |
+| `family_sites` | `NDArray[np.float64]` | diagnostic | site | True | `required` |
+| `family_estimate_cm_per_mb` | `NDArray[np.float64]` | diagnostic | cM/Mb | True | `required` |
+| `family_status` | `tuple[str, ...]` | diagnostic | 1 | True | `required` |
+| `family_inconsistency` | `NDArray[np.float64]` | diagnostic | nats | True | `required` |
+| `gate_passed` | `bool` | call | 1 | True | `required` |
+| `gate_reason` | `str` | diagnostic | 1 | True | `required` |
+| `supplied_rate_cm_per_mb` | `float` | obs | cM/Mb | True | `required` |
+| `rate_estimate` | `str` | obs | 1 | True | `required` |
+| `map_free_contigs` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `decision` | `str` | call | 1 | True | `required` |
+| `decision_reason` | `str` | diagnostic | 1 | True | `required` |
+| `working_rate_cm_per_mb` | `float` | call | cM/Mb | True | `required` |
+| `warning` | `str` | report | 1 | True | `required` |
 
 ## relatedness.SourceStructure
 
 Source: [haplotype_reconstruction/contracts/relatedness.py](../../haplotype_reconstruction/contracts/relatedness.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `populations` | `int` | obs | () | count | int | True | `required` |
-| `shares` | `tuple[float, ...]` | obs | ('T',) | share | tuple[float, ...] | True | `required` |
-| `classes` | `NDArray[np.int64]` | obs | ('K', '2') | 1 | int64 | True | `required` |
-| `sample_shares` | `NDArray[np.float64]` | call | ('N', '3') | share | float64 | True | `required` |
-| `slot_class` | `NDArray[np.int64]` | diagnostic | ('F', '2') | 1 | int64 | True | `required` |
-| `slot_class_probability` | `NDArray[np.float64]` | diagnostic | ('F',) | probability | float64 | True | `required` |
-| `differentiated_fraction` | `float` | diagnostic | () | share | float | True | `required` |
-| `fit_sites` | `int` | diagnostic | () | site | int | True | `required` |
-| `loglik` | `float` | diagnostic | () | nats | float | True | `required` |
-| `start_spread` | `float` | diagnostic | () | nats | float | True | `required` |
-| `iterations` | `int` | state | () | count | int | True | `required` |
-| `strong_fraction` | `float` | diagnostic | () | share | float | True | `float('nan')` |
-| `depth` | `float` | diagnostic | () | reads | float | True | `float('nan')` |
-| `warnings` | `tuple[str, ...]` | report | () | 1 | tuple[str, ...] | True | `()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `populations` | `int` | obs | count | True | `required` |
+| `shares` | `tuple[float, ...]` | obs | share | True | `required` |
+| `classes` | `NDArray[np.int64]` | obs | 1 | True | `required` |
+| `sample_shares` | `NDArray[np.float64]` | call | share | True | `required` |
+| `slot_class` | `NDArray[np.int64]` | diagnostic | 1 | True | `required` |
+| `slot_class_probability` | `NDArray[np.float64]` | diagnostic | probability | True | `required` |
+| `differentiated_fraction` | `float` | diagnostic | share | True | `required` |
+| `fit_sites` | `int` | diagnostic | site | True | `required` |
+| `loglik` | `float` | diagnostic | nats | True | `required` |
+| `start_spread` | `float` | diagnostic | nats | True | `required` |
+| `iterations` | `int` | state | count | True | `required` |
+| `strong_fraction` | `float` | diagnostic | share | True | `float('nan')` |
+| `depth` | `float` | diagnostic | reads | True | `float('nan')` |
+| `warnings` | `tuple[str, ...]` | report | 1 | True | `()` |
 
 ## relatedness.RelatednessFamilies
 
@@ -3376,430 +2464,385 @@ Source: [haplotype_reconstruction/contracts/relatedness.py](../../haplotype_reco
 
 Full-sib families with aligned parent-slot/support and half-sib tables. Families are numbered by smallest member; half_sib and gains share one sorted row order. ``parents`` holds sequenced slot samples whose genotypes serve the family model as a parent's would. A slot sample may be a parent, child (the two directions tie for a one-member family), sib or another close relative. Parent calls, direction and their support belong to the pedigree stage. NaN slot support denotes a latent slot, and search_margin may be NaN when the alternate search was not measured. Canonicalisation is RL1 science. member_support / parent_support (FamilySupport, ParentSlot*Support): Morgan-weighted shares of the ``support_units`` pooled 1-Morgan units of the family sites' working map (DESIGN_417 D5). ``rate`` is the genome-wide recombination-rate estimate from these families (rl20); records built outside the relatedness stage may omit it. ``sources`` is the ancestry model of a cohort declared to descend from two source populations (rl21), None with one.
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `3` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | ('C',) | 1 | str | True | `required` |
-| `family` | `NDArray[np.int64]` | call | ('N',) | 1 | int64 | True | `required` |
-| `parents` | `NDArray[np.int64]` | call | ('F', '2') | 1 | int64 | True | `required` |
-| `member_support` | `NDArray[np.float64]` | call | ('N',) | share | float64 | True | `required` |
-| `parent_support` | `NDArray[np.float64]` | call | ('F', '2') | share | float64 | True | `required` |
-| `half_sib` | `NDArray[np.int64]` | call | ('H', '2') | 1 | int64 | True | `required` |
-| `half_sib_gain` | `NDArray[np.float64]` | call | ('H',) | nats | float64 | True | `required` |
-| `loglik` | `float` | diagnostic | () | nats | float | True | `required` |
-| `sweeps` | `int` | state | () | count | int | True | `required` |
-| `converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `family_sites` | `int` | diagnostic | () | site | int | True | `required` |
-| `chromosome_sites` | `tuple[int, ...]` | diagnostic | () | site | tuple[int, ...] | True | `required` |
-| `support_units` | `int` | diagnostic | () | 1 | int | True | `0` |
-| `search` | `str` | state | () | 1 | str | True | `''` |
-| `search_margin` | `float` | diagnostic | () | nats | float | True | `float('nan')` |
-| `read_sharing_status` | `tuple[str, ...]` | diagnostic | ('C',) | 1 | str | True | `()` |
-| `read_sharing_reach_bp` | `tuple[int, ...]` | diagnostic | ('C',) | bp | tuple[int, ...] | True | `()` |
-| `site_spacing_bp` | `tuple[float, ...]` | diagnostic | ('C',) | bp | tuple[float, ...] | True | `()` |
-| `rate` | `RecombinationRateEstimate &#124; None` | diagnostic | () | 1 | RecombinationRateEstimate | True | `None` |
-| `sources` | `SourceStructure &#124; None` | diagnostic | () | 1 | SourceStructure | True | `None` |
-
-## relatedness.RelatednessDiagnostics
-
-Source: [haplotype_reconstruction/contracts/relatedness.py](../../haplotype_reconstruction/contracts/relatedness.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `loglik` | `float` | diagnostic | () | nats | float | True | `required` |
-| `family_sites` | `int` | diagnostic | () | site | int | True | `required` |
-| `chromosome_sites` | `tuple[int, ...]` | diagnostic | () | site | tuple[int, ...] | True | `required` |
-| `support_units` | `int` | diagnostic | () | 1 | int | True | `0` |
-| `search_margin` | `float` | diagnostic | () | nats | float | True | `float('nan')` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `3` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `contigs` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `family` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `parents` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `member_support` | `NDArray[np.float64]` | call | share | True | `required` |
+| `parent_support` | `NDArray[np.float64]` | call | share | True | `required` |
+| `half_sib` | `NDArray[np.int64]` | call | 1 | True | `required` |
+| `half_sib_gain` | `NDArray[np.float64]` | call | nats | True | `required` |
+| `loglik` | `float` | diagnostic | nats | True | `required` |
+| `sweeps` | `int` | state | count | True | `required` |
+| `converged` | `bool` | state | 1 | True | `required` |
+| `family_sites` | `int` | diagnostic | site | True | `required` |
+| `chromosome_sites` | `tuple[int, ...]` | diagnostic | site | True | `required` |
+| `support_units` | `int` | diagnostic | 1 | True | `0` |
+| `search` | `str` | state | 1 | True | `''` |
+| `search_margin` | `float` | diagnostic | nats | True | `float('nan')` |
+| `read_sharing_status` | `tuple[str, ...]` | diagnostic | 1 | True | `()` |
+| `read_sharing_reach_bp` | `tuple[int, ...]` | diagnostic | bp | True | `()` |
+| `site_spacing_bp` | `tuple[float, ...]` | diagnostic | bp | True | `()` |
+| `rate` | `RecombinationRateEstimate &#124; None` | diagnostic | 1 | True | `None` |
+| `sources` | `SourceStructure &#124; None` | diagnostic | 1 | True | `None` |
 
 ## release.ReleasedSites
 
 Source: [haplotype_reconstruction/contracts/release.py](../../haplotype_reconstruction/contracts/release.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('M',) | bp | int64 | True | `required` |
-| `kept` | `NDArray[np.bool_]` | call | ('M',) | 1 | bool | True | `required` |
-| `removed_bits` | `NDArray[np.uint8]` | call | ('M',) | 1 | uint8 | True | `required` |
-| `ref` | `NDArray[np.str_]` | obs | ('M',) | 1 | <U1 | True | `required` |
-| `alt` | `NDArray[np.str_]` | obs | ('M',) | 1 | <U1 | True | `required` |
-| `common` | `NDArray[np.int8]` | call | ('M',) | 1 | int8 | True | `required` |
-| `common_counts` | `Mapping[str, int]` | report | () | count | Mapping[str, int] | True | `dict()` |
-| `contig_length` | `int &#124; None` | obs | () | bp | int64 &#124; None | True | `None` |
-| `site_filter` | `str` | call | () | 1 | str | True | `'unknown'` |
-| `applied_rules` | `tuple[str, ...]` | call | () | 1 | str | True | `()` |
-| `dropped` | `Mapping[str, int]` | obs | () | count | Mapping[str, int] | True | `dict()` |
-| `synthetic` | `bool` | obs | () | 1 | bool | True | `False` |
-
-## roles.FieldSpec
-
-Source: [haplotype_reconstruction/contracts/roles.py](../../haplotype_reconstruction/contracts/roles.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `role` | `FieldRole` | — | () | 1 | See type | True | `required` |
-| `axes` | `tuple[str, ...]` | — | () | 1 | See type | True | `required` |
-| `units` | `str` | — | () | 1 | See type | True | `required` |
-| `dtype` | `str` | — | () | 1 | See type | True | `required` |
-| `stored` | `bool` | — | () | 1 | See type | True | `True` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `contig` | `str` | obs | 1 | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `kept` | `NDArray[np.bool_]` | call | 1 | True | `required` |
+| `removed_bits` | `NDArray[np.uint8]` | call | 1 | True | `required` |
+| `ref` | `NDArray[np.str_]` | obs | 1 | True | `required` |
+| `alt` | `NDArray[np.str_]` | obs | 1 | True | `required` |
+| `common` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `common_counts` | `Mapping[str, int]` | report | count | True | `dict()` |
+| `contig_length` | `int &#124; None` | obs | bp | True | `None` |
+| `site_filter` | `str` | call | 1 | True | `'unknown'` |
+| `applied_rules` | `tuple[str, ...]` | call | 1 | True | `()` |
+| `dropped` | `Mapping[str, int]` | obs | count | True | `dict()` |
+| `synthetic` | `bool` | obs | 1 | True | `False` |
 
 ## selection.PathFit
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `panel` | `NDArray[np.int64]` | state | ('K', 'L_kept') | 1 | int64 | True | `required` |
-| `frequencies` | `NDArray[np.float64]` | state | ('K',) | probability | float64 | True | `required` |
-| `allele_probability` | `NDArray[np.float64] &#124; None` | state | ('K', 'L_kept') | probability | float64 | True | `required` |
-| `occupancy` | `NDArray[np.float64] &#124; None` | state | ('K', 'L_kept') | copies | float64 | True | `required` |
-| `log_likelihood` | `float` | state | () | nats | float64 | True | `required` |
-| `objective` | `float` | state | () | nats | float64 | True | `required` |
-| `converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `termination` | `str` | state | () | 1 | str | True | `required` |
-| `selected` | `str` | state | () | 1 | str | True | `'endpoint'` |
-| `selected_update` | `int` | state | () | 1 | int | True | `-1` |
-| `endpoint_selection` | `float &#124; None` | state | () | nats | float64 &#124; None | True | `None` |
-| `selected_selection` | `float &#124; None` | state | () | nats | float64 &#124; None | True | `None` |
-| `context_snaps` | `int` | state | () | 1 | int | True | `0` |
-| `snap_ties` | `int` | state | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `panel` | `NDArray[np.int64]` | state | 1 | True | `required` |
+| `frequencies` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `allele_probability` | `NDArray[np.float64] &#124; None` | state | probability | True | `required` |
+| `occupancy` | `NDArray[np.float64] &#124; None` | state | copies | True | `required` |
+| `log_likelihood` | `float` | state | nats | True | `required` |
+| `objective` | `float` | state | nats | True | `required` |
+| `converged` | `bool` | state | 1 | True | `required` |
+| `termination` | `str` | state | 1 | True | `required` |
+| `selected` | `str` | state | 1 | True | `'endpoint'` |
+| `selected_update` | `int` | state | 1 | True | `-1` |
+| `endpoint_selection` | `float &#124; None` | state | nats | True | `None` |
+| `selected_selection` | `float &#124; None` | state | nats | True | `None` |
+| `context_snaps` | `int` | state | 1 | True | `0` |
+| `snap_ties` | `int` | state | 1 | True | `0` |
 
 ## selection.RoundTrace
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `proposals` | `tuple[tuple[str, int], ...]` | state | () | 1 | tuple[tuple[str, int], ...] | True | `required` |
-| `refits` | `int` | state | () | 1 | int | True | `required` |
-| `old_k` | `int` | state | () | 1 | int | True | `required` |
-| `best_k` | `int` | state | () | 1 | int | True | `required` |
-| `gain` | `float` | state | () | nats | float64 | True | `required` |
-| `kind` | `str` | state | () | 1 | str | True | `required` |
-| `winner_rank` | `int` | state | () | 1 | int | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `proposals` | `tuple[tuple[str, int], ...]` | state | 1 | True | `required` |
+| `refits` | `int` | state | 1 | True | `required` |
+| `old_k` | `int` | state | 1 | True | `required` |
+| `best_k` | `int` | state | 1 | True | `required` |
+| `gain` | `float` | state | nats | True | `required` |
+| `kind` | `str` | state | 1 | True | `required` |
+| `winner_rank` | `int` | state | 1 | True | `required` |
 
 ## selection.SearchOutcome
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `fit` | `PathFit` | state | () | 1 | PathFit | True | `required` |
-| `selection_objective` | `float` | state | () | nats | float64 | True | `required` |
-| `trace` | `tuple[RoundTrace, ...]` | state | () | 1 | tuple[RoundTrace, ...] | True | `required` |
-| `search_start` | `str` | state | () | 1 | str | True | `required` |
-| `round_backstop` | `bool` | state | () | 1 | bool | True | `required` |
-| `context_founders` | `int &#124; None` | state | () | 1 | int &#124; None | True | `required` |
-| `free_rows` | `int` | state | () | 1 | int | True | `required` |
-| `input_key` | `str` | state | () | 1 | str | True | `required` |
-| `work` | `tuple[tuple[str, int], ...]` | diagnostic | () | 1 | tuple[tuple[str, int], ...] | True | `required` |
-| `start_was_incumbent_panel` | `bool` | state | () | 1 | bool | True | `False` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `fit` | `PathFit` | state | 1 | True | `required` |
+| `selection_objective` | `float` | state | nats | True | `required` |
+| `trace` | `tuple[RoundTrace, ...]` | state | 1 | True | `required` |
+| `search_start` | `str` | state | 1 | True | `required` |
+| `round_backstop` | `bool` | state | 1 | True | `required` |
+| `context_founders` | `int &#124; None` | state | 1 | True | `required` |
+| `free_rows` | `int` | state | 1 | True | `required` |
+| `input_key` | `str` | state | 1 | True | `required` |
+| `work` | `tuple[tuple[str, int], ...]` | diagnostic | 1 | True | `required` |
+| `start_was_incumbent_panel` | `bool` | state | 1 | True | `False` |
 
 ## selection.PathRelease
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `calls` | `NDArray[np.int8]` | call | ('K', 'L_kept') | 1 | int8 | True | `required` |
-| `probability` | `NDArray[np.float64]` | state | ('K', 'L_kept') | probability | float64 | True | `required` |
-| `supporters` | `NDArray[np.int64]` | state | ('K', 'L_kept') | count | int64 | True | `required` |
-| `unknown_copy_fraction` | `float` | report | () | probability | float64 | True | `required` |
-| `has_depth` | `NDArray[np.bool_]` | state | ('N',) | 1 | bool | True | `required` |
-| `unknown_slots` | `NDArray[np.int8]` | state | ('N',) | copies | int8 | True | `required` |
-| `unknown_mass` | `float` | state | () | 1 | float | True | `required` |
-| `favourable_band_cells` | `int` | diagnostic | () | 1 | int | True | `0` |
-| `context_cells` | `int` | state | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `calls` | `NDArray[np.int8]` | call | 1 | True | `required` |
+| `probability` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `supporters` | `NDArray[np.int64]` | state | count | True | `required` |
+| `unknown_copy_fraction` | `float` | report | probability | True | `required` |
+| `has_depth` | `NDArray[np.bool_]` | state | 1 | True | `required` |
+| `unknown_slots` | `NDArray[np.int8]` | state | copies | True | `required` |
+| `unknown_mass` | `float` | state | 1 | True | `required` |
+| `favourable_band_cells` | `int` | diagnostic | 1 | True | `0` |
+| `context_cells` | `int` | state | 1 | True | `0` |
 
 ## selection.BankSummary
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `bank_rows` | `int` | state | () | 1 | int | True | `required` |
-| `fitted_starts` | `int` | state | () | 1 | int | True | `required` |
-| `scored` | `int` | state | () | 1 | int | True | `required` |
-| `selected_k` | `int` | state | () | 1 | int | True | `required` |
-| `rounds` | `int` | state | () | 1 | int | True | `required` |
-| `budget_bound` | `bool` | state | () | 1 | bool | True | `required` |
-| `selected_tied` | `int` | state | () | 1 | int | True | `1` |
-| `starts` | `int` | state | () | 1 | int | True | `1` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `bank_rows` | `int` | state | 1 | True | `required` |
+| `fitted_starts` | `int` | state | 1 | True | `required` |
+| `scored` | `int` | state | 1 | True | `required` |
+| `selected_k` | `int` | state | 1 | True | `required` |
+| `rounds` | `int` | state | 1 | True | `required` |
+| `budget_bound` | `bool` | state | 1 | True | `required` |
+| `selected_tied` | `int` | state | 1 | True | `1` |
+| `starts` | `int` | state | 1 | True | `1` |
 
 ## selection.ContextProposal
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `block` | `int` | state | () | 1 | int | True | `required` |
-| `covered` | `bool` | state | () | 1 | bool | True | `required` |
-| `calls` | `NDArray[np.int8]` | state | ('R', 'L') | 1 | int8 | True | `required` |
-| `posterior_alt` | `NDArray[np.float64] &#124; None` | report | ('R', 'L') | probability | float64 | True | `None` |
-| `support` | `NDArray[np.float64] &#124; None` | report | ('R', 'L') | expected count | float64 | True | `None` |
-| `unknown_slots` | `NDArray[np.int8] &#124; None` | report | ('N',) | copies | int8 | True | `None` |
-| `multiplicity` | `NDArray[np.int64] &#124; None` | state | ('R',) | count | int64 | True | `None` |
-| `witnessed` | `NDArray[np.bool_] &#124; None` | state | ('R', 'L') | 1 | bool | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `block` | `int` | state | 1 | True | `required` |
+| `covered` | `bool` | state | 1 | True | `required` |
+| `calls` | `NDArray[np.int8]` | state | 1 | True | `required` |
+| `posterior_alt` | `NDArray[np.float64] &#124; None` | report | probability | True | `None` |
+| `support` | `NDArray[np.float64] &#124; None` | report | expected count | True | `None` |
+| `unknown_slots` | `NDArray[np.int8] &#124; None` | report | copies | True | `None` |
+| `multiplicity` | `NDArray[np.int64] &#124; None` | state | count | True | `None` |
+| `witnessed` | `NDArray[np.bool_] &#124; None` | state | 1 | True | `None` |
 
 ## selection.RefitSummary
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `components` | `int` | report | () | 1 | int | True | `required` |
-| `skipped` | `int` | report | () | 1 | int | True | `required` |
-| `allele_changes` | `int` | report | () | 1 | int | True | `required` |
-| `filled_alleles` | `int` | report | () | 1 | int | True | `required` |
-| `site_posterior` | `tuple[tuple[str, int], ...]` | report | () | 1 | tuple[tuple[str, int], ...] | True | `required` |
-| `max_founders` | `int` | report | () | 1 | int | True | `required` |
-| `tie_events` | `TieCounts &#124; None` | diagnostic | () | 1 | TieCounts &#124; None | True | `None` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `components` | `int` | report | 1 | True | `required` |
+| `skipped` | `int` | report | 1 | True | `required` |
+| `allele_changes` | `int` | report | 1 | True | `required` |
+| `filled_alleles` | `int` | report | 1 | True | `required` |
+| `site_posterior` | `tuple[tuple[str, int], ...]` | report | 1 | True | `required` |
+| `max_founders` | `int` | report | 1 | True | `required` |
+| `tie_events` | `TieCounts &#124; None` | diagnostic | 1 | True | `None` |
 
 ## selection.PackedPanel
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sites` | `int` | state | () | site | int | True | `required` |
-| `rows` | `NDArray[np.uint8]` | state | ('K', 'L_bytes') | packed bits | uint8 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sites` | `int` | state | site | True | `required` |
+| `rows` | `NDArray[np.uint8]` | state | packed bits | True | `required` |
 
 ## selection.PackedFit
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `panel` | `PackedPanel` | state | () | 1 | PackedPanel | True | `required` |
-| `frequencies` | `NDArray[np.float64]` | state | ('K',) | probability | float64 | True | `required` |
-| `log_likelihood` | `float` | state | () | nats | float64 | True | `required` |
-| `objective` | `float` | state | () | nats | float64 | True | `required` |
-| `converged` | `bool` | state | () | 1 | bool | True | `required` |
-| `termination` | `str` | state | () | 1 | str | True | `required` |
-| `selected` | `str` | state | () | 1 | str | True | `'endpoint'` |
-| `selected_update` | `int` | state | () | 1 | int | True | `-1` |
-| `endpoint_selection` | `float &#124; None` | state | () | nats | float64 &#124; None | True | `None` |
-| `selected_selection` | `float &#124; None` | state | () | nats | float64 &#124; None | True | `None` |
-| `context_snaps` | `int` | state | () | 1 | int | True | `0` |
-| `snap_ties` | `int` | state | () | 1 | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `panel` | `PackedPanel` | state | 1 | True | `required` |
+| `frequencies` | `NDArray[np.float64]` | state | probability | True | `required` |
+| `log_likelihood` | `float` | state | nats | True | `required` |
+| `objective` | `float` | state | nats | True | `required` |
+| `converged` | `bool` | state | 1 | True | `required` |
+| `termination` | `str` | state | 1 | True | `required` |
+| `selected` | `str` | state | 1 | True | `'endpoint'` |
+| `selected_update` | `int` | state | 1 | True | `-1` |
+| `endpoint_selection` | `float &#124; None` | state | nats | True | `None` |
+| `selected_selection` | `float &#124; None` | state | nats | True | `None` |
+| `context_snaps` | `int` | state | 1 | True | `0` |
+| `snap_ties` | `int` | state | 1 | True | `0` |
 
 ## selection.SelectionMemo
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `fits` | `Mapping[str, PackedFit]` | state | () | 1 | mapping[str,PackedFit] | True | `dict()` |
-| `scores` | `Mapping[str, float]` | state | () | nats | mapping[str,float64] | True | `dict()` |
-| `bounds` | `Mapping[str, tuple[float, ...]]` | state | () | nats | mapping[str,tuple[float64]] | True | `dict()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `fits` | `Mapping[str, PackedFit]` | state | 1 | True | `dict()` |
+| `scores` | `Mapping[str, float]` | state | nats | True | `dict()` |
+| `bounds` | `Mapping[str, tuple[float, ...]]` | state | nats | True | `dict()` |
 
 ## selection.MemoHits
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `fits` | `int` | diagnostic | () | count | int | True | `0` |
-| `scores` | `int` | diagnostic | () | count | int | True | `0` |
-| `bounds` | `int` | diagnostic | () | count | int | True | `0` |
-| `completed` | `int` | diagnostic | () | count | int | True | `0` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `fits` | `int` | diagnostic | count | True | `0` |
+| `scores` | `int` | diagnostic | count | True | `0` |
+| `bounds` | `int` | diagnostic | count | True | `0` |
+| `completed` | `int` | diagnostic | count | True | `0` |
 
 ## selection.SelectionSummary
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `incumbent_retained` | `bool` | state | () | 1 | bool | True | `required` |
-| `release_reused` | `bool` | diagnostic | () | 1 | bool | True | `required` |
-| `bank` | `BankSummary &#124; None` | state | () | 1 | BankSummary &#124; None | True | `required` |
-| `attempted_objective` | `float` | state | () | nats | float64 | True | `required` |
-| `selection_objective` | `float` | state | () | nats | float64 | True | `required` |
-| `search_start` | `str` | state | () | 1 | str | True | `required` |
-| `search_rounds` | `int` | state | () | count | int | True | `required` |
-| `start_was_incumbent_panel` | `bool` | state | () | 1 | bool | True | `required` |
-| `incumbent_margin` | `float &#124; None` | state | () | nats | float &#124; None | True | `required` |
-| `round_backstop` | `bool` | state | () | 1 | bool | True | `required` |
-| `update_backstop` | `bool` | state | () | 1 | bool | True | `required` |
-| `trajectory_best` | `bool` | state | () | 1 | bool | True | `required` |
-| `context_snaps` | `int` | state | () | count | int | True | `required` |
-| `context_founders` | `int &#124; None` | state | () | count | int &#124; None | True | `required` |
-| `free_rows` | `int` | state | () | count | int | True | `required` |
-| `starts` | `int` | state | () | count | int | True | `required` |
-| `searched_starts` | `int` | state | () | count | int | True | `required` |
-| `tied_alternatives` | `int` | state | () | count | int | True | `required` |
-| `withheld_by_ties` | `int` | state | () | count | int | True | `required` |
-| `context_witnessed` | `int` | state | () | count | int | True | `required` |
-| `cut_overflow` | `int` | state | () | count | int | True | `required` |
-| `tie_events` | `TieCounts` | diagnostic | () | 1 | TieCounts | True | `lambda: TieCounts(())()` |
-| `memo_hits` | `MemoHits` | diagnostic | () | 1 | MemoHits | True | `MemoHits()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `incumbent_retained` | `bool` | state | 1 | True | `required` |
+| `release_reused` | `bool` | diagnostic | 1 | True | `required` |
+| `bank` | `BankSummary &#124; None` | state | 1 | True | `required` |
+| `attempted_objective` | `float` | state | nats | True | `required` |
+| `selection_objective` | `float` | state | nats | True | `required` |
+| `search_start` | `str` | state | 1 | True | `required` |
+| `search_rounds` | `int` | state | count | True | `required` |
+| `start_was_incumbent_panel` | `bool` | state | 1 | True | `required` |
+| `incumbent_margin` | `float &#124; None` | state | nats | True | `required` |
+| `round_backstop` | `bool` | state | 1 | True | `required` |
+| `update_backstop` | `bool` | state | 1 | True | `required` |
+| `trajectory_best` | `bool` | state | 1 | True | `required` |
+| `context_snaps` | `int` | state | count | True | `required` |
+| `context_founders` | `int &#124; None` | state | count | True | `required` |
+| `free_rows` | `int` | state | count | True | `required` |
+| `starts` | `int` | state | count | True | `required` |
+| `searched_starts` | `int` | state | count | True | `required` |
+| `tied_alternatives` | `int` | state | count | True | `required` |
+| `withheld_by_ties` | `int` | state | count | True | `required` |
+| `context_witnessed` | `int` | state | count | True | `required` |
+| `cut_overflow` | `int` | state | count | True | `required` |
+| `tie_events` | `TieCounts` | diagnostic | 1 | True | `lambda: TieCounts(())()` |
+| `memo_hits` | `MemoHits` | diagnostic | 1 | True | `MemoHits()` |
 
 ## selection.BlockSelection
 
 Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `index` | `int` | state | () | block | int | True | `required` |
-| `panel` | `LocalPanel` | call | () | 1 | LocalPanel | True | `required` |
-| `outcome` | `SearchOutcome` | state | () | 1 | SearchOutcome | True | `required` |
-| `release` | `PathRelease` | call | () | 1 | PathRelease | True | `required` |
-| `memo` | `SelectionMemo &#124; None` | state | () | 1 | SelectionMemo &#124; None | True | `required` |
-| `summary` | `SelectionSummary` | report | () | 1 | SelectionSummary | True | `required` |
-
-## selection.SelectionProposals
-
-Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `proposals` | `tuple[ContextProposal, ...]` | state | ('B',) | 1 | ContextProposal | True | `required` |
-| `summary` | `RefitSummary` | report | () | 1 | RefitSummary | True | `required` |
-
-## selection.SelectionSelected
-
-Source: [haplotype_reconstruction/contracts/selection.py](../../haplotype_reconstruction/contracts/selection.py).
-
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | () | 1 | int | True | `1` |
-| `indices` | `NDArray[np.int64]` | state | ('B',) | block | int64 | True | `required` |
-| `panels` | `tuple[LocalPanel, ...]` | call | ('B',) | 1 | LocalPanel | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `index` | `int` | state | block | True | `required` |
+| `panel` | `LocalPanel` | call | 1 | True | `required` |
+| `outcome` | `SearchOutcome` | state | 1 | True | `required` |
+| `release` | `PathRelease` | call | 1 | True | `required` |
+| `memo` | `SelectionMemo &#124; None` | state | 1 | True | `required` |
+| `summary` | `SelectionSummary` | report | 1 | True | `required` |
 
 ## source.ContigReads
 
 Source: [haplotype_reconstruction/contracts/source.py](../../haplotype_reconstruction/contracts/source.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `contig` | `str` | obs | () | 1 | str | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | ('N',) | 1 | str | True | `required` |
-| `positions` | `NDArray[np.int64]` | obs | ('L',) | bp | int64 | True | `required` |
-| `counts` | `NDArray[np.int32]` | obs | ('N', 'L', '2') | reads | int32 | True | `required` |
-| `dropped` | `Mapping[str, int]` | obs | () | count | Mapping[str, int] | True | `dict()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `contig` | `str` | obs | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
+| `counts` | `NDArray[np.int32]` | obs | reads | True | `required` |
+| `dropped` | `Mapping[str, int]` | obs | count | True | `dict()` |
 
 ## truth.SimulationManifest
 
 Source: [haplotype_reconstruction/simulation/truth.py](../../haplotype_reconstruction/simulation/truth.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `state` | `str` | state | () | 1 | str | True | `required` |
-| `requested_seed` | `int &#124; None` | obs | () | 1 | int &#124; None | True | `required` |
-| `seed` | `int` | obs | () | 1 | int | True | `required` |
-| `contigs` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `identity` | `dict` | diagnostic | () | 1 | mapping | True | `required` |
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `()` |
-| `observed` | `PedigreeTable &#124; None` | obs | () | 1 | PedigreeTable &#124; None | True | `None` |
-| `generated` | `PedigreeTable &#124; None` | obs | () | 1 | PedigreeTable &#124; None | True | `None` |
-| `stocks` | `tuple` | obs | () | 1 | tuple | True | `()` |
-| `populations` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `()` |
-| `allele_misread` | `float` | obs | () | 1 | float64 | True | `0.0` |
-| `injected_outlier_rate` | `float` | obs | () | 1 | float64 | True | `0.0` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `SCHEMA` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `state` | `str` | state | 1 | True | `required` |
+| `requested_seed` | `int &#124; None` | obs | 1 | True | `required` |
+| `seed` | `int` | obs | 1 | True | `required` |
+| `contigs` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `identity` | `dict` | diagnostic | 1 | True | `required` |
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `()` |
+| `observed` | `PedigreeTable &#124; None` | obs | 1 | True | `None` |
+| `generated` | `PedigreeTable &#124; None` | obs | 1 | True | `None` |
+| `stocks` | `tuple` | obs | 1 | True | `()` |
+| `populations` | `tuple[str, ...]` | obs | 1 | True | `()` |
+| `allele_misread` | `float` | obs | 1 | True | `0.0` |
+| `injected_outlier_rate` | `float` | obs | 1 | True | `0.0` |
+| `schema` | `int` | diagnostic | 1 | True | `SCHEMA` |
 
 ## truth.TruthPainting
 
 Source: [haplotype_reconstruction/simulation/truth.py](../../haplotype_reconstruction/simulation/truth.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `offsets` | `np.ndarray` | obs | ('N+1',) | index | int64 | True | `required` |
-| `start` | `np.ndarray` | obs | ('chunks',) | index | int64 | True | `required` |
-| `end` | `np.ndarray` | obs | ('chunks',) | index | int64 | True | `required` |
-| `hap1` | `np.ndarray` | obs | ('chunks',) | index | int32 | True | `required` |
-| `hap2` | `np.ndarray` | obs | ('chunks',) | index | int32 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `offsets` | `np.ndarray` | obs | index | True | `required` |
+| `start` | `np.ndarray` | obs | index | True | `required` |
+| `end` | `np.ndarray` | obs | index | True | `required` |
+| `hap1` | `np.ndarray` | obs | index | True | `required` |
+| `hap2` | `np.ndarray` | obs | index | True | `required` |
 
 ## truth.TruthCrossovers
 
 Source: [haplotype_reconstruction/simulation/truth.py](../../haplotype_reconstruction/simulation/truth.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `child_index` | `np.ndarray` | obs | ('gametes',) | index | int64 | True | `required` |
-| `child` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `parent` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `parent_slot` | `np.ndarray` | obs | ('gametes',) | index | int8 | True | `required` |
-| `cohort_index` | `np.ndarray` | obs | ('gametes',) | index | int64 | True | `required` |
-| `offsets` | `np.ndarray` | obs | ('gametes+1',) | index | int64 | True | `required` |
-| `positions` | `np.ndarray` | obs | ('crossovers',) | bp | float64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `child_index` | `np.ndarray` | obs | index | True | `required` |
+| `child` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `parent` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `parent_slot` | `np.ndarray` | obs | index | True | `required` |
+| `cohort_index` | `np.ndarray` | obs | index | True | `required` |
+| `offsets` | `np.ndarray` | obs | index | True | `required` |
+| `positions` | `np.ndarray` | obs | bp | True | `required` |
 
 ## truth.FounderMosaics
 
 Source: [haplotype_reconstruction/simulation/truth.py](../../haplotype_reconstruction/simulation/truth.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `offsets` | `np.ndarray` | obs | ('F2+1',) | index | int64 | True | `required` |
-| `start` | `np.ndarray` | obs | ('segments',) | index | int64 | True | `required` |
-| `source` | `np.ndarray` | obs | ('segments',) | index | int32 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `offsets` | `np.ndarray` | obs | index | True | `required` |
+| `start` | `np.ndarray` | obs | index | True | `required` |
+| `source` | `np.ndarray` | obs | index | True | `required` |
 
 ## truth.TruthFlips
 
 Source: [haplotype_reconstruction/simulation/truth.py](../../haplotype_reconstruction/simulation/truth.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `offsets` | `np.ndarray` | obs | ('2N+1',) | index | int64 | True | `required` |
-| `markers` | `np.ndarray` | obs | ('flips',) | index | int64 | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `offsets` | `np.ndarray` | obs | index | True | `required` |
+| `markers` | `np.ndarray` | obs | index | True | `required` |
 
 ## truth.ContigTruth
 
 Source: [haplotype_reconstruction/simulation/truth.py](../../haplotype_reconstruction/simulation/truth.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `sample_ids` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `positions` | `np.ndarray` | obs | ('L',) | bp | int64 | True | `required` |
-| `alleles` | `np.ndarray` | obs | ('N', 'L', '2') | 1 | int8 | True | `required` |
-| `painting` | `TruthPainting` | obs | () | 1 | TruthPainting | True | `required` |
-| `crossovers` | `TruthCrossovers` | obs | () | 1 | TruthCrossovers | True | `required` |
-| `source_haplotypes` | `np.ndarray` | obs | ('S', 'L') | 1 | int8 | True | `required` |
-| `source_id` | `np.ndarray` | obs | ('S',) | index | int32 | True | `required` |
-| `source_population` | `np.ndarray` | obs | ('S',) | index | int32 | True | `required` |
-| `total_sources` | `int` | obs | () | 1 | int | True | `required` |
-| `reference_derived` | `np.ndarray` | obs | ('L',) | 1 | bool | True | `required` |
-| `founder_mosaics` | `FounderMosaics` | obs | () | 1 | FounderMosaics | True | `required` |
-| `source_painting` | `TruthPainting` | obs | () | 1 | TruthPainting | True | `required` |
-| `flips` | `TruthFlips` | obs | () | 1 | TruthFlips | True | `required` |
-| `dropped_positions` | `np.ndarray` | obs | ('D',) | bp | int64 | True | `required` |
-| `missed` | `np.ndarray &#124; None` | obs | ('N', 'L') | 1 | bool &#124; None | True | `None` |
-| `systematic_site` | `np.ndarray &#124; None` | obs | ('L',) | 1 | bool &#124; None | True | `None` |
-| `spurious` | `np.ndarray &#124; None` | obs | ('L',) | 1 | bool &#124; None | True | `None` |
-| `structure` | `StructureTruth &#124; None` | obs | () | 1 | StructureTruth &#124; None | True | `None` |
-| `injected_alleles` | `np.ndarray &#124; None` | obs | ('N', 'L', '2') | 1 | int8 &#124; None | True | `None` |
-| `injected_mask` | `np.ndarray &#124; None` | obs | ('N', 'L') | 1 | bool &#124; None | True | `None` |
-| `contamination_share` | `np.ndarray &#124; None` | obs | ('N',) | 1 | float64 &#124; None | True | `None` |
-| `contamination_donor` | `tuple &#124; None` | obs | ('N',) | 1 | tuple &#124; None | True | `None` |
-| `duplicate_rate` | `np.ndarray &#124; None` | obs | ('N',) | 1 | float64 &#124; None | True | `None` |
-| `library_error_factor` | `np.ndarray &#124; None` | obs | ('N',) | 1 | float64 &#124; None | True | `None` |
-| `schema` | `int` | diagnostic | () | 1 | int | True | `SCHEMA` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `positions` | `np.ndarray` | obs | bp | True | `required` |
+| `alleles` | `np.ndarray` | obs | 1 | True | `required` |
+| `painting` | `TruthPainting` | obs | 1 | True | `required` |
+| `crossovers` | `TruthCrossovers` | obs | 1 | True | `required` |
+| `source_haplotypes` | `np.ndarray` | obs | 1 | True | `required` |
+| `source_id` | `np.ndarray` | obs | index | True | `required` |
+| `source_population` | `np.ndarray` | obs | index | True | `required` |
+| `total_sources` | `int` | obs | 1 | True | `required` |
+| `reference_derived` | `np.ndarray` | obs | 1 | True | `required` |
+| `founder_mosaics` | `FounderMosaics` | obs | 1 | True | `required` |
+| `source_painting` | `TruthPainting` | obs | 1 | True | `required` |
+| `flips` | `TruthFlips` | obs | 1 | True | `required` |
+| `dropped_positions` | `np.ndarray` | obs | bp | True | `required` |
+| `missed` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `systematic_site` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `spurious` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `structure` | `StructureTruth &#124; None` | obs | 1 | True | `None` |
+| `injected_alleles` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `injected_mask` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `contamination_share` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `contamination_donor` | `tuple &#124; None` | obs | 1 | True | `None` |
+| `duplicate_rate` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `library_error_factor` | `np.ndarray &#124; None` | obs | 1 | True | `None` |
+| `schema` | `int` | diagnostic | 1 | True | `SCHEMA` |
 
 ## pedigree.PedigreeTable
 
 Source: [haplotype_reconstruction/simulation/pedigree.py](../../haplotype_reconstruction/simulation/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `samples` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `cohorts` | `tuple[int, ...]` | obs | () | 1 | tuple[int, ...] | True | `required` |
-| `parent1` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
-| `parent2` | `tuple[str, ...]` | obs | () | 1 | tuple[str, ...] | True | `required` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `samples` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `cohorts` | `tuple[int, ...]` | obs | 1 | True | `required` |
+| `parent1` | `tuple[str, ...]` | obs | 1 | True | `required` |
+| `parent2` | `tuple[str, ...]` | obs | 1 | True | `required` |
 
 ## pedigree.SimulatedContig
 
 Source: [haplotype_reconstruction/simulation/pedigree.py](../../haplotype_reconstruction/simulation/pedigree.py).
 
-| Field | Type | Role | Axes | Units | Dtype | Stored | Default/schema |
-|---|---|---|---|---|---|---|---|
-| `haplotypes` | `list` | obs | () | 1 | list | True | `required` |
-| `ancestry` | `list` | obs | () | 1 | list | True | `required` |
-| `gametes` | `list` | obs | () | 1 | list | True | `required` |
-| `switches` | `dict` | obs | () | 1 | dict | True | `dict()` |
+| Field | Type | Role | Units | Stored | Default/schema |
+|---|---|---|---|---|---|
+| `haplotypes` | `list` | obs | 1 | True | `required` |
+| `gametes` | `list` | obs | 1 | True | `required` |
+| `switches` | `dict` | obs | 1 | True | `dict()` |

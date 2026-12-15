@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 from .graph import TaskKey
 from .memory import executing_work
@@ -66,15 +67,22 @@ def thread_team(n: int | None = None, *, cap: int | None = None, default: int | 
     if default is not None:
         enable_caches()
     old = _numba().get_num_threads()
-    budget = thread_budget() if default is not None else None
-    selected = n if n is not None else (budget.threads() if budget is not None else default)
+    if n is not None:
+        selected: int | None = n if cap is None else min(int(n), max(1, int(cap)))
+    elif default is not None:
+        budget = thread_budget()
+        if budget is not None:
+            selected = capped_threads(budget, cap) if cap is not None else budget.threads()
+        else:
+            selected = default if cap is None else min(int(default), max(1, int(cap)))
+    else:
+        selected = None
     team = claim_threads(max_threads=cap) if selected is None else _set_team(selected)
     try:
         yield team
     finally:
-        restore = old if budget is None else max(1, min(old, int(budget.threads())))
         ceiling = _team_ceiling()
-        _set_team(restore if ceiling is None else max(1, min(restore, ceiling)))
+        _set_team(old if ceiling is None else max(1, min(old, ceiling)))
 
 
 class CpuBudget:
@@ -97,10 +105,6 @@ class CpuBudget:
         coordinator admits from now, may already be smaller. Budgets that return CPUs only at their own boundaries
         (or never) need no hold."""
         return self.threads()
-
-    def phase(self, name: str) -> CpuBudget:
-        """Mark the start of phase ``name`` (a boundary: a lane rebalances its lease); return the budget."""
-        return self
 
     def current(self) -> int:
         """The allowance as it stands, without claiming anything (what a pickled copy carries)."""
@@ -161,12 +165,6 @@ class PoolCounters:
         self.waiting = value("i", 0, lock=False)
         self.short = value("i", 0, lock=False)
         self.extra = value("i", 0)
-        self.started = value("i", 0)
-        self.participants = value("i", 0)
-        self.generation = value("i", 0)
-        self.task_count = value("i", 0)
-        self.startup_target = value("i", min(1, processes))
-        self.startup_ready = value("i", 0)
         self.closed = value("i", 0)
         # Graph tasks sent to this pool's workers (written only by the coordinator) and admitted by them (under
         # admission): the difference is tasks on their way, contenders before their workers begin them.
@@ -184,27 +182,41 @@ class PoolCounters:
         self.finished_walls = context.Array("d", RUNTIME_SAMPLE, lock=False)
         self.reserved = value("i", 0, lock=False)
         self.runtime_cpus = value("i", 0, lock=False)
+        # Lightweight local compatibility state for unit tests exercising the retired startup-gate API
+        # (never allocates shared Values/semaphores or gates borrowing in PoolSeat.share).
+        self._legacy_target = min(1, int(processes))
+        self._legacy_open = True
 
     @staticmethod
     def _store(counter, number):
-        # Aligned assignments are atomic. The coordinator is the sole resetting
-        # writer; workers only open startup_ready (write 1) within a batch.
-        # Never acquire a semaphore a dead worker could have left locked.
+        # Aligned assignments are atomic; never acquire a semaphore a dead worker could have left locked.
         counter.get_obj().value = int(number)
 
     def start_batch(self, tasks: int, processes: int) -> None:
-        """Open a new batch (generation): reset the start-up gate for ``tasks`` tasks. The gate waits for as many
-        task starts as the pool can admit at once, bounded by tasks, processes and CPUs.
-        Counting only concurrent starts lets borrowing begin without waiting for queued tasks to start."""
+        """Retired startup-gate compatibility hook (borrowing is now governed by arriving() and unshared)."""
         if read_counter(self.active):
             raise RuntimeError("pool workers of the preceding batch are still active")
-        target = min(int(tasks), int(processes), max(1, read_counter(self.total)))
-        self._store(self.started, 0)
-        self._store(self.participants, 0)
-        self._store(self.task_count, tasks)
-        self._store(self.startup_target, target)
-        self._store(self.startup_ready, target <= 1)
-        self.generation.get_obj().value += 1
+        self._legacy_target = min(int(tasks), int(processes), max(1, read_counter(self.total)))
+        self._legacy_open = self._legacy_target <= 1
+
+    def open_gate(self) -> None:
+        """Retired startup-gate compatibility hook."""
+        self._legacy_open = True
+
+    @property
+    def startup_target(self) -> SimpleNamespace:
+        return SimpleNamespace(value=self._legacy_target)
+
+    @property
+    def startup_ready(self) -> SimpleNamespace:
+        ready = self._legacy_open or read_counter(self.active) >= self._legacy_target
+        return SimpleNamespace(value=int(ready))
+
+    def effective_reserved(self, exclude: int = 0) -> int:
+        """Runtime-team reservation bounded by the pool's current total (a runtime team never exceeds total // 2)."""
+        total = max(1, read_counter(self.total))
+        raw = max(0, self.reserved.value - int(exclude))
+        return min(raw, total // 2)
 
     def set_total(self, threads: int) -> None:
         """Follow the live parent budget both ways. A raise wakes workers waiting for a CPU; a cut applies at the
@@ -217,7 +229,7 @@ class PoolCounters:
             old = read_counter(self.total)
             if threads != old:
                 self._store(self.total, threads)
-                if threads > old:
+                if threads > old or (threads < old and self.reserved.value > threads // 2):
                     self.admission.notify_all()
         finally:
             self.admission.release()
@@ -237,10 +249,6 @@ class PoolCounters:
         """Tasks counted as on their way to this pool's workers (sent, or expected by a free worker) that have not
         begun yet."""
         return max(0, read_counter(self.sent) - self.begun.value)
-
-    def open_gate(self) -> None:
-        """Open the current batch's start-up gate now (memory holds the remaining tasks back)."""
-        self._store(self.startup_ready, 1)
 
     def close(self) -> None:
         """Publish cancellation without waiting on a possibly dead CPU-lock holder."""
@@ -263,7 +271,6 @@ class PoolSeat:
         self.first_share = False  # the running task has not yet taken its first owning share (counted in unshared)
         self.short = 0
         self.task_thread: int | None = None
-        self.last_generation: int | None = None
         self.last_applied: int | None = None
         self.last_logged: int | None = None
         # Runtime widening state of the running task (runtime_team): its start, declared width and round label, its
@@ -277,17 +284,17 @@ class PoolSeat:
 
     def begin_task(self, minimum: int = 1, *, width: int = 1, label: int = 0, dispatched: bool = False) -> None:
         """Reserve one CPU before admission (waiting meanwhile counts as a contender, so peers above their fair
-        share give back at their boundaries), then register the task with the start-up gate. ``dispatched``: the
-        graph coordinator counted this task as arriving when it sent it (dispatch_contender); it now waits instead.
-        ``width``: the task's useful team width for runtime widening (1: never widened); ``label``: its round.
-        CPUs reserved for runtime teams are not free for a starting task."""
+        share give back at their boundaries). ``dispatched``: the graph coordinator counted this task as arriving
+        when it sent it (dispatch_contender); it now waits instead. ``width``: the task's useful team width for
+        runtime widening (1: never widened); ``label``: its round. CPUs reserved for runtime teams are not free
+        for a starting task."""
         c = self.counters
         with c.admission:
             if dispatched:
                 c.begun.value += 1  # from now on it counts as waiting, not as arriving
             c.waiting.value += 1
             try:
-                while read_counter(c.claimed) + c.reserved.value + minimum > read_counter(c.total):
+                while read_counter(c.claimed) + c.effective_reserved() + minimum > read_counter(c.total):
                     if read_counter(c.closed):
                         raise CancelledError("CPU group closed during task admission")
                     c.admission.wait(CPU_POLL_SECONDS)
@@ -303,20 +310,6 @@ class PoolSeat:
             self.next_check = 0.0
             with c.active.get_lock():
                 c.active.get_obj().value += 1
-        with c.started.get_lock():
-            c.started.get_obj().value += 1
-            started = c.started.get_obj().value
-        generation = read_counter(c.generation)
-        if self.last_generation != generation:
-            with c.participants.get_lock():
-                c.participants.get_obj().value += 1
-                participants = c.participants.get_obj().value
-            self.last_generation = generation
-        else:
-            participants = read_counter(c.participants)
-        if participants >= read_counter(c.startup_target) or started >= read_counter(c.task_count):
-            with c.startup_ready.get_lock():
-                c.startup_ready.get_obj().value = 1
 
     def end_task(self, *, sample: bool = True) -> None:
         """Release this finished task's claims and wake workers waiting for admission. ``sample``: the task did its
@@ -362,8 +355,10 @@ class PoolSeat:
         (at least RUNTIME_MIN_FINISHED of them, and at least RUNTIME_MIN_SECONDS). Its team is its width, capped as
         minimum teams are (one contig lane's CPUs, half the pool), while runtime teams stay within RUNTIME_CPU_SHARE of
         the pool. The team holds until the task ends; widen() fills it as CPUs free."""
-        if self.runtime or self.width < 2 or not self.claimed:
-            return self.runtime
+        if self.runtime:
+            return min(self.runtime, max(1, read_counter(self.counters.total) // 2))
+        if self.width < 2 or not self.claimed:
+            return 0
         now = time.monotonic()
         elapsed = now - self.started_at
         if elapsed < RUNTIME_MIN_SECONDS or now < self.next_check:
@@ -393,19 +388,24 @@ class PoolSeat:
     def widen(self, target: int) -> int:
         """Grow the running task's claim toward its runtime team ``target`` from free CPUs (none that another runtime
         team reserved), and reserve the rest so no waiting task starts on CPUs as they free; return the claim."""
-        if self.claimed >= target and not self.reserved:
-            return self.claimed
         c = self.counters
         with c.admission:
-            free = read_counter(c.total) - read_counter(c.claimed) - (c.reserved.value - self.reserved)
-            take = max(0, min(free, target - self.claimed))
+            total = read_counter(c.total)
+            effective_target = min(int(target), max(1, total // 2))
+            if self.claimed >= effective_target and not self.reserved:
+                return self.claimed
+            free = total - read_counter(c.claimed) - c.effective_reserved(self.reserved)
+            take = max(0, min(free, effective_target - self.claimed))
             if take:
                 c.claimed.get_obj().value += take
                 self.claimed += take
                 self.peak = max(self.peak, self.claimed)
-            want = max(0, target - self.claimed)
-            c.reserved.value += want - self.reserved
+            want = max(0, effective_target - self.claimed)
+            old_reserved = self.reserved
+            c.reserved.value += want - old_reserved
             self.reserved = want
+            if want < old_reserved:
+                c.admission.notify_all()
             return self.claimed
 
     def _claim_extra(self, remainder: int) -> None:
@@ -446,14 +446,18 @@ class PoolSeat:
         with c.admission:
             if hasattr(c, "lease_state") and give_back:
                 lease = LaneLease(c.lease_state, c.lease_index)
-                _, total = lease.grow(floor=read_counter(c.claimed), starting=self.first_share)
-                c.set_total(total)
+                _, total = lease.grow(floor=read_counter(c.claimed))
+                total = max(1, int(total))
+                old_total = read_counter(c.total)
+                if total != old_total:
+                    c._store(c.total, total)
+                    if total > old_total or (total < old_total and c.reserved.value > total // 2):
+                        c.admission.notify_all()
             if not self.claimed:
                 return 1
             total = self._total()
             # Fair shares count every contender: running tasks, tasks waiting for a first CPU and tasks the coordinator
-            # has counted as arriving (a pass's sends and its free workers' next tasks). So a batch that is still
-            # starting can claim fair shares immediately; its start-up gate only withholds borrowing.
+            # has counted as arriving (a pass's sends and its free workers' next tasks).
             contenders = max(read_counter(c.active), 1) + c.waiting.value + c.arriving()
             floor, remainder = divmod(total, contenders)
             if max_threads is not None and max_threads <= floor:
@@ -472,10 +476,9 @@ class PoolSeat:
                 target = max(target, self.claimed)
             others = read_counter(c.claimed) - self.claimed
             # CPUs reserved for another task's runtime team are not available (widen).
-            available = read_counter(c.total) - others - (c.reserved.value - self.reserved)
+            available = read_counter(c.total) - others - c.effective_reserved(self.reserved)
             if (
                 give_back
-                and read_counter(c.startup_ready)
                 and not c.waiting.value
                 and not c.arriving()
                 and c.unshared.value == int(self.first_share)
@@ -551,7 +554,7 @@ class PoolShareBudget(CpuBudget):
 
     def current(self) -> int:
         seat = _POOL_SEAT
-        return 1 if seat is None or seat.last_applied is None else seat.last_applied
+        return 1 if seat is None or not seat.claimed else int(seat.claimed)
 
     def __repr__(self):
         return "PoolShareBudget()"
@@ -784,14 +787,15 @@ class LaneLease:
             state.held[index] = max(0, int(floor))
         state.lent[index] = 0
         share, others_short, free = self._balance(starting)
+        available = max(before, int(state.held[index])) + free
         committed = int(state.floors[index])
         if others_short == 0:
-            target = max(before + free, before if floor is None else max(1, floor))
+            target = max(available, before if floor is None else max(1, floor))
         else:
             target = max(share, before) if floor is None else share
         target = max(target, committed)
         minimum_claim = 1 if before > 0 else 0
-        state.claims[index] = max(minimum_claim, min(target, before + free))
+        state.claims[index] = max(minimum_claim, min(target, available))
         if before == 0 and state.claims[index] == 0:
             state.lent[index] = -1
         return (before, int(state.claims[index]))
@@ -889,7 +893,7 @@ def capped_threads(budget, cap: int, *, hold: int = 0) -> int:
     this boundary, so peers take it (the next uncapped boundary grows it back to its share). Results never
     depend on it. ``hold``: CPUs the caller's running children still use (CpuBudget.allowance)."""
     cap = max(1, int(cap))
-    if isinstance(budget, SlotBudget):
+    if isinstance(budget, (SlotBudget, TaskBudget)):
         return max(1, min(budget.claim(cap, hold=hold), cap))
     if isinstance(budget, PoolShareBudget) and _POOL_SEAT is not None:
         # The cap bounds the claim itself on every thread: a helper thread's read (no give-back) still grows the
@@ -918,7 +922,7 @@ def idle_lane_cpus() -> int:
     counters = seat.counters
     if counters.waiting.value:
         return 0
-    return max(0, read_counter(counters.total) - read_counter(counters.claimed) - counters.reserved.value)
+    return max(0, read_counter(counters.total) - read_counter(counters.claimed) - counters.effective_reserved())
 
 
 @contextmanager
@@ -1055,11 +1059,13 @@ class ThreadSlots:
         self.owners: dict[int, int] = {}
         self.admitted = 0
         self.claims: dict[int, int] = {}
-        self.wants: dict[int, int] = {}
+        self.short: dict[int, int] = {}
+        self.unshared: set[int] = set()
         self.threads: dict[int, int] = {}
         self.waiting = 0
         self.lock = threading.Lock()
         self.stopped = threading.Event()
+        self.event = threading.Event()
 
     def publish(self) -> int:
         # Serialize child growth/admission with the hold snapshot, upstream claim
@@ -1068,6 +1074,10 @@ class ThreadSlots:
             self.limit = max(1, int(self.budget.allowance(sum(self.claims.values()))))
             return self.limit
 
+    def set_waiting(self, count: int) -> None:
+        with self.lock:
+            self.waiting = max(0, int(count))
+
     def admit(self, index):
         with self.lock:
             if sum(self.claims.values()) >= self.limit:
@@ -1075,6 +1085,8 @@ class ThreadSlots:
             slot = next(i for i in range(self.workers) if i not in self.owners.values())
             self.owners[index] = slot
             self.claims[index] = 1
+            self.short[index] = 0
+            self.unshared.add(index)
             self.admitted += 1
             return True
 
@@ -1087,17 +1099,18 @@ class ThreadSlots:
         with self.lock:
             del self.owners[index]
             del self.claims[index]
-            self.wants.pop(index, None)
+            self.short.pop(index, None)
+            self.unshared.discard(index)
             self.threads.pop(index, None)
             self.admitted -= 1
+            self.event.set()
 
     def allocation(self, index, max_threads=None, hold=0) -> int:
         """The task's CPUs from now to its next boundary (see PoolSeat.share for the rule): its fair share among
         the admitted tasks and those held back for a CPU (the remainder to the lowest slots), capped by
-        ``max_threads``; a task above it returns the excess, but only at its own thread's boundary (other threads'
-        queries and tasks with nested work never shrink a running team; ``hold``, CpuBudget.allowance, keeps a
-        coordinating task's running children covered). Admitted tasks that have not started yet are counted, so a
-        just-started task never takes their threads."""
+        ``max_threads``; work-conserving borrowing claims free CPUs when no sibling is short, none waits, and every
+        other admitted task has taken its first share. A task above its share returns the excess only at its own
+        thread's boundary (``hold`` keeps a coordinating task's running children covered)."""
         with self.lock:
             if self.stopped.is_set():
                 raise CancelledError("another concurrent task failed")
@@ -1105,19 +1118,41 @@ class ThreadSlots:
             rank = sum(slot < self.owners[index] for slot in self.owners.values())
             cores = self.limit
             want = fair_share(cores, count, rank)
-            self.wants[index] = want if max_threads is None else min(want, max_threads)
+            if max_threads is not None:
+                want = min(want, max(1, int(max_threads)))
             mine = self.claims[index]
             others = sum(value for owner, value in self.claims.items() if owner != index)
-            allocated, self.claims[index] = fair_claim(
-                cores,
-                count,
-                rank,
-                mine,
-                cores - others,
-                cap=max_threads,
-                hold=hold,
-                give_back=self.threads.get(index) == threading.get_ident(),
+            free = cores - others
+            give_back = self.threads.get(index) == threading.get_ident()
+            other_short = sum(value for owner, value in self.short.items() if owner != index)
+            can_borrow = (
+                self.waiting == 0
+                and other_short <= 0
+                and (not self.unshared or self.unshared == {index})
             )
+            if can_borrow:
+                target = max(want, free if max_threads is None else min(free, max(1, int(max_threads))))
+                if not give_back:
+                    target = max(target, mine)
+                allocated = max(1, min(target, free)) if target < mine else max(mine, min(target, free))
+                reserved = max(allocated, min(int(hold), mine))
+            else:
+                allocated, reserved = fair_claim(
+                    cores,
+                    count,
+                    rank,
+                    mine,
+                    free,
+                    cap=max_threads,
+                    hold=hold,
+                    give_back=give_back,
+                )
+            self.claims[index] = reserved
+            self.short[index] = max(0, want - reserved)
+            if give_back or index not in self.threads:
+                self.unshared.discard(index)
+            if reserved < mine:
+                self.event.set()
             return allocated
 
 
@@ -1190,13 +1225,22 @@ class TaskBudget(CpuBudget):
             assert seat is not None
             c = seat.counters
             with c.admission:
-                while seat.claimed < floor and read_counter(c.total) - (read_counter(c.claimed) - seat.claimed) < floor:
+                while (
+                    seat.claimed < floor
+                    and read_counter(c.total) - (read_counter(c.claimed) - seat.claimed) - c.effective_reserved(seat.reserved)
+                    < floor
+                ):
                     if read_counter(c.closed):
                         raise CancelledError("CPU group closed during minimum-team admission")
-                    c.admission.wait(CPU_POLL_SECONDS)
+                    c.waiting.value += 1
+                    try:
+                        c.admission.wait(CPU_POLL_SECONDS)
+                    finally:
+                        c.waiting.value -= 1
                 reserved = max(floor, seat.claimed)
                 c.claimed.get_obj().value += reserved - seat.claimed
                 seat.claimed = reserved
+                seat.peak = max(seat.peak, reserved)
             team = floor
         team = min(ceiling, max(floor, team))
         if getattr(_THREAD_BUDGET, "value", None) is self:

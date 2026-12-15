@@ -132,7 +132,43 @@ def _refinement_inputs(component, incoming):
     return tuple(sorted(panels)), tuple(retained)
 
 
-def _polish(engine, result, budget):
+def _warm_start_alternative(engine, P0, Q0, Pi, budget):
+    """Transfer disjoint polished edits from P0 -> Q0 onto alternative Pi when unambiguous and non-degrading.
+
+    Avoids re-discovering 8+ sweeps of distant chromosome-wide polish edits on 2^m Cartesian alternatives
+    (A20-05): every untouched window hits WindowStore and PolishShare immediately on sweep 0 while windows
+    overlapping Pi's differing loci still run full exact polish verification.
+    """
+    if np.array_equal(Q0, P0) or P0.shape != Pi.shape or Q0.shape != P0.shape:
+        return Pi
+    diff_i = np.any(Pi != P0, axis=0)
+    changed_0 = np.any(Q0 != P0, axis=0)
+    if not np.any(changed_0) or np.any(diff_i & changed_0):
+        return Pi
+    unchanged = ~diff_i
+    if not np.any(unchanged):
+        return Pi
+    k = len(P0)
+    p0_keys = [P0[r, unchanged].tobytes() for r in range(k)]
+    pi_keys = [Pi[r, unchanged].tobytes() for r in range(k)]
+    if len(set(p0_keys)) != k or set(p0_keys) != set(pi_keys):
+        return Pi
+    p0_index = {key: r for r, key in enumerate(p0_keys)}
+    Qi = Pi.copy()
+    for r_i, key in enumerate(pi_keys):
+        Qi[r_i, changed_0] = Q0[p0_index[key], changed_0]
+    Qi, _ = tie_rules.canonical_rows(Qi)
+    Qi = np.ascontiguousarray(Qi, np.int64)
+    if np.array_equal(Qi, Pi):
+        return Pi
+    f_before = panel_objective(engine.per_sample(Pi, budget))
+    f_warm = panel_objective(engine.per_sample(Qi, budget))
+    if f_warm >= f_before:
+        return Qi
+    return Pi
+
+
+def _polish(engine, result, budget, *, concurrent: bool = True):
     """The polish refit (RefinementParameters.polish) of the count pass's decided
     panel and of its same-K equal-F alternatives (converge(polish=True): beam escapes and bridges at
     every ordinary fixed point). The best polished fit (tie classes of F, content order) and its
@@ -153,51 +189,66 @@ def _polish(engine, result, budget):
     if len(panels) < 2:
         fits = [engine.converge(panels[0], labels[0], budget, polish=True)]
     else:
-        # The fits are independent and their ordinals are bound in panel order before any runs. The decided
-        # panel's polish runs first on the whole budget; the alternatives then run concurrently (each search
-        # reserves its own), so an alternative that meets the primary's problems (an alias image of it) takes
-        # their answers from the component's stores instead of recomputing them.
+        # Polish the decided panel first on the whole budget, then transfer disjoint non-degrading
+        # edits onto alternatives identically for both concurrent=False and concurrent=True before
+        # binding the remaining fit ordinals to the exact panels passed into engine.converge.
         fits = [None] * len(panels)
-        ordinals = engine.bind_fits(
-            len(panels), [(label, panel, "polish") for label, panel in zip(labels, panels, strict=False)]
+        ord0 = engine.bind_fits(1, [(labels[0], panels[0], "polish")])[0]
+        fits[0] = engine.converge(panels[0], labels[0], budget, polish=True, ordinal=ord0)
+        warm_panels = list(panels)
+        warm_panels[0] = fits[0].rows
+        if not np.array_equal(fits[0].rows, panels[0]):
+            for i in range(1, len(panels)):
+                warm_panels[i] = _warm_start_alternative(engine, panels[0], fits[0].rows, panels[i], budget)
+        rest_ordinals = engine.bind_fits(
+            len(panels) - 1,
+            [(labels[i], warm_panels[i], "polish") for i in range(1, len(panels))],
         )
-        fits[0] = engine.converge(panels[0], labels[0], budget, polish=True, ordinal=ordinals[0])
-        rest = list(range(1, len(panels)))
-        if len(rest) >= 2:
-            # Prime the opposite side of multi-locus parent-join alternatives on the full budget
-            # before fanning out the remaining alternatives concurrently, so PolishShare holds both
-            # states of every differing locus and eliminates concurrent beam re-solves.
-            base_cols = [frozenset(int(v) for v in panels[0][:, b]) for b in range(panels[0].shape[1])]
-            farthest = max(
-                rest,
-                key=lambda i: (
-                    sum(
-                        frozenset(int(v) for v in panels[i][:, b]) != base_cols[b]
-                        for b in range(panels[0].shape[1])
+        ordinals = (ord0, *rest_ordinals)
+        if not concurrent:
+            # Strict ordinal order so WindowWorkState records the deterministic sequential stop prefix.
+            for i in range(1, len(panels)):
+                fits[i] = engine.converge(warm_panels[i], labels[i], budget, polish=True, ordinal=ordinals[i])
+        else:
+            rest = list(range(1, len(panels)))
+            if len(rest) >= 2:
+                # Out-of-order farthest priming and concurrent fanout break sequential ordinal order: mark
+                # speculative so a WindowWorkLimit triggers refine_component's deterministic sequential retry.
+                engine.speculative = True
+                # Prime the opposite side of multi-locus parent-join alternatives on the full budget
+                # before fanning out the remaining alternatives concurrently, so PolishShare holds both
+                # states of every differing locus and eliminates concurrent beam re-solves.
+                base_cols = [frozenset(int(v) for v in warm_panels[0][:, b]) for b in range(warm_panels[0].shape[1])]
+                farthest = max(
+                    rest,
+                    key=lambda i: (
+                        sum(
+                            frozenset(int(v) for v in warm_panels[i][:, b]) != base_cols[b]
+                            for b in range(warm_panels[0].shape[1])
+                        ),
+                        int(np.count_nonzero(warm_panels[i] != warm_panels[0])),
+                        -i,
                     ),
-                    int(np.count_nonzero(panels[i] != panels[0])),
-                    -i,
-                ),
-            )
-            fits[farthest] = engine.converge(
-                panels[farthest], labels[farthest], budget, polish=True, ordinal=ordinals[farthest]
-            )
-            rest = [i for i in rest if i != farthest]
-        if len(rest) == 1:
-            i = rest[0]
-            fits[i] = engine.converge(panels[i], labels[i], budget, polish=True, ordinal=ordinals[i])
-        elif rest:
-            for pos, fit in budget.concurrent(
-                [
-                    lambda child, i=i: engine.converge(
-                        panels[i], labels[i], child, polish=True, ordinal=ordinals[i]
-                    )
-                    for i in rest
-                ],
-                0,
-                label="founder_refinement polish",
-            ):
-                fits[rest[pos]] = fit
+                )
+                fits[farthest] = engine.converge(
+                    warm_panels[farthest], labels[farthest], budget, polish=True, ordinal=ordinals[farthest]
+                )
+                rest = [i for i in rest if i != farthest]
+            if len(rest) == 1:
+                i = rest[0]
+                fits[i] = engine.converge(warm_panels[i], labels[i], budget, polish=True, ordinal=ordinals[i])
+            elif rest:
+                engine.speculative = True
+                for pos, fit in budget.concurrent(
+                    [
+                        lambda child, i=i: engine.converge(
+                            warm_panels[i], labels[i], child, polish=True, ordinal=ordinals[i]
+                        )
+                        for i in rest
+                    ],
+                    label="founder_refinement polish",
+                ):
+                    fits[rest[pos]] = fit
     values = [float(fit.summary.F) for fit in fits]
     contents = [tie_rules.panel_key(fit.rows) for fit in fits]
     classes = ties.fixed_policy(
@@ -248,6 +299,7 @@ def _attempt(engine, geometry, start_rows, cost, settings, budget, seed_key, cou
             seed_key,
             counter=counter,
             alternative_starts=alternative_starts,
+            record_hidden_failures=False,
             **options,
         )
     except WindowWorkLimit:
@@ -258,9 +310,9 @@ def _attempt(engine, geometry, start_rows, cost, settings, budget, seed_key, cou
         )
     polish: dict[str, Any] = dict(status="off")
     stop = None
-    if engine.beam is not None:
+    if engine.polish_enabled:
         try:
-            result, record = _polish(engine, result, budget)
+            result, record = _polish(engine, result, budget, concurrent=bool(options.get("concurrent", True)))
             polish = dict(status="done", **record)
         except WindowWorkLimit:
             # The component's window-work account ran out during the polish: the count pass's complete,

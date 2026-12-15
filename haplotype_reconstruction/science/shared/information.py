@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import math
 
-import numba
 import numpy as np
 from numba import prange
 
@@ -31,12 +30,7 @@ _INFO_ZERO_SNAP = 1e-12
 __all__ = ["site_information"]
 
 
-@kernel(
-    overloads=((numba.float64, numba.float64, numba.float64),),
-    cache=True,
-    nogil=True,
-    inline="always",
-)
+@kernel(overloads="f64*3", cache=True, nogil=True, inline="always")
 def _entropy3_sym(p0, p1, p2):
     """Bitwise 0/1-swap-invariant Shannon entropy H(p) = -(p0 ln p0 + p2 ln p2) - p1 ln p1."""
     t0 = p0 * math.log(p0) if p0 > 0.0 else 0.0
@@ -45,21 +39,7 @@ def _entropy3_sym(p0, p1, p2):
     return -(t0 + t2) - t1
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.float64, 3, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=True),
-            numba.types.Array(numba.float64, 2, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=True),
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3]:ro, b[2]:ro, f64[2]:ro, b[1]:ro, b[1]:ro, i64", cache=True, parallel=True, nogil=True)
 def _site_info_chunk(gl, obs, cohort_freq, disc, active, n_act):
     """Per-active-sample empirical genotype mutual information (nats) on one site slice.
 

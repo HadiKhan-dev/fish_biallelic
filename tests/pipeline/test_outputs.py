@@ -100,7 +100,7 @@ def test_evaluation_summary_is_complete_json(run_path):
     summary = json.loads(text)
     for key in ("seed", "samples", "pedigree", "chromosomes", "phase_groups", "founders", "phase_totals", "totals"):
         assert key in summary, key
-    assert summary["seed"] == 404
+    assert summary["seed"] == 604
     assert {row["chromosome"] if "chromosome" in row else row.get("contig") for row in summary["chromosomes"]} == set(
         CONTIGS)
     for name in ("chromosomes.csv", "phase_groups.csv", "founders.csv", "founder_components.csv",

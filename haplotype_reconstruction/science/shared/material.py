@@ -29,11 +29,21 @@ def haldane_coordinates(switch: np.ndarray, clip: float) -> np.ndarray:
     return np.concatenate(([0.0], np.cumsum(distance)))
 
 
+_SNAP_TOLERANCE = 1e-11
+
+
 def unit_count(total: float, unit: float, tail: float) -> int:
     """Number of nominal units of an axis of ``total`` Morgans: one below one unit, else the whole units plus one
     for a final piece of at least ``tail`` (a shorter final piece joins the unit before it)."""
-    whole = int(math.floor(total / unit))
-    return 1 if whole == 0 else whole + int(total - whole * unit >= tail)
+    if total <= 0.0:
+        return 1
+    ratio = total / unit
+    whole = int(math.floor(ratio + _SNAP_TOLERANCE * max(1.0, ratio)))
+    if whole <= 0:
+        return 1
+    remainder = total - whole * unit
+    snap = _SNAP_TOLERANCE * max(1.0, abs(total), abs(tail)) if tail > 0.0 else 0.0
+    return whole + int(remainder + snap >= tail)
 
 
 def partition_coordinates(

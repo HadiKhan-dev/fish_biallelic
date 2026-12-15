@@ -91,6 +91,22 @@ def _max_block_subbins(surrogate_max_bins_per_block: int) -> int:
     return cap + (1 if cap % 2 == 0 else 0)
 
 
+def _panel_partials(panels) -> int:
+    """Count kept (when present) sites with at least one uncalled prepared allele across panels."""
+    total = 0
+    for panel in panels:
+        inf = getattr(panel, "inference", None)
+        if inf is None:
+            continue
+        has_uncalled = np.any(inf < 0, axis=0)
+        kept = getattr(panel, "kept", None)
+        if kept is not None and len(kept) == len(has_uncalled):
+            total += int(np.count_nonzero(has_uncalled & np.asarray(kept, np.bool_)))
+        else:
+            total += int(np.count_nonzero(has_uncalled))
+    return total
+
+
 def component_bytes(
     panels,
     samples,
@@ -115,14 +131,16 @@ def component_bytes(
     leaves = sum(panel.rows * (6 * panel.sites + 64) for panel in panels)
     # One more cost array: an evicted array can stay referenced by an active search while its
     # replacement is built.
-    # The polish beam's resident per-bin table (8 S J (3 + Rmax(Rmax + 1)/2), beam.rank_table)
-    # and its bin resets (8 S J).
+    # The polish beam's compact ragged per-bin table (8 S sum_b b_b (1 + R_b(R_b + 1)/2),
+    # beam.rank_table_ragged), informative flags (S J) and bin resets (8 S J).
     bins = sum(block_bins)
-    rmax = max(panel.rows for panel in panels)
-    beam_table = 8 * samples * bins * (4 + rmax * (rmax + 1) // 2)
-    partials = sum(int(np.count_nonzero(np.any(panel.inference < 0, axis=0))) for panel in panels)
+    beam_table = (
+        sum(8 * samples * (1 + panel.rows * (panel.rows + 1) // 2) * b for panel, b in zip(panels, block_bins, strict=True))
+        + 9 * samples * bins
+    )
+    partials = _panel_partials(panels)
     tables = resident_bytes(samples, sites, partials)
-    if not (resident_bytes(samples, sites, partials) <= RESIDENT_BYTES):
+    if not (tables <= RESIDENT_BYTES):
         width = min(sites, window_sites(samples))
         tables = samples * width * 28 + samples * min(partials, width) * PARTIAL_SITE_BYTES
     return tables + 12 * samples * sites + emissions + leaves + beam_table + COMPONENT_BASE_BYTES
@@ -137,24 +155,24 @@ def component_work(samples: int, sites: int, founders: int) -> int:
 
 def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
     """Memory reservation of one fixed-K search: the message arrays its pass holds
-    (stored backward values, + counts and the forward history of the guard), its proposal cache's
-    boundaries, and the pass transients per junction (f/g starts and ends of up to 3K candidates, the
-    lookahead and backward chain), its streaming window of a large component (window.py; 0 for a
-    resident one), plus 32 MiB. Guard traceback scratch is
-    reserved separately during acceptance; it is not resident during window proposals. A polish fit's chains
-    and lookahead can span a long repair's 64 blocks."""
+    (stored backward values, + counts and the forward history of the guard), temporary proposal
+    flanks when checkpointed (ProposalCache holds 16-byte digests, not dense boundary copies), and
+    the pass transients per junction (f/g starts and ends of up to 3K candidates, the lookahead and
+    backward chain), its streaming window of a large component (window.py; 0 for a resident one),
+    plus 32 MiB. Guard traceback scratch is reserved separately during acceptance; it is not
+    resident during window proposals. A polish fit's chains and lookahead can span a long repair's
+    64 blocks."""
     states = founders * (founders + 1) // 2
     arrays = 4 if guarded else 2
     step = workspace.message_step or checkpoints.stride(founders, workspace.blocks, workspace.samples, guarded)
     ncheck = len(checkpoints.boundaries(workspace.blocks, step))
-    # A pass has one two-segment score/count cache; proposals materialise their
-    # flanks temporarily beside the previous sweep's proposal-cache copies.
+    # Dense step=1 flanks are zero-copy views; checkpointed passes materialise one temporary flank set.
     if step == 1:
-        boundaries = (workspace.blocks + 1) * arrays + cached_boundaries
+        boundaries = (workspace.blocks + 1) * arrays
     else:
         boundaries = (
             ncheck * arrays
-            + 2 * cached_boundaries
+            + cached_boundaries
             + (2 if guarded else 1) * checkpoints.CACHE_SEGMENTS * (min(workspace.blocks, step) + 1)
         )
     if guarded:
@@ -166,23 +184,18 @@ def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
 
 
 def traceback_bytes(samples: int, sites: int, founders: int, threads: int) -> int:
-    """Conservative peak of one guard's full-width tracing beyond its message arrays.
+    """Peak working set of one guard's full-width tracing beyond its message arrays.
 
-    Both old/new int64 event tensors coexist (48 N L bytes). Up to N L removed
-    events add 24 N L. shared_savings expands each event into at most four
-    transitions: five int64 entry arrays, two interval coordinates and an order
-    index add 256 N L, and two masks add 2 N L. Canonicalisation, sorting and
-    one-sample FIFO scratch are covered by another 200 L bytes. Each active thread
-    holds int8[L,Q] traceback routes, int16[L,K] founder-maximum partners and int64 + float64[L]
-    source and cost vectors, while boundary, reconstructed-prefix and per-thread messages/costs add
-    64 N Q. Event costs add 24 N L (old and new traceback cost arrays and the flattened removed-event
-    costs), and the per-event transition index (ev_first, ev_count: 16 N L) and
-    per-transition shared flags (3 N L) another 19 N L. Width may grow to the entire component;
-    using the whole width in admission is deliberate.
+    guard.path_switch_events allocates 2-tier compact event buffers (cap = min(sites, 64) events
+    per sample), so both old/new event tensors, removed events, and shared_savings transition
+    arrays scale with ``cap`` (~MiB) rather than full chromosome ``sites`` (tens of GiB). Each
+    active thread still holds int8[L, Q] traceback routes, int16[L, K] founder-maximum partners,
+    and int64 + float64[L] source/cost vectors, while boundary messages add 64 N Q.
     """
     states = founders * (founders + 1) // 2
     active = min(samples, max(1, threads))
-    return int((373 * samples + 200) * sites + active * sites * (states + 2 * founders + 16) + 64 * samples * states)
+    cap = min(max(1, sites), 64)
+    return int((373 * samples + 200) * cap + active * sites * (states + 2 * founders + 16) + 64 * samples * states)
 
 
 def component_task_bytes(
@@ -199,6 +212,8 @@ def component_task_bytes(
     if blocks < 2 or founders < 2:
         return COMPONENT_BASE_BYTES
     sites = sum(panel.sites for panel in panels)
+    partials = _panel_partials(panels)
+    resident = resident_bytes(samples, sites, partials) <= RESIDENT_BYTES
     roots = [founders]
     for family in incoming:
         roots.extend(len(panel) for panel in family.get("panels", ()) if len(panel))
@@ -209,14 +224,14 @@ def component_task_bytes(
     guarded = context is not None
     step = checkpoints.stride(maximum_k, blocks, samples, guarded)
     checks = len(checkpoints.boundaries(blocks, step))
-    # Every distinct proposal flank is at a block boundary (two orientations).
+    # Every distinct proposal flank is at a block boundary (two orientations); ProposalCache keeps digests only.
     cached_boundaries = 2 * (blocks + 1)
     arrays = 4 if guarded else 2
     stored = (
-        (blocks + 1) * arrays + cached_boundaries
+        (blocks + 1) * arrays
         if step == 1
         else checks * arrays
-        + 2 * cached_boundaries
+        + cached_boundaries
         + (2 if guarded else 1) * checkpoints.CACHE_SEGMENTS * (min(blocks, step) + 1)
     )
     if guarded:
@@ -253,11 +268,16 @@ def component_task_bytes(
         + coarse
     )
     width = min(sites, window_sites(samples))
-    window = samples * width * (28 + PARTIAL_SITE_BYTES)
-    guard = traceback_bytes(samples, sites, maximum_k, 1) if guarded else 0
+    window = 0 if resident else samples * width * (28 + PARTIAL_SITE_BYTES)
+    # Guard traceback runs single-owner per active acceptance pass, not `cores` full-chromosome
+    # tracebacks concurrently (A36-08).
+    guard = traceback_bytes(samples, sites, maximum_k, cores) if guarded else 0
     # Beam long repairs may span up to LONG_WINDOW_MAX blocks; coarse spans can be larger.
-    beam_bins = max(maximum_total_bins, max(sum(bins[a : a + LONG_WINDOW_MAX]) for a in range(blocks)))
-    beam = 8 * samples * q * (6 * POLISH_BEAM_WIDTH + 12 + beam_bins) + 8 * samples * beam_bins * beam_bins
+    if config.polish:
+        beam_bins = max(maximum_total_bins, max(sum(bins[a : a + LONG_WINDOW_MAX]) for a in range(blocks)))
+        beam = 8 * samples * q * (6 * POLISH_BEAM_WIDTH + 12 + beam_bins) + 8 * samples * beam_bins * beam_bins
+    else:
+        beam = 0
     table = sites * q
     # score_panel uses score_direct (0 pair-table bytes) when sites * Q > PAIR_TABLE_BYTES, and
     # chunks pair_dosages into <= SCORE_DOSAGE_BYTES strips otherwise.
@@ -290,7 +310,10 @@ def component_task_bytes(
     )
     # Every search keeps a standing-offer gain table per pass orientation (acceptance.gain_cache).
     gains = 2 * gain_cache_bytes(gain_cache_slots(len(templates)), samples)
-    child = search + window + max(proposal, guard, beam, score) + polish_stores + gains
+    # Polish stores coexist only across concurrent polish fits (at most alternative_branches, single direction),
+    # and guard traceback sits at component level rather than multiplied by `cores` (A36-08).
+    polish_total = min(max(1, cores), max(1, int(config.alternative_branches))) * polish_stores
+    child = search + window + max(proposal, beam, score) + gains
     # The count driver evaluates shadow families in waves whose TOTAL scratch is
     # bounded by COUNT_FANOUT_BYTES. Charging a full FAMILY_BYTES to every CPU
     # made small components reserve tens of GiB for scratch that cannot coexist.
@@ -303,7 +326,6 @@ def component_task_bytes(
     # alternative_branches) hold, between their fits, one round's candidate panels and score vectors each; their fits
     # are CPU-share children inside the per-core child reservation and their decisions take turns (one fan-out).
     # Histories at different counts can keep two more switch-cost arrays of a resident component referenced each.
-    resident = resident_bytes(samples, sites, 0) <= RESIDENT_BYTES
     histories = int(config.alternative_branches) * (
         8 * maximum_k * blocks * (maximum_k + 2)
         + 16 * samples * (maximum_k + 2)
@@ -317,6 +339,8 @@ def component_task_bytes(
     return (
         component_bytes(panels, samples, surrogate_max_bins_per_block=config.surrogate_max_bins_per_block)
         + max(1, cores) * child
+        + guard
+        + polish_total
         + families
         + gate
         # Optional score residence includes Python keys/metadata, not just N

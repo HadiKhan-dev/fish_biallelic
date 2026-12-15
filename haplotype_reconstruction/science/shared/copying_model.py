@@ -38,7 +38,7 @@ from collections.abc import Callable
 from typing import NotRequired, TypedDict, cast
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numpy.typing import NDArray
 
 from ...core.errors import InvariantError
@@ -53,50 +53,6 @@ from .parameters import (
     LANE_WIDTH,
     LOG_RATIO_NEAR,
     RELEASE_SAMPLE_BATCH,
-)
-
-# Exact Numba argument types observed at the immutable public boundaries.
-_BOOL_C1 = types.Array(types.bool, 1, "C", readonly=False)
-_BOOL_C1_RO = types.Array(types.bool, 1, "C", readonly=True)
-_BOOL_C2 = types.Array(types.bool, 2, "C", readonly=False)
-_BOOL_C2_RO = types.Array(types.bool, 2, "C", readonly=True)
-_BOOL_C3 = types.Array(types.bool, 3, "C", readonly=False)
-_F64_C1 = types.Array(types.float64, 1, "C", readonly=False)
-_F64_C1_RO = types.Array(types.float64, 1, "C", readonly=True)
-_F64_C2 = types.Array(types.float64, 2, "C", readonly=False)
-_F64_C2_RO = types.Array(types.float64, 2, "C", readonly=True)
-_F64_C3 = types.Array(types.float64, 3, "C", readonly=False)
-_F64_C3_RO = types.Array(types.float64, 3, "C", readonly=True)
-_F64_C4 = types.Array(types.float64, 4, "C", readonly=False)
-_F64_C4_RO = types.Array(types.float64, 4, "C", readonly=True)
-_F64_C5 = types.Array(types.float64, 5, "C", readonly=False)
-_I64_C1 = types.Array(types.int64, 1, "C", readonly=False)
-_I64_C2 = types.Array(types.int64, 2, "C", readonly=False)
-_I64_C2_RO = types.Array(types.int64, 2, "C", readonly=True)
-
-_BACKWARD_WORK_TYPES = types.Tuple(
-    (
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C2,
-        _F64_C3,
-        _F64_C3,
-        _F64_C2,
-        _F64_C1,
-        _I64_C1,
-        _F64_C1,
-        _BOOL_C1,
-    )
 )
 
 __all__ = [
@@ -177,7 +133,7 @@ FLIPS = 1  # + expected complete-emission flip gains and copy occupancy (GEM fli
 EXACT = 2  # + exact one-bit conditional gains (stationary points, reported allele probabilities)
 
 
-@kernel(overloads=((types.float64, types.float64),), cache=True, nogil=True)
+@kernel(overloads="f64, f64", cache=True, nogil=True)
 def _log_ratio(new, old):
     if new == 0:
         return -np.inf
@@ -189,7 +145,7 @@ def _log_ratio(new, old):
 
 
 
-@kernel(overloads=((types.float64, types.float64, types.float64),), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64*3", cache=True, inline="always", nogil=True)
 def _chain(product, total, ratio):
     """(product, total) after one more sample's ratio, product * exp(total) being the running product of every ratio
     so far. A founder-site's exact gain is the log of the product over its observed samples in ascending
@@ -202,18 +158,7 @@ def _chain(product, total, ratio):
     return product, total
 
 
-@kernel(
-    overloads=(
-        (types.int64, types.int64, _F64_C1),
-        (
-            types.int64,
-            types.int64,
-            _F64_C1_RO,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64, i64, f64[1]:?", cache=True, nogil=True)
 def _emission(a, b, gl):
     # gl is a cell of PreparedBlock.gl: (g0, g1, g2, m0, m1, ww), the genotype likelihoods followed by the cell's
     # likelihood with one unexplained copy beside a known allele 0 or 1 and with two unexplained copies
@@ -227,17 +172,7 @@ def _emission(a, b, gl):
     return gl[a + b]
 
 
-@kernel(
-    overloads=(
-        (_F64_C4, types.int64),
-        (
-            _F64_C4_RO,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[4]:?, i64", cache=True, nogil=True)
 def _emission_lanes(emissions, width):
     """Lane layout et of a block's emissions; padding lanes are never read."""
     n, length = emissions.shape[:2]
@@ -252,19 +187,7 @@ def _emission_lanes(emissions, width):
     return et
 
 
-@kernel(
-    overloads=(
-        (_BOOL_C2, _F64_C4, _F64_C3, types.int64),
-        (
-            _BOOL_C2_RO,
-            _F64_C4,
-            _F64_C3,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="b[2]:?, f64[4], f64[3], i64", cache=True, nogil=True)
 def _ratio_lanes(observed, ratios, self_ratios, width):
     """Lane layouts rt, st, ot of a block's Q log ratios and observed mask."""
     n, length = observed.shape
@@ -283,7 +206,7 @@ def _ratio_lanes(observed, ratios, self_ratios, width):
     return rt, st, ot
 
 
-@kernel(overloads=((types.int64, types.int64, types.int64),), cache=True, inline="always", nogil=True)
+@kernel(overloads="i64*3", cache=True, inline="always", nogil=True)
 def _pair(a, b, s):
     """Upper-triangle pair index of the states (min(a, b), max(a, b))."""
     if a > b:
@@ -291,7 +214,7 @@ def _pair(a, b, s):
     return a * s - a * (a - 1) // 2 + (b - a)
 
 
-@kernel(overloads=((_F64_C1, _F64_C1, types.int64),), cache=True, inline="always", error_model="numpy", nogil=True)
+@kernel(overloads="f64[1], f64[1], i64", cache=True, inline="always", error_model="numpy", nogil=True)
 def _reciprocals(denominator, inverse, lanes):
     """One inverse per lane; subnormal divisors retain direct division.
 
@@ -312,13 +235,8 @@ def _reciprocals(denominator, inverse, lanes):
 
 
 @kernel(
-    overloads=(
-        (_F64_C2, _F64_C1, _F64_C1, types.literal(True), _F64_C2, _F64_C2, types.int64, types.int64, types.float64),
-        (_F64_C2, _F64_C1, _F64_C1, types.bool, _F64_C2, _F64_C2, types.int64, types.int64, types.float64),
-    ),
-    cache=True,
-    error_model="numpy",
-    nogil=True,
+    overloads="f64[2], f64[1], f64[1], lit(True)|b, f64[2], f64[2], i64, i64, f64",
+    cache=True, error_model="numpy", nogil=True,
 )
 def _normalise_pairs(values, denominator, inverse, regular, normalized, marginal, s, lanes, copies):
     """Normalize triangular pairs and sum both endpoints in one sweep.
@@ -375,100 +293,10 @@ def _normalise_pairs(values, denominator, inverse, regular, normalized, marginal
 
 @kernel(
     overloads=(
-        (
-            types.int64,
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1,
-            _F64_C4,
-            _F64_C4,
-            types.literal(0),
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _BOOL_C1,
-        ),
-        (
-            types.int64,
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _BOOL_C1,
-        ),
-        (
-            types.int64,
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.literal(0),
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _BOOL_C1,
-        ),
-        (
-            types.int64,
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _BOOL_C1,
-        ),
-        (
-            types.int64,
-            types.int64,
-            _I64_C2_RO,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.literal(0),
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _BOOL_C1,
-        ),
-        (
-            types.int64,
-            types.int64,
-            _I64_C2_RO,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            _F64_C2,
-            _F64_C1,
-            _F64_C1,
-            _BOOL_C1,
-        ),
+        "i64, i64, i64[2], f64[5], f64[1], f64[1]:?, f64[4], f64[4], lit(0)|i64, f64[2], f64[1], f64[1], b[1]",
+        "i64, i64, i64[2]:ro, f64[5], f64[1], f64[1]:ro, f64[4], f64[4], lit(0)|i64, f64[2], f64[1], f64[1], b[1]",
     ),
-    cache=True,
-    error_model="numpy",
-    nogil=True,
+    cache=True, error_model="numpy", nogil=True,
 )
 def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, scale, ll, alive):
     """Scaled forward pass of the first ``lanes`` samples of one lane block.
@@ -554,28 +382,10 @@ def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, s
 
 @kernel(
     overloads=(
-        (_I64_C2, _F64_C5, _F64_C1, _F64_C1, types.int64, types.int64),
-        (
-            _I64_C2,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1_RO,
-            types.int64,
-            types.int64,
-        ),
-        (
-            _I64_C2_RO,
-            _F64_C5,
-            _F64_C1,
-            _F64_C1_RO,
-            types.int64,
-            types.int64,
-        ),
+        "i64[2], f64[5], f64[1], f64[1]:?, i64, i64",
+        "i64[2]:ro, f64[5], f64[1], f64[1]:ro, i64, i64",
     ),
-    cache=True,
-    parallel=True,
-    error_model="numpy",
-    nogil=True,
+    cache=True, parallel=True, error_model="numpy", nogil=True,
 )
 def _score_lanes(panel, et, pi, rates, n, workers):
     """Per-sample log likelihoods without trajectories: the same forward
@@ -601,147 +411,23 @@ def _score_lanes(panel, et, pi, rates, n, workers):
 @kernel(
     overloads=(
         (
-            types.int64,
-            types.literal(0),
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.literal(True),
-            _F64_C3,
-            _F64_C2,
-            _F64_C4,
-            _F64_C3,
-            _F64_C2,
-            _F64_C2,
-            _BACKWARD_WORK_TYPES,
+            "i64, lit(0), i64, i64[2], f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:?,"
+            " f64[4], f64[4], i64, lit(True), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
         ),
         (
-            types.int64,
-            types.int64,
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.literal(False),
-            _F64_C3,
-            _F64_C2,
-            _F64_C4,
-            _F64_C3,
-            _F64_C2,
-            _F64_C2,
-            _BACKWARD_WORK_TYPES,
+            "i64*3, i64[2], f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:?,"
+            " f64[4], f64[4], i64, lit(False), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
         ),
         (
-            types.int64,
-            types.literal(0),
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.literal(True),
-            _F64_C3,
-            _F64_C2,
-            _F64_C4,
-            _F64_C3,
-            _F64_C2,
-            _F64_C2,
-            _BACKWARD_WORK_TYPES,
+            "i64, lit(0), i64, i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro,"
+            " f64[4], f64[4], i64, lit(True), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
         ),
         (
-            types.int64,
-            types.int64,
-            types.int64,
-            _I64_C2,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.literal(False),
-            _F64_C3,
-            _F64_C2,
-            _F64_C4,
-            _F64_C3,
-            _F64_C2,
-            _F64_C2,
-            _BACKWARD_WORK_TYPES,
-        ),
-        (
-            types.int64,
-            types.literal(0),
-            types.int64,
-            _I64_C2_RO,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.literal(True),
-            _F64_C3,
-            _F64_C2,
-            _F64_C4,
-            _F64_C3,
-            _F64_C2,
-            _F64_C2,
-            _BACKWARD_WORK_TYPES,
-        ),
-        (
-            types.int64,
-            types.int64,
-            types.int64,
-            _I64_C2_RO,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.literal(False),
-            _F64_C3,
-            _F64_C2,
-            _F64_C4,
-            _F64_C3,
-            _F64_C2,
-            _F64_C2,
-            _BACKWARD_WORK_TYPES,
+            "i64*3, i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro,"
+            " f64[4], f64[4], i64, lit(False), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
         ),
     ),
-    cache=True,
-    error_model="numpy",
-    nogil=True,
+    cache=True, error_model="numpy", nogil=True,
 )
 def _backward_block(
     block,
@@ -799,13 +485,10 @@ def _backward_block(
         qgain,
         alt,
         vec,
-        prefix,
-        suffix,
-        tail,
+        tl_diag,
+        br_diag,
+        cross,
         quotient,
-        branch,
-        log_old,
-        have_log_old,
     ) = work
     full_statistics = level >= FLIPS
     exact = level >= EXACT
@@ -814,6 +497,7 @@ def _backward_block(
     pairs = s * (s + 1) // 2
     for a in range(s):
         for j in range(lanes):
+            initial[a, j] = 0.0
             destinations[a, j] = 0.0
     for index in range(pairs):
         for j in range(lanes):
@@ -929,37 +613,53 @@ def _backward_block(
                         if ot[block, site, j]:
                             lane_gains[0, a, site, j] = qgain[a, j]
         if exact and any_observed:
-            # Carrier-excluded mass outside[a] from positive upper-triangle
-            # prefix/suffix sums, which avoid subtracting a nearly complete
-            # carrier mass from the total. Symmetry counts each edge twice.
+            # Carrier-excluded mass outside[a] from strictly nonnegative O(S*W) quadrant sums
+            # (vectorized lane form of _outside_sym_into), avoiding subtraction cancellation.
             for j in range(lanes):
-                tail[s, j] = 0.0
-            for a in range(s - 1, -1, -1):
-                p = _pair(a, a, s)
-                for j in range(lanes):
-                    vec[3, j] = mass[p, j]
-                for b in range(a + 1, s):
-                    p = _pair(a, b, s)
-                    for j in range(lanes):
-                        prefix[a, b, j] = vec[3, j]
-                        vec[3, j] += 2.0 * mass[p, j]
-                for j in range(lanes):
-                    prefix[a, s, j] = vec[3, j]
-                    vec[4, j] = 0.0
-                    suffix[a, s, j] = 0.0
-                for b in range(s - 1, a, -1):
-                    p = _pair(a, b, s)
-                    for j in range(lanes):
-                        vec[4, j] += 2.0 * mass[p, j]
-                        suffix[a, b, j] = vec[4, j]
-                for j in range(lanes):
-                    tail[a, j] = tail[a + 1, j] + vec[3, j]
+                tl_diag[0, j] = 0.0
+            diag = 0
             for a in range(s):
                 for j in range(lanes):
-                    outside[a, j] = tail[a + 1, j]
-                for b in range(a):
+                    vec[3, j] = 0.0
+                idx = a
+                step = s - 1
+                for _ in range(a):
                     for j in range(lanes):
-                        outside[a, j] += prefix[b, a, j] + suffix[b, a + 1, j]
+                        vec[3, j] += mass[idx, j]
+                    idx += step
+                    step -= 1
+                for j in range(lanes):
+                    tl_diag[a + 1, j] = tl_diag[a, j] + mass[diag, j] + 2.0 * vec[3, j]
+                diag += s - a
+            for j in range(lanes):
+                br_diag[s, j] = 0.0
+            diag = pairs
+            for a in range(s - 1, -1, -1):
+                span = s - a
+                diag -= span
+                for j in range(lanes):
+                    vec[3, j] = 0.0
+                for off in range(1, span):
+                    for j in range(lanes):
+                        vec[3, j] += mass[diag + off, j]
+                for j in range(lanes):
+                    br_diag[a, j] = br_diag[a + 1, j] + mass[diag, j] + 2.0 * vec[3, j]
+            for a in range(s):
+                for j in range(lanes):
+                    cross[a, j] = 0.0
+            base = 0
+            for i in range(s - 2):
+                for j in range(lanes):
+                    vec[4, j] = 0.0
+                for c in range(s - 1, i + 1, -1):
+                    p = base + (c - i)
+                    for j in range(lanes):
+                        vec[4, j] += mass[p, j]
+                        cross[c - 1, j] += vec[4, j]
+                base += s - i
+            for a in range(s):
+                for j in range(lanes):
+                    outside[a, j] = tl_diag[a, j] + 2.0 * cross[a, j] + br_diag[a + 1, j]
             for a in range(k):
                 ha = panel[a, site]
                 for j in range(lanes):
@@ -1044,7 +744,7 @@ def _backward_block(
                             backward[index, j] /= largest
 
 
-@kernel(overloads=((_F64_C3,),), cache=True, nogil=True)
+@kernel(overloads="f64[3]", cache=True, nogil=True)
 def _join_chains(gains):
     """Exact gains = log total + log(running product), in gains[1] (the chain of _chain)."""
     for a in range(gains.shape[1]):
@@ -1052,9 +752,9 @@ def _join_chains(gains):
             gains[1, a, site] += np.log(gains[2, a, site])
 
 
-@kernel(overloads=((types.int64, types.int64),), cache=True, nogil=True)
+@kernel(overloads="i64, i64", cache=True, nogil=True)
 def _backward_work(s, width):
-    """Scratch arrays of one _backward_block call: O(S**2 * width)."""
+    """Scratch arrays of one _backward_block call: O(S**2 * width) pair triangles + O(S * width) quadrant buffers."""
     pairs = s * (s + 1) // 2
     return (
         np.empty((pairs, width)),
@@ -1070,65 +770,19 @@ def _backward_work(s, width):
         np.empty((s, width)),
         np.empty((s, width)),
         np.empty((6, width)),
-        np.empty((s, s + 1, width)),
-        np.empty((s, s + 1, width)),
         np.empty((s + 1, width)),
+        np.empty((s + 1, width)),
+        np.empty((s, width)),
         np.empty(width),
-        np.empty(width, dtype=np.int64),
-        np.empty(width),
-        np.empty(width, dtype=np.bool_),
     )
 
 
 @kernel(
     overloads=(
-        (
-            _I64_C2,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-        (
-            _I64_C2,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
-        (
-            _I64_C2_RO,
-            _F64_C5,
-            _F64_C5,
-            _F64_C4,
-            _BOOL_C3,
-            _F64_C1,
-            _F64_C1_RO,
-            _F64_C4,
-            _F64_C4,
-            types.int64,
-            types.int64,
-            types.int64,
-        ),
+        "i64[2], f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:?, f64[4], f64[4], i64*3",
+        "i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro, f64[4], f64[4], i64*3",
     ),
-    cache=True,
-    parallel=True,
-    error_model="numpy",
-    nogil=True,
+    cache=True, parallel=True, error_model="numpy", nogil=True,
 )
 def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers):
     """Per-sample log likelihoods and the sufficient statistics at ``level``, each lane block's
@@ -1275,7 +929,7 @@ def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers)
     return likelihoods, gains, occupancy, initial, destinations
 
 
-@kernel(overloads=((_F64_C1, _F64_C1, types.float64, _F64_C1, _F64_C1),), cache=True, nogil=True)
+@kernel(overloads="f64[1], f64[1], f64, f64[1], f64[1]", cache=True, nogil=True)
 def _predict_sym_into(filtered, pi, rate, row, out):
     """Upper-triangle symmetric prediction step: filtered and out hold packed (a <= b) entries."""
     s = len(pi)
@@ -1305,7 +959,7 @@ def _predict_sym_into(filtered, pi, rate, row, out):
             p += 1
 
 
-@kernel(overloads=((_F64_C1, _F64_C1, types.float64, _F64_C1, _F64_C1),), cache=True, nogil=True)
+@kernel(overloads="f64[1], f64[1], f64, f64[1], f64[1]", cache=True, nogil=True)
 def _backward_sym_into(weighted_future, pi, rate, row, out):
     """Upper-triangle symmetric backward step with max normalisation."""
     s = len(pi)
@@ -1346,12 +1000,10 @@ def _backward_sym_into(weighted_future, pi, rate, row, out):
 
 @kernel(
     overloads=(
-        (_I64_C2, _F64_C2, _BOOL_C1, _F64_C1, _F64_C1, _F64_C2, _F64_C1, _F64_C1, _F64_C1),
-        (_I64_C2, _F64_C2_RO, _BOOL_C1_RO, _F64_C1, _F64_C1_RO, _F64_C2, _F64_C1, _F64_C1, _F64_C1),
-        (_I64_C2_RO, _F64_C2_RO, _BOOL_C1_RO, _F64_C1, _F64_C1_RO, _F64_C2, _F64_C1, _F64_C1, _F64_C1),
+        "i64[2], f64[2], b[1], f64[1], f64[1], f64[2], f64[1]*3",
+        "i64[2]:?, f64[2]:ro, b[1]:ro, f64[1], f64[1]:ro, f64[2], f64[1]*3",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _forward_sym_into(panel, gl, observed, pi, rates, history, filtered, prior, row):
     """Scaled upper-triangle symmetric forward pass storing predicted prior upper triangles in history."""
@@ -1441,7 +1093,7 @@ def _forward_sym_into(panel, gl, observed, pi, rates, history, filtered, prior, 
     return log_likelihood
 
 
-@kernel(overloads=((_F64_C1, types.int64, _F64_C1, _F64_C1, _F64_C1, _F64_C1),), cache=True, nogil=True)
+@kernel(overloads="f64[1], i64, f64[1]*4", cache=True, nogil=True)
 def _outside_sym_into(mass, s, tl_diag, br_diag, cross, out):
     """Strictly nonnegative symmetric quadrant sums on packed upper-triangle ``mass`` using O(S) scratch."""
     tl_diag[0] = 0.0
@@ -1478,7 +1130,8 @@ def _outside_sym_into(mass, s, tl_diag, br_diag, cross, out):
         out[a] = tl_diag[a] + 2.0 * cross[a] + br_diag[a + 1]
 
 
-@kernel(overloads=((_F64_C3, _BOOL_C2),), cache=True, parallel=True, nogil=True)
+# observed may arrive read-only (a caller's frozen evidence view; the kernel only reads it).
+@kernel(overloads="f64[3], b[2]:?", cache=True, parallel=True, nogil=True)
 def _emission_tables(gl, observed):
     """(N, L, 3, 3) emission of every allele pair (0, 1, 2 = unknown copy) per sample and site;
     1 at unobserved cells."""
@@ -1498,14 +1151,10 @@ def _emission_tables(gl, observed):
 
 @kernel(
     overloads=(
-        (_F64_C4, _BOOL_C2),
-        (
-            _F64_C4_RO,
-            _BOOL_C2_RO,
-        ),
+        "f64[4], b[2]",
+        "f64[4]:ro, b[2]:ro",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _ratio_tables(emissions, observed):
     """Data-only Q log ratios of a one-allele flip: ratios[s, l, h, partner] (partner 0, 1 or
@@ -1540,14 +1189,14 @@ def _augment_likelihoods(likelihoods, law):
     allele drawn from the cohort (ALT frequency f = q2 + q1 / 2), and with two unexplained copies (ww = the cohort
     genotype law q . g). ``law`` float64[N, L, 2] the cells' homozygote shares (q0, q2) (science.shared.misfit.cohort_law)."""
     q0, q2 = law[..., 0], law[..., 1]
-    q1 = np.maximum(0.0, 1.0 - q0 - q2)
+    q1 = np.maximum(0.0, 1.0 - (q0 + q2))
     f = q2 + 0.5 * q1
     g0, g1, g2 = likelihoods[..., 0], likelihoods[..., 1], likelihoods[..., 2]
     out = np.empty((*likelihoods.shape[:2], 6), dtype=np.float64)
     out[..., :3] = likelihoods
     out[..., 3] = (1.0 - f) * g0 + f * g1
     out[..., 4] = (1.0 - f) * g1 + f * g2
-    out[..., 5] = q0 * g0 + q1 * g1 + q2 * g2
+    out[..., 5] = (q0 * g0 + q2 * g2) + q1 * g1
     return out
 
 
@@ -1588,7 +1237,7 @@ class PreparedBlock:
             array.flags.writeable = False
         self.observed = np.asarray(observed, dtype=np.bool_, order="C").view()
         self.unknown_mass = float(unknown_mass)
-        self.rates = -np.expm1(-float(redraw_rate) * np.asarray(intervals_morgans, dtype=np.float64))
+        self.rates = -np.expm1(-float(redraw_rate) * np.maximum(np.asarray(intervals_morgans, dtype=np.float64), 0.0))
         self.emissions = _emission_tables(self.gl, self.observed)
         for array in (self.gl, self.observed, self.rates, self.emissions):
             array.flags.writeable = False
@@ -1606,8 +1255,10 @@ class PreparedBlock:
         return int(self.observed.shape[0])
 
     def state_prior(self, frequencies: NDArray[np.float64]) -> NDArray[np.float64]:
-        """pi = ((1 - u) f / sum f, u)."""
+        """pi = ((1 - u) f / sum f, u); for K = 0 returns [1.0]."""
         frequencies = np.asarray(frequencies, dtype=np.float64)
+        if len(frequencies) == 0:
+            return np.array([1.0], dtype=np.float64)
         prior = np.empty(len(frequencies) + 1)
         prior[:-1] = (1 - self.unknown_mass) * (frequencies / frequencies.sum())
         prior[-1] = self.unknown_mass
@@ -1777,7 +1428,7 @@ class PathWorkspace:
 # ---------------------------------------------------------------------------------------------
 # Release E-step (per-sample full posteriors).
 # ---------------------------------------------------------------------------------------------
-@kernel(overloads=((types.float64, types.float64, types.float64, types.float64),), cache=True, nogil=True)
+@kernel(overloads="f64*4", cache=True, nogil=True)
 def _unknown_count(none, one, two, band):
     """(count, strict count, gap) of a site's posterior masses of 0, 1 and 2 unknown copies: the
     smallest count whose mass is within ``band`` x the largest mass of it (a larger count must win
@@ -1799,33 +1450,10 @@ def _unknown_count(none, one, two, band):
 
 @kernel(
     overloads=(
-        (_I64_C2, _F64_C3, _BOOL_C2, _F64_C1, _F64_C1, types.float64, types.float64, types.int64, types.bool),
-        (
-            _I64_C2,
-            _F64_C3_RO,
-            _BOOL_C2_RO,
-            _F64_C1,
-            _F64_C1_RO,
-            types.float64,
-            types.float64,
-            types.int64,
-            types.bool,
-        ),
-        (
-            _I64_C2_RO,
-            _F64_C3_RO,
-            _BOOL_C2_RO,
-            _F64_C1,
-            _F64_C1_RO,
-            types.float64,
-            types.float64,
-            types.int64,
-            types.bool,
-        ),
+        "i64[2], f64[3], b[2], f64[1], f64[1], f64, f64, i64, b",
+        "i64[2]:?, f64[3]:ro, b[2]:ro, f64[1], f64[1]:ro, f64, f64, i64, b",
     ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    cache=True, parallel=True, nogil=True,
 )
 def _release_samples(panel, gl, observed, pi, rates, favourable_margin, count_band, batch, keep_gains):
     """Per-sample posteriors for the release, aggregates summed in sample order.
@@ -2121,29 +1749,32 @@ def release_statistics(
     masses, inf without depth); band_cells (carrier cells inside the favourable band, summed over
     samples) and, with ``keep_gains``, sample_gains (N, K, L carrier-cell exact gains, NaN
     elsewhere)."""
-    (
-        likelihoods,
-        gains,
-        supporters,
-        carrier_mass,
-        occupancy,
-        slots,
-        count_band_sites,
-        count_gaps,
-        band,
-        sample_gains,
-        zero_normaliser,
-    ) = _release_samples(
-        np.ascontiguousarray(panel, dtype=np.int64),
-        prepared.gl,
-        prepared.observed,
-        prepared.state_prior(frequencies),
-        prepared.rates,
-        float(favourable_margin),
-        float(unknown_count_band),
-        RELEASE_SAMPLE_BATCH,
-        bool(keep_gains),
-    )
+    workers = min(max(1, prepared.samples), prepared.threads)
+    batch = min(RELEASE_SAMPLE_BATCH, max(1, workers))
+    with bounded_team(workers):
+        (
+            likelihoods,
+            gains,
+            supporters,
+            carrier_mass,
+            occupancy,
+            slots,
+            count_band_sites,
+            count_gaps,
+            band,
+            sample_gains,
+            zero_normaliser,
+        ) = _release_samples(
+            np.ascontiguousarray(panel, dtype=np.int64),
+            prepared.gl,
+            prepared.observed,
+            prepared.state_prior(frequencies),
+            prepared.rates,
+            float(favourable_margin),
+            float(unknown_count_band),
+            batch,
+            bool(keep_gains),
+        )
     if np.any(~np.isfinite(likelihoods)):
         raise PathModelInvariantError(
             "zero_panel_likelihood",

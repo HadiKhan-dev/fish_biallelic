@@ -9,8 +9,7 @@ Method: docs/methods/assembly.md (derivations and publication records).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
-import hashlib
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -26,8 +25,6 @@ from haplotype_reconstruction.contracts.assembly import (
     FitSummary,
     FitWorkCounters,
     JoinedLevel,
-    JoinRecord,
-    JoinTask,
     LevelRecord,
     LogicalWindowReceipt,
     PhysicalWindowWork,
@@ -46,10 +43,10 @@ from haplotype_reconstruction.contracts.assembly import (
 from haplotype_reconstruction.contracts.panels import CountCall, CountStepDecision, FounderComponent, PreparedPanel
 from haplotype_reconstruction.contracts.payload import to_payload
 from haplotype_reconstruction.contracts.roles import require_schema
-from haplotype_reconstruction.core.digest import array_digest, json_digest
+from haplotype_reconstruction.core.digest import json_digest
 from haplotype_reconstruction.core.ties import TieCount, TieCounts
 from haplotype_reconstruction.store.container import CheckpointFile, RecordInfo
-from haplotype_reconstruction.store.identity import CodeIdentity, code_dependency_identity
+from haplotype_reconstruction.store.identity import CodeIdentity
 from haplotype_reconstruction.store.protocol import (
     Derivation,
     NumericalPolicy,
@@ -61,15 +58,59 @@ from haplotype_reconstruction.store.protocol import (
 )
 from haplotype_reconstruction.store.store import CheckpointStore
 
+from ..record_support import (
+    TieSource,
+    manifest_policy_and_ties,
+    stage_derivation,
+    validated_contig,
+)
+
 if TYPE_CHECKING:
     from haplotype_reconstruction.science.assembly.join.diagnostics import JoinSummary
 
 
+# Join records live in join_records; these names stay importable from records for existing callers (explicit
+# ``X as X`` re-exports).
+from .join_records import (
+    JOIN_CODE_ROOTS as JOIN_CODE_ROOTS,
+)
+from .join_records import (
+    JOINS as JOINS,
+)
+from .join_records import (
+    SCHEMA,
+)
+from .join_records import (
+    _scoring_slice_digest as _scoring_slice_digest,
+)
+from .join_records import (
+    decode_join as decode_join,
+)
+from .join_records import (
+    encode_join as encode_join,
+)
+from .join_records import (
+    identity_value as identity_value,
+)
+from .join_records import (
+    join_code as join_code,
+)
+from .join_records import (
+    join_derivation as join_derivation,
+)
+from .join_records import (
+    load_join as load_join,
+)
+from .join_records import (
+    local_scoring_identity as local_scoring_identity,
+)
+from .join_records import (
+    save_join as save_join,
+)
+
 FINAL_PREFIX = "assembly"
-JOINS = "assembly/joins/"
 COMPLETION = "completion"
 FINAL = "final"
-SCHEMA = 1
 
 
 @dataclass(frozen=True)
@@ -110,43 +151,27 @@ class RecordCapability:
         return publish(self.file, self.key(name), self.derivation(name), payload)
 
 
-def identity_value(value: Any) -> Any:
-    """Hash array leaves while preserving scalar/container structure and presence."""
-    if isinstance(value, np.ndarray):
-        return {"array": array_digest(value)}
-    if isinstance(value, ReleaseFamily):
-        return {key: identity_value(item) for key, item in value.items()}
-    if is_dataclass(value):
-        return {
-            f.name: identity_value(getattr(value, f.name))
-            for f in fields(value)
-            if f.name not in ("schema",) and f.metadata.get("stored", True)
-        }
-    if isinstance(value, Mapping):
-        return {key: identity_value(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [identity_value(item) for item in value]
-    return value
-
-
 def operation_derivation(
     parameters: Any,
     upstream: Mapping[str, str],
     *,
     reverse: bool = False,
+    tie_keep: tuple[str, ...] = (),
     roots: tuple[str, ...] = ("haplotype_reconstruction.stages.assembly.tasks", "haplotype_reconstruction.stages.assembly.final"),
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
 ) -> Derivation:
     """Bind declared code closure, parameter values, upstream payloads and convention. ``code``: the closure of
     ``roots`` already hashed by a caller deriving many operations at once."""
-    return Derivation(
-        code_dependency_identity(roots) if code is None else code,
+    return stage_derivation(
+        roots,
         identity_value(parameters),
-        numerical_policy or NumericalPolicy.current(),
-        dict(upstream),
-        tie_reverse=reverse,
+        upstream,
+        policy=numerical_policy,
+        reverse=reverse,
+        keep=tie_keep,
         schema=SCHEMA,
+        code=code,
     )
 
 
@@ -163,145 +188,6 @@ def component_derivation(
             parameters=identity_value(parameters),
         )
     )
-
-
-def normalise_join_task(task: JoinTask) -> tuple[JoinTask, int, int]:
-    """Rebase sample/site transport axes on a JoinTask without copying scoring data."""
-    first = int(task.prepared[0].site_start)
-    stop = int(task.prepared[-1].site_start + task.prepared[-1].sites)
-    prepared = tuple(replace(p, block=index, site_start=p.site_start - first) for index, p in enumerate(task.prepared))
-    local = replace(task, index=0, prepared=prepared, samples=np.arange(len(task.samples), dtype=np.int64))
-    return local, first, stop
-
-
-def normalise_join(task: JoinTask, scoring: np.ndarray) -> tuple[JoinTask, np.ndarray]:
-    """Rebase sample/site transport axes without changing gathered values or bp positions."""
-    local, first, stop = normalise_join_task(task)
-    local_scoring = np.ascontiguousarray(scoring[task.samples, first:stop])
-    return local, local_scoring
-
-
-def _prepared_join_identity(prepared: Sequence[PreparedPanel]) -> list[dict[str, Any]]:
-    """Hash the prepared-panel fields bound by join derivations (excluding unused alt_probability/support)."""
-    return [
-        dict(
-            block=int(p.block),
-            site_start=int(p.site_start),
-            positions={"array": array_digest(p.positions)},
-            kept={"array": array_digest(p.kept)},
-            released={"array": array_digest(p.released)},
-            inference={"array": array_digest(p.inference)},
-        )
-        for p in prepared
-    ]
-
-
-def _scoring_slice_digest(scoring: np.ndarray, samples: np.ndarray, first: int, stop: int) -> str:
-    """Exact array_digest(np.ascontiguousarray(scoring[samples, first:stop])) streamed row-by-row
-    without allocating a multi-GiB full-slice copy."""
-    arr = np.asarray(scoring)
-    sample_indices = np.asarray(samples, dtype=np.int64)
-    shape = (len(sample_indices), stop - first, *arr.shape[2:])
-    digest = hashlib.sha256()
-    digest.update(arr.dtype.str.encode() + b"\0" + repr(shape).encode() + b"\0")
-    if shape[0] and shape[1]:
-        for sample in sample_indices.tolist():
-            row = np.ascontiguousarray(arr[sample, first:stop])
-            digest.update(memoryview(row).cast("B"))
-    return digest.hexdigest()
-
-
-JOIN_CODE_ROOTS = (
-    "haplotype_reconstruction.science.assembly.evidence",
-    "haplotype_reconstruction.science.assembly.hierarchy.batch",
-    "haplotype_reconstruction.stages.assembly.read_memory",
-    "haplotype_reconstruction.stages.assembly.records",
-)
-
-
-def join_code() -> CodeIdentity:
-    """The code closure every join derivation binds: hash it once per level, not once per batch (reading and parsing
-    its sources dominated planning a level)."""
-    return code_dependency_identity(JOIN_CODE_ROOTS)
-
-
-def join_derivation(
-    task: JoinTask,
-    scoring: np.ndarray | None = None,
-    *,
-    evidence_identity: str,
-    scoring_identity: str | None = None,
-    numerical_policy: NumericalPolicy | None = None,
-    code: CodeIdentity | None = None,
-) -> Derivation:
-    """Identity of precisely the normalized batch data, masks, branches and sources.
-
-    Cached PreparedPanel.digest is never read. Absolute bp positions, inference
-    and release arrays are bound directly (unused alt_probability/support are omitted).
-    L1 omits unused horizon controls. When ``scoring_identity`` is provided (a verified
-    checkpoint-derived digest of the full scoring tensor), scoring is bound by upstream
-    identity + (samples, site_span) with zero array copying or multi-GiB SHA-256 hashing;
-    otherwise the batch's scoring slice is streamed into SHA-256 without copying.
-    ``code``: ``join_code()``, when the caller derives a level's batches together.
-    """
-    local, first, stop = normalise_join_task(task)
-    settings = identity_value(local.settings)
-    if local.settings.level_one:
-        settings["recombination_tolerance"] = None
-    parameters: dict[str, Any] = dict(
-        settings=settings,
-        prepared=_prepared_join_identity(local.prepared),
-        components=identity_value(local.components),
-        branches=identity_value(local.branches),
-        branch_sources=identity_value(local.branch_sources),
-        common_usable=identity_value(local.common_usable),
-        common_mask_lost=local.common_mask_lost,
-        common_usable_lost=local.common_usable_lost,
-        overflow=local.overflow,
-    )
-    if scoring_identity is not None:
-        parameters["samples"] = identity_value(np.asarray(task.samples, dtype=np.int64))
-        parameters["site_span"] = [first, stop]
-        upstream = dict(evidence=evidence_identity, scoring=scoring_identity)
-    else:
-        if scoring is None:
-            raise ValueError("join_derivation requires either scoring or scoring_identity")
-        parameters["samples"] = identity_value(local.samples)
-        upstream = dict(evidence=evidence_identity, scoring=_scoring_slice_digest(scoring, task.samples, first, stop))
-    return operation_derivation(
-        parameters,
-        upstream,
-        reverse=local.settings.reverse,
-        roots=JOIN_CODE_ROOTS,
-        numerical_policy=numerical_policy,
-        code=code,
-    )
-
-
-def load_join(file: CheckpointFile, identity: str, *, index: int) -> JoinRecord | None:
-    stored = resume(file, JOINS + identity, identity)
-    return None if stored is None else decode_join(stored.payload, index=index)
-
-
-def save_join(file: CheckpointFile, identity: str, result: JoinRecord) -> None:
-    publish(file, JOINS + identity, identity, encode_join(result))
-
-
-def encode_join(record: JoinRecord) -> dict:
-    payload = to_payload(record)
-    payload["release_alternatives"] = [dict(f) for f in record.release_alternatives]
-    payload["summary"] = None if record.summary is None else record.summary.record()
-    return payload
-
-
-def decode_join(payload: Mapping[str, Any], *, index: int) -> JoinRecord:
-    require_schema(payload, SCHEMA)
-    from haplotype_reconstruction.science.assembly.join.diagnostics import JoinSummary
-
-    payload = dict(payload, index=index)
-    payload["summary"] = None if payload["summary"] is None else JoinSummary.from_record(payload["summary"])
-    payload["release_alternatives"] = tuple(ReleaseFamily.from_mapping(f) for f in payload["release_alternatives"])
-    return JoinRecord(**payload)
 
 
 def encode_level(record: LevelRecord) -> dict:
@@ -492,8 +378,6 @@ def encode_completion(product: CompletionProduct) -> dict:
 
 def decode_completion(payload: Mapping[str, Any]) -> CompletionProduct:
     require_schema(payload, SCHEMA)
-    from haplotype_reconstruction.contracts.assembly import CompletionProduct
-
     return CompletionProduct(decode_prepared(payload["prepared"]), payload["summary"])
 
 
@@ -510,8 +394,6 @@ def encode_joined(product: JoinedLevel) -> dict:
 
 def decode_joined(payload: Mapping[str, Any]) -> JoinedLevel:
     require_schema(payload, SCHEMA)
-    from haplotype_reconstruction.contracts.assembly import JoinedLevel
-
     return JoinedLevel(
         decode_components(payload["components"]),
         decode_level(payload["record"]),
@@ -530,8 +412,6 @@ def encode_refined(product: RefinedLevel) -> dict:
 
 def decode_refined(payload: Mapping[str, Any]) -> RefinedLevel:
     require_schema(payload, SCHEMA)
-    from haplotype_reconstruction.contracts.assembly import RefinedLevel
-
     return RefinedLevel(
         decode_components(payload["components"]), payload["summary"], decode_families(payload["release_alternatives"])
     )
@@ -558,8 +438,6 @@ def encode_product(product: AssemblyProduct) -> dict:
 
 def decode_product(payload: Mapping[str, Any], *, prepared: Sequence[PreparedPanel] = ()) -> AssemblyProduct:
     require_schema(payload, SCHEMA)
-    from haplotype_reconstruction.contracts.assembly import AssemblyProduct
-
     from .exchange import apply_exchange
 
     return AssemblyProduct(
@@ -591,11 +469,9 @@ def assembly_identity(
     from haplotype_reconstruction.core.errors import InvariantError
 
     required = {"panels", "evidence", "payload", "map"}
-    # tail_exchange: what the final role's tail exchange reads beyond these (stages.assembly.tail_exchange.
-    # source_identity); present exactly when that move is on. read_memory: the same digest for the read chain of
-    # the scoring view's read-sharing correction (stages.assembly.read_memory); present in every role whose view
-    # takes the correction.
-    if not required <= set(upstream) <= required | {"tail_exchange", "read_memory"}:
+    # read_memory: digest of the read chain for the scoring view's read-sharing correction
+    # (stages.assembly.read_memory.source_identity); present in every role whose view takes the correction.
+    if not required <= set(upstream) <= required | {"read_memory"}:
         raise InvariantError(f"assembly identity needs {sorted(required)}")
     settings = identity_value(parameters)
     if role == "context":
@@ -603,17 +479,15 @@ def assembly_identity(
         settings.pop("minimum_levels", None)
         if "read_memory" not in upstream:
             settings.pop("read_classes", None)  # read_classes = 1: no role reads a read state
-        if "tail_exchange" in upstream:
-            raise InvariantError("a context assembly has no tail exchange")
     elif role != "final":
         raise InvariantError(f"unknown assembly role {role!r}")
-    derivation = operation_derivation(
+    return operation_derivation(
         dict(role=role, levels=levels, parameters=settings),
         upstream,
         reverse=reverse,
+        tie_keep=tie_keep,
         numerical_policy=numerical_policy,
-    )
-    return replace(derivation, tie_keep=tie_keep).identity
+    ).identity
 
 
 @dataclass(frozen=True)
@@ -665,8 +539,7 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
 
     file = store.contig(contig)
     prefix = FINAL_PREFIX if round_name is None else f"local_selection/{round_name}/assembly"
-    ties = manifest["ties"]
-    policy = NumericalPolicy(**manifest["numerical_policy"])
+    policy, ties = manifest_policy_and_ties(manifest)
     if upstream is None:
         evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
         selected = selection_records.result_reader(
@@ -692,24 +565,28 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
         )
     parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
     if int(parameters.read_classes) > 1:
-        from .tail_exchange import source_identity
+        from .read_memory import source_identity
 
-        # one digest: the read chain of every role's scoring view and of the final role's tail exchange
-        read_source = None
+        # read_memory: digest of the read chain for every role's scoring view read-sharing correction
         if "read_memory" not in upstream:
-            read_source = source_identity(store, manifest)
-            upstream = dict(upstream, read_memory=read_source)
-        if round_name is None and "tail_exchange" not in upstream:
-            upstream = dict(
-                upstream, tail_exchange=source_identity(store, manifest) if read_source is None else read_source
-            )
+            upstream = dict(upstream, read_memory=source_identity(store, manifest))
+    configured_levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
+    ctx_levels = (
+        None
+        if round_name is None
+        else int(levels)
+        if levels is not None
+        else int(configured_levels[int(round_name[1:]) - 1])
+        if isinstance(configured_levels, Sequence) and 0 <= int(round_name[1:]) - 1 < len(configured_levels)
+        else int(round_name[1:])
+    )
     root = assembly_identity(
         parameters,
         upstream,
         role="final" if round_name is None else "context",
-        levels=None if round_name is None else int(round_name[1:]) if levels is None else levels,
-        reverse=bool(ties["reverse"]),
-        tie_keep=tuple(ties["keep"]),
+        levels=ctx_levels,
+        reverse=ties.reverse,
+        tie_keep=ties.keep,
         numerical_policy=policy,
     )
     capability = RecordCapability(file, prefix, root)
@@ -734,8 +611,7 @@ def result_reader(
     """
     from haplotype_reconstruction.core.errors import InputError
 
-    if contig is None or contig not in manifest["contigs"]:
-        raise InputError("assembly reader needs a bound contig")
+    contig = validated_contig(manifest, contig, "assembly")
     if product not in (
         "founders",
         "assembly",
@@ -776,7 +652,14 @@ def result_reader(
         raise InputError("assembly panels need their completed preparation record")
     require_schema(completion, SCHEMA)
     if round_name is not None:
-        for ordinal in range(1, int(round_name[1:]) + 1):
+        configured_levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
+        idx = int(round_name[1:]) - 1
+        level_count = (
+            int(configured_levels[idx])
+            if isinstance(configured_levels, Sequence) and 0 <= idx < len(configured_levels)
+            else int(round_name[1:])
+        )
+        for ordinal in range(1, level_count + 1):
             saved = capability.load_items(level_key(ordinal), ("schema", "stopped"))
             if saved is None:
                 return None
@@ -867,17 +750,6 @@ def decode_refinement(value: Mapping[str, Any]) -> ComponentRefinement:
     if value.get("window_stop") is not None:
         value["window_stop"] = _decode_window_stop(value["window_stop"])
     return ComponentRefinement(**value)
-
-
-@dataclass(frozen=True)
-class TieSource:
-    """OU19's explicit native group, containing counters from that group only."""
-
-    record_group: str
-    counters: tuple[TieCounts, ...]
-    discovery: tuple = ()
-    refinement_agreement: tuple[bool | None, ...] = ()
-    count_calls: tuple[CountCall, ...] = ()
 
 
 def _tie_counts(value: Any) -> TieCounts:

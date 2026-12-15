@@ -36,7 +36,7 @@ _THREAD_VARIABLES = (
     "NUMEXPR_NUM_THREADS",
     "NUMBA_NUM_THREADS",
 )
-_DIGEST_PACKAGES = ("numpy", "numba", "llvmlite", "scipy", "cyvcf2", "blosc2", "hdbscan")
+_DIGEST_PACKAGES = ("numpy", "numba", "llvmlite", "scipy", "cyvcf2", "blosc2")
 _OPERATIONAL_NUMBA_VARS = frozenset({"NUMBA_CACHE_DIR", "NUMBA_NUM_THREADS", "NUMBA_THREADING_LAYER"})
 
 

@@ -33,8 +33,13 @@ class VariantAlleles(Protocol):
 
 
 def biallelic_snp(record: VariantAlleles) -> bool:
-    """Whether the record has exactly one REF and ALT nucleotide; mutates nothing."""
-    return len(record.ALT) == 1 and record.REF in _BASES and record.ALT[0] in _BASES
+    """Whether the record has one distinct single-base REF and ALT nucleotide; mutates nothing."""
+    return (
+        len(record.ALT) == 1
+        and record.REF in _BASES
+        and record.ALT[0] in _BASES
+        and record.REF.upper() != record.ALT[0].upper()
+    )
 
 
 def fallback_gt_types(genotypes: Sequence[Sequence[int]]) -> np.ndarray:
@@ -66,6 +71,16 @@ def _columns(payload: ContigPayload, positions: np.ndarray) -> np.ndarray:
     return columns
 
 
+def _site_alleles(payload: ContigPayload, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, int | None]:
+    """Return REF/ALT <U1[M] and header length on an already-verified or freshly decoded payload."""
+    columns = _columns(payload, positions)
+    return (
+        np.asarray(payload.ref, dtype="<U1")[columns],
+        np.asarray(payload.alt, dtype="<U1")[columns],
+        payload.contig_length,
+    )
+
+
 def site_alleles(
     payload: ContigPayload, positions: np.ndarray, *, expected_identity: str
 ) -> tuple[np.ndarray, np.ndarray, int | None]:
@@ -75,24 +90,13 @@ def site_alleles(
     export view. Raises InputError on a payload mismatch or missing position.
     """
     verify(payload, expected_identity)
-    columns = _columns(payload, positions)
-    return (
-        np.asarray(payload.ref, dtype="<U1")[columns],
-        np.asarray(payload.alt, dtype="<U1")[columns],
-        payload.contig_length,
-    )
+    return _site_alleles(payload, positions)
 
 
-def allele_totals(
-    payload: ContigPayload, positions: np.ndarray, samples: Sequence[str], *, expected_identity: str
+def _allele_totals(
+    payload: ContigPayload, positions: np.ndarray, samples: Sequence[str]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return exact int64[M] REF/ALT totals and int8[M] AD=1/GT=2 provenance.
-
-    Samples are counted once in their recorded axis. Missing/negative AD is already
-    zero in the loader's payload. Fallback GT counts each called diploid allele. InputError
-    reports a missing sample/site or identity mismatch; input arrays remain unchanged.
-    """
-    verify(payload, expected_identity)
+    """Return exact int64[M] REF/ALT totals and int8[M] AD=1/GT=2 provenance without re-verifying."""
     columns = _columns(payload, positions)
     chosen = set(samples)
     if chosen - set(payload.sample_ids):
@@ -117,3 +121,16 @@ def allele_totals(
             ref[fallback] += counts[:, 0]
             alt[fallback] += counts[:, 1]
     return ref, alt, source
+
+
+def allele_totals(
+    payload: ContigPayload, positions: np.ndarray, samples: Sequence[str], *, expected_identity: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return exact int64[M] REF/ALT totals and int8[M] AD=1/GT=2 provenance.
+
+    Samples are counted once in their recorded axis. Missing/negative AD is already
+    zero in the loader's payload. Fallback GT counts each called diploid allele. InputError
+    reports a missing sample/site or identity mismatch; input arrays remain unchanged.
+    """
+    verify(payload, expected_identity)
+    return _allele_totals(payload, positions, samples)

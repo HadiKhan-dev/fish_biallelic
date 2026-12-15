@@ -30,153 +30,67 @@ the same factors; the transition is the product of the three factors, contracted
 import math
 
 import numpy as np
-from numba import types
+from numba import prange
 
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 from .parameters import IMPOSSIBLE_LOG_WEIGHT
 
 NEG = IMPOSSIBLE_LOG_WEIGHT
+_NEG_E_THRESHOLD = -1e29
+_NEG_E_F32 = np.float32(-1e30)
 
 
 # Declared kernel signatures; all calls remain lazily compiled.
-_OVERLOADS = {
-    "subtree_terms": (
-        (
-            types.int64,
-            types.int64,
-            types.int64,
-            types.Array(types.float64, 4, "C", False, aligned=True),
-            types.Array(types.int64, 3, "C", False, aligned=True),
-            types.Array(types.int8, 3, "C", False, aligned=True),
-            types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.int8, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
+_OVERLOADS = overload_table(
+    {
+        "_read_E": "f32[4]|f64[4], i64*4",
+        "unpack_emissions_f32": "f64[3], i64",
+        "subtree_terms": "i64*3, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i8[1], f64[1]*2, f64[2]",
+        "slot_label": "i64*3, i64[3], i64",
+        "slot_log_transition": "lit(1)|i64, i64*3, f64[2]*2, f64[1]*6, omit(None)|none|f64[1]",
+        "slot_init": "i64*2, f64*2, f64[1]",
+        "gauge_children_terms": "i64*3, i8[3], i64[1], f64[1]*2",
+        "_pick2": "i64, f64, i64, f64, i64, f64",
+        "_pick3": "i64, f64, i64, f64, i64, f64, i64, f64, b",
+        "_pick4": "i64, f64, i64, f64, i64, f64, i64, f64, i64, f64, b",
+        "_contract_slot_1d": (
+            "f64[1], f64[1], i16[1], i64*4, f64[2]*2, f64[1], f64*5, i32, f64*3, b*3",
+            "f64[1]:A, f64[1]:A, i16[1]:A, i64*4, f64[2]*2, f64[1], f64*5, i32, f64*3, b*3",
         ),
-    ),
-    "slot_label": (
-        (types.int64, types.int64, types.int64, types.Array(types.int64, 3, "C", False, aligned=True), types.int64),
-    ),
-    "slot_log_transition": (
-        (
-            types.literal(1),
-            types.int64,
-            types.int64,
-            types.int64,
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
+        "block_viterbi": (
+            "i64, i64[1]*2, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
+            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64, b, omit(None)|none|f64[1]"
         ),
-        (
-            types.int64,
-            types.int64,
-            types.int64,
-            types.int64,
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-        ),
-    ),
-    "slot_init": ((types.int64, types.int64, types.float64, types.float64, types.Array(types.float64, 1, "C", False, aligned=True)),),
-    "gauge_children_terms": (
-        (
-            types.int64,
-            types.int64,
-            types.int64,
-            types.Array(types.int8, 3, "C", False, aligned=True),
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-        ),
-    ),
-    "block_viterbi": (
-        (
-            types.int64,
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 4, "C", False, aligned=True),
-            types.Array(types.int64, 3, "C", False, aligned=True),
-            types.Array(types.int8, 3, "C", False, aligned=True),
-            types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.int8, 1, "C", False, aligned=True),
-            types.int64,
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.float64,
-            types.float64,
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.int32, 1, "C", False, aligned=True),
-            types.Array(types.int32, 1, "C", False, aligned=True),
-            types.float64,
-            types.boolean,
-        ),
-    ),
-    "objective": (
-        (
-            types.Array(types.float64, 4, "C", False, aligned=True),
-            types.Array(types.int64, 3, "C", False, aligned=True),
-            types.Array(types.int8, 3, "C", False, aligned=True),
-            types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.float64,
-            types.float64,
-            types.Array(types.float64, 1, "C", False, aligned=True),
-        ),
-    ),
-    "row_terms": (
-        (
-            types.Array(types.float64, 4, "C", False, aligned=True),
-            types.Array(types.int64, 3, "C", False, aligned=True),
-            types.Array(types.int8, 3, "C", False, aligned=True),
-            types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.int64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.Array(types.float64, 1, "C", False, aligned=True),
-            types.float64,
-            types.float64,
-            types.Array(types.float64, 1, "C", False, aligned=True),
-        ),
-    ),
-    "evidence_terms": (
-        (
-            types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.int64, 2, "C", False, aligned=True),
-            types.Array(types.int8, 2, "C", False, aligned=True),
-            types.Array(types.float64, 3, "C", False, aligned=True),
-            types.Array(types.float64, 2, "C", False, aligned=True),
-        ),
-    ),
-}
+        "objective": "f32[4]|f64[4], i64[3], i8[3], i64[2], f64[2]*2, f64[1]*5, f64*2, f64[1], omit(None)|none|f64[1]",
+        "row_terms": "f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], f64[2]*2, f64[1]*5, f64*2, f64[1], omit(None)|none|f64[1]",
+        "evidence_terms": "i64[2]*2, i8[2], f64[3], f64[2]",
+    }
+)
+
+
+@kernel(overloads=_OVERLOADS["_read_E"], cache=True, nogil=True, inline="always")
+def _read_E(E, n, x, y, b):
+    """Read E[n, x, y, b] promoted to float64, restoring finite float32 impossible-weight sentinels to NEG."""
+    v = float(E[n, x, y, b])
+    if E.itemsize == 4 and v <= _NEG_E_THRESHOLD and not math.isinf(v):
+        return NEG
+    return v
+
+
+@kernel(overloads=_OVERLOADS["unpack_emissions_f32"], cache=True, parallel=True, nogil=True)
+def unpack_emissions_f32(packed, n_states):
+    """Unpack upper-triangle packed emissions [N, S(S+1)/2, B] directly into compact float32 [N, S*S, B] (A36-03)."""
+    output = np.empty((packed.shape[0], n_states * n_states, packed.shape[2]), dtype=np.float32)
+    for task in prange(packed.shape[0] * n_states):
+        sample, first = task // n_states, task % n_states
+        row_start = first * n_states - first * (first - 1) // 2
+        for second in range(first, n_states):
+            for block in range(packed.shape[2]):
+                raw_val = packed[sample, row_start + second - first, block]
+                val = _NEG_E_F32 if (raw_val <= _NEG_E_THRESHOLD and not math.isinf(raw_val)) else np.float32(raw_val)
+                output[sample, first * n_states + second, block] = val
+                output[sample, second * n_states + first, block] = val
+    return output
 
 
 @kernel(overloads=_OVERLOADS["evidence_terms"], cache=True, nogil=True)
@@ -248,21 +162,21 @@ def subtree_terms(n, b, g, E, X, V, par, desc, mark, F0, F1, P):
         if a >= 0 and c < 0:
             for x in range(S):
                 if a == 0:
-                    F0[x] += E[m, x, lc, b]
+                    F0[x] += _read_E(E, m, x, lc, b)
                 else:
-                    F1[x] += E[m, x, lc, b]
+                    F1[x] += _read_E(E, m, x, lc, b)
         elif a < 0 and c >= 0:
             for x in range(S):
                 if c == 0:
-                    F0[x] += E[m, la, x, b]
+                    F0[x] += _read_E(E, m, la, x, b)
                 else:
-                    F1[x] += E[m, la, x, b]
+                    F1[x] += _read_E(E, m, la, x, b)
         elif a == c:
             for x in range(S):
                 if a == 0:
-                    F0[x] += E[m, x, x, b]
+                    F0[x] += _read_E(E, m, x, x, b)
                 else:
-                    F1[x] += E[m, x, x, b]
+                    F1[x] += _read_E(E, m, x, x, b)
         else:
             if not has_pair:
                 for x0 in range(S):
@@ -272,9 +186,9 @@ def subtree_terms(n, b, g, E, X, V, par, desc, mark, F0, F1, P):
             for x0 in range(S):
                 for x1 in range(S):
                     if a == 0:
-                        P[x0, x1] += E[m, x0, x1, b]
+                        P[x0, x1] += _read_E(E, m, x0, x1, b)
                     else:
-                        P[x0, x1] += E[m, x1, x0, b]
+                        P[x0, x1] += _read_E(E, m, x1, x0, b)
     for i in range(len(desc)):
         m = desc[i]
         mark[2 * m] = -1
@@ -294,7 +208,7 @@ def slot_label(kind, p, s, X, b):
 
 
 @kernel(overloads=_OVERLOADS["slot_log_transition"], cache=True, nogil=True)
-def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest):
+def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay=None):
     """log P(source s at bin b-1 -> t at bin b) for one homologue slot (b >= 1); ``lstay``, ``lmove`` [B-1, S] the
     logs of a label staying and of moving into a label, ``ldest`` [S] the log destination law of the painting's
     copying process (painting.transitions)."""
@@ -307,7 +221,12 @@ def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, b
         # a block's change of a parent's labels never alters its descendants' transition terms)
         return ain[b - 1] + ldest[t - 2]
     if s >= 2 and t >= 2:
-        return math.log(1.0 - math.exp(bout[b - 1])) + (lstay[b - 1, t - 2] if s == t else lmove[b - 1, t - 2])
+        if bstay is not None:
+            l_bstay = bstay[b - 1]
+        else:
+            exp_bout = math.exp(bout[b - 1])
+            l_bstay = math.log1p(-exp_bout) if exp_bout < 1.0 else NEG
+        return l_bstay + (lstay[b - 1, t - 2] if s == t else lmove[b - 1, t - 2])
     return bout[b - 1] + math.log(0.5)
 
 
@@ -337,6 +256,214 @@ def gauge_children_terms(b, g0, g1, V, child_tracks, mstay, mmove):
     return total
 
 
+@kernel(overloads=_OVERLOADS["_pick2"], cache=True, inline="always", nogil=True)
+def _pick2(k0, v0, k1, v1, pref, tie):
+    """Exact block_viterbi tie-rule scan over 2 already scan-ordered candidates."""
+    best = NEG
+    arg = np.int64(0)
+    if v0 > best + tie or (abs(v0 - best) <= tie and k0 == pref and arg != pref):
+        best = v0
+        arg = k0
+    if v1 > best + tie or (abs(v1 - best) <= tie and k1 == pref and arg != pref):
+        best = v1
+        arg = k1
+    return best, arg
+
+
+@kernel(overloads=_OVERLOADS["_pick3"], cache=True, inline="always", nogil=True)
+def _pick3(k0, v0, k1, v1, k2, v2, pref, tie, rev):
+    """Exact block_viterbi tie-rule scan over 3 ascending candidates (reversed when rev)."""
+    best = NEG
+    arg = np.int64(0)
+    if not rev:
+        if v0 > best + tie or (abs(v0 - best) <= tie and k0 == pref and arg != pref):
+            best = v0
+            arg = k0
+        if v1 > best + tie or (abs(v1 - best) <= tie and k1 == pref and arg != pref):
+            best = v1
+            arg = k1
+        if v2 > best + tie or (abs(v2 - best) <= tie and k2 == pref and arg != pref):
+            best = v2
+            arg = k2
+    else:
+        if v2 > best + tie or (abs(v2 - best) <= tie and k2 == pref and arg != pref):
+            best = v2
+            arg = k2
+        if v1 > best + tie or (abs(v1 - best) <= tie and k1 == pref and arg != pref):
+            best = v1
+            arg = k1
+        if v0 > best + tie or (abs(v0 - best) <= tie and k0 == pref and arg != pref):
+            best = v0
+            arg = k0
+    return best, arg
+
+
+@kernel(overloads=_OVERLOADS["_pick4"], cache=True, inline="always", nogil=True)
+def _pick4(k0, v0, k1, v1, k2, v2, k3, v3, pref, tie, rev):
+    """Exact block_viterbi tie-rule scan over 4 ascending candidates (reversed when rev)."""
+    best = NEG
+    arg = np.int64(0)
+    if not rev:
+        if v0 > best + tie or (abs(v0 - best) <= tie and k0 == pref and arg != pref):
+            best = v0
+            arg = k0
+        if v1 > best + tie or (abs(v1 - best) <= tie and k1 == pref and arg != pref):
+            best = v1
+            arg = k1
+        if v2 > best + tie or (abs(v2 - best) <= tie and k2 == pref and arg != pref):
+            best = v2
+            arg = k2
+        if v3 > best + tie or (abs(v3 - best) <= tie and k3 == pref and arg != pref):
+            best = v3
+            arg = k3
+    else:
+        if v3 > best + tie or (abs(v3 - best) <= tie and k3 == pref and arg != pref):
+            best = v3
+            arg = k3
+        if v2 > best + tie or (abs(v2 - best) <= tie and k2 == pref and arg != pref):
+            best = v2
+            arg = k2
+        if v1 > best + tie or (abs(v1 - best) <= tie and k1 == pref and arg != pref):
+            best = v1
+            arg = k1
+        if v0 > best + tie or (abs(v0 - best) <= tie and k0 == pref and arg != pref):
+            best = v0
+            arg = k0
+    return best, arg
+
+
+@kernel(overloads=_OVERLOADS["_contract_slot_1d"], cache=True, inline="always", nogil=True)
+def _contract_slot_1d(
+    src,
+    dst,
+    arg_dst,
+    kind,
+    n_st,
+    S,
+    eb,
+    lstay,
+    lmove,
+    ldest,
+    c_stay,
+    c_swap,
+    l_ain,
+    l_exit,
+    l_bstay,
+    pref,
+    tie,
+    tie3,
+    neg_guard,
+    monotone_stay,
+    finite_linked,
+    rev,
+):
+    """Exact O(n_st) 1-axis slot max-product contraction with exact O(n_st^2) tie fallback (A29-S04)."""
+    z0 = np.int64(0)
+    z1 = np.int64(1)
+    if kind == 0:
+        r_max = z0
+        v_max = src[0]
+        v_sec = NEG
+        for r in range(1, n_st):
+            v = src[r]
+            if v > v_max:
+                v_sec = v_max
+                v_max = v
+                r_max = r
+            elif v > v_sec:
+                v_sec = v
+        if monotone_stay and v_max > neg_guard and v_sec < v_max - tie3:
+            for s in range(n_st):
+                if s == r_max:
+                    dst[s] = v_max + lstay[eb, s]
+                    arg_dst[s] = r_max
+                else:
+                    vm = v_max + lmove[eb, s]
+                    vs = src[s] + lstay[eb, s]
+                    if (r_max < s) != rev:
+                        best, arg = _pick2(r_max, vm, s, vs, pref, tie)
+                    else:
+                        best, arg = _pick2(s, vs, r_max, vm, pref, tie)
+                    dst[s] = best
+                    arg_dst[s] = arg
+        else:
+            for s in range(n_st):
+                ls = lstay[eb, s]
+                lm = lmove[eb, s]
+                best = NEG
+                arg = z0
+                for i in range(n_st):
+                    r = n_st - 1 - i if rev else i
+                    val = src[r] + (ls if r == s else lm)
+                    if val > best + tie or (abs(val - best) <= tie and r == pref and arg != pref):
+                        best = val
+                        arg = r
+                dst[s] = best
+                arg_dst[s] = arg
+    else:
+        r_fmax = np.int64(2)
+        v_fmax = src[2]
+        v_fsec = NEG
+        for r in range(3, n_st):
+            v = src[r]
+            if v > v_fmax:
+                v_fsec = v_fmax
+                v_fmax = v
+                r_fmax = r
+            elif v > v_fsec:
+                v_fsec = v
+        if finite_linked and v_fmax > neg_guard and v_fsec < v_fmax - tie3:
+            sc0 = src[0]
+            sc1 = src[1]
+            vf_exit = v_fmax + l_exit
+            for s in range(2):
+                best, arg = _pick3(
+                    z0, sc0 + (c_stay if s == 0 else c_swap),
+                    z1, sc1 + (c_swap if s == 0 else c_stay),
+                    r_fmax, vf_exit, pref, tie, rev,
+                )
+                dst[s] = best
+                arg_dst[s] = arg
+            for lab in range(S):
+                s = 2 + lab
+                t_ent = l_ain + ldest[lab]
+                v_0 = sc0 + t_ent
+                v_1 = sc1 + t_ent
+                if s == r_fmax:
+                    best, arg = _pick3(
+                        z0, v_0, z1, v_1, r_fmax, v_fmax + (l_bstay + lstay[eb, lab]), pref, tie, rev
+                    )
+                else:
+                    v_fm = v_fmax + (l_bstay + lmove[eb, lab])
+                    v_fs = src[s] + (l_bstay + lstay[eb, lab])
+                    if r_fmax < s:
+                        best, arg = _pick4(z0, v_0, z1, v_1, r_fmax, v_fm, s, v_fs, pref, tie, rev)
+                    else:
+                        best, arg = _pick4(z0, v_0, z1, v_1, s, v_fs, r_fmax, v_fm, pref, tie, rev)
+                dst[s] = best
+                arg_dst[s] = arg
+        else:
+            for s in range(n_st):
+                best = NEG
+                arg = z0
+                for i in range(n_st):
+                    r = n_st - 1 - i if rev else i
+                    if r < 2 and s < 2:
+                        t_tr = c_stay if r == s else c_swap
+                    elif r < 2:
+                        t_tr = l_ain + ldest[s - 2]
+                    elif s >= 2:
+                        t_tr = l_bstay + (lstay[eb, s - 2] if r == s else lmove[eb, s - 2])
+                    else:
+                        t_tr = l_exit
+                    val = src[r] + t_tr
+                    if val > best + tie or (abs(val - best) <= tie and r == pref and arg != pref):
+                        best = val
+                        arg = r
+                dst[s] = best
+                arg_dst[s] = arg
+
+
 @kernel(overloads=_OVERLOADS["block_viterbi"], cache=True, nogil=True)
 def block_viterbi(
     n,
@@ -364,6 +491,7 @@ def block_viterbi(
     cur1,
     tie,
     rev,
+    bstay=None,
 ):
     """Exact factorised max-product for one sample block: phase.block.viterbi.
 
@@ -386,13 +514,15 @@ def block_viterbi(
     n0 = S + 2 if kinds[0] == 1 else S
     n1 = S + 2 if kinds[1] == 1 else S
     G = 2 if len(child_tracks) > 0 else 1
-    score = np.full((n0, n1, G), NEG)
-    em = np.empty((n0, n1, G))
-    argA = np.empty((B, n0, n1, G), dtype=np.int16)
-    argB = np.empty((B, n0, n1, G), dtype=np.int16)
-    argC = np.empty((B, n0, n1, G), dtype=np.int8)
-    A = np.empty((n0, n1, G))
-    Bm = np.empty((n0, n1, G))
+    has_desc = len(desc) > 0
+    # Store DP scratch in [G, n0, n1] layout so the innermost n1 axis is unit-stride (A29-P05).
+    score = np.full((G, n0, n1), NEG)
+    em = np.empty((G, n0, n1))
+    argA = np.empty((B, G, n0, n1), dtype=np.int16)
+    argB = np.empty((B, G, n0, n1), dtype=np.int16)
+    argC = np.empty((B, n0, n1, G), dtype=np.int8) if G == 2 else np.empty((1, 1, 1, 1), dtype=np.int8)
+    A = np.empty((G, n0, n1))
+    Bm = np.empty((G, n0, n1))
     TG = np.zeros((2, 2))
     F0 = np.zeros((2, S))
     F1 = np.zeros((2, S))
@@ -408,44 +538,58 @@ def block_viterbi(
     neg_guard = NEG * 0.5
     tie3 = 3.0 * tie
     log_half = math.log(0.5)
+    z0 = np.int64(0)
+    z1 = np.int64(1)
     for b in range(B):
-        for g in range(G):
-            hp[g] = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
-            for x in range(S):
-                F0[g, x] = tmpF0[x]
-                F1[g, x] = tmpF1[x]
-            if hp[g]:
-                for x0 in range(S):
-                    for x1 in range(S):
-                        Pm[g, x0, x1] = tmpP[x0, x1]
         for s0 in range(n0):
             lab0[s0] = slot_label(kind0, parents[0], s0, X, b)
         for s1 in range(n1):
             lab1[s1] = slot_label(kind1, parents[1], s1, X, b)
-        for s0 in range(n0):
-            l0 = lab0[s0]
-            for s1 in range(n1):
-                l1 = lab1[s1]
-                for g in range(G):
-                    e = E[n, l0, l1, b] + F0[g, l0] + F1[g, l1]
-                    if hp[g]:
-                        e += Pm[g, l0, l1]
-                    em[s0, s1, g] = e
+        if has_desc:
+            for g in range(G):
+                hp[g] = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for x in range(S):
+                    F0[g, x] = tmpF0[x]
+                    F1[g, x] = tmpF1[x]
+                if hp[g]:
+                    for x0 in range(S):
+                        for x1 in range(S):
+                            Pm[g, x0, x1] = tmpP[x0, x1]
+            for g in range(G):
+                hpg = hp[g]
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = F0[g, l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + F1[g, l1]
+                        if hpg:
+                            e += Pm[g, l0, l1]
+                        em[g, s0, s1] = e
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    em[0, s0, s1] = _read_E(E, n, l0, lab1[s1], b)
         if b == 0:
             for s0 in range(n0):
                 i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
                 for s1 in range(n1):
                     i1 = slot_init(kind1, s1, init_copy, init_bottom, ldest)
-                    for g in range(G):
-                        score[s0, s1, g] = em[s0, s1, g] + i0 + i1 if g == 0 else NEG
+                    score[0, s0, s1] = em[0, s0, s1] + i0 + i1
+                    if G == 2:
+                        score[1, s0, s1] = NEG
             continue
         eb = b - 1
         c_stay = astay[eb] + mstay[eb]
         c_swap = astay[eb] + mmove[eb]
         l_ain = ain[eb]
         l_exit = bout[eb] + log_half
-        exp_bout = math.exp(bout[eb])
-        l_bstay = math.log(1.0 - exp_bout) if exp_bout < 1.0 else NEG
+        if bstay is not None:
+            l_bstay = bstay[eb]
+        else:
+            exp_bout = math.exp(bout[eb])
+            l_bstay = math.log1p(-exp_bout) if exp_bout < 1.0 else NEG
         monotone_stay = True
         for l in range(S):
             ls = lstay[eb, l]
@@ -468,392 +612,51 @@ def block_viterbi(
                     TG[h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
         c0 = cur0[eb]
         c1 = cur1[eb]
-        # stage 1: previous source 0 (O(n0 * n1 * G) fast path; exact fallback on ties or non-monotone edges)
-        if kind0 == 0:
+
+        # stage 1: previous source 0 (shared 1-axis contraction helper, A29-S04)
+        for h in range(G):
             for r1 in range(n1):
-                for h in range(G):
-                    r_max = 0
-                    v_max = score[0, r1, h]
-                    v_sec = NEG
-                    for r0 in range(1, n0):
-                        v = score[r0, r1, h]
-                        if v > v_max:
-                            v_sec = v_max
-                            v_max = v
-                            r_max = r0
-                        elif v > v_sec:
-                            v_sec = v
-                    if monotone_stay and v_max > neg_guard and v_sec < v_max - tie3:
-                        for s0 in range(n0):
-                            if s0 == r_max:
-                                A[s0, r1, h] = v_max + lstay[eb, s0]
-                                argA[b, s0, r1, h] = r_max
-                            else:
-                                lm = lmove[eb, s0]
-                                vm = v_max + lm
-                                vs = score[s0, r1, h] + lstay[eb, s0]
-                                if (r_max < s0) != rev:
-                                    k0, v0, k1, v1 = r_max, vm, s0, vs
-                                else:
-                                    k0, v0, k1, v1 = s0, vs, r_max, vm
-                                best = NEG
-                                arg = 0
-                                if v0 > best + tie or (abs(v0 - best) <= tie and k0 == c0 and arg != c0):
-                                    best = v0
-                                    arg = k0
-                                if v1 > best + tie or (abs(v1 - best) <= tie and k1 == c0 and arg != c0):
-                                    best = v1
-                                    arg = k1
-                                A[s0, r1, h] = best
-                                argA[b, s0, r1, h] = arg
-                    else:
-                        for s0 in range(n0):
-                            ls = lstay[eb, s0]
-                            lm = lmove[eb, s0]
-                            best = NEG
-                            arg = 0
-                            for i in range(n0):
-                                r0 = n0 - 1 - i if rev else i
-                                val = score[r0, r1, h] + (ls if r0 == s0 else lm)
-                                preferred = r0 == c0 and arg != c0
-                                if val > best + tie or (abs(val - best) <= tie and preferred):
-                                    best = val
-                                    arg = r0
-                            A[s0, r1, h] = best
-                            argA[b, s0, r1, h] = arg
-        else:
-            for r1 in range(n1):
-                for h in range(G):
-                    r_fmax = 2
-                    v_fmax = score[2, r1, h]
-                    v_fsec = NEG
-                    for r0 in range(3, n0):
-                        v = score[r0, r1, h]
-                        if v > v_fmax:
-                            v_fsec = v_fmax
-                            v_fmax = v
-                            r_fmax = r0
-                        elif v > v_fsec:
-                            v_fsec = v
-                    fast0 = finite_linked and v_fmax > neg_guard and v_fsec < v_fmax - tie3
-                    if fast0:
-                        sc0 = score[0, r1, h]
-                        sc1 = score[1, r1, h]
-                        vf_exit = v_fmax + l_exit
-                        # Copy destinations s0 in {0, 1}: only {0, 1, r_fmax} can win
-                        for s0 in range(2):
-                            v_0 = sc0 + (c_stay if s0 == 0 else c_swap)
-                            v_1 = sc1 + (c_swap if s0 == 0 else c_stay)
-                            best = NEG
-                            arg = 0
-                            if not rev:
-                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
-                                    best = v_0
-                                    arg = 0
-                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
-                                    best = v_1
-                                    arg = 1
-                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c0 and arg != c0):
-                                    best = vf_exit
-                                    arg = r_fmax
-                            else:
-                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c0 and arg != c0):
-                                    best = vf_exit
-                                    arg = r_fmax
-                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
-                                    best = v_1
-                                    arg = 1
-                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
-                                    best = v_0
-                                    arg = 0
-                            A[s0, r1, h] = best
-                            argA[b, s0, r1, h] = arg
-                        # Not-a-copy destinations s0 = 2 + l: only {0, 1, r_fmax, s0} can win
-                        for l in range(S):
-                            s0 = 2 + l
-                            t_ent = l_ain + ldest[l]
-                            v_0 = sc0 + t_ent
-                            v_1 = sc1 + t_ent
-                            best = NEG
-                            arg = 0
-                            if s0 == r_fmax:
-                                v_f = v_fmax + (l_bstay + lstay[eb, l])
-                                if not rev:
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
-                                        best = v_0
-                                        arg = 0
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
-                                        best = v_1
-                                        arg = 1
-                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c0 and arg != c0):
-                                        best = v_f
-                                        arg = r_fmax
-                                else:
-                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c0 and arg != c0):
-                                        best = v_f
-                                        arg = r_fmax
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
-                                        best = v_1
-                                        arg = 1
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
-                                        best = v_0
-                                        arg = 0
-                            else:
-                                v_fm = v_fmax + (l_bstay + lmove[eb, l])
-                                v_fs = score[s0, r1, h] + (l_bstay + lstay[eb, l])
-                                if r_fmax < s0:
-                                    lo_k, lo_v, hi_k, hi_v = r_fmax, v_fm, s0, v_fs
-                                else:
-                                    lo_k, lo_v, hi_k, hi_v = s0, v_fs, r_fmax, v_fm
-                                if not rev:
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
-                                        best = v_0
-                                        arg = 0
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
-                                        best = v_1
-                                        arg = 1
-                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c0 and arg != c0):
-                                        best = lo_v
-                                        arg = lo_k
-                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c0 and arg != c0):
-                                        best = hi_v
-                                        arg = hi_k
-                                else:
-                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c0 and arg != c0):
-                                        best = hi_v
-                                        arg = hi_k
-                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c0 and arg != c0):
-                                        best = lo_v
-                                        arg = lo_k
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c0 and arg != c0):
-                                        best = v_1
-                                        arg = 1
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c0 and arg != c0):
-                                        best = v_0
-                                        arg = 0
-                            A[s0, r1, h] = best
-                            argA[b, s0, r1, h] = arg
-                    else:
-                        for s0 in range(n0):
-                            best = NEG
-                            arg = 0
-                            for i in range(n0):
-                                r0 = n0 - 1 - i if rev else i
-                                if r0 < 2 and s0 < 2:
-                                    t0 = c_stay if r0 == s0 else c_swap
-                                elif r0 < 2:
-                                    t0 = l_ain + ldest[s0 - 2]
-                                elif s0 >= 2:
-                                    t0 = l_bstay + (lstay[eb, s0 - 2] if r0 == s0 else lmove[eb, s0 - 2])
-                                else:
-                                    t0 = l_exit
-                                val = score[r0, r1, h] + t0
-                                preferred = r0 == c0 and arg != c0
-                                if val > best + tie or (abs(val - best) <= tie and preferred):
-                                    best = val
-                                    arg = r0
-                            A[s0, r1, h] = best
-                            argA[b, s0, r1, h] = arg
-        # stage 2: previous source 1 (O(n0 * n1 * G) fast path; exact fallback on ties or non-monotone edges)
-        if kind1 == 0:
+                _contract_slot_1d(
+                    score[h, :, r1], A[h, :, r1], argA[b, h, :, r1],
+                    kind0, n0, S, eb, lstay, lmove, ldest,
+                    c_stay, c_swap, l_ain, l_exit, l_bstay,
+                    c0, tie, tie3, neg_guard, monotone_stay, finite_linked, rev,
+                )
+
+        # stage 2: previous source 1 (unit-stride over r1/s1; shared 1-axis contraction helper, A29-S04)
+        for h in range(G):
             for s0 in range(n0):
-                for h in range(G):
-                    r_max = 0
-                    v_max = A[s0, 0, h]
-                    v_sec = NEG
-                    for r1 in range(1, n1):
-                        v = A[s0, r1, h]
-                        if v > v_max:
-                            v_sec = v_max
-                            v_max = v
-                            r_max = r1
-                        elif v > v_sec:
-                            v_sec = v
-                    if monotone_stay and v_max > neg_guard and v_sec < v_max - tie3:
-                        for s1 in range(n1):
-                            if s1 == r_max:
-                                Bm[s0, s1, h] = v_max + lstay[eb, s1]
-                                argB[b, s0, s1, h] = r_max
-                            else:
-                                lm = lmove[eb, s1]
-                                vm = v_max + lm
-                                vs = A[s0, s1, h] + lstay[eb, s1]
-                                if (r_max < s1) != rev:
-                                    k0, v0, k1, v1 = r_max, vm, s1, vs
-                                else:
-                                    k0, v0, k1, v1 = s1, vs, r_max, vm
-                                best = NEG
-                                arg = 0
-                                if v0 > best + tie or (abs(v0 - best) <= tie and k0 == c1 and arg != c1):
-                                    best = v0
-                                    arg = k0
-                                if v1 > best + tie or (abs(v1 - best) <= tie and k1 == c1 and arg != c1):
-                                    best = v1
-                                    arg = k1
-                                Bm[s0, s1, h] = best
-                                argB[b, s0, s1, h] = arg
-                    else:
-                        for s1 in range(n1):
-                            ls = lstay[eb, s1]
-                            lm = lmove[eb, s1]
-                            best = NEG
-                            arg = 0
-                            for i in range(n1):
-                                r1 = n1 - 1 - i if rev else i
-                                val = A[s0, r1, h] + (ls if r1 == s1 else lm)
-                                preferred = r1 == c1 and arg != c1
-                                if val > best + tie or (abs(val - best) <= tie and preferred):
-                                    best = val
-                                    arg = r1
-                            Bm[s0, s1, h] = best
-                            argB[b, s0, s1, h] = arg
-        else:
+                _contract_slot_1d(
+                    A[h, s0], Bm[h, s0], argB[b, h, s0],
+                    kind1, n1, S, eb, lstay, lmove, ldest,
+                    c_stay, c_swap, l_ain, l_exit, l_bstay,
+                    c1, tie, tie3, neg_guard, monotone_stay, finite_linked, rev,
+                )
+
+        # stage 3: previous gauge (fast path skips argC and TG when G == 1)
+        if G == 1:
             for s0 in range(n0):
-                for h in range(G):
-                    r_fmax = 2
-                    v_fmax = A[s0, 2, h]
-                    v_fsec = NEG
-                    for r1 in range(3, n1):
-                        v = A[s0, r1, h]
-                        if v > v_fmax:
-                            v_fsec = v_fmax
-                            v_fmax = v
-                            r_fmax = r1
-                        elif v > v_fsec:
-                            v_fsec = v
-                    fast1 = finite_linked and v_fmax > neg_guard and v_fsec < v_fmax - tie3
-                    if fast1:
-                        sc0 = A[s0, 0, h]
-                        sc1 = A[s0, 1, h]
-                        vf_exit = v_fmax + l_exit
-                        for s1 in range(2):
-                            v_0 = sc0 + (c_stay if s1 == 0 else c_swap)
-                            v_1 = sc1 + (c_swap if s1 == 0 else c_stay)
-                            best = NEG
-                            arg = 0
-                            if not rev:
-                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
-                                    best = v_0
-                                    arg = 0
-                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
-                                    best = v_1
-                                    arg = 1
-                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c1 and arg != c1):
-                                    best = vf_exit
-                                    arg = r_fmax
-                            else:
-                                if vf_exit > best + tie or (abs(vf_exit - best) <= tie and r_fmax == c1 and arg != c1):
-                                    best = vf_exit
-                                    arg = r_fmax
-                                if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
-                                    best = v_1
-                                    arg = 1
-                                if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
-                                    best = v_0
-                                    arg = 0
-                            Bm[s0, s1, h] = best
-                            argB[b, s0, s1, h] = arg
-                        for l in range(S):
-                            s1 = 2 + l
-                            t_ent = l_ain + ldest[l]
-                            v_0 = sc0 + t_ent
-                            v_1 = sc1 + t_ent
-                            best = NEG
-                            arg = 0
-                            if s1 == r_fmax:
-                                v_f = v_fmax + (l_bstay + lstay[eb, l])
-                                if not rev:
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
-                                        best = v_0
-                                        arg = 0
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
-                                        best = v_1
-                                        arg = 1
-                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c1 and arg != c1):
-                                        best = v_f
-                                        arg = r_fmax
-                                else:
-                                    if v_f > best + tie or (abs(v_f - best) <= tie and r_fmax == c1 and arg != c1):
-                                        best = v_f
-                                        arg = r_fmax
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
-                                        best = v_1
-                                        arg = 1
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
-                                        best = v_0
-                                        arg = 0
-                            else:
-                                v_fm = v_fmax + (l_bstay + lmove[eb, l])
-                                v_fs = A[s0, s1, h] + (l_bstay + lstay[eb, l])
-                                if r_fmax < s1:
-                                    lo_k, lo_v, hi_k, hi_v = r_fmax, v_fm, s1, v_fs
-                                else:
-                                    lo_k, lo_v, hi_k, hi_v = s1, v_fs, r_fmax, v_fm
-                                if not rev:
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
-                                        best = v_0
-                                        arg = 0
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
-                                        best = v_1
-                                        arg = 1
-                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c1 and arg != c1):
-                                        best = lo_v
-                                        arg = lo_k
-                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c1 and arg != c1):
-                                        best = hi_v
-                                        arg = hi_k
-                                else:
-                                    if hi_v > best + tie or (abs(hi_v - best) <= tie and hi_k == c1 and arg != c1):
-                                        best = hi_v
-                                        arg = hi_k
-                                    if lo_v > best + tie or (abs(lo_v - best) <= tie and lo_k == c1 and arg != c1):
-                                        best = lo_v
-                                        arg = lo_k
-                                    if v_1 > best + tie or (abs(v_1 - best) <= tie and 1 == c1 and arg != c1):
-                                        best = v_1
-                                        arg = 1
-                                    if v_0 > best + tie or (abs(v_0 - best) <= tie and 0 == c1 and arg != c1):
-                                        best = v_0
-                                        arg = 0
-                            Bm[s0, s1, h] = best
-                            argB[b, s0, s1, h] = arg
+                for s1 in range(n1):
+                    val = Bm[0, s0, s1]
+                    score[0, s0, s1] = (val if val > NEG + tie else NEG) + em[0, s0, s1]
+        else:
+            t00, t01 = TG[0, 0], TG[0, 1]
+            t10, t11 = TG[1, 0], TG[1, 1]
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bm0 = Bm[0, s0, s1]
+                    bm1 = Bm[1, s0, s1]
+                    if not rev:
+                        b0, a0_g = _pick2(z0, bm0 + t00, z1, bm1 + t10, z0, tie)
+                        b1, a1_g = _pick2(z0, bm0 + t01, z1, bm1 + t11, z1, tie)
                     else:
-                        for s1 in range(n1):
-                            best = NEG
-                            arg = 0
-                            for i in range(n1):
-                                r1 = n1 - 1 - i if rev else i
-                                if r1 < 2 and s1 < 2:
-                                    t1 = c_stay if r1 == s1 else c_swap
-                                elif r1 < 2:
-                                    t1 = l_ain + ldest[s1 - 2]
-                                elif s1 >= 2:
-                                    t1 = l_bstay + (lstay[eb, s1 - 2] if r1 == s1 else lmove[eb, s1 - 2])
-                                else:
-                                    t1 = l_exit
-                                val = A[s0, r1, h] + t1
-                                preferred = r1 == c1 and arg != c1
-                                if val > best + tie or (abs(val - best) <= tie and preferred):
-                                    best = val
-                                    arg = r1
-                            Bm[s0, s1, h] = best
-                            argB[b, s0, s1, h] = arg
-        # stage 3: previous gauge
-        for s0 in range(n0):
-            for s1 in range(n1):
-                for g in range(G):
-                    best = NEG
-                    arg = 0
-                    for i in range(G):
-                        h = G - 1 - i if rev else i
-                        val = Bm[s0, s1, h] + TG[h, g]
-                        preferred = h == g and arg != g
-                        taken = val > best + tie or (abs(val - best) <= tie and preferred)
-                        if taken:
-                            best = val
-                            arg = h
-                    score[s0, s1, g] = best + em[s0, s1, g]
-                    argC[b, s0, s1, g] = arg
+                        b0, a0_g = _pick2(z1, bm1 + t10, z0, bm0 + t00, z0, tie)
+                        b1, a1_g = _pick2(z1, bm1 + t11, z0, bm0 + t01, z1, tie)
+                    score[0, s0, s1] = b0 + em[0, s0, s1]
+                    score[1, s0, s1] = b1 + em[1, s0, s1]
+                    argC[b, s0, s1, 0] = a0_g
+                    argC[b, s0, s1, 1] = a1_g
+
     best = NEG
     a0 = 0
     a1 = 0
@@ -864,11 +667,9 @@ def block_viterbi(
             s1 = n1 - 1 - i1 if rev else i1
             for ig in range(G):
                 g = G - 1 - ig if rev else ig
-                val = score[s0, s1, g]
+                val = score[g, s0, s1]
                 keep = s0 == cur0[B - 1] and s1 == cur1[B - 1] and g == 0
-                preferred = keep
-                taken = val > best + tie or (abs(val - best) <= tie and preferred)
-                if taken:
+                if val > best + tie or (abs(val - best) <= tie and keep):
                     best = val
                     a0 = s0
                     a1 = s1
@@ -883,15 +684,15 @@ def block_viterbi(
         gpath[b] = g
         if b == 0:
             break
-        h = argC[b, s0, s1, g]
-        r1 = argB[b, s0, s1, h]
-        r0 = argA[b, s0, r1, h]
+        h = 0 if G == 1 else argC[b, s0, s1, g]
+        r1 = argB[b, h, s0, s1]
+        r0 = argA[b, h, s0, r1]
         s0, s1, g = r0, r1, h
     return path0, path1, gpath, best
 
 
 @kernel(overloads=_OVERLOADS["objective"], cache=True, nogil=True)
-def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest):
+def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
     """The joint log posterior (up to constants) of the current configuration: the sum of every sample's terms
     (row_terms), O(N B). The ascent evaluates moves by row_terms of the samples they change; this is its reference."""
     N = X.shape[0]
@@ -899,7 +700,7 @@ def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_c
     total = 0.0
     for n in range(N):
         for b in range(B):
-            total += E[n, X[n, 0, b], X[n, 1, b], b]
+            total += _read_E(E, n, X[n, 0, b], X[n, 1, b], b)
         for k in range(2):
             p = par[n, k]
             if p >= 0:
@@ -914,12 +715,12 @@ def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_c
                     t = V[n, k, b]
                     ss = s if s < 2 else 2 + X[n, k, b - 1]
                     tt = t if t < 2 else 2 + X[n, k, b]
-                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
+                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
     return total
 
 
 @kernel(overloads=_OVERLOADS["row_terms"], cache=True, nogil=True)
-def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest):
+def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
     """float64 [R]: the objective's terms of samples ``rows`` [R] in the configuration X int64 [R, 2, B], V int8
     [R, 2, B] (row i holds sample rows[i]): its emissions, its homologues' label or chain transitions and its linked
     homologues' initial terms. A sample's terms read only its own labels and chains (a linked homologue's transitions
@@ -933,7 +734,7 @@ def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, 
         n = rows[i]
         total = 0.0
         for b in range(B):
-            total += E[n, X[i, 0, b], X[i, 1, b], b]
+            total += _read_E(E, n, X[i, 0, b], X[i, 1, b], b)
         for k in range(2):
             p = par[n, k]
             if p >= 0:
@@ -948,12 +749,13 @@ def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, 
                     t = V[i, k, b]
                     ss = s if s < 2 else 2 + X[i, k, b - 1]
                     tt = t if t < 2 else 2 + X[i, k, b]
-                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest)
+                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
         out[i] = total
     return out
 
 
 __all__ = [
+    "unpack_emissions_f32",
     "evidence_terms",
     "subtree_terms",
     "slot_label",

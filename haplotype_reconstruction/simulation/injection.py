@@ -17,10 +17,11 @@ Patterns (``ReadModel.injected_outlier_pattern``) at the setting r:
   1 - (1 - r / 5) ** 5, slightly below r;
 * misspecified: as uniform, but half of the replacements are forced heterozygous ((0, 1) or (1, 0) at 1 / 2 each);
 * stretch: unexplained stretches of one homologue (model audit section D, release 4.30). Each of a sample's two
-  homologues independently starts a stretch at a site with probability r / STRETCH_SITES; its length is geometric
-  with mean STRETCH_SITES sites; inside it that homologue's allele at every site is an independent draw from the
-  cohort's ALT allele frequency there (the other homologue is untouched). About a share r of each homologue's sites
-  lies in a stretch. The mask marks the cells with a stretch on either homologue.
+  homologues independently follows a stationary discrete Boolean model of geometric stretches (mean STRETCH_SITES
+  sites, including left-boundary residual stretches) calibrated with per-homologue hazard -log(1 - r) / 2 so every
+  site (including site 0) has total mask probability r across the two homologues; inside a stretch that homologue's
+  allele at every site is an independent draw from the cohort's ALT allele frequency there (the other homologue is
+  untouched). The mask marks the cells with a stretch on either homologue.
 
 Every sample draws from its own stream (simulation.injected_outliers, the contig seed and the sample's index in the
 call), and the law is that of the samples passed. The whole analysed cohort is therefore injected in one call (as
@@ -32,6 +33,7 @@ Truth keeps the original alleles (ancestry), the replaced ones and the mask (sim
 from __future__ import annotations
 
 import hashlib
+import math
 
 import numpy as np
 from numpy.typing import NDArray
@@ -86,15 +88,34 @@ def inject(
     for n in range(samples):
         rng = stream("simulation.injected_outliers", seed=seed, index=n)
         if pattern == "stretch":
+            if rate >= 1.0:
+                for out in (out0, out1):
+                    out[n, :] = (rng.random(sites) < alt_frequency).astype(np.int8)
+                mask[n, :] = True
+                continue
+            # Stationary discrete Boolean model: Poisson(hazard) residual stretches at site 0 plus
+            # Poisson(hazard / STRETCH_SITES) new starts per subsequent site, with Geometric(1 / STRETCH_SITES)
+            # lengths. Per-homologue uncovered probability is exp(-hazard) = sqrt(1 - rate) at every site,
+            # so P(mask[n, s]) = 1 - exp(-2 * hazard) = rate uniformly (including site 0).
+            hazard = -0.5 * math.log1p(-rate)
+            start_rate = hazard / STRETCH_SITES
             for out in (out0, out1):  # the two homologues independently, in this fixed order
-                starts = np.flatnonzero(rng.random(sites) < rate / STRETCH_SITES)
-                lengths = rng.geometric(1.0 / STRETCH_SITES, size=len(starts))
                 hit = np.zeros(sites, dtype=np.bool_)
-                for s, length in zip(starts, lengths):
-                    hit[s : s + int(length)] = True
+                k0 = int(rng.poisson(hazard))
+                if k0:
+                    max_res = int(rng.geometric(1.0 / STRETCH_SITES, size=k0).max())
+                    hit[: min(sites, max_res)] = True
+                if sites > 1:
+                    counts = rng.poisson(start_rate, size=sites - 1)
+                    if counts.any():
+                        starts = np.repeat(np.arange(1, sites, dtype=np.int64), counts)
+                        lengths = rng.geometric(1.0 / STRETCH_SITES, size=len(starts))
+                        for s, length in zip(starts.tolist(), lengths.tolist(), strict=True):
+                            hit[s : min(sites, s + length)] = True
                 at = np.flatnonzero(hit)
-                out[n, at] = (rng.random(len(at)) < alt_frequency[at]).astype(np.int8)
-                mask[n, at] = True
+                if len(at):
+                    out[n, at] = (rng.random(len(at)) < alt_frequency[at]).astype(np.int8)
+                    mask[n, at] = True
             continue
         if pattern == "clustered":
             starts = np.flatnonzero(rng.random(sites) < rate / RUN_SITES)

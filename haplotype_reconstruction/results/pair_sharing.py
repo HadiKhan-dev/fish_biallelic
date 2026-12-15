@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..contracts.genetic_map import GeneticMapSet
+from ..contracts.genetic_map import GeneticMap, GeneticMapSet
 from ..contracts.pair_sharing import PairSharing, contig_pair_lengths
 from ..core.digest import json_digest
 from ..core.errors import InvariantError, SettingsError
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from ..contracts.painting import Painting
     from .reader import Results
 
-__all__ = ["painting_calls", "pair_sharing", "working_maps"]
+__all__ = ["painting_calls", "pair_sharing", "verified_working_map", "working_maps"]
 
 
 def painting_calls(results: Results, contig: str) -> Painting | None:
@@ -46,12 +46,24 @@ def working_maps(results: Results, genetic_maps: GeneticMapSet) -> GeneticMapSet
     return genetic_maps.with_fallback_rate(families.rate.working_rate_cm_per_mb)
 
 
+def verify_map_identity(results: Results, genetic_maps: GeneticMapSet, contig: str) -> None:
+    """Refuse a genetic map whose identity differs from the contig's bound manifest identity."""
+    bound = results.manifest["map_identities"]
+    if contig not in bound or json_digest(genetic_maps.identity(contig)) != bound[contig]:
+        raise SettingsError(f"{contig}: the supplied genetic map is not the run's configured map")
+
+
+def verified_working_map(results: Results, genetic_maps: GeneticMapSet, contig: str) -> GeneticMap:
+    """Verify ``genetic_maps`` against the run's bound manifest identity and return ``contig``'s working map."""
+    verify_map_identity(results, genetic_maps, contig)
+    return working_maps(results, genetic_maps).for_contig(contig)
+
+
 def pair_sharing(results: Results, genetic_maps: GeneticMapSet, contig: str | None = None) -> PairSharing | None:
     """One included contig's pair sharing, or (``contig`` None) the sum over the included contigs that have a
     painting, in their bound order; None when none has one. ``genetic_maps`` are the run's configured maps."""
     if contig is not None and contig not in results.contigs:
         raise SettingsError(f"{contig}: not an included contig of this run")
-    bound = results.manifest["map_identities"]
     working = None
 
     def part(name: str) -> PairSharing | None:
@@ -59,8 +71,7 @@ def pair_sharing(results: Results, genetic_maps: GeneticMapSet, contig: str | No
         painting = painting_calls(results, name)
         if painting is None:
             return None
-        if json_digest(genetic_maps.identity(name)) != bound[name]:
-            raise SettingsError(f"{name}: the supplied genetic map is not the run's configured map")
+        verify_map_identity(results, genetic_maps, name)
         working = working_maps(results, genetic_maps) if working is None else working
         return PairSharing(painting.sample_ids, (name,), contig_pair_lengths(painting, working.for_contig(name)))
 

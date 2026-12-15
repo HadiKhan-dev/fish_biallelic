@@ -37,6 +37,7 @@ import numpy as np
 
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, misread_matrix
+from ..shared.parameters import YIELD_LOG_FLOOR
 from ..shared.yield_loss import PhaseYieldContext, patch_allele_evidence_yield, sample_yield_carrier_terms
 from .parameters import EVIDENCE_CHUNK, FLIP_CEILING, FLIP_NEGLIGIBLE, LOGIT_LIMIT, PRIOR_BOUNDS
 
@@ -66,10 +67,13 @@ def _robust_log(gl, cohort, eps, allele_misread=0.0):
     """log of the mixed likelihoods (1 - eps) K_d L + eps B, B = q . L (science.shared.observation); gl [..., L, 3],
     cohort [L, 3]."""
     gl = np.asarray(gl, dtype=np.float64)
+    flat = ~(np.all(np.isfinite(gl), axis=-1) & (gl.max(axis=-1) > 0.0))
+    if flat.any():
+        gl = np.where(flat[..., None], 1.0, gl)
     background = background_likelihoods(gl, cohort)
     if allele_misread != 0.0:
         gl = gl @ misread_matrix(allele_misread).T
-    return np.log((1.0 - eps) * gl + eps * background[..., None])
+    return np.log(np.maximum((1.0 - eps) * gl + eps * background[..., None], YIELD_LOG_FLOOR))
 
 
 def _terms(lab0, lab1, alleles_0, alleles_1, lg):
@@ -167,7 +171,8 @@ def allele_evidence(
 def flip_probabilities(evidence: np.ndarray, alleles: np.ndarray, logit_prior: float) -> np.ndarray:
     """float64 [S, m]: capped empirical-Bayes per-copy disagreement with the selected allele [S, m] (-1: 0).
     Evidence [S, m] may have the sample's direct term removed; carrier/panel selection stays conditioned upon."""
-    p_one = 1.0 / (1.0 + np.exp(-np.clip(logit_prior + evidence, -LOGIT_LIMIT, LOGIT_LIMIT)))
+    ev = np.where(np.isfinite(evidence), evidence, 0.0)
+    p_one = 1.0 / (1.0 + np.exp(-np.clip(logit_prior + ev, -LOGIT_LIMIT, LOGIT_LIMIT)))
     flips = np.where(alleles == 1, 1.0 - p_one, p_one)
     flips = np.minimum(flips, FLIP_CEILING)
     flips[(flips < FLIP_NEGLIGIBLE) | (alleles < 0)] = 0.0

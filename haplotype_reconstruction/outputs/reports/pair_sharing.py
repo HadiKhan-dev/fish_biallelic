@@ -24,8 +24,8 @@ import numpy as np
 from ...contracts.pair_sharing import LENGTHS, PairSharing, contig_pair_lengths
 from ...core.errors import InvariantError
 from ...core.files import atomic_path
-from ...results.pair_sharing import painting_calls, working_maps
-from .tables import write_frame
+from ...results.pair_sharing import painting_calls, verified_working_map
+from .tables import stream_concat_csv, write_frame
 
 if TYPE_CHECKING:
     from ...contracts.genetic_map import GeneticMapSet
@@ -78,7 +78,7 @@ def contig_pair_sharing(
     painting = painting_calls(results, contig)
     if painting is None or painting.sample_ids != tuple(results.manifest["sample_ids"]):
         raise InvariantError(f"{contig}: pair sharing needs the contig's published painting on the run's sample axis")
-    lengths = contig_pair_lengths(painting, working_maps(results, genetic_maps).for_contig(contig))
+    lengths = contig_pair_lengths(painting, verified_working_map(results, genetic_maps, contig))
     frame = pair_frame(PairSharing(painting.sample_ids, (contig,), lengths), results.input_sample_ids)
     frame.insert(0, "contig", contig)
     output = Path(output)
@@ -110,13 +110,11 @@ def write_pair_sharing(
         written = [write_frame(directory / GENOME_TABLE, genome)]
         # The parts share one header (this module wrote them): keep the first, append the others' rows unchanged.
         path = directory / CHROMOSOME_TABLE
-        with atomic_path(path) as temporary, temporary.open("wb") as target:
-            for index, (_, paths) in enumerate(parts):
-                with Path(paths["rows"]).open("rb") as source:
-                    header = source.readline()
-                    if index == 0:
-                        target.write(header)
-                    shutil.copyfileobj(source, target)
+        row_paths = [Path(paths["rows"]) for _, paths in parts]
+        with row_paths[0].open("rb") as first:
+            header = first.readline()
+        with atomic_path(path) as temporary:
+            stream_concat_csv(row_paths, temporary, header)
         written.append(path)
     finally:
         for parent in {Path(path).parent for _, paths in parts for path in paths.values()}:

@@ -47,9 +47,9 @@ def edge_rates(painted: PhasePainting, genetic_map: PhaseMap, config: PhaseParam
     mu = 1.0 / float(config.failure_length)
     share = lam / (lam + mu)
     z = np.maximum(-np.expm1(-(lam + mu) * morgans), NOT_COPY_TRANSITION_MINIMUM)
-    alpha = share * z
-    # (1 - share) z rounds to 1 only for a failure rate many orders below any supported value; the largest double
-    # below 1 keeps the not-a-copy stay log finite there (log of the smallest representable stay)
+    # Clamp both transition probabilities below 1 so stay logs log(1 - alpha) and log(1 - beta) remain finite even
+    # at extreme failure rates / map distances.
+    alpha = np.minimum(share * z, np.nextafter(1.0, 0.0))
     beta = np.minimum((1.0 - share) * z, np.nextafter(1.0, 0.0))
     return PhaseRates(reset, theta_m, alpha, beta, destination)
 

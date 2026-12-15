@@ -40,7 +40,7 @@ def read_breakpoint_table(path: str | Path) -> BreakpointTable:
     rows = []
     header = None
     try:
-        handle = open(path, encoding="utf-8")
+        handle = open(path, encoding="utf-8-sig")
     except OSError as error:
         raise SettingsError(f"{path}: {error}") from error
     with handle:
@@ -56,6 +56,8 @@ def read_breakpoint_table(path: str | Path) -> BreakpointTable:
                 continue
             if len(fields) < 3:
                 raise SettingsError(f"{path}:{number}: breakpoint row needs chrom, start, end")
+            if not fields[0]:
+                raise SettingsError(f"{path}:{number}: breakpoint chromosome must be nonempty")
             try:
                 start, end = int(fields[1]), int(fields[2])
             except ValueError as error:

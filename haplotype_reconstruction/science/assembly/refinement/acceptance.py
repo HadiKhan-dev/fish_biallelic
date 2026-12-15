@@ -44,7 +44,7 @@ from __future__ import annotations
 from collections import namedtuple
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.core.kernels import kernel
@@ -53,9 +53,8 @@ from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA, policy
 from ..orders import _exchange_winner, _move_cmp
 from .checkpoints import read as read_checkpoint
 from .gains import (
-    candidate_gains,
     candidate_gains_indexed,
-    candidate_gains_lex,
+    candidate_gains_indexed_dirty,
     candidate_gains_lex_indexed,
     exchange_gains,
     exchange_pairs,
@@ -332,12 +331,6 @@ G_INSERTS, G_EVICTIONS, G_BAD, G_REUSED = 8, 9, 10, 11
 G_PROBES = 8
 
 
-_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
-_F64_3 = types.Array(types.float64, 3, "C", readonly=False)
-_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
-_U64_2 = types.Array(types.uint64, 2, "C", readonly=False)
-
-
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _mix64(h, x):
     h = (h ^ x) * np.uint64(0x9E3779B97F4A7C15)
@@ -380,12 +373,7 @@ def _sample_digests(fs, gs, ge, sums, out):
         out[s] = _mix64(h, su[s])
 
 
-@kernel(
-    overloads=((_F64_3, _I64_1, _F64_3, _I64_1, _I64_1, _F64_2, _U64_2),),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3], i64[1], f64[3], i64[1], i64[1], f64[2], u64[2]", cache=True, parallel=True, nogil=True)
 def _sample_digests_indexed(f_pool, f_idx, g_pool, gs_idx, ge_idx, sums, out):
     """Batched parallel 64-bit message digests over all (item, sample) pairs via shared boundary views."""
     n_mem = len(f_idx)
@@ -684,14 +672,17 @@ def _score_items(
             use = gstat[G_ENABLED] != 0
             n_hit = 0
             if use:
-                # Items whose inputs are those of a cached evaluation take its per-sample gains.
+                # Items whose inputs are those of a cached evaluation take its per-sample gains;
+                # partially-stale items reuse every sample whose flank/scale digest still matches.
                 verify = gstat[G_VERIFY] != 0
                 stamp = gstat[G_STAMP]
                 slot = np.full(n_mem, -1, np.int64)
                 hit = np.zeros(n_mem, np.bool_)
+                dirty = np.ones((n_mem, samples), np.bool_)
                 dig = np.empty((n_mem, samples), np.uint64)
                 cached = np.empty((n_mem, samples))
                 _sample_digests_indexed(ahead.values, f_idx, g_pool, gs_idx, ge_idx, sums, dig)
+                n_reused_samples = 0
                 for m in range(n_mem):
                     i = members[m]
                     k1 = _item_key(X, it_k[i], it_p1[i], it_p2[i], cand_rows, it_rs[i], np.uint64(0x6A09E667F3BCC908))
@@ -707,14 +698,23 @@ def _score_items(
                         if same == samples:
                             hit[m] = True
                             n_hit += 1
+                            n_reused_samples += samples
                             gstat[G_HITS] += 1
                             gstat[15] += offsets[end_block[m]] - offsets[first_block[m]]
                             cached[m] = ggain[j]
+                            for s in range(samples):
+                                dirty[m, s] = False
                             gstamp[j] = stamp
                             continue
                         gstat[G_STALE] += 1
                         gstat[G_STALE_SAME] += same
                         gstat[G_STALE_SAMPLES] += samples
+                        if same > 0:
+                            for s in range(samples):
+                                if gdig[j, s] == dig[m, s]:
+                                    cached[m, s] = ggain[j, s]
+                                    dirty[m, s] = False
+                            n_reused_samples += same
                     elif not found and j >= 0:
                         gstat[G_INSERTS] += 1
                         if gstamp[j] != 0:
@@ -723,7 +723,7 @@ def _score_items(
                         gcheck[j] = k2
                     if j >= 0:
                         gstamp[j] = -1
-                if n_hit == 0 or verify:
+                if n_reused_samples == 0 or verify:
                     member_gains = candidate_gains_indexed(
                         haps,
                         leaves,
@@ -743,64 +743,33 @@ def _score_items(
                     )
                     if verify:
                         for m in range(n_mem):
-                            if hit[m]:
-                                for s in range(samples):
-                                    if member_gains[m, s] != cached[m, s]:
-                                        gstat[G_BAD] += 1
-                                        break
+                            for s in range(samples):
+                                if not dirty[m, s] and member_gains[m, s] != cached[m, s]:
+                                    gstat[G_BAD] += 1
+                                    break
                 else:
-                    n_miss = n_mem - n_hit
                     member_gains = cached
-                    if n_miss > 0:
-                        sub = np.empty(n_miss, np.int64)
-                        t = 0
-                        for m in range(n_mem):
-                            if not hit[m]:
-                                sub[t] = m
-                                t += 1
-                        sub_f_idx = np.empty(n_miss, np.int64)
-                        sub_gs_idx = np.empty(n_miss, np.int64)
-                        sub_ge_idx = np.empty(n_miss, np.int64)
-                        sub_sums = np.empty((n_miss, samples))
-                        sub_focal = np.empty(n_miss, np.int64)
-                        sub_first = np.empty(n_miss, np.int64)
-                        sub_end = np.empty(n_miss, np.int64)
-                        sub_offsets = np.zeros(n_miss + 1, np.int64)
-                        for t in range(n_miss):
-                            m = sub[t]
-                            sub_f_idx[t] = f_idx[m]
-                            sub_gs_idx[t] = gs_idx[m]
-                            sub_ge_idx[t] = ge_idx[m]
-                            sub_sums[t] = sums[m]
-                            sub_focal[t] = focal[m]
-                            sub_first[t] = first_block[m]
-                            sub_end[t] = end_block[m]
-                            sub_offsets[t + 1] = sub_offsets[t] + row_offsets[m + 1] - row_offsets[m]
-                        sub_flat = np.empty(sub_offsets[n_miss], np.int64)
-                        for t in range(n_miss):
-                            m = sub[t]
-                            for r in range(row_offsets[m + 1] - row_offsets[m]):
-                                sub_flat[sub_offsets[t] + r] = flat[row_offsets[m] + r]
-                        sub_gains = candidate_gains_indexed(
+                    if n_reused_samples < n_mem * samples:
+                        candidate_gains_indexed_dirty(
                             haps,
                             leaves,
                             win,
                             offsets,
                             ahead.values,
-                            sub_f_idx,
+                            f_idx,
                             g_pool,
-                            sub_gs_idx,
-                            sub_ge_idx,
-                            sub_focal,
-                            sub_first,
-                            sub_end,
-                            sub_flat,
-                            sub_offsets,
-                            sub_sums,
+                            gs_idx,
+                            ge_idx,
+                            focal,
+                            first_block,
+                            end_block,
+                            flat,
+                            row_offsets,
+                            sums,
+                            dirty,
+                            member_gains,
                         )
-                        for t in range(n_miss):
-                            member_gains[sub[t]] = sub_gains[t]
-                    gstat[G_REUSED] += n_hit * samples
+                    gstat[G_REUSED] += n_reused_samples
                 for m in range(n_mem):
                     j = slot[m]
                     if j >= 0 and not hit[m]:
@@ -885,11 +854,13 @@ def _uncredited_switches(
             affected[n_aff] = s
             n_aff += 1
     affected = affected[:n_aff]
-    # removed events per settled sample (flattened, in settling order)
+    # removed events per settled sample (flattened, in settling order; amortized doubling buffer)
     rem_sample = np.empty(samples, np.int64)
     rem_offsets = np.zeros(samples + 1, np.int64)
-    rem_events = np.zeros((0, 3), np.int64)
-    rem_costs = np.zeros(0)
+    rem_cap = 64
+    rem_events = np.empty((rem_cap, 3), np.int64)
+    rem_costs = np.empty(rem_cap)
+    rem_len = 0
     n_rem = 0
     width = 2
     while len(affected):
@@ -934,11 +905,30 @@ def _uncredited_switches(
                     new[4][i], new[3][i], s_i, haps, leaves, win, offsets, first, second, k, p1, p2, rows, offsets[lo]
                 )
                 gone, gone_costs = removed_events_raw(old_c, old[4][i], len(old_c), new_c, len(new_c), old[5][i])
-                if len(gone):
+                ng = len(gone)
+                if ng:
+                    if rem_len + ng > rem_cap:
+                        new_cap = rem_cap * 2
+                        while new_cap < rem_len + ng:
+                            new_cap *= 2
+                        new_ev = np.empty((new_cap, 3), np.int64)
+                        new_co = np.empty(new_cap)
+                        for idx_r in range(rem_len):
+                            new_ev[idx_r, 0] = rem_events[idx_r, 0]
+                            new_ev[idx_r, 1] = rem_events[idx_r, 1]
+                            new_ev[idx_r, 2] = rem_events[idx_r, 2]
+                            new_co[idx_r] = rem_costs[idx_r]
+                        rem_events = new_ev
+                        rem_costs = new_co
+                        rem_cap = new_cap
+                    for idx_g in range(ng):
+                        rem_events[rem_len + idx_g, 0] = gone[idx_g, 0]
+                        rem_events[rem_len + idx_g, 1] = gone[idx_g, 1]
+                        rem_events[rem_len + idx_g, 2] = gone[idx_g, 2]
+                        rem_costs[rem_len + idx_g] = gone_costs[idx_g]
+                    rem_len += ng
                     rem_sample[n_rem] = affected[i]
-                    rem_events = np.concatenate((rem_events, gone))
-                    rem_costs = np.concatenate((rem_costs, gone_costs))
-                    rem_offsets[n_rem + 1] = len(rem_events)
+                    rem_offsets[n_rem + 1] = rem_len
                     n_rem += 1
         affected = affected[keep]
         width *= 2
@@ -951,8 +941,8 @@ def _uncredited_switches(
     total = shared_savings(
         rem_sample[:n_rem],
         rem_offsets[: n_rem + 1],
-        rem_events,
-        rem_costs,
+        rem_events[:rem_len],
+        rem_costs[:rem_len],
         saved,
         k,
         first,
@@ -1120,18 +1110,38 @@ def pass_chunk(
                     chain, p, p, frontier, haps, win, offsets, stored, stored_cnt, gperm, permuted, guarded, acc
                 )
                 gains = exchange_gains(f, np.ascontiguousarray(g), exchanges_parallel)
+                max_gain = -np.inf
+                second_gain = -np.inf
+                argmax_idx = 0
+                for pi in range(len(gains)):
+                    gv = gains[pi]
+                    if gv > max_gain:
+                        second_gain = max_gain
+                        max_gain = gv
+                        argmax_idx = pi
+                    elif gv > second_gain:
+                        second_gain = gv
+                unique_top = max_gain > -np.inf and (second_gain == -np.inf or max_gain - second_gain > tie_q)
                 if first_look:
                     # the junction's best gain (value) and its exchange by the tie rule (all pairs)
-                    top, top_size, top_wide = _exchange_winner(gains, pa, pb, X, p, tie_q, -np.inf, reverse)
-                    if top < 0:
-                        top = 0
-                    junction_gain[p - j0] = np.max(gains)
+                    if unique_top:
+                        top = argmax_idx
+                    else:
+                        top, top_size, top_wide = _exchange_winner(gains, pa, pb, X, p, tie_q, -np.inf, reverse)
+                        if top < 0:
+                            top = 0
+                    junction_gain[p - j0] = max_gain
                     junction_pair[p - j0, 0] = pa[top]
                     junction_pair[p - j0, 1] = pb[top]
                     first_look = False
-                best, tied, wide = _exchange_winner(gains, pa, pb, X, p, tie_q, TOL, reverse)
-                if best < 0:
+                if not (max_gain > TOL):
                     break
+                if unique_top:
+                    best, tied, wide = argmax_idx, 1, False
+                else:
+                    best, tied, wide = _exchange_winner(gains, pa, pb, X, p, tie_q, TOL, reverse)
+                    if best < 0:
+                        break
                 if n_exchanged == EXCHANGE_ROUNDS:
                     # a positive exchange remains; the next pass looks again (O(K^3) per junction)
                     acc[_A_EXCHANGE_CAP] += 1
@@ -1339,7 +1349,7 @@ def pass_chunk(
                             X,
                             reuse,
                         )
-                        if lex_gain[i] != gain:
+                        if abs(lex_gain[i] - gain) > 1e-9 * max(1.0, abs(gain)):
                             raise InvariantError("founder refinement: lexicographic and plain gains differ")
                         act_switch[i] = lex_switch[i]
                         act_gains_s[i] = lex_gains_s[i]

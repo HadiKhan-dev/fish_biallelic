@@ -19,6 +19,7 @@ import fcntl
 import os
 import pickle
 import struct
+import threading
 import tracemalloc
 import zlib
 from pathlib import Path
@@ -78,15 +79,20 @@ def test_b037_put_many_single_flock_single_sync_and_wave1_invariants(tmp_path, m
     real_fsync = container._fsync
     real_sync = CheckpointFile._sync
 
+    # Count only this thread's calls: a background thread left by an earlier test in the same xdist worker (e.g. the
+    # memory governor's shared-ledger flock) must not inflate the publish path's lock and fsync counts.
+    caller = threading.get_ident()
+
     def spy_flock(fd, op):
         nonlocal lock_ex_calls
-        if (op & fcntl.LOCK_EX) == fcntl.LOCK_EX and not (op & fcntl.LOCK_NB):
+        if threading.get_ident() == caller and (op & fcntl.LOCK_EX) == fcntl.LOCK_EX and not (op & fcntl.LOCK_NB):
             lock_ex_calls += 1
         return real_flock(fd, op)
 
     def spy_fsync(fd):
         nonlocal fsync_calls
-        fsync_calls += 1
+        if threading.get_ident() == caller:
+            fsync_calls += 1
         return real_fsync(fd)
 
     def spy_sync(self, fd, index, end):
@@ -568,15 +574,20 @@ def test_b037_publish_many_idempotence_conflict_atomicity_and_namespaced(tmp_pat
     real_flock = fcntl.flock
     real_fsync = container._fsync
 
+    # Count only this thread's calls: a background thread left by an earlier test in the same xdist worker (e.g. the
+    # memory governor's shared-ledger flock) must not inflate the publish path's lock and fsync counts.
+    caller = threading.get_ident()
+
     def spy_flock(fd, op):
         nonlocal lock_ex_calls
-        if (op & fcntl.LOCK_EX) == fcntl.LOCK_EX and not (op & fcntl.LOCK_NB):
+        if threading.get_ident() == caller and (op & fcntl.LOCK_EX) == fcntl.LOCK_EX and not (op & fcntl.LOCK_NB):
             lock_ex_calls += 1
         return real_flock(fd, op)
 
     def spy_fsync(fd):
         nonlocal fsync_calls
-        fsync_calls += 1
+        if threading.get_ident() == caller:
+            fsync_calls += 1
         return real_fsync(fd)
 
     monkeypatch.setattr(fcntl, "flock", spy_flock)

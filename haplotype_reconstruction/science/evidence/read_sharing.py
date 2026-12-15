@@ -123,7 +123,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...core.kernels import kernel
 from .parameters import (
@@ -153,64 +153,88 @@ def lag_edges(span_bp: int) -> np.ndarray:
 
 
 @kernel(
-    overloads=(
-        (
-            types.Array(types.int64, 2, "C", readonly=True), types.Array(types.float64, 1, "C", readonly=True),
-            types.Array(types.float64, 1, "C", readonly=True), types.Array(types.int64, 1, "C", readonly=True),
-            types.Array(types.int64, 1, "C", readonly=True), types.Array(types.float64, 2, "C"),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    overloads="i64[2]:ro|i32[2]:ro, f64[1]:ro, f64[1]:ro, i64[1]:ro, i64[1]:ro, f64[2]",
+    cache=True, parallel=True, nogil=True,
 )
 def _pair_sums(depth, share, site_total, positions, edges, out):
     """out[i, 0] = sum_s e_is^2 and out[i, k + 1] = sum over the pairs s < t with edges[k] <= x_t - x_s < edges[k + 1]
-    of e_is e_it, e_is = depth[i, s] - share[i] site_total[s]. Every pair is counted: the partners of s in a bin are
-    consecutive sites, so their sum is a difference of the prefix sums of e, and the bin boundaries only move forward
-    with s (one sweep per sample). Samples are independent (parallel over samples)."""
+    of e_is e_it, e_is = depth[i, s] - share[i] site_total[s]. Computes site-tile bin pointers once per tile and
+    reuses them across sample batches, keeping prefix scratch bounded and summing tiles in fixed order."""
     n_samples, n_sites = depth.shape
     n_edges = edges.shape[0]
-    for i in prange(n_samples):
-        prefix = np.empty(n_sites + 1)
-        prefix[0] = 0.0
-        square = 0.0
-        for s in range(n_sites):
-            e = depth[i, s] - share[i] * site_total[s]
-            prefix[s + 1] = prefix[s] + e
-            square += e * e
-        out[i, 0] = square
-        pointer = np.zeros(n_edges, dtype=np.int64)
-        sums = np.zeros(n_edges - 1)
-        for s in range(n_sites):
-            e = depth[i, s] - share[i] * site_total[s]
-            x = positions[s]
+    n_bins = n_edges - 1
+    if n_samples == 0 or n_sites == 0:
+        return
+    tile = 2048
+    n_tiles = (n_sites + tile - 1) // tile
+    batch_budget = 64_000_000 // max(1, (n_sites + 1) * 8)
+    batch_size = min(n_samples, max(1, min(64, batch_budget)))
+    for b0 in range(0, n_samples, batch_size):
+        b1 = min(n_samples, b0 + batch_size)
+        nb = b1 - b0
+        prefixes = np.empty((nb, n_sites + 1), dtype=np.float64)
+        for bi in prange(nb):
+            i = b0 + bi
+            si = share[i]
+            prefixes[bi, 0] = 0.0
+            sq_acc = 0.0
+            for s in range(n_sites):
+                e = float(depth[i, s]) - si * site_total[s]
+                prefixes[bi, s + 1] = prefixes[bi, s] + e
+                sq_acc += e * e
+            out[i, 0] = sq_acc
+        tile_sums = np.zeros((n_tiles, nb, n_bins), dtype=np.float64)
+        for t in prange(n_tiles):
+            start = t * tile
+            stop = min(n_sites, start + tile)
+            tw = stop - start
+            forward = np.empty(n_edges, dtype=np.int64)
             for k in range(n_edges):
-                p = pointer[k]
-                if p <= s:
-                    p = s + 1
-                target = x + edges[k]
-                while p < n_sites and positions[p] < target:
-                    p += 1
-                pointer[k] = p
-            for k in range(n_edges - 1):
-                sums[k] += e * (prefix[pointer[k + 1]] - prefix[pointer[k]])
-        for k in range(n_edges - 1):
-            out[i, k + 1] = sums[k]
+                p = np.searchsorted(positions, positions[start] + edges[k])
+                forward[k] = p if p > start + 1 else start + 1
+            ptr_tile = np.empty((tw, n_edges), dtype=np.int64)
+            for k in range(n_edges):
+                ptr_tile[0, k] = forward[k]
+            for j in range(1, tw):
+                s = start + j
+                x = positions[s]
+                for k in range(n_edges):
+                    p = forward[k]
+                    if p <= s:
+                        p = s + 1
+                    target = x + edges[k]
+                    while p < n_sites and positions[p] < target:
+                        p += 1
+                    forward[k] = p
+                    ptr_tile[j, k] = p
+            acc = np.empty(n_bins, dtype=np.float64)
+            for bi in range(nb):
+                i = b0 + bi
+                si = share[i]
+                for k in range(n_bins):
+                    acc[k] = 0.0
+                for j in range(tw):
+                    s = start + j
+                    e = float(depth[i, s]) - si * site_total[s]
+                    p_prev = prefixes[bi, ptr_tile[j, 0]]
+                    for k in range(n_bins):
+                        p_next = prefixes[bi, ptr_tile[j, k + 1]]
+                        acc[k] += e * (p_next - p_prev)
+                        p_prev = p_next
+                for k in range(n_bins):
+                    tile_sums[t, bi, k] = acc[k]
+        for bi in range(nb):
+            i = b0 + bi
+            for k in range(n_bins):
+                total = 0.0
+                for t in range(n_tiles):
+                    total += tile_sums[t, bi, k]
+                out[i, k + 1] = total
 
 
 @kernel(
-    overloads=(
-        (
-            types.Array(types.int64, 1, "C", readonly=True), types.Array(types.float64, 1, "C", readonly=True),
-            types.Array(types.float64, 1, "C", readonly=True), types.Array(types.int64, 1, "C", readonly=True),
-            types.int64, types.Array(types.float64, 3, "C"), types.Array(types.float64, 2, "C"),
-            types.Array(types.float64, 2, "C"), types.Array(types.int64, 2, "C"),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    overloads="i64[1]:ro, f64[1]:ro, f64[1]:ro, i64[1]:ro, i64, f64[3], f64[2], f64[2], i64[2]",
+    cache=True, parallel=True, nogil=True,
 )
 def _site_sums(positions, root, b, edges, tile, cross, w1, w2, pairs):
     """Per tile of ``tile`` consecutive sites (independent, parallel): cross[t, k, j] = sum_s B_k(s) sqrt(b_s) H_j(s),
@@ -551,7 +575,10 @@ def _undetermined(edges, n_samples, n_sites, pairs=None) -> ReadSharing:
 def read_sharing(depth: np.ndarray, positions: np.ndarray, contig: str = "") -> ReadSharing:
     """The read-sharing curve (module docstring) of int depth[N, L] (REF + ALT reads; 0 where a sample has no read) at
     ascending positions int64[L] of one contig."""
-    depth = np.ascontiguousarray(depth, dtype=np.int64)
+    if isinstance(depth, np.ndarray) and depth.dtype == np.int32:
+        depth = np.ascontiguousarray(depth, dtype=np.int32)
+    else:
+        depth = np.ascontiguousarray(depth, dtype=np.int64)
     positions = np.ascontiguousarray(positions, dtype=np.int64)
     n_samples, n_sites = depth.shape
     span = int(positions[-1] - positions[0] + 1) if n_sites else 0

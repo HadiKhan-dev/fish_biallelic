@@ -9,13 +9,11 @@ import itertools
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError, SettingsError
 from haplotype_reconstruction.science.assembly.alleles import cavity, site_posterior as sp
 from haplotype_reconstruction.science.assembly.count_rule import criterion
@@ -232,53 +230,6 @@ def test_b044_guarded_kernels_flush_roundoff_cancellation_noise_and_handle_large
     assert info_big[sp.INFO_CORE] > sp.MAX_EXACT_BITS
     assert np.all(np.isfinite(q_big))
     assert np.all((q_big >= 0.0) & (q_big <= 1.0))
-
-
-def test_b044_completion_site_k12_tiny_likelihood_matches_exact():
-    k = 12
-    pairs = np.asarray([(a, b) for a in range(k) for b in range(a, k)], dtype=np.int64)
-    pair_idx = {tuple(p): s for s, p in enumerate(pairs.tolist())}
-    truth = np.array([0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0], dtype=np.int64)
-
-    rows_ev = []
-    rows_w = []
-    # 10 certain founders + 2 uncertain founders with tiny/zero likelihoods
-    for f in range(10):
-        for _ in range(3):
-            w = np.zeros(len(pairs), dtype=np.float64)
-            w[pair_idx[(f, f)]] = 0.99
-            w[pair_idx[(min(f, 10), max(f, 10))]] = 0.01
-            e = np.array([1e-20, 1e-20, 1e-20], dtype=np.float64)
-            e[int(2 * truth[f])] = 1.0
-            rows_ev.append(e)
-            rows_w.append(w)
-    # One sample putting weight on (10, 11) with [1.0, 1e-18, 0.0] (e1 = 1e-18 lost in f1 - f0!)
-    w = np.zeros(len(pairs), dtype=np.float64)
-    w[pair_idx[(10, 11)]] = 1.0
-    rows_ev.append(np.array([1.0, 1e-18, 0.0], dtype=np.float64))
-    rows_w.append(w)
-
-    evidence = np.ascontiguousarray(rows_ev, dtype=np.float64)
-    weights = np.ascontiguousarray(rows_w, dtype=np.float64)
-    use = np.ones(len(evidence), dtype=np.bool_)
-    fixed = np.zeros(k, dtype=np.int8)
-    unknown = np.arange(k, dtype=np.int64)
-    prior = np.zeros(k, dtype=np.float64)
-
-    b, core, _, _, ll, info, sens = sp.completion_site(
-        evidence, use, weights, pairs, fixed, unknown, prior, 1e-3, sp.settings()
-    )
-    assert b[:10].tolist() == truth[:10].tolist()
-    # Exact log-likelihood at (b_10=1, b_11=0) vs (b_10=1, b_11=1) must see log(1e-18) vs log(1e-300), ~649 nats!
-    assert info[sp.INFO_METHOD] == sp.METHOD_CORE_CUBE
-    p = np.exp(ll - ll.max())
-    p /= p.sum()
-    q = b.astype(np.float64)
-    for t, f in enumerate(core):
-        q[f] = p[((np.arange(len(p)) >> t) & 1) == 1].sum()
-    # At (10, 11) with [1.0, 1e-18, 0.0]: (0, 0) has likelihood 1.0 >> 1e-18 >> 0, so both 10 & 11 must be 0!
-    assert q[10] < 1e-6 and q[11] < 1e-6
-    assert sens[10, -1] and sens[11, -1]
 
 
 # ---------------------------------------------------------------------------
@@ -651,7 +602,7 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
     # Normal borrow=True (all background > 0): zero-copy borrowed read-only view sharing memory with observed.
     kept_all = np.ones(l_sites, dtype=np.bool_)
     clean = AssemblyEvidence.from_likelihoods(
-        positions, likelihoods, observed, kept_all, "clean", cohort=None, loo=loo, outlier_rate=0.01
+        positions, likelihoods, observed, kept_all, "clean", loo=loo, outlier_rate=0.01
     )
     assert np.shares_memory(clean.observed, observed)
     assert not clean.observed.flags.writeable
@@ -666,7 +617,7 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
 
     # Compare borrow=True (all sites kept) vs borrow=False (extra unkept site at end)
     view_borrow = AssemblyEvidence.from_likelihoods(
-        positions, bad_ll, observed, kept_all, "b-true", cohort=None, loo=bad_loo, outlier_rate=0.01
+        positions, bad_ll, observed, kept_all, "b-true", loo=bad_loo, outlier_rate=0.01
     )
     pad_ll = np.concatenate([bad_ll, np.ones((n, 1, 3))], axis=1)
     pad_obs = np.concatenate([observed, np.ones((n, 1), dtype=np.bool_)], axis=1)
@@ -674,7 +625,7 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
     pad_kept = np.r_[kept_all, False]
     pad_pos = np.r_[positions, positions[-1] + 10]
     view_noborrow = AssemblyEvidence.from_likelihoods(
-        pad_pos, pad_ll, pad_obs, pad_kept, "b-false", cohort=None, loo=pad_loo, outlier_rate=0.01
+        pad_pos, pad_ll, pad_obs, pad_kept, "b-false", loo=pad_loo, outlier_rate=0.01
     )
     assert_array_equal(view_borrow.observed, view_noborrow.observed[:, :-1])
     assert not view_borrow.observed[1, 3]
@@ -691,7 +642,7 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
 
     coded = encode_likelihoods(counts, fill)
     view_coded = AssemblyEvidence.from_likelihoods(
-        positions, coded, observed, kept_all, "coded", cohort=None, loo=bad_loo, outlier_rate=0.01
+        positions, coded, observed, kept_all, "coded", loo=bad_loo, outlier_rate=0.01
     )
     assert_array_equal(view_coded.observed, view_borrow.observed)
     assert_allclose(view_coded.neutral, view_borrow.neutral, rtol=1e-9, atol=1e-10)
@@ -699,7 +650,7 @@ def test_b167_evidence_borrow_preserves_zero_background_falsification_mask():
     # Fortran-ordered `observed` must preserve exact results and C-contiguous bool dispatch (no undeclared overloads).
     obs_f = np.asfortranarray(observed)
     view_coded_f = AssemblyEvidence.from_likelihoods(
-        positions, coded, obs_f, kept_all, "coded-f", cohort=None, loo=bad_loo, outlier_rate=0.01
+        positions, coded, obs_f, kept_all, "coded-f", loo=bad_loo, outlier_rate=0.01
     )
     assert view_coded_f.observed.flags.c_contiguous
     assert_array_equal(view_coded_f.observed, view_borrow.observed)
@@ -990,81 +941,8 @@ def test_b057_polish_share_no_split_brain_no_orphan_no_double_charge_and_budget_
 
 
 # ---------------------------------------------------------------------------
-# B-178 & B-179: deferred_refits isolation & _SteppedReplay.discard safety
+# B-179: _SteppedReplay.discard safety
 # ---------------------------------------------------------------------------
-
-
-def test_b178_deferred_refits_does_not_pollute_counter_census_ledger_or_fits():
-    from tests.methods.refinement import test_count_replays as tcr
-
-    # Use a 3-founder component where deletion round r0 is skipped by the bound (copies=20),
-    # then trigger _terminal_family / best_f restoration so deferred_refits(3) runs!
-    fixture = tcr.count_fixture(copies=20)
-    engine, geometry, rows, budget = tcr.count_inputs(fixture)
-    counter = ties.SharedCounter()
-    census_events: list = []
-    engine.counter = counter
-    engine.census = census_events.append
-    engine.census_prefix = "b178"
-
-    # Run baseline count pass (bound skips r0, no restoration -> deferred_refits does not run).
-    rule = CountRuleParameters(bootstrap_resamples=100)
-    fc = tcr.code(fixture)
-    res_plain = ref_count._count_pass_point(
-        engine, geometry, rows, fc, rule, budget, ("b178", 1), counter=counter, census_prefix="b178"
-    )
-    assert len(res_plain.decisions) == 1 and res_plain.decisions[0].skipped_by_bound
-    plain_fits_len = len(res_plain.fits)
-    plain_requests = list(engine.ledger.requests)
-    plain_invocations = dict(engine.ledger.invocations)
-    plain_count_families = dict(engine.ledger.count_families)
-    plain_counter = dict(counter.counts_state())
-    plain_census_len = len(census_events)
-    plain_fit_order = list(engine._fit_order)
-    plain_work_fits = dict(engine.windows.work._fits)
-    plain_work_planned = set(engine.windows.work._planned)
-    plain_work_receipts = dict(engine.windows.work._receipts)
-
-    # Now build a fresh engine where _terminal_family returns an alternate equal-F 3-founder panel,
-    # forcing deferred_refits(len(X)) to run!
-    engine2, geometry2, rows2, budget2 = tcr.count_inputs(fixture)
-    counter2 = ties.SharedCounter()
-    census_events2: list = []
-    engine2.counter = counter2
-    engine2.census = census_events2.append
-    engine2.census_prefix = "b178"
-
-    alt_rows = rows2.copy()
-    alt_rows[0, 0] = 1  # different 3-founder panel to trigger the restoration branch
-
-    orig_tf = ref_count._terminal_family
-
-    def forced_terminal_family(eng, cand_fits, final, scores, b):
-        return replace(final, rows=alt_rows), scores, ()
-
-    ref_count._terminal_family = forced_terminal_family
-    try:
-        res_restored = ref_count._count_pass_point(
-            engine2, geometry2, rows2, fc, rule, budget2, ("b178", 1), counter=counter2, census_prefix="b178"
-        )
-    finally:
-        ref_count._terminal_family = orig_tf
-
-    # deferred_refits(3) ran and populated best_at[2] for _restored_comparisons:
-    assert res_restored.best_f_replacement is not None
-    assert res_restored.best_f_replacement.deletion_vs_best_smaller is not None
-    assert res_restored.best_f_replacement.deletion_vs_best_smaller["founders"] == 2
-    # And ZERO pollution of fits, counter, census, ledger, _fit_order, or windows.work!
-    assert len(res_restored.fits) == plain_fits_len
-    assert list(engine2.ledger.requests) == plain_requests
-    assert dict(engine2.ledger.invocations) == plain_invocations
-    assert dict(engine2.ledger.count_families) == plain_count_families
-    assert dict(counter2.counts_state()) == plain_counter
-    assert len(census_events2) == plain_census_len
-    assert list(engine2._fit_order) == plain_fit_order
-    assert dict(engine2.windows.work._fits) == plain_work_fits
-    assert set(engine2.windows.work._planned) == plain_work_planned
-    assert dict(engine2.windows.work._receipts) == plain_work_receipts
 
 
 def test_b179_stepped_replay_discard_never_evicts_concurrent_different_k_root_tokens():

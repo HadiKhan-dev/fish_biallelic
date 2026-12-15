@@ -96,9 +96,15 @@ def _calls(ids, observed_counts, claims, reverse):
     set_risk = np.asarray(claims.set_risk, dtype=np.float64)
     if second_set.shape != (n, n) or set_risk.shape != (n,):
         raise InputError("second-parent set axes differ from the pedigree")
-    parents = np.asarray(claims.edges, dtype=np.int64)
-    if parents.shape != (n, 2):
+    risks = np.asarray(claims.risks, dtype=np.float64)
+    if risks.shape != (n, 4):
+        raise InputError("pedigree assertion risks differ from the sample axis")
+    raw_edges = np.asarray(claims.edges)
+    if raw_edges.shape != (n, 2) or raw_edges.dtype.kind not in "iu":
         raise InputError("pedigree assertion edges differ from the sample axis")
+    parents = raw_edges.astype(np.int64, copy=False)
+    if np.any((parents != records.NO_PARENT) & ((parents < 0) | (parents >= n))):
+        raise InputError("pedigree assertion edge names an invalid parent")
     has_set = np.any(second_set, axis=1)
     if np.any(has_set & (kind != 3)):
         raise InputError("a second-parent set must accompany one individually supported parent")
@@ -122,6 +128,15 @@ def _calls(ids, observed_counts, claims, reverse):
             or not (0.0 <= risk_val <= RELEASE_ERROR)
         ):
             raise InputError("second-parent set violates anchor, membership or risk invariants")
+    for i in range(n):
+        k = int(kind[i])
+        p0, p1 = int(parents[i, 0]), int(parents[i, 1])
+        if p0 == i or p1 == i:
+            raise InputError("pedigree assertion edge cannot name the sample as its own parent")
+        named_count = int(p0 >= 0) + int(p1 >= 0)
+        expected_count = 2 if k == 0 else (1 if k in (2, 3) else 0)
+        if named_count != expected_count or (named_count == 2 and p0 == p1):
+            raise InputError("pedigree assertion edges disagree with assertion kind")
     status = tuple("unresolved" if s < 0 else f"released_{records.STATE_NAMES[s]}" for s in state)
     exact = np.where(state[:, None] >= 0, parents, records.NO_PARENT)
     calls = records.PedigreeCalls(state, exact, status)
@@ -244,32 +259,21 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
                 i, assertion, RELEASE_ERROR, selected_risk, *map(float, claims.risks[i]), len(members), set_risk
             )
         )
-    empty = records.ExclusionEvidenceView(
-        np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0), np.empty(0, np.int64)
-    )
     return records.PedigreeViews(
         tuple(relationships),
         tuple(partial),
         tuple(relationships),
         tuple(candidates),
         tuple(states),
-        (),
-        (),
-        (),
         tuple(search),
-        empty,
-        (),
-        (),
         tuple(summary),
-        None,
-        None,
         regime="budget",
         budget_assessment=tuple(assessments),
         second_parent_sets=tuple(second_sets),
     )
 
 
-def assemble(ids, summary, axis, map_scale, parameters, claims, observed_counts, *, bins=None):
+def assemble(ids, summary, axis, parameters, claims, observed_counts, *, bins=None):
     """Assemble the released graph. Map length is reported, never passed to the predictor."""
     ids = tuple(ids)
     calls, edges, parents, bases = _calls(ids, observed_counts, claims, parameters.reverse_conventions)
@@ -307,15 +311,7 @@ def assemble(ids, summary, axis, map_scale, parameters, claims, observed_counts,
         calls,
         reach,
         records.ParentEligibility.unrestricted(ids).summary(),
-        None,
-        None,
-        None,
         views=views,
-        birth_order=None,
-        guard_summary=None,
-        exclusion=records.ExclusionSummary("not_applied", RELEASE_ERROR, 0, False, 0, 0, "not_assessed", 0),
-        retained=None,
         reports_complete=True,
         regime="budget",
-        map_scale=map_scale,
     )

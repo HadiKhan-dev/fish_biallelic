@@ -7,8 +7,8 @@ completed join is durable before the level gather runs.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from time import perf_counter
 from typing import TypeVar
@@ -20,7 +20,7 @@ from haplotype_reconstruction.contracts.panels import FounderComponent, Prepared
 from haplotype_reconstruction.engine.cpu import thread_team
 from haplotype_reconstruction.engine.graph import ResourceRequest, ResultRef, Task, TaskKey
 from haplotype_reconstruction.engine.lanes import minimum_teams
-from haplotype_reconstruction.engine.workers import SharedArrayRef, attach_shared_array, owned_shared_ref
+from haplotype_reconstruction.engine.workers import SharedArrayRef, owned_shared_ref
 from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence
 from haplotype_reconstruction.science.assembly.hierarchy.batch import run_batch
 from haplotype_reconstruction.science.assembly.hierarchy.costs import (
@@ -34,25 +34,25 @@ from haplotype_reconstruction.stages.framework import Expansion, close_progress,
 from haplotype_reconstruction.store.protocol import claim
 
 from .completion import attached_scoring
+from .join_records import (
+    JOINS,
+    join_code,
+    join_derivation,
+    load_join,
+    objective_sites_mask,
+    save_join,
+)
 from .join_team import JoinTeam
-from .records import JOINS, RecordCapability, join_code, join_derivation, load_join, save_join
+from .records import RecordCapability
 
 T = TypeVar("T")
 
 
-@contextmanager
-def _attached_view(array: np.ndarray | SharedArrayRef | None) -> Iterator[np.ndarray | None]:
-    """Borrow an array or attach a SharedArrayRef read-only, dropping the view before closing the handle."""
-    if array is None or isinstance(array, np.ndarray):
-        yield array
-        return
-    handle, view = attach_shared_array(array, track=False)
-    view.flags.writeable = False
-    try:
-        yield view
-    finally:
-        del view
-        handle.close()
+def _attached_view(array: np.ndarray | SharedArrayRef | None) -> AbstractContextManager[np.ndarray | None]:
+    """Borrow an array or attach a SharedArrayRef read-only, delegating to completion.attached_scoring."""
+    if array is None:
+        return nullcontext(None)
+    return attached_scoring(array)
 
 
 def execute_join(
@@ -144,12 +144,19 @@ def expand_level(
             release_alternatives=release_alternatives,
         )
     code = join_code()
+    objective = (
+        objective_sites_mask(prepared, evidence.scoring.shape[1])
+        if (evidence.corrected and evidence.scoring_identity is not None)
+        else None
+    )
     identities = {
         t.index: join_derivation(
             t,
             evidence.scoring,
             evidence_identity=evidence.identity,
             scoring_identity=evidence.scoring_identity,
+            objective=objective,
+            neutral=evidence.neutral if evidence.corrected else None,
             code=code,
         ).identity
         for t in planned.tasks
@@ -158,12 +165,16 @@ def expand_level(
     if records is not None and not records.has("plan"):
         records.save("plan", dict(schema=1, batches=plan))
     cached, missing = {}, []
-    for item in planned.tasks:
-        stored = None if records is None else load_join(records.file, identities[item.index], index=item.index)
-        if stored is not None:
-            cached[item.index] = stored
-            continue
-        missing.append(item)
+    if records is not None and planned.tasks:
+        with records.file.batch():
+            for item in planned.tasks:
+                stored = load_join(records.file, identities[item.index], index=item.index)
+                if stored is not None:
+                    cached[item.index] = stored
+                else:
+                    missing.append(item)
+    else:
+        missing.extend(planned.tasks)
     # The level's straggler batches start on a minimum team of their useful width (engine minimum_teams).
     works = [batch_work(item) for item in missing]
     teams = minimum_teams(works, [batch_team_width(item) for item in missing], max_cores)
@@ -189,7 +200,11 @@ def expand_level(
                 args=(item.stripped_for_transport(), scoring_arg, records, identities[item.index]),
                 kwargs=batch_kwargs,
                 resources=ResourceRequest(
-                    team, max(team, max_cores), batch_memory_bytes(item), cost=work, width=batch_team_width(item)
+                    team,
+                    max(team, max_cores),
+                    batch_memory_bytes(item, max_cores=max(team, max_cores)),
+                    cost=work,
+                    width=batch_team_width(item),
                 ),
                 thread_argument="cores",
             )

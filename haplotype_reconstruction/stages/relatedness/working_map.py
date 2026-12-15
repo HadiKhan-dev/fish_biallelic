@@ -5,7 +5,7 @@ the configured maps and the manifest's map identities without reading any record
 from relatedness to the map consumers. With adopt, the relatedness product decides: when it adopted the estimated
 rate, it becomes the fallback rate of the working map (contigs without a map file and the stretches beyond every
 file's knots; a file's own distances never change), and every consumer binds that working map's digest, so resume
-and record reuse follow the decision. The late painting-based estimate is descriptive (stages.pedigree.map_scale).
+and record reuse follow the decision.
 """
 
 from __future__ import annotations

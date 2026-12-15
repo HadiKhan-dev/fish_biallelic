@@ -29,7 +29,6 @@ from haplotype_reconstruction.core.kernels import declarations
 from haplotype_reconstruction.core.ties import TieSettings
 from haplotype_reconstruction.science.assembly import evidence as evidence_mod
 from haplotype_reconstruction.science.assembly import exchange
-from haplotype_reconstruction.science.assembly import tail_exchange as sci_tail
 from haplotype_reconstruction.science.assembly.count_rule import founder_gate as fg_mod
 from haplotype_reconstruction.science.assembly.count_rule.founder_gate import (
     FounderGate,
@@ -59,7 +58,6 @@ from haplotype_reconstruction.science.assembly.linker.kernels import regularised
 from haplotype_reconstruction.science.assembly.parameters import JoinParameters, LinkerParameters
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import coded_leaf, frozen
 from haplotype_reconstruction.science.shared import symmetry as shared_symmetry
-from haplotype_reconstruction.stages.assembly import tail_exchange as stage_tail
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component as make_component_panel
 from tests.methods.assembly_aj.test_aj37_founder_gate import FLOOR, MAP, block_panel, posterior
 from tests.methods.assembly_u._builders import identity_components, join_settings, prepared_chain
@@ -702,102 +700,6 @@ def test_b163_founder_gate_mirror_and_row_order_invariance_with_ties(exclude):
 
 
 # ---------------------------------------------------------------------------
-# B-164: Tail exchange choose_exchange + two-sided symmetric shared-row walk
-# ---------------------------------------------------------------------------
-
-
-def test_b164_choose_exchange_mirror_and_row_order_invariance():
-    """choose_exchange with rows/pairs/tie_quantum breaks ties by symmetric canonical panel digest + center distance."""
-    rows = np.array(
-        [
-            [0, 0, 0, 1, 1],
-            [1, 1, 1, 0, 0],
-            [2, 2, 2, 2, 2],
-        ],
-        dtype=np.int64,
-    )
-    pairs = np.array([[0, 1], [0, 2], [1, 2]], dtype=np.int64)
-    # Two tied candidates: cut 2 pair (0,1) vs cut 3 pair (0,2), differing within tie_quantum.
-    total = np.zeros((5, 3), dtype=np.float64)
-    total[2, 0] = 6.0
-    total[3, 1] = 6.0 - 1e-4
-    strongest = np.full((5, 3), 1.0, dtype=np.float64)
-    c_fwd = sci_tail.choose_exchange(total, strongest, 0.002, rows=rows, pairs=pairs, tie_quantum=0.002)
-    assert c_fwd is not None
-    panel_fwd = sci_tail.exchange_tails(rows, c_fwd[0], int(pairs[c_fwd[1], 0]), int(pairs[c_fwd[1], 1]))
-
-    # Reverse block axis: cut c maps to blocks - c (5 - 2 = 3, 5 - 3 = 2).
-    total_rev = np.zeros((5, 3), dtype=np.float64)
-    total_rev[3, 0] = 6.0
-    total_rev[2, 1] = 6.0 - 1e-4
-    c_rev = sci_tail.choose_exchange(
-        total_rev, strongest, 0.002, rows=rows[:, ::-1].copy(), pairs=pairs, tie_quantum=0.002
-    )
-    assert c_rev is not None
-    panel_rev = sci_tail.exchange_tails(rows[:, ::-1], c_rev[0], int(pairs[c_rev[1], 0]), int(pairs[c_rev[1], 1]))
-    assert sorted(map(tuple, panel_rev[:, ::-1].tolist())) == sorted(map(tuple, panel_fwd.tolist()))
-
-    # Permute founder rows [2, 1, 0]: pair (0, 1) becomes (1, 2), pair (0, 2) becomes (0, 2).
-    perm = np.array([2, 1, 0], dtype=np.int64)
-    total_p = np.zeros((5, 3), dtype=np.float64)
-    total_p[2, 2] = 6.0          # new (1, 2) == old (0, 1)
-    total_p[3, 1] = 6.0 - 1e-4   # new (0, 2) == old (0, 2)
-    c_p = sci_tail.choose_exchange(total_p, strongest, 0.002, rows=rows[perm], pairs=pairs, tie_quantum=0.002)
-    assert c_p is not None
-    panel_p = sci_tail.exchange_tails(rows[perm], c_p[0], int(pairs[c_p[1], 0]), int(pairs[c_p[1], 1]))
-    assert sorted(map(tuple, panel_p.tolist())) == sorted(map(tuple, panel_fwd.tolist()))
-
-
-def test_b164_two_sided_shared_row_walk_picks_mirrored_midpoint(monkeypatch):
-    """stages.assembly.tail_exchange walks both sides of a shared-row run and picks the mirrored midpoint."""
-    # 6 blocks: rows 0 and 1 share prepared row 0 on blocks 1 and 2, so cuts 1, 2, 3 produce the exact same panel.
-    # Walking symmetrically over [1, 3] commits midpoint 2 in forward and 4 (= 6 - 2) in reversed!
-    entry_fwd = np.array(
-        [
-            [0, 0, 0, 0, 0, 0],
-            [1, 0, 0, 1, 1, 1],
-            [2, 2, 2, 2, 2, 2],
-        ],
-        dtype=np.int32,
-    )
-    sim_fwd = RB.make_component(5164, founders=3, blocks=6, sites=6, samples=4, start_rows=entry_fwd)
-    sim_rev = RB.make_component(5164, founders=3, blocks=6, sites=6, samples=4, start_rows=entry_fwd[:, ::-1].copy())
-
-    def run_once(sim, passing_cuts):
-        calls = [0]
-
-        def fake_gains(_alleles, offsets, active, _costs, _terms, _edges, _initial, _laws, _bypass, _weight, memoryless):
-            out = np.zeros((len(active), len(offsets) - 1, 3), dtype=np.float64)
-            if not memoryless and calls[0] == 0:
-                for idx, c in enumerate(passing_cuts):
-                    # Tiny 1e-6 perturbation would pick an endpoint under argmax; tie_quantum + 2-sided walk must center.
-                    out[:, c, 0] = 5.0 + 1e-6 * idx
-            if not memoryless:
-                calls[0] += 1
-            return out
-
-        monkeypatch.setattr(stage_tail, "tail_gains", fake_gains)
-        read = SimpleNamespace(
-            classes=3,
-            samples=4,
-            summary={},
-            sample_bytes=lambda *_: 1024,
-            term_bytes=lambda _: 256,
-            batch=lambda _, span, __: (None, None, None, None, np.zeros(span.stop - span.start, dtype=bool)),
-            release_working=lambda: None,
-        )
-        return stage_tail.tail_exchange_component(
-            0, sim.component, sim.panels, (None,) * 6, sim.evidence, RB.settings(sim), read, 1.0, RB.team(1)
-        )
-
-    comp_fwd, rep_fwd, _ = run_once(sim_fwd, [1, 2, 3])
-    comp_rev, rep_rev, _ = run_once(sim_rev, [3, 4, 5])
-    assert rep_fwd["commitments"][0]["block"] == 2
-    assert rep_rev["commitments"][0]["block"] == 4  # exact mirror: 6 - 2 == 4
-    assert sorted(map(tuple, comp_rev.rows[:, ::-1].tolist())) == sorted(map(tuple, comp_fwd.rows.tolist()))
-
-
-# ---------------------------------------------------------------------------
 # B-165: Orientation-symmetric Linker EM & regularised_symmetric
 # ---------------------------------------------------------------------------
 
@@ -950,70 +852,6 @@ def test_b271_dedup_imports_from_shared_symmetry():
 # ---------------------------------------------------------------------------
 # 5R-4 fixes + B-269 exchange constants regression tests
 # ---------------------------------------------------------------------------
-
-
-def test_5r4_mf1_tail_exchange_impossible_rejected_candidate_does_not_inflate_tie_q(monkeypatch):
-    """MUST-FIX #1 (B-164): IMPOSSIBLE (-1e6) rejected candidates must not inflate tie_q in tail_exchange_component."""
-    from haplotype_reconstruction.core import ties as ties_mod
-
-    entry = np.array(
-        [
-            [0, 0, 0, 0],
-            [1, 1, 1, 1],
-            [2, 2, 2, 2],
-        ],
-        dtype=np.int32,
-    )
-    sim = RB.make_component(51640, founders=3, blocks=4, sites=6, samples=4, start_rows=entry)
-    calls = [0]
-    seen_tie_q: list[float] = []
-    orig_choose = stage_tail.choose_exchange
-
-    def spy_choose(*args, **kwargs):
-        if "tie_quantum" in kwargs:
-            seen_tie_q.append(float(kwargs["tie_quantum"]))
-        return orig_choose(*args, **kwargs)
-
-    # Pick which passing candidate has a smaller canonical digest so an inflated tie_q would wrongly flip the winner.
-    pairs = np.array([[0, 1], [0, 2], [1, 2]], dtype=np.int64)
-    d1 = sci_tail._symmetric_panel_digest(sci_tail.exchange_tails(entry, 1, 0, 1))
-    d2 = sci_tail._symmetric_panel_digest(sci_tail.exchange_tails(entry, 2, 0, 2))
-    # Give the lexicographically LARGER digest the strictly higher gain (+0.03 nats > 2^-9, < 0.0625).
-    if d1 > d2:
-        hi_cut, hi_pair, lo_cut, lo_pair = 1, 0, 2, 1
-    else:
-        hi_cut, hi_pair, lo_cut, lo_pair = 2, 1, 1, 0
-
-    def fake_gains(_alleles, offsets, active, _costs, _terms, _edges, _initial, _laws, _bypass, _weight, memoryless):
-        out = np.zeros((len(active), len(offsets) - 1, 3), dtype=np.float64)
-        if not memoryless and calls[0] == 0:
-            out[:, hi_cut, hi_pair] = 5.0                # cohort gain = 20.0
-            out[:, lo_cut, lo_pair] = 5.0 - 0.03 / 4.0   # cohort gain = 19.97 (0.03 nats worse)
-            out[:, 3, 2] = sci_tail.IMPOSSIBLE           # rejected candidate: total = -4e6!
-        if not memoryless:
-            calls[0] += 1
-        return out
-
-    monkeypatch.setattr(stage_tail, "tail_gains", fake_gains)
-    monkeypatch.setattr(stage_tail, "choose_exchange", spy_choose)
-    read = SimpleNamespace(
-        classes=3,
-        samples=4,
-        summary={},
-        sample_bytes=lambda *_: 1024,
-        term_bytes=lambda _: 256,
-        batch=lambda _, span, __: (None, None, None, None, np.zeros(span.stop - span.start, dtype=bool)),
-        release_working=lambda: None,
-    )
-    _, rep, _ = stage_tail.tail_exchange_component(
-        0, sim.component, sim.panels, (None,) * 4, sim.evidence, RB.settings(sim), read, 1.0, RB.team(1)
-    )
-    assert len(rep["commitments"]) == 1
-    assert rep["commitments"][0]["block"] == hi_cut
-    assert rep["commitments"][0]["rows"] == pairs[hi_pair].tolist()
-    # tie_q on pass 0 is scaled by max passing gain (20.0 -> 2^-9), NOT |-4e6| (-> 2^-4 = 0.0625).
-    assert seen_tie_q[0] == ties_mod.quantum("refine_F", 20.0)
-    assert seen_tie_q[0] < 0.01
 
 
 def test_5r4_mf2_paint_double_switch_mirror_tie_selects_optimal_palindrome():
@@ -1254,8 +1092,11 @@ def test_5r4_sf3_and_nit2_founder_gate_leaves_validation_working_bytes_and_reado
     row_bytes_max = max(1, n_sites * (36 + 8 * k))
     accum_ub = min(k * row_bytes_max, max(row_bytes_max, fg_mod._ACCUM_BUDGET_BYTES))
     strip_ub = max(1, min(k, fg_mod._ACCUM_BUDGET_BYTES // max(1, n_sites * 28)))
-    z_dp = min(w, strip_ub) * (13 + k) * n_sites
-    other = max(min(w, batch_cap) * per_worker, z_dp) + accum_ub + 4 * k * n_sites + (24 + 2 * k) * n_sites
+    # v4.45.0 A14-B11: checkpointed 1-D mosaic DP (21 * n_sites + checkpoint scratch per worker) and the
+    # int32 site-lattice span buffer ((26 + 2k) * n_sites) replace the pre-4.45 (13 + k) and (24 + 2k) terms.
+    z_chk = (16 * n_chk + 2 * (chk_step + 1)) * k
+    z_dp = min(w, strip_ub) * (21 * n_sites + z_chk)
+    other = max(min(w, batch_cap) * per_worker, z_dp) + accum_ub + 4 * k * n_sites + (26 + 2 * k) * n_sites
     assert wb_small - other == dual_batch_buf
     assert fg_mod.working_bytes(1_000_000, 31, 76) < (1 << 30)
 

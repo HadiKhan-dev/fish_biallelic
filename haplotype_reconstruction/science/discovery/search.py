@@ -199,6 +199,10 @@ def select_scores(
     ``values``. Content labels the representative only; SearchState.winning_scores retains every equally ranked panel.
     Mutates nothing; an empty ``values`` raises IndexError (no winner).
     """
+    if not values:
+        raise IndexError("select_scores requires at least one PanelScore")
+    if not any(math.isfinite(score.log_score) for score in values):
+        raise ValueError("select_scores received no finite panel log_score")
     classes = tie_classes(
         [score.log_score for score in values],
         fixed_policy("discovery.selection", quantum, reverse=reverse).quantum(),
@@ -268,7 +272,7 @@ class _Archive:
                 by_science = by_science_cache[solution.k] = {self.known_key(entry): entry for entry in panels}
             if previous is not None:
                 panels[:] = [entry for entry in panels if entry.key != solution.key]
-                old_science = self.science.get(solution.key)
+                old_science = self.science.pop(solution.key, None)
                 if old_science is not None and by_science.get(old_science) is not None:
                     if by_science[old_science].key == solution.key:
                         del by_science[old_science]
@@ -363,7 +367,6 @@ _UNSAVED = frozenset(
         "cuts",
         "score_workspace",
         "beam_width",
-        "replacement_limit",
         "archive",
     }
 )
@@ -396,10 +399,9 @@ class SearchState:
     growth: GrowthInputs
     residual_inputs: ResidualInputs
     cuts: MaximumCuts
-    score_workspace: ScoreWorkspace
+    score_workspace: ScoreWorkspace | None
     archive: _Archive
     beam_width: int
-    replacement_limit: int
     exact_scores: int
     cache_hits: int
     residual_calls: int
@@ -431,6 +433,13 @@ class SearchState:
         search = config.search
         self.config = config
         self.search = search
+        raw_gl = np.asarray(likelihood, dtype=np.float64, order="C")
+        raw_obs = np.asarray(observed, dtype=np.bool_, order="C")
+        valid_gl = np.isfinite(raw_gl).all(axis=2) & (raw_gl.min(axis=2) >= 0.0) & (raw_gl.sum(axis=2) > 0.0)
+        if (raw_obs & ~valid_gl).any():
+            observed = np.ascontiguousarray(raw_obs & valid_gl, dtype=np.bool_)
+            likelihood = raw_gl.copy()
+            likelihood[~observed] = 1.0 / 3.0
         self.likelihood = likelihood
         self.observed = observed
         self.active = np.ascontiguousarray(observed.any(axis=1))
@@ -455,24 +464,28 @@ class SearchState:
             unknown_copy_mass=self.unknown_copy_mass,
         )
         self.growth = growth_inputs(likelihood, observed, self.counter, reverse=reverse, keep=keep)
-        self.residual_inputs = ResidualInputs(likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics)
+        self.residual_inputs = ResidualInputs(
+            likelihood, observed, reverse=reverse, keep=keep, diagnostics=diagnostics, workspace=self.workspace
+        )
         self.cuts = MaximumCuts(search.max_cut_ties, reverse=reverse, keep=keep)
         every = bool(self.active.all())
-        self.score_workspace = ScoreWorkspace(
-            likelihood if every else likelihood[self.active],
-            observed if every else observed[self.active],
-            uniform_intervals(likelihood.shape[1], bin_reset, config.model.snps_per_bin) if intervals is None
-            else intervals,
-            self.unknown_copy_mass,
-            cohort=self.cohort if every else self.cohort[self.active],
-            site_frequency=site_frequency(self.cohort),
-            threads=threads,
-            map_work=map_work,
-        )
+        if self.active.any() and likelihood.shape[1] > 0:
+            self.score_workspace = ScoreWorkspace(
+                likelihood if every else likelihood[self.active],
+                observed if every else observed[self.active],
+                uniform_intervals(likelihood.shape[1], bin_reset, config.model.snps_per_bin) if intervals is None
+                else intervals,
+                self.unknown_copy_mass,
+                cohort=self.cohort if every else self.cohort[self.active],
+                site_frequency=site_frequency(self.cohort),
+                threads=threads,
+                map_work=map_work,
+            )
+        else:
+            self.score_workspace = None
         width = search.beam_width
         self.archive = _Archive(width, self.quanta, self.content, self.counter, observed, reverse=reverse)
         self.beam_width = int(search.beam_width)
-        self.replacement_limit = int(search.max_replacement_children)
         self.representatives: dict[int, FixedKSolution] = {}
         self.score_cache: dict[bytes, PanelScore] = {}
         self.scores: dict[int, PanelScore] = {}
@@ -480,7 +493,7 @@ class SearchState:
         self.scored_class_keys: dict[int, tuple[bytes, ...]] = {}
         self.omissions: list[Omission] = []
         self.omission_keys: set[tuple] = set()
-        self.soft_cache: dict[tuple[bytes, bytes], SoftBirths] = {}
+        self.soft_cache: dict[bytes, SoftBirths] = {}
         self.limits: list[str] = []
         self.exact_scores = 0
         self.cache_hits = 0
@@ -538,14 +551,22 @@ class SearchState:
                 omitted = stopped = True
                 continue
             self.cache_hits += len(group) - len(novel)
+            assert self.score_workspace is not None
             scored = score_solutions(self.score_workspace, novel, self.active)
             for score in scored:
                 self.score_cache[score.solution.key] = score
             self.exact_scores += len(novel)
             values = tuple(self.score_cache[panel.key] for panel in group)
-            self.class_scores[k] = values
+            finite_values = tuple(score for score in values if math.isfinite(score.log_score))
+            if not finite_values:
+                self.class_scores.pop(k, None)
+                self.scored_class_keys.pop(k, None)
+                self.representatives.pop(k, None)
+                self.scores.pop(k, None)
+                continue
+            self.class_scores[k] = finite_values
             self.scored_class_keys[k] = keys
-            representative, _ = select_scores(values, self.quanta.nll, self.content, reverse=self.reverse)
+            representative, _ = select_scores(finite_values, self.quanta.nll, self.content, reverse=self.reverse)
             self.representatives[k] = representative.solution
             self.scores[k] = representative
         return omitted
@@ -613,6 +634,8 @@ class SearchState:
         )
 
     def start(self) -> None:
+        if not self.active.any() or self.likelihood.shape[1] == 0:
+            return
         data_solutions = initial_solutions(
             self.workspace,
             self.likelihood,
@@ -627,8 +650,7 @@ class SearchState:
         self.limits.extend(item["cause"] for item in self.omissions if item.get("kind") != "ranked_truncation")
         self.data_starts = len(data_solutions)
         self.archive.add(data_solutions)
-        if self.refresh(1):
-            self.limits.append("exact_score_tie_class_at_budget")
+        self.refresh(1)
 
     def parent_group(self, k, expanded):
         """The next entire unexpanded NLL class in the selected K's frozen beam."""
@@ -703,8 +725,7 @@ class SearchState:
                 omissions.extend(contextual_omissions(result.omissions, parent.k, phase))
         before_refresh_omissions = len(self.omissions)
         self.archive.add(deduplicate(generated, reverse=self.reverse))
-        if self.refresh(parent_k):
-            local_limits.append("exact_score_tie_class_at_budget")
+        self.refresh(parent_k)
         if not improves(self.selection_value(), baseline, self.quanta.improvement):
             # Every parent has the same K; replacements depend only on the union of births.
             children, _ = replacements(
@@ -717,10 +738,10 @@ class SearchState:
             )
             generated.extend(children)
             self.archive.add(children)
-            if self.refresh(parent_k):
-                local_limits.append("exact_score_tie_class_at_budget")
+            self.refresh(parent_k)
         if (
             phase == "residual"
+            and self.scores
             and not improves(self.selection_value(), baseline, self.quanta.improvement)
             and parent_k + 2 <= self.ceiling
             and parent_k + 1 in self.class_scores
@@ -745,8 +766,7 @@ class SearchState:
             paired = deduplicate(paired, reverse=self.reverse)
             generated.extend(paired)
             self.archive.add(paired)
-            if self.refresh(parent_k):
-                local_limits.append("exact_score_tie_class_at_budget")
+            self.refresh(parent_k)
         local_limits.extend(
             item["cause"]
             for item in self.omissions[before_refresh_omissions:]
@@ -820,6 +840,9 @@ class SearchState:
             if progress is not None and not resumed:
                 progress.boundary("discovery", self.snapshot)
             resumed = False
+            if not self.scores:
+                self.stop_reason = "no_incumbent_search_limited"
+                break
             before = self.selected()
             parents = self.parent_group(before.k, self.ordinary_expanded)
             phase = "ordinary"
@@ -835,10 +858,12 @@ class SearchState:
                 break
             budget = search.expansion_backstop(self.archive.max_k)
             if (self.expansions >= budget and self.expansions > 0) or self.expansions + len(parents) > 2 * budget:
-                kind = (
-                    "ranked_truncation" if self.expansions >= budget and self.expansions > 0 else "tie_class_at_budget"
-                )
-                cause = "expansion_" + kind
+                if self.expansions >= budget and self.expansions > 0:
+                    kind = "backstop"
+                    cause = "expansion_ranked_truncation"
+                else:
+                    kind = "tie_class_at_budget"
+                    cause = "expansion_tie_class_at_budget"
                 self.omit(
                     cause,
                     len(parents),
@@ -912,12 +937,16 @@ def _search(
     shadow_merge_delta_nats = 0.0
     winners: list[PanelScore] | tuple[PanelScore, ...] = ()
     if forward.scores:
+        assert forward.score_workspace is not None
         best, classes, values = forward.selection()
-        _, margin, tied = forward.margin_and_ties()
         winners = forward.winning_scores(values, classes)
-        forward.counter.add("discovery.selection", classes)
         pre_merge_log_score = max(score.log_score for score in winners)
+        others = [score.log_score for score in values if score.k != best.k]
+        margin = pre_merge_log_score - max(others) if others else math.inf
+        tied = len(winners) - 1
+        forward.counter.add("discovery.selection", classes)
         pre_merge_k = max(score.k for score in winners)
+        clean_cache: dict[bytes, bool] = {}
         merged_winners, added_exact, added_hits, shadow_merged = merge_dropout_shadows(
             winners,
             likelihood=forward.likelihood,
@@ -932,6 +961,7 @@ def _search(
             reverse=forward.reverse,
             counter=forward.counter,
             archive_scores=forward.class_scores,
+            clean_cache=clean_cache,
         )
         forward.exact_scores += added_exact
         forward.cache_hits += added_hits
@@ -939,9 +969,7 @@ def _search(
             winners = merged_winners
             best = winners[0]
             merged_k = best.k
-            ll_screen = np.where(
-                forward.observed[:, :, None], np.log(np.maximum(forward.likelihood, 1e-300)), 0.0
-            )
+            ll_screen = forward.workspace.log_probs
             for k_val in list(forward.class_scores):
                 if k_val == merged_k:
                     continue
@@ -950,18 +978,22 @@ def _search(
                     forward.scores.pop(k_val, None)
                     forward.representatives.pop(k_val, None)
                     continue
-                clean_group = tuple(
-                    sc
-                    for sc in forward.class_scores[k_val]
-                    if not shadow_drop_candidates(
-                        sc.solution.haplotypes,
-                        sc.solution.assignments,
-                        forward.active,
-                        ll_screen,
-                        forward.observed,
-                        bin_assignments=sc.solution.bin_assignments,
-                    )
-                )
+                clean_list = []
+                for sc in forward.class_scores[k_val]:
+                    is_clean = clean_cache.get(sc.solution.key)
+                    if is_clean is None:
+                        is_clean = not shadow_drop_candidates(
+                            sc.solution.haplotypes,
+                            sc.solution.assignments,
+                            forward.active,
+                            ll_screen,
+                            forward.observed,
+                            bin_assignments=sc.solution.bin_assignments,
+                        )
+                        clean_cache[sc.solution.key] = is_clean
+                    if is_clean:
+                        clean_list.append(sc)
+                clean_group = tuple(clean_list)
                 if clean_group:
                     forward.class_scores[k_val] = clean_group
                     rep, _ = select_scores(clean_group, forward.quanta.nll, forward.content, reverse=forward.reverse)
@@ -984,8 +1016,10 @@ def _search(
             ]
             margin = best_merged_score - max(others) if others else math.inf
             tied = len(winners) - 1
-        certified = (not shadow_merged) and all(
-            forward.certified(score.solution.key, score.k, unique_limits) for score in winners
+        certified = (
+            (not shadow_merged)
+            and forward.stop_reason == "generated_neighbourhood_local_optimum"
+            and all(forward.certified(score.solution.key, score.k, unique_limits) for score in winners)
         )
     k_values = np.array(sorted(forward.scores), dtype=np.int16)
     stop_reason = forward.stop_reason

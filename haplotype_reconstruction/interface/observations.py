@@ -110,6 +110,7 @@ def write_observations(config, output):
             text,
             generator=dict(version=__version__, truth_schema=2),
             settings_files=files,
+            threads=cores,
         )
 
 

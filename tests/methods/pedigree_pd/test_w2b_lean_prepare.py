@@ -1,4 +1,4 @@
-"""Wave 2B tests: lean schema-10 pedigree/prepare (B-083, B-223), clean identities (B-220), and map_scale (B-290)."""
+"""Wave 2B tests: lean schema-10 pedigree/prepare (B-083, B-223) and clean identities (B-220)."""
 
 from __future__ import annotations
 
@@ -25,17 +25,9 @@ from haplotype_reconstruction.contracts.pedigree import PreparedChromosome, Prep
 from haplotype_reconstruction.core.errors import InputError
 from haplotype_reconstruction.engine.graph import Expansion
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
-from haplotype_reconstruction.science.pedigree import (
-    budget_release,
-    map_scale_frames,
-    map_scale_kernels,
-    prepare as science_prepare,
-)
-from haplotype_reconstruction.science.pedigree.map_scale_parameters import MapScaleParameters
+from haplotype_reconstruction.science.pedigree import budget_release, prepare as science_prepare
 from haplotype_reconstruction.science.pedigree.material_parameters import MaterialParameters
-from haplotype_reconstruction.science.pedigree.parameters import PedigreeParameters
-from haplotype_reconstruction.science.pedigree.scoring_parameters import PreparationParameters
-from haplotype_reconstruction.stages.pedigree import map_scale as map_scale_stage
+from haplotype_reconstruction.science.pedigree.parameters import PedigreeParameters, PreparationParameters
 from haplotype_reconstruction.stages.pedigree import prepare as prepare_stage
 from haplotype_reconstruction.stages.pedigree import records as pedigree_records
 from haplotype_reconstruction.stages.pedigree import tasks as pedigree_tasks
@@ -292,7 +284,6 @@ def test_b223_prepare_closure_excludes_decision_budget_and_dead_helpers():
     closure = set(dependency_closure(("stages.pedigree.prepare",)))
     forbidden_substrings = (
         "stages.pedigree.decision",
-        "stages.pedigree.map_scale",
         "stages.pedigree.records",
         "science.pedigree.budget",
         "science.pedigree.budget_release",
@@ -354,7 +345,7 @@ def test_b223_prepare_stored_never_loads_packed_emissions_when_read_classes_is_1
 
     from haplotype_reconstruction.stages.evidence import records as evidence_records
     from haplotype_reconstruction.stages.painting import contamination as contamination_stage
-    from haplotype_reconstruction.stages.painting import repaint as painting_records
+    from haplotype_reconstruction.stages.painting import repaint_records as painting_records
     from haplotype_reconstruction.stages.refit import records as refit_records
 
     def spy_repaint_reader(s, m, *, product, contig=None, panels=True, emissions=True):
@@ -393,97 +384,42 @@ def test_b223_prepare_stored_never_loads_packed_emissions_when_read_classes_is_1
 # --------------------------------------------------------------------------- B-220: Clean Identities & Parallel Wiring
 
 
-def test_b220_rate_estimate_veto_and_ignore_share_identities_and_legacy_params_excluded():
-    upstream = {
-        "painting:chr1": "p1",
-        "evidence:chr1": "e1",
-        "map:chr1": "m1",
-        "relatedness/families": "f1",
-    }
-    p_veto = PedigreeParameters(map_scale=MapScaleParameters(mode="veto"))
-    p_ignore = PedigreeParameters(map_scale=MapScaleParameters(mode="ignore"))
-    p_adopt = PedigreeParameters(map_scale=MapScaleParameters(mode="adopt"))
+def test_b220_live_pedigree_parameters_bind_identity_and_legacy_groups_retired():
+    base = PedigreeParameters()
+    # Retired pre-4.42 parameter groups and map_scale must not exist on PedigreeParameters.
+    for retired in (
+        "map_scale",
+        "exposure",
+        "direction",
+        "order",
+        "selection",
+        "resampling",
+        "release",
+        "exclusion",
+        "relationship",
+        "family_transmission",
+        "scoring",
+        "panel",
+    ):
+        assert not hasattr(base, retired)
 
-    # map_scale.derivation: veto == ignore != adopt
-    ms_veto = map_scale_stage.derivation(p_veto, upstream)
-    ms_ignore = map_scale_stage.derivation(p_ignore, upstream)
-    ms_adopt = map_scale_stage.derivation(p_adopt, upstream)
-    assert ms_veto == ms_ignore
-    assert ms_adopt != ms_veto
-
-    # records.expected: veto == ignore != adopt
     ids = ("s0", "s1", "s2", "s3")
     deps = pedigree_records.PedigreeDependencies(
-        "elig", (("chr1", "prep1"),), (("chr1", "ev1"),), ms_veto, pedigree_records.fitted_assets()
+        "elig", (("chr1", "prep1"),), (("chr1", "ev1"),), pedigree_records.fitted_assets()
     )
-    rec_veto = pedigree_records.expected(p_veto, ids, ("chr1",), ("chr1",), deps)
-    rec_ignore = pedigree_records.expected(p_ignore, ids, ("chr1",), ("chr1",), deps)
-    rec_adopt = pedigree_records.expected(p_adopt, ids, ("chr1",), ("chr1",), deps)
-    assert rec_veto == rec_ignore
-    assert rec_adopt != rec_veto
+    rec_base = pedigree_records.expected(base, ids, ("chr1",), ("chr1",), deps)
 
-    # Mutating unused legacy sub-parameter groups must NOT alter records.expected identity.
-    legacy_mutations = {}
-    if hasattr(p_veto, "exposure"):
-        legacy_mutations["exposure"] = replace(
-            p_veto.exposure, minimum_exposed_units=p_veto.exposure.minimum_exposed_units + 1.0
-        )
-    if hasattr(p_veto, "direction"):
-        legacy_mutations["direction"] = replace(
-            p_veto.direction, window_morgans=p_veto.direction.window_morgans + 0.5
-        )
-    if hasattr(p_veto, "order"):
-        legacy_mutations["order"] = replace(p_veto.order, full_sweeps=p_veto.order.full_sweeps + 100)
-    if hasattr(p_veto, "selection"):
-        legacy_mutations["selection"] = replace(
-            p_veto.selection, state_priors=(0.5, 0.3, 0.2)
-        )
-    if hasattr(p_veto, "resampling"):
-        legacy_mutations["resampling"] = replace(
-            p_veto.resampling, bootstrap_replicates=p_veto.resampling.bootstrap_replicates + 5
-        )
-    if hasattr(p_veto, "release"):
-        legacy_mutations["release"] = replace(
-            p_veto.release, minimum_informative_units=p_veto.release.minimum_informative_units + 1.0
-        )
-    if hasattr(p_veto, "exclusion"):
-        legacy_mutations["exclusion"] = replace(p_veto.exclusion, alpha=p_veto.exclusion.alpha * 0.5)
-    if hasattr(p_veto, "relationship"):
-        legacy_mutations["relationship"] = replace(
-            p_veto.relationship, isolated_error=p_veto.relationship.isolated_error + 0.01
-        )
-    if hasattr(p_veto, "family_transmission"):
-        legacy_mutations["family_transmission"] = replace(
-            p_veto.family_transmission, minimum_witnesses=p_veto.family_transmission.minimum_witnesses + 1
-        )
-    if hasattr(p_veto, "scoring"):
-        legacy_mutations["scoring"] = replace(
-            p_veto.scoring, null_prior_samples=p_veto.scoring.null_prior_samples + 1.0
-        )
-    if hasattr(p_veto, "panel"):
-        legacy_mutations["panel"] = replace(
-            p_veto.panel, max_pairs_per_child=p_veto.panel.max_pairs_per_child + 16
-        )
-
-    assert legacy_mutations, "expected at least one legacy parameter group to test"
-    for name, mutated_group in legacy_mutations.items():
-        mutated = replace(p_veto, **{name: mutated_group})
-        assert pedigree_records.expected(mutated, ids, ("chr1",), ("chr1",), deps) == rec_veto, (
-            f"unused legacy parameter group {name!r} changed pedigree identity"
-        )
-
-    # Live parameter changes (preparation, material, map_scale non-mode, reverse_conventions) MUST alter identity.
+    # Live parameter changes (preparation, material, reverse_conventions) MUST alter identity.
     for live_override in (
         dict(preparation=PreparationParameters(markers_per_bin=6)),
         dict(material=MaterialParameters(unit_morgans=2.0)),
-        dict(map_scale=MapScaleParameters(guard_nats=5.0)),
         dict(reverse_conventions=True),
     ):
-        changed = replace(p_veto, **live_override)
-        assert pedigree_records.expected(changed, ids, ("chr1",), ("chr1",), deps) != rec_veto
+        changed = replace(base, **live_override)
+        assert pedigree_records.expected(changed, ids, ("chr1",), ("chr1",), deps) != rec_base
 
 
-def test_b220_pipeline_start_schedules_map_scale_and_prepare_in_parallel(tmp_path, monkeypatch):
+def test_b220_pipeline_start_schedules_prepare_tasks_and_decision_gather(tmp_path, monkeypatch):
     store = CheckpointStore(tmp_path / "checkpoints")
     store.bind_layout()
     cmap = ChromosomeGeneticMap("chr1", default_rate_cm_per_mb=2.0)
@@ -510,183 +446,12 @@ def test_b220_pipeline_start_schedules_map_scale_and_prepare_in_parallel(tmp_pat
     result = pedigree_tasks.pipeline_start(str(tmp_path / "checkpoints"), maps, manifest, maximum_cores=2)
     assert isinstance(result, Expansion)
     keys = {t.key for t in result.subtasks}
-    assert any(k.unit == "map_scale" for k in keys)
+    assert all(k.unit != "map_scale" for k in keys)
     assert any(k.unit == "prepare" and k.scope == "chr1" for k in keys)
-    # Neither map_scale nor prepare depends on the other.
     for t in result.subtasks:
         assert not (set(t.depends_on) & keys)
     assert result.gather.key.unit == "decision"
     assert set(result.gather.depends_on) == keys
-
-
-# --------------------------------------------------------------------------- B-290: map_scale_kernels & map_scale_frames
-
-
-def _reference_pair_observations(keys, cand1, cand2, members, carriers, centers):
-    """Exact pre-B-290 reference implementation of pair_observations."""
-    n = len(members)
-    B = keys.shape[2]
-    P = n * (n - 1) // 2
-    lens = np.zeros(P, np.int64)
-    pos_out = np.empty(P * B, np.float64)
-    obs_out = np.empty(P * B, np.int8)
-    for b in range(B):
-        p = 0
-        for a in range(n):
-            for c in range(a + 1, n):
-                other_keys = set()
-                for m in range(n):
-                    if m == a or m == c:
-                        continue
-                    for t in range(2):
-                        k = int(keys[members[m], t, b])
-                        if k >= 0:
-                            other_keys.add(k)
-                for m in range(len(carriers)):
-                    for t in range(2):
-                        k = int(keys[carriers[m], t, b])
-                        if k >= 0:
-                            other_keys.add(k)
-                if len(other_keys) == 4:
-                    tracks = [(members[a], 0), (members[a], 1), (members[c], 0), (members[c], 1)]
-                    cands = []
-                    ok = True
-                    for smp, trk in tracks:
-                        k = int(keys[smp, trk, b])
-                        opts = []
-                        if k >= 0:
-                            if k in other_keys:
-                                opts.append(k)
-                        else:
-                            k1 = int(cand1[smp, trk, b])
-                            k2 = int(cand2[smp, trk, b])
-                            if k1 >= 0 and k1 in other_keys:
-                                opts.append(k1)
-                            if k2 >= 0 and k2 in other_keys:
-                                opts.append(k2)
-                        if not opts:
-                            ok = False
-                            break
-                        cands.append(opts)
-                    if ok:
-                        mask = 0
-                        for x0 in cands[0]:
-                            for x1 in cands[1]:
-                                for y0 in cands[2]:
-                                    for y1 in cands[3]:
-                                        s1 = int(x0 == y0) + int(x1 == y1)
-                                        s2 = int(x0 == y1) + int(x1 == y0)
-                                        mask |= 1 << max(s1, s2)
-                        pos_out[p * B + lens[p]] = centers[b]
-                        obs_out[p * B + lens[p]] = mask
-                        lens[p] += 1
-                p += 1
-    return pos_out, obs_out, lens
-
-
-def test_b290_pair_observations_matches_reference_across_all_distinct_counts():
-    rng = np.random.default_rng(2026)
-    n_samples, n_bins = 10, 40
-    members = np.array([0, 1, 2, 3, 4, 5], dtype=np.int64)
-    carriers = np.array([6, 7], dtype=np.int64)
-    centers = np.arange(1, n_bins + 1, dtype=np.float64) * 1000.0
-
-    keys = np.full((n_samples, 2, n_bins), -1, dtype=np.int32)
-    cand1 = np.full((n_samples, 2, n_bins), -1, dtype=np.int32)
-    cand2 = np.full((n_samples, 2, n_bins), -1, dtype=np.int32)
-
-    # Craft bins spanning every regime of distinct_all: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12.
-    # Bins 0..3: distinct_all in {0, 1, 2, 3} -> must skip (< 4).
-    keys[0, 0, 1] = 0
-    keys[0, :, 2] = [0, 1]
-    keys[0, :, 3] = [0, 1]
-    keys[1, 0, 3] = 2
-
-    # Bins 4..18: distinct_all == 4 with switch candidates and missing tracks.
-    for b in range(4, 19):
-        keys[:8, :, b] = rng.integers(0, 4, size=(8, 2), dtype=np.int32)
-        miss = rng.random((6, 2)) < 0.2
-        keys[:6, :, b] = np.where(miss, -1, keys[:6, :, b])
-        cand1[:6, :, b] = np.where(miss, rng.integers(0, 4, size=(6, 2), dtype=np.int32), -1)
-        cand2[:6, :, b] = np.where(miss, rng.integers(0, 4, size=(6, 2), dtype=np.int32), -1)
-
-    # Bin 19: distinct_all == 8 where removing pair (0, 1) drops distinct from 8 -> 4!
-    keys[0, :, 19] = [4, 5]
-    keys[1, :, 19] = [6, 7]
-    keys[2:6, 0, 19] = [0, 1, 2, 3]
-    keys[2:6, 1, 19] = [1, 2, 3, 0]
-
-    # Bins 20..30: distinct_all in 5..8 with random keys & duplicates across tracks.
-    for b in range(20, 31):
-        upper = 5 + (b % 4)  # 5..8
-        keys[:8, :, b] = rng.integers(0, upper, size=(8, 2), dtype=np.int32)
-
-    # Bins 31..39: distinct_all in 9..14 -> must skip (> 8).
-    for b in range(31, 40):
-        # Assign 9..12 distinct keys across samples 0..7.
-        vals = np.arange(16, dtype=np.int32) % (9 + (b - 31) % 4)
-        keys[:8, :, b] = vals.reshape(8, 2)
-
-    pos_got, obs_got, len_got = map_scale_kernels.pair_observations(keys, cand1, cand2, members, carriers, centers)
-    pos_ref, obs_ref, len_ref = _reference_pair_observations(keys, cand1, cand2, members, carriers, centers)
-
-    assert_array_equal(len_got, len_ref)
-    for p in range(len(len_got)):
-        n_obs = int(len_got[p])
-        start = p * n_bins
-        assert_array_equal(pos_got[start : start + n_obs], pos_ref[start : start + n_obs])
-        assert_array_equal(obs_got[start : start + n_obs], obs_ref[start : start + n_obs])
-
-
-def test_b290_map_scale_frames_removed_unused_constant_and_bounds_checks_classes():
-    assert not hasattr(map_scale_frames, "FULL_SIB_COLUMNS")
-
-    n_samples, n_bins, n_classes, n_states = 3, 4, 3, 4
-    centers = np.arange(n_bins, dtype=np.float64) * 1000.0
-    # local_keys [B, S]: table[b, 0] = 0, table[b, 1] = 1, table[b, 2] = 2, table[b, 3] = 3 (BACKGROUND).
-    local_keys = np.broadcast_to(np.arange(n_states, dtype=np.int32), (n_bins, n_states)).copy()
-    eligible = np.array([True, True, True], dtype=bool)
-    status = np.full((n_samples, 2, n_bins), int(TrackStatus.SINGLETON_NAMED), dtype=np.uint8)
-    classes = np.zeros((n_samples, 2, n_bins), dtype=np.int32)
-
-    # Sample 0: valid stage-1 classes 0, 1, 2
-    classes[0, 0, :] = [0, 1, 2, 0]
-    classes[0, 1, :] = [2, 0, 1, 2]
-    # Sample 1: out-of-bounds stage-1 classes (-1, n_classes, table.shape[1] + 5) — must become -1, never clamp!
-    classes[1, 0, :] = [-1, n_classes, n_states + 5, -7]
-    classes[1, 1, :] = [0, 1, -1, n_classes]
-    status[1, 1, 2] = int(TrackStatus.POOLED_EQUIVALENCE)
-    # Sample 2: _LOCAL with valid, negative, and >= n_classes values
-    status[2, :, :] = int(TrackStatus.LOCAL_ALLELE_EQUIVALENCE)
-    classes[2, 0, :] = [1, -1, n_classes, 2]
-    classes[2, 1, :] = [-3, 0, 99, 1]
-
-    comp = map_scale_frames.component_input(
-        0, centers, local_keys, eligible, classes, status, n_classes, n_states, None, np.arange(n_samples)
-    )
-    # Valid sample 0 preserved identically.
-    assert_array_equal(comp.cls[0], classes[0])
-    assert_array_equal(comp.key[0], classes[0])
-    assert_array_equal(comp.keys[0], classes[0])
-
-    # Out-of-bounds stage-1 entries on sample 1 are all -1 (not clamped to table[b, 0] == 0 or table[b, -1]).
-    assert_array_equal(comp.cls[1, 0], [-1, -1, -1, -1])
-    assert_array_equal(comp.key[1, 0], [-1, -1, -1, -1])
-    assert_array_equal(comp.keys[1, 0], [-1, -1, -1, -1])
-    assert_array_equal(comp.keys[1, 1], [0, 1, -1, -1])
-
-    # _LOCAL entries on sample 2 enforce 0 <= key < n_classes.
-    assert_array_equal(comp.keys[2, 0], [1, -1, -1, 2])
-    assert_array_equal(comp.keys[2, 1], [-1, 0, -1, 1])
-
-    # Empty local_keys table (0 columns) does not crash with IndexError.
-    empty_table = np.empty((n_bins, 0), dtype=np.int32)
-    comp_empty = map_scale_frames.component_input(
-        0, centers, empty_table, eligible, classes, status, 0, 1, None, np.arange(n_samples)
-    )
-    assert np.all(comp_empty.cls == -1)
-    assert np.all(comp_empty.key == -1)
-    assert np.all(comp_empty.keys == -1)
 
 
 def test_w2_review_schema9_prepared_reads_across_all_checkpoint_paths(tmp_path, monkeypatch):
@@ -738,7 +503,7 @@ def test_w2_review_schema9_prepared_reads_across_all_checkpoint_paths(tmp_path, 
         "parameters": {"pedigree": to_payload(params)},
     }
     from haplotype_reconstruction.stages.evidence import records as evidence_records
-    from haplotype_reconstruction.stages.painting import repaint as repaint_records
+    from haplotype_reconstruction.stages.painting import repaint_records
 
     monkeypatch.setattr(repaint_records, "result_reader", lambda *a, **k: SimpleNamespace(identity=causes[0]))
     monkeypatch.setattr(evidence_records, "result_reader", lambda *a, **k: SimpleNamespace(identity=causes[1]))
@@ -750,34 +515,9 @@ def test_w2_review_schema9_prepared_reads_across_all_checkpoint_paths(tmp_path, 
     publish(contig_file, evidence_records.EVIDENCE, causes[1], {"schema": evidence_records.SCHEMA})
     publish(contig_file, repaint_records.REFIT_REFERENCE, causes[0], {"schema": repaint_records.SCHEMA})
     monkeypatch.setattr(pedigree_records, "run_parameters", lambda _m: params)
-    monkeypatch.setattr(map_scale_stage, "expected", lambda *a, **k: "scale-id")
-    monkeypatch.setattr(map_scale_stage, "load", lambda *a, **k: None)
-    bound = pedigree_records.bound_inputs(store, manifest, causes=({"chr1": causes}, None))
+    bound = pedigree_records.bound_inputs(store, manifest, causes={"chr1": causes})
     assert bound.dependencies.prepared == (("chr1", prep_id),)
     assert len(bound.summary) == 1
-
-
-def test_w2_review_map_scale_finish_normalizes_veto_mode_to_ignore(tmp_path):
-    """MapScaleEstimate.mode written by _finish() must match the normalized 'ignore' derivation identity."""
-    from haplotype_reconstruction.science.pedigree import map_scale_frames as msf
-
-    store_v = CheckpointStore(tmp_path / "veto")
-    store_v.bind_layout()
-    store_i = CheckpointStore(tmp_path / "ignore")
-    store_i.bind_layout()
-    maps = GeneticMapSet({}, default_rate_cm_per_mb=1.0)
-    empty_frames = msf.Frames()
-    p_veto = PedigreeParameters(map_scale=MapScaleParameters(mode="veto"))
-    p_ignore = PedigreeParameters(map_scale=MapScaleParameters(mode="ignore"))
-    map_scale_stage._finish(store_v, "id-same", maps, p_veto, ("chr1",), empty_frames, None)
-    map_scale_stage._finish(store_i, "id-same", maps, p_ignore, ("chr1",), empty_frames, None)
-    rec_veto = map_scale_stage.MapScaleAdapter().decode(resume(store_v.run, map_scale_stage.KEY, "id-same").payload)
-    rec_ignore = map_scale_stage.MapScaleAdapter().decode(resume(store_i.run, map_scale_stage.KEY, "id-same").payload)
-    assert rec_veto.mode == "ignore"
-    assert rec_ignore.mode == "ignore"
-    assert rec_veto.adopted == rec_ignore.adopted
-    assert rec_veto.gate_reason == rec_ignore.gate_reason
-    assert rec_veto.warning == rec_ignore.warning
 
 
 def test_w2_review_budget_release_class_data_rejects_oob_state_classes():

@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.panels import ComponentPanel, LocalPanel
@@ -69,29 +69,10 @@ RefitFinished = tuple[int, list[ContextProposal], int, int, int, int, RefitRepor
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.int8, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.boolean, 2, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
-            types.Array(types.float64, 3, "C", readonly=False),
-            types.int64,
-            types.int64,
-            types.float64,
-            types.float64,
-            types.Array(types.int64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-            types.Array(types.int64, 1, "C", readonly=False),
-            types.Array(types.int64, 2, "C", readonly=False),
-            types.Array(types.float64, 1, "C", readonly=False),
-        ),
+        "i8[2], f64[2]*3, f64[3], b[2], f64[3]*2, i64*2, f64*2, "
+        "i64[2], f64[1], i64[1], i64[2], f64[1]"
     ),
-    cache=True,
-    parallel=True,
-    nogil=True,
+    cache=True, parallel=True, nogil=True,
 )
 def _refit_sites(
     result,
@@ -372,15 +353,14 @@ def refit_component(
     nondrop_passed = np.zeros((k_rows, n_blk), dtype=np.bool_)
     recovered = np.zeros((k_rows, n_blk), dtype=np.bool_)
     gap_called_alleles = 0
-    # Transpose cavity once from (N, B_sub, S, S) to C-contiguous (B_sub, N, S, S) so every
-    # bin slice cavity_bn[sb] is already C-contiguous (N, S, S) for _refit_sites and single-bin
-    # single_carrier_block_calls without strided 4-D site reads or per-block copies.
-    cavity_bn = np.swapaxes(cavity, 0, 1).copy(order="C")
-    del cavity
+    # Reuse one C-contiguous (N, S, S) bin buffer across sub-bins instead of duplicating the full
+    # 4-D (N, B_sub, S, S) cavity tensor (cuts peak extra RAM by B_sub-fold, ~80x on large components).
+    cavity_bin = np.empty((cavity.shape[0], cavity.shape[2], cavity.shape[3]), dtype=np.float64)
     for b in range(n_blk):
         lo, hi = int(starts[b]), int(stops[b])
         s0, s1 = int(blk_sub_starts[b]), int(blk_sub_stops[b])
         if s1 - s0 == 1:
+            np.copyto(cavity_bin, cavity[:, s0])
             claim_threads()
             _refit_sites(
                 result,
@@ -389,7 +369,7 @@ def refit_component(
                 shells,
                 gl,
                 observed,
-                cavity_bn[s0],
+                cavity_bin,
                 law,
                 lo,
                 hi,
@@ -405,6 +385,7 @@ def refit_component(
             for sb in range(s0, s1):
                 sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
                 shells_sb = np.zeros((k_rows, max(1, sb_hi - sb_lo)), dtype=np.float64)
+                np.copyto(cavity_bin, cavity[:, sb])
                 claim_threads()
                 _refit_sites(
                     result,
@@ -413,7 +394,7 @@ def refit_component(
                     shells_sb,
                     gl,
                     observed,
-                    cavity_bn[sb],
+                    cavity_bin,
                     law,
                     sb_lo,
                     sb_hi,
@@ -429,11 +410,11 @@ def refit_component(
 
         if np.any(unmasked[:, b]) or np.any(intact_1c[:, b]):
             if s1 - s0 == 1:
-                cav_arg = cavity_bn[s0]
+                cav_arg = cavity_bin
                 rel_starts: np.ndarray | None = None
                 rel_stops: np.ndarray | None = None
             else:
-                cav_arg = np.ascontiguousarray(np.swapaxes(cavity_bn[s0:s1], 0, 1), dtype=np.float64)
+                cav_arg = np.ascontiguousarray(cavity[:, s0:s1], dtype=np.float64)
                 rel_starts = sub_starts[s0:s1] - lo
                 rel_stops = sub_stops[s0:s1] - lo
             unm_blk = unmasked[:, b]
@@ -563,11 +544,13 @@ def finish_component(task: ContextRefitTask, outputs: RefitOutputs, observed: np
         masked_sites = np.zeros(result.shape, dtype=np.bool_)
         for r, b in unmasked_pairs:
             masked_sites[int(r), int(starts[int(b)]) : int(stops[int(b)])] = True
-        fallback = (result < 0) & (template >= 0) & (~masked_sites)
+        fallback_val = np.where(masked_sites, -1, template)
     else:
-        # A withheld allele keeps the component's published (completion-filled) call.
-        fallback = (result < 0) & (template >= 0)
-    result[fallback] = template[fallback]
+        # A withheld allele keeps the component's consensus released (completion-filled) template,
+        # never leaking non-consensus inference `h` from refit_component when `released` is False.
+        fallback_val = template
+    released_mask = np.asarray(released, dtype=np.bool_) & (result >= 0)
+    result = np.where(released_mask, result, fallback_val).astype(result.dtype, copy=False)
     changes = int(((result >= 0) & (template >= 0) & (result != template)).sum())
     fills = int(((result >= 0) & (template < 0)).sum())
     proposals = []
@@ -581,12 +564,14 @@ def finish_component(task: ContextRefitTask, outputs: RefitOutputs, observed: np
         # A distinct local row's call is witnessed when the refit released it for one of its founders (equal rows
         # carry equal calls).
         witnessed = np.zeros(local.shape, dtype=np.bool_)
-        np.logical_or.at(witnessed, inverse, released[:, lo:hi])
+        np.logical_or.at(witnessed, inverse, released_mask[:, lo:hi])
         witnessed &= local >= 0
         depth = np.any(observed[:, lo:hi], axis=1)
         # Assembled founders per distinct local row (``carriers``: per refitted row, its duplicate inference rows).
         multiplicity = np.bincount(inverse, weights=carriers, minlength=len(local)).astype(np.int64)
         if task.search_alleles_reversed:
+            # Complement alleles back without re-sorting rows so canonical-frame row identity is preserved under
+            # REF/ALT exchange (matching discovery and rounds.select_task).
             local = complement_calls(local)
             posterior_alt = 1.0 - posterior_alt
         proposals.append(

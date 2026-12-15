@@ -36,7 +36,12 @@ from ...contracts.phase import PhasedSamples, PhaseInputIdentities, PhaseObserva
 from ...contracts.refit import FounderRefit
 from ...science.phase.component import PhaseMemo, PhaseWorkspace
 from ...science.phase.parameters import PhaseParameters
-from ...science.phase.read_emissions import apply_read_matrices
+from ...science.phase.read_emissions import (
+    apply_read_matrices,
+    project_coherent_read_state,
+    project_coherent_read_state_fallback,
+    project_tape_read_state,
+)
 from ...science.phase.switch_refine import CalibrationReference, extract_carry_bp
 from ...science.selection.parameters import LANE_WIDTH
 from ...store.container import CheckpointFile
@@ -53,6 +58,8 @@ __all__ = ["execute_contig", "publish_contig", "task"]
 
 
 RESIDENT_EVIDENCE_BYTES = 8 << 30
+# Cap per-contig apply_read_state scratch to 2 GiB so concurrent contigs never burst to 16 GiB x 8 = 128+ GiB (A36-02).
+PHASE_READ_STATE_BATCH_BYTES = 2 << 30
 
 
 def use_elastic_releases(observed_rows: int) -> bool:
@@ -176,6 +183,202 @@ class _CalibrationReferenceLoader:
 
     def clear(self) -> None:
         self._cached = None
+
+
+def _direct_batch_samples(builder: ReadEmissionBuilder, sites: np.ndarray, requested: int, budget: int) -> int:
+    """Matrix-free per-sample working-set cap for direct phase read-state projection (A29-P03).
+
+    Excludes the 5D bin matrices, D5P correction rows, and painting decode history that the direct
+    projection kernels never allocate.
+    """
+    n_sites = len(sites)
+    if n_sites == 0:
+        return max(1, int(requested))
+    classes = 2 * builder.minor + 3
+    offsets = builder._max_offsets
+    part_bytes = n_sites * ((classes * classes + 5 * classes) * 8 + 4 * 8 + 1)
+    span = int(sites[-1]) - int(sites[0]) + 1
+    transient = (span * (4 + 5 * offsets + classes * classes) + offsets * offsets) * 8
+    table_bytes = n_sites * (max(17 * classes, 4 * classes + 9) + 3) * 8
+    per_sample = max(1, int(part_bytes + max(transient, table_bytes)))
+    return max(1, min(int(requested), int(budget) // per_sample))
+
+
+def _apply_read_state_direct(
+    builder: ReadEmissionBuilder,
+    evidence: ContigEvidence,
+    painted: ComponentPainting,
+    sites: np.ndarray,
+    alt_probability: np.ndarray,
+    robustness_epsilon: float,
+    allele_misread: float,
+    emissions: np.ndarray,
+    claim_threads: Callable[[], int],
+) -> None:
+    """Project painting's read state into phase emissions directly without 5D bin matrices (A29-P03)."""
+    from ...core.kernels import bounded_team
+    from ...science.painting.emissions import gather_sites, informative_sites, mix_window, read_design_effect
+    from ...science.painting.parameters import FOREIGN_BACKGROUND_PRIOR
+    from ...science.painting.read_inputs import _override_site_mask
+    from ...science.painting.read_operator import (
+        _build_site_tables_coherent,
+        _compact_codes,
+        donor_prior,
+        foreign_chain,
+        het_gamma_table,
+        site_tape,
+    )
+    from ...science.shared.cohort import gather_laws
+    from ...science.shared.observation import background_likelihoods, miss_rates
+
+    bins = painted.bins
+    states = painted.states
+    if len(sites) == 0 or bins.n_bins == 0 or len(emissions) == 0:
+        return
+
+    sites_arr = np.asarray(sites, dtype=np.int64)
+    alt_rows = np.vstack([
+        np.asarray(alt_probability, dtype=np.float64),
+        np.asarray(states.background_frequency, dtype=np.float64)[None, :],
+    ])
+    alt_T = np.ascontiguousarray(alt_rows.T, dtype=np.float64)
+    codes = _compact_codes(alt_rows)
+    fill_arr = np.full(len(sites_arr), 0.5, dtype=np.float64)
+    if codes.size:
+        has_fill = codes[:, :-1] == 2
+        any_fill = has_fill.any(axis=1)
+        if any_fill.any():
+            first_fill = np.argmax(has_fill[any_fill], axis=1)
+            fill_arr[any_fill] = alt_T[any_fill, first_fill]
+
+    starts_a = np.require(bins.starts, dtype=np.int64, requirements=("C", "W"))
+    stops_a = np.require(bins.stops, dtype=np.int64, requirements=("C", "W"))
+    first_a, second_a = np.triu_indices(len(alt_rows))
+    first_a = np.require(first_a, dtype=np.int64, requirements=("C", "W"))
+    second_a = np.require(second_a, dtype=np.int64, requirements=("C", "W"))
+    w_idx = (
+        np.arange(len(starts_a), dtype=np.int64)
+        if bins.window_index is None
+        else np.asarray(bins.window_index, dtype=np.int64)
+    )
+    pos_sites = builder.positions[sites_arr]
+    miss, homozygote_factor = miss_rates(evidence.likelihoods, sites_arr)
+    miss_a = (
+        np.zeros(len(sites_arr), dtype=np.float64)
+        if miss is None
+        else np.require(miss, dtype=np.float64, requirements=("C", "W"))
+    )
+    is_override = _override_site_mask(evidence.likelihoods, sites_arr)
+    pi_d = np.require(donor_prior(len(alt_rows), FOREIGN_BACKGROUND_PRIOR), dtype=np.float64, requirements=("C", "W"))
+    site_corr = painted.transitions.site_correlation
+    first_site, last_site = int(sites_arr[0]), int(sites_arr[-1]) + 1
+
+    start = 0
+    n_total = len(emissions)
+    while start < n_total:
+        claimed = max(1, int(claim_threads()))
+        requested = min(n_total - start, max(claimed, 16))
+        width = _direct_batch_samples(builder, sites_arr, requested, budget=PHASE_READ_STATE_BATCH_BYTES)
+        stop = min(n_total, start + width)
+        rows = np.arange(start, stop, dtype=np.int64)
+        bypass = builder._bypassed(rows, first_site, last_site)
+        if not bypass.all():
+            samples = slice(start, stop)
+            gl, flags = gather_sites(evidence.likelihoods, evidence.observed, sites_arr, samples)
+            gl_a = np.require(gl, dtype=np.float64, requirements=("C", "W"))
+            seen_a = np.require(flags, dtype=np.bool_, requirements=("C", "W"))
+            bg_gl = np.require(
+                background_likelihoods(gl_a, gather_laws(builder.cohort, sites_arr, rows)),
+                dtype=np.float64,
+                requirements=("C", "W"),
+            )
+            mixed = mix_window(gl_a, bg_gl, robustness_epsilon, allele_misread)
+            inf = informative_sites(mixed, seen_a)
+            de = read_design_effect(
+                pos_sites, inf, starts_a, stops_a, w_idx, site_corr, builder._sample_carry_bp(rows),
+            )
+            weight = np.ascontiguousarray(1.0 / de, dtype=np.float64)
+            if builder.foreign_read_share:
+                bypass_p, trans_own, law_own, class_lik, cond_loss = builder._site_parts_with_loss(rows, sites_arr)
+                if not bypass_p.all() and law_own.shape[2] > 1:
+                    trans_a = np.require(trans_own, dtype=np.float64, requirements=("C", "W"))
+                    law_a = np.require(law_own, dtype=np.float64, requirements=("C", "W"))
+                    clik_a = np.require(class_lik, dtype=np.float64, requirements=("C", "W"))
+                    loss_a = np.require(cond_loss, dtype=np.float64, requirements=("C", "W"))
+                    byp_a = np.require(bypass_p, dtype=np.bool_, requirements=("C", "W"))
+                    depth_a = np.require(builder.foreign_depth(rows), dtype=np.float64, requirements=("C", "W"))
+                    depth_a[byp_a] = 0.0
+                    counts_a = np.require(
+                        builder.foreign_counts(rows, sites_arr), dtype=np.float64, requirements=("C", "W"),
+                    )
+                    surv_raw, _ = builder._foreign_survival(rows, sites_arr)
+                    surv_a = np.require(surv_raw, dtype=np.float64, requirements=("C", "W"))
+                    err_a = np.require(builder.error_rate[rows], dtype=np.float64, requirements=("C", "W"))
+                    apply_gamma = builder._apply_gamma_mask(rows, byp_a)
+                    if bool(np.any(apply_gamma)) and counts_a.size > 0:
+                        gamma_site = het_gamma_table(
+                            counts_a, seen_a, builder.heterozygote[rows], builder.het_inverse,
+                            apply_gamma, is_override,
+                        )
+                    else:
+                        gamma_site = np.empty((0, 0), dtype=np.float64)
+                    n_own = law_a.shape[2]
+                    kappa_own = np.empty((len(rows), len(sites_arr), 4, n_own), dtype=np.float64)
+                    r_ref = np.empty((len(rows), len(sites_arr), 4), dtype=np.float64)
+                    r_alt = np.empty((len(rows), len(sites_arr), 4), dtype=np.float64)
+                    with bounded_team(len(rows)):
+                        _build_site_tables_coherent(
+                            clik_a, law_a, seen_a, counts_a, err_a, loss_a, byp_a, gl_a, miss_a,
+                            float(homozygote_factor), float(builder.allele_misread), gamma_site,
+                            kappa_own, r_ref, r_alt,
+                        )
+                    claim_threads()
+                    fallback = project_coherent_read_state(
+                        emissions[samples], starts_a, stops_a, first_a, second_a, codes, alt_T, fill_arr,
+                        trans_a, law_a, kappa_own, r_ref, r_alt, loss_a, seen_a, gl_a, bg_gl,
+                        robustness_epsilon, builder.allele_misread, surv_a, depth_a, byp_a, weight, pi_d,
+                        miss=miss_a,
+                    )
+                    if bool(fallback.any()):
+                        fb_idx = np.require(np.flatnonzero(fallback), dtype=np.int64, requirements=("C", "W"))
+                        trans_fb = np.ascontiguousarray(trans_a[:, fb_idx])
+                        law_fb = np.ascontiguousarray(law_a[:, fb_idx])
+                        surv_fb = np.ascontiguousarray(surv_a[fb_idx])
+                        depth_fb = np.ascontiguousarray(depth_a[fb_idx])
+                        chain_trans_fb, chain_law_fb = foreign_chain(trans_fb, law_fb, surv_fb, depth_fb)
+                        entry = max(0, int(starts_a[0]) - 1)
+                        init_fb = np.require(chain_law_fb[entry].copy(), dtype=np.float64, requirements=("C", "W"))
+                        project_coherent_read_state_fallback(
+                            emissions[samples], fb_idx, starts_a, stops_a, first_a, second_a, alt_T,
+                            trans_fb, law_fb, chain_trans_fb,
+                            np.ascontiguousarray(kappa_own[fb_idx]),
+                            np.ascontiguousarray(r_ref[fb_idx]),
+                            np.ascontiguousarray(r_alt[fb_idx]),
+                            np.ascontiguousarray(loss_a[fb_idx]),
+                            np.ascontiguousarray(seen_a[fb_idx]),
+                            np.ascontiguousarray(gl_a[fb_idx]),
+                            np.ascontiguousarray(bg_gl[fb_idx]),
+                            robustness_epsilon, builder.allele_misread, surv_fb, depth_fb,
+                            init_fb, np.ascontiguousarray(weight[fb_idx]), pi_d,
+                            miss=miss_a,
+                        )
+            else:
+                op_inputs = builder._operator_inputs(
+                    rows, sites_arr, gl_a, seen_a, alt_rows, robustness_epsilon, starts_a, stops_a,
+                    miss_a, homozygote_factor,
+                )
+                byp_op = op_inputs[12]
+                apply_gamma = builder._apply_gamma_mask(rows, byp_op)
+                if bool(np.any(apply_gamma)) and op_inputs[8].size == 0:
+                    op_inputs = (*op_inputs[:8], builder.foreign_counts(rows, sites_arr), *op_inputs[9:])
+                tape, initial = site_tape(
+                    *op_inputs, het_q=builder.heterozygote[rows], het_inv=builder.het_inverse,
+                    apply_gamma=apply_gamma, is_override=is_override,
+                )
+                claim_threads()
+                project_tape_read_state(emissions[samples], tape, initial, weight, tape[8])
+        start = stop
+    claim_threads()
 
 
 def _build_read_matrices(
@@ -378,12 +581,13 @@ def execute_contig(
                         output[sample, lo:hi] = gather_likelihoods(likelihoods, indices[lo:hi], sample_slice)[0]
             if sample not in corrected:
                 for active, sites, direction, rate, miss, homozygote_factor in updates:
+                    sample_counts = evidence.counts[sample, sites]
                     adjust_likelihoods(
-                        output[sample], evidence.counts[sample, sites], active, direction, rate,
+                        output[sample], sample_counts, active, direction, rate,
                         error[sample], balance[sample], inverse,
                     )
                     if np.any(miss != 0.0):
-                        rewritten = (evidence.counts[sample, sites] > 0).any(axis=1)  # adjust_likelihoods' cells
+                        rewritten = (sample_counts > 0).any(axis=1)  # adjust_likelihoods' cells
                         cells = active[rewritten]
                         output[sample, cells] = miss_likelihoods(output[sample, cells], miss[rewritten],
                                                                  homozygote_factor)
@@ -409,18 +613,28 @@ def execute_contig(
         return results
 
     def apply_read_state(component: int, emissions: np.ndarray) -> None:
+        from ...science.painting.read_inputs import ReadEmissionBuilder
+
         assert read_builder is not None
         builder = read_builder()
         painted = painting.components[component]
         states, bins = painted.states, painted.bins
         sites = np.searchsorted(evidence.positions, states.positions)
         alt_probability = states.alt_probability()
+        if isinstance(builder, ReadEmissionBuilder):
+            _apply_read_state_direct(
+                builder, evidence, painted, sites, alt_probability,
+                painting.robustness_epsilon, painting.allele_misread, emissions, claim_threads,
+            )
+            return
         start = 0
         while start < len(emissions):
-            # The confidence action and one-shot site parts fit painting's batch memory bound.
-            # The live grant sets the team width, so smaller shares still amortise library tables.
-            claim_threads()
-            width = builder.batch_samples(sites, states.n_states, bins.n_bins, False, len(emissions) - start)
+            # Cap each read-state batch to live claimed threads and PHASE_READ_STATE_BATCH_BYTES (A36-02).
+            claimed = max(1, int(claim_threads()))
+            requested = min(len(emissions) - start, claimed)
+            width = builder.batch_samples(
+                sites, states.n_states, bins.n_bins, False, requested, budget=PHASE_READ_STATE_BATCH_BYTES,
+            )
             stop = min(len(emissions), start + width)
             samples = slice(start, stop)
             bypass = builder._bypassed(np.arange(start, stop), int(sites[0]), int(sites[-1]) + 1)
@@ -501,7 +715,7 @@ def publish_contig(
     )
     if actual.identity != expected.identity:
         raise InvariantError("phase task inputs differ from its supplied derivation")
-    memo = records.PhaseMemo(file, expected)
+    memo = records.PhaseMemo(file, expected, skip_final_component=len(painting.components) <= 1)
     saved = records.load(file, expected)
     if saved is not None:
         mark_complete(file, records.KEY, {records.KEY: expected.identity})
@@ -644,7 +858,7 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
     if file.has(KEY):
         return 0
     upstream = 0
-    for name in ("evidence", "painting", "founder_refit"):
+    for name in ("evidence", "painting", "founder_refit", "painting/calibration/reference"):
         info = file.info(name)
         if info is not None:
             upstream += int(info.decoded_bytes)
@@ -657,11 +871,12 @@ def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
     n_states = max_founders + 3
     # Compact factorized per-thread release messages (em + alpha + beta_cur/beta + compact T0/T1) for ~1024 bins.
     per_thread_bytes = 3 * 1024 * n_states * n_states * 2 * 8
+    read_batch = PHASE_READ_STATE_BATCH_BYTES
     if upstream > 0:
-        return upstream + min(upstream, RESIDENT_EVIDENCE_BYTES) + active_threads * per_thread_bytes
+        return upstream + min(upstream, RESIDENT_EVIDENCE_BYTES) + read_batch + active_threads * per_thread_bytes
     if n_samples == 0:
         return 0
-    return max(64 << 20, n_samples * (256 << 10) + active_threads * per_thread_bytes)
+    return max(64 << 20, read_batch + n_samples * (256 << 10) + active_threads * per_thread_bytes)
 
 
 def task(key: TaskKey, context: StageRun) -> Task:

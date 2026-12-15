@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ..contracts.contigs import AnalysisContigs
@@ -35,7 +36,6 @@ __all__ = [
     "SettingsView",
     "StageConfigs",
     "ExportParameters",
-    "OutputSelection",
     "ResolvedConfiguration",
     "configure",
     "stage_configs",
@@ -62,8 +62,6 @@ class SettingsView(Protocol):
     @property
     def genetic_map(self) -> Any: ...
     @property
-    def pedigree(self) -> Any: ...
-    @property
     def family_phase(self) -> Any: ...
     @property
     def recombination(self) -> Any: ...
@@ -88,13 +86,6 @@ class ExportParameters:
         default=("founders", "samples"),
         metadata={"provenance": "Product names; render founder haplotypes and phased sample genotypes by default."},
     )
-
-
-@dataclass(frozen=True)
-class OutputSelection:
-    """Invocation-local output selection; never part of the init binding."""
-
-    export_enabled: bool
 
 
 @dataclass(frozen=True)
@@ -124,13 +115,17 @@ def _quality(value: bool | str, kind: str) -> bool:
     return value
 
 
-def stage_configs(settings: SettingsView) -> StageConfigs:
+def stage_configs(
+    settings: SettingsView,
+    *,
+    frozen_manifest: Mapping[str, Any] | None = None,
+    frozen_recombination: Sequence[tuple[str, int, int, str]] | None = None,
+) -> StageConfigs:
     """Map user settings to each stage's parameter record, retaining other documented defaults."""
     from ..science.assembly.parameters import AssemblyParameters
     from ..science.discovery.parameters import DiscoveryParameters
     from ..science.evidence.parameters import EvidenceParameters
     from ..science.painting.parameters import FOREIGN_READ_SHARE_FLOOR, PaintingParameters
-    from ..science.pedigree.map_scale_parameters import MapScaleParameters
     from ..science.pedigree.parameters import PedigreeParameters
     from ..science.phase.parameters import PhaseParameters
     from ..science.recombination.parameters import RecombinationParameters
@@ -146,16 +141,33 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
         sample_quality=replace(ev.sample_quality, enabled=_quality(quality.sample_filter, settings.input.kind)),
         read_model=replace(ev.read_model, enabled=quality.read_calibration),
     )
-    protected, ordered = settings.family_phase.protected_intervals, settings.recombination.order_breakpoints
-    if protected is not None or ordered is not None:
-        from .inputs.breakpoints import read_breakpoint_table
+    protected_path, ordered_path = settings.family_phase.protected_intervals, settings.recombination.order_breakpoints
+    protected: tuple[tuple[str, int, int], ...] = ()
+    ordered: tuple[tuple[str, int, int, str], ...] = ()
+    if protected_path is not None:
+        if frozen_manifest is not None and not Path(protected_path).is_file():
+            protected = tuple(
+                (str(c), int(s), int(e))
+                for c, s, e in frozen_manifest["parameters"]["family_phase"]["protected_intervals"]
+            )
+        else:
+            from .inputs.breakpoints import read_breakpoint_table
 
-        protected = () if protected is None else read_breakpoint_table(protected).protected()
-        ordered = () if ordered is None else read_breakpoint_table(ordered).rows
-    else:
-        protected = ordered = ()
+            protected = read_breakpoint_table(protected_path).protected()
+    if ordered_path is not None:
+        if frozen_manifest is not None and not Path(ordered_path).is_file():
+            raw_rows = (
+                frozen_recombination
+                if frozen_recombination is not None
+                else frozen_manifest["parameters"]["recombination"]["order_breakpoints"]
+            )
+            ordered = tuple((str(c), int(s), int(e), str(r)) for c, s, e, r in raw_rows)
+        else:
+            from .inputs.breakpoints import read_breakpoint_table
+
+            ordered = read_breakpoint_table(ordered_path).rows
     share = float(settings.painting.foreign_read_share)
-    if share < FOREIGN_READ_SHARE_FLOOR:
+    if 0.0 <= share < FOREIGN_READ_SHARE_FLOOR:
         share = 0.0     # a negligible declared share switches the foreign class off
     return StageConfigs(
         evidence,
@@ -169,17 +181,24 @@ def stage_configs(settings: SettingsView) -> StageConfigs:
         FamilyParameters(
             rate_estimate=settings.genetic_map.rate_estimate, source_populations=settings.input.source_populations
         ),
-        PedigreeParameters(map_scale=MapScaleParameters(mode=settings.genetic_map.rate_estimate)),
+        PedigreeParameters(),
         RefitParameters(),
-        PhaseParameters(protected_intervals=tuple(protected)),
-        RecombinationParameters(order_breakpoints=tuple(ordered)),
+        PhaseParameters(protected_intervals=protected),
+        RecombinationParameters(order_breakpoints=ordered),
         ExportParameters(full_length=settings.export.full_length),
     )
 
 
-def configure(settings: SettingsView) -> StageConfigs:
+def configure(
+    settings: SettingsView,
+    *,
+    frozen_manifest: Mapping[str, Any] | None = None,
+    frozen_recombination: Sequence[tuple[str, int, int, str]] | None = None,
+) -> StageConfigs:
     """Resolve the parameter bundle; init additionally binds orders/maps/seeds via resolve."""
-    return stage_configs(settings)
+    return stage_configs(
+        settings, frozen_manifest=frozen_manifest, frozen_recombination=frozen_recombination
+    )
 
 
 def simulation(settings: SettingsView, *, realised_seed: int | None = None) -> SimulationConfig:
@@ -198,7 +217,7 @@ def genetic_maps(settings: SettingsView) -> GeneticMapSet:
 
 @dataclass(frozen=True)
 class ResolvedConfiguration:
-    """Frozen canonical scientific binding, plus output selections kept outside it.
+    """Frozen canonical scientific binding, kept independent of execution and output selections.
 
     The canonical string freezes every nested dataclass value at resolution time,
     including arrays' precomputed map identities. Execution settings never enter.
@@ -211,7 +230,6 @@ class ResolvedConfiguration:
     map_identities: tuple[tuple[str, str], ...]
     simulation_config: SimulationConfig | None
     scientific_json: str
-    outputs: OutputSelection
     analysis: AnalysisContigs
 
     @property
@@ -234,16 +252,35 @@ def resolve(
     maps: GeneticMapSet | None = None,
     bound_seeds: Mapping[str, int] | None = None,
     analysis: AnalysisContigs | None = None,
+    frozen_manifest: Mapping[str, Any] | None = None,
+    frozen_recombination: Sequence[tuple[str, int, int, str]] | None = None,
 ) -> ResolvedConfiguration:
     """Resolve once under init's claim; on resume pass seeds from its manifest."""
-    parameters = configure(settings)
+    parameters = configure(
+        settings, frozen_manifest=frozen_manifest, frozen_recombination=frozen_recombination
+    )
     order = tuple(settings.input.contigs if contigs is None else contigs)
     samples = tuple(sample_ids)
     if len(set(order)) != len(order) or len(set(samples)) != len(samples):
         raise SettingsError("bound sample and contig orders must be unique")
-    maps = genetic_maps(settings) if maps is None else maps
-    map_ids = tuple((c, json_digest(maps.identity(c))) for c in order)
+    if (
+        maps is None
+        and frozen_manifest is not None
+        and settings.genetic_map.file is not None
+        and not Path(settings.genetic_map.file).is_file()
+        and isinstance(frozen_manifest.get("map_documents"), Mapping)
+        and all(c in frozen_manifest["map_documents"] for c in order)
+    ):
+        rate = float(settings.genetic_map.rate_cm_per_mb)
+        map_documents = {
+            c: dict(frozen_manifest["map_documents"][c], default_rate_cm_per_mb=rate) for c in order
+        }
+    else:
+        maps = genetic_maps(settings) if maps is None else maps
+        map_documents = {c: maps.identity(c) for c in order}
+    map_ids = tuple((c, json_digest(map_documents[c])) for c in order)
     sim = None
+    sim_document = None
     seeds = {}
     if settings.input.kind == "simulation":
         configured = None if settings.simulation.seed == "random" else settings.simulation.seed
@@ -252,7 +289,11 @@ def resolve(
             raise SettingsError("simulation seed differs from the bound run")
         seed = realise_seed(configured) if stored is None else stored
         seeds["simulation"] = seed
-        sim = replace(simulation(settings, realised_seed=seed), contigs=order)
+        from .inputs.simulation import simulation_binding_for_resolve
+
+        sim, sim_document = simulation_binding_for_resolve(
+            settings, realised_seed=seed, contigs=order, frozen_manifest=frozen_manifest
+        )
     # full_length is an output parameter too: changing it re-exports, never
     # invalidates scientific records.
     scientific = jsonable(parameters)
@@ -264,10 +305,9 @@ def resolve(
         sample_ids=samples,
         realised_seeds=seeds,
         map_identities=dict(map_ids),
-        map_documents={c: maps.identity(c) for c in order},
-        simulation=jsonable(sim),
+        map_documents=map_documents,
+        simulation=sim_document,
     )
-    outputs = OutputSelection(bool(settings.export.enabled))
     return ResolvedConfiguration(
         parameters,
         order,
@@ -276,7 +316,6 @@ def resolve(
         map_ids,
         sim,
         canonical_json(jsonable(document)),
-        outputs,
         AnalysisContigs(order, tuple(settings.run.exclude_contigs)) if analysis is None else analysis,
     )
 

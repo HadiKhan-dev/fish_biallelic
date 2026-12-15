@@ -169,12 +169,11 @@ def test_meiosis_tasks_carry_only_used_parents():
     # _child_tasks compacts each batch's parent list to only the parents referenced by its children.
     n_parents = 10
     haplotypes = [[f"hap_{p}"] for p in range(n_parents)]
-    ancestries = [[f"anc_{p}"] for p in range(n_parents)]
     parent_pairs = [(1, 7), (7, 3), (2, 9)]  # batch 0 uses {1, 3, 7}; batch 1 uses {2, 9}
     seeds = np.arange(3, dtype=np.int64).reshape(1, 3)
     common = [(np.array([1, 100], np.int64), 1e-7, 1e-10, None)]
 
-    tasks = _child_tasks(parent_pairs, seeds, [haplotypes], [ancestries], per_task=2, common_by_contig=common)
+    tasks = _child_tasks(parent_pairs, seeds, [haplotypes], per_task=2, common_by_contig=common)
     assert len(tasks) == 2
     # Batch 0 carries only 3 parents (indices 1, 3, 7 remapped to 0, 1, 2).
     assert len(tasks[0][4]) == 3
@@ -186,22 +185,21 @@ def test_meiosis_tasks_carry_only_used_parents():
     assert tasks[1][4] == [["hap_2"], ["hap_9"]]
 
 
-def test_prepare_contig_matches_prepare_simulation_independent_of_order():
-    # prepare_contig replays the full seed schedule so generating contig 1 before contig 0 yields the exact same
-    # per-contig tasks as prepare_simulation.
+def test_prepare_contig_matches_multi_contig_pedigree_independent_of_order():
+    # prepare_contig replays the full seed schedule so generating contig 1 before contig 0 yields identical
+    # per-contig tasks regardless of contig generation order.
     templates = [template(100), template(101)]
     maps = [ChromosomeGeneticMap(c, default_rate_cm_per_mb=50.0) for c in ("c1", "c2")]
-    planned = plan(seed=73, contigs=("c1", "c2"), cohorts=(4, 5), templates=templates, maps=maps,
-                   design=SimulationDesign(observe_cohorts=(2,)))
-    # Build matching file-source config for prepare_contig.
     cfg = SimulationConfig(
         ("c1", "c2"), seed=73, cohorts=(4, 5), depth=2.0, reads=ReadModel(),
         design=SimulationDesign(observe_cohorts=(2,)),
         source=SourceSpec(file=Path("unused")),
     )
+    forward = [prepare_contig(cfg, 73, idx, maps, None, (), (), templates[idx]) for idx in (0, 1)]
+    reverse = {idx: prepare_contig(cfg, 73, idx, maps, None, (), (), templates[idx]) for idx in (1, 0)}
     for index in (1, 0):
-        one = prepare_contig(cfg, 73, index, maps, None, (), (), templates[index])
-        ref = planned.contigs[index]
+        one = reverse[index]
+        ref = forward[index]
         assert one.seed == ref.seed
         assert one.sample_ids == ref.sample_ids
         _, _, r1, t1 = contig_products(one)

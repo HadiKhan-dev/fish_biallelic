@@ -7,7 +7,6 @@ from typing import Any
 
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.genetic_map import GeneticMapSet
-from ...contracts.payload import from_payload
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest
 from ...core.errors import InputError, SettingsError
@@ -17,11 +16,11 @@ from ...store.store import CheckpointStore
 from ..context import StageRun
 from ..framework import RecordKey, ResourceRequest, Task, TaskKey
 from ..relatedness.working_map import map_identity, working_maps
-from . import map_scale, prepare
-from .records import PRODUCT, published_identity, run_parameters
+from . import prepare
+from .records import PRODUCT, contig_causes, published_identity, run_parameters
 
-CONTIG_STEPS = ("prepare", "map-inputs", "map-frames")
-RUN_STEPS = ("contamination", "refit-priors", "map-pairs", "gather")
+CONTIG_STEPS = ("prepare",)
+RUN_STEPS = ("contamination", "refit-priors", "gather")
 
 
 def _prepare(root, manifest, maps, contig, parameters, policy, *, threads=1):
@@ -37,19 +36,73 @@ def _after_prepared(
     manifest: Mapping[str, Any],
     *,
     threads: int = 1,
-    scale_identity: str,
 ) -> dict[RecordKey, str]:
     """Both entry points gather the same prepared panels. Length never selects a release policy."""
     from .decision import run_stored
 
-    return run_stored(root, manifest, workers=threads, prepared=references, scale_identity=scale_identity)
+    return run_stored(root, manifest, workers=threads, prepared=references)
+
+
+def prepare_working_set_bytes(store: CheckpointStore, manifest: Mapping[str, Any], contig: str) -> int:
+    """Estimate resident working-set bytes for one contig pedigree preparation task from O(1) metadata."""
+    from ..painting.repaint import REFIT_REFERENCE
+
+    file = store.contig(contig)
+    if file.has(prepare.KEY):
+        return 0
+    paint_info = file.info(REFIT_REFERENCE)
+    ev_info = file.info("evidence")
+    upstream = (0 if paint_info is None else int(paint_info.decoded_bytes)) + (
+        0 if ev_info is None else min(int(ev_info.decoded_bytes), 1 << 30)
+    )
+    n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
+    floor = max(64 << 20, n_samples * (2 << 20))
+    if upstream > 0:
+        return max(floor, upstream)
+    return floor if n_samples > 0 else (64 << 20)
+
+
+def decision_working_set_bytes(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    contigs: tuple[str, ...],
+    maximum_cores: int,
+) -> int:
+    """Estimate resident working-set bytes for the genome-wide pedigree decision task from O(1) metadata."""
+    if store.run.has(PRODUCT):
+        return 0
+    n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
+    if n_samples == 0:
+        return 0
+    prepared_bytes = 0
+    for contig in contigs:
+        info = store.contig(contig).info(prepare.KEY)
+        if info is not None:
+            prepared_bytes += int(info.decoded_bytes)
+    active_threads = max(1, min(max(1, int(maximum_cores)), n_samples))
+    est_bins = (
+        max(1024, prepared_bytes // max(1, 4 * n_samples))
+        if prepared_bytes > 0
+        else max(2048, max(1, len(contigs)) * 1024)
+    )
+    # Local/raw int16 tracks + reduced copies, O(N^2) dyad/score tables, and per-thread uint64 bitmasks in scan.
+    panel_bytes = 8 * n_samples * est_bins
+    dyad_bytes = 96 * n_samples * n_samples
+    scan_masks = active_threads * 3 * n_samples * ((est_bins + 63) // 64) * 8
+    base = 128 << 20
+    return base + prepared_bytes + panel_bytes + dyad_bytes + scan_masks
 
 
 def pipeline_start(
-    root: str, maps: GeneticMapSet, manifest: Mapping[str, Any] | None, maximum_cores: int, *,
-    threads: int = 1, gather_only: bool = False,
+    root: str,
+    maps: GeneticMapSet,
+    manifest: Mapping[str, Any] | None,
+    maximum_cores: int,
+    *,
+    threads: int = 1,
+    gather_only: bool = False,
 ) -> Expansion | dict[RecordKey, str]:
-    """Schedule lean preparation and map diagnostics in parallel, then one panel decision.
+    """Schedule lean preparation in parallel, then one panel decision.
 
     Scatter reuses the same gather. Keeping orchestration here isolates ``stages.pedigree.prepare``'s
     code-dependency closure from ``decision`` and ``budget``.
@@ -71,67 +124,67 @@ def pipeline_start(
     if any(json_digest(maps.identity(c)) != map_identity(store, manifest, c) for c in contigs):
         raise InputError("pedigree maps differ from the run's working maps")
     causes = None
-    if gather_only or (store.run.has(PRODUCT) and store.run.has(map_scale.KEY)):
-        causes = map_scale.contig_causes(store, manifest)
+    if gather_only or store.run.has(PRODUCT):
+        causes = contig_causes(store, manifest)
         identity = published_identity(store, manifest, causes=causes)
         if identity is not None:
             return product_receipt(identity)
     if gather_only:
-        contig_inputs, _ = causes
-        references = tuple(threaded_each(
-            lambda c: prepare.prepared_reference(store, c, parameters, numerical_policy, contig_inputs[c]), contigs
-        ))
+        assert causes is not None
+        references = tuple(
+            threaded_each(
+                lambda c: prepare.prepared_reference(store, c, parameters, numerical_policy, causes[c]), contigs
+            )
+        )
     else:
         references = ()
 
-    from ...science.painting.parameters import PaintingParameters
-    from ..painting.records import reference_key
+    from ..painting.repaint import REFIT_REFERENCE
 
-    painting_key = reference_key(from_payload(PaintingParameters, manifest["parameters"]["painting"]))
     tasks = tuple(
         Task(
             TaskKey("pedigree", "prepare", c),
             prepare.prepare_stored,
             args=(root, manifest, maps.for_contig(c), parameters, numerical_policy),
             affinity=c,
-            resources=ResourceRequest(max_cores=maximum_cores),
-            inputs=(RecordKey(c, painting_key), RecordKey(c, "evidence")),
+            resources=ResourceRequest(
+                max_cores=maximum_cores,
+                working_set_bytes=prepare_working_set_bytes(store, manifest, c),
+            ),
+            inputs=(RecordKey(c, REFIT_REFERENCE), RecordKey(c, "evidence")),
             outputs=(RecordKey(c, prepare.KEY),),
             thread_argument="threads",
         )
-        for c in contigs if not gather_only
-    )
-    # Compute the map diagnostic in parallel with preparations; decision embeds its summary into Pedigree.
-    scale = Task(
-        TaskKey("pedigree", "map_scale"),
-        map_scale.run_stored,
-        args=(root, manifest, maps, parameters, numerical_policy),
-        kwargs=dict(maximum_cores=maximum_cores, gather_only=gather_only),
-        resources=ResourceRequest(max_cores=maximum_cores),
-        inputs=tuple(RecordKey(c, painting_key) for c in contigs),
-        outputs=(RecordKey("run", map_scale.KEY),),
-        thread_argument="threads",
+        for c in contigs
+        if not gather_only
     )
     gather = Task(
         TaskKey("pedigree", "decision"),
         _after_prepared,
         args=(references or tuple(ResultRef(t.key) for t in tasks), root, manifest),
-        kwargs=dict(scale_identity=ResultRef(scale.key)),
-        depends_on=tuple(t.key for t in tasks) + (scale.key,),
-        resources=ResourceRequest(max_cores=maximum_cores),
+        depends_on=tuple(t.key for t in tasks),
+        resources=ResourceRequest(
+            max_cores=maximum_cores,
+            working_set_bytes=decision_working_set_bytes(store, manifest, contigs, maximum_cores),
+        ),
         outputs=(RecordKey("run", PRODUCT),),
         thread_argument="threads",
     )
-    return Expansion((scale,) + tasks, gather)
+    return Expansion(tasks, gather)
 
 
 def task(key, context: StageRun, *, gather_only=False) -> Task:
     """Declare the selected checkpoint publication or the full pedigree expansion."""
     resources = ResourceRequest(max_cores=context.cores)
     if key.unit == "run":
-        return Task(key, pipeline_start,
-                    args=(context.root, context.maps, context.manifest, context.cores),
-                    kwargs=dict(gather_only=gather_only), resources=resources, thread_argument="threads")
+        return Task(
+            key,
+            pipeline_start,
+            args=(context.root, context.maps, context.manifest, context.cores),
+            kwargs=dict(gather_only=gather_only),
+            resources=resources,
+            thread_argument="threads",
+        )
     manifest = context.manifest
     if manifest is None:
         raise InputError("pedigree requires the bound run manifest")
@@ -140,13 +193,18 @@ def task(key, context: StageRun, *, gather_only=False) -> Task:
     policy = NumericalPolicy(**manifest["numerical_policy"])
     if key.unit == "prepare":
         action, args, product = _prepare, (*base, context.maps, key.scope, parameters, policy), prepare.KEY
-    elif key.unit == "map-inputs":
-        action, args, product = map_scale.scatter_inputs, (*base, key.scope), map_scale.INPUTS
-    elif key.unit == "map-pairs":
-        action, args, product = map_scale.scatter_pairs, (*base, parameters, policy), map_scale.PAIRS
-    elif key.unit == "map-frames":
-        action, args, product = map_scale.scatter_frames, (*base, key.scope, parameters, policy), map_scale.FRAMES
+        store = CheckpointStore(context.root)
+        resources = ResourceRequest(
+            max_cores=context.cores,
+            working_set_bytes=prepare_working_set_bytes(store, manifest, key.scope),
+        )
     else:
         raise SettingsError(f"unsupported pedigree task {key.unit}")
-    return Task(key, action, args, resources=resources, thread_argument="threads",
-                outputs=(RecordKey(key.scope, product),))
+    return Task(
+        key,
+        action,
+        args,
+        resources=resources,
+        thread_argument="threads",
+        outputs=(RecordKey(key.scope, product),),
+    )

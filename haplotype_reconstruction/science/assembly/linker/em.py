@@ -260,7 +260,7 @@ def _m_step(forward_scores, backward_scores, log_forward, gap, config, workspace
     Edges are independent and run concurrently through ``workspace.run_tasks`` when available, preserving
     exact edge order ``0 .. n - 1 - gap``.
     """
-    log_pseudo = math.log(config.pseudo_count)
+    log_pseudo = math.log(config.pseudo_count) if config.pseudo_count > 0.0 else -math.inf
     ws = LinkerWorkspace() if workspace is None else workspace
 
     def edge_target(index: int, child: LinkerWorkspace) -> np.ndarray:
@@ -329,27 +329,6 @@ def _fit_gap_with_history(scans, founders, gap, config: LinkerParameters, worksp
         residual_evaluations=len(residual_history),
     )
     return forward, diagnostic, tuple(residual_history[-2:])
-
-
-def _fit_gap(scans, founders, gap, config: LinkerParameters, workspace: LinkerWorkspace, label=None):
-    """Fit one gap; return forward probabilities per edge and the actual returned-iterate residual.
-
-    Start from uniform transitions. At each iterate T, evaluate the regularised target M(T) once and stop
-    when max(abs(M(T) - T)) <= min_change, or after max_iterations updates. Otherwise apply
-    rate max(decay^iteration, minimum), which is 1 at the default decay of 1. Evaluating the final returned
-    iterate avoids reporting the residual at the previous iterate as convergence. Reverse summaries are not
-    parameters of this fixed-point problem.
-    label: the batch's census label; record the last two residual-minus-tolerance distances when enabled.
-    """
-    forward, diagnostic, tail = _fit_gap_with_history(scans, founders, gap, config, workspace)
-    if label is not None and workspace.census is not None:
-        ties.census(
-            "assembly.linker_em_stop",
-            f"{label}/g{gap}",
-            [value - config.min_change for value in tail],
-            sink=workspace.census,
-        )
-    return forward, diagnostic
 
 
 def fit_transitions(

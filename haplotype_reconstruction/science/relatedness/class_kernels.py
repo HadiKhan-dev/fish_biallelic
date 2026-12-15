@@ -16,17 +16,14 @@ Method: docs/methods/relatedness.md#rl21.
 
 from __future__ import annotations
 
+import math
+
 import numba
 import numpy as np
 
 from ...core.kernels import kernel
 from .parameters import LOG_ZERO, SCALE_EXPONENT, SCREEN_FLOOR, TERM_FLOOR
 
-_float642C = numba.types.Array(numba.float64, 2, "C", readonly=False)
-_float643C = numba.types.Array(numba.float64, 3, "C", readonly=False)
-_float644C = numba.types.Array(numba.float64, 4, "C", readonly=False)
-_float641C = numba.types.Array(numba.float64, 1, "C", readonly=False)
-_int641C = numba.types.Array(numba.int64, 1, "C", readonly=False)
 
 _FLOOR = SCREEN_FLOOR
 _TINY = TERM_FLOOR
@@ -42,142 +39,212 @@ FAMILY_FAMILY = 2
 SAMPLE = 3
 
 
-@kernel(
-    overloads=(
-        (
-            _float642C, _float642C, numba.float64, numba.int64, numba.int64, _float643C, _float643C, numba.int64,
-            numba.int64, _float642C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2], f64, i64, i64, f64[3], f64[3], i64, i64, f64[2]", cache=True, nogil=True)
 def class_family_table(base, change, sign, u, v, laws, slot_laws, lo, hi, table):
     """table[a, b] = sum over sites [lo, hi) of log sum_{h_u, h_v} P_a(h_u) Q_b(h_v) exp((base + sign change)[G h_u +
     h_v]) for every law a of slot u and b of slot v: the classes' laws ``laws`` [classes, M, G] (probabilities) for a
     latent slot (u or v < 0), else the one law exp(slot_laws[u]) (log probabilities [N, M, G]). table is [n_u, n_v]
-    with n = classes or 1. Sites in order; each class pair's product is rescaled by powers of two."""
+    with n = classes or 1. Supports both unpacked [M, G*G] and packed symmetric upper-triangle [M, G*(G+1)//2]
+    representations. Sites in order; each class pair's product is rescaled by powers of two."""
     nu, nv = table.shape[0], table.shape[1]
     G = laws.shape[2]
+    n_packed = (G * (G + 1)) // 2
+    packed = base.shape[1] == n_packed
+    both_latent = (u < 0) and (v < 0)
+    all_sym = True
     P = np.ones((nu, nv))
     E = np.zeros((nu, nv), dtype=np.int64)
     X = np.zeros((nu, nv))
     e = np.empty(G * G)
-    raw = np.empty(G * G)
+    raw = np.empty(n_packed if packed else G * G)
     pu = np.empty((nu, G))
     pv = np.empty(G)
     R = np.empty((nv, G))
+    lpu = np.empty(G)
+    lpv = np.empty(G)
+    vu = np.empty(G, dtype=np.bool_)
+    vv = np.empty(G, dtype=np.bool_)
+    log_tiny = math.log(_TINY)
     tops = 0.0
     for i in range(lo, hi):
-        top = LOG_ZERO
-        for k in range(G * G):
-            val = base[i, k] if sign == 0.0 else base[i, k] + sign * change[i, k]
-            raw[k] = val
-            if val > top:
-                top = val
-        tops += top
-        for k in range(G * G):
-            e[k] = np.exp(raw[k] - top) if np.isfinite(raw[k]) else 0.0
+        if packed:
+            top = LOG_ZERO
+            for k in range(n_packed):
+                val = base[i, k] if sign == 0.0 else base[i, k] + sign * change[i, k]
+                raw[k] = val
+                if val > top:
+                    top = val
+            tops += top
+            idx = 0
+            for g in range(G):
+                row_g = G * g
+                for h in range(g, G):
+                    rv = raw[idx]
+                    ev = math.exp(rv - top) if np.isfinite(rv) else 0.0
+                    e[row_g + h] = ev
+                    e[G * h + g] = ev
+                    idx += 1
+        else:
+            site_sym = True
+            top = LOG_ZERO
+            for g in range(G):
+                row_g = G * g
+                vd = base[i, row_g + g] if sign == 0.0 else base[i, row_g + g] + sign * change[i, row_g + g]
+                raw[row_g + g] = vd
+                if vd > top:
+                    top = vd
+                for h in range(g + 1, G):
+                    v1 = base[i, row_g + h] if sign == 0.0 else base[i, row_g + h] + sign * change[i, row_g + h]
+                    v2 = base[i, G * h + g] if sign == 0.0 else base[i, G * h + g] + sign * change[i, G * h + g]
+                    raw[row_g + h] = v1
+                    raw[G * h + g] = v2
+                    if v1 != v2:
+                        site_sym = False
+                    if v1 > top:
+                        top = v1
+                    if v2 > top:
+                        top = v2
+            tops += top
+            if site_sym:
+                for g in range(G):
+                    row_g = G * g
+                    for h in range(g, G):
+                        rv = raw[row_g + h]
+                        ev = math.exp(rv - top) if np.isfinite(rv) else 0.0
+                        e[row_g + h] = ev
+                        e[G * h + g] = ev
+            else:
+                if all_sym and both_latent:
+                    for a in range(nu):
+                        for b in range(a + 1, nv):
+                            P[b, a] = P[a, b]
+                            E[b, a] = E[a, b]
+                            X[b, a] = X[a, b]
+                all_sym = False
+                for k in range(G * G):
+                    rv = raw[k]
+                    e[k] = math.exp(rv - top) if np.isfinite(rv) else 0.0
         if u < 0:
             for a in range(nu):
                 for g in range(G):
                     pu[a, g] = laws[a, i, g]
         else:
             for g in range(G):
-                pu[0, g] = np.exp(slot_laws[u, i, g])
+                pu[0, g] = math.exp(slot_laws[u, i, g])
         for b in range(nv):
             if v < 0:
                 for h in range(G):
                     pv[h] = laws[b, i, h]
             else:
                 for h in range(G):
-                    pv[h] = np.exp(slot_laws[v, i, h])
+                    pv[h] = math.exp(slot_laws[v, i, h])
             for g in range(G):
                 acc = 0.0
+                row_g = G * g
                 for h in range(G):
-                    acc += pv[h] * e[G * g + h]
+                    acc += pv[h] * e[row_g + h]
                 R[b, g] = acc
+        sym_pairs = both_latent and all_sym
         for a in range(nu):
-            for b in range(nv):
+            b_start = a if sym_pairs else 0
+            for b in range(b_start, nv):
                 d = 0.0
                 for g in range(G):
                     d += pu[a, g] * R[b, g]
                 if d < _FLOOR:
                     # Exact log-domain fallback when the shifted linear sum underflows (e.g. large sibships).
+                    for g in range(G):
+                        if u < 0:
+                            lv = laws[a, i, g]
+                            if lv > 0.0:
+                                lpu[g] = math.log(lv)
+                                vu[g] = True
+                            else:
+                                vu[g] = False
+                        else:
+                            lpg = slot_laws[u, i, g]
+                            if lpg > LOG_ZERO:
+                                lpu[g] = lpg
+                                vu[g] = True
+                            else:
+                                vu[g] = False
+                    for h in range(G):
+                        if v < 0:
+                            lv = laws[b, i, h]
+                            if lv > 0.0:
+                                lpv[h] = math.log(lv)
+                                vv[h] = True
+                            else:
+                                vv[h] = False
+                        else:
+                            lqh = slot_laws[v, i, h]
+                            if lqh > LOG_ZERO:
+                                lpv[h] = lqh
+                                vv[h] = True
+                            else:
+                                vv[h] = False
                     best = LOG_ZERO
                     has_term = False
                     for g in range(G):
-                        if u < 0:
-                            if laws[a, i, g] <= 0.0:
-                                continue
-                            lpg = np.log(laws[a, i, g])
-                        else:
-                            lpg = slot_laws[u, i, g]
-                            if lpg <= LOG_ZERO:
-                                continue
+                        if not vu[g]:
+                            continue
+                        lpg = lpu[g]
                         for h in range(G):
-                            if v < 0:
-                                if laws[b, i, h] <= 0.0:
-                                    continue
-                                lqh = np.log(laws[b, i, h])
+                            if not vv[h]:
+                                continue
+                            if packed:
+                                lo_gh = g if g <= h else h
+                                hi_gh = h if g <= h else g
+                                rv = raw[lo_gh * G - (lo_gh * (lo_gh - 1)) // 2 + (hi_gh - lo_gh)]
                             else:
-                                lqh = slot_laws[v, i, h]
-                                if lqh <= LOG_ZERO:
-                                    continue
-                            rv = raw[G * g + h]
+                                rv = raw[G * g + h]
                             if not np.isfinite(rv):
                                 continue
-                            term = lpg + lqh + (rv - top)
+                            term = lpg + lpv[h] + (rv - top)
                             if (not has_term) or term > best:
                                 best = term
                                 has_term = True
                     if not has_term:
-                        X[a, b] += np.log(_TINY)
+                        X[a, b] += log_tiny
                     else:
                         sacc = 0.0
                         for g in range(G):
-                            if u < 0:
-                                if laws[a, i, g] <= 0.0:
-                                    continue
-                                lpg = np.log(laws[a, i, g])
-                            else:
-                                lpg = slot_laws[u, i, g]
-                                if lpg <= LOG_ZERO:
-                                    continue
+                            if not vu[g]:
+                                continue
+                            lpg = lpu[g]
                             for h in range(G):
-                                if v < 0:
-                                    if laws[b, i, h] <= 0.0:
-                                        continue
-                                    lqh = np.log(laws[b, i, h])
+                                if not vv[h]:
+                                    continue
+                                if packed:
+                                    lo_gh = g if g <= h else h
+                                    hi_gh = h if g <= h else g
+                                    rv = raw[lo_gh * G - (lo_gh * (lo_gh - 1)) // 2 + (hi_gh - lo_gh)]
                                 else:
-                                    lqh = slot_laws[v, i, h]
-                                    if lqh <= LOG_ZERO:
-                                        continue
-                                rv = raw[G * g + h]
+                                    rv = raw[G * g + h]
                                 if not np.isfinite(rv):
                                     continue
-                                sacc += np.exp(lpg + lqh + (rv - top) - best)
-                        X[a, b] += best + np.log(sacc)
+                                sacc += math.exp(lpg + lpv[h] + (rv - top) - best)
+                        X[a, b] += best + math.log(sacc)
                 else:
                     P[a, b] *= d
                     if P[a, b] < _SCALE_DOWN:
                         P[a, b] *= _SCALE_UP
                         E[a, b] -= 1
-    for a in range(nu):
-        for b in range(nv):
-            table[a, b] = tops + np.log(P[a, b]) + E[a, b] * _LOG_SCALE + X[a, b]
+    if both_latent and all_sym:
+        for a in range(nu):
+            for b in range(a, nv):
+                val = tops + math.log(P[a, b]) + E[a, b] * _LOG_SCALE + X[a, b]
+                table[a, b] = val
+                table[b, a] = val
+    else:
+        for a in range(nu):
+            for b in range(nv):
+                table[a, b] = tops + math.log(P[a, b]) + E[a, b] * _LOG_SCALE + X[a, b]
 
 
 @kernel(
-    overloads=(
-        (
-            numba.types.ListType(_float642C), _float643C, _int641C, _int641C, _int641C, _float641C, _int641C,
-            _int641C, _float643C, _float643C, numba.int64, numba.int64, _float643C,
-        ),
-    ),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="list(f64[2]), f64[3], i64[1]*3, f64[1], i64[1], i64[1], f64[3], f64[3], i64, i64, f64[3]",
+    parallel=True, cache=True, nogil=True,
 )
 def class_family_tasks(S, C, kind, family, other, sign, slot_u, slot_v, laws, slot_laws, lo, hi, out):
     """out[t, a, b] = class_family_table of task t over sites [lo, hi): member sums S[family[t]] (kind FAMILY),
@@ -208,20 +275,19 @@ def class_family_tasks(S, C, kind, family, other, sign, slot_u, slot_v, laws, sl
                 out[t, a, b] = table[a, b] if (a < nu and b < nv) else LOG_ZERO
 
 
-@kernel(
-    overloads=((numba.types.ListType(_float642C), _int641C, _int641C, _float643C, numba.int64, numba.int64, _float644C),),
-    parallel=True,
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="list(f64[2]), i64[1], i64[1], f64[3], i64, i64, f64[4]", parallel=True, cache=True, nogil=True)
 def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
     """out[t, a, b, c] = the log-likelihood over sites [lo, hi) of latent families f = first[t], g = second[t]
     sharing ONE latent parent of class a, their other parents of classes b (f's) and c (g's): sum_i log
     sum_{h_u} pi_a(h_u) [sum_{h_v} pi_b(h_v) exp S_f[G h_u + h_v]] [sum_{h_w} pi_c(h_w) exp S_g[G h_u + h_w]]."""
     n = laws.shape[0]
     G = laws.shape[2]
+    n_packed = (G * (G + 1)) // 2
+    log_tiny = math.log(_TINY)
     for t in numba.prange(first.shape[0]):
         Sf, Sg = S[first[t]], S[second[t]]
+        packed_f = Sf.shape[1] == n_packed
+        packed_g = Sg.shape[1] == n_packed
         P = np.ones((n, n, n))
         E = np.zeros((n, n, n), dtype=np.int64)
         X = np.zeros((n, n, n))
@@ -231,26 +297,104 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
         Rg = np.empty((n, G))
         lterms = np.empty(G)
         lvalid = np.empty(G, dtype=np.bool_)
+        l_row = np.empty(G)
+        v_row = np.empty(G, dtype=np.bool_)
         tops = 0.0
         for i in range(lo, hi):
             tf = LOG_ZERO
+            if packed_f:
+                for k in range(n_packed):
+                    if Sf[i, k] > tf:
+                        tf = Sf[i, k]
+                idx = 0
+                for g in range(G):
+                    row_g = G * g
+                    for h in range(g, G):
+                        ev = math.exp(Sf[i, idx] - tf) if np.isfinite(Sf[i, idx]) else 0.0
+                        ef[row_g + h] = ev
+                        ef[G * h + g] = ev
+                        idx += 1
+            else:
+                sym_f = True
+                for g in range(G):
+                    row_g = G * g
+                    vd = Sf[i, row_g + g]
+                    if vd > tf:
+                        tf = vd
+                    for h in range(g + 1, G):
+                        v1 = Sf[i, row_g + h]
+                        v2 = Sf[i, G * h + g]
+                        if v1 != v2:
+                            sym_f = False
+                        if v1 > tf:
+                            tf = v1
+                        if v2 > tf:
+                            tf = v2
+                if sym_f:
+                    for g in range(G):
+                        row_g = G * g
+                        for h in range(g, G):
+                            rv = Sf[i, row_g + h]
+                            ev = math.exp(rv - tf) if np.isfinite(rv) else 0.0
+                            ef[row_g + h] = ev
+                            ef[G * h + g] = ev
+                else:
+                    for k in range(G * G):
+                        rv = Sf[i, k]
+                        ef[k] = math.exp(rv - tf) if np.isfinite(rv) else 0.0
+
             tg = LOG_ZERO
-            for k in range(G * G):
-                if Sf[i, k] > tf:
-                    tf = Sf[i, k]
-                if Sg[i, k] > tg:
-                    tg = Sg[i, k]
+            if packed_g:
+                for k in range(n_packed):
+                    if Sg[i, k] > tg:
+                        tg = Sg[i, k]
+                idx = 0
+                for g in range(G):
+                    row_g = G * g
+                    for h in range(g, G):
+                        ev = math.exp(Sg[i, idx] - tg) if np.isfinite(Sg[i, idx]) else 0.0
+                        eg[row_g + h] = ev
+                        eg[G * h + g] = ev
+                        idx += 1
+            else:
+                sym_g = True
+                for g in range(G):
+                    row_g = G * g
+                    vd = Sg[i, row_g + g]
+                    if vd > tg:
+                        tg = vd
+                    for h in range(g + 1, G):
+                        v1 = Sg[i, row_g + h]
+                        v2 = Sg[i, G * h + g]
+                        if v1 != v2:
+                            sym_g = False
+                        if v1 > tg:
+                            tg = v1
+                        if v2 > tg:
+                            tg = v2
+                if sym_g:
+                    for g in range(G):
+                        row_g = G * g
+                        for h in range(g, G):
+                            rv = Sg[i, row_g + h]
+                            ev = math.exp(rv - tg) if np.isfinite(rv) else 0.0
+                            eg[row_g + h] = ev
+                            eg[G * h + g] = ev
+                else:
+                    for k in range(G * G):
+                        rv = Sg[i, k]
+                        eg[k] = math.exp(rv - tg) if np.isfinite(rv) else 0.0
+
             tops += tf + tg
-            for k in range(G * G):
-                ef[k] = np.exp(Sf[i, k] - tf)
-                eg[k] = np.exp(Sg[i, k] - tg)
             for b in range(n):
                 for g in range(G):
                     af = 0.0
                     ag = 0.0
+                    row_g = G * g
                     for h in range(G):
-                        af += laws[b, i, h] * ef[G * g + h]
-                        ag += laws[b, i, h] * eg[G * g + h]
+                        lb = laws[b, i, h]
+                        af += lb * ef[row_g + h]
+                        ag += lb * eg[row_g + h]
                     Rf[b, g] = af
                     Rg[b, g] = ag
             for a in range(n):
@@ -265,20 +409,31 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
                             has_any = False
                             for g in range(G):
                                 lvalid[g] = False
-                                if laws[a, i, g] <= 0.0:
+                                la = laws[a, i, g]
+                                if la <= 0.0:
                                     continue
                                 if Rf[b, g] >= _FLOOR:
-                                    lrf = np.log(Rf[b, g])
+                                    lrf = math.log(Rf[b, g])
                                 else:
                                     mf = LOG_ZERO
                                     has_f = False
                                     for h in range(G):
-                                        if laws[b, i, h] <= 0.0:
+                                        lb = laws[b, i, h]
+                                        if lb <= 0.0:
+                                            v_row[h] = False
                                             continue
-                                        sfv = Sf[i, G * g + h]
+                                        if packed_f:
+                                            lo_gh = g if g <= h else h
+                                            hi_gh = h if g <= h else g
+                                            sfv = Sf[i, lo_gh * G - (lo_gh * (lo_gh - 1)) // 2 + (hi_gh - lo_gh)]
+                                        else:
+                                            sfv = Sf[i, G * g + h]
                                         if not np.isfinite(sfv):
+                                            v_row[h] = False
                                             continue
-                                        vf = np.log(laws[b, i, h]) + (sfv - tf)
+                                        vf = math.log(lb) + (sfv - tf)
+                                        l_row[h] = vf
+                                        v_row[h] = True
                                         if (not has_f) or vf > mf:
                                             mf = vf
                                             has_f = True
@@ -286,25 +441,31 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
                                         continue
                                     sf = 0.0
                                     for h in range(G):
-                                        if laws[b, i, h] <= 0.0:
-                                            continue
-                                        sfv = Sf[i, G * g + h]
-                                        if not np.isfinite(sfv):
-                                            continue
-                                        sf += np.exp(np.log(laws[b, i, h]) + (sfv - tf) - mf)
-                                    lrf = mf + np.log(sf)
+                                        if v_row[h]:
+                                            sf += math.exp(l_row[h] - mf)
+                                    lrf = mf + math.log(sf)
                                 if Rg[c, g] >= _FLOOR:
-                                    lrg = np.log(Rg[c, g])
+                                    lrg = math.log(Rg[c, g])
                                 else:
                                     mg = LOG_ZERO
                                     has_g = False
                                     for w in range(G):
-                                        if laws[c, i, w] <= 0.0:
+                                        lc = laws[c, i, w]
+                                        if lc <= 0.0:
+                                            v_row[w] = False
                                             continue
-                                        sgv = Sg[i, G * g + w]
+                                        if packed_g:
+                                            lo_gw = g if g <= w else w
+                                            hi_gw = w if g <= w else g
+                                            sgv = Sg[i, lo_gw * G - (lo_gw * (lo_gw - 1)) // 2 + (hi_gw - lo_gw)]
+                                        else:
+                                            sgv = Sg[i, G * g + w]
                                         if not np.isfinite(sgv):
+                                            v_row[w] = False
                                             continue
-                                        vg = np.log(laws[c, i, w]) + (sgv - tg)
+                                        vg = math.log(lc) + (sgv - tg)
+                                        l_row[w] = vg
+                                        v_row[w] = True
                                         if (not has_g) or vg > mg:
                                             mg = vg
                                             has_g = True
@@ -312,27 +473,23 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
                                         continue
                                     sg = 0.0
                                     for w in range(G):
-                                        if laws[c, i, w] <= 0.0:
-                                            continue
-                                        sgv = Sg[i, G * g + w]
-                                        if not np.isfinite(sgv):
-                                            continue
-                                        sg += np.exp(np.log(laws[c, i, w]) + (sgv - tg) - mg)
-                                    lrg = mg + np.log(sg)
-                                val = np.log(laws[a, i, g]) + lrf + lrg
+                                        if v_row[w]:
+                                            sg += math.exp(l_row[w] - mg)
+                                    lrg = mg + math.log(sg)
+                                val = math.log(la) + lrf + lrg
                                 lterms[g] = val
                                 lvalid[g] = True
                                 if (not has_any) or val > best:
                                     best = val
                                     has_any = True
                             if not has_any:
-                                X[a, b, c] += np.log(_TINY)
+                                X[a, b, c] += log_tiny
                             else:
                                 sacc = 0.0
                                 for g in range(G):
                                     if lvalid[g]:
-                                        sacc += np.exp(lterms[g] - best)
-                                X[a, b, c] += best + np.log(sacc)
+                                        sacc += math.exp(lterms[g] - best)
+                                X[a, b, c] += best + math.log(sacc)
                         else:
                             P[a, b, c] *= d
                             if P[a, b, c] < _SCALE_DOWN:
@@ -341,7 +498,7 @@ def class_half_sib_tasks(S, first, second, laws, lo, hi, out):
         for a in range(n):
             for b in range(n):
                 for c in range(n):
-                    out[t, a, b, c] = tops + np.log(P[a, b, c]) + E[a, b, c] * _LOG_SCALE + X[a, b, c]
+                    out[t, a, b, c] = tops + math.log(P[a, b, c]) + E[a, b, c] * _LOG_SCALE + X[a, b, c]
 
 
 __all__ = [

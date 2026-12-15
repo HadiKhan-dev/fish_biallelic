@@ -76,14 +76,6 @@ def test_lexicographic_messages_have_the_plain_scores():
     assert np.all(lex["fcnt"] >= 0) and np.all(lex["bcnt"] >= 0)
 
 
-def test_block_maximum_takes_the_first_state_attaining_it():
-    from haplotype_reconstruction.science.assembly.refinement.messages import max_lead
-
-    row = np.array([-3.0, 0.0, -1.0, 0.0, -2.0, 0.0, -5.0, -0.5, 0.0, -1.0])
-    value, lead = max_lead(row)
-    assert value == 0.0 and lead == 1
-
-
 def _reversed_stored(ws, rows):
     """The reversed orientation's stored (backward) messages computed directly by its own recursion."""
     from haplotype_reconstruction.science.assembly.refinement import messages as kernels

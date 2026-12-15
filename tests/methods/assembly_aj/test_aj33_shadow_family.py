@@ -54,19 +54,13 @@ class Evaluator:
 
 def decide(choices, larger_smaller, table, *, budget=2048, reverse=False):
     evaluate = Evaluator(table)
-    withheld = []
-
-    def withhold(decision):
-        withheld.append(decision)
-        return Decision(False, decision.margin, decision.sequence, ("withheld", decision.label))
-
     larger, smaller = larger_smaller
     options = []
     decision, details = shadow_family_decision(
         choices, larger, smaller, COST, CountRuleParameters(shadow_combinations=budget), evaluate,
-        reverse=reverse, withhold=withhold, decision_options=options,
+        reverse=reverse, decision_options=options,
     )
-    return decision, details, evaluate.calls, withheld, options
+    return decision, details, evaluate.calls, options
 
 
 def accept(path):
@@ -82,20 +76,20 @@ def test_published_prior_name():
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_admitted_passing_family_is_evaluated_completely_in_canonical_order(reverse):
-    decision, details, calls, withheld, options = decide(CHOICES, PASSING, accept, reverse=reverse)
+    decision, details, calls, options = decide(CHOICES, PASSING, accept, reverse=reverse)
     canonical = list(itertools.product(*CHOICES))
     assert calls == [(canonical, True)]  # one call, canonical Cartesian order whatever the convention
     assert details["combinations"] == 6 and details["evaluated"] == 6 and details["complete"]
     assert not details["count_unverified"] and not details["resolved_by_total"] and not details["unresolved"]
     assert details["incumbent_shadow"] == (canonical[-1] if reverse else canonical[0])
-    assert len(options) == 6 and not withheld
+    assert len(options) == 6
     # Exact key ties: the first canonical member normally, the last under reversal.
     assert decision.label == (canonical[-1] if reverse else canonical[0])
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_failing_total_evaluates_only_the_conventional_incumbent(reverse):
-    decision, details, calls, _, _ = decide(CHOICES, FAILING, accept, reverse=reverse)
+    decision, details, calls, _ = decide(CHOICES, FAILING, accept, reverse=reverse)
     incumbent = (3, 2, 1, 6) if reverse else (3, 0, 1, 4)
     assert calls == [([incumbent], False)]
     assert details["resolved_by_total"] and details["evaluated"] == 1 and not details["complete"]
@@ -104,14 +98,14 @@ def test_failing_total_evaluates_only_the_conventional_incumbent(reverse):
 
 @pytest.mark.parametrize("budget", [5, 1])
 def test_budget_overflow_with_a_passing_total_is_count_unverified(budget):
-    decision, details, calls, withheld, _ = decide(CHOICES, PASSING, accept, budget=budget)
+    decision, details, calls, _ = decide(CHOICES, PASSING, accept, budget=budget)
     assert calls == [([(3, 0, 1, 4)], False)]
     assert details["count_unverified"] and not details["complete"] and details["evaluated"] == 1
-    assert decision.label == (3, 0, 1, 4) and decision.accept_larger and not withheld
+    assert decision.label == (3, 0, 1, 4) and decision.accept_larger
 
 
 def test_budget_is_inclusive():
-    _, details, _, _, _ = decide(CHOICES, PASSING, accept, budget=6)
+    _, details, _, _ = decide(CHOICES, PASSING, accept, budget=6)
     assert details["complete"] and not details["count_unverified"]
 
 
@@ -122,10 +116,9 @@ def test_opposed_verdicts_withhold_the_larger_panel(reverse):
             return Decision(False, -0.5, Sequence(-0.5, -0.7), path)
         return Decision(True, 0.8, Sequence(0.8, 0.6), path)
 
-    decision, details, _, withheld, _ = decide(CHOICES, PASSING, table, reverse=reverse)
+    decision, details, _, _ = decide(CHOICES, PASSING, table, reverse=reverse)
     assert details["unresolved"] and details["verdicts"].count(False) == 3
-    assert len(withheld) == 1 and not withheld[0].accept_larger  # the smaller count is the reduced choice
-    assert decision.label[0] == "withheld" and not decision.accept_larger
+    assert not decision.accept_larger  # the smaller count is already the reduced choice
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -137,8 +130,8 @@ def test_strictly_smaller_keys_win_regardless_of_convention(reverse):
     def table(path):
         return Decision(True, 1.0 + margins[path], Sequence(1.0 + margins[path], 2.0), path)
 
-    decision, details, _, withheld, _ = decide(CHOICES, PASSING, table, reverse=reverse)
-    assert decision.label == smallest and not details["unresolved"] and not withheld
+    decision, details, _, _ = decide(CHOICES, PASSING, table, reverse=reverse)
+    assert decision.label == smallest and not details["unresolved"]
 
 
 def test_loso_margin_breaks_equal_margins():
@@ -147,12 +140,12 @@ def test_loso_margin_breaks_equal_margins():
     def table(path):
         return Decision(True, 1.0, Sequence(1.0, 0.5 if path == canonical[3] else 0.9), path)
 
-    decision, _, _, _, _ = decide(CHOICES, PASSING, table, reverse=True)
+    decision, _, _, _ = decide(CHOICES, PASSING, table, reverse=True)
     assert decision.label == canonical[3]
 
 
 def test_single_member_family_is_complete_without_a_shared_family():
     choices = ((1,), (2,))
-    decision, details, calls, _, _ = decide(choices, PASSING, accept)
+    decision, details, calls, _ = decide(choices, PASSING, accept)
     assert calls == [([(1, 2)], False)]  # one member: no shared bootstrap family is needed
     assert details["complete"] and details["combinations"] == 1

@@ -83,18 +83,9 @@ NON_DIAGNOSTIC_TABLES = [
     ("pedigree/candidate_sets.csv", ("sample",)),
     ("pedigree/complete_relationships.csv", ("sample",)),
     ("pedigree/parent_state_calls.csv", ("sample",)),
-    ("pedigree/call_explanations.csv", ("sample",)),
-    ("pedigree/alternative_explanations.csv", ("sample", "parent_state", "parent1", "parent2")),
-    ("pedigree/sibling_guard.csv", ("parent", "child")),
-    ("pedigree/exclusion_evidence.csv", ("sample", "candidate_parent")),
-    ("pedigree/exclusion_diagnostics.csv", ("sample",)),
-    ("pedigree/relative_contrasts.csv", ("sample", "candidate_parent")),
     ("pedigree/search_diagnostics.csv", ("sample",)),
-    ("pedigree/diagnostics.csv", ("sample",)),
     ("pedigree/cell_items.csv", ("source_table", "sample", "parent", "child", "column", "item")),
-    ("pedigree/block_summary.csv", ("contig", "block")),
     ("pedigree/chromosome_summary.csv", ("contig",)),
-    ("pedigree/evidence_summary.csv", ("contig",)),
     ("family_phase/summary.csv", ("contig",)),
     ("recombination/crossovers.csv", ("contig", "parent", "child", "parent_slot", "left_bp")),
     ("recombination/meioses.csv", ("contig", "parent", "child", "parent_slot")),
@@ -734,16 +725,6 @@ def _compare_csv(
                     continue
                 try:
                     if abs(float(ra[col]) - float(rb[col])) <= 1e-3 + 1e-9:
-                        continue
-                except ValueError:
-                    pass
-            if name == "pedigree/exclusion_evidence.csv" and col in ("log_e", "log_e_lower", "log_e_upper"):
-                # Summed multi-thousand-site log-likelihoods (nats) inherit O(1e-7) absolute drift from O(1e-11)
-                # iterative robustness_epsilon solver tolerance; 1e-6 nats is ~1e7x below exclusion scale (AGENTS 2.6).
-                if ra[col] == rb[col]:
-                    continue
-                try:
-                    if math.isclose(float(ra[col]), float(rb[col]), rel_tol=RTOL, abs_tol=1e-6):
                         continue
                 except ValueError:
                     pass

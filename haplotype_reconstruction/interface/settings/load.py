@@ -11,21 +11,24 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import tomllib
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence, Set
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
 from ...core.errors import SettingsError
-from ...simulation import parameters as generating
 from ...core.files import atomic_path
-from .schema import NAMED_SECTIONS, Settings, schema_fields
+from ...simulation import parameters as generating
+from ...simulation.validation import validate_artefact_model, validate_read_model
+from .schema import NAMED_SECTIONS, Settings, schema_fields, to_dict
 
 PRESETS = ("tromau", "generic")
 
-_MEMORY_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:I?B)?\s*$", re.IGNORECASE)
+_MEMORY_SIZE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:I?B)?|B)?\s*$", re.IGNORECASE)
 _MEMORY_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 
 
@@ -78,15 +81,49 @@ def _given_keys(mapping: dict, prefix=()) -> set:
     return keys
 
 
-def _parse_value(text: str):
+def _field_kind(path: Sequence[str]) -> str | None:
+    """Schema kind for a dotted setting path (descending through nested and named sections), or None if unknown."""
+    cls: Any = Settings
+    index = 0
+    while index < len(path):
+        known = {item.name: item for item in schema_fields(cls)}
+        item = known.get(path[index])
+        if item is None:
+            return None
+        kind = item.metadata["kind"]
+        if index == len(path) - 1:
+            return kind
+        if kind == "section":
+            cls = type(item.default_factory())
+            index += 1
+        elif kind in NAMED_SECTIONS:
+            if index + 1 == len(path) - 1:
+                return None
+            cls = NAMED_SECTIONS[kind]
+            index += 2
+        else:
+            return None
+    return None
+
+
+def _parse_value(text: str, *, kind: str | None = None):
     """A `--set` value: TOML syntax if it parses (numbers, booleans, arrays, tables, quoted strings), else text."""
     import datetime
 
+    if "\n" in text or "\r" in text:
+        raise SettingsError(f"--set value must be a single line, got {text!r}")
     try:
-        parsed = tomllib.loads(f"value = {text}")["value"]
+        doc = tomllib.loads(f"value = {text}")
     except tomllib.TOMLDecodeError:
         return text
+    if list(doc) != ["value"]:
+        raise SettingsError(f"--set value must define one value, got {text!r}")
+    parsed = doc["value"]
     if isinstance(parsed, (datetime.date, datetime.time)):
+        return text
+    if kind in ("str", "path") and isinstance(parsed, (int, float, bool)):
+        # Preserve raw scalar tokens (e.g. 2026, 2026_01, true) for str/path targets while
+        # still unquoting quoted TOML strings and rejecting non-scalar collections/multiline input.
         return text
     return parsed
 
@@ -96,7 +133,8 @@ def parse_override(text: str) -> tuple[list[str], object]:
     name, separator, value = text.partition("=")
     if not separator or not name.strip():
         raise SettingsError(f"--set expects section.key=value, got {text!r}")
-    return [part.strip() for part in name.strip().split(".")], _parse_value(value.strip())
+    path = [part.strip() for part in name.strip().split(".")]
+    return path, _parse_value(value.strip(), kind=_field_kind(path))
 
 
 def _assign(mapping: dict, path: list[str], value) -> None:
@@ -220,8 +258,10 @@ def _convert(kind: str, value, where: str, choices: tuple, cwd: Path):
         if value == "auto" or (isinstance(value, int) and not isinstance(value, bool) and value > 0):
             return value
         match = _MEMORY_SIZE.match(value) if isinstance(value, str) else None
-        if match and float(match.group(1)) * _MEMORY_UNITS[match.group(2).upper()] >= 1:
-            return int(float(match.group(1)) * _MEMORY_UNITS[match.group(2).upper()])
+        if match:
+            total = float(match.group(1)) * _MEMORY_UNITS[(match.group(2) or "").upper()]
+            if math.isfinite(total) and total >= 1:
+                return int(total)
         fail('"auto", a positive number of bytes or a size such as "200G" (binary units K, M, G, T)')
     if kind == "seed":
         if value != "random" and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
@@ -295,6 +335,7 @@ def load_settings(
     overrides: Sequence[str] = (),
     cwd: str | Path | None = None,
     fallback_contigs: Sequence[str] | None = None,
+    check_files: bool = True,
 ) -> Settings:
     """Resolve and validate a run configuration (see the module docstring).
 
@@ -327,12 +368,24 @@ def load_settings(
     if fallback_contigs is not None and not config.input.contigs:
         merged = _merge(merged, {"input": {"contigs": list(fallback_contigs)}})  # never mutates a caller's layer
         config = build_settings(merged, cwd=cwd)
-    validate(config, given, explicit=_given_keys(options or {}) | _given_keys(sets))
+    validate(config, given, explicit=_given_keys(options or {}) | _given_keys(sets), check_files=check_files)
     return config
 
 
+def _finite(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _nonneg_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+
 def validate(
-    config: Settings, given: Set[tuple[str, ...]] = frozenset(), *, explicit: Set[tuple[str, ...]] | None = None
+    config: Settings,
+    given: Set[tuple[str, ...]] = frozenset(),
+    *,
+    explicit: Set[tuple[str, ...]] | None = None,
+    check_files: bool = True,
 ) -> None:
     """Cross-key rules that need no input files (input-dependent checks run in the driver before computation).
 
@@ -343,22 +396,60 @@ def validate(
     execution, inputs = config.execution, config.input
     explicit = given if explicit is None else explicit
     share = config.painting.foreign_read_share
-    if not 0.0 <= share < 1.0:
+    if not (_finite(share) and 0.0 <= share < 1.0):
         raise SettingsError("[painting] foreign_read_share must be in [0, 1)")
+    if execution.cores != "auto" and (
+        isinstance(execution.cores, bool) or not isinstance(execution.cores, int) or execution.cores < 1
+    ):
+        raise SettingsError("[execution] cores must be auto or a positive integer")
+    if not _nonneg_int(execution.max_contigs):
+        raise SettingsError("[execution] max_contigs must be a nonnegative integer")
     if execution.max_contigs and ("execution", "serial") in explicit and not execution.serial:
         raise SettingsError("[execution] max_contigs runs contigs serially; it cannot be combined with serial = false")
-    if not math.isfinite(execution.progress_minutes) or execution.progress_minutes < 0:
+    if not _finite(execution.progress_minutes) or execution.progress_minutes < 0:
         raise SettingsError("[execution] progress_minutes must be finite and nonnegative")
-    if not math.isfinite(config.genetic_map.rate_cm_per_mb) or config.genetic_map.rate_cm_per_mb < 0:
+    if not _finite(config.genetic_map.rate_cm_per_mb) or config.genetic_map.rate_cm_per_mb < 0:
         raise SettingsError("[genetic_map] rate_cm_per_mb must be finite and nonnegative")
     if config.serial and config.run.stop_after == "discovery":
         raise SettingsError(
             "serial contigs are painted before the next is discovered; they cannot stop after discovery"
         )
+    if execution.max_contigs and config.run.stop_after not in ("", "painting"):
+        raise SettingsError(
+            f"[execution] max_contigs stops after painting; it cannot be combined with "
+            f"[run] stop_after = {config.run.stop_after!r}"
+        )
+    if execution.reuse_records:
+        from ..reuse import requested as reuse_requested
+
+        reuse_requested(execution.reuse_records)
     if not inputs.contigs:
         raise SettingsError("[input] contigs is required (unless the preset lists them)")
     if len(set(inputs.contigs)) != len(inputs.contigs):
         raise SettingsError("[input] contigs must be unique")
+    for contig in inputs.contigs:
+        if (
+            not contig
+            or contig in {".", "..", "run"}
+            or "/" in contig
+            or "\\" in contig
+            or "\x00" in contig
+            or os.sep in contig
+            or (os.altsep is not None and os.altsep in contig)
+        ):
+            raise SettingsError(
+                f"[input] contigs contains invalid contig identifier {contig!r} "
+                "(must be a nonempty path-component token and must not be 'run')"
+            )
+    if config.run.exclude_contigs:
+        unknown_excluded = set(config.run.exclude_contigs) - set(inputs.contigs)
+        if unknown_excluded:
+            raise SettingsError(
+                f"unknown excluded contigs: {', '.join(sorted(unknown_excluded))}; "
+                f"configured contigs: {', '.join(inputs.contigs)}"
+            )
+        if set(config.run.exclude_contigs) == set(inputs.contigs):
+            raise SettingsError("exclude_contigs excludes every configured contig; at least one contig must remain")
     if isinstance(inputs.source_populations, bool) or inputs.source_populations not in (1, 2):
         raise SettingsError("[input] source_populations must be 1 or 2")
     if inputs.kind == "vcf":
@@ -376,17 +467,116 @@ def validate(
             )
         if inputs.vcf is not None:
             raise SettingsError("[input] vcf is not read by simulations; configure simulation.source")
-    if config.simulation.pedigree is None and (not config.simulation.cohorts or min(config.simulation.cohorts) < 1):
-        raise SettingsError("[simulation] cohorts must be positive sizes")
     if inputs.kind == "simulation":
-        _validate_simulation(config)
-    for name in ("site_depth_cv", "count_dispersion", "region_depth_cv"):
-        value = getattr(config.simulation.reads, name)
-        if not math.isfinite(value) or value < 0:
-            raise SettingsError(f"[simulation.reads] {name} must be finite and nonnegative")
+        _validate_simulation(config, check_files=check_files)
 
 
-def _validate_simulation(config: Settings) -> None:
+def _validate_structure(structure, contigs: tuple[str, ...]) -> None:
+    """Validate SimulationStructureSection bounds and explicit variant layout without importing NumPy."""
+    order_kinds = {"inversion", "reversed", "moved", "unlinked"}
+    polymorphic_kinds = {"inversion", "deletion", "duplication"}
+
+    def require(condition, message):
+        if not condition:
+            raise SettingsError(message)
+
+    require(isinstance(structure.enabled, bool), "structure enabled must be a boolean")
+    for name in (
+        "inversion_rate",
+        "small_inversion_rate_per_mb",
+        "deletion_rate_per_mb",
+        "duplication_rate_per_mb",
+        "misorder_rate_per_mb",
+    ):
+        value = getattr(structure, name)
+        require(_finite(value) and value >= 0, f"structure {name} must be finite and nonnegative")
+    for name in (
+        "small_inversion_mean_bp",
+        "deletion_mean_bp",
+        "duplication_mean_bp",
+        "misorder_mean_bp",
+        "collapsed_mean_bp",
+    ):
+        value = getattr(structure, name)
+        require(_finite(value) and value >= 1, f"structure {name} must be a finite length of at least 1 bp")
+    for name in (
+        "inversion_span_lo",
+        "inversion_span_hi",
+        "dispersed_fraction",
+        "paralog_divergence",
+        "carrier_frequency",
+        "collapsed_psv_share",
+        "collapsed_carrier_frequency",
+    ):
+        value = getattr(structure, name)
+        require(_finite(value) and 0 <= value <= 1, f"structure {name} must be between zero and one")
+    require(
+        _finite(structure.collapsed_fraction) and 0 <= structure.collapsed_fraction < 1,
+        "structure collapsed_fraction must be in [0, 1)",
+    )
+    require(
+        0 < structure.inversion_span_lo <= structure.inversion_span_hi < 1,
+        "structure inversion spans need 0 < inversion_span_lo <= inversion_span_hi < 1",
+    )
+    by_contig: dict[str, list[tuple[str, int, int, int]]] = {}
+    for variant in structure.variants:
+        kind, contig, start, end, target, carriers = variant
+        require(kind in VARIANT_KINDS, f"structural variant kind must be one of {', '.join(VARIANT_KINDS)}")
+        require(isinstance(contig, str) and bool(contig), "structural variant contig must be a nonempty identifier")
+        require(contig in contigs, "structural variants must name simulated contigs ([input] contigs)")
+        require(
+            _nonneg_int(start) and _nonneg_int(end) and _nonneg_int(target),
+            "structural variant start, end and target must be nonnegative integer bp coordinates",
+        )
+        require(start < end, "structural variant needs start < end")
+        if kind in ("duplication", "moved"):
+            require(
+                not (start < target < end),
+                "a duplication or moved segment's target must lie outside (start, end)",
+            )
+        if kind == "moved":
+            require(target not in (start, end), "a moved segment's target must differ from its own boundaries")
+        require(
+            all(_nonneg_int(c) for c in carriers) and len(set(carriers)) == len(carriers),
+            "structural variant carriers must be distinct nonnegative source haplotype indices",
+        )
+        if carriers:
+            require(
+                kind in polymorphic_kinds,
+                "reference-misorder variants are carried by every haplotype; give no carriers",
+            )
+        by_contig.setdefault(contig, []).append((kind, start, end, target))
+    for contig, items in by_contig.items():
+        order = sorted((s, e) for k, s, e, _ in items if k in order_kinds)
+        content = sorted((s, e) for k, s, e, _ in items if k not in order_kinds)
+        for group, label in ((order, "inversions and misordered segments"), (content, "deletions and duplications")):
+            require(
+                not any(a[1] > b[0] for a, b in zip(group, group[1:], strict=False)),
+                f"{contig}: structural {label} must not overlap one another",
+            )
+        deletions = sorted((s, e) for k, s, e, _ in items if k == "deletion")
+        del_starts = [a for a, _ in deletions]
+        order_starts = [a for a, _ in order]
+        order_bps = sorted({p for s, e in order for p in (s, e)} | {t for k, _, _, t in items if k == "moved"})
+        for k, s, e, t in items:
+            if k == "duplication" and deletions:
+                idx = bisect_right(del_starts, t) - 1
+                require(not (idx >= 0 and t < deletions[idx][1]), f"{contig}: a duplication's copy cannot lie inside a deletion")
+            if k == "moved" and order:
+                idx = bisect_left(order_starts, t) - 1
+                require(
+                    not (idx >= 0 and t < order[idx][1]),
+                    f"{contig}: a moved segment's target cannot lie inside an order variant",
+                )
+            if k not in order_kinds and order_bps:
+                bp_idx = bisect_right(order_bps, s)
+                require(
+                    not (bp_idx < len(order_bps) and order_bps[bp_idx] < e),
+                    f"{contig}: deletions and duplications must not straddle an order-variant breakpoint",
+                )
+
+
+def _validate_simulation(config: Settings, *, check_files: bool = True) -> None:
     """Structural generating constraints without importing numerical libraries.
 
     Input-dependent file panels/pedigrees are checked by the source preflight;
@@ -401,12 +591,15 @@ def _validate_simulation(config: Settings) -> None:
         if not condition:
             raise SettingsError(message)
 
-    require(0 <= sites.spurious_fraction < 1, "spurious_fraction must be in [0, 1)")
-    require(sim.depth > 0, "simulation depth must be positive")
-    require(sim.generating_rate_cm_per_mb >= 0, "generating_rate_cm_per_mb must be nonnegative")
-    require(0 <= sim.backcross_fraction <= 1, "backcross_fraction must be between zero and one")
+    require(_finite(sites.spurious_fraction) and 0 <= sites.spurious_fraction < 1, "spurious_fraction must be in [0, 1)")
+    require(_finite(sim.depth) and sim.depth > 0, "simulation depth must be finite and positive")
+    require(
+        _finite(sim.generating_rate_cm_per_mb) and sim.generating_rate_cm_per_mb >= 0,
+        "generating_rate_cm_per_mb must be finite and nonnegative",
+    )
+    require(_finite(sim.backcross_fraction) and 0 <= sim.backcross_fraction <= 1, "backcross_fraction must be between zero and one")
     require(sim.backcross_start_cohort >= 2, "backcrosses need a generated individual and one actual parent")
-    require(0 < sim.observed_fraction <= 1, "observed_fraction must be in (0, 1]")
+    require(_finite(sim.observed_fraction) and 0 < sim.observed_fraction <= 1, "observed_fraction must be in (0, 1]")
     require(
         len(set(sim.observe_cohorts)) == len(sim.observe_cohorts) and all(c >= 1 for c in sim.observe_cohorts),
         "observe_cohorts must be unique positive cohort numbers",
@@ -453,11 +646,11 @@ def _validate_simulation(config: Settings) -> None:
         )
         require(sum(not p.parent for p in populations.values()) == 1, "population tree requires exactly one root")
         for name, pop in populations.items():
-            require(pop.size > 0, "population sizes must be positive diploid individuals")
+            require(_finite(pop.size) and pop.size > 0, "population sizes must be finite positive diploid individuals")
             if pop.parent:
                 require(pop.parent in populations, "unknown source population parent")
                 require(
-                    pop.split_generations is not None and pop.split_generations >= 0,
+                    pop.split_generations is not None and _finite(pop.split_generations) and pop.split_generations >= 0,
                     "each non-root population needs finite nonnegative split_generations",
                 )
                 parent = populations[pop.parent]
@@ -498,27 +691,32 @@ def _validate_simulation(config: Settings) -> None:
                 1 <= sites.count <= min(lengths), "count must be positive and cannot exceed integer genome positions"
             )
         if sites.per_mb is not None:
-            require(0 < sites.per_mb < 1e6, "per_mb target must be positive and below integer genome capacity")
+            require(
+                _finite(sites.per_mb) and 0 < sites.per_mb < 1e6,
+                "per_mb target must be positive and below integer genome capacity",
+            )
         require(
-            len(sites.sigmas) == 5 and all(v >= 0 for v in sites.sigmas),
+            len(sites.sigmas) == 5 and all(_finite(v) and v >= 0 for v in sites.sigmas),
             "profile sigmas must be five finite nonnegative log-intensity standard deviations",
         )
-        require(0 <= sites.masked_fraction < 1, "masked_fraction must be in [0, 1)")
-        require(sites.masked_mean_bp > 0, "masked_mean_bp must be positive")
+        require(_finite(sites.masked_fraction) and 0 <= sites.masked_fraction < 1, "masked_fraction must be in [0, 1)")
+        require(_finite(sites.masked_mean_bp) and sites.masked_mean_bp > 0, "masked_mean_bp must be finite and positive")
         if sites.positions is not None:
             require(sites.profile == "none", "positions requires profile = none")
-            try:
-                positions = [int(v) for v in sites.positions.read_text().split()]
-            except (OSError, ValueError) as error:
-                raise SettingsError(f"cannot read integer site positions: {error}") from error
-            require(
-                all(1 <= value <= min(lengths) for value in positions),
-                "site positions must lie in the generated genome extent",
-            )
-            require(
-                all(a < b for a, b in zip(positions, positions[1:], strict=False)),
-                "positions must be sorted unique integer bp values",
-            )
+            if check_files:
+                try:
+                    positions = [int(v) for v in sites.positions.read_text().split()]
+                except (OSError, ValueError) as error:
+                    raise SettingsError(f"cannot read integer site positions: {error}") from error
+                require(bool(positions), "site positions file must contain at least one integer bp position")
+                require(
+                    all(1 <= value <= min(lengths) for value in positions),
+                    "site positions must lie in the generated genome extent",
+                )
+                require(
+                    all(a < b for a, b in zip(positions, positions[1:], strict=False)),
+                    "positions must be sorted unique integer bp values",
+                )
 
     for name, stock in stocks.items():
         require(
@@ -538,108 +736,11 @@ def _validate_simulation(config: Settings) -> None:
     elif not stocks:
         require(not sim.founders, "founders requires configured stocks")
 
-    require(0 < reads.error_rate < 0.5, "generating error_rate must be between zero and 0.5")
-    require(0 < reads.heterozygote_alt_probability < 1, "heterozygote_alt_probability must be in (0, 1)")
-    require(0 <= reads.dropout_fraction < 1, "dropout_fraction must be in [0, 1)")
-    for name in ("depth_cv", "site_depth_cv", "count_dispersion"):
-        require(getattr(reads, name) >= 0, f"[simulation.reads] {name} must be finite and nonnegative")
-    if reads.read_length_bp:
-        require(
-            reads.fragment_mean_bp > 0 and reads.fragment_sd_bp >= 0,
-            "fragment length mean must be positive and its sd nonnegative",
-        )
-    for name in (
-        "hard_sites",
-        "hard_miss",
-        "stretch_cover",
-        "stretch_miss",
-        "miss",
-        "systematic_sites",
-        "systematic_lo",
-        "systematic_hi",
-    ):
-        require(0 <= getattr(artefacts, name) <= 1, f"artefact {name} must be between zero and one")
-    require(0 <= reads.site_loss_fraction < 1, "site_loss_fraction must be in [0, 1)")
-    require(0 <= reads.site_loss_fine_fraction < 1, "site_loss_fine_fraction must be in [0, 1)")
-    require(not reads.site_loss_fine_fraction or reads.site_loss_fine_window_bp > 0,
-            "positive site_loss_fine_fraction requires positive site_loss_fine_window_bp")
-    require(reads.region_depth_cv >= 0, "region_depth_cv must be nonnegative")
-    require(not reads.region_depth_cv or reads.region_depth_window_bp > 0,
-            "positive region_depth_cv requires positive region_depth_window_bp")
-    require(0 <= artefacts.balance_dispersion < 1, "artefact balance_dispersion must be in [0, 1)")
-    require(artefacts.miss_sample_cv >= 0, "artefact miss_sample_cv must be nonnegative")
-    require(0 <= artefacts.hom_alt_miss_factor <= 1, "artefact hom_alt_miss_factor must be between zero and one")
+    validate_read_model(reads)
+    validate_artefact_model(artefacts)
     with_reads = bool(reads.long_read_mean_bp or reads.read_length_bp)
     require(not (with_reads and artefacts.enabled and artefacts.balance_dispersion), generating.BALANCE_WITH_READS)
-    require(not with_reads or reads.heterozygote_alt_probability == 0.5, generating.HETEROZYGOTE_BALANCE_WITH_READS)
-    require(
-        artefacts.block_band > 0 and artefacts.stretch_sites >= 1,
-        "artefact block_band must be positive and stretch_sites at least one",
-    )
-    if artefacts.stretch_cover:
-        require(
-            artefacts.stretch_cover < 1
-            and artefacts.stretch_sites * (1 - artefacts.stretch_cover) / artefacts.stretch_cover >= 1,
-            "artefact stretch_cover and stretch_sites require a geometric gap mean >= 1",
-        )
-    require(artefacts.systematic_lo <= artefacts.systematic_hi, "artefact systematic_lo must not exceed systematic_hi")
-    regions = sorted(artefacts.regions)
-    for contig, start, end, factor in regions:
-        require(
-            bool(contig) and start < end and factor >= 0,
-            "artefact region needs a contig, start < end and nonnegative factor",
-        )
-    require(
-        all(a[0] != b[0] or a[2] <= b[1] for a, b in zip(regions, regions[1:], strict=False)),
-        "artefact regions on the same contig must not overlap",
-    )
-    require(reads.long_read_mean_bp >= 0, "long_read_mean_bp must be nonnegative")
-    require(not (reads.long_read_mean_bp and reads.read_length_bp),
-            "long_read_mean_bp and read_length_bp select different samplers; set one")
-    require(reads.reference_bias >= 0, "reference_bias must be nonnegative")
-    require(reads.reference_bias_power > 0, "reference_bias_power must be positive")
-    require(0 <= reads.reference_pull <= 1, "reference_pull must be between zero and one")
-    require(0 <= reads.foreign_read_share < 1, "foreign_read_share must be in [0, 1)")
-    require(0 <= reads.contamination_share <= 1, "contamination_share must be in [0, 1]")
-    require(0 <= reads.contamination_sample_fraction <= 1, "contamination_sample_fraction must be between zero and one")
-    require(len(reads.contamination_shares) == len(reads.contamination_samples)
-            and (not reads.contamination_donors or len(reads.contamination_donors) == len(reads.contamination_samples)),
-            "contamination_shares (and contamination_donors, when given) need one value per listed sample")
-    require(all(0 < s <= 1 for s in reads.contamination_shares), "contamination_shares must be in (0, 1]")
-    require(not (reads.contamination_samples and reads.contamination_share),
-            "set either contamination_samples (an explicit list) or contamination_share (a law)")
-    require(0 <= reads.duplicate_rate < 0.9, "duplicate_rate must be in [0, 0.9)")
-    require(0 <= reads.library_error_sigma <= 3, "library_error_sigma must be in [0, 3]")
-    require(not reads.duplicate_rate or reads.read_length_bp,
-            "duplicate_rate needs paired-end reads (read_length_bp); long reads and independent sites refuse it")
-    require(0 <= reads.chimera_share < 1 and 0 <= reads.chimera_mismap_share <= 1,
-            "chimera_share must be in [0, 1) and chimera_mismap_share in [0, 1]")
-    require(reads.chimera_min_segment_bp >= 0, "chimera_min_segment_bp must be nonnegative")
-    require(not reads.chimera_share or reads.long_read_mean_bp,
-            "chimera_share applies to long reads (long_read_mean_bp)")
-    require(0 <= reads.exogenous_read_share < 0.5, "exogenous_read_share must be in [0, 0.5)")
-    for name in ("exogenous_sample_fraction", "exogenous_window_fraction", "exogenous_alt_probability"):
-        require(0 <= getattr(reads, name) <= 1, f"[simulation.reads] {name} must be between zero and one")
-    require(reads.exogenous_window_bp >= 0, "exogenous_window_bp must be nonnegative")
-    require(not reads.exogenous_read_share or (reads.exogenous_window_fraction > 0 and reads.exogenous_window_bp > 0),
-            "exogenous_read_share needs positive exogenous_window_fraction and exogenous_window_bp")
-    require(0 <= reads.injected_outlier_rate < 0.5, "injected_outlier_rate must be in [0, 0.5)")
-    require(0 <= reads.allele_misread < 0.5, "allele_misread must be in [0, 0.5)")
-    require(reads.injected_outlier_pattern in ("uniform", "heterogeneous", "clustered", "misspecified", "stretch"),
-            "injected_outlier_pattern must be uniform, heterogeneous, clustered, misspecified or stretch")
-    require(not reads.reference_bias or with_reads,
-            "reference_bias needs reads: set read_length_bp or long_read_mean_bp")
-    require(not (reads.long_read_mean_bp and reads.reference_bias) or reads.reference_bias_window_bp > 0,
-            "positive reference_bias with long reads requires positive reference_bias_window_bp")
-    require(not (reads.read_length_bp and reads.reference_bias_window_bp),
-            "reference_bias_window_bp applies to long reads only: a paired-end mate's ALT count is taken over the mate")
-    for name in ("substitution_share", "context_sites", "context_convert"):
-        require(0 <= getattr(reads, name) <= 1, f"[simulation.reads] {name} must be between zero and one")
-    structure = sim.structure
-    require(
-        all(contig in config.input.contigs for _, contig, *_ in structure.variants),
-        "structural variants must name simulated contigs ([input] contigs)",
-    )
+    _validate_structure(sim.structure, config.input.contigs)
 
 
 def _value(config, path):
@@ -676,42 +777,25 @@ def _toml_value(value) -> str:
     raise TypeError(f"no TOML form for {type(value).__name__}")
 
 
-def _plain(kind: str, value):
-    if kind == "path":
-        return "" if value is None else str(value)
-    return value
-
-
 def settings_text(config: Settings) -> str:
     """The complete resolved configuration as TOML (loadable again by load_settings)."""
-    lines = [f"version = {config.version}", f"preset = {_toml_value(config.preset)}"]
+    plain = to_dict(config)
+    lines = [f"version = {plain['version']}", f"preset = {_toml_value(plain['preset'])}"]
 
-    def emit(name, section):
+    def emit(name, section, values):
         lines.extend(("", f"[{name}]"))
         nested = []
         for item in schema_fields(type(section)):
-            value = getattr(section, item.name)
             if item.metadata["kind"] == "section":
-                nested.append((f"{name}.{item.name}", value))
+                nested.append((f"{name}.{item.name}", getattr(section, item.name), values[item.name]))
             else:
-                kind = item.metadata["kind"]
-                if kind in NAMED_SECTIONS:
-                    from .schema import to_dict
-
-                    value = {k: to_dict(v) for k, v in value}
-                elif kind == "counts" or (kind == "lengths" and isinstance(value, tuple)):
-                    value = dict(value)
-                elif kind == "regions":
-                    value = [dict(zip(("contig", "start", "end", "factor"), r, strict=True)) for r in value]
-                elif kind == "variants":
-                    value = [dict(zip(VARIANT_KEYS, (*r[:5], list(r[5])), strict=True)) for r in value]
-                lines.append(f"{item.name} = {_toml_value(_plain(kind, value))}")
-        for sub, value in nested:
-            emit(sub, value)
+                lines.append(f"{item.name} = {_toml_value(values[item.name])}")
+        for sub, sub_section, sub_values in nested:
+            emit(sub, sub_section, sub_values)
 
     for item in schema_fields(Settings):
         if item.metadata["kind"] == "section":
-            emit(item.name, getattr(config, item.name))
+            emit(item.name, getattr(config, item.name), plain[item.name])
     return "\n".join(lines) + "\n"
 
 

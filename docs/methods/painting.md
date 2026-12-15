@@ -170,7 +170,7 @@ Cost and scope: O(n B S'^2); O(n B S^2 S); the pair summary O(n B S^2 PAIR_MASS_
 
 Apply the faithful unordered-pair gate first, then the locally allele-equivalent direct-support gate. Assign local, interval, low-posterior and ineligible statuses in the declared precedence. Use inclusive continuous posterior thresholds without a tie band. An interval cannot release a bin that failed the staged rule.
 
-The rule runs at two levels (4.36). The published calls (`ComponentPainting.published_status`, `published_member_ids`; read through `published_view` and `Painting.published`) apply it at the shared release posterior 1 - `RELEASE_ERROR` ([release](release.md#rel01)): the painting tables, the pair sharing ([pr20](#pr20)) and the founder release's carrier rule read them. The evidence release (`labels`, `classes`, `status`, `member_ids`) applies it at `minimum_release_posterior` (0.9): the pedigree's schedules and map-scale frames and the family phase's tie boundaries read it. The contamination screen ([Contamination](#contamination)), the founder refit ([fr08](refit.md#fr08)), the pedigree's label errors ([label posterior](pedigree.md#label-posterior)) and the family phase's site errors and local-phase withholding ([fp13](phase.md#fp13), [fp20](phase.md#fp20)) read the label-pair posterior stored beside it (`pair_states`, `pair_masses`), and all of them absorb label errors in their own models. Every published call is an evidence call with the same decoded state (a setting check keeps the evidence level at most the published one), so a published stage-1 track keeps its evidence label and class, and a track below the budget whose local allele-equivalence posterior reaches it is published as its local key. The published member sets are appended to the evidence member sets, whose ids are unchanged. On 30 simulated 4.35 runs, label pairs between 0.9 and 0.99 were 4.75 % wrong and those between 0.99 and 0.999 2.14 %; above 0.999 0.11 %. Reading the budget in every stage lost true parent edges (adq: 33 to 28, all through one clean parent that the contamination screen flagged only at the budget; sr003: 122 to 120, through the founder refit) and fragmented phase sets (+8 to +45 % on five designs; not with the refit alone at the budget), so the later stages keep the evidence level until they read label posteriors.
+The rule runs at two levels (4.36). The published calls (`ComponentPainting.published_status`, `published_member_ids`; read through `published_view` and `Painting.published`) apply it at the shared release posterior 1 - `RELEASE_ERROR` ([release](release.md#rel01)): the painting tables, the pair sharing ([pr20](#pr20)) and the founder release's carrier rule read them. The evidence release (`labels`, `classes`, `status`, `member_ids`) applies it at `minimum_release_posterior` (0.9): pedigree preparation and the family phase's tie boundaries read it. The contamination screen ([Contamination](#contamination)), the founder refit ([fr08](refit.md#fr08)), the pedigree's label errors ([label posterior](pedigree.md#label-posterior)) and the family phase's site errors and local-phase withholding ([fp13](phase.md#fp13), [fp20](phase.md#fp20)) read the label-pair posterior stored beside it (`pair_states`, `pair_masses`), and all of them absorb label errors in their own models. Every published call is an evidence call with the same decoded state (a setting check keeps the evidence level at most the published one), so a published stage-1 track keeps its evidence label and class, and a track below the budget whose local allele-equivalence posterior reaches it is published as its local key. The published member sets are appended to the evidence member sets, whose ids are unchanged. On 30 simulated 4.35 runs, label pairs between 0.9 and 0.99 were 4.75 % wrong and those between 0.99 and 0.999 2.14 %; above 0.999 0.11 %. Reading the budget in every stage lost true parent edges (adq: 33 to 28, all through one clean parent that the contamination screen flagged only at the budget; sr003: 122 to 120, through the founder refit) and fragmented phase sets (+8 to +45 % on five designs; not with the refit alone at the budget), so the later stages keep the evidence level until they read label posteriors.
 
 Implementation: [science/painting/release.py](../../haplotype_reconstruction/science/painting/release.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py).
 
@@ -246,7 +246,7 @@ Cost and scope: O(N B S'^2). These terms describe the unit’s work/storage dime
 <a id="pr19"></a>
 ## pr19 Painting stage order, product, records and views
 
-The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities under `painting`. Founder refit, family phase, recombination, exports and evaluation read this fine painting. After the founder refit, the `repaint` stage decodes the refitted panels on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/refit_reference`, bound to the fine painting’s derivation, the refit’s derivation and the run’s contamination decision; pedigree preparation, map-scale estimation and projections read this reference-grid repaint, whose per-bin rules retain their reference units. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
+The stage orchestrates model fitting, label continuity, decoding and release, in that order. It owns checkpoint progress and cache budgets; science computes models and batch results. Publish typed painting and model diagnostics with declared source identities under `painting`. Founder refit, family phase, recombination, exports and evaluation read this fine painting. After the founder refit, the `repaint` stage decodes the refitted panels on the reference-window grid (`reference_grid = True`, `B = W`) under `painting/refit_reference`, bound to the fine painting’s derivation, the refit’s derivation and the run’s contamination decision; pedigree preparation reads this reference-grid repaint, whose per-bin rules retain their reference units. Besides the released tracks, every component keeps its decoded pair path (`ComponentPainting.paths`: each track's Viterbi state in the run's convention and canonical track order, -1 for ineligible samples; family phase reads it inside guarded abstention gaps, [fp11](phase.md#fp11)) and the release chain's top faithful pair masses ([pr12](#pr12)); full posteriors are not stored. It also keeps the published calls beside the evidence release ([pr13](#pr13)). Product schema 6 (`PAINTING_SCHEMA = 6`, carrying `PaintingBins.window_index`).
 
 Implementation: [contracts/painting.py](../../haplotype_reconstruction/contracts/painting.py), [science/painting/diagnostics.py](../../haplotype_reconstruction/science/painting/diagnostics.py), [stages/painting/tasks.py](../../haplotype_reconstruction/stages/painting/tasks.py), [science/painting/run.py](../../haplotype_reconstruction/science/painting/run.py), [stages/painting/records.py](../../haplotype_reconstruction/stages/painting/records.py).
 
@@ -368,13 +368,7 @@ of the decoded labels. Confidence emissions are the path emissions times
 (1 + (n_w - 1) r_path) / (1 + (n_w - 1) r_confidence) per sample and reference window: the
 site floor is applied before tempering, so no second pass over the evidence is needed. The
 published `PaintingTransitions.site_correlation` and the packed emission cache are at the
-confidence strength, which family phase reads. The pedigree (preparation and map-scale frames)
-reads the painting at the path strength (`science.pedigree.prepare.path_correlation`): its
-questions are which painted labels a sample shares with a candidate relative, questions about
-the decoded path, and at the confidence strength (up to 128 on crosses without sequenced
-parents) the evidence that tells a full sib from a parent is divided away. It uses the packed
-cache only when the two strengths are equal and otherwise rebuilds the emissions.
-`Painting.emission_divisor` records the confidence divisor and `Painting.path_divisor` the
+confidence strength, which family phase reads. `Painting.emission_divisor` records the confidence divisor and `Painting.path_divisor` the
 path divisor. With equal divisors there is one fit and one set of emissions.
 
 The opt-in label-error diagnostic h = (u, v_0, v_1) (`ComponentPainting.label_error`,
@@ -386,7 +380,7 @@ blind-spot error rates than `1 - pair_masses` on 6/6 known-truth designs and acc
 schema-6 checkpoint compatibility, and `paint_chromosome(..., label_errors=True)` retains the opt-in
 diagnostic path.
 
-With the read state (`read_classes` > 1) both strengths are fixed (`science/painting/read_calibration.py`) and
+With the read state (`read_classes` > 1) both strengths are fixed (`stages/painting/calibration_tasks.py`) and
 no divisor fits run: every analysed contig publishes an empty divisor record. The path divisor is
 `path_divisor` (4). The confidence divisor is `confidence_divisor` (8). It tempers the release posteriors,
 also those of the repainting the pedigree reads, and family phase's confidence-weighted emissions; the
@@ -558,8 +552,7 @@ carries alleles the sample's genotype lacks wherever the haplotypes differ, so g
 evidence.
 
 The libraries that QC A corrected ([Contamination](#contamination)) carry no foreign depth: $m=0$ for them in the
-repaint and in every later consumer of the corrected likelihoods (the pedigree's source and child chains and
-map-scale frames, family phase). Their corrected likelihood is already a fitted foreign-read model, with its own
+repaint and in every later consumer of the corrected likelihoods (pedigree preparation and family phase). Their corrected likelihood is already a fitted foreign-read model, with its own
 $\alpha$ (0.010 to 0.24 on TroMau) and a population or donor law, so the class would explain the contaminant's reads
 a second time. With no entry and no arrival their foreign class is unreachable, and its factor is zero at the row's
 observed sites. A GL-anchored or unit factor there let the unreachable class dominate the max-normalised backward
@@ -568,8 +561,8 @@ contaminant read that spans many sites.
 
 **Computation.** The foreign class is an ordinary class of the read chain. A bin's read matrix is the ordered
 product of its sites' operators over the own classes and the foreign class, compiled once per label pair with
-distinct alleles in the bin, as at zero share. Copying fits, forward–backward, the path search, family phase and the
-pedigree's map-scale frames read the same matrices. Samples deep at every site take the one-class computation and
+distinct alleles in the bin, as at zero share. Copying fits, forward–backward, the path search and family phase
+read the same matrices. Samples deep at every site take the one-class computation and
 use the scalar likelihood.
 
 The repaint after the founder refit reads the calibration's held-out cohort redraw law, as it does at zero share. From 4.34 the repaint, and nothing before it, reads the likelihoods through the
@@ -747,8 +740,8 @@ path is unchanged.
   library read 0.037). Such a library is marked interpret_with_care (`alpha_lower_bound` in the table).
 - The painting's per-library outlier rates come from the run calibration, before the correction (a known-truth check
   with the uncorrected rates still recovered every lost edge).
-- Only genotype likelihoods are corrected: the read-state class likelihoods (painting and repaint, the pedigree's
-  source chain, map-scale frames, family phase's read matrices) still read the raw counts. Validated with the read
+- Only genotype likelihoods are corrected: the read-state class likelihoods (painting, repaint and family phase's
+  read matrices) still read the raw counts. Validated with the read
   state on for short reads, not for long reads. The corrected libraries carry no uniform foreign-read class
   ([Foreign-read class](#foreign-read-class)): its donor ratios assume uncorrected likelihoods.
 - The empirical null assumes most libraries are clean: with 45 % of a synthetic cohort contaminated 23 of 135 were

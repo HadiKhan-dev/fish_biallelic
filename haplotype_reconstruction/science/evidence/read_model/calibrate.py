@@ -24,6 +24,7 @@ No truth, pedigree or founder panel enters fitting.
 from __future__ import annotations
 
 import numpy as np
+from numba import prange
 
 from haplotype_reconstruction.contracts.evidence import (
     ReadModelComparison,
@@ -31,48 +32,57 @@ from haplotype_reconstruction.contracts.evidence import (
     ReadModelFit,
     SharedFitDetails,
 )
+from haplotype_reconstruction.core.kernels import bounded_team, kernel
 from haplotype_reconstruction.core.ties import TieCount, TieCounts
 
 from . import fit as fits
 from .parameters import (
     CALIBRATION_SELECTION_TIE_Z as _SELECTION_TIE_Z,
 )
-from .parameters import (
-    CALIBRATION_TRAIN_FOLDS as _TRAIN_FOLDS,
-)
 from .parameters import ReadModelParameters
 
 def _fold_assignment(positions, config: ReadModelParameters) -> tuple[np.ndarray, np.ndarray]:
     """(training_mask bool[L], held_stretch int64[L]) for one contig's kept sites.
 
-    Uses fixed four-window physical cycles ``(pos // fold_window_bp) % 4 < 2`` whenever both training and
-    held-out halves are non-empty. When standard cycles place every site on one side (e.g. a ``< 2 Mb`` contig
-    under the 1 Mb default), splits the contig's physical span ``[p_lo, p_hi]`` into palindromic quarters
-    ``H | T | T | H``: outer quarters ``4 * (pos - p_lo) < span`` (stretch 0) and ``4 * (p_hi - pos) < span``
-    (stretch 1) are held out, and the central half trains. If an interior gap leaves the middle half empty over a
-    positive span with at least 3 sites, applies the same palindromic quarter rule to site-order rank. Both
-    fallback splits are exact under chromosome mirroring (``p -> P - p``) and ``0/1`` REF/ALT exchange.
+    Partitions the contig's physical span ``[p_lo, p_hi]`` into
+    ``m = max(1, (span + 2 * fold_window_bp) // (4 * fold_window_bp))`` palindromic ``H | T | T | H`` cycles
+    (``2 * m`` quarters mirrored from each contig end toward the midpoint, so outer quarters and paired interior
+    blocks of width ~``2 * fold_window_bp`` alternate symmetrically between held-out and training). If an interior
+    gap leaves either half empty for ``m > 1``, falls back to ``m = 1`` (outer quarters held, central half
+    training), then to the same palindromic quarter rule on site-order rank for ``n >= 3``. Exact under chromosome
+    mirroring (``p -> P - p``), coordinate translation, and ``0/1`` REF/ALT exchange across all contig lengths
+    (A09-09).
     """
     pos = np.asarray(positions, dtype=np.int64)
     n = len(pos)
     if n == 0:
         return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int64)
-    window = int(config.fold_window_bp)
-    training = (pos // window) % 4 < _TRAIN_FOLDS
-    if training.any() and (~training).any():
-        stretch = np.where(training, -1, pos // (4 * window)).astype(np.int64, copy=False)
-        return training, stretch
     p_lo = int(pos.min())
     p_hi = int(pos.max())
     span = p_hi - p_lo
     if span <= 0:
-        return training, np.where(training, -1, 0).astype(np.int64, copy=False)
-    held_left = 4 * (pos - p_lo) < span
-    held_right = 4 * (p_hi - pos) < span
-    fallback_train = ~(held_left | held_right)
-    if fallback_train.any() and (held_left | held_right).any():
-        stretch = np.where(held_left, 0, np.where(held_right, 1, -1)).astype(np.int64, copy=False)
-        return fallback_train, stretch
+        return np.ones(n, dtype=bool), np.full(n, -1, dtype=np.int64)
+    window = int(config.fold_window_bp)
+    m = max(1, (span + 2 * window) // (4 * window))
+    # Keep 4 * m * edge within signed int64 (edge <= span // 2).
+    if m > 1:
+        max_m = max(1, ((1 << 62) - 1) // (2 * span))
+        if m > max_m:
+            m = max_m
+    x = pos - p_lo
+    y = p_hi - pos
+    edge = np.minimum(x, y)
+    for cycles in (m, 1) if m > 1 else (1,):
+        if cycles == 1:
+            j = (edge >= (span + 3) // 4).astype(np.int64)
+        else:
+            j = np.minimum((4 * cycles * edge) // span, 2 * cycles - 1)
+        training = (j % 4 == 1) | (j % 4 == 2)
+        if training.any() and (~training).any():
+            block_from_edge = (j + 1) // 4
+            stretch_id = np.where(x <= y, block_from_edge, cycles - block_from_edge)
+            stretch = np.where(training, -1, stretch_id).astype(np.int64, copy=False)
+            return training, stretch
     if n >= 3:
         order = np.argsort(pos, kind="mergesort")
         rank = np.empty(n, dtype=np.int64)
@@ -84,57 +94,115 @@ def _fold_assignment(positions, config: ReadModelParameters) -> tuple[np.ndarray
         if fallback_train.any() and (held_left | held_right).any():
             stretch = np.where(held_left, 0, np.where(held_right, 1, -1)).astype(np.int64, copy=False)
             return fallback_train, stretch
-    return training, np.where(training, -1, 0).astype(np.int64, copy=False)
+    return np.ones(n, dtype=bool), np.full(n, -1, dtype=np.int64)
 
 
-def histograms(counts, positions, config: ReadModelParameters):
-    """Per-sample histograms over the observed (depth, ALT) cells of every kept site, built one sample at a time.
+@kernel(overloads="i32[3]:?, b[1], i64, i64, f64[3], i64[1], i64[1]", cache=True, parallel=True, nogil=True)
+def _histograms_kernel(counts, training_sites, max_depth, alt_index, result, used_out, high_out):
+    """Single-pass per-sample training/held-out (depth, ALT) histogram accumulation without full-contig temps."""
+    n_samples, n_sites = counts.shape[:2]
+    width = max_depth + 1
+    for s in prange(n_samples):
+        used = np.int64(0)
+        high = np.int64(0)
+        for l in range(n_sites):
+            r = counts[s, l, 0]
+            a_raw = counts[s, l, 1]
+            d = np.int64(r) + np.int64(a_raw)
+            if d > 0:
+                if d <= max_depth:
+                    used += 1
+                    a = np.int64(r) if alt_index == 0 else np.int64(a_raw)
+                    fold = 0 if training_sites[l] else 1
+                    result[fold, s, d * width + a] += 1.0
+                else:
+                    high += 1
+        used_out[s] = used
+        high_out[s] = high
+
+
+@kernel(overloads="i32[3]:?, i64[1]*3, f64[3], i64, i64, f64[3], i64[2]", cache=True, parallel=True, nogil=True)
+def _block_scores_kernel(counts, held, block, lookup, tables, max_depth, alt_index, out_sample, exp_sample):
+    """Single-pass per-sample held-out stretch log-likelihood scoring with deterministic per-sample accumulation."""
+    n_samples = counts.shape[0]
+    n_held = held.shape[0]
+    n_models = tables.shape[0]
+    width = max_depth + 1
+    for s in prange(n_samples):
+        for h_idx in range(n_held):
+            site = held[h_idx]
+            r = counts[s, site, 0]
+            a_raw = counts[s, site, 1]
+            d = np.int64(r) + np.int64(a_raw)
+            if 0 < d <= max_depth:
+                a = np.int64(r) if alt_index == 0 else np.int64(a_raw)
+                b = block[h_idx]
+                exp_sample[s, b] += 1
+                c = lookup[d * width + a]
+                for m in range(n_models):
+                    out_sample[s, b, m] += tables[m, s, c]
+
+
+def histograms(counts, positions, config: ReadModelParameters, *, alt_index: int = 1):
+    """Per-sample histograms over the observed (depth, ALT) cells of every kept site, built in parallel over samples.
 
     Returns (training float64[N, C], held-out float64[N, C], depth int64[C], alt int64[C],
     observations_used, high_depth_excluded); C = cells with depth 1..maximum_fit_depth seen anywhere.
     """
-    width = config.maximum_fit_depth + 1
+    counts_c = np.ascontiguousarray(counts, dtype=np.int32)
+    width = int(config.maximum_fit_depth) + 1
     training_sites, _ = _fold_assignment(positions, config)
-    result = np.zeros((2, len(counts), width * width), np.float64)
-    used = high = 0
-    for sample in range(len(counts)):
-        depth = counts[sample].sum(axis=1, dtype=np.int64)
-        admitted = (depth > 0) & (depth <= config.maximum_fit_depth)
-        used += int(admitted.sum())
-        high += int((depth > config.maximum_fit_depth).sum())
-        key = depth * width + counts[sample, :, 1]
-        result[0, sample] = np.bincount(key[admitted & training_sites], minlength=width * width)
-        result[1, sample] = np.bincount(key[admitted & ~training_sites], minlength=width * width)
+    training_sites = np.ascontiguousarray(training_sites, dtype=np.bool_)
+    n_samples = len(counts_c)
+    result = np.zeros((2, n_samples, width * width), np.float64)
+    used_out = np.zeros(n_samples, np.int64)
+    high_out = np.zeros(n_samples, np.int64)
+    if n_samples and counts_c.shape[1]:
+        with bounded_team(n_samples):
+            _histograms_kernel(
+                counts_c, training_sites, np.int64(config.maximum_fit_depth), np.int64(alt_index),
+                result, used_out, high_out,
+            )
+    used = int(used_out.sum())
+    high = int(high_out.sum())
     d, a = np.divmod(np.arange(width * width), width)
     valid = (d > 0) & (a <= d) & (result.sum(axis=(0, 1)) > 0)
     return result[0][:, valid], result[1][:, valid], d[valid], a[valid], used, high
 
 
-def block_scores(counts, positions, config: ReadModelParameters, depth, alt, models):
+def block_scores(counts, positions, config: ReadModelParameters, depth, alt, models, *, alt_index: int = 1):
     """(float64[B, len(models)], int64[B]): held-out log likelihood of each held-out stretch (folds 2/3 of one
     four-window cycle, or the two outer held-out quarters on short contigs) under each model, and the stretch's
-    admitted held-out cells (its exposure; 0 for a stretch whose sites have no admitted cell); rows in position order.
-    Built one sample at a time from per-cell tables."""
+    admitted held-out cells (its exposure; 0 for a stretch whose sites have no admitted cell); rows in position order."""
+    counts_c = np.ascontiguousarray(counts, dtype=np.int32)
     training_sites, stretch = _fold_assignment(positions, config)
-    held = np.flatnonzero(~training_sites)
+    held = np.ascontiguousarray(np.flatnonzero(~training_sites), dtype=np.int64)
     if not len(held):
         return np.zeros((0, len(models))), np.zeros(0, np.int64)
     _, block = np.unique(stretch[held], return_inverse=True)
+    block = np.ascontiguousarray(block, dtype=np.int64)
     blocks = int(block.max(axis=0)) + 1
-    width = config.maximum_fit_depth + 1
+    width = int(config.maximum_fit_depth) + 1
     lookup = np.full(width * width, -1, np.int64)
-    lookup[np.asarray(depth) * width + np.asarray(alt)] = np.arange(len(depth))
-    tables = [fits.log_predictive(model, depth, alt) for model in models]
-    out = np.zeros((blocks, len(models)))
-    exposure = np.zeros(blocks, np.int64)
-    for sample in range(len(counts)):
-        sample_depth = counts[sample, held].sum(axis=1, dtype=np.int64)
-        admitted = (sample_depth > 0) & (sample_depth <= config.maximum_fit_depth)
-        cell = lookup[sample_depth[admitted] * width + counts[sample, held, 1][admitted]]
-        exposure += np.bincount(block[admitted], minlength=blocks)
-        for column, table in enumerate(tables):
-            out[:, column] += np.bincount(block[admitted], weights=table[sample, cell], minlength=blocks)
-    return out, exposure
+    lookup[np.asarray(depth, dtype=np.int64) * width + np.asarray(alt, dtype=np.int64)] = np.arange(len(depth), dtype=np.int64)
+    n_samples = len(counts_c)
+    n_models = len(models)
+    if n_models:
+        tables = np.ascontiguousarray(
+            np.stack([fits.log_predictive(model, depth, alt) for model in models], axis=0),
+            dtype=np.float64,
+        )
+    else:
+        tables = np.zeros((0, n_samples, len(depth)), dtype=np.float64)
+    out_sample = np.zeros((n_samples, blocks, n_models), dtype=np.float64)
+    exp_sample = np.zeros((n_samples, blocks), dtype=np.int64)
+    if n_samples:
+        with bounded_team(n_samples):
+            _block_scores_kernel(
+                counts_c, held, block, lookup, tables, np.int64(config.maximum_fit_depth), np.int64(alt_index),
+                out_sample, exp_sample,
+            )
+    return out_sample.sum(axis=0), exp_sample.sum(axis=0)
 
 
 def calibrate(
@@ -161,9 +229,8 @@ def calibrate(
             observations_used=0,
             high_depth_excluded=0,
         )
-    if search_alleles_reversed:
-        counts = counts[..., ::-1]
-    training, heldout, depth, alt, used, high = histograms(counts, positions, config)
+    alt_index = 0 if search_alleles_reversed else 1
+    training, heldout, depth, alt, used, high = histograms(counts, positions, config, alt_index=alt_index)
     report: dict[str, object] = dict(
         fold_observations=(int(training.sum()), int(heldout.sum())), observations_used=used, high_depth_excluded=high
     )
@@ -207,7 +274,9 @@ def calibrate(
         candidates[fits.SAMPLE_JOINT] = joint
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
         complex_failure = str(error)
-    blocks, exposure = block_scores(counts, positions, config, depth, alt, list(candidates.values()))
+    blocks, exposure = block_scores(
+        counts, positions, config, depth, alt, list(candidates.values()), alt_index=alt_index
+    )
     scores = {name: (float(blocks[:, column].sum()), None) for column, name in enumerate(candidates)}
     selected, comparisons = select(blocks, list(candidates), config, exposure)
     near = sum(abs(step["z"]) < _SELECTION_TIE_Z for step in comparisons if np.isfinite(step["z"]))
@@ -259,7 +328,7 @@ def select(blocks, names, config: ReadModelParameters, exposure=None):
     used = exposure > 0
     blocks, exposure = blocks[used], exposure[used]
     totals = blocks.sum(axis=0)
-    if not len(names) or not np.isfinite(totals[0]):
+    if not len(names) or not len(blocks) or not np.isfinite(totals[0]):
         return None, []
     current, steps = 0, []
     for nxt in range(1, len(names)):

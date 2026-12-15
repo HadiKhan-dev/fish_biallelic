@@ -128,20 +128,4 @@ def splice_scores(layout, rows, penalty):
     )
 
 
-def workspace_bytes(samples: int, blocks: int, founders: int, widest: int, threads: int) -> int:
-    """Retained sample scores plus per-thread boundary prefixes and state scratch."""
-    states = founders * (founders + 1) // 2
-    pairs = founders * (founders - 1) // 2
-    active = min(samples, max(1, threads))
-    return int(
-        8
-        * (
-            samples * max(0, blocks - 1) * pairs
-            + active * (max(0, blocks - 1) + widest + 6) * states
-            + founders * founders
-            + 2 * states
-        )
-    )
-
-
-__all__ = ["pair_column", "score_splices", "splice_scores", "workspace_bytes"]
+__all__ = ["pair_column", "score_splices", "splice_scores"]

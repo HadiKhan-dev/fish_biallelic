@@ -19,15 +19,12 @@ recursion (O(Q + K) per site).
 from __future__ import annotations
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
 from .messages import segments
 from .objective import (
-    _WIN_TUP3,
-    _WIN_TUP4,
-    _WIN_TUP5,
     centred,
     forward_sites,
     forward_sites_lex,
@@ -40,22 +37,6 @@ from .objective import (
 )
 from .overloads import overloads_for
 from .window import capacity, cover, locate, samples_of, site_cost, site_logs
-
-_I16_2 = types.Array(types.int16, 2, "C", readonly=False)
-_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
-_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
-_F64_3 = types.Array(types.float64, 3, "C", readonly=False)
-_LST1 = types.ListType(_I16_2)
-_CAND_INDEXED_OVERLOADS = (
-    (_I16_2, _LST1, _WIN_TUP3, _I64_1, _F64_3, _I64_1, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64_2),
-    (_I16_2, _LST1, _WIN_TUP4, _I64_1, _F64_3, _I64_1, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64_2),
-    (_I16_2, _LST1, _WIN_TUP5, _I64_1, _F64_3, _I64_1, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64_2),
-)
-_CAND_LEX_INDEXED_OVERLOADS = (
-    (_I16_2, _LST1, _WIN_TUP3, _I64_1, _F64_3, _F64_3, _I64_1, _F64_3, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64_2),
-    (_I16_2, _LST1, _WIN_TUP4, _I64_1, _F64_3, _F64_3, _I64_1, _F64_3, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64_2),
-    (_I16_2, _LST1, _WIN_TUP5, _I64_1, _F64_3, _F64_3, _I64_1, _F64_3, _F64_3, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _I64_1, _F64_2),
-)
 
 
 @kernel(overloads=overloads_for(__name__, "pair_index"), cache=True, nogil=True)
@@ -123,33 +104,66 @@ def parallel_exchanges(samples: int, founders: int, team: int) -> bool:
 
 @kernel(overloads=overloads_for(__name__, "_exchange_sample"), cache=True, nogil=True)
 def _exchange_sample(f, g, s, first, second, index, founders, per):
-    """Sample s's row of exchange_gains (per[s, p] for every founder pair p in exchange_pairs' order). Compiled on its
-    own, without parallel transforms: inlined into exchange_gains, its array expressions would each open a parallel
-    region in the serial branch."""
+    """Sample s's row of exchange_gains (per[s, p] for every founder pair p in exchange_pairs' order).
+
+    Unpacks f[s] and g[s] into symmetric L1-resident (K, K) matrices for contiguous vectorised inner
+    scans, and uses the overall argmax state (top_i, top_j) fast path so ~90% of pairs skip scanning
+    the descending order array completely (bit-identical to the reference scan)."""
     states = f.shape[1]
+    F = np.empty((founders, founders))
+    G = np.empty((founders, founders))
     terms = np.empty(states)
     base = -np.inf
+    top_q = 0
     for q in range(states):
-        terms[q] = f[s, q] + g[s, q]
-        base = max(base, terms[q])
-    order = np.argsort(-terms)
+        i = first[q]
+        j = second[q]
+        fv = f[s, q]
+        gv = g[s, q]
+        F[i, j] = fv
+        F[j, i] = fv
+        G[i, j] = gv
+        G[j, i] = gv
+        tv = fv + gv
+        terms[q] = tv
+        if tv > base:
+            base = tv
+            top_q = q
+    top_i = first[top_q]
+    top_j = second[top_q]
+    have_order = False
+    order = np.empty(0, np.int64)
     p = 0
     for a in range(founders):
         for b in range(a + 1, founders):
-            best = -np.inf
-            for position in range(states):
-                q = order[position]
-                i = first[q]
-                j = second[q]
-                if (i != a and i != b and j != a and j != b) or (i == a and j == b):
-                    best = terms[q]
-                    break
-            best = max(best, f[s, index[a, a]] + g[s, index[b, b]])
-            best = max(best, f[s, index[b, b]] + g[s, index[a, a]])
+            if (top_i != a and top_i != b and top_j != a and top_j != b) or (top_i == a and top_j == b):
+                best = base
+            else:
+                if not have_order:
+                    order = np.argsort(-terms)
+                    have_order = True
+                best = -np.inf
+                for position in range(states):
+                    q = order[position]
+                    i = first[q]
+                    j = second[q]
+                    if (i != a and i != b and j != a and j != b) or (i == a and j == b):
+                        best = terms[q]
+                        break
+            v_aa = F[a, a] + G[b, b]
+            if v_aa > best:
+                best = v_aa
+            v_bb = F[b, b] + G[a, a]
+            if v_bb > best:
+                best = v_bb
             for c in range(founders):
                 if c != a and c != b:
-                    best = max(best, f[s, index[a, c]] + g[s, index[b, c]])
-                    best = max(best, f[s, index[b, c]] + g[s, index[a, c]])
+                    v1 = F[a, c] + G[b, c]
+                    if v1 > best:
+                        best = v1
+                    v2 = F[b, c] + G[a, c]
+                    if v2 > best:
+                        best = v2
             per[s, p] = best - base
             p += 1
 
@@ -380,6 +394,51 @@ def _dense_blocks_focal(base_dos, base_lo, cand_patch, patch_base, focal, win, o
     return scale
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _lex_step_cell(row, cst, pos, ra, rac, rb, rbc, c, both, both_c, emit, m, mc, Rn, Rcn, b_idx):
+    """Single-state lexicographic fused transition + emission + founder-maxima update (inlined)."""
+    useb = rb > ra or (rb == ra and rbc < rac)
+    w = (rb if useb else ra) - c
+    wc = (rbc if useb else rac) + c
+    v = row[pos]
+    k = cst[pos]
+    take = w > v or (w == v and wc < k)
+    v = w if take else v
+    k = wc if take else k
+    take = both > v or (both == v and both_c < k)
+    v = both if take else v
+    k = both_c if take else k
+    v += emit
+    row[pos] = v
+    cst[pos] = k
+    take = v > m or (v == m and k < mc)
+    m = v if take else m
+    mc = k if take else mc
+    r = Rn[b_idx]
+    rc = Rcn[b_idx]
+    take = v > r or (v == r and k < rc)
+    Rn[b_idx] = v if take else r
+    Rcn[b_idx] = k if take else rc
+    return m, mc
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _lex_emit_cell(row, cst, pos, emit, m, mc, Rn, Rcn, b_idx):
+    """Single-state lexicographic emission + founder-maxima update (inlined)."""
+    v = row[pos] + emit
+    k = cst[pos]
+    row[pos] = v
+    take = v > m or (v == m and k < mc)
+    m = v if take else m
+    mc = k if take else mc
+    r = Rn[b_idx]
+    rc = Rcn[b_idx]
+    take = v > r or (v == r and k < rc)
+    Rn[b_idx] = v if take else r
+    Rcn[b_idx] = k if take else rc
+    return m, mc
+
+
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def _lex_fused_step_focal(row, cst, c, R, Rc, Rn, Rcn, ec, base_dos, base_i, cand_patch, patch_i, focal):
     """objective.lex_fused_step() reading untouched pairs from base_dos and K focal pairs from cand_patch."""
@@ -405,131 +464,45 @@ def _lex_fused_step_focal(row, cst, c, R, Rc, Rn, Rcn, ec, base_dos, base_i, can
         if a < focal:
             mid = focal - a
             for t in range(mid):
-                rb = R[a + t]
-                rbc = Rc[a + t]
-                useb = rb > ra or (rb == ra and rbc < rac)
-                w = (rb if useb else ra) - c
-                wc = (rbc if useb else rac) + c
-                v = row[q + t]
-                k = cst[q + t]
-                take = w > v or (w == v and wc < k)
-                v = w if take else v
-                k = wc if take else k
-                take = both > v or (both == v and both_c < k)
-                v = both if take else v
-                k = both_c if take else k
-                v += ec[base_dos[base_i, q + t]]
-                row[q + t] = v
-                cst[q + t] = k
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
-            rb = R[focal]
-            rbc = Rc[focal]
-            useb = rb > ra or (rb == ra and rbc < rac)
-            w = (rb if useb else ra) - c
-            wc = (rbc if useb else rac) + c
-            v = row[q + mid]
-            k = cst[q + mid]
-            take = w > v or (w == v and wc < k)
-            v = w if take else v
-            k = wc if take else k
-            take = both > v or (both == v and both_c < k)
-            v = both if take else v
-            k = both_c if take else k
-            v += ec[cand_patch[patch_i, a]]
-            row[q + mid] = v
-            cst[q + mid] = k
-            take = v > m or (v == m and k < mc)
-            m = v if take else m
-            mc = k if take else mc
-            r = Rn[focal]
-            rc = Rcn[focal]
-            take = v > r or (v == r and k < rc)
-            Rn[focal] = v if take else r
-            Rcn[focal] = k if take else rc
+                b = a + t
+                m, mc = _lex_step_cell(
+                    row, cst, q + t, ra, rac, R[b], Rc[b], c, both, both_c, ec[base_dos[base_i, q + t]], m, mc, Rn, Rcn, b
+                )
+            m, mc = _lex_step_cell(
+                row,
+                cst,
+                q + mid,
+                ra,
+                rac,
+                R[focal],
+                Rc[focal],
+                c,
+                both,
+                both_c,
+                ec[cand_patch[patch_i, a]],
+                m,
+                mc,
+                Rn,
+                Rcn,
+                focal,
+            )
             for t in range(mid + 1, span):
-                rb = R[a + t]
-                rbc = Rc[a + t]
-                useb = rb > ra or (rb == ra and rbc < rac)
-                w = (rb if useb else ra) - c
-                wc = (rbc if useb else rac) + c
-                v = row[q + t]
-                k = cst[q + t]
-                take = w > v or (w == v and wc < k)
-                v = w if take else v
-                k = wc if take else k
-                take = both > v or (both == v and both_c < k)
-                v = both if take else v
-                k = both_c if take else k
-                v += ec[base_dos[base_i, q + t]]
-                row[q + t] = v
-                cst[q + t] = k
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
+                b = a + t
+                m, mc = _lex_step_cell(
+                    row, cst, q + t, ra, rac, R[b], Rc[b], c, both, both_c, ec[base_dos[base_i, q + t]], m, mc, Rn, Rcn, b
+                )
         elif a == focal:
             for t in range(span):
-                rb = R[a + t]
-                rbc = Rc[a + t]
-                useb = rb > ra or (rb == ra and rbc < rac)
-                w = (rb if useb else ra) - c
-                wc = (rbc if useb else rac) + c
-                v = row[q + t]
-                k = cst[q + t]
-                take = w > v or (w == v and wc < k)
-                v = w if take else v
-                k = wc if take else k
-                take = both > v or (both == v and both_c < k)
-                v = both if take else v
-                k = both_c if take else k
-                v += ec[cand_patch[patch_i, a + t]]
-                row[q + t] = v
-                cst[q + t] = k
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
+                b = a + t
+                m, mc = _lex_step_cell(
+                    row, cst, q + t, ra, rac, R[b], Rc[b], c, both, both_c, ec[cand_patch[patch_i, b]], m, mc, Rn, Rcn, b
+                )
         else:
             for t in range(span):
-                rb = R[a + t]
-                rbc = Rc[a + t]
-                useb = rb > ra or (rb == ra and rbc < rac)
-                w = (rb if useb else ra) - c
-                wc = (rbc if useb else rac) + c
-                v = row[q + t]
-                k = cst[q + t]
-                take = w > v or (w == v and wc < k)
-                v = w if take else v
-                k = wc if take else k
-                take = both > v or (both == v and both_c < k)
-                v = both if take else v
-                k = both_c if take else k
-                v += ec[base_dos[base_i, q + t]]
-                row[q + t] = v
-                cst[q + t] = k
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
+                b = a + t
+                m, mc = _lex_step_cell(
+                    row, cst, q + t, ra, rac, R[b], Rc[b], c, both, both_c, ec[base_dos[base_i, q + t]], m, mc, Rn, Rcn, b
+                )
         Rn[a] = m
         Rcn[a] = mc
         q += span
@@ -550,66 +523,16 @@ def _lex_emit_scan_focal(row, cst, Rn, Rcn, ec, base_dos, base_i, cand_patch, pa
         if a < focal:
             mid = focal - a
             for t in range(mid):
-                v = row[q + t] + ec[base_dos[base_i, q + t]]
-                k = cst[q + t]
-                row[q + t] = v
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
-            v = row[q + mid] + ec[cand_patch[patch_i, a]]
-            k = cst[q + mid]
-            row[q + mid] = v
-            take = v > m or (v == m and k < mc)
-            m = v if take else m
-            mc = k if take else mc
-            r = Rn[focal]
-            rc = Rcn[focal]
-            take = v > r or (v == r and k < rc)
-            Rn[focal] = v if take else r
-            Rcn[focal] = k if take else rc
+                m, mc = _lex_emit_cell(row, cst, q + t, ec[base_dos[base_i, q + t]], m, mc, Rn, Rcn, a + t)
+            m, mc = _lex_emit_cell(row, cst, q + mid, ec[cand_patch[patch_i, a]], m, mc, Rn, Rcn, focal)
             for t in range(mid + 1, span):
-                v = row[q + t] + ec[base_dos[base_i, q + t]]
-                k = cst[q + t]
-                row[q + t] = v
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
+                m, mc = _lex_emit_cell(row, cst, q + t, ec[base_dos[base_i, q + t]], m, mc, Rn, Rcn, a + t)
         elif a == focal:
             for t in range(span):
-                v = row[q + t] + ec[cand_patch[patch_i, a + t]]
-                k = cst[q + t]
-                row[q + t] = v
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
+                m, mc = _lex_emit_cell(row, cst, q + t, ec[cand_patch[patch_i, a + t]], m, mc, Rn, Rcn, a + t)
         else:
             for t in range(span):
-                v = row[q + t] + ec[base_dos[base_i, q + t]]
-                k = cst[q + t]
-                row[q + t] = v
-                take = v > m or (v == m and k < mc)
-                m = v if take else m
-                mc = k if take else mc
-                r = Rn[a + t]
-                rc = Rcn[a + t]
-                take = v > r or (v == r and k < rc)
-                Rn[a + t] = v if take else r
-                Rcn[a + t] = k if take else rc
+                m, mc = _lex_emit_cell(row, cst, q + t, ec[base_dos[base_i, q + t]], m, mc, Rn, Rcn, a + t)
         Rn[a] = m
         Rcn[a] = mc
         q += span
@@ -1079,7 +1002,16 @@ def candidate_gains_lex(
     )
 
 
-@kernel(overloads=_CAND_INDEXED_OVERLOADS, cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        "i16[2], list(i16[2]), "
+        "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+        "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+        "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
+        "i64[1], f64[3], i64[1], f64[3], i64[1]*7, f64[2]"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def candidate_gains_indexed(
     haps,
     leaves,
@@ -1118,7 +1050,16 @@ def candidate_gains_indexed(
     )
 
 
-@kernel(overloads=_CAND_LEX_INDEXED_OVERLOADS, cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=(
+        "i16[2], list(i16[2]), "
+        "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+        "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
+        "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
+        "i64[1], f64[3]*2, i64[1], f64[3]*2, i64[1]*7, f64[2]"
+    ),
+    cache=True, parallel=True, nogil=True,
+)
 def candidate_gains_lex_indexed(
     haps,
     leaves,
@@ -1162,6 +1103,200 @@ def candidate_gains_lex_indexed(
     )
 
 
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def candidate_gains_indexed_dirty(
+    haps,
+    leaves,
+    win,
+    offsets,
+    f_pool,
+    f_idx,
+    g_pool,
+    gs_idx,
+    ge_idx,
+    focal,
+    first_block,
+    end_block,
+    rows,
+    row_offsets,
+    scale_sum,
+    dirty_mask,
+    gains,
+):
+    """Evaluate ONLY (candidate, sample) pairs where dirty_mask[i, s] is True into pre-populated gains.
+
+    Allows partial stale-hit reuse in acceptance.py: samples whose flank/scale digest matched keep
+    their cached exact gain while only dirty samples run the focal recursion (bit-identical)."""
+    founders = len(haps)
+    first, second = unordered_pairs(founders)
+    states = len(first)
+    samples = samples_of(win)
+    count = len(focal)
+    if count == 0:
+        return
+    blocks = len(offsets) - 1
+    # Only candidates with at least one dirty sample contribute to active block runs.
+    any_dirty = np.zeros(count, np.bool_)
+    n_any = 0
+    for i in range(count):
+        for s in range(samples):
+            if dirty_mask[i, s]:
+                any_dirty[i] = True
+                n_any += 1
+                break
+    if n_any == 0:
+        return
+    used = np.zeros(blocks, np.bool_)
+    for i in range(count):
+        if any_dirty[i]:
+            for b in range(first_block[i], end_block[i]):
+                used[b] = True
+    run_lo = np.empty(blocks, np.int64)
+    run_hi = np.empty(blocks, np.int64)
+    n_runs = 0
+    b = 0
+    while b < blocks:
+        if not used[b]:
+            b += 1
+            continue
+        run_lo[n_runs] = b
+        while b < blocks and used[b]:
+            b += 1
+        run_hi[n_runs] = b
+        n_runs += 1
+    win_cap = capacity(win)
+    seg_lo_list = np.empty(blocks + 1, np.int64)
+    seg_hi_list = np.empty(blocks + 1, np.int64)
+    n_segs = 0
+    for r_idx in range(n_runs):
+        r0, r1 = run_lo[r_idx], run_hi[r_idx]
+        bounds = segments(offsets[r0 : r1 + 1], states, win_cap)
+        for u in range(len(bounds) - 1):
+            seg_lo_list[n_segs] = r0 + bounds[u]
+            seg_hi_list[n_segs] = r0 + bounds[u + 1]
+            n_segs += 1
+    all_single = True
+    for i in range(count):
+        if not any_dirty[i]:
+            continue
+        s_start = first_block[i]
+        s_end = end_block[i]
+        found_single = False
+        for seg_i in range(n_segs):
+            if seg_lo_list[seg_i] <= s_start and s_end <= seg_hi_list[seg_i]:
+                found_single = True
+                break
+        if not found_single:
+            all_single = False
+            break
+    row_all = np.empty((0, 0, 0)) if all_single else np.empty((count, samples, states))
+    scale_all = np.empty((0, 0)) if all_single else np.empty((count, samples))
+    act_idx = np.empty(count, np.int64)
+    act_b0 = np.empty(count, np.int64)
+    act_b1 = np.empty(count, np.int64)
+    patch_off = np.empty(count + 1, np.int64)
+    for seg_i in range(n_segs):
+        seg_b0 = seg_lo_list[seg_i]
+        seg_b1 = seg_hi_list[seg_i]
+        n_act = 0
+        total_patch_sites = 0
+        for i in range(count):
+            if not any_dirty[i]:
+                continue
+            cb0 = first_block[i] if first_block[i] > seg_b0 else seg_b0
+            cb1 = end_block[i] if end_block[i] < seg_b1 else seg_b1
+            if cb0 < cb1:
+                act_idx[n_act] = i
+                act_b0[n_act] = cb0
+                act_b1[n_act] = cb1
+                patch_off[n_act] = total_patch_sites
+                total_patch_sites += offsets[cb1] - offsets[cb0]
+                n_act += 1
+        if n_act == 0:
+            continue
+        patch_off[n_act] = total_patch_sites
+        n_tasks = 0
+        for a_idx in range(n_act):
+            i = act_idx[a_idx]
+            for s in range(samples):
+                if dirty_mask[i, s]:
+                    n_tasks += 1
+        if n_tasks == 0:
+            continue
+        task_a = np.empty(n_tasks, np.int64)
+        task_s = np.empty(n_tasks, np.int64)
+        t_pos = 0
+        for a_idx in range(n_act):
+            i = act_idx[a_idx]
+            for s in range(samples):
+                if dirty_mask[i, s]:
+                    task_a[t_pos] = a_idx
+                    task_s[t_pos] = s
+                    t_pos += 1
+        seg_lo = offsets[seg_b0]
+        seg_hi = offsets[seg_b1]
+        cover(win, seg_lo, seg_hi, 0, samples, False)
+        base_dos = pair_dosages(haps, first, second, seg_lo, seg_hi)
+        allele = np.empty(total_patch_sites, np.int16)
+        site_idx = np.empty(total_patch_sites, np.int64)
+        site_focal = np.empty(total_patch_sites, np.int64)
+        pos = 0
+        for a_idx in range(n_act):
+            i = act_idx[a_idx]
+            cb0 = act_b0[a_idx]
+            cb1 = act_b1[a_idx]
+            k = focal[i]
+            r_base = row_offsets[i] + (cb0 - first_block[i])
+            for b in range(cb0, cb1):
+                leaf = leaves[b]
+                r = rows[r_base + (b - cb0)]
+                b_lo = offsets[b]
+                b_len = offsets[b + 1] - b_lo
+                for t in range(b_len):
+                    allele[pos + t] = leaf[r, t]
+                    site_idx[pos + t] = b_lo + t
+                    site_focal[pos + t] = k
+                pos += b_len
+        cand_patch = np.empty((total_patch_sites, founders), np.int8)
+        for p_idx in prange(total_patch_sites):
+            j = site_idx[p_idx]
+            al = allele[p_idx]
+            k = site_focal[p_idx]
+            for f in range(founders):
+                cand_patch[p_idx, f] = pair_code7(al, al if f == k else haps[f, j])
+        for t_i in prange(n_tasks):
+            a_idx = task_a[t_i]
+            s = task_s[t_i]
+            i = act_idx[a_idx]
+            cb0 = act_b0[a_idx]
+            cb1 = act_b1[a_idx]
+            k = focal[i]
+            fi = f_idx[i]
+            R = np.empty(founders)
+            e = np.empty(7)
+            if all_single:
+                row = f_pool[fi, s].copy()
+                scale = _dense_blocks_focal(
+                    base_dos, seg_lo, cand_patch, patch_off[a_idx], k, win, offsets, row, R, e, cb0, cb1, s, 0.0
+                )
+                old = max_close(f_pool[fi, s], g_pool[gs_idx[i], s])
+                gains[i, s] = max_close(row, g_pool[ge_idx[i], s]) + scale - old - scale_sum[i, s]
+            else:
+                row = row_all[i, s]
+                if cb0 == first_block[i]:
+                    row[:] = f_pool[fi, s]
+                    scale = 0.0
+                else:
+                    scale = scale_all[i, s]
+                scale = _dense_blocks_focal(
+                    base_dos, seg_lo, cand_patch, patch_off[a_idx], k, win, offsets, row, R, e, cb0, cb1, s, scale
+                )
+                scale_all[i, s] = scale
+                if cb1 == end_block[i]:
+                    old = max_close(f_pool[fi, s], g_pool[gs_idx[i], s])
+                    gains[i, s] = max_close(row, g_pool[ge_idx[i], s]) + scale - old - scale_sum[i, s]
+
+
 __all__ = [
     "pair_index",
     "exchange_pairs",
@@ -1175,5 +1310,6 @@ __all__ = [
     "candidate_gains",
     "candidate_gains_lex",
     "candidate_gains_indexed",
+    "candidate_gains_indexed_dirty",
     "candidate_gains_lex_indexed",
 ]

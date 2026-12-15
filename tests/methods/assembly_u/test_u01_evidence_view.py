@@ -1,12 +1,10 @@
-"""u01: the assembly evidence view (centred float32 neutral view, float32 scoring copy, masks, depth keys, release).
+"""u01: the assembly evidence view (centred float32 neutral view, float32 scoring copy, masks, release).
 
 Spec (docs/methods/assembly.md#u01 and the evidence module): an observed cell at a kept site has the centred value
 L~(g) = (1 - eps) F(L)(g) / B + eps with B = q0 l0 + (1 - q0 - q2) l1 + q2 l2 (q the cell's cohort law, F the allele
 misread projection); every other cell is exactly 1. The scoring view is the float32 copy, observed = observed & kept,
-coded and dense inputs agree, depth keys are SHA256 of the little-endian int64 founder-visible total depth.
+and coded and dense inputs agree.
 """
-
-import hashlib
 
 import numpy as np
 import pytest
@@ -14,7 +12,6 @@ import pytest
 from haplotype_reconstruction.science.assembly.evidence import (
     AssemblyEvidence,
     AssemblyEvidenceSource,
-    depth_row_keys,
 )
 from haplotype_reconstruction.science.evidence.compact import encode_likelihoods
 
@@ -57,7 +54,7 @@ def test_centred_views_match_the_documented_formula(rng, misread, kept_all):
     positions, likelihoods, observed, kept, loo = _inputs(rng, kept_all=kept_all)
     eps = 0.02
     view = AssemblyEvidence.from_likelihoods(
-        positions, likelihoods, observed, kept, "id", cohort=None, loo=loo, outlier_rate=eps, allele_misread=misread
+        positions, likelihoods, observed, kept, "id", loo=loo, outlier_rate=eps, allele_misread=misread
     )
     expected, used = _reference(likelihoods, observed, kept, loo, eps, misread)
     # float32 storage (B-041): rtol=1e-6, atol=1e-7 is above float32 rounding and far below any evidence scale.
@@ -73,8 +70,7 @@ def test_centred_views_match_the_documented_formula(rng, misread, kept_all):
 
 def test_borrowed_observation_view_is_read_only_when_every_site_is_kept(rng):
     positions, likelihoods, observed, kept, loo = _inputs(rng, kept_all=True)
-    view = AssemblyEvidence.from_likelihoods(positions, likelihoods, observed, kept, "id", cohort=None, loo=loo,
-                                             outlier_rate=0.01)
+    view = AssemblyEvidence.from_likelihoods(positions, likelihoods, observed, kept, "id", loo=loo, outlier_rate=0.01)
     assert np.array_equal(view.observed, observed)
     assert not view.observed.flags.writeable
     with pytest.raises(ValueError):
@@ -98,50 +94,22 @@ def test_coded_and_dense_inputs_give_the_same_views(rng):
     kept = rng.random(300) < 0.9
     loo = rng.dirichlet([2.0, 2.0, 2.0], size=(N, 300))[:, :, [0, 2]].astype(np.float32)
     positions = np.arange(300, dtype=np.int64)
-    a = AssemblyEvidence.from_likelihoods(positions, coded, observed, kept, "id", counts=counts, cohort=None, loo=loo,
-                                          outlier_rate=0.01, allele_misread=0.001)
-    b = AssemblyEvidence.from_likelihoods(positions, dense, observed, kept, "id", counts=counts, cohort=None, loo=loo,
-                                          outlier_rate=0.01, allele_misread=0.001)
+    a = AssemblyEvidence.from_likelihoods(
+        positions, coded, observed, kept, "id", loo=loo, outlier_rate=0.01, allele_misread=0.001
+    )
+    b = AssemblyEvidence.from_likelihoods(
+        positions, dense, observed, kept, "id", loo=loo, outlier_rate=0.01, allele_misread=0.001
+    )
     # float32 neutral and scoring views (B-041): rtol=1e-6, atol=1e-7 covers float32 rounding well below any evidence scale.
     np.testing.assert_allclose(a.neutral, b.neutral, rtol=1e-6, atol=1e-7)
     np.testing.assert_allclose(a.scoring, b.scoring, rtol=1e-6, atol=1e-7)
     assert np.array_equal(a.observed, b.observed)
-    assert a.depth_keys == b.depth_keys
-
-
-def test_depth_keys_hash_the_founder_visible_little_endian_total_depth(rng):
-    counts = rng.integers(0, 5, size=(N, L, 2))
-    observed = rng.random((N, L)) < 0.6
-    kept = rng.random(L) < 0.7
-    keys = depth_row_keys(counts, observed, kept)
-    for sample in range(N):
-        depth = counts[sample].sum(axis=1).astype("<i8")
-        depth[~observed[sample] | ~kept] = 0
-        assert keys[sample] == hashlib.sha256(depth.tobytes()).digest()
-
-
-def test_depth_keys_ignore_hidden_cells_and_depend_only_on_content(rng):
-    counts = rng.integers(0, 5, size=(N, L, 2))
-    observed = rng.random((N, L)) < 0.6
-    kept = rng.random(L) < 0.7
-    keys = depth_row_keys(counts, observed, kept)
-    changed = counts.copy()
-    hidden = ~observed | ~kept[None, :]
-    changed[hidden] += 7  # unobserved or non-discovery cells never enter a key
-    assert depth_row_keys(changed, observed, kept) == keys
-    # rows with equal visible depth have equal keys, whatever the sample's position
-    order = rng.permutation(N)
-    assert depth_row_keys(counts[order], observed[order], kept) == tuple(keys[i] for i in order)
-    # more than one DEPTH_ROWS batch gives the same per-row keys as single-row calls
-    big = np.repeat(counts, 6, axis=0)
-    big_observed = np.repeat(observed, 6, axis=0)
-    assert depth_row_keys(big, big_observed, kept) == tuple(k for k in keys for _ in range(6))
 
 
 def test_released_neutral_view_refuses_founder_evidence_but_keeps_scoring(rng):
     positions, likelihoods, observed, kept, loo = _inputs(rng)
     raw = likelihoods.copy()
-    source = AssemblyEvidenceSource(positions, likelihoods, observed, kept, "id", None, None, loo, 0.01)
+    source = AssemblyEvidenceSource(positions, likelihoods, observed, kept, "id", loo, 0.01)
     first, second = source(), source()
     scoring = first.scoring.copy()
     first.release_neutral()
@@ -161,12 +129,12 @@ def test_released_neutral_view_refuses_founder_evidence_but_keeps_scoring(rng):
 def test_outlier_rate_outside_unit_interval_is_refused(rng, rate):
     positions, likelihoods, observed, kept, loo = _inputs(rng)
     with pytest.raises(ValueError):
-        AssemblyEvidence.from_likelihoods(positions, likelihoods, observed, kept, "id", cohort=None, loo=loo,
-                                          outlier_rate=rate)
+        AssemblyEvidence.from_likelihoods(positions, likelihoods, observed, kept, "id", loo=loo, outlier_rate=rate)
 
 
 def test_cohort_laws_of_the_wrong_shape_are_refused(rng):
     positions, likelihoods, observed, kept, loo = _inputs(rng)
     with pytest.raises(ValueError):
-        AssemblyEvidence.from_likelihoods(positions, likelihoods, observed, kept, "id", cohort=None, loo=loo[:, :-1],
-                                          outlier_rate=0.01)
+        AssemblyEvidence.from_likelihoods(
+            positions, likelihoods, observed, kept, "id", loo=loo[:, :-1], outlier_rate=0.01
+        )

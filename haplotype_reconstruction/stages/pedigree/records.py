@@ -1,39 +1,39 @@
-"""Bind the decision to prepared panels, observations, calibration assets and the reported map diagnostic."""
+"""Bind the decision to prepared panels, observations and calibration assets."""
 
 from __future__ import annotations
 
 import hashlib
-import os
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
 from ...contracts.contigs import AnalysisContigs
-from ...contracts.map_scale import MapScaleEstimate
 from ...contracts.payload import from_payload
 from ...contracts.pedigree import ChromosomeSummaryView, ParentEligibility, Pedigree
 from ...contracts.roles import require_schema
 from ...core.concurrency import threaded_each
-from ...core.digest import json_digest
-from ...core.errors import InputError, InvariantError
+from ...core.digest import json_digest, jsonable
+from ...core.errors import InputError
 from ...core.ties import TieCounts
-from ...science.pedigree.parameters import PedigreeParameters
+from ...science.pedigree.material_parameters import MaterialParameters
+from ...science.pedigree.parameters import PedigreeParameters, PreparationParameters
 from ...science.pedigree.regimes import MaterialAxis, axis
 from ...science.shared.parameters import RELEASE_ERROR
 from ...store import identity as source_identity
-from ...store.container import CheckpointFile
 from ...store.identity import CodeIdentity, code_dependency_identity, pin_generation
-from ...store.protocol import Derivation, NumericalPolicy, read_items
+from ...store.protocol import NumericalPolicy
 from ...store.store import CheckpointStore
 from ..evidence import records as evidence_records
 from ..painting import repaint as painting_records  # the painting the pedigree reads (4.21 P)
-from . import map_scale, model_data, prepare
+from ..record_support import DerivationCache, require_header, stage_derivation
+from ..relatedness.working_map import map_identity
+from . import model_data, prepare
 from .codec import PedigreeAdapter
 
 PRODUCT = "pedigree"
 PREPARED = prepare.KEY
-ANALYSIS_KEYS = (PRODUCT, PREPARED, map_scale.KEY, map_scale.INPUTS, map_scale.PAIRS, map_scale.FRAMES)
+ANALYSIS_KEYS = (PRODUCT, PREPARED)
 
 
 _FITTED_ASSETS_FIXED: dict[tuple[Path, int], str] = {}
@@ -66,6 +66,121 @@ def fitted_assets(folder: Path | None = None) -> str:
     return digest
 
 
+def contig_causes(store: CheckpointStore, manifest: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
+    """Bind repaint, evidence and map headers in O(C) even under editable sources (_SOURCES_FIXED=False)."""
+    from ..painting import contamination_records
+    from ..painting import records as painting_state_records
+    from ..refit import records as refit_records
+
+    contigs = AnalysisContigs.from_manifest(manifest).included
+    if not contigs:
+        return {}
+    # Contamination binds the original paintings of every contig. Bind that reduction once, outside
+    # the contig map, and compute shared refit miss_fit + priors derivations in O(C) instead of
+    # re-deriving refit_records.expected() quadratically inside each contig (A27-04).
+    contamination = contamination_records.expected(store, manifest, product="contamination").identity
+    refit_params, refit_ties, refit_policy = refit_records._settings(manifest)
+    sample_ids = tuple(manifest["sample_ids"])
+    policy = NumericalPolicy(**manifest["numerical_policy"])
+
+    def _per_contig_upstream(contig: str) -> tuple[str, str, str, tuple[str, str, str], str]:
+        if not store.contig(contig).has(painting_records.REFIT_REFERENCE):
+            raise InputError(f"the pedigree requires repaint for {contig}")
+        reference = painting_state_records.expected(store, manifest, product="reference", contig=contig)
+        upstream = refit_records._upstream(store, manifest, contig)
+        observed = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+        if reference is None or observed is None:
+            raise InputError(f"the pedigree requires painting, refit and evidence for {contig}")
+        return reference.identity, observed.identity, map_identity(store, manifest, contig), upstream, contig
+
+    per_contig = threaded_each(_per_contig_upstream, contigs)
+    miss_profiles = {
+        c: refit_records.derivation(
+            refit_params,
+            contig=c,
+            sample_ids=sample_ids,
+            painting_identity=up[0],
+            evidence_identity=up[1],
+            payload_identity=up[2],
+            ties=refit_ties,
+            numerical_policy=refit_policy,
+            product="miss_profile",
+        )
+        for _ref_id, _obs_id, _wmap, up, c in per_contig
+    }
+    miss_id = refit_records.miss_derivation(
+        refit_params, miss_profiles, ties=refit_ties, numerical_policy=refit_policy
+    )
+    histograms = {
+        c: refit_records.derivation(
+            refit_params,
+            contig=c,
+            sample_ids=sample_ids,
+            painting_identity=up[0],
+            evidence_identity=up[1],
+            payload_identity=up[2],
+            ties=refit_ties,
+            numerical_policy=refit_policy,
+            miss_identity=miss_id,
+            product="histogram",
+        )
+        for _ref_id, _obs_id, _wmap, up, c in per_contig
+    }
+    priors_id = refit_records.priors_derivation(
+        refit_params, histograms, ties=refit_ties, numerical_policy=refit_policy
+    )
+    out: dict[str, tuple[str, str, str]] = {}
+    for ref_id, obs_id, wmap, up, c in per_contig:
+        refit_id = refit_records.derivation(
+            refit_params,
+            contig=c,
+            sample_ids=sample_ids,
+            painting_identity=up[0],
+            evidence_identity=up[1],
+            payload_identity=up[2],
+            ties=refit_ties,
+            numerical_policy=refit_policy,
+            priors_identity=priors_id,
+            miss_identity=miss_id,
+            contamination_identity=contamination,
+            product="refit",
+        )
+        painted = painting_records.derivation(
+            ref_id,
+            refit_id,
+            contamination,
+            numerical_policy=policy,
+        )
+        out[c] = (painted, obs_id, wmap)
+    return out
+
+
+def contig_cause(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    contig: str,
+    *,
+    contamination: str,
+) -> tuple[str, str, str]:
+    from ..painting import records as painting_state_records
+    from ..refit import records as refit_records
+
+    if not store.contig(contig).has(painting_records.REFIT_REFERENCE):
+        raise InputError(f"the pedigree requires repaint for {contig}")
+    reference = painting_state_records.expected(store, manifest, product="reference", contig=contig)
+    refit = refit_records.expected(store, manifest, product="refit", contig=contig)
+    observed = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+    if reference is None or refit is None or observed is None:
+        raise InputError(f"the pedigree requires painting, refit and evidence for {contig}")
+    painted = painting_records.derivation(
+        reference.identity,
+        refit.identity,
+        contamination,
+        numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
+    )
+    return painted, observed.identity, map_identity(store, manifest, contig)
+
+
 @dataclass(frozen=True)
 class PedigreeDependencies:
     """Named derivations on the configured contig axis."""
@@ -73,8 +188,16 @@ class PedigreeDependencies:
     eligibility: str
     prepared: tuple[tuple[str, str], ...]
     evidence: tuple[tuple[str, str], ...]
-    map_scale: str
     fitted_assets: str
+
+
+_DECISION_CODE_MODULES: tuple[str, ...] = (
+    "stages.pedigree.decision",
+    "stages.pedigree.codec",
+    "stages.pedigree.records",
+    "science.pedigree.budget_release",
+    "science.pedigree.budget",
+)
 
 
 def expected(
@@ -87,10 +210,9 @@ def expected(
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
 ) -> str:
-    """The writer and independent readers derive the same schema-15 product without refitting."""
+    """The writer and independent readers derive the same schema-16 product without refitting."""
     upstream = {
         "eligibility": inputs.eligibility,
-        map_scale.KEY: inputs.map_scale,
         "fitted_assets": inputs.fitted_assets,
     }
     for prefix, entries in ((PREPARED, inputs.prepared), ("evidence", inputs.evidence)):
@@ -99,22 +221,13 @@ def expected(
         upstream.update({prefix + "/" + name: identity for name, identity in entries})
     if not all(upstream.values()):
         raise InputError("pedigree derivation identities must be nonempty")
-    closure = code or code_dependency_identity(
-        (
-            "stages.pedigree.decision",
-            "stages.pedigree.codec",
-            "stages.pedigree.records",
-            "science.pedigree.budget_release",
-            "science.pedigree.budget",
-        )
-    )
-    return Derivation(
-        closure,
+    closure = code or code_dependency_identity(_DECISION_CODE_MODULES)
+    return stage_derivation(
+        _DECISION_CODE_MODULES,
         dict(
             pedigree=dict(
                 preparation=parameters.preparation,
                 material=parameters.material,
-                map_scale=map_scale.normalized_parameters(parameters.map_scale),
                 reverse_conventions=parameters.reverse_conventions,
             ),
             sample_ids=sample_ids,
@@ -123,15 +236,16 @@ def expected(
             product_schema=PedigreeAdapter.schema,
             release_error=RELEASE_ERROR,
         ),
-        numerical_policy or NumericalPolicy.current(),
         upstream,
-        parameters.reverse_conventions,
+        policy=numerical_policy,
+        reverse=parameters.reverse_conventions,
+        code=closure,
     ).identity
 
 
 @dataclass(frozen=True)
 class BoundInputs:
-    """Small checked descriptors; no prepared components or chromosome score arrays."""
+    """Small checked descriptors; no prepared components or large label arrays."""
 
     parameters: PedigreeParameters
     policy: NumericalPolicy
@@ -141,7 +255,6 @@ class BoundInputs:
     summary: tuple[ChromosomeSummaryView, ...]
     dependencies: PedigreeDependencies
     axis: MaterialAxis
-    map_scale: MapScaleEstimate
 
     @property
     def identity(self) -> str:
@@ -159,29 +272,29 @@ class BoundInputs:
         return tuple(row.contig for row in self.summary if row.omitted_reason is None)
 
 
-def _header(
-    file: CheckpointFile,
-    key: str,
-    identity: str,
-    names: tuple[str, ...] = (),
-    *,
-    schemas: int | tuple[int, ...] = 1,
-) -> Mapping[str, Any]:
-    """Check identity before decoding even a scalar header."""
-    found = read_items(file, key, identity, ("schema", *names))
-    if found is None:
-        raise InvariantError(f"pedigree requires complete upstream {file.label}:{key}")
-    require_schema(found.payload, schemas)
-    return found.payload
+_PEDIGREE_PARAM_FIELDS = frozenset(f.name for f in fields(PedigreeParameters))
+_MATERIAL_PARAM_FIELDS = frozenset(f.name for f in fields(MaterialParameters))
+_PREP_PARAM_FIELDS = frozenset(f.name for f in fields(PreparationParameters))
 
 
 def run_parameters(manifest: Mapping[str, Any]) -> PedigreeParameters:
     """The bound run's pedigree parameters: the manifest's, with the run's tie convention (``reverse_conventions``
     from the manifest's ties; the parameters payload keeps the configured value). Every producer and cold reader of a
-    pedigree identity (records, the map-scale record, the run-log reports) reads its parameters here, so that they
-    agree under reversed ties."""
+    pedigree identity reads its parameters here, so that they agree under reversed ties."""
+    raw = manifest["parameters"]["pedigree"]
+    if isinstance(raw, Mapping):
+        filtered = {k: v for k, v in raw.items() if k in _PEDIGREE_PARAM_FIELDS}
+        if isinstance(filtered.get("material"), Mapping):
+            filtered["material"] = {
+                k: v for k, v in filtered["material"].items() if k in _MATERIAL_PARAM_FIELDS
+            }
+        if isinstance(filtered.get("preparation"), Mapping):
+            filtered["preparation"] = {
+                k: v for k, v in filtered["preparation"].items() if k in _PREP_PARAM_FIELDS
+            }
+        raw = filtered
     return replace(
-        from_payload(PedigreeParameters, manifest["parameters"]["pedigree"]),
+        from_payload(PedigreeParameters, raw),
         reverse_conventions=bool(manifest["ties"]["reverse"]),
     )
 
@@ -190,7 +303,7 @@ def bound_inputs(
     store: CheckpointStore,
     manifest: Mapping[str, Any],
     *,
-    causes: tuple[dict[str, tuple[str, str, str]], str] | None = None,
+    causes: dict[str, tuple[str, str, str]] | None = None,
 ) -> BoundInputs:
     """Check all independent inputs to the prepared-panel decision, without loading full components."""
     parameters = run_parameters(manifest)
@@ -198,21 +311,28 @@ def bound_inputs(
     sample_ids = tuple(manifest["sample_ids"])
     contigs = AnalysisContigs.from_manifest(manifest).included
     eligibility = ParentEligibility.unrestricted(sample_ids)
-    contig_inputs, _ = map_scale.contig_causes(store, manifest) if causes is None else causes
+    contig_inputs = contig_causes(store, manifest) if causes is None else causes
 
     def bind(c: str) -> tuple[str, Mapping[str, Any]]:
         file = store.contig(c)
         painting, evidence, working_map = contig_inputs[c]
-        _header(file, evidence_records.EVIDENCE, evidence, schemas=evidence_records.SCHEMA)
-        _header(file, painting_records.REFIT_REFERENCE, painting, schemas=painting_records.SCHEMA)
+        require_header(file, evidence_records.EVIDENCE, evidence, schemas=evidence_records.SCHEMA, context="pedigree")
+        require_header(
+            file, painting_records.REFIT_REFERENCE, painting, schemas=painting_records.SCHEMA, context="pedigree"
+        )
         prepared_identity = prepare.derivation(
             parameters.preparation,
             dict(painting=painting, evidence=evidence, genetic_map=working_map),
             reverse=parameters.reverse_conventions,
             numerical_policy=policy,
         )
-        header = _header(
-            file, PREPARED, prepared_identity, prepare.LAYOUT_ITEMS[1:], schemas=prepare.PreparedAdapter.read_schemas
+        header = require_header(
+            file,
+            PREPARED,
+            prepared_identity,
+            prepare.LAYOUT_ITEMS[1:],
+            schemas=prepare.PreparedAdapter.read_schemas,
+            context="pedigree",
         )
         if header["contig"] != c:
             raise InputError("prepared header contig differs from its configured axis")
@@ -223,7 +343,7 @@ def bound_inputs(
     # an export check and of the run's completion step (chr3's export manifest check: 55 s on one CPU).
     bound = threaded_each(bind, contigs)
     prepared_ids = [(c, prepared) for c, (prepared, _) in zip(contigs, bound, strict=True)]
-    evidence_ids = [(c, evidence) for c, (_, evidence, _) in contig_inputs.items()]
+    evidence_ids = [(c, contig_inputs[c][1]) for c in contigs]
     prepared_headers = [header for _, header in bound]
     layouts, summary = [], []
     for header in prepared_headers:
@@ -231,10 +351,8 @@ def bound_inputs(
         summary.append(row)
         if header["omitted_reason"] is None:
             layouts.append(layout)
-    scale_identity = map_scale.expected(store, manifest, parameters, policy, contig_inputs=contig_inputs)
-    estimate = map_scale.load(store, scale_identity)
     dependencies = PedigreeDependencies(
-        eligibility.identity(), tuple(prepared_ids), tuple(evidence_ids), scale_identity, fitted_assets()
+        eligibility.identity(), tuple(prepared_ids), tuple(evidence_ids), fitted_assets()
     )
     return BoundInputs(
         parameters,
@@ -245,7 +363,6 @@ def bound_inputs(
         tuple(summary),
         dependencies,
         axis(tuple(layouts), parameters.material),
-        estimate,
     )
 
 
@@ -258,20 +375,24 @@ class Reader:
     key: str = PRODUCT
     schema: int = PedigreeAdapter.schema
 
+    @property
+    def items(self) -> tuple[str, ...] | None:
+        if self.product == "pedigree_ties":
+            return ("schema",)
+        return None
+
     def decode(self, payload: Mapping[str, Any]) -> Pedigree | TieCounts:
-        result = PedigreeAdapter().decode(payload)
-        if self.product != "pedigree_ties":
-            return result
-        return TieCounts(()) if result.retained is None else result.retained.decision.tie_events
+        if self.product == "pedigree_ties":
+            require_schema(payload, self.schema)
+            return TieCounts(())
+        return PedigreeAdapter().decode(payload)
 
 
-# Pedigree readers this process derived, by run container (path, inode), manifest digest, product and record-reuse
-# pin generation (store.identity.pin_generation: the code identities the derivation binds). A derivation
-# checks every contig's evidence, painting, preparation and map diagnostics (bound_inputs), and every phase,
-# recombination and export read of each contig needs it: re-deriving it per read made a report over eight contigs
-# read for minutes. Those records are immutable once the pedigree is published, so one derivation per run serves the
-# process; the product's own identity is still checked at every read.
-_DERIVED: dict[tuple[str, int, str, str, int, str], Reader] = {}
+# Pedigree readers this process derived when installed sources are fixed, keyed by store binding
+# (root/run realpaths, store.location, run & contig (st_dev, st_ino, st_size, st_mtime_ns), pin generation),
+# manifest digest, product, caller causes digest, fitted assets digest and code digest.
+# Under editable sources (_SOURCES_FIXED=False), derivations are always computed fresh so edits never serve stale reads.
+_DERIVED: DerivationCache[Reader] = DerivationCache(require_fixed=True)
 
 
 def result_reader(
@@ -280,32 +401,32 @@ def result_reader(
     *,
     product: str,
     contig: str | None = None,
-    causes=None,
+    causes: Any = None,
 ) -> Reader | None:
     """Validate the independent causes before requesting the immutable product."""
     if product not in ("pedigree", "pedigree_ties") or contig is not None:
         raise InputError("invalid pedigree reader request")
     if not store.run.has(PRODUCT):
         return None
-    derived = (
-        store.run.path,
-        os.stat(store.run.path).st_ino,
-        json_digest(manifest),
-        product,
-        pin_generation(),
-        fitted_assets(),
+    if not source_identity._SOURCES_FIXED:
+        return Reader(bound_inputs(store, manifest, causes=causes).identity, product)
+    contigs = AnalysisContigs.from_manifest(manifest).included
+    code = code_dependency_identity(_DECISION_CODE_MODULES)
+    causes_key = None if causes is None else json_digest(jsonable(causes))
+    return _DERIVED.get_or_compute(
+        store,
+        manifest,
+        (product,),
+        lambda: Reader(bound_inputs(store, manifest, causes=causes).identity, product),
+        contigs=contigs,
+        extra=(causes_key, fitted_assets(), code.digest),
     )
-    reader = _DERIVED.get(derived)
-    if reader is None:
-        bound = bound_inputs(store, manifest, causes=causes)
-        reader = _DERIVED[derived] = Reader(bound.identity, product)
-    return reader
 
 
-def published_identity(store: CheckpointStore, manifest: Mapping[str, Any], *, causes=None) -> str | None:
-    """Return the current product's identity without decoding scores or the released product."""
+def published_identity(store: CheckpointStore, manifest: Mapping[str, Any], *, causes: Any = None) -> str | None:
+    """Return the current product's identity without decoding the released product."""
     reader = result_reader(store, manifest, product="pedigree", causes=causes)
     if reader is None:
         return None
-    _header(store.run, reader.key, reader.identity, schemas=reader.schema)
+    require_header(store.run, reader.key, reader.identity, schemas=reader.schema, context="pedigree")
     return reader.identity

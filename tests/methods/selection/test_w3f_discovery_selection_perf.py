@@ -173,12 +173,6 @@ def test_b028_bin_resolving_samples_and_rle_gauge_starts_equivalence():
 
     side = np.array([False, False, True, True], dtype=np.bool_)
     k = hap.shape[0]
-    for site in range(hap.shape[1]):
-        got = moves._bin_resolving_samples_at_site(rle, site, side, k)
-        ref = _naive_bin_resolving_samples_at_site(rle, site, side, k)
-        for g_arr, r_arr in zip(got, ref, strict=True):
-            assert_array_equal(g_arr, r_arr)
-
     sites = np.flatnonzero(moves._gauge_sites(hap, side)).astype(np.int64)
     assert len(sites) >= len(gauge_cols)
     tiny = float(np.finfo(np.float64).tiny)
@@ -202,15 +196,7 @@ def test_b028_bin_resolving_samples_and_rle_gauge_starts_equivalence():
     assert_array_equal(got_flips, ref_flips)
 
     # Read-only side arrays must hit the exact same single readonly overload with zero new compilations.
-    side_ro = side.copy()
-    side_ro.flags.writeable = False
-    sigs_bin_before = set(moves._bin_resolving_samples_at_site_kernel.signatures)
     sigs_gauge_before = set(moves._gauge_rle_sitewise_flips.signatures)
-    for site in (0, 24, 47):
-        got_ro = moves._bin_resolving_samples_at_site(rle, site, side_ro, k)
-        ref_ro = _naive_bin_resolving_samples_at_site(rle, site, side_ro, k)
-        for g_arr, r_arr in zip(got_ro, ref_ro, strict=True):
-            assert_array_equal(g_arr, r_arr)
 
     # Full `gauge_starts` with RLE must be strictly 0/1 REF/ALT swap equivariant!
     fit_rec = fk_fit.fit_starts(ws, [hap], max_iterations=0)[0]
@@ -221,9 +207,7 @@ def test_b028_bin_resolving_samples_and_rle_gauge_starts_equivalence():
     side_canon_ro.flags.writeable = False
     g_fwd_ro = moves.gauge_starts(sol, gl, (side_canon_ro,), ws.quanta.nll)
     assert [panel_key(a) for a in g_fwd_ro] == [panel_key(a) for a in g_fwd]
-    assert set(moves._bin_resolving_samples_at_site_kernel.signatures) == sigs_bin_before
     assert set(moves._gauge_rle_sitewise_flips.signatures) == sigs_gauge_before
-    assert len(moves._bin_resolving_samples_at_site_kernel.signatures) == 1
     assert len(moves._gauge_rle_sitewise_flips.signatures) == 1
     ws_swap = fk_fit.prepare_workspace(
         np.ascontiguousarray(gl[..., ::-1]),
@@ -519,7 +503,7 @@ def test_b034_frontier_buffer_budget_scales_with_threads():
 def _brute_force_viterbi_exact(
     em_bn: np.ndarray, first: np.ndarray, second: np.ndarray, penalties: np.ndarray, unknown_entry: float, k: int
 ) -> float:
-    """Exhaustive O(B * S^2) Viterbi reference over all unordered state pairs (no pruning, no certificate)."""
+    """Exhaustive O(B * S^2) Viterbi reference over all unordered state pairs (A37-07 symmetric add_pen/drop_pen)."""
     n_bins, n_states = em_bn.shape
     n_pairs = len(first)
     st_a = np.empty(n_states, dtype=np.int64)
@@ -533,9 +517,12 @@ def _brute_force_viterbi_exact(
     def u_count(st: int) -> int:
         return (1 if st_a[st] == k else 0) + (1 if st_b[st] == k else 0)
 
+    add_pen = max(float(unknown_entry), 0.0)
+    drop_pen = max(-float(unknown_entry), 0.0)
     dp = em_bn[0].copy()
     for st in range(n_states):
-        dp[st] -= u_count(st) * unknown_entry
+        u_s = u_count(st)
+        dp[st] -= u_s * add_pen + (2 - u_s) * drop_pen
     for b in range(n_bins - 1):
         pen = float(penalties[b])
         nxt = np.full(n_states, -np.inf, dtype=np.float64)
@@ -548,11 +535,9 @@ def _brute_force_viterbi_exact(
                     tc = 0.0
                 else:
                     d = 1.0 if (a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2) else 2.0
-                    add_unk = u_count(cur) - u_count(prev)
-                    if add_unk > 0:
-                        tc = max(0.0, d * pen + float(add_unk) * unknown_entry)
-                    else:
-                        tc = d * pen
+                    add_unk = max(0, u_count(cur) - u_count(prev))
+                    drop_unk = max(0, u_count(prev) - u_count(cur))
+                    tc = d * pen + float(add_unk) * add_pen + float(drop_unk) * drop_pen
                 val = dp[prev] - tc
                 if val > best:
                     best = val
@@ -562,16 +547,16 @@ def _brute_force_viterbi_exact(
 
 
 def test_b036_counterexample_2bin_negative_unknown_entry():
-    """Explicit 2-bin edge case: unknown_entry=-4.0, min_pen=6.0 (min_pen + u = +2.0 > 0).
-    A naive `m_all - min_pen < v_const` check would FALSELY certify the constant path (-2.0),
-    missing the optimal switching path `(U,U)->(0,U)` which scores `+2.0`!
-    The exact `-2 * unknown_entry` bound prevents false certification and recovers `+2.0`."""
+    """Explicit 2-bin edge case under A37-07 symmetric add_pen/drop_pen (unknown_entry=-4.0, min_pen=6.0).
+    Optimal switching path `(U,U)->(0,U)` scores `-10.0` (0 - (6 + 4) + 0), strictly beating constant `(U,U)`
+    at `-12.0`. The exact `m_all - min_pen < v_const` bound (`-6.0 > -12.0`) does NOT falsely certify and
+    recovers the exact reversible switch (identical under chromosome reversal!)."""
     k = 1
     first, second = fk_assign.pair_indices(k)
     em_bn = np.array(
         [
-            [-100.0, -10.0, 0.0],
-            [-100.0, 0.0, -10.0],
+            [-100.0, -12.0, 0.0],
+            [-100.0, 0.0, -12.0],
         ],
         dtype=np.float64,
     )
@@ -580,17 +565,19 @@ def test_b036_counterexample_2bin_negative_unknown_entry():
     tie = 1e-9
 
     ref_best = _brute_force_viterbi_exact(em_bn, first, second, penalties, unknown_entry, k)
-    assert_allclose(ref_best, 2.0, **FLOAT_TOL)
+    assert_allclose(ref_best, -10.0, **FLOAT_TOL)
 
     m_all = float(em_bn.max(axis=1).sum())
-    v_const = -2.0
-    u_bonus = -2.0 * unknown_entry
-    assert (m_all - penalties[0]) < v_const  # Naive bound WOULD falsely certify!
-    assert not ((m_all + u_bonus - penalties[0]) < v_const)  # Exact bound DOES NOT certify!
+    v_const = -12.0
+    assert not ((m_all - penalties[0]) < v_const)  # Exact bound DOES NOT certify!
 
-    _, _, marginals, opt_score = fk_assign.viterbi_12_forward_backward(
-        np.ascontiguousarray(em_bn.T), first, second, penalties, unknown_entry, k
+    a_t = np.empty_like(em_bn)
+    b_t = np.empty_like(em_bn)
+    opt_score = fk_assign._viterbi_12_fb_inplace(
+        np.ascontiguousarray(em_bn, dtype=np.float64), first, second, penalties, float(unknown_entry), int(k),
+        a_t, b_t, np.empty(k), np.empty(k), np.empty(em_bn.shape[1]), np.empty(k), np.empty(k),
     )
+    marginals = (a_t + b_t).T
     assert_allclose(opt_score, ref_best, **FLOAT_TOL)
     ties_out = marginals >= (opt_score - tie)
     assert_array_equal(ties_out[:, 0], np.array([False, False, True]))
@@ -598,11 +585,10 @@ def test_b036_counterexample_2bin_negative_unknown_entry():
 
 
 def test_b036_randomized_exhaustive_viterbi_equivalence_negative_unknown_entry():
-    """Randomized exhaustive-Viterbi equivalence test covering `unknown_entry < 0` with BOTH:
-    - `min_pen + unknown_entry > 0` (including near-boundary cases like unknown_entry=-4, min_pen=6):
-      proves cert_hits > 0 AND zero false certifications!
-    - `min_pen + unknown_entry <= 0`:
-      proves cert_hits == 0 AND exact Viterbi equivalence!"""
+    """Randomized exhaustive-Viterbi equivalence test covering `unknown_entry < 0` with BOTH
+    `min_pen + unknown_entry > 0` and `min_pen + unknown_entry <= 0`: under the A37-07 symmetric
+    add_pen/drop_pen convention, every bin-0 penalty is >= 0 and every switching edge costs >= min_pen > 0,
+    so `m_all - min_pen < v_const - tie` is sound and certifies cleanly across both regimes!"""
     rng = np.random.default_rng(44308)
 
     def _run_case(k: int, n_bins: int, unknown_entry: float, min_pen: float, em_bn: np.ndarray, tie: float = 1e-9):
@@ -620,18 +606,25 @@ def test_b036_randomized_exhaustive_viterbi_equivalence_negative_unknown_entry()
                     row_max = v
             m_all += row_max
         n_pairs = len(first)
+        add_pen = max(float(unknown_entry), 0.0)
+        drop_pen = max(-float(unknown_entry), 0.0)
+        for p in range(n_pairs):
+            const_tot[p] -= 2.0 * drop_pen
         for r in range(k):
-            const_tot[n_pairs + r] -= unknown_entry
-        const_tot[n_pairs + k] -= 2.0 * unknown_entry
+            const_tot[n_pairs + r] -= add_pen + drop_pen
+        const_tot[n_pairs + k] -= 2.0 * add_pen
         v_const = float(np.max(const_tot))
-        can_cert = min_pen > 0.0 and (min_pen + unknown_entry) > 0.0
-        u_bonus = -2.0 * unknown_entry if unknown_entry < 0.0 else 0.0
-        certified = bool(can_cert and (m_all + u_bonus - min_pen) < (v_const - tie))
+        can_cert = min_pen > 0.0
+        certified = bool(can_cert and (m_all - min_pen) < (v_const - tie))
 
         ref_best = _brute_force_viterbi_exact(em_bn, first, second, penalties, unknown_entry, k)
-        _, _, marginals, got_best = fk_assign.viterbi_12_forward_backward(
-            np.ascontiguousarray(em_bn.T), first, second, penalties, unknown_entry, k
+        a_t = np.empty_like(em_bn)
+        b_t = np.empty_like(em_bn)
+        got_best = fk_assign._viterbi_12_fb_inplace(
+            np.ascontiguousarray(em_bn, dtype=np.float64), first, second, penalties, float(unknown_entry), int(k),
+            a_t, b_t, np.empty(k), np.empty(k), np.empty(em_bn.shape[1]), np.empty(k), np.empty(k),
         )
+        marginals = (a_t + b_t).T
         assert_allclose(got_best, ref_best, **FLOAT_TOL)
         if certified:
             assert_allclose(ref_best, v_const, **FLOAT_TOL)
@@ -663,7 +656,7 @@ def test_b036_randomized_exhaustive_viterbi_equivalence_negative_unknown_entry()
             cert_hits_pos += 1
     assert cert_hits_pos > 15, f"Expected non-switching certificate to fire when min_pen+u>0, got {cert_hits_pos}"
 
-    # Case B: unknown_entry < 0 AND min_pen + unknown_entry <= 0 across 30 instances -> NEVER certifies
+    # Case B: unknown_entry < 0 AND min_pen + unknown_entry <= 0 across 30 instances -> STILL sound (zero false certs!)
     cert_hits_neg = 0
     for _ in range(30):
         k = int(rng.integers(1, 4))
@@ -672,10 +665,10 @@ def test_b036_randomized_exhaustive_viterbi_equivalence_negative_unknown_entry()
         unknown_entry = -float(rng.uniform(2.0, 6.0))
         min_pen = float(rng.uniform(0.1, -unknown_entry))
         em_bn = rng.uniform(-10.0, -5.0, size=(n_bins, n_states))
-        em_bn[:, 0] = 0.0
+        em_bn[:, n_states - 1] = 0.0  # constant (U, U) beats switching cleanly
         if _run_case(k, n_bins, unknown_entry, min_pen, em_bn):
             cert_hits_neg += 1
-    assert cert_hits_neg == 0
+    assert cert_hits_neg > 0
 
     # End-to-end check inside actual `FixedKWorkspace` + `assign` with negative `unknown_entry` (high unknown_copy_mass):
     founders, gl, obs, cohort, intervals = _make_recombinant_block(seed=44309, n_nonrec=10, n_rec=6, length=32, k=3)
@@ -766,13 +759,26 @@ def test_b151_best_cycle_state_canonical_and_swap_equivariant():
             assert_array_equal(w, winners[0])
         return winners[0]
 
+    # A12-08a: _best_cycle_state uses canonical sorted row keys (descending on reverse=True) so it is BOTH
+    # row-permutation invariant AND exact 0/1 REF/ALT swap equivariant (even on self-complementary panels!).
     w_fwd = _run_cycle([p_a, p_b, p_c], reverse=False)
-    w_rev = _run_cycle([p_a, p_b, p_c], reverse=True)
     assert_array_equal(w_fwd, p_a)
-    assert_array_equal(w_rev, p_b)
-
+    # Row-permuted inputs choose the same canonical unordered panel.
+    w_perm = _run_cycle([p_a[::-1], p_b[::-1], p_c[::-1]], reverse=False)
+    assert panel_key(w_perm) == panel_key(w_fwd)
+    # Self-complementary 0/1 swap under reverse=True matches 1 - w_fwd!
     w_swap_rev = _run_cycle([1 - p_a, 1 - p_b, 1 - p_c], reverse=True)
     assert_array_equal(w_swap_rev, 1 - w_fwd)
+    # Non-self-complementary panels flip winner between reverse=False and reverse=True, and swap-reverse == 1 - fwd.
+    q_a = np.array([[0, 0, 0, 0, 1, 0], [0, 1, 0, 1, 0, 0]], dtype=np.int64)
+    q_b = np.array([[0, 0, 1, 0, 1, 0], [0, 1, 1, 1, 0, 0]], dtype=np.int64)
+    q_c = np.array([[1, 0, 0, 0, 1, 0], [1, 1, 0, 1, 0, 0]], dtype=np.int64)
+    qw_fwd = _run_cycle([q_a, q_b, q_c], reverse=False)
+    qw_rev = _run_cycle([q_a, q_b, q_c], reverse=True)
+    qw_swap_rev = _run_cycle([1 - q_a, 1 - q_b, 1 - q_c], reverse=True)
+    assert_array_equal(qw_fwd, q_a)
+    assert_array_equal(qw_rev, q_b)
+    assert_array_equal(qw_swap_rev, 1 - qw_fwd)
 
 
 # ---------------------------------------------------------------------------

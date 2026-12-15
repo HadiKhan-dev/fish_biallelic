@@ -39,7 +39,6 @@ from haplotype_reconstruction.science.shared.observation import (
     misread_unordered,
     mix_likelihoods,
     observation_log_likelihood,
-    ordered_class_likelihoods,
     refined_maximum,
 )
 
@@ -104,12 +103,12 @@ def test_ob01_misread_channels_and_mixed_likelihoods(rng):
         got4 = np.array(misread_ordered(float(vec4[0]), float(vec4[1]), float(vec4[2]), float(vec4[3]), d))
         np.testing.assert_allclose(got4, K_ord @ vec4, rtol=1e-9, atol=1e-10)
 
-        # ordered_class_likelihoods: (1 - eps) K_ord (L * kappa) + eps B.
+        # Mixed ordered class likelihoods: (1 - eps) K_ord (L * kappa) + eps B via misread_ordered (A38-D09).
         g0, g1, g2 = map(float, rng.uniform(0.1, 2.0, size=3))
         k00, k01, k10, k11 = map(float, rng.uniform(0.1, 1.0, size=4))
         bg = float(rng.uniform(0.1, 1.5))
         eps = 0.04
-        got_cls = np.array(ordered_class_likelihoods(g0, g1, g2, k00, k01, k10, k11, bg, eps, d))
+        got_cls = (1.0 - eps) * np.array(misread_ordered(g0 * k00, g1 * k01, g1 * k10, g2 * k11, d)) + eps * bg
         raw_cls = np.array([g0 * k00, g1 * k01, g1 * k10, g2 * k11])
         want_cls = (1.0 - eps) * (K_ord @ raw_cls) + eps * bg
         np.testing.assert_allclose(got_cls, want_cls, rtol=1e-9, atol=1e-10)
@@ -296,16 +295,18 @@ def _reference_decode_units(
                 emission[st, b_idx] = tot
 
         # Brute-force O(B S^2) H4 multiset-edit-distance Viterbi oracle (staying wins ties, earliest source wins switches).
-        # Per-edge known->unknown transition costs are clamped non-negative (B-280), matching pilot.py and assign.py.
-        score = emission[:, 0] - unknown_entry * n_unknown
+        # Symmetric add_pen / drop_pen convention (A37-07), matching pilot.py, assign.py, and calibration.py.
+        add_pen = max(float(unknown_entry), 0.0)
+        drop_pen = max(-float(unknown_entry), 0.0)
+        score = emission[:, 0] - (add_pen * n_unknown + drop_pen * (2 - n_unknown))
         back = np.zeros((n_bins, n_states), dtype=np.int64)
         for b_idx in range(1, n_bins):
             pen = float(penalties[b_idx - 1])
             new_score = np.empty(n_states, dtype=np.float64)
             for st in range(n_states):
                 add_unk = np.maximum(n_unknown[st] - n_unknown, 0)
-                trans_cost = dist[:, st] * pen + unknown_entry * add_unk
-                trans_cost = np.where(add_unk > 0, np.maximum(trans_cost, 0.0), trans_cost)
+                drop_unk = np.maximum(n_unknown - n_unknown[st], 0)
+                trans_cost = dist[:, st] * pen + add_pen * add_unk + drop_pen * drop_unk
                 values = score - trans_cost
                 values[st] = -np.inf
                 source = int(np.argmax(values))
@@ -443,13 +444,15 @@ def test_ob01_b280_clamped_known_to_unknown_prevents_oscillation_arbitrage():
     assert np.array_equal(cells1, ref_cells1)
     np.testing.assert_allclose(ll1, ref_ll1, rtol=1e-9, atol=1e-10)
 
-    # Uniform q0=0.5 across all 6 bins: bin 0 takes genuine initial prior (-2*u = +3.0), bins 1..5 stay known (5, not 3).
+    # Uniform q0=0.5 across all 6 bins: under the mirror-symmetric A37-07 add_pen/drop_pen convention,
+    # gaining 2 known copies pays 2*drop_pen=3.0 whether at bin 0 or at edge 0->1, so all 6 bins stay (0, 0)
+    # symmetrically (6*0.68 > 3.0) with zero oscillation and zero bin-0 mirror bias.
     coh1u = np.broadcast_to([0.5, 0.25], (1, 6, 2)).copy()
     bg1u = background_likelihoods(gl1, coh1u)
     kwargs1u = dict(kwargs1, cohort=coh1u)
     ll1u, cells1u = decode_units(gl1, bg1u, obs1, lat1, **kwargs1u)
     ref_ll1u, ref_cells1u = _reference_decode_units(gl1, bg1u, obs1, lat1, **kwargs1u)
-    assert np.array_equal(cells1u, np.array([5], dtype=np.int64))
+    assert np.array_equal(cells1u, np.array([6], dtype=np.int64))
     assert np.array_equal(cells1u, ref_cells1u)
     np.testing.assert_allclose(ll1u, ref_ll1u, rtol=1e-9, atol=1e-10)
 

@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from numba import types
 
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.kernels import kernel
@@ -35,11 +34,6 @@ if TYPE_CHECKING:
 __all__ = ["LandmarkSet", "select", "seed_groups", "residual_groups"]
 
 # Supported lazy overloads for the declared kernel routes.
-_FLOAT64_3C = types.Array(types.float64, 3, "C", readonly=False)
-_UINT64_2C = types.Array(types.uint64, 2, "C", readonly=False)
-_INT8_2C = types.Array(types.int8, 2, "C", readonly=False)
-_BOOLEAN_2C = types.Array(types.boolean, 2, "C", readonly=False)
-_INT64_1C = types.Array(types.int64, 1, "C", readonly=False)
 
 
 # Gap and half band of landmark fractions: the probability tie quantum of core.ties, placed above the 1e-6
@@ -47,45 +41,28 @@ _INT64_1C = types.Array(types.int64, 1, "C", readonly=False)
 QUANTUM = tie_quantum(0.0, "probability")
 
 
-@kernel(
-    overloads=(
-        (
-            _FLOAT64_3C,
-            _FLOAT64_3C,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
-def _agreement_to(rows, targets, ceiling):
+def _agreement_to(rows: np.ndarray, targets: np.ndarray, ceiling: float) -> np.ndarray:
     n, sites, _ = rows.shape
-    out = np.empty((n, len(targets)), dtype=np.float64)
-    for i in range(n):
-        for j in range(len(targets)):
-            total = 0.0
-            for s in range(sites):
-                total += (
-                    rows[i, s, 0] * targets[j, s, 0]
-                    + rows[i, s, 1] * targets[j, s, 1]
-                    + rows[i, s, 2] * targets[j, s, 2]
-                )
-            out[i, j] = max(0.0, ceiling - total / sites)
-    return out
+    m = len(targets)
+    if n == 0 or m == 0:
+        return np.empty((n, m), dtype=np.float64)
+    if sites == 0:
+        return np.full((n, m), max(0.0, float(ceiling)), dtype=np.float64)
+    flat_rows = np.ascontiguousarray(rows, dtype=np.float64).reshape(n, sites * 3)
+    flat_targets = np.ascontiguousarray(targets, dtype=np.float64).reshape(m, sites * 3)
+    dots = flat_rows @ flat_targets.T
+    return np.maximum(0.0, float(ceiling) - dots / float(sites))
 
 
-@kernel(overloads=((_FLOAT64_3C,),), cache=True, nogil=True)
-def _agreement_ceiling(rows):
-    ceiling = 0.0
-    for i in range(len(rows)):
-        total = 0.0
-        for s in range(rows.shape[1]):
-            total += rows[i, s, 0] ** 2 + rows[i, s, 1] ** 2 + rows[i, s, 2] ** 2
-        ceiling = max(ceiling, total / rows.shape[1])
-    return ceiling
+def _agreement_ceiling(rows: np.ndarray) -> float:
+    n, sites, _ = rows.shape
+    if n == 0 or sites == 0:
+        return 0.0
+    flat = np.ascontiguousarray(rows, dtype=np.float64).reshape(n, sites * 3)
+    return float(np.max(np.einsum("ij,ij->i", flat, flat)) / float(sites))
 
 
-@kernel(overloads=((_INT8_2C,),), cache=True, nogil=True)
+@kernel(overloads="i8[2]", cache=True, nogil=True)
 def _pack(rows):
     known = np.zeros((len(rows), (rows.shape[1] + 63) // 64), dtype=np.uint64)
     alt = np.zeros_like(known)
@@ -99,7 +76,7 @@ def _pack(rows):
     return known, alt
 
 
-@kernel(overloads=((types.uint64,),), cache=True, nogil=True)
+@kernel(overloads="u64", cache=True, nogil=True)
 def _popcount(x):
     n = 0
     while x:
@@ -108,19 +85,7 @@ def _popcount(x):
     return n
 
 
-@kernel(
-    overloads=(
-        (
-            _UINT64_2C,
-            _UINT64_2C,
-            _UINT64_2C,
-            _UINT64_2C,
-            types.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="u64[2]*4, i64", cache=True, nogil=True)
 def _hamming_to(known, alt, target_known, target_alt, minimum_joint):
     out = np.empty((len(known), len(target_known)), dtype=np.float64)
     for i in range(len(known)):
@@ -161,16 +126,7 @@ def _nearest_ties(distance):
     return distance <= ordered[np.arange(len(ordered)), first, None]
 
 
-@kernel(
-    overloads=(
-        (
-            _BOOLEAN_2C,
-            _INT64_1C,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="b[2], i64[1]", cache=True, nogil=True)
 def _pack_memberships(nearest, inverse):
     """Each original record once per nearest-anchor tie; duplicates keep their indices."""
     result = np.zeros((nearest.shape[1], (len(inverse) + 63) // 64), dtype=np.uint64)
@@ -225,28 +181,45 @@ def select(
     return _select(rows, budget, kind=kind, minimum_joint=minimum_joint, omissions=omissions, scope=scope)
 
 
-def _second_moment_centrality(unique: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
+def _second_moment_centrality_signed(x_all: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
     """0/1-swap and chromosome-mirror invariant second-moment centrality via BLAS:
-    ``c2[u] = (1 / R) * sum_r (<x_u, x_r> / L)^2``, with ``x in {-1, 0, +1}``."""
-    n_sites = unique.shape[1]
+    ``c2[u] = (1 / R) * sum_r (<x_u, x_r> / L)^2``, where 0/1 swap negates ``x``."""
+    n_sites = x_all.shape[1]
     total_records = int(counts.sum())
     if n_sites == 0 or total_records == 0:
         return np.zeros(len(cand), dtype=np.float64)
-    # Map {-1, 0, 1} -> {0.0, -1.0, +1.0}; under 0/1 swap x -> -x, leaving (<x_u, x_r>)^2 invariant.
-    x_all = np.where(unique == 1, 1.0, np.where(unique == 0, -1.0, 0.0)).astype(np.float64, copy=False)
     x_cand = x_all[cand]
     weights = counts.astype(np.float64) / float(total_records)
     inv_l2 = 1.0 / float(n_sites * n_sites)
-    if n_sites <= len(unique):
+    if n_sites <= len(x_all):
         gram = (x_all.T * weights[None, :]) @ x_all
         return np.einsum("ij,ij->i", x_cand @ gram, x_cand) * inv_l2
     dots = x_cand @ x_all.T
     return ((dots * dots) @ weights) * inv_l2
 
 
+def _second_moment_centrality(unique: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
+    """0/1-swap and chromosome-mirror invariant second-moment centrality for Hamming rows."""
+    x_all = np.where(unique == 1, 1.0, np.where(unique == 0, -1.0, 0.0)).astype(np.float64, copy=False)
+    return _second_moment_centrality_signed(x_all, counts, cand)
+
+
 def _hamming_swap_symmetric_key(row: np.ndarray) -> bytes:
     """Order-reversing content key under 0/1 swap (0 -> 0, -1 -> 1, 1 -> 2), so {min, max} is swap-equivariant."""
     return np.where(row < 0, 1, np.where(row == 0, 0, 2)).astype(np.uint8, copy=False).tobytes()
+
+
+def _agreement_swap_keys(row: np.ndarray) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Conjugate key pair ``(k_pos, k_neg)`` under 0/1 swap ``(g0, g1, g2) <-> (g2, g1, g0)``.
+
+    Satisfies ``k_pos(swap(r)) == k_neg(r)`` and ``k_neg(swap(r)) == k_pos(r)``, so
+    ``{argmin k_pos, argmin k_neg}`` is exact 0/1-swap equivariant even when ``g2 - g0`` ties.
+    """
+    g0 = row[:, 0]
+    g1 = row[:, 1]
+    g2 = row[:, 2]
+    tail = tuple(g1.tolist()) + tuple((g0 + g2).tolist())
+    return (tuple((g2 - g0).tolist()) + tail, tuple((g0 - g2).tolist()) + tail)
 
 
 def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="global"):
@@ -333,6 +306,7 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
             if proto_called < minimum_joint or len(cand) > budget:
                 assert fraction is not None and ref_fraction is not None
                 # 1. 0/1-invariant expected mismatch to population allele fraction, then -n_called, then -counts.
+                n_cal: np.ndarray | None = None
                 if np.any(np.abs(fraction - 0.5) > QUANTUM):
                     sub = unique[cand]
                     n_cal = (sub >= 0).sum(axis=1)
@@ -340,9 +314,11 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
                         sub == 0, fraction[None, :], np.where(sub == 1, ref_fraction[None, :], 0.0)
                     ).sum(axis=1)
                     e_dist = np.where(n_cal >= minimum_joint, mismatch / np.maximum(n_cal, 1), 1.0)
-                    cand = cand[_winning(e_dist, descending=False)]
+                    keep_idx = _winning(e_dist, descending=False)
+                    cand = cand[keep_idx]
+                    n_cal = n_cal[keep_idx]
                 if len(cand) > budget:
-                    n_called = (unique[cand] >= 0).sum(axis=1)
+                    n_called = n_cal if n_cal is not None else (unique[cand] >= 0).sum(axis=1)
                     cand = cand[n_called == int(n_called.max())]
                 if len(cand) > budget:
                     cand_counts = counts[cand]
@@ -360,6 +336,48 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
                         chosen_pair = sorted((int(min_u), int(max_u)))
                     else:
                         chosen_pair = [int(min_u)]
+                    dropped = len(cand) - len(chosen_pair)
+                    if dropped > 0:
+                        omitted += dropped
+                        if omissions is not None:
+                            omissions.append(
+                                dict(
+                                    kind="tie_class_at_budget",
+                                    cause=kind + "_landmark_tie_class_at_budget",
+                                    count=int(dropped),
+                                    count_kind="exact",
+                                    scope=f"{scope}; A={budget}; admitted={len(anchors)}",
+                                )
+                            )
+                    cand = np.asarray(chosen_pair, dtype=np.int64)
+            group = cand
+        elif not anchors and kind == "agreement":
+            cand = eligible[_winning(initial[eligible], descending=False)]
+            if len(cand) > budget:
+                # 1. 0/1-swap invariant self-agreement (sharper GL rows first), then -counts.
+                sites = unique.shape[1]
+                if sites > 0:
+                    flat_cand = unique[cand].reshape(len(cand), sites * 3)
+                    self_ag = np.einsum("ij,ij->i", flat_cand, flat_cand) / float(sites)
+                    cand = cand[_winning(self_ag, descending=True)]
+                if len(cand) > budget:
+                    cand_counts = counts[cand]
+                    cand = cand[cand_counts == int(cand_counts.max())]
+                # 2. 0/1-swap and mirror-invariant second-moment centrality on signed dosage (g2 - g0).
+                if len(cand) > budget:
+                    x_all = np.ascontiguousarray(unique[:, :, 2] - unique[:, :, 0], dtype=np.float64)
+                    c2 = _second_moment_centrality_signed(x_all, counts, cand)
+                    cand = cand[_winning(c2, descending=True)]
+                # 3. Canonical 0/1-swap-equivariant conjugate-key pair backstop (<= 2 anchors).
+                if len(cand) > budget:
+                    cand_list = cand.tolist()
+                    keys_map = {idx: _agreement_swap_keys(unique[idx]) for idx in cand_list}
+                    u_pos = min(cand_list, key=lambda idx: keys_map[idx][0])
+                    u_neg = min(cand_list, key=lambda idx: keys_map[idx][1])
+                    if budget >= 2 and u_pos != u_neg:
+                        chosen_pair = sorted((int(u_pos), int(u_neg)))
+                    else:
+                        chosen_pair = [int(u_pos)]
                     dropped = len(cand) - len(chosen_pair)
                     if dropped > 0:
                         omitted += dropped
@@ -424,17 +442,17 @@ def seed_groups(
 ) -> tuple[list[np.ndarray], dict[str, Any]]:
     """K = 1 sample clusters on at most ``budget`` agreement landmarks.
 
-    ``likelihoods``: float64[N, L, 3]. Level-wise HDBSCAN* on the landmark agreement distances, each cluster lifted
-    back to every sample whose nearest anchor it holds; returns (int64 sample-index arrays in sorted group order,
-    the landmark diagnostic stats). No clusters when fewer than ``min_cluster_size`` anchors exist. Appends
-    landmark omissions to ``omissions``; mutates nothing else.
+    ``likelihoods``: float64[N, L, 3]. Level-wise single-linkage density clustering on the landmark agreement
+    distances, each cluster lifted back to every sample whose nearest anchor it holds; returns (int64 sample-index
+    arrays in sorted group order, the landmark diagnostic stats). No clusters when fewer than ``min_cluster_size``
+    anchors exist. Appends landmark omissions to ``omissions``; mutates nothing else.
     """
-    from .residual_births import exact_hdbscan_labels
+    from .residual_births import exact_density_labels
 
     chosen = select(likelihoods, budget, kind="agreement", omissions=omissions, scope="K1 samples")
     if len(chosen.anchors) < min_cluster_size:
         return [], chosen.stats
-    labels = exact_hdbscan_labels(
+    labels = exact_density_labels(
         chosen.matrix, min_cluster_size=min_cluster_size, min_samples=min_cluster_size, allow_single_cluster=False
     )
     groups = {chosen.lift(np.flatnonzero(labels == label)) for label in np.unique(labels) if label != -1}

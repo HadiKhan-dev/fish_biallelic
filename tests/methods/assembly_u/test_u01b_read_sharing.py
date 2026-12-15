@@ -67,7 +67,7 @@ def _memory(objective, operators, uncorrected=None, report=None, laws=None):
 def _build(inputs, memory=None, *, eps=0.01, misread=0.0):
     positions, likelihoods, observed, kept, loo, _ = inputs
     return AssemblyEvidence.from_likelihoods(
-        positions, likelihoods, observed, kept, "id", cohort=None, loo=loo, outlier_rate=eps, allele_misread=misread,
+        positions, likelihoods, observed, kept, "id", loo=loo, outlier_rate=eps, allele_misread=misread,
         memory=memory,
     )
 
@@ -279,11 +279,11 @@ def test_coded_and_dense_inputs_take_the_same_correction(rng):
     positions = np.arange(sites, dtype=np.int64)
     operators, _ = _chain(rng, samples, sites)
     views = [
-        AssemblyEvidence.from_likelihoods(positions, source, observed, kept, "id", cohort=None, loo=loo,
+        AssemblyEvidence.from_likelihoods(positions, source, observed, kept, "id", loo=loo,
                                           outlier_rate=0.01, memory=_memory(kept, operators))
         for source in (coded, dense)
     ]
-    plain = AssemblyEvidence.from_likelihoods(positions, dense, observed, kept, "id", cohort=None, loo=loo,
+    plain = AssemblyEvidence.from_likelihoods(positions, dense, observed, kept, "id", loo=loo,
                                               outlier_rate=0.01)
     assert (views[1].scoring != plain.scoring).any(axis=2).sum() > 100
     # the coded gather copies the exact float64 triples, so both routes run the same kernels on the same numbers

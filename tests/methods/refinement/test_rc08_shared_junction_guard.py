@@ -82,12 +82,12 @@ def test_a_double_change_is_charged_per_shared_transition_of_its_better_pairing(
 
 
 def test_removed_events_are_the_sorted_set_difference_with_old_costs():
-    from haplotype_reconstruction.science.assembly.refinement.guard import removed_events
+    from haplotype_reconstruction.science.assembly.refinement.guard import removed_events_raw
 
     old = np.array([[7, 1, 3], [2, 0, 1], [7, 1, 3], [5, 2, 4]], np.int64)  # (7,1,3) twice: set semantics
     costs = np.array([1.0, 2.0, 1.0, 3.0])
     new = np.array([[5, 2, 4], [9, 0, 2]], np.int64)
-    out, out_costs = removed_events(old, len(old), new, len(new), costs)
+    out, out_costs = removed_events_raw(old, old, len(old), new, len(new), costs)
     np.testing.assert_array_equal(out, [[2, 0, 1], [7, 1, 3]])
     np.testing.assert_array_equal(out_costs, [2.0, 1.0])  # exact copies
 

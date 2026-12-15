@@ -9,7 +9,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from haplotype_reconstruction.contracts.phase import SampleRelease
-from haplotype_reconstruction.science.phase.agreement import agreement, edge_chains, set_start_bins
+from haplotype_reconstruction.science.phase.agreement import agreement, edge_chains
 from haplotype_reconstruction.science.phase.component import PhaseWorkspace, phase_component, phase_contig
 from haplotype_reconstruction.science.phase.parameters import PhaseParameters
 from haplotype_reconstruction.science.phase.transmission_passages import _continuation_odds
@@ -72,8 +72,11 @@ def test_edge_release_aligns_each_reset_segment_and_blocks_mixed_orientation():
     mirror[0][:, columns] = mirror[0][::-1, columns]
     model = SimpleNamespace(B=bins, X=labels, par=np.array([[-1, -1], [0, -1]]))
     other = SimpleNamespace(X=mirror)
-    site_bin = np.repeat(np.arange(bins), 2)
-    starts = (set_start_bins((), site_bin, bins), set_start_bins((3,), site_bin, bins))
+    reset_c = np.zeros(bins, dtype=bool)
+    reset_c[[1, 2]] = True
+    blocked_c = np.zeros(bins, dtype=bool)
+    blocked_c[1] = True
+    starts = ((np.zeros(bins, dtype=bool), np.zeros(bins, dtype=bool)), (reset_c, blocked_c))
     a = np.zeros((2, 2, 2, bins))
     a[1, 0, 0] = [0.95, 0.95, 0.95, 0.95, 0.93, 0.86]
     b = a.copy()

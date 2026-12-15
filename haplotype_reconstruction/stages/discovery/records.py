@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from ...contracts.discovery import (
-    BLOCK_SCHEMA, DiscoveryBlockResult, DiscoveryPlan, DiscoverySearchStatus, UnexplainedCopyEstimate,
+    BLOCK_SCHEMA,
+    DiscoveryBlockResult,
+    DiscoveryPlan,
+    UnexplainedCopyEstimate,
 )
 from ...contracts.payload import from_payload, to_payload
 from ...contracts.roles import require_schema
@@ -20,6 +22,14 @@ from ...store.container import CheckpointFile
 from ...store.identity import code_dependency_identity
 from ...store.protocol import Derivation, NumericalPolicy, read_items, resume
 from ...store.store import CheckpointStore
+from ..record_support import (
+    DataclassAdapter,
+    TieSource,
+    manifest_policy_and_ties,
+    path_stamp,
+    require_header,
+    validated_contig,
+)
 
 STAGE = "discovery"
 PLAN = "discovery/plan"
@@ -37,16 +47,12 @@ def diagnostic_key(block: int) -> str:
     return f"{DIAGNOSTIC_PREFIX}{block}"
 
 
-class BlockAdapter:
+@dataclass(frozen=True)
+class BlockAdapter(DataclassAdapter[DiscoveryBlockResult]):
     """Versioned discriminated block completion, decoded into its frozen record contract."""
 
-    schema = BLOCK_SCHEMA
-
-    def encode(self, product: DiscoveryBlockResult) -> dict:
-        return to_payload(product)
-
-    def decode(self, payload: Mapping[str, Any]) -> DiscoveryBlockResult:
-        return from_payload(DiscoveryBlockResult, payload)
+    record_type: type[DiscoveryBlockResult] = DiscoveryBlockResult
+    schema: int = BLOCK_SCHEMA
 
 
 class PlanAdapter:
@@ -130,17 +136,6 @@ def identities(
 
 # Discovery identities per process, keyed by everything they derive from.
 _IDENTITIES: dict[tuple, dict[str, str]] = {}
-
-
-@dataclass(frozen=True)
-class TieSource:
-    """The discovery portion of the diagnostic report protocol, in block order."""
-
-    record_group: str
-    counters: tuple[TieCounts, ...]
-    discovery: tuple[DiscoverySearchStatus, ...]
-    refinement_agreement: tuple[bool | None, ...] = ()
-    count_calls: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -229,8 +224,7 @@ def expected(
     from ..observation import records as observation_records
     from ..relatedness.working_map import map_identity
 
-    if contig is None or contig not in manifest["contigs"]:
-        raise InputError("discovery reader requires a bound contig")
+    contig = validated_contig(manifest, contig, "discovery")
     if product not in ("discovery", "discovered", "stage_panels", "tie_sources", "copy_mass"):
         raise InputError(f"unsupported discovery reader product {product!r}")
     if stage not in (None, "discovery"):
@@ -239,16 +233,12 @@ def expected(
     request = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
     if request is None:
         raise InvariantError("discovery requires published evidence")
-    saved = read_items(file, request.key, request.identity, ("schema",))
-    if saved is None:
-        raise InvariantError("discovery evidence publication is incomplete")
-    require_schema(saved.payload, request.schema)
+    require_header(file, request.key, request.identity, schemas=request.schema, context="discovery")
     discovery_params = from_payload(DiscoveryParameters, manifest["parameters"]["discovery"])
     observation_id = observation_records.bound_identity(store, manifest)
     # The working map partitions blocks (H1/H2) and prices switches between HMM bins (H3).
     working_map_id = map_identity(store, manifest, contig)
-    policy = NumericalPolicy(**manifest["numerical_policy"])
-    ties = TieSettings(reverse=bool(manifest["ties"]["reverse"]), keep=tuple(manifest["ties"]["keep"]))
+    policy, ties = manifest_policy_and_ties(manifest)
     if blocks is None:
         plan_id = identities(
             discovery_params,
@@ -260,11 +250,9 @@ def expected(
             numerical_policy=policy,
             ties=ties,
         )[PLAN]
-        saved_plan = read_items(file, PLAN, plan_id, ("schema", "blocks"))
-        if saved_plan is None:
-            raise InvariantError("discovery plan is not published; supply blocks or run discovery")
-        require_schema(saved_plan.payload, PlanAdapter.schema)
-        count = int(saved_plan.payload["blocks"])
+        count = int(
+            require_header(file, PLAN, plan_id, ("blocks",), schemas=PlanAdapter.schema, context="discovery")["blocks"]
+        )
     else:
         count = int(blocks)
     expected_ids = identities(
@@ -294,7 +282,7 @@ def result_reader(
     request = expected(store, manifest, product=product, contig=contig, stage=stage)
     file, count = store.contig(contig), request.blocks
     expected_identities = request.identities
-    checked = (file.path, os.stat(file.path).st_ino, expected_identities[PLAN])
+    checked = (file.path, path_stamp(file.path), expected_identities[PLAN])
     if checked in _CHECKED:
         return Reader(file, expected_identities, product, count)
     # One pass over the plan and every block: each record's envelope is checked once, with its small metadata. Every

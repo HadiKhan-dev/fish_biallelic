@@ -12,8 +12,9 @@ site selection uses no read of the pair, whose meioses are independent of the ot
   parent; each flips at 2c per bp) on sites whose most likely parental pair has leave-pair-out posterior >=
   site_posterior with a heterozygous parent, and that the other members alone (both slots latent) support with
   posterior >= segregation_posterior.
-- Both slots latent: the slots are exchangeable, so only both-heterozygous sites are label-free; the XOR chain
-  Z = I_u xor I_v (flips at 4c) on sites whose (1, 1) posterior is >= site_posterior.
+- Both slots latent: the slots are exchangeable, so only both-heterozygous sites are label-free; the exact 3-state IBD
+  Markov lumping S = I_u + I_v in {0, 1, 2} (stationary distribution pi = (1/4, 1/2, 1/4), single-parent flip
+  probability f = (1 - exp(-4 c d)) / 2) on sites whose (1, 1) posterior is >= site_posterior.
 - Emission: the pair's likelihood given each chain state, averaged over the parental genotype law w (all nine pairs);
   the selection only chooses the sites. Conditioning on the most likely pair instead treats its residual posterior as
   zero, and in a simulated sib-ship whose parents were sequenced at depth 10.5 that read the parents' miscalls (which
@@ -39,6 +40,8 @@ import numpy as np
 from ...contracts.relatedness import RecombinationRateEstimate
 from ...core.concurrency import ThreadSource, thread_count
 from ...core.kernels import bounded_team, kernel
+from ..shared.material import partition_coordinates
+from ..shared.observation import refined_maximum
 from .class_kernels import class_family_table
 from .parameters import RateParameters
 
@@ -46,24 +49,11 @@ __all__ = ["RateFit", "estimate_rate", "decide", "rate_grid"]
 
 _DEFAULT_RATE = RateParameters()
 _PER_BP = 1e-8  # cM/Mb to Morgans per bp
-
-_b1C = numba.types.Array(numba.boolean, 1, "C", readonly=False)
-_b2C = numba.types.Array(numba.boolean, 2, "C", readonly=False)
-_f1C = numba.types.Array(numba.float64, 1, "C", readonly=False)
-_f2C = numba.types.Array(numba.float64, 2, "C", readonly=False)
-_f3C = numba.types.Array(numba.float64, 3, "C", readonly=False)
-_i1C = numba.types.Array(numba.int64, 1, "C", readonly=False)
-_i2C = numba.types.Array(numba.int64, 2, "C", readonly=False)
-_f5C = numba.types.Array(numba.float64, 5, "C", readonly=False)
-
+_UNIT_MORGANS = 1.0  # 1-Morgan material units for rate bootstrap (matches FamilyParameters.support_unit_morgans)
+_TAIL_MORGANS = 0.5  # Tail-merge threshold (matches FamilyParameters.support_tail_morgans)
 
 @kernel(
-    overloads=(
-        (
-            _f2C, _f2C, _f2C, _f2C, _f2C, _f2C, _b1C, _b1C, _f1C, _i1C, numba.float64, numba.float64, numba.boolean,
-            _f2C, _f1C, _i1C,
-        ),
-    ),
+    overloads="f64[2]*6, b[1]*2, f64[1], i64[1], f64*2, b, f64[2], f64[1], i64[1]",
     cache=True,
     nogil=True,
 )
@@ -163,98 +153,131 @@ def _site_emissions(base, base_kids, Ci, Cj, gi, gj, oi, oj, pos, unit, tau, tau
 
 
 @kernel(
-    overloads=(
-        (_f2C, _f1C, _i1C, numba.int64, numba.float64, numba.float64, numba.float64, numba.boolean, numba.float64,
-         _f1C),
-    ),
+    overloads="f64[2], f64[1], i64[1], i64, f64*3, b, f64, f64[1]",
     cache=True,
     nogil=True,
 )
 def _chain_loglik(em, x, u, n, c, rho, ell, xor, eps, out):
-    """Forward log-likelihood of the inheritance chain at rate c (Morgans per bp) with the artefact-stretch process
-    (start rate rho per bp, mean length ell bp) and the isolated-error mixture eps. xor: em [n, 3] read as the XOR
-    chain on both-heterozygous sites (P(d | Z = 1) = e1, P(d | Z = 0) = (e0 + e2) / 2); else em [n, 4]. Each site's
-    predictive term log p(d_site | d_<site) is added to out[u[site]] (its material unit): the units' values sum to the
-    chain's log-likelihood. Returns that sum."""
+    """Mirror-symmetric log-likelihood of the inheritance chain at rate c (Morgans per bp) with the artefact-stretch
+    process (start rate rho per bp, mean length ell bp) and the isolated-error mixture eps. xor: em [n, 3] read as
+    the exact label-free 3-state IBD Markov lumping S = I_u + I_v in {0, 1, 2} on both-heterozygous sites with
+    stationary distribution pi = (1/4, 1/2, 1/4) and single-parent flip f = (1 - exp(-4 c d)) / 2; else em [n, 4].
+    Averages forward and reverse predictive increments ``0.5 * (fwd_u + bwd_u)`` per material unit (A37-10),
+    preserving the exact contig log-likelihood sum while guaranteeing exact chromosome-mirror invariance."""
     if n == 0:
         return 0.0
-    K = 2 if xor else 4
-    k = rho + 1.0 / ell
-    pin = rho / k
+    K = 3 if xor else 4
+    if rho == 0.0 or ell <= 0.0:
+        k = 0.0
+        pin = 0.0
+    else:
+        k = rho + 1.0 / ell
+        pin = rho / k
     a = np.empty((K, 2))
     e = np.empty(K)
     b = np.empty((K, 2))
-    ll = 0.0
-    for site in range(n):
-        if xor:
-            e[0] = 0.5 * (em[site, 0] + em[site, 2])
-            e[1] = em[site, 1]
-        else:
-            for s in range(4):
-                e[s] = em[site, s]
-        bar = 0.0
-        for s in range(K):
-            bar += e[s] / K
-        if eps > 0.0:
+    pi = np.empty(K)
+    if xor:
+        pi[0] = 0.25
+        pi[1] = 0.5
+        pi[2] = 0.25
+    else:
+        for s in range(4):
+            pi[s] = 0.25
+    n_u = out.shape[0]
+    fwd_u = np.zeros(n_u)
+    bwd_u = np.zeros(n_u)
+    ll_fwd = 0.0
+    ll_bwd = 0.0
+    for direction in range(2):
+        ll_dir = 0.0
+        for step_idx in range(n):
+            site = step_idx if direction == 0 else (n - 1 - step_idx)
+            bar = 0.0
             for s in range(K):
-                e[s] = (1.0 - eps) * e[s] + eps * bar
-        if site == 0:
-            tot = 0.0
-            for s in range(K):
-                a[s, 0] = (1.0 / K) * (1.0 - pin) * e[s]
-                a[s, 1] = (1.0 / K) * pin * bar
-                tot += a[s, 0] + a[s, 1]
-        else:
-            d = x[site] - x[site - 1]
-            if d < 0.0:
-                d = 0.0
-            if xor:
-                h = 0.5 * (1.0 - np.exp(-8.0 * c * d))
-                for nu in range(2):
-                    b[0, nu] = a[0, nu] * (1.0 - h) + a[1, nu] * h
-                    b[1, nu] = a[0, nu] * h + a[1, nu] * (1.0 - h)
+                ev = em[site, s]
+                e[s] = ev
+                bar += pi[s] * ev
+            if eps > 0.0:
+                for s in range(K):
+                    e[s] = (1.0 - eps) * e[s] + eps * bar
+            if step_idx == 0:
+                tot = 0.0
+                if pin == 0.0:
+                    for s in range(K):
+                        a[s, 0] = pi[s] * e[s]
+                        a[s, 1] = 0.0
+                        tot += a[s, 0]
+                else:
+                    for s in range(K):
+                        a[s, 0] = pi[s] * (1.0 - pin) * e[s]
+                        a[s, 1] = pi[s] * pin * bar
+                        tot += a[s, 0] + a[s, 1]
             else:
-                f = 0.5 * (1.0 - np.exp(-4.0 * c * d))
+                d = (x[site] - x[site - 1]) if direction == 0 else (x[site + 1] - x[site])
+                if d < 0.0:
+                    d = 0.0
+                f = 0.5 * (1.0 - math.exp(-4.0 * c * d))
                 g = 1.0 - f
-                for nu in range(2):
-                    t0 = g * a[0, nu] + f * a[2, nu]
-                    t1 = g * a[1, nu] + f * a[3, nu]
-                    t2 = f * a[0, nu] + g * a[2, nu]
-                    t3 = f * a[1, nu] + g * a[3, nu]
-                    b[0, nu] = g * t0 + f * t1
-                    b[1, nu] = f * t0 + g * t1
-                    b[2, nu] = g * t2 + f * t3
-                    b[3, nu] = f * t2 + g * t3
-            q = np.exp(-k * d)
-            p01 = pin * (1.0 - q)
-            p11 = pin + (1.0 - pin) * q
-            tot = 0.0
+                if xor:
+                    gg = g * g
+                    ff = f * f
+                    fg = f * g
+                    for nu in range(2):
+                        b[0, nu] = gg * a[0, nu] + fg * a[1, nu] + ff * a[2, nu]
+                        b[1, nu] = 2.0 * fg * (a[0, nu] + a[2, nu]) + (ff + gg) * a[1, nu]
+                        b[2, nu] = ff * a[0, nu] + fg * a[1, nu] + gg * a[2, nu]
+                else:
+                    for nu in range(2):
+                        t0 = g * a[0, nu] + f * a[2, nu]
+                        t1 = g * a[1, nu] + f * a[3, nu]
+                        t2 = f * a[0, nu] + g * a[2, nu]
+                        t3 = f * a[1, nu] + g * a[3, nu]
+                        b[0, nu] = g * t0 + f * t1
+                        b[1, nu] = f * t0 + g * t1
+                        b[2, nu] = g * t2 + f * t3
+                        b[3, nu] = f * t2 + g * t3
+                if pin == 0.0:
+                    tot = 0.0
+                    for s in range(K):
+                        a[s, 0] = b[s, 0] * e[s]
+                        a[s, 1] = 0.0
+                        tot += a[s, 0]
+                else:
+                    q = math.exp(-k * d)
+                    p01 = pin * (1.0 - q)
+                    p11 = pin + (1.0 - pin) * q
+                    tot = 0.0
+                    for s in range(K):
+                        n0 = b[s, 0] * (1.0 - p01) + b[s, 1] * (1.0 - p11)
+                        n1 = b[s, 0] * p01 + b[s, 1] * p11
+                        a[s, 0] = n0 * e[s]
+                        a[s, 1] = n1 * bar
+                        tot += a[s, 0] + a[s, 1]
+            if tot <= 0.0:
+                for j in range(n):
+                    out[u[j]] = -np.inf
+                return -np.inf
+            step = math.log(tot)
+            ll_dir += step
+            if direction == 0:
+                fwd_u[u[site]] += step
+            else:
+                bwd_u[u[site]] += step
             for s in range(K):
-                n0 = b[s, 0] * (1.0 - p01) + b[s, 1] * (1.0 - p11)
-                n1 = b[s, 0] * p01 + b[s, 1] * p11
-                a[s, 0] = n0 * e[s]
-                a[s, 1] = n1 * bar
-                tot += a[s, 0] + a[s, 1]
-        if tot <= 0.0:
-            for j in range(site, n):
-                out[u[j]] = -np.inf
-            return -np.inf
-        step = np.log(tot)
-        ll += step
-        out[u[site]] += step
-        for s in range(K):
-            a[s, 0] /= tot
-            a[s, 1] /= tot
-    return ll
+                a[s, 0] /= tot
+                a[s, 1] /= tot
+        if direction == 0:
+            ll_fwd = ll_dir
+        else:
+            ll_bwd = ll_dir
+    for k_u in range(n_u):
+        out[k_u] += 0.5 * (fwd_u[k_u] + bwd_u[k_u])
+    return 0.5 * (ll_fwd + ll_bwd)
 
 
 @kernel(
-    overloads=(
-        (
-            numba.boolean, _f2C, _f2C, _f3C, _f3C, _b2C, _f1C, _i1C, _i2C, _f1C, _f1C, _f1C, _f1C, numba.float64,
-            numba.float64, _f5C, _f1C,
-        ),
-    ),
+    overloads="b, f64[2]*2, f64[3]*2, b[2], f64[1], i64[1], i64[2], f64[1]*4, f64*2, f64[5], f64[1]",
     parallel=True,
     cache=True,
     nogil=True,
@@ -269,6 +292,15 @@ def pair_tables(xor, base, base_kids, C, g, obs, pos, unit, pairs, rates, rhos, 
     R = rates.shape[0]
     A = rhos.shape[0]
     E = epss.shape[0]
+    K = 3 if xor else 4
+    pi = np.empty(K)
+    if xor:
+        pi[0] = 0.25
+        pi[1] = 0.5
+        pi[2] = 0.25
+    else:
+        for st in range(4):
+            pi[st] = 0.25
     for t in numba.prange(P):
         i = pairs[t, 0]
         j = pairs[t, 1]
@@ -278,17 +310,169 @@ def pair_tables(xor, base, base_kids, C, g, obs, pos, unit, pairs, rates, rhos, 
         n, _lm = _site_emissions(base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], pos, unit, tau, tau_kids,
                                  xor, em, x, u)
         nsites[t] = n
-        for z in range(E):
-            for q in range(A):
-                for r in range(R):
-                    _chain_loglik(em, x, u, n, rates[r], rhos[q], ells[q], xor, epss[z], ll[t, z, q, r])
+        if n == 0:
+            continue
+        dists = np.empty(n)
+        dists[0] = 0.0
+        for s in range(1, n):
+            d = x[s] - x[s - 1]
+            dists[s] = d if d > 0.0 else 0.0
+        pin_arr = np.empty(A)
+        p01_arr = np.empty((A, n))
+        p11_arr = np.empty((A, n))
+        for q in range(A):
+            rho = rhos[q]
+            if rho == 0.0 or ells[q] <= 0.0:
+                pin_arr[q] = 0.0
+            else:
+                k_rate = rho + 1.0 / ells[q]
+                pin = rho / k_rate
+                pin_arr[q] = pin
+                for s in range(1, n):
+                    qv = math.exp(-k_rate * dists[s])
+                    p01_arr[q, s] = pin * (1.0 - qv)
+                    p11_arr[q, s] = pin + (1.0 - pin) * qv
+        e_base = np.empty((n, K))
+        bar_arr = np.empty(n)
+        for s in range(n):
+            if xor:
+                e0 = em[s, 0]
+                e1 = em[s, 1]
+                e2 = em[s, 2]
+                e_base[s, 0] = e0
+                e_base[s, 1] = e1
+                e_base[s, 2] = e2
+                bar_arr[s] = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
+            else:
+                bv = 0.0
+                for st in range(4):
+                    e_base[s, st] = em[s, st]
+                    bv += em[s, st] * 0.25
+                bar_arr[s] = bv
+        f_arr = np.empty(n)
+        a = np.empty((K, 2))
+        b = np.empty((K, 2))
+        e_cur = np.empty(K)
+        span = ll.shape[4]
+        fwd_u = np.empty(span)
+        bwd_u = np.empty(span)
+        for r in range(R):
+            mult = -4.0 * rates[r]
+            for s in range(1, n):
+                f_arr[s] = 0.5 * (1.0 - math.exp(mult * dists[s]))
+            for z in range(E):
+                eps = epss[z]
+                one_m_eps = 1.0 - eps
+                for q in range(A):
+                    pin = pin_arr[q]
+                    zero_rho = pin == 0.0
+                    out_row = ll[t, z, q, r]
+                    for k_u in range(span):
+                        fwd_u[k_u] = 0.0
+                        bwd_u[k_u] = 0.0
+                    failed = False
+                    for direction in range(2):
+                        if failed:
+                            break
+                        for step_idx in range(n):
+                            s = step_idx if direction == 0 else (n - 1 - step_idx)
+                            bar = bar_arr[s]
+                            if eps > 0.0:
+                                for st in range(K):
+                                    e_cur[st] = one_m_eps * e_base[s, st] + eps * bar
+                            else:
+                                for st in range(K):
+                                    e_cur[st] = e_base[s, st]
+                            if step_idx == 0:
+                                tot = 0.0
+                                if zero_rho:
+                                    for st in range(K):
+                                        a[st, 0] = pi[st] * e_cur[st]
+                                        tot += a[st, 0]
+                                else:
+                                    for st in range(K):
+                                        a[st, 0] = pi[st] * (1.0 - pin) * e_cur[st]
+                                        a[st, 1] = pi[st] * pin * bar
+                                        tot += a[st, 0] + a[st, 1]
+                            else:
+                                gap = s if direction == 0 else (s + 1)
+                                fv = f_arr[gap]
+                                gv = 1.0 - fv
+                                if zero_rho:
+                                    if xor:
+                                        gg = gv * gv
+                                        ff = fv * fv
+                                        fg = fv * gv
+                                        b0 = gg * a[0, 0] + fg * a[1, 0] + ff * a[2, 0]
+                                        b1 = 2.0 * fg * (a[0, 0] + a[2, 0]) + (ff + gg) * a[1, 0]
+                                        b2 = ff * a[0, 0] + fg * a[1, 0] + gg * a[2, 0]
+                                        a[0, 0] = b0 * e_cur[0]
+                                        a[1, 0] = b1 * e_cur[1]
+                                        a[2, 0] = b2 * e_cur[2]
+                                        tot = a[0, 0] + a[1, 0] + a[2, 0]
+                                    else:
+                                        t0 = gv * a[0, 0] + fv * a[2, 0]
+                                        t1 = gv * a[1, 0] + fv * a[3, 0]
+                                        t2 = fv * a[0, 0] + gv * a[2, 0]
+                                        t3 = fv * a[1, 0] + gv * a[3, 0]
+                                        a[0, 0] = (gv * t0 + fv * t1) * e_cur[0]
+                                        a[1, 0] = (fv * t0 + gv * t1) * e_cur[1]
+                                        a[2, 0] = (gv * t2 + fv * t3) * e_cur[2]
+                                        a[3, 0] = (fv * t2 + gv * t3) * e_cur[3]
+                                        tot = a[0, 0] + a[1, 0] + a[2, 0] + a[3, 0]
+                                else:
+                                    if xor:
+                                        gg = gv * gv
+                                        ff = fv * fv
+                                        fg = fv * gv
+                                        for nu in range(2):
+                                            b[0, nu] = gg * a[0, nu] + fg * a[1, nu] + ff * a[2, nu]
+                                            b[1, nu] = 2.0 * fg * (a[0, nu] + a[2, nu]) + (ff + gg) * a[1, nu]
+                                            b[2, nu] = ff * a[0, nu] + fg * a[1, nu] + gg * a[2, nu]
+                                    else:
+                                        for nu in range(2):
+                                            t0 = gv * a[0, nu] + fv * a[2, nu]
+                                            t1 = gv * a[1, nu] + fv * a[3, nu]
+                                            t2 = fv * a[0, nu] + gv * a[2, nu]
+                                            t3 = fv * a[1, nu] + gv * a[3, nu]
+                                            b[0, nu] = gv * t0 + fv * t1
+                                            b[1, nu] = fv * t0 + gv * t1
+                                            b[2, nu] = gv * t2 + fv * t3
+                                            b[3, nu] = fv * t2 + gv * t3
+                                    p01 = p01_arr[q, gap]
+                                    p11 = p11_arr[q, gap]
+                                    tot = 0.0
+                                    for st in range(K):
+                                        n0 = b[st, 0] * (1.0 - p01) + b[st, 1] * (1.0 - p11)
+                                        n1 = b[st, 0] * p01 + b[st, 1] * p11
+                                        a[st, 0] = n0 * e_cur[st]
+                                        a[st, 1] = n1 * bar
+                                        tot += a[st, 0] + a[st, 1]
+                            if tot <= 0.0:
+                                failed = True
+                                break
+                            step = math.log(tot)
+                            if direction == 0:
+                                fwd_u[u[s]] += step
+                            else:
+                                bwd_u[u[s]] += step
+                            if zero_rho:
+                                for st in range(K):
+                                    a[st, 0] /= tot
+                            else:
+                                for st in range(K):
+                                    a[st, 0] /= tot
+                                    a[st, 1] /= tot
+                    if failed:
+                        for idx_all in range(n):
+                            out_row[u[idx_all]] = -np.inf
+                    else:
+                        for k_u in range(span):
+                            out_row[k_u] += 0.5 * (fwd_u[k_u] + bwd_u[k_u])
 
 
 @kernel(
-    overloads=tuple(
-        (numba.types.Array(numba.float64, 3, "C", readonly=ro), _i1C, _f2C)
-        for ro in (False, True)
-    ),
+    overloads="f64[3]:?, i64[1], f64[2]",
     parallel=True,
     cache=True,
     nogil=True,
@@ -306,7 +490,7 @@ def _sum_member_rows(ancestry_child, rows, out):
 
 
 @kernel(
-    overloads=((_f2C, numba.int64, numba.int64, _f3C, _f3C, numba.int64, numba.int64, _f2C),),
+    overloads="f64[2], i64*2, f64[3]*2, i64*2, f64[2]",
     parallel=True,
     cache=True,
     nogil=True,
@@ -334,20 +518,11 @@ def rate_grid(parameters: RateParameters = _DEFAULT_RATE) -> np.ndarray:
 
 def _grid_argmax(rates: np.ndarray, ll: np.ndarray) -> float:
     """Maximiser of a log-likelihood tabulated on a log-spaced grid: the parabola through the best point and its two
-    neighbours on log(rate); a grid edge (or a non-concave triple) returns the grid point."""
+    neighbours on log(rate); a grid edge (or a non-concave / non-finite triple) returns the grid point."""
     k = int(np.argmax(ll))
-    if k == 0 or k == len(rates) - 1:
+    if k == 0 or k == len(rates) - 1 or not np.all(np.isfinite(ll[k - 1 : k + 2])):
         return float(rates[k])
-    xs = np.log(rates[k - 1 : k + 2])
-    ys = ll[k - 1 : k + 2]
-    if not np.all(np.isfinite(ys)):
-        return float(rates[k])
-    denom = (xs[0] - xs[1]) * (xs[0] - xs[2]) * (xs[1] - xs[2])
-    a = (xs[2] * (ys[1] - ys[0]) + xs[1] * (ys[0] - ys[2]) + xs[0] * (ys[2] - ys[1])) / denom
-    b = (xs[2] ** 2 * (ys[0] - ys[1]) + xs[1] ** 2 * (ys[2] - ys[0]) + xs[0] ** 2 * (ys[1] - ys[2])) / denom
-    if a >= 0:
-        return float(rates[k])
-    return float(np.exp(-b / (2 * a)))
+    return refined_maximum(rates, ll, k)
 
 
 def _fit(table: np.ndarray, rates: np.ndarray) -> tuple[float, int, int, bool]:
@@ -396,67 +571,27 @@ class RateFit:
 _PAIR_CHUNK = 256
 
 
-def _family_tables(terms, family: np.ndarray, parents: np.ndarray, parameters, threads,
-                   contig_mask: np.ndarray | None = None) -> list[_Family]:
-    """Each family's pair-weighted composite tables, per contig [C, E, A, R] and per equal-material unit of the
-    support axis [U, E, A, R] (FamilyTerms.ranges: 1-Morgan units of the working map, DESIGN_417 D5), and its median
-    selected sites per pair. Contigs outside ``contig_mask`` are not tabulated (zero rows). Contigs are the outer loop
-    (one copy of a contig's terms), families the inner; every value is independent of the order."""
+def _tabulate_plans(
+    terms,
+    plans,
+    weights: dict[int, tuple[np.ndarray, np.ndarray]],
+    unit_of: np.ndarray,
+    n_units: int,
+    parameters: RateParameters,
+    threads: ThreadSource,
+    contig_mask: np.ndarray | None = None,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Tabulate per-contig [C, E, A, R], per-unit [U, E, A, R], and per-pair site counts for ``plans``."""
     rates = rate_grid(parameters) * _PER_BP
     rhos = np.asarray([start / 1e6 for start, _ in parameters.artefacts], dtype=np.float64)
     ells = np.asarray([length * 1e3 for _, length in parameters.artefacts], dtype=np.float64)
     epss = np.asarray(parameters.error_rates, dtype=np.float64)
     bounds = np.concatenate(([0], np.cumsum(np.asarray(terms.chromosome_sites, dtype=np.int64))))
     contigs = len(bounds) - 1
-    members: dict[int, list[int]] = {}
-    for sample, f in enumerate(np.asarray(family)):
-        if f >= 0:
-            members.setdefault(int(f), []).append(sample)
-    plans = []  # (family, rows, slots, model, pairs) of tabulated families
-    result: dict[int, _Family] = {}
-    for f in sorted(members):
-        m = members[f]
-        n = len(m)
-        if n < 2:
-            continue
-        u, v = (int(s) for s in parents[f])
-        sequenced = (u >= 0) + (v >= 0)
-        model = "two_indicator" if sequenced else "xor"
-        pairs = np.asarray([(m[a], m[b]) for a in range(n) for b in range(a + 1, n)], dtype=np.int64)
-        if n - 2 + 2 * sequenced < parameters.minimum_information:
-            result[f] = _Family(f, n, model, len(pairs), None, float("nan"))
-            continue
-        plans.append((f, np.asarray(m, dtype=np.int64), (u, v), model, pairs))
     classed = getattr(terms, "class_prior", None) is not None
-    if classed and plans:
-        thread_count(threads)
-        # Precompute exp(ancestry_prior) and reuse scratch buffers once outside the family loop.
-        ancestry_laws = np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
-        ancestry_child = np.ascontiguousarray(terms.ancestry_child, dtype=np.float64)
-        member_buf = np.empty(ancestry_child.shape[1:], dtype=np.float64)
-        posterior_buf = np.zeros((2, ancestry_laws.shape[1], ancestry_laws.shape[2]), dtype=np.float64)
-        weights = {
-            f: _class_weights(
-                terms,
-                rows,
-                slots,
-                laws=ancestry_laws,
-                ancestry_child=ancestry_child,
-                member_buf=member_buf,
-                posterior_buf=posterior_buf,
-            )
-            for f, rows, slots, _, _ in plans
-        }
-        del ancestry_laws, member_buf, posterior_buf
-    else:
-        weights = {}
     shape = (contigs, len(epss), len(rhos), len(rates))
-    unit_of = np.zeros(int(bounds[-1]), np.int64)
-    for k, (first, stop) in enumerate(terms.ranges):
-        unit_of[first:stop] = k
-    n_units = max(1, len(terms.ranges))
     tables = {f: np.zeros(shape) for f, *_ in plans}
-    unit_tables = {f: np.zeros((n_units,) + shape[1:]) for f, *_ in plans}
+    unit_tables = {f: np.zeros((max(1, n_units),) + shape[1:]) for f, *_ in plans}
     sites = {f: np.zeros(len(pairs)) for f, *_, pairs in plans}
     for c in range(contigs):
         lo, hi = int(bounds[c]), int(bounds[c + 1])
@@ -506,9 +641,87 @@ def _family_tables(terms, family: np.ndarray, parents: np.ndarray, parameters, t
             unit_tables[f][first_unit:first_unit + span] += np.moveaxis(acc, -1, 0)
             tables[f][c] = acc.sum(-1)
             sites[f] += nsites
+    return tables, unit_tables, sites
+
+
+def _prepare_family_tables(
+    terms, family: np.ndarray, parents: np.ndarray, parameters: RateParameters, threads: ThreadSource,
+    contig_mask: np.ndarray | None = None,
+) -> tuple[list[_Family], list, dict[int, tuple[np.ndarray, np.ndarray]], np.ndarray]:
+    """Tabulate families on ``terms.ranges`` and return ``(families, plans, class_weights, unit_of)``."""
+    bounds = np.concatenate(([0], np.cumsum(np.asarray(terms.chromosome_sites, dtype=np.int64))))
+    classed = getattr(terms, "class_prior", None) is not None
+    members: dict[int, list[int]] = {}
+    for sample, f in enumerate(np.asarray(family)):
+        if f >= 0:
+            members.setdefault(int(f), []).append(sample)
+    plans = []  # (family, rows, slots, model, pairs) of tabulated families
+    result: dict[int, _Family] = {}
+    for f in sorted(members):
+        m = members[f]
+        n = len(m)
+        if n < 2:
+            continue
+        u, v = (int(s) for s in parents[f])
+        sequenced = (u >= 0) + (v >= 0)
+        model = "two_indicator" if sequenced else "xor"
+        pairs = np.asarray([(m[a], m[b]) for a in range(n) for b in range(a + 1, n)], dtype=np.int64)
+        insufficient_info = n - 2 + 2 * sequenced < parameters.minimum_information
+        # In 1-source mode, segregation_posterior >= 0.5 requires leave-pair-out children alone (both slots latent)
+        # to support the parental genotype pair: n=2 has 0 other children (0 sites possible) and n=3 has only 1 other
+        # child (passing only 1-3 MAF-edge artifact sites that inflate used_families and blow up bootstrap CIs).
+        insufficient_seg = (
+            not classed
+            and sequenced > 0
+            and parameters.segregation_posterior >= 0.5
+            and n - 2 < parameters.minimum_information
+        )
+        if insufficient_info or insufficient_seg:
+            result[f] = _Family(f, n, model, len(pairs), None, float("nan"))
+            continue
+        plans.append((f, np.asarray(m, dtype=np.int64), (u, v), model, pairs))
+    if classed and plans:
+        thread_count(threads)
+        # Precompute exp(ancestry_prior) and reuse scratch buffers once outside the family loop.
+        ancestry_laws = np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
+        ancestry_child = np.ascontiguousarray(terms.ancestry_child, dtype=np.float64)
+        member_buf = np.empty(ancestry_child.shape[1:], dtype=np.float64)
+        posterior_buf = np.zeros((2, ancestry_laws.shape[1], ancestry_laws.shape[2]), dtype=np.float64)
+        weights = {
+            f: _class_weights(
+                terms,
+                rows,
+                slots,
+                laws=ancestry_laws,
+                ancestry_child=ancestry_child,
+                member_buf=member_buf,
+                posterior_buf=posterior_buf,
+            )
+            for f, rows, slots, _, _ in plans
+        }
+        del ancestry_laws, member_buf, posterior_buf
+    else:
+        weights = {}
+    unit_of = np.zeros(int(bounds[-1]), np.int64)
+    for k, (first, stop) in enumerate(terms.ranges):
+        unit_of[first:stop] = k
+    n_units = max(1, len(terms.ranges))
+    tables, unit_tables, sites = _tabulate_plans(
+        terms, plans, weights, unit_of, n_units, parameters, threads, contig_mask
+    )
     for f, rows, _, model, pairs in plans:
         result[f] = _Family(f, len(rows), model, len(pairs), tables[f], float(np.median(sites[f])), unit_tables[f])
-    return [result[f] for f in sorted(result)]
+    return [result[f] for f in sorted(result)], plans, weights, unit_of
+
+
+def _family_tables(terms, family: np.ndarray, parents: np.ndarray, parameters, threads,
+                   contig_mask: np.ndarray | None = None) -> list[_Family]:
+    """Each family's pair-weighted composite tables, per contig [C, E, A, R] and per equal-material unit of the
+    support axis [U, E, A, R] (FamilyTerms.ranges: 1-Morgan units of the working map, DESIGN_417 D5), and its median
+    selected sites per pair. Contigs outside ``contig_mask`` are not tabulated (zero rows). Contigs are the outer loop
+    (one copy of a contig's terms), families the inner; every value is independent of the order."""
+    families, _, _, _ = _prepare_family_tables(terms, family, parents, parameters, threads, contig_mask)
+    return families
 
 
 def _class_weights(
@@ -577,24 +790,34 @@ def _mixed_law(weights: np.ndarray, laws_u: np.ndarray, laws_v: np.ndarray) -> n
 def _exclude_inconsistent(families: list[_Family], threshold: float):
     """Drop, one at a time, the family whose composite log-likelihood ratio between its own maximum and the
     leave-one-family-out pooled maximiser (shared nuisances) is largest, while it exceeds ``threshold`` nats and at
-    least three families remain."""
+    least three families are present (leaving at least two). Ties are broken by canonical table order rather than
+    published family ID so exclusions are invariant to input sample order."""
     keep = {item.family: item for item in families}
     dropped = {}
     while len(keep) >= 3:
-        keys = sorted(keep)
-        X = np.stack([keep[k].table.sum(0) for k in keys])
+        raw_keys = sorted(keep)
+        X_full = np.stack([keep[k].table for k in raw_keys])
+        order = _canonical_family_order(X_full)
+        keys = [raw_keys[int(i)] for i in order]
+        X = X_full[order].sum(axis=1)
         total = X.sum(0)
         all_finite = bool(np.isfinite(total).all())
-        worst, worst_lr = None, threshold
-        for i, k in enumerate(keys):
+        lrs = np.empty(len(keys), dtype=np.float64)
+        for i in range(len(keys)):
             loo = (total - X[i]) if all_finite else np.delete(X, i, axis=0).sum(axis=0)
             index = np.unravel_index(int(np.argmax(loo)), loo.shape)
-            lr = float(X[i].max() - X[i][index])
-            if lr > worst_lr:
-                worst, worst_lr = k, lr
-        if worst is None:
+            lrs[i] = float(X[i].max() - X[i][index])
+        valid = ~np.isnan(lrs)
+        if not np.any(valid):
             break
-        dropped[worst] = worst_lr
+        best_lr = float(np.max(lrs[valid]))
+        if not (best_lr > threshold):
+            break
+        cutoff = best_lr if math.isinf(best_lr) else best_lr - 1e-9
+        tied = np.flatnonzero(valid & (lrs >= cutoff))
+        pick = int(tied[0])
+        worst = keys[pick]
+        dropped[worst] = float(lrs[pick])
         del keep[worst]
     return [keep[k] for k in sorted(keep)], dropped
 
@@ -637,17 +860,61 @@ def _canonical_family_order(X: np.ndarray) -> np.ndarray:
     return np.asarray(sorted(range(F), key=full.__getitem__), dtype=np.int64)
 
 
+def _canonical_unit_order(X: np.ndarray) -> np.ndarray:
+    """Deterministic, chromosome-mirror- and family-order-invariant ordering of material units ``X`` [F, U, E, A, R].
+
+    Quantises finite entries against a single shared power-of-two scale (8 decimal digits) and aggregates across
+    families symmetrically (totals, rate profiles, and sorted per-family signatures) so unit order is invariant
+    under both chromosome reversal and family permutation before bootstrap resampling (A37-10).
+    """
+    F, U = X.shape[0], X.shape[1]
+    if U <= 1:
+        return np.arange(U, dtype=np.int64)
+    finite = np.isfinite(X)
+    vals = np.where(finite, X, 0.0)
+    max_abs = float(np.max(np.abs(vals))) if vals.size else 0.0
+    scale = 2.0 ** math.floor(math.log2(max_abs)) if max_abs > 0.0 else 1.0
+    q = np.rint((vals / scale) * 1e8).astype(np.int64)
+    q_fu = q.reshape(F, U, -1).sum(axis=2)  # [F, U]
+    q_rate = q.sum(axis=(0, 2, 3))  # [U, R]
+    finite_u = finite.reshape(F, U, -1).sum(axis=(0, 2))
+    nz_u = np.count_nonzero(vals.reshape(F, U, -1), axis=(0, 2))
+    summary = [
+        (
+            int(finite_u[u]),
+            int(nz_u[u]),
+            int(q_fu[:, u].sum()),
+            tuple(int(v) for v in q_rate[u]),
+            tuple(sorted(int(v) for v in q_fu[:, u])),
+        )
+        for u in range(U)
+    ]
+    if len(set(summary)) == U:
+        return np.asarray(sorted(range(U), key=summary.__getitem__), dtype=np.int64)
+    full = [
+        (
+            summary[u],
+            tuple(sorted((tuple(q[f, u].ravel().tolist()), tuple(finite[f, u].ravel().tolist())) for f in range(F))),
+        )
+        for u in range(U)
+    ]
+    return np.asarray(sorted(range(U), key=full.__getitem__), dtype=np.int64)
+
+
 def _bootstrap(X: np.ndarray, rates: np.ndarray, parameters: RateParameters):
     """Two-level percentile bootstrap of the estimate from family tables X [F, U, E, A, R] split by equal-material
     unit (nuisances refitted): with at least minimum_interval_units units, families with replacement and then each
     drawn family's units with replacement ("family_unit"); with less material but that many families, families only
-    ("family"). No count of chromosomes enters (owner, 13 Nov 2026: material, not chromosomes). Family rows are
-    canonicalised before resampling so bootstrap intervals are invariant to sample order and family numbering."""
+    ("family"). No count of chromosomes enters (owner, 13 Nov 2026: material, not chromosomes). Both material units
+    and family rows are canonicalised by content before resampling so bootstrap intervals are invariant to chromosome
+    mirror, sample order, and family numbering."""
     F = X.shape[0]
     units = X.shape[1]
     rng = np.random.default_rng(parameters.bootstrap_seed)
-    order = _canonical_family_order(X)
-    ordered = X[order]
+    unit_order = _canonical_unit_order(X)
+    unit_ordered = X[:, unit_order]
+    order = _canonical_family_order(unit_ordered)
+    ordered = unit_ordered[order]
     if units >= parameters.minimum_interval_units:
         kind, by_family = "family_unit", ordered
     elif F >= parameters.minimum_interval_units:
@@ -655,14 +922,81 @@ def _bootstrap(X: np.ndarray, rates: np.ndarray, parameters: RateParameters):
     else:
         return (float("nan"), float("nan")), "none"
     Cn = by_family.shape[1]
-    draws = []
-    for _ in range(parameters.bootstrap_replicates):
-        acc = np.zeros(X.shape[2:])
-        for f in rng.integers(0, F, F):
-            acc += by_family[f][rng.integers(0, Cn, Cn)].sum(0) if Cn > 1 else by_family[f, 0]
-        draws.append(_fit(acc, rates)[0])
-    draws = np.asarray(draws)
+    reps = int(parameters.bootstrap_replicates)
+    flat = np.ascontiguousarray(by_family.reshape(F * Cn, -1), dtype=np.float64)
+    W = np.zeros((reps, F * Cn), dtype=np.float64)
+    for rep in range(reps):
+        for f in rng.integers(0, F, F).tolist():
+            if Cn > 1:
+                np.add.at(W[rep], int(f) * Cn + rng.integers(0, Cn, Cn), 1.0)
+            else:
+                W[rep, int(f)] += 1.0
+    if np.isfinite(flat).all():
+        accs = (W @ flat).reshape((reps,) + X.shape[2:])
+    else:
+        accs = np.empty((reps,) + X.shape[2:], dtype=np.float64)
+        for rep in range(reps):
+            nz = np.flatnonzero(W[rep] > 0.0)
+            accs[rep] = (W[rep, nz] @ flat[nz]).reshape(X.shape[2:]) if len(nz) else 0.0
+    draws = np.asarray([_fit(accs[rep], rates)[0] for rep in range(reps)])
     return (float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))), kind
+
+
+def _estimated_units(
+    terms,
+    estimate: float,
+    used: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """Partition the included contigs' physical positions into 1-Morgan material units at ``estimate`` (cM/Mb)."""
+    bounds = np.concatenate(([0], np.cumsum(np.asarray(terms.chromosome_sites, dtype=np.int64))))
+    total_sites = int(bounds[-1])
+    unit_of = np.full(total_sites, -1, dtype=np.int64)
+    parts: list[np.ndarray] = []
+    slices: list[tuple[int, int]] = []
+    offset = 0.0
+    scale = float(estimate) * _PER_BP
+    for c in range(len(bounds) - 1):
+        lo, hi = int(bounds[c]), int(bounds[c + 1])
+        if hi == lo or not used[c]:
+            continue
+        pos_c = np.asarray(terms.positions[lo:hi], dtype=np.float64)
+        coords_c = offset + (pos_c - pos_c[0]) * scale
+        parts.append(coords_c)
+        slices.append((lo, hi))
+        offset += float((pos_c[-1] - pos_c[0]) * scale)
+    if not parts:
+        return unit_of, 0
+    coordinates = np.concatenate(parts)
+    dense, units = partition_coordinates(coordinates, _UNIT_MORGANS, _TAIL_MORGANS)
+    n_units = len(units)
+    if n_units == 0 or sum(m for _, _, m, _ in units) <= 0.0:
+        dense = np.zeros(len(coordinates), dtype=np.int64)
+        n_units = 1
+    cursor = 0
+    for lo, hi in slices:
+        length = hi - lo
+        unit_of[lo:hi] = dense[cursor : cursor + length]
+        cursor += length
+    return unit_of, n_units
+
+
+def _same_unit_partition(unit_init: np.ndarray, unit_est: np.ndarray, terms, used: np.ndarray) -> bool:
+    """Whether ``unit_init`` and ``unit_est`` induce the exact same site-to-unit partition on the ``used`` contigs."""
+    bounds = np.concatenate(([0], np.cumsum(np.asarray(terms.chromosome_sites, dtype=np.int64))))
+    init_parts: list[np.ndarray] = []
+    est_parts: list[np.ndarray] = []
+    for c in range(len(bounds) - 1):
+        lo, hi = int(bounds[c]), int(bounds[c + 1])
+        if hi == lo or not used[c]:
+            continue
+        init_parts.append(unit_init[lo:hi])
+        est_parts.append(unit_est[lo:hi])
+    if not init_parts:
+        return True
+    u_init = np.concatenate(init_parts)
+    u_est = np.concatenate(est_parts)
+    _, inv_init = np.unique(u_init, return_inverse=True)
+    return bool(np.array_equal(inv_init, u_est))
 
 
 def estimate_rate(
@@ -675,11 +1009,18 @@ def estimate_rate(
     stands in for the fallback rate only); None: every contig. Per-chromosome values of the others are NaN."""
     rates = rate_grid(parameters)
     contigs = len(terms.chromosome_sites)
-    families = _family_tables(terms, family, parents, parameters, threads, contig_mask)
+    families, plans, class_weights, unit_of_init = _prepare_family_tables(
+        terms, family, parents, parameters, threads, contig_mask
+    )
     status = {item.family: "too_little_information" for item in families if item.table is None}
-    informative = [item for item in families if item.table is not None and item.sites > 0]
+    min_family_sites = max(2.0, min(50.0, 0.05 * float(parameters.minimum_determined_sites)))
+    informative = [item for item in families if item.table is not None and item.sites >= min_family_sites]
     status.update(
-        {item.family: "no_informative_sites" for item in families if item.table is not None and not item.sites > 0}
+        {
+            item.family: "no_informative_sites"
+            for item in families
+            if item.table is not None and not (item.sites >= min_family_sites)
+        }
     )
     kept, dropped = _exclude_inconsistent(informative, parameters.inconsistency_nats)
     status.update({f: "inconsistent" for f in dropped})
@@ -702,9 +1043,32 @@ def estimate_rate(
         _grid_argmax(rates, profile) if included and np.any(profile != profile[0]) else float("nan")
         for included, profile in zip(used, chromosome_profiles, strict=True)
     ])
-    Xu = np.stack([item.units for item in kept])  # [F, U, E, A, R]
-    occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
-    interval, kind = _bootstrap(np.ascontiguousarray(Xu[:, occupied]), rates, parameters)
+    # Partition bootstrap material units at the estimated rate rather than the supplied fallback map so a 10x-low
+    # fallback does not collapse units and a 10x-high fallback cannot fabricate fake units on < 5 true Morgans.
+    if np.isfinite(estimate) and estimate > 0.0:
+        unit_of_est, n_units_est = _estimated_units(terms, estimate, used)
+    else:
+        unit_of_est, n_units_est = unit_of_init, max(1, len(terms.ranges))
+    if _same_unit_partition(unit_of_init, unit_of_est, terms, used):
+        Xu = np.stack([item.units for item in kept])  # [F, U, E, A, R]
+        occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
+        n_occupied = len(occupied)
+        interval, kind = _bootstrap(np.ascontiguousarray(Xu[:, occupied]), rates, parameters)
+    elif n_units_est < parameters.minimum_interval_units:
+        # Fewer than minimum_interval_units estimated Morgans: family_unit bootstrap cannot run; family-only
+        # bootstrap (if len(kept) >= minimum_interval_units) needs only family totals already in X.
+        n_occupied = n_units_est
+        interval, kind = _bootstrap(np.ascontiguousarray(X.sum(axis=1, keepdims=True)), rates, parameters)
+    else:
+        kept_ids = {item.family for item in kept}
+        kept_plans = [plan for plan in plans if plan[0] in kept_ids]
+        _, est_unit_tables, _ = _tabulate_plans(
+            terms, kept_plans, class_weights, unit_of_est, n_units_est, parameters, threads, contig_mask
+        )
+        Xu = np.stack([est_unit_tables[item.family] for item in kept])
+        occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
+        n_occupied = len(occupied)
+        interval, kind = _bootstrap(np.ascontiguousarray(Xu[:, occupied]), rates, parameters)
     weights = np.asarray([2 * item.members for item in kept], dtype=np.float64)
     sites = float(np.sum(weights * np.asarray([item.sites for item in kept])) / np.sum(weights))
     meioses = int(weights.sum())
@@ -715,7 +1079,7 @@ def estimate_rate(
             f"weighted determined sites per pair {sites:.0f} < {parameters.minimum_determined_sites:.0f}"
         )
     elif kind == "none":
-        passed, reason = False, f"{len(occupied)} material units and {len(kept)} families: no interval"
+        passed, reason = False, f"{n_occupied} material units and {len(kept)} families: no interval"
     else:
         half = (interval[1] - interval[0]) / 2 / estimate
         label = kind.replace("_", " x ")

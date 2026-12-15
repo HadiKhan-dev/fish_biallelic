@@ -14,17 +14,24 @@ and reads its rate through ``outlier_rate_blocks``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.payload import from_payload, to_payload
-from ...contracts.roles import require_schema
 from ...core.errors import InvariantError
 from ...science.discovery.parameters import DiscoveryParameters
 from ...science.observation.parameters import ObservationParameters
 from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, read_items, resume
+from ...store.protocol import bound_payload_identity, resume
+from ..record_support import (
+    DerivationCache,
+    RecordReader,
+    dict_reader,
+    manifest_policy_and_ties,
+    result_reader_if_present,
+    stage_derivation,
+)
 
 OBSERVATION = "observation"
 SCHEMA = 6
@@ -47,16 +54,10 @@ def key(product: str) -> str:
     raise InvariantError(f"unknown observation record: {product}")
 
 
-@dataclass(frozen=True)
-class Reader:
-    identity: str
-    key: str
-    schema: int = SCHEMA
-    items: tuple | None = None
-
-    def decode(self, payload):
-        require_schema(payload, self.schema)
-        return dict(payload)
+def Reader(
+    identity: str, key: str, schema: int = SCHEMA, items: tuple[str, ...] | None = None
+) -> RecordReader[dict[str, Any]]:
+    return dict_reader(identity, key, schema=schema, items=items)
 
 
 def parameters(manifest: Mapping[str, Any]) -> tuple[DiscoveryParameters, ObservationParameters]:
@@ -78,20 +79,25 @@ def _identities(store, manifest) -> dict:
         # pilot_counts partitions every analysed contig's blocks on its configured map before sharing out pilot counts.
         inputs[c + "/genetic_map"] = manifest["map_identities"][c]
     discovery, observation = parameters(manifest)
-    policy = NumericalPolicy(**manifest["numerical_policy"])
+    policy, ties = manifest_policy_and_ties(manifest)
     code = code_dependency_identity(CODE_ROOTS)
 
     def identity(which, scope=None, upstream=None):
-        return Derivation(
-            code,
+        return stage_derivation(
+            CODE_ROOTS,
             dict(
-                product=which, contig=scope, contigs=contigs, discovery=to_payload(discovery),
-                observation=to_payload(observation), schema=SCHEMA,
+                product=which,
+                contig=scope,
+                contigs=contigs,
+                discovery=to_payload(discovery),
+                observation=to_payload(observation),
+                schema=SCHEMA,
             ),
-            policy,
             dict(inputs, **(upstream or {})),
-            tie_reverse=manifest["ties"]["reverse"],
-            tie_keep=tuple(manifest["ties"]["keep"]),
+            policy=policy,
+            reverse=ties.reverse,
+            keep=ties.keep,
+            code=code,
         ).identity
 
     # Shared pilot block counts bind every analysed contig's evidence and configured map once (tasks.pilot_counts);
@@ -104,40 +110,22 @@ def _identities(store, manifest) -> dict:
     return out
 
 
-_CACHE: dict[tuple, dict] = {}
+_CACHE: DerivationCache[dict] = DerivationCache(require_fixed=False)
 
 
 def identities(store, manifest) -> dict:
-    """_identities, cached per process (keyed by store root, namespace location, contig payload bindings and manifest)."""
-    import os
-    from ...core.digest import json_digest, jsonable
-    from ...store.identity import pin_generation
-    from ...store.protocol import bound_payload_identity
-
+    """_identities, cached per process (keyed by store binding, contig payload bindings and manifest)."""
     contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
     payloads = tuple(bound_payload_identity(store.contig(c)) for c in contigs)
-    location = getattr(store, "location", None)
-    location_key = (
-        None
-        if location is None
-        else (
-            os.path.realpath(str(location.root)),
-            location.namespace,
-            tuple(location.keys),
-            tuple(location.prefixes),
-            json_digest(jsonable(dict(location.manifest_fields))),
-        )
+    found = _CACHE.get_or_compute(
+        store,
+        manifest,
+        ("identities",),
+        lambda: _identities(store, manifest),
+        contigs=contigs,
+        extra=(payloads,),
     )
-    cache_key = (
-        os.path.realpath(str(store.root)),
-        location_key,
-        payloads,
-        json_digest(jsonable(dict(manifest))),
-        pin_generation(),
-    )
-    found = _CACHE.get(cache_key)
-    if found is None:
-        found = _CACHE[cache_key] = _identities(store, manifest)
+    assert found is not None
     return found
 
 
@@ -165,10 +153,13 @@ def load(store, manifest) -> dict:
 
 def result_reader(store, manifest, *, product: str = OBSERVATION, contig: str | None = None):
     file = store.run if contig is None else store.contig(contig)
-    request = expected(store, manifest, product=product, contig=contig)
-    if not file.has(request.key):
-        return None
-    return request if read_items(file, request.key, request.identity, ("schema",)) is not None else None
+    record_key = key(product)
+    return result_reader_if_present(
+        file,
+        record_key,
+        lambda: expected(store, manifest, product=product, contig=contig),
+        verify_identity=True,
+    )
 
 
 def allele_misread() -> float:

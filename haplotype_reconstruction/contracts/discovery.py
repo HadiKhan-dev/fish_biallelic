@@ -37,19 +37,27 @@ class DiscoveryPlan:
     """
 
     schema: int = schema_field(2)
-    blocks: int = record_field("state", units="block", dtype="int")
-    block_spans: NDArray[np.int64] = record_field("state", axes=("B", "2"), units="site", dtype="int64")
+    blocks: int = record_field("state", units="block")
+    block_spans: NDArray[np.int64] = record_field("state", units="site")
 
     def __post_init__(self) -> None:
         if type(self.blocks) is not int or self.blocks < 0:
             raise InvariantError("discovery block count must be a nonnegative integer")
-        spans = np.asarray(self.block_spans, np.int64)
+        raw = np.asarray(self.block_spans)
+        if raw.size and (raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer)):
+            raise InvariantError(f"discovery plan block_spans must have integer dtype; got {raw.dtype}")
+        spans = np.asarray(raw, np.int64)
         if spans.size == 0 and (spans.ndim == 1 or (spans.ndim == 2 and spans.shape[1] == 2)):
             spans = spans.reshape(0, 2)
         elif spans.ndim != 2 or spans.shape[1] != 2:
             raise InvariantError(f"discovery plan block_spans must have shape (B, 2); got {spans.shape}")
         if len(spans) != self.blocks:
             raise InvariantError(f"discovery plan block_spans length {len(spans)} != blocks {self.blocks}")
+        if len(spans):
+            if np.any(spans[:, 0] < 0) or np.any(spans[:, 1] <= spans[:, 0]):
+                raise InvariantError("discovery plan block_spans must satisfy 0 <= start < stop")
+            if len(spans) > 1 and np.any(spans[1:, 0] < spans[:-1, 1]):
+                raise InvariantError("discovery plan block_spans must be ordered and non-overlapping")
         object.__setattr__(self, "block_spans", frozen_array(spans, np.int64))
 
 
@@ -57,11 +65,11 @@ class DiscoveryPlan:
 class DiscoveryOmission:
     """A whole omitted search class/component, in first-occurrence order (DI25)."""
 
-    kind: str = record_field("state", dtype="str")
-    cause: str = record_field("state", dtype="str")
-    count: int = record_field("state", dtype="int", units="count")
-    scope: str = record_field("state", dtype="str")
-    count_kind: str = record_field("state", dtype="str")
+    kind: str = record_field("state")
+    cause: str = record_field("state")
+    count: int = record_field("state", units="count")
+    scope: str = record_field("state")
+    count_kind: str = record_field("state")
 
 
 @dataclass(frozen=True)
@@ -79,31 +87,29 @@ class DiscoverySearchStatus:
     Timings and tie events are supplied separately by the science diagnostics.
     """
 
-    k_values: NDArray[np.int16] = record_field("state", axes=("R",), units="1", dtype="int16")
-    k_log_scores: NDArray[np.float64] = record_field("state", axes=("R",), units="nats", dtype="float64")
-    natural_k_ceiling: int = record_field("state", axes=(), units="1", dtype="int")
-    expansions: int = record_field("state", axes=(), units="1", dtype="int")
-    data_starts: int = record_field("state", axes=(), units="1", dtype="int")
-    exact_scores: int = record_field("state", axes=(), units="1", dtype="int")
-    exact_score_cache_hits: int = record_field("state", axes=(), units="1", dtype="int")
-    residual_calls: int = record_field("state", axes=(), units="1", dtype="int")
-    residual_rows: int = record_field("state", axes=(), units="1", dtype="int")
-    limits: tuple[str, ...] = record_field("state", axes=(), units="1", dtype="tuple[str, ...]")
-    heuristic_gauge_cuts: bool = record_field("state", axes=(), units="1", dtype="bool")
-    stop_reason: str = record_field("state", axes=(), units="1", dtype="str")
-    certified: bool = record_field("state", axes=(), units="1", dtype="bool")
-    tie_quantum: float = record_field("state", axes=(), units="nats", dtype="float64", default=0.0)
-    ambiguous: bool = record_field("call", axes=(), units="1", dtype="bool", default=False)
-    tied_alternatives: int = record_field("call", axes=(), units="1", dtype="int", default=0)
-    score_margin: float = record_field("state", axes=(), units="nats", dtype="float64", default=math.inf)
-    search_incomplete: bool = record_field("state", axes=(), units="1", dtype="bool", default=False)
-    omissions: tuple[DiscoveryOmission, ...] = record_field(
-        "state", axes=(), units="1", dtype="tuple[DiscoveryOmission, ...]", default=()
-    )
-    unresolved: bool = record_field("call", axes=(), units="1", dtype="bool", default=False)
-    archive_max_k: int | None = record_field("state", axes=(), units="1", dtype="int | None", default=None)
-    shadow_merged: bool = record_field("state", axes=(), units="1", dtype="bool", default=False)
-    shadow_merge_delta_nats: float = record_field("state", axes=(), units="nats", dtype="float64", default=0.0)
+    k_values: NDArray[np.int16] = record_field("state")
+    k_log_scores: NDArray[np.float64] = record_field("state", units="nats")
+    natural_k_ceiling: int = record_field("state")
+    expansions: int = record_field("state")
+    data_starts: int = record_field("state")
+    exact_scores: int = record_field("state")
+    exact_score_cache_hits: int = record_field("state")
+    residual_calls: int = record_field("state")
+    residual_rows: int = record_field("state")
+    limits: tuple[str, ...] = record_field("state")
+    heuristic_gauge_cuts: bool = record_field("state")
+    stop_reason: str = record_field("state")
+    certified: bool = record_field("state")
+    tie_quantum: float = record_field("state", units="nats", default=0.0)
+    ambiguous: bool = record_field("call", default=False)
+    tied_alternatives: int = record_field("call", default=0)
+    score_margin: float = record_field("state", units="nats", default=math.inf)
+    search_incomplete: bool = record_field("state", default=False)
+    omissions: tuple[DiscoveryOmission, ...] = record_field("state", default=())
+    unresolved: bool = record_field("call", default=False)
+    archive_max_k: int | None = record_field("state", default=None)
+    shadow_merged: bool = record_field("state", default=False)
+    shadow_merge_delta_nats: float = record_field("state", units="nats", default=0.0)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -127,35 +133,31 @@ class DiscoveredBlock:
     """
 
     schema: int = schema_field(1)
-    block: int = record_field("obs", axes=(), units="1", dtype="int")
-    site_start: int = record_field("obs", axes=(), units="1", dtype="int")
-    positions: NDArray[np.int64] = record_field("obs", axes=("L",), units="bp", dtype="int64")
-    kept: NDArray[np.bool_] = record_field("obs", axes=("L",), units="1", dtype="bool")
-    latent: NDArray[np.int8] = record_field("state", axes=("K", "L_kept"), units="1", dtype="int8")
-    calls: NDArray[np.int8] = record_field("call", axes=("K", "L"), units="1", dtype="int8")
-    alt_probability: NDArray[np.float64] = record_field("state", axes=("K", "L"), units="probability", dtype="float64")
-    support: NDArray[np.int32] = record_field("report", axes=("K", "L"), units="count", dtype="int32")
-    unknown_mass: float = record_field("state", axes=(), units="1", dtype="float")
-    unknown_copies: float = record_field("state", axes=(), units="count", dtype="float64")
-    copies: int = record_field("state", axes=(), units="count", dtype="int")
-    nll: float = record_field("state", axes=(), units="nats", dtype="float64")
-    search: DiscoverySearchStatus = record_field("state", axes=(), units="1", dtype="DiscoverySearchStatus")
-    latent_unknown: NDArray[np.bool_] | None = record_field(
-        "state", axes=("K", "L_kept"), units="1", dtype="bool", default=None
-    )
-    tied_panels: tuple[NDArray[np.int8], ...] = record_field(
-        "call", axes=("T", "K", "L_kept"), units="1", dtype="tuple[int8]", default=()
-    )
+    block: int = record_field("obs")
+    site_start: int = record_field("obs")
+    positions: NDArray[np.int64] = record_field("obs", units="bp")
+    kept: NDArray[np.bool_] = record_field("obs")
+    latent: NDArray[np.int8] = record_field("state")
+    calls: NDArray[np.int8] = record_field("call")
+    alt_probability: NDArray[np.float64] = record_field("state", units="probability")
+    support: NDArray[np.int32] = record_field("report", units="count")
+    unknown_mass: float = record_field("state")
+    unknown_copies: float = record_field("state", units="count")
+    copies: int = record_field("state", units="count")
+    nll: float = record_field("state", units="nats")
+    search: DiscoverySearchStatus = record_field("state")
+    latent_unknown: NDArray[np.bool_] | None = record_field("state", default=None)
+    tied_panels: tuple[NDArray[np.int8], ...] = record_field("call", default=())
     tied_panel_nll: NDArray[np.float64] = record_field(
-        "state", axes=("T",), units="nats", dtype="float64", default_factory=lambda: np.empty(0, np.float64)
+        "state",
+        units="nats",
+        default_factory=lambda: np.empty(0, np.float64),
     )
-    tied_unknown: tuple[NDArray[np.bool_], ...] = record_field(
-        "call", axes=("T", "K", "L_kept"), units="1", dtype="tuple[bool]", default=()
-    )
+    tied_unknown: tuple[NDArray[np.bool_], ...] = record_field("call", default=())
 
-    ambiguous: bool = record_field("call", dtype="bool", init=False)
-    tied_alternatives: int = record_field("call", dtype="int", init=False)
-    unresolved: bool = record_field("call", dtype="bool", init=False)
+    ambiguous: bool = record_field("call", init=False)
+    tied_alternatives: int = record_field("call", init=False)
+    unresolved: bool = record_field("call", init=False)
 
     @property
     def founders(self) -> int:
@@ -185,11 +187,11 @@ class DiscoveryBlockResult:
     """
 
     schema: int = schema_field(BLOCK_SCHEMA)
-    block: int = record_field("state", dtype="int", units="block")
-    kind: Literal["uninformative", "discovered"] = record_field("state", dtype="str")
-    result: DiscoveredBlock | None = record_field("state", dtype="DiscoveredBlock | None")
-    unknown_copies: float = record_field("state", dtype="float64", units="count", init=False)
-    copies: int = record_field("state", dtype="int", units="count", init=False)
+    block: int = record_field("state", units="block")
+    kind: Literal["uninformative", "discovered"] = record_field("state")
+    result: DiscoveredBlock | None = record_field("state")
+    unknown_copies: float = record_field("state", units="count", init=False)
+    copies: int = record_field("state", units="count", init=False)
 
     def __post_init__(self) -> None:
         if self.kind not in ("uninformative", "discovered"):
@@ -213,8 +215,8 @@ class UnexplainedCopyEstimate:
     depth summed over the contig's discovered blocks (DiscoveryBlockResult.unknown_copies, .copies); ``mass`` is
     (x + 1/2) / (n + 1) (science.shared.misfit.copy_mass_estimate)."""
 
-    unknown_copies: float = record_field("state", dtype="float64", units="count")
-    copies: int = record_field("state", dtype="int", units="count")
+    unknown_copies: float = record_field("state", units="count")
+    copies: int = record_field("state", units="count")
 
     def __post_init__(self) -> None:
         u = float(self.unknown_copies)

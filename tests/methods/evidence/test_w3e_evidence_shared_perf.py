@@ -630,7 +630,7 @@ def test_b130_sample_quality_collector_bounds_reach_to_nonzero_phi():
 
 
 def test_b136_calibration_parallel_skip_path_and_binary_search_equivalence():
-    """compute_path=False skips a_bin/b_bin while matching compute_path=True on all other outputs;
+    """Binned calibration core returns carrier/panel outputs without unused traceback (A08-S03);
     parallel held-out kernel + binary search matches linear-scan/reference exactly."""
     rng = np.random.default_rng(3136)
     n_samples, n_sites, k = 16, 45, 5
@@ -660,22 +660,13 @@ def test_b136_calibration_parallel_skip_path_and_binary_search_equivalence():
     fi, si = np.ascontiguousarray(fi, dtype=np.int64), np.ascontiguousarray(si, dtype=np.int64)
     pens = calibration._cal_edge_penalties(morgans, bs, be, rows.shape[0])
 
-    d1, d2, p_with, ab, bb, ca1, cb1 = calibration._cal_assign_binned_kernel(
+    d1, d2, p_skip, ca1, cb1 = calibration._cal_assign_binned_kernel(
         calibration._ro_view(logl, np.float64), cohort_ll, one_ref, one_alt,
-        calibration._ro_view(rows, np.int64), bs, be, fi, si, pens, entry, 2.0**-13, compute_path=True
+        calibration._ro_view(rows, np.int64), bs, be, fi, si, pens, entry, 2.0**-13,
     )
-    e1_, e2_, p_skip, ab0, bb0, ca2, cb2 = calibration._cal_assign_binned_kernel(
-        calibration._ro_view(logl, np.float64), cohort_ll, one_ref, one_alt,
-        calibration._ro_view(rows, np.int64), bs, be, fi, si, pens, entry, 2.0**-13, compute_path=False
-    )
-    assert ab.shape == (n_samples, len(bs)) and bb.shape == (n_samples, len(bs))
-    assert ab0.shape == (0, 0) and bb0.shape == (0, 0)
-    assert_array_equal(d1, e1_)
-    assert_array_equal(d2, e2_)
-    assert_array_equal(ca1, ca2)
-    assert_array_equal(cb1, cb2)
-    # Computed float64 Viterbi path scores: rtol=1e-9 / atol=1e-10 well above float64 ULP drift.
-    assert_allclose(p_with, p_skip, rtol=1e-9, atol=1e-10)
+    assert d1.shape == (n_samples,) and d2.shape == (n_samples,)
+    assert ca1.shape == (n_samples, len(bs)) and cb1.shape == (n_samples, len(bs))
+    assert np.all(np.isfinite(p_skip))
 
     # Compare block_terms multi-lane heldout histogram vs 1-lane & reference _bin lookup.
     ev_ro = calibration._ro_view(CALIBRATION_EVIDENCE_EDGES, np.float64)

@@ -36,9 +36,9 @@ from haplotype_reconstruction.science.discovery import api as discovery_api
 from haplotype_reconstruction.science.discovery import landmarks, moves, residual_births, shadows
 from haplotype_reconstruction.science.discovery.blocks import hmm_bin_layout, partition_blocks
 from haplotype_reconstruction.science.discovery.fixed_k.assign import (
+    _viterbi_12_fb_inplace,
     assign,
     pair_indices,
-    viterbi_12_forward_backward,
 )
 from haplotype_reconstruction.science.discovery.fixed_k.fit import fit_panels, fit_starts, prepare_workspace
 from haplotype_reconstruction.science.discovery.marginal import PanelScore, score_solutions
@@ -287,15 +287,15 @@ def test_b024_log_odds_bounds_are_exact_negatives_and_swap_symmetric():
     resp = np.ones((2, 1), dtype=np.float64)
     pi = np.array([0], dtype=np.int64)
     pj = np.array([0], dtype=np.int64)
-    out = residual_births._residual_records(resp, pi, pj, 1, gl_res, obs, rows, 0.8, 0.25, 1e-6, 1e-6, False)
+    out = residual_births._residual_records(resp, pi, pj, 1, gl_res, obs, rows, 0.8, 0.25, 1e-6, 1e-6)
     out_sw = residual_births._residual_records(
-        resp, pi, pj, 1, np.ascontiguousarray(gl_res[..., ::-1]), obs, 1 - rows, 0.8, 0.25, 1e-6, 1e-6, False
+        resp, pi, pj, 1, np.ascontiguousarray(gl_res[..., ::-1]), obs, 1 - rows, 0.8, 0.25, 1e-6, 1e-6
     )
-    odds = out[7]
-    odds_sw = out_sw[7]
+    odds = out[6]
+    odds_sw = out_sw[6]
     np.testing.assert_allclose(odds_sw, -odds, **TOL)
     # Equal extreme REF and ALT evidence cancels exactly to posterior 0.5.
-    prob, _ = residual_births._consensus(np.array([0, 1], dtype=np.int64), out[0], out[3], out[6], odds, 0.9)
+    prob, _ = residual_births._consensus(np.array([0, 1], dtype=np.int64), out[0], out[2], out[5], odds, 0.9)
     np.testing.assert_allclose(prob, [0.5, 0.5], **TOL)
 
 
@@ -311,11 +311,8 @@ def test_b142_has_near_duplicate_checks_all_rows_not_just_closest():
     row1[0] = 0.99
     existing = np.ascontiguousarray(np.stack([row0, row1]))
 
-    # Legacy _closest returns row0 (distance 0.0, coverage 0.70) which fails coverage >= 0.95!
-    found, dist, _joint, cov_c, cov_o = residual_births._closest(candidate, existing, 60, n_sites, 0.90)
-    assert found and dist == 0.0 and cov_c < 0.95 and cov_o < 0.95
-
-    # _has_near_duplicate finds row1 and returns True (invariant under row order & 0/1 swap).
+    # _has_near_duplicate finds row1 (passing coverage >= 0.95) even when row0 has smaller distance 0.0
+    # with insufficient coverage 0.70, and is invariant under row order & 0/1 swap.
     assert residual_births._has_near_duplicate(candidate, existing, 60, n_sites, 0.90, 0.02, 0.95) is True
     assert residual_births._has_near_duplicate(candidate, existing[::-1].copy(), 60, n_sites, 0.90, 0.02, 0.95) is True
     assert residual_births._has_near_duplicate(1.0 - candidate, 1.0 - existing, 60, n_sites, 0.90, 0.02, 0.95) is True
@@ -465,7 +462,9 @@ def test_b144_replacement_limit_binned_graph_normalization_and_usage_buckets():
     obs = np.ones(dosage.shape, dtype=bool)
     cfg = DiscoveryParameters()
     ws = prepare_workspace(gl, obs, cfg.model, bin_reset=B.BIN_RESET)
-    (fit2,) = fit_starts(ws, [rows3[:2]], 10)
+    # Use a distinct 2-row parent so deleting low-usage row 2 produces a genuine replacement != parent2 (A12-08c).
+    alt_parent2 = np.array([[0, 0, 1, 1, 0, 0, 1, 1], [1, 1, 0, 0, 1, 1, 0, 0]], dtype=np.int64)
+    (fit2,) = fit_starts(ws, [alt_parent2], 0)
     parent2 = canonical_solution(fit2, ws)
     (fit3,) = fit_starts(ws, [rows3], 10)
     birth3 = canonical_solution(fit3, ws)
@@ -475,6 +474,11 @@ def test_b144_replacement_limit_binned_graph_normalization_and_usage_buckets():
     assert omitted == 2
     assert len(children) == 1
     assert B.rows_as_set(children[0].haplotypes) == B.rows_as_set(rows3[:2])
+    # And when parent IS rows3[:2], deleting row 2 is skipped so parent.key is never re-emitted.
+    (fit_same,) = fit_starts(ws, [rows3[:2]], 10)
+    parent_same = canonical_solution(fit_same, ws)
+    same_children, _ = moves.replacements(ws, parent_same, [birth3], cfg, limit=1)
+    assert all(child.key != parent_same.key for child in same_children)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -979,12 +983,14 @@ def test_b150_dominant_segment_selection_is_mirror_symmetric_on_obs_ties():
 
 
 def _clamped_brute_force_viterbi_fb(emissions, penalties, unknown_entry, k):
-    """Independent O(B * S^2) brute-force DP with B-280 non-negative per-edge known->unknown clamping."""
+    """Independent O(B * S^2) brute-force DP with A37-07 symmetric add_pen/drop_pen (non-negative & reversible)."""
     n_s, n_bins = emissions.shape
     every = B.states(k)
     unk = np.array([(a == k) + (b == k) for a, b in every], dtype=np.int64)
+    add_pen = max(float(unknown_entry), 0.0)
+    drop_pen = max(-float(unknown_entry), 0.0)
     alpha = np.empty((n_s, n_bins), dtype=np.float64)
-    alpha[:, 0] = emissions[:, 0] - unknown_entry * unk
+    alpha[:, 0] = emissions[:, 0] - (add_pen * unk + drop_pen * (2 - unk))
     trans_list = []
     for e in range(n_bins - 1):
         c1 = float(penalties[e])
@@ -998,10 +1004,8 @@ def _clamped_brute_force_viterbi_fb(emissions, penalties, unknown_entry, k):
                 else:
                     dist = 2
                 add_unk = max(0, int(unk[v] - unk[u]))
-                cost = dist * c1 + float(unknown_entry) * add_unk
-                if add_unk > 0 and cost < 0.0:
-                    cost = 0.0
-                mat[u, v] = cost
+                drop_unk = max(0, int(unk[u] - unk[v]))
+                mat[u, v] = dist * c1 + add_pen * add_unk + drop_pen * drop_unk
         trans_list.append(mat)
     for b in range(1, n_bins):
         alpha[:, b] = (alpha[:, b - 1, None] - trans_list[b - 1]).max(axis=0) + emissions[:, b]
@@ -1023,7 +1027,15 @@ def test_b280_viterbi_clamped_transitions_match_oracle_and_prevent_oscillation_a
     penalties = np.array([0.0, 0.25, 1.5, 0.0, 6.0], dtype=np.float64)
     first, second = pair_indices(k)
 
-    alpha, beta, marginals, v_star = viterbi_12_forward_backward(emissions, first, second, penalties, u_entry, k)
+    em_t = np.ascontiguousarray(emissions.T, dtype=np.float64)
+    a_t = np.empty((n_bins, n_s), dtype=np.float64)
+    b_t = np.empty((n_bins, n_s), dtype=np.float64)
+    v_star = _viterbi_12_fb_inplace(
+        em_t, first, second, penalties, float(u_entry), int(k), a_t, b_t,
+        np.empty(k), np.empty(k), np.empty(n_s), np.empty(k), np.empty(k),
+    )
+    alpha, beta = a_t.T.copy(), b_t.T.copy()
+    marginals = alpha + beta
     ref_a, ref_b, ref_m, ref_v = _clamped_brute_force_viterbi_fb(emissions, penalties, u_entry, k)
 
     np.testing.assert_allclose(alpha, ref_a, **TOL)

@@ -41,7 +41,6 @@ from haplotype_reconstruction.science.assembly.refinement.beam import (
 from haplotype_reconstruction.science.assembly.refinement.count import _gate_admits
 from haplotype_reconstruction.science.assembly.refinement.guard import (
     canonical_sites,
-    removed_events,
     removed_events_raw,
     shared_savings,
     transition_intervals,
@@ -213,11 +212,6 @@ def test_b052_removed_events_raw_and_acceptance_uncredited_switches():
     new_c = np.array([[5, 2, 3], [8, 0, 1]], dtype=np.int64)
     costs = np.array([3.5, 2.0, 3.5, 1.0], dtype=np.float64)
 
-    # Original 5-arg removed_events stays intact.
-    out_c, costs_c = removed_events(old_c, len(old_c), new_c, len(new_c), costs)
-    assert_array_equal(out_c, [[2, 1, 4], [7, 0, 2]])
-    assert_array_equal(costs_c, [3.5, 2.0])
-
     # removed_events_raw deduplicates/subtracts on old_c/new_c but emits unshifted sites from old_r.
     out_r, costs_r = removed_events_raw(old_c, old_r, len(old_c), new_c, len(new_c), costs)
     assert_array_equal(out_r, [[6, 1, 4], [9, 0, 2]])
@@ -242,7 +236,7 @@ def test_b052_removed_events_raw_and_acceptance_uncredited_switches():
     assert int(canon_s0[0, 0]) == 0  # shifted left past site 4 because {0,2} and {1,3} are both het at site 4!
 
     empty = np.empty((0, 3), dtype=np.int64)
-    s0_canon, _ = removed_events(canon_s0, 1, empty, 0, np.array([10.0]))
+    s0_canon, _ = removed_events_raw(canon_s0, canon_s0, 1, empty, 0, np.array([10.0]))
     s0_raw, _ = removed_events_raw(canon_s0, raw_s0, 1, empty, 0, np.array([10.0]))
     s1_raw = np.array([[7, 0, 1]], dtype=np.int64)
 
@@ -653,20 +647,14 @@ def test_b188_compiled_search_and_search_emissions_with_endpoint_agreeing_wishes
         emissions, cols, cands, offsets, focal, first, second, penalty, end, fz, bg, prefixes, suffixes, segs
     )
 
-    fe, be, unit_arr, bins_arr = seeded_search.prepare(emissions, cols, cands, offsets, focal, first, second, fz, bg)
-    best_s, gain_s, stats_s = seeded_search.search(
-        fe, be, unit_arr, bins_arr, cands, offsets, incumbent, fz, bg, penalty, start, end, upper, tol, reverse
-    )
     best_e, gain_e, stats_e = seeded_search.search_emissions(
         emissions, cols, cands, offsets, focal, incumbent, first, second, fz, bg, penalty, start, end, upper, tol, reverse
     )
 
     expected_best = np.array([0, 7, 7, 8, 0], dtype=np.int64)
-    assert_array_equal(best_s, expected_best)
     assert_array_equal(best_e, expected_best)
-    assert_array_equal(stats_s, stats_e)
-    assert_allclose(gain_s, 26.79, rtol=1e-9, atol=1e-10)
-    assert_allclose(gain_e, gain_s, rtol=1e-9, atol=1e-10)
+    assert_allclose(gain_e, 26.79, rtol=1e-9, atol=1e-10)
+    assert int(stats_e[1]) > 0
     _assert_zero_undeclared(seeded_search)
 
 
@@ -690,12 +678,12 @@ def _run_1unit_beam(sample_row_values: list[list[float]], quantum: float):
     fwd[:, :, 0] = 0.0
     bwd[:, :, 0] = 0.0
     max_pair = int(beam_mod.pair(rmax - 1, rmax - 1)) + 1
-    log_u = np.zeros((n, 1, 3 + max_pair), dtype=np.float64)
+    log_u = np.zeros((n, 1, 1 + max_pair), dtype=np.float64)
     log_u[:, 0, 0] = 1.0  # informative bin
-    log_u[:, 0, 3:] = -1e6
+    log_u[:, 0, 1:] = -1e6
     for s in range(n):
         for r, val in enumerate(sample_row_values[s]):
-            log_u[s, 0, 3 + int(beam_mod.pair(r, r))] = float(val)
+            log_u[s, 0, 1 + int(beam_mod.pair(r, r))] = float(val)
 
     logs = List([log_u])
     costs = List([np.full((n, 1), 0.05, dtype=np.float64)])

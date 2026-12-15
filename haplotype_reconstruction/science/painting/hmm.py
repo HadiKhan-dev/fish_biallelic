@@ -14,9 +14,9 @@ runs in a fixed order, so results do not depend on the thread count.
 from __future__ import annotations
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
-from ...core.kernels import kernel
+from ...core.kernels import kernel, overload_table
 
 from .parameters import INFORMATIVE_SPREAD as INFORMATIVE_SPREAD
 # Viterbi predecessor scores within the tie quantum are tied. Back-pointers prefer fewer track changes (per
@@ -29,217 +29,30 @@ from .parameters import INFORMATIVE_SPREAD as INFORMATIVE_SPREAD
 
 
 # Supported layouts for typed stage routes.
-_OVERLOADS = {
-    "_minimum_switch_counts": ((types.Array(types.int32, 3, "C", readonly=False, aligned=True),),),
-    "reset_max_values": (
-        (
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-            types.boolean,
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.float64, 1, "C", readonly=False, aligned=True),
+_OVERLOADS = overload_table(
+    {
+        "_minimum_switch_counts": "i32[3]",
+        "reset_max_values": "f64[1]*3, i64, b, f64[1], f64[1]",
+        "_allele_visible_change": ("i32, i32, i64, i32[2], i64", "i64*3, i32[2], i64"),
+        "parsimonious_track_order": "i32[3], i32[2], i64",
+        "direct_support": (
+            "i32[3], i8[2], b[2], i64[1], i64[1], i64",
+            "i32[3], i8[2]:ro, b[2], i64[1]:ro, i64[1]:ro, i64",
         ),
-    ),
-    "_allele_visible_change": (
-        (
-            types.int32,
-            types.int32,
-            types.int64,
-            types.Array(types.int32, 2, "C", readonly=False, aligned=True),
-            types.int64,
+        "_distinguishable": (
+            "i32*3, i64, lit(0)|i64, i8[2], b[2]:?, i64[1], i64[1], i64",
+            "i32*3, i64, lit(0)|i64, i8[2]:ro, b[2]:?, i64[1]:ro, i64[1]:ro, i64",
         ),
-        (
-            types.int64,
-            types.int64,
-            types.int64,
-            types.Array(types.int32, 2, "C", readonly=False, aligned=True),
-            types.int64,
+        "switch_interval_masks": (
+            "i32[3], i8[2], b[2]:?, i64[1], i64[1], i64",
+            "i32[3], i8[2]:ro, b[2]:?, i64[1]:ro, i64[1]:ro, i64",
         ),
-    ),
-    "parsimonious_track_order": (
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int32, 2, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-    "direct_support": (
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_distinguishable": (
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.literal(0),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.literal(0),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.literal(0),
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.literal(0),
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.int64,
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.int64,
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.int64,
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-        (
-            types.int32,
-            types.int32,
-            types.int32,
-            types.int64,
-            types.int64,
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-    ),
-    "switch_interval_masks": (
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-        (
-            types.Array(types.int32, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.boolean, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.int64,
-        ),
-    ),
-    "_bit_count": ((types.int64,),),
-    "combine_candidate_masks": (
-        (
-            types.Array(types.int64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 3, "C", readonly=False, aligned=True),
-        ),
-    ),
-    "_mask_change": (
-        (
-            types.int64,
-            types.int64,
-            types.int64,
-            types.Array(types.int32, 2, "C", readonly=False, aligned=True),
-            types.int64,
-            types.int64,
-        ),
-    ),
-    "canonical_track_order": (
-        (
-            types.Array(types.int64, 3, "C", readonly=False, aligned=True),
-            types.Array(types.int32, 2, "C", readonly=False, aligned=True),
-            types.int64,
-        ),
-    ),
-}
+        "_bit_count": "i64",
+        "combine_candidate_masks": "i64[3], i64[3]",
+        "_mask_change": "i64*3, i32[2], i64, i64",
+        "canonical_track_order": "i64[3], i32[2], i64",
+    }
+)
 
 
 @kernel(overloads=_OVERLOADS["reset_max_values"], cache=True, inline="always", nogil=True)

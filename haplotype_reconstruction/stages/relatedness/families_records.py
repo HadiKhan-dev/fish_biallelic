@@ -15,10 +15,17 @@ from ...contracts.relatedness import RelatednessFamilies
 from ...core.errors import InputError
 from ...science.relatedness.parameters import FamilyParameters, RateParameters
 from ...store.container import CheckpointFile, RecordInfo
-from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy
+from ...store.protocol import NumericalPolicy
 from ...store.store import CheckpointStore
 from ..framework import load_product, publish_product
+from ..record_support import (
+    DataclassAdapter,
+    RecordReader,
+    dataclass_reader,
+    manifest_policy_and_ties,
+    result_reader_if_present,
+    stage_derivation,
+)
 from .evidence_pass import EvidenceInput, bound_upstream, upstream_identities
 
 __all__ = ["KEY", "SCHEMA", "CODE_ROOTS", "Adapter", "identity", "write", "load", "Reader", "expected", "result_reader"]
@@ -34,16 +41,12 @@ CODE_ROOTS = (
 )
 
 
-class Adapter:
+@dataclass(frozen=True)
+class Adapter(DataclassAdapter[RelatednessFamilies]):
     """Versioned plain-payload adapter; decoded arrays are read-only."""
 
-    schema = SCHEMA
-
-    def encode(self, product: RelatednessFamilies) -> Mapping[str, Any]:
-        return to_payload(product)
-
-    def decode(self, payload: Mapping[str, Any]) -> RelatednessFamilies:
-        return from_payload(RelatednessFamilies, payload)
+    record_type: type[RelatednessFamilies] = RelatednessFamilies
+    schema: int = SCHEMA
 
 
 _ADAPTER = Adapter()
@@ -83,17 +86,12 @@ def _bound_identity(
     numerical_policy: NumericalPolicy | None = None,
     reverse: bool = False,
 ) -> str:
-    return Derivation(
-        code=code_dependency_identity(CODE_ROOTS),
-        parameters=dict(
-            families=parameters,
-            rate=rate,
-            sample_ids=sample_ids,
-            contigs=contigs,
-        ),
-        numerical_policy=numerical_policy or NumericalPolicy.current(),
-        inputs=upstream,
-        tie_reverse=reverse,
+    return stage_derivation(
+        CODE_ROOTS,
+        dict(families=parameters, rate=rate, sample_ids=sample_ids, contigs=contigs),
+        upstream,
+        policy=numerical_policy,
+        reverse=reverse,
         schema=SCHEMA,
     ).identity
 
@@ -106,17 +104,19 @@ def load(file: CheckpointFile, derivation: str) -> RelatednessFamilies | None:
     return load_product(file, KEY, derivation, _ADAPTER)
 
 
-@dataclass(frozen=True)
-class Reader(Adapter):
+def Reader(identity: str, key: str = KEY) -> RecordReader[RelatednessFamilies]:
     """Structural Results.ProductReader; expected identity is rebuilt from bound inputs."""
-
-    identity: str
-    key: str = KEY
+    return dataclass_reader(RelatednessFamilies, identity, key, schema=SCHEMA)
 
 
 def expected(
-    store: CheckpointStore, manifest: Mapping[str, Any], *, product: str, contig: str | None = None, upstream: Mapping[str, str] | None = None
-) -> Reader:
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    *,
+    product: str,
+    contig: str | None = None,
+    upstream: Mapping[str, str] | None = None,
+) -> RecordReader[RelatednessFamilies]:
     """Rebuild this run record's derivation without opening original evidence or map files."""
     if product != "families" or contig is not None:
         raise InputError("invalid relatedness reader request")
@@ -125,7 +125,7 @@ def expected(
     parameters = FamilyParameters(**manifest["parameters"]["relatedness"])
     # The rate estimator's constants are not configurable (rl20): a run-level request rebuilds them as defaults.
     rate = from_payload(RateParameters, manifest["parameters"].get("rate", to_payload(RateParameters())))
-    reverse = bool(manifest["ties"]["reverse"])
+    policy, ties = manifest_policy_and_ties(manifest)
     return Reader(
         _bound_identity(
             contigs,
@@ -133,14 +133,14 @@ def expected(
             parameters,
             rate,
             upstream,
-            reverse=reverse,
-            numerical_policy=NumericalPolicy(**manifest["numerical_policy"]),
+            reverse=ties.reverse,
+            numerical_policy=policy,
         )
     )
 
 
 def result_reader(store, manifest, *, product, contig=None):
     """Request the expected publication when its commit record exists."""
-    if not store.run.has(KEY):
-        return None
-    return expected(store, manifest, product=product, contig=contig)
+    return result_reader_if_present(
+        store.run, KEY, lambda: expected(store, manifest, product=product, contig=contig)
+    )

@@ -15,6 +15,7 @@ from ...core.errors import InputError
 from ...simulation.truth import (
     MANIFEST,
     READS,
+    SCHEMA,
     TRUTH,
     ContigTruth,
     SimulationManifest,
@@ -24,8 +25,32 @@ from ...simulation.truth import (
 from ...store.container import CheckpointFile
 from ...store.protocol import read_items, resume
 from ...store.store import CheckpointStore
+from ..record_support import RecordReader, record_progress
 
-__all__ = ["check_reads", "load_manifest", "load_reads", "load_truth"]
+__all__ = [
+    "check_reads",
+    "load_manifest",
+    "load_reads",
+    "load_truth",
+    "progress",
+    "reads_reader",
+    "truth_reader",
+]
+
+
+def reads_reader(identity: str) -> RecordReader[dict[str, Any]]:
+    """Schema-checked RecordReader for a contig's simulated reads payload."""
+    return RecordReader(identity, READS, lambda payload: dict(payload), schema=SCHEMA)
+
+
+def truth_reader(identity: str) -> RecordReader[ContigTruth]:
+    """Schema-checked RecordReader for a contig's simulated truth record."""
+    return RecordReader(identity, TRUTH, truth_from_record, schema=SCHEMA)
+
+
+def progress(file: CheckpointFile) -> dict[str, Any]:
+    """Status row for a contig's simulated reads without decoding arrays."""
+    return record_progress(file, READS, stage="simulation")
 
 
 def load_manifest(store: CheckpointStore) -> SimulationManifest | None:
@@ -39,11 +64,11 @@ def load_manifest(store: CheckpointStore) -> SimulationManifest | None:
 
 def load_reads(file: CheckpointFile, identity: str) -> dict[str, Any]:
     """Read an identity-checked observation payload; refuse a missing contig."""
-    record = resume(file, READS, identity)
+    reader = reads_reader(identity)
+    record = resume(file, reader.key, reader.identity)
     if record is None:
         raise InputError(f"{file.label}: no simulated reads")
-    require_simulation_schema(record.payload)
-    return record.payload
+    return reader.decode(record.payload)
 
 
 def check_reads(file: CheckpointFile, identity: str) -> None:
@@ -57,7 +82,8 @@ def check_reads(file: CheckpointFile, identity: str) -> None:
 
 def load_truth(file: CheckpointFile, identity: str) -> ContigTruth:
     """Read identity-checked truth for evaluation, never for inference."""
-    record = resume(file, TRUTH, identity)
+    reader = truth_reader(identity)
+    record = resume(file, reader.key, reader.identity)
     if record is None:
         raise InputError(f"{file.label}: no simulated truth")
-    return truth_from_record(record.payload)
+    return reader.decode(record.payload)

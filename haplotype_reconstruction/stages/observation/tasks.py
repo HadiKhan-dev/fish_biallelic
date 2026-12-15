@@ -25,13 +25,13 @@ from ...science.observation.estimate import rate_grid, refined_maximum, two_leve
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
 from ...store.protocol import claim, publish, read_items, resume
-from ..framework import Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey
+from ..framework import Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey, discovery_block_bytes
 from ..inputs.products import required_product, task_inputs
 from . import records
 
 STAGES = ("observation_counts", "observation_fits", "observation")
-# Fixed worker working-set allowances for the memory governor; execution scheduling only, never limits science.
-_PILOT_TASK_BASE_BYTES = 1280 << 20
+# Realistic worker working-set baselines for the memory governor (A36-16); scheduling only, never limits science.
+_PILOT_TASK_BASE_BYTES = 256 << 20
 _PILOT_EXPAND_BYTES = 256 << 20
 
 
@@ -42,23 +42,17 @@ def _pilot_task_bytes(block: BlockEvidence, parameters, *, founders: int = 32, t
 
     n, sites = block.likelihoods.shape[:2]
     kept = int(np.count_nonzero(block.kept))
-    threshold = float(parameters.residual_births.min_soft_responsibility) - PROBABILITY_BAND
-    rows_per_sample = math.ceil(2.0 / threshold) if threshold > 0.0 else founders
-    records_n = n * rows_per_sample
-    a = parameters.residual_births.landmark_budget
-    b = parameters.search.seed_landmark_budget
-    residual = (
-        5 * records_n * a + 4 * a * a + 5 * n * min(n, a)
-        if a and records_n > a
-        else records_n * records_n + 2 * n * n
-    )
-    seeds = 5 * n * b + 5 * b * b if b and n > b else 3 * n * n
-    return (
-        _PILOT_TASK_BASE_BYTES
-        + 73 * n * kept
-        + (13 * founders + 9) * sites
-        + search_bytes(n, kept, founders, parameters.model.pattern_chunk_sites, threads=max(1, int(threads)))
-        + 8 * (residual + seeds)
+    return discovery_block_bytes(
+        n,
+        sites,
+        kept,
+        parameters,
+        search_workspace_bytes=search_bytes(
+            n, kept, founders, parameters.model.pattern_chunk_sites, threads=max(1, int(threads))
+        ),
+        probability_band=PROBABILITY_BAND,
+        founders=founders,
+        base_bytes=_PILOT_TASK_BASE_BYTES,
     )
 
 
@@ -170,17 +164,18 @@ def _contig_block_spans(store, manifest, contig: str, discovery, genetic_map) ->
     )
 
 
-def pilot_counts(store, manifest, observation, maps, *, discovery=None) -> dict[str, int]:
+def pilot_counts(store, manifest, observation, maps, *, discovery=None, map_work=map) -> dict[str, int]:
     """The pilot's block count of every analysed contig: its share of the contig's configured-map blocks, at least
     the contig minimum, with the run's minimum and maximum spread over contigs in proportion to their blocks (every
     block when a contig has fewer)."""
     if discovery is None:
         discovery, _ = records.parameters(manifest)
     contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
-    blocks = {
-        c: int(_contig_block_spans(store, manifest, c, discovery, maps.for_contig(c)).shape[0])
-        for c in contigs
-    }
+
+    def _one_contig(c: str) -> tuple[str, int]:
+        return c, int(_contig_block_spans(store, manifest, c, discovery, maps.for_contig(c)).shape[0])
+
+    blocks = dict(map_work(_one_contig, contigs))
     total = max(sum(blocks.values()), 1)
     counts = {}
     for c, n in blocks.items():
@@ -195,7 +190,7 @@ def pilot_counts(store, manifest, observation, maps, *, discovery=None) -> dict[
     return counts
 
 
-def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=None) -> dict[str, int]:
+def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=None, team: int = 1) -> dict[str, int]:
     """Read the run's published pilot block counts (``observation/counts``), computing and publishing them once
     if absent (one selective pass across every analysed contig's configured map)."""
     request = records.expected(store, manifest, product="counts")
@@ -206,7 +201,17 @@ def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=Non
     with claim(store.run, request.key, request.identity, blocking=True) as needed:
         if needed:
             began = perf_counter()
-            counts = pilot_counts(store, manifest, observation, maps, discovery=discovery)
+            use_threads = max(1, int(team))
+            if use_threads > 1:
+                from ...core.concurrency import threaded_each
+                from ...engine.cpu import thread_team
+
+                with thread_team(default=use_threads):
+                    counts = pilot_counts(
+                        store, manifest, observation, maps, discovery=discovery, map_work=threaded_each
+                    )
+            else:
+                counts = pilot_counts(store, manifest, observation, maps, discovery=discovery)
             payload = dict(
                 schema=records.SCHEMA,
                 counts={str(c): int(n) for c, n in counts.items()},
@@ -221,13 +226,13 @@ def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=Non
     return {str(c): int(n) for c, n in decoded["counts"].items()}
 
 
-def publish_counts(root, maps):
+def publish_counts(root, maps, *, team: int = 1):
     """Compute and publish the run's shared pilot block counts (``observation/counts``) once across all analysed
     contigs on their configured maps."""
     reader, store = task_inputs(root)
     manifest = reader.manifest
     discovery, observation = records.parameters(manifest)
-    _load_or_publish_counts(store, manifest, observation, maps, discovery=discovery)
+    _load_or_publish_counts(store, manifest, observation, maps, discovery=discovery, team=team)
     return records.expected(store, manifest, product="counts").identity
 
 
@@ -327,7 +332,8 @@ def publish_observation(root):
                 units = np.concatenate([np.asarray(p["units"]).reshape(-1, len(grid)) for p in pilots])
                 two = two_level_rate(units, cells, grid, fallback=float(grid[best]))
                 payload.update(
-                    outlier_rate_blocks=max(refined_maximum(grid, total, best), 0.5 / cells), estimated=True,
+                    outlier_rate_blocks=max(refined_maximum(grid, total, best), min(0.5 / cells, float(grid[-1]))),
+                    estimated=True,
                     raw_rate=float(grid[best]), rate_at_floor=bool(best == 0),
                     rate_censored=bool(best == len(grid) - 1),
                     two_level=dict(
@@ -344,7 +350,7 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
     from ..evidence import records as evidence_records
 
     if product == "counts":
-        return publish_counts(root, maps)
+        return publish_counts(root, maps, team=team)
     if product == "observation":
         return publish_observation(root)
     reader, store = task_inputs(root)
@@ -427,12 +433,17 @@ def task(key, context):
     }[key.stage]
     contig = None if key.scope == "run" else key.scope
     working = _PILOT_EXPAND_BYTES if product == "fits" else 0
+    if product == "counts":
+        n_contigs = max(1, len(AnalysisContigs.from_manifest(context.manifest).included)) if context.manifest else 1
+        max_cores = min(max(1, int(context.cores)), n_contigs)
+    else:
+        max_cores = 1
     return Task(
         key,
         run,
         (context.root, product, contig, context.resolved, context.maps, context.ties),
         kwargs=dict(cores=context.cores),
         outputs=(RecordKey(key.scope, records.key(product)),),
-        resources=ResourceRequest(1, 1, working),
+        resources=ResourceRequest(1, max_cores, working),
         thread_argument="team",
     )

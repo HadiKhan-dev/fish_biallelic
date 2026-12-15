@@ -678,7 +678,15 @@ def release_founders(
                 )
                 segment_calls = segment_calls[row_order]
                 no_fill = no_fill[row_order]
-            relevant = [entry for entry in details if entry["block_start"] <= stop and entry["block_stop"] >= start]
+            relevant = [
+                entry
+                for entry in details
+                if (
+                    start <= entry["block_start"] <= stop
+                    if entry["block_start"] == entry["block_stop"]
+                    else entry["block_start"] < stop and entry["block_stop"] > start
+                )
+            ]
             released.append((positions[a:b], segment_calls))
             counts.append(unobserved)
             metadata.append(

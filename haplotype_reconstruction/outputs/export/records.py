@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from ...contracts.release import ReleasedSites
+from ...core.errors import InvariantError, SettingsError
 
 # Rule names and their bit (bit k = rule rk; evidence.site_quality.RULES), with the FILTER descriptions.
 RULE_DESCRIPTIONS = {
@@ -24,6 +25,7 @@ RULE_DESCRIPTIONS = {
     "binomial core)",
     "r5": "Uninformative r5: fewer than two expected carriers of a non-major genotype",
 }
+_KNOWN_RULE_BITS = sum(1 << int(rule[1:]) for rule in RULE_DESCRIPTIONS)
 R5_ONLY = np.uint8(1 << 5)
 COMMON_ALLELE_RULE = (
     "at sites removed by r5 alone, every founder column whose component span contains the site "
@@ -73,6 +75,8 @@ class SiteTable:
         for bits in self.removed_bits.tolist():
             text = names.get(bits)
             if text is None:
+                if bits & ~_KNOWN_RULE_BITS:
+                    raise InvariantError(f"{self.contig}: unknown site-filter removed_bits mask {bits}")
                 text = names[bits] = (
                     "PASS" if bits == 0 else ";".join(rule for rule in RULE_DESCRIPTIONS if bits >> int(rule[1:]) & 1)
                 )
@@ -95,6 +99,10 @@ class SiteTable:
         )
 
 
+PRODUCTS = ("founders", "samples", "tracks")
+FORMATS = ("vcf", "bcf")
+
+
 @dataclass(frozen=True)
 class ExportConfig:
     """What the export writes (part of the export stage's identity; results of other stages never depend on it).
@@ -109,8 +117,14 @@ class ExportConfig:
     file_format: str = "vcf"
     products: tuple[str, ...] = ("founders", "samples")
 
+    def __post_init__(self) -> None:
+        if self.file_format not in FORMATS:
+            raise SettingsError(f"unsupported export format {self.file_format!r}; expected one of {FORMATS}")
+        unknown = set(self.products) - set(PRODUCTS)
+        if unknown:
+            raise SettingsError(f"unsupported export products {sorted(unknown)!r}; expected subset of {PRODUCTS}")
 
-PRODUCTS = ("founders", "samples", "tracks")
+
 SCHEMA = 4
 FOUNDER_IDENTITY_FILE = "founder_identity.csv"
 

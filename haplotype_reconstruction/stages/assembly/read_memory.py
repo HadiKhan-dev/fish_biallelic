@@ -1,29 +1,146 @@
 """Open the read chain of the scoring view's read-sharing correction for one assembly role.
 
 Owns: the contig's three-class read chain for the correction (the painting's read-state builder fitted from the
-evidence records with the run's detection threshold, as the tail exchange opens it; no calibration product, so
-every role before the calibration barrier can read it), the objective-site mask of the role's prepared panels and
-the role's report line. Science applies the correction (science.assembly.evidence); nothing here changes a
-likelihood. The identity of what the chain reads is stages.assembly.tail_exchange.source_identity, bound into
-every role's assembly identity (stages.assembly.records.expected).
+evidence records with the run's detection threshold; no calibration product, so every role before the calibration
+barrier can read it), the identity of what the chain reads (bound into every role's assembly identity via
+stages.assembly.records.expected), the objective-site mask of the role's prepared panels and the role's report line.
+Science applies the correction (science.assembly.evidence); nothing here changes a likelihood.
 Method: docs/methods/assembly.md#read-sharing.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.engine.records import record_diagnostic
-from haplotype_reconstruction.science.assembly.evidence import READ_CLASSES, ReadMemory
+from haplotype_reconstruction.science.assembly.evidence import DEFAULT_PILOT_WIDTH, READ_CLASSES, ReadMemory
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
 
-from .tail_exchange import TailExchangeSource, open_builder
+__all__ = ["ReadMemorySource", "objective_sites", "open_builder", "open_read_memory", "source_identity"]
 
-__all__ = ["objective_sites", "open_read_memory"]
+_READ_SETUP_PREFIX = "assembly/read_setup/"
+_READ_SETUP_SCHEMA = 1
+
+
+@dataclass(frozen=True)
+class ReadMemorySource:
+    """What an assembly task needs to build the read-sharing chain: checkpoint root, contig, and painting parameters."""
+
+    root: str
+    contig: str
+    painting: PaintingParameters
+
+
+def source_identity(store, manifest) -> str:
+    """Digest of what the read-sharing chain reads beyond assembly's own upstream (stages.assembly.records.expected):
+    the painting's read-state settings and path divisor, the evidence identity of every analysed contig (the run's
+    read-sharing detection threshold is computed from all of them) and the observation product (the outlier rate
+    and the misread rate)."""
+    from ...contracts.contigs import AnalysisContigs
+    from ...contracts.payload import from_payload, to_payload
+    from ...core.digest import json_digest
+    from ..evidence import records as evidence_records
+    from ..observation import records as observation_records
+
+    painting = from_payload(PaintingParameters, manifest["parameters"]["painting"])
+    return json_digest(
+        dict(
+            read_state=to_payload(painting.read_state),
+            path_divisor=float(painting.path_divisor),
+            detection=[
+                evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
+                for contig in AnalysisContigs.from_manifest(manifest).included
+            ],
+            observation=observation_records.expected(store, manifest).identity,
+        )
+    )
+
+
+def _read_setup_identity(evidence_identity: str, painting: PaintingParameters, manifest) -> str:
+    """Derivation identity for one contig's persisted read-state library setup.
+
+    Binds the contig's evidence record, the resolved read-state settings (including the run's family-wise
+    detection threshold z* already applied by ``with_detection``), numerical policy, and the read-state
+    fitting closure, so all three assembly roles (context l1, context l2, final) reuse one fitted setup
+    without recomputing ``_library_laws()``."""
+    from ...contracts.payload import to_payload
+    from ...store.identity import code_dependency_identity
+    from ...store.protocol import Derivation, NumericalPolicy
+
+    policy_raw = manifest.get("numerical_policy") if isinstance(manifest, Mapping) else None
+    policy = NumericalPolicy(**policy_raw) if isinstance(policy_raw, Mapping) else NumericalPolicy.current()
+    return Derivation(
+        code_dependency_identity(("haplotype_reconstruction.stages.painting.read_state",)),
+        to_payload(painting.read_state),
+        policy,
+        {"evidence": str(evidence_identity)},
+        schema=_READ_SETUP_SCHEMA,
+    ).identity
+
+
+def _load_or_publish_read_setup(file, evidence_identity: str, painting: PaintingParameters, manifest):
+    """Resume the contig's fitted library setup from its checkpoint file, or fit and publish it once."""
+    from ...contracts.roles import require_schema
+    from ...store.protocol import claim, publish, resume
+    from ..painting.read_state import contig_read_libraries
+
+    identity = _read_setup_identity(evidence_identity, painting, manifest)
+    key = _READ_SETUP_PREFIX + identity
+    saved = resume(file, key, identity)
+    if saved is not None:
+        require_schema(saved.payload, _READ_SETUP_SCHEMA)
+        return saved.payload["read_setup"]
+    with claim(file, key, identity, blocking=True) as needed:
+        if needed:
+            _, _, setup = contig_read_libraries(file, evidence_identity, painting)
+            publish(file, key, identity, {"schema": _READ_SETUP_SCHEMA, "read_setup": setup})
+            return setup
+    saved = resume(file, key, identity)
+    if saved is not None:
+        require_schema(saved.payload, _READ_SETUP_SCHEMA)
+        return saved.payload["read_setup"]
+    _, _, setup = contig_read_libraries(file, evidence_identity, painting)
+    return setup
+
+
+def open_builder(source: ReadMemorySource, *, evidence=None):
+    """(read-state builder, painting parameters with the run's detection threshold, reader, store, evidence, founder
+    view) of the contig's read model from its evidence records (``evidence``: the contig's evidence when the caller
+    already holds it). The caller checks that the read state is on (read_classes > 1)."""
+    from ..evidence import records as evidence_records
+    from ..inputs.products import task_inputs
+    from ..painting.read_state import run_detection, stage_builder, with_detection
+
+    reader, store = task_inputs(source.root)
+    request = evidence_records.result_reader(store, reader.manifest, product="evidence", contig=source.contig)
+    if evidence is None:
+        evidence = reader.require(request, source.contig)
+    founder = evidence.founder_view()
+    # The run's family-wise read-sharing detection threshold, from every analysed contig's evidence record: the
+    # same z* the calibration records for the paintings.
+    painting = with_detection(source.painting, run_detection(store, reader.manifest, source.painting.read_state))
+    file = store.contig(source.contig)
+    setup = (
+        None
+        if painting.read_classes == 1
+        else _load_or_publish_read_setup(file, request.identity, painting, reader.manifest)
+    )
+    builder = stage_builder(
+        None,
+        file,
+        request.identity,
+        evidence.cohort_frequencies,
+        None,
+        painting,
+        unit_batches=True,
+        read_setup=setup,
+    )
+    builder.cache_bytes = 0  # each consumer holds its own batch; the builder's parts cache would double it
+    return builder, painting, reader, store, evidence, founder
 
 
 def objective_sites(prepared: Sequence[PreparedPanel], sites: int) -> np.ndarray:
@@ -41,18 +158,22 @@ def objective_sites(prepared: Sequence[PreparedPanel], sites: int) -> np.ndarray
 
 
 def open_read_memory(
-    root: str, contig: str, painting: PaintingParameters, prepared: Sequence[PreparedPanel], sites: int, *,
-    evidence=None, label: str = "",
+    root: str,
+    contig: str,
+    painting: PaintingParameters,
+    prepared: Sequence[PreparedPanel],
+    sites: int,
+    *,
+    evidence=None,
+    label: str = "",
 ) -> ReadMemory:
     """The role's ReadMemory: the objective sites of its ``prepared`` panels (the panels the role's joins and
     refinement read: science.assembly.prepared.prepare_panels of its selected panels) and the three-class chain's
     operators and marginal class laws of sample batches at every contig site for the bidirectional read-sharing
     correction. ``painting``: the run's painting parameters (their read-state settings; the chain carries own classes
-    only, as the tail exchange's). ``evidence``: the contig's evidence when the caller holds it. ``label``: the role's
-    name in the report line."""
-    source = TailExchangeSource(
-        root, contig, replace(painting, read_classes=READ_CLASSES, foreign_read_share=0.0), 1.0
-    )
+    only). ``evidence``: the contig's evidence when the caller holds it. ``label``: the role's name in the report
+    line."""
+    source = ReadMemorySource(root, contig, replace(painting, read_classes=READ_CLASSES, foreign_read_share=0.0))
     builder = open_builder(source, evidence=evidence)[0]
     columns = np.arange(int(sites), dtype=np.int64)
     objective = objective_sites(prepared, sites)
@@ -69,4 +190,9 @@ def open_read_memory(
             f"stay probability {counts['stay'] / corrected if corrected else 0.0:.3f}"
         )
 
-    return ReadMemory(objective, operators, report)
+    return ReadMemory(
+        objective,
+        operators,
+        report,
+        pilot_width=max(1, int(getattr(builder, "_max_offsets", DEFAULT_PILOT_WIDTH))),
+    )

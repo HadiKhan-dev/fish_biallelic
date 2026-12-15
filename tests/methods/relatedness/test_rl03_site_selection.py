@@ -112,7 +112,13 @@ def _reference(p, observed, positions, genetic_map, reach, parameters: FamilyPar
         else 0
     )
     target = min(parameters.max_contig_sites, max(cap, m_morgan, m_mapfree))
-    chosen = spaced if len(spaced) <= target else _reference_symmetric(spaced, target)
+    if len(spaced) <= target:
+        chosen = spaced
+    else:
+        # A10-B11: snap odd proper target on even-length spaced to even for exact mirror symmetry.
+        if len(spaced) % 2 == 0 and target % 2 == 1 and target >= 2:
+            target -= 1
+        chosen = _reference_symmetric(spaced, target)
     return [int(positions[s]) for s in chosen]
 
 
@@ -232,8 +238,8 @@ def test_multiple_plateaus_and_all_flat_mapped_vs_zero_rate_unmapped():
     # Map-free contig with 0 cM/Mb fallback (has_map=False): does NOT coldspot-cap, preserves map_free_floor.
     unmapped_zero = ChromosomeGeneticMap("c", default_rate_cm_per_mb=0.0)
     picked_zero = select_family_sites(np.ones(500, bool), flat_pos, unmapped_zero, 0, FamilyParameters())
-    # span_bp = 4,990,000 -> ceil(4,990,000 / 10,000) = 499
-    assert len(picked_zero) == 499
+    # span_bp = 4,990,000 -> ceil(4,990,000 / 10,000) = 499; snapped to 498 on even len=500 for mirror symmetry (A10-B11).
+    assert len(picked_zero) == 498
 
 
 def test_symmetric_stride_exact_mirror_symmetry_and_monotonicity():

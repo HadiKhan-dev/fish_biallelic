@@ -31,7 +31,7 @@ panel the path was traced on (with or without the move).
 from __future__ import annotations
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -65,6 +65,205 @@ def _lex_take(v, k, w, l, reverse):
     return v > w or (v == w and (k < l or (reverse and k == l)))
 
 
+# Initial per-sample event buffer cap in path_switch_events (2-tier allocation): typical paths have
+# 0-8 switches; capping initial buffers at 64 cuts peak RAM by 100-1000x (1.5-6.1 GiB -> ~1 MiB)
+# while rare samples with >64 events are retraced cleanly into an exact max_ev-sized buffer.
+_EVENT_INITIAL_CAP = 64
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _trace_one_sample(
+    i,
+    s,
+    haps,
+    leaves,
+    win,
+    offsets,
+    f_start,
+    fcnt_start,
+    g_end,
+    gcnt_end,
+    a,
+    c,
+    lo,
+    hi,
+    width,
+    founders,
+    states,
+    first,
+    second,
+    index,
+    focal,
+    p1,
+    p2,
+    rows,
+    reverse,
+    use_stream_scan,
+    reverse_win,
+    ev,
+    kept,
+    hazards,
+    sites_total,
+    K_cost,
+    cap,
+    start_state,
+    end_state,
+    total,
+    counts,
+    events,
+    event_costs,
+):
+    """Forward lexicographic Viterbi and traceback for one sample ``s`` into ``events[i, :cap]``."""
+    route = np.zeros((width, states), np.int8)
+    partner = np.empty((width, founders), np.int16)
+    source = np.full(width, -1, np.int64)
+    site_cost = np.zeros(width)
+    R = np.empty(founders)
+    Rc = np.empty(founders)
+    Ry = np.zeros(founders, np.int64)
+    e = np.empty(7)
+    row = f_start[i].copy()
+    cst = fcnt_start[i].copy()
+    seen = False
+    mass = 0.0
+    nxt = sites_total
+    if use_stream_scan:
+        if not reverse_win:
+            prev = lo - 1
+            while prev >= 0 and not informative_at(ev, kept, s, prev):
+                prev -= 1
+            seen = prev >= 0
+            if seen:
+                for t in range(prev + 1, lo):
+                    mass += hazards[t]
+        else:
+            nxt = sites_total - lo
+            while nxt < sites_total and not informative_at(ev, kept, s, nxt):
+                nxt += 1
+    for b in range(a, c):
+        override = focal >= 0 and p1 <= b < p2
+        r = rows[b - p1] if override else 0
+        leaf = leaves[b]
+        base = offsets[b]
+        for j in range(offsets[b], offsets[b + 1]):
+            if use_stream_scan and not reverse_win and seen:
+                mass += hazards[j]
+            fj, kj, rj = locate(win, s, j)
+            if not site_logs(win, s, fj, kj, rj, e):
+                continue
+            if use_stream_scan:
+                if not reverse_win:
+                    cj = gap_cost(mass, K_cost) if seen else np.float32(np.inf)
+                    seen = True
+                    mass = 0.0
+                else:
+                    if nxt >= sites_total:
+                        cj = np.float32(np.inf)
+                    else:
+                        rmass = 0.0
+                        for t in range(fj + 1, nxt + 1):
+                            rmass += hazards[t]
+                        cj = gap_cost(rmass, K_cost)
+                    nxt = fj
+            else:
+                cj = cost_at(win, s, fj, kj, rj)
+            if cj < np.inf:
+                G = -np.inf
+                Gc = 0.0
+                Gq = 0
+                for x in range(founders):
+                    R[x] = -np.inf
+                    Rc[x] = 0.0
+                for q in range(states):
+                    x = first[q]
+                    y = second[q]
+                    v = row[q]
+                    k = cst[q]
+                    if _lex_take(v, k, G, Gc, reverse):
+                        G, Gc, Gq = v, k, q
+                    if _lex_take(v, k, R[x], Rc[x], reverse):
+                        R[x], Rc[x], Ry[x] = v, k, y
+                    if x != y and _lex_take(v, k, R[y], Rc[y], reverse):
+                        R[y], Rc[y], Ry[y] = v, k, x
+                source[j - lo] = Gq
+                site_cost[j - lo] = cj
+                for x in range(founders):
+                    partner[j - lo, x] = Ry[x]
+                both = G - 2.0 * cj
+                both_c = Gc + 2.0 * cj
+                for q in range(states):
+                    x = first[q]
+                    y = second[q]
+                    v = row[q]
+                    k = cst[q]
+                    taken = 0
+                    if _lex_take(R[y], Rc[y], R[x], Rc[x], reverse):
+                        w, wc, wr = R[y] - cj, Rc[y] + cj, 2
+                    else:
+                        w, wc, wr = R[x] - cj, Rc[x] + cj, 1
+                    if lex_better(w, wc, v, k):
+                        v, k, taken = w, wc, wr
+                    if lex_better(both, both_c, v, k):
+                        v, k, taken = both, both_c, 3
+                    row[q] = v
+                    cst[q] = k
+                    route[j - lo, q] = taken
+            for q in range(states):
+                x = first[q]
+                y = second[q]
+                if override:
+                    d = pair_code7(
+                        leaf[r, j - base] if x == focal else haps[x, j],
+                        leaf[r, j - base] if y == focal else haps[y, j],
+                    )
+                else:
+                    d = pair_code7(haps[x, j], haps[y, j])
+                row[q] += e[d] - CENTER
+        m = row_max(row)
+        for q in range(states):
+            row[q] -= m
+    best_value = -np.inf
+    best_cnt = 0.0
+    end = 0
+    for q in range(states):
+        v = row[q] + g_end[i, q]
+        k = cst[q] + gcnt_end[i, q]
+        if v > best_value or (v == best_value and (k < best_cnt or (reverse and k == best_cnt))):
+            best_value = v
+            best_cnt = k
+            end = q
+    q = end
+    nev = 0
+    spent = 0.0
+    for j in range(hi - 1, lo - 1, -1):
+        if source[j - lo] < 0:
+            continue
+        taken = route[j - lo, q]
+        if taken == 0:
+            continue
+        x = first[q]
+        y = second[q]
+        if taken == 1:
+            before = index[x, partner[j - lo, x]]
+        elif taken == 2:
+            before = index[y, partner[j - lo, y]]
+        else:
+            before = source[j - lo]
+        cost_ev = site_cost[j - lo] * (2.0 if taken == 3 else 1.0)
+        if nev < cap:
+            events[i, nev, 0] = j
+            events[i, nev, 1] = before
+            events[i, nev, 2] = q
+            event_costs[i, nev] = cost_ev
+        spent += cost_ev
+        nev += 1
+        q = before
+    start_state[i] = q
+    end_state[i] = end
+    counts[i] = nev
+    total[i] = fcnt_start[i, q] + spent + gcnt_end[i, end]
+
+
 @kernel(overloads=overloads_for(__name__, "path_switch_events"), cache=True, parallel=True, nogil=True)
 def path_switch_events(
     haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end, a, c, samples, focal, p1, p2, rows, reverse
@@ -88,12 +287,13 @@ def path_switch_events(
     n = len(samples)
     lo, hi = offsets[a], offsets[c]
     width = max(hi - lo, 1)
+    cap = width if width < _EVENT_INITIAL_CAP else _EVENT_INITIAL_CAP
     start_state = np.empty(n, np.int64)
     end_state = np.empty(n, np.int64)
     total = np.empty(n)
     counts = np.zeros(n, np.int64)
-    events = np.empty((n, width, 3), np.int64)
-    event_costs = np.empty((n, width))
+    events = np.empty((n, cap, 3), np.int64)
+    event_costs = np.empty((n, cap))
     if n == 0:
         return start_state, end_state, total, counts, events, event_costs
     meta = win[8]
@@ -120,7 +320,9 @@ def path_switch_events(
             and meta[COST_ORIENT] == (1 if reverse_win else 0)
         )
         if not already:
-            if hi - lo <= capacity(win) and (s_hi - s_lo) <= max(2 * n, 32):
+            # Never clobber a caller's wider cached sample window with a narrow subset cover().
+            wider_cached = meta[LENGTH] > 0 and (meta[LAST] - meta[FIRST]) > (s_hi - s_lo)
+            if not wider_cached and hi - lo <= capacity(win) and (s_hi - s_lo) <= max(2 * n, 32):
                 cover(win, lo, hi, s_lo, s_hi, False)
             else:
                 use_stream_scan = True
@@ -134,153 +336,111 @@ def path_switch_events(
     sites_total = meta[SITES]
     K_cost = float(meta[FOUNDERS])
     for i in prange(n):
-        s = samples[i]
-        route = np.zeros((width, states), np.int8)
-        partner = np.empty((width, founders), np.int16)
-        source = np.full(width, -1, np.int64)
-        site_cost = np.zeros(width)
-        R = np.empty(founders)
-        Rc = np.empty(founders)
-        Ry = np.zeros(founders, np.int64)
-        e = np.empty(7)
-        row = f_start[i].copy()
-        cst = fcnt_start[i].copy()
-        seen = False
-        mass = 0.0
-        nxt = sites_total
-        if use_stream_scan:
-            if not reverse_win:
-                prev = lo - 1
-                while prev >= 0 and not informative_at(ev, kept, s, prev):
-                    prev -= 1
-                seen = prev >= 0
-                if seen:
-                    for t in range(prev + 1, lo):
-                        mass += hazards[t]
+        _trace_one_sample(
+            i,
+            samples[i],
+            haps,
+            leaves,
+            win,
+            offsets,
+            f_start,
+            fcnt_start,
+            g_end,
+            gcnt_end,
+            a,
+            c,
+            lo,
+            hi,
+            width,
+            founders,
+            states,
+            first,
+            second,
+            index,
+            focal,
+            p1,
+            p2,
+            rows,
+            reverse,
+            use_stream_scan,
+            reverse_win,
+            ev,
+            kept,
+            hazards,
+            sites_total,
+            K_cost,
+            cap,
+            start_state,
+            end_state,
+            total,
+            counts,
+            events,
+            event_costs,
+        )
+    max_ev = 0
+    for i in range(n):
+        if counts[i] > max_ev:
+            max_ev = counts[i]
+    if max_ev > cap:
+        big_events = np.empty((n, max_ev, 3), np.int64)
+        big_costs = np.empty((n, max_ev))
+        overflow = np.empty(n, np.int64)
+        n_over = 0
+        for i in range(n):
+            c_i = counts[i]
+            if c_i <= cap:
+                for ev_i in range(c_i):
+                    big_events[i, ev_i, 0] = events[i, ev_i, 0]
+                    big_events[i, ev_i, 1] = events[i, ev_i, 1]
+                    big_events[i, ev_i, 2] = events[i, ev_i, 2]
+                    big_costs[i, ev_i] = event_costs[i, ev_i]
             else:
-                nxt = sites_total - lo
-                while nxt < sites_total and not informative_at(ev, kept, s, nxt):
-                    nxt += 1
-        for b in range(a, c):
-            override = focal >= 0 and p1 <= b < p2
-            r = rows[b - p1] if override else 0
-            leaf = leaves[b]
-            base = offsets[b]
-            for j in range(offsets[b], offsets[b + 1]):
-                if use_stream_scan and not reverse_win and seen:
-                    mass += hazards[j]
-                fj, kj, rj = locate(win, s, j)
-                if not site_logs(win, s, fj, kj, rj, e):
-                    continue
-                if use_stream_scan:
-                    if not reverse_win:
-                        cj = gap_cost(mass, K_cost) if seen else np.float32(np.inf)
-                        seen = True
-                        mass = 0.0
-                    else:
-                        if nxt >= sites_total:
-                            cj = np.float32(np.inf)
-                        else:
-                            rmass = 0.0
-                            for t in range(fj + 1, nxt + 1):
-                                rmass += hazards[t]
-                            cj = gap_cost(rmass, K_cost)
-                        nxt = fj
-                else:
-                    cj = cost_at(win, s, fj, kj, rj)
-                if cj < np.inf:
-                    G = -np.inf
-                    Gc = 0.0
-                    Gq = 0
-                    for x in range(founders):
-                        R[x] = -np.inf
-                        Rc[x] = 0.0
-                    for q in range(states):
-                        x = first[q]
-                        y = second[q]
-                        v = row[q]
-                        k = cst[q]
-                        if _lex_take(v, k, G, Gc, reverse):
-                            G, Gc, Gq = v, k, q
-                        if _lex_take(v, k, R[x], Rc[x], reverse):
-                            R[x], Rc[x], Ry[x] = v, k, y
-                        if x != y and _lex_take(v, k, R[y], Rc[y], reverse):
-                            R[y], Rc[y], Ry[y] = v, k, x
-                    source[j - lo] = Gq
-                    site_cost[j - lo] = cj
-                    for x in range(founders):
-                        partner[j - lo, x] = Ry[x]
-                    both = G - 2.0 * cj
-                    both_c = Gc + 2.0 * cj
-                    for q in range(states):
-                        x = first[q]
-                        y = second[q]
-                        v = row[q]
-                        k = cst[q]
-                        taken = 0
-                        if _lex_take(R[y], Rc[y], R[x], Rc[x], reverse):
-                            w, wc, wr = R[y] - cj, Rc[y] + cj, 2
-                        else:
-                            w, wc, wr = R[x] - cj, Rc[x] + cj, 1
-                        if lex_better(w, wc, v, k):
-                            v, k, taken = w, wc, wr
-                        if lex_better(both, both_c, v, k):
-                            v, k, taken = both, both_c, 3
-                        row[q] = v
-                        cst[q] = k
-                        route[j - lo, q] = taken
-                for q in range(states):
-                    x = first[q]
-                    y = second[q]
-                    if override:
-                        d = pair_code7(
-                            leaf[r, j - base] if x == focal else haps[x, j],
-                            leaf[r, j - base] if y == focal else haps[y, j],
-                        )
-                    else:
-                        d = pair_code7(haps[x, j], haps[y, j])
-                    row[q] += e[d] - CENTER
-            m = row_max(row)
-            for q in range(states):
-                row[q] -= m
-        best_value = -np.inf
-        best_cnt = 0.0
-        end = 0
-        for q in range(states):
-            v = row[q] + g_end[i, q]
-            k = cst[q] + gcnt_end[i, q]
-            if v > best_value or (v == best_value and (k < best_cnt or (reverse and k == best_cnt))):
-                best_value = v
-                best_cnt = k
-                end = q
-        q = end
-        nev = 0
-        spent = 0.0
-        for j in range(hi - 1, lo - 1, -1):
-            if source[j - lo] < 0:
-                continue
-            taken = route[j - lo, q]
-            if taken == 0:
-                continue
-            x = first[q]
-            y = second[q]
-            if taken == 1:
-                before = index[x, partner[j - lo, x]]
-            elif taken == 2:
-                before = index[y, partner[j - lo, y]]
-            else:
-                before = source[j - lo]
-            events[i, nev, 0] = j
-            events[i, nev, 1] = before
-            events[i, nev, 2] = q
-            event_costs[i, nev] = site_cost[j - lo] * (2.0 if taken == 3 else 1.0)
-            spent += event_costs[i, nev]
-            nev += 1
-            q = before
-        start_state[i] = q
-        end_state[i] = end
-        counts[i] = nev
-        total[i] = fcnt_start[i, q] + spent + gcnt_end[i, end]
+                overflow[n_over] = i
+                n_over += 1
+        for ov in prange(n_over):
+            idx = overflow[ov]
+            _trace_one_sample(
+                idx,
+                samples[idx],
+                haps,
+                leaves,
+                win,
+                offsets,
+                f_start,
+                fcnt_start,
+                g_end,
+                gcnt_end,
+                a,
+                c,
+                lo,
+                hi,
+                width,
+                founders,
+                states,
+                first,
+                second,
+                index,
+                focal,
+                p1,
+                p2,
+                rows,
+                reverse,
+                use_stream_scan,
+                reverse_win,
+                ev,
+                kept,
+                hazards,
+                sites_total,
+                K_cost,
+                max_ev,
+                start_state,
+                end_state,
+                total,
+                counts,
+                big_events,
+                big_costs,
+            )
+        return start_state, end_state, total, counts, big_events, big_costs
     return start_state, end_state, total, counts, events, event_costs
 
 
@@ -294,6 +454,7 @@ def transition_intervals(haps, win, samples, from_founder, to_founder, sites, lo
     when there is none inside [lo_site, hi_site)). The sample's data cannot place the breakpoint
     elsewhere than in (lo, hi]: inside it the two paths have equal emissions."""
     n = len(samples)
+    founders_n = haps.shape[0]
     out = np.empty((n, 2), np.int64)
     for e in range(n):
         s = samples[e]
@@ -302,14 +463,36 @@ def transition_intervals(haps, win, samples, from_founder, to_founder, sites, lo
         j = sites[e]
         lo = lo_site - 1
         for i in range(j - 1, lo_site - 1, -1):
-            if ((haps[u, i] >= 0 or haps[v, i] >= 0) and haps[u, i] != haps[v, i]) and not skipped(win, s, i):
-                lo = i
-                break
+            hu = haps[u, i]
+            hv = haps[v, i]
+            if hu != hv and not skipped(win, s, i):
+                if hu >= 0 or hv >= 0 or founders_n <= 2:
+                    lo = i
+                    break
+                matched = False
+                for w in range(founders_n):
+                    if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
+                        matched = True
+                        break
+                if matched:
+                    lo = i
+                    break
         hi = hi_site
         for i in range(j, hi_site):
-            if ((haps[u, i] >= 0 or haps[v, i] >= 0) and haps[u, i] != haps[v, i]) and not skipped(win, s, i):
-                hi = i
-                break
+            hu = haps[u, i]
+            hv = haps[v, i]
+            if hu != hv and not skipped(win, s, i):
+                if hu >= 0 or hv >= 0 or founders_n <= 2:
+                    hi = i
+                    break
+                matched = False
+                for w in range(founders_n):
+                    if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
+                        matched = True
+                        break
+                if matched:
+                    hi = i
+                    break
         out[e, 0] = lo
         out[e, 1] = hi
     return out
@@ -395,52 +578,7 @@ def canonical_sites(events, count, s, haps, leaves, win, offsets, first, second,
     return out
 
 
-@kernel(overloads=overloads_for(__name__, "removed_events"), cache=True, nogil=True)
-def removed_events(old_events, old_count, new_events, new_count, old_costs):
-    """sorted(set(old) - set(new)) of two paths' switch events, with each removed event's cost on
-    the old path (old_costs aligned with old_events)."""
-    oa = event_order(old_events, old_count)
-    ob = event_order(new_events, new_count)
-    keep = np.zeros(old_count, np.bool_)
-    n = 0
-    j = 0
-    for i in range(old_count):
-        e = oa[i]
-        if i > 0:
-            p = oa[i - 1]
-            if (
-                old_events[e, 0] == old_events[p, 0]
-                and old_events[e, 1] == old_events[p, 1]
-                and old_events[e, 2] == old_events[p, 2]
-            ):
-                continue  # set semantics
-        ka = (old_events[e, 0], old_events[e, 1], old_events[e, 2])
-        while j < new_count and (new_events[ob[j], 0], new_events[ob[j], 1], new_events[ob[j], 2]) < ka:
-            j += 1
-        if j < new_count and (new_events[ob[j], 0], new_events[ob[j], 1], new_events[ob[j], 2]) == ka:
-            continue
-        keep[i] = True
-        n += 1
-    out = np.empty((n, 3), np.int64)
-    out_costs = np.empty(n)
-    m = 0
-    for i in range(old_count):
-        if keep[i]:
-            out[m] = old_events[oa[i]]
-            out_costs[m] = old_costs[oa[i]]
-            m += 1
-    return out, out_costs
-
-
-_I64_2 = types.Array(types.int64, 2, "C", readonly=False)
-_F64_1 = types.Array(types.float64, 1, "C", readonly=False)
-
-
-@kernel(
-    overloads=((_I64_2, _I64_2, types.int64, _I64_2, types.int64, _F64_1),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2], i64[2], i64, i64[2], i64, f64[1]", cache=True, nogil=True)
 def removed_events_raw(old_canonical, old_raw, old_count, new_canonical, new_count, old_costs):
     """sorted(set(old_canonical) - set(new_canonical)) of two paths' switch events, keeping each
     removed event's unshifted traceback site ``old_raw[e, 0]`` with canonical states
@@ -549,6 +687,7 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
     ent_event = np.empty(n_entries, np.int64)
     ent_u = np.empty(n_entries, np.int64)
     ent_v = np.empty(n_entries, np.int64)
+    ent_partner = np.full(n_entries, -1, np.int64)
     ent_site = np.empty(n_entries, np.int64)
     ev_first = np.full(n_events, -1, np.int64)
     ev_count = np.zeros(n_events, np.int64)
@@ -557,7 +696,14 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
         for e in range(rem_offsets[i], rem_offsets[i + 1]):
             if not one_way[e]:
                 continue
-            n = transition_list(first, second, rem_events[e, 1], rem_events[e, 2], trans)
+            before = rem_events[e, 1]
+            after = rem_events[e, 2]
+            n = transition_list(first, second, before, after, trans)
+            partner = -1
+            if n == 1:
+                x1, y1 = first[before], second[before]
+                x2, y2 = first[after], second[after]
+                partner = x1 if (x1 == x2 or x1 == y2) else y1
             ev_first[e] = m
             ev_count[e] = n
             for t in range(n):
@@ -565,9 +711,63 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
                 ent_event[m] = e
                 ent_u[m] = trans[t, 0]
                 ent_v[m] = trans[t, 1]
+                ent_partner[m] = partner
                 ent_site[m] = rem_events[e, 0]
                 m += 1
-    intervals = transition_intervals(haps, win, ent_sample, ent_u, ent_v, ent_site, 0, total_sites)
+    intervals = np.empty((n_entries, 2), np.int64)
+    founders_n = haps.shape[0]
+    for e in range(n_entries):
+        s = ent_sample[e]
+        u = ent_u[e]
+        v = ent_v[e]
+        partner = ent_partner[e]
+        j = ent_site[e]
+        lo = -1
+        for i in range(j - 1, -1, -1):
+            hu = haps[u, i]
+            hv = haps[v, i]
+            if hu != hv and not skipped(win, s, i):
+                if partner >= 0:
+                    hw = haps[partner, i]
+                    if pair_code7(hu, hw) != pair_code7(hv, hw):
+                        lo = i
+                        break
+                elif hu >= 0 or hv >= 0:
+                    lo = i
+                    break
+                else:
+                    matched = False
+                    for w in range(founders_n):
+                        if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
+                            matched = True
+                            break
+                    if matched:
+                        lo = i
+                        break
+        hi = total_sites
+        for i in range(j, total_sites):
+            hu = haps[u, i]
+            hv = haps[v, i]
+            if hu != hv and not skipped(win, s, i):
+                if partner >= 0:
+                    hw = haps[partner, i]
+                    if pair_code7(hu, hw) != pair_code7(hv, hw):
+                        hi = i
+                        break
+                elif hu >= 0 or hv >= 0:
+                    hi = i
+                    break
+                else:
+                    matched = False
+                    for w in range(founders_n):
+                        if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
+                            matched = True
+                            break
+                    if matched:
+                        hi = i
+                        break
+        intervals[e, 0] = lo
+        intervals[e, 1] = hi
     # group by (u, v), sort by (lo, hi, sample, event), mark overlapping pairs of samples
     # Stable O(n log n) multi-key radix mergesort preserving exact lexicographic tie order.
     order = np.argsort(ent_event, kind="mergesort")
@@ -643,7 +843,6 @@ __all__ = [
     "transition_list",
     "event_order",
     "canonical_sites",
-    "removed_events",
     "removed_events_raw",
     "shared_savings",
 ]

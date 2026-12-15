@@ -46,7 +46,7 @@ def _records(directory: Path) -> list[dict[str, Any]]:
                 wall_seconds=data.get("wall_seconds"),
                 memory=data.get("memory", {}),
                 peak_live_use_bytes=data.get("memory", {}).get("peak_live_use_bytes"),
-                task_count=data["task_count"],
+                task_count=data.get("task_count", 0),
                 task_summaries=summaries,
                 task_wall_seconds={name: row["wall_seconds"] for name, row in sorted(summaries.items())},
                 updated_utc=data.get("updated_utc"),
@@ -71,24 +71,41 @@ def _progress(stage: str, file: Any) -> Any:
 
 
 def _configuration(directory: Path, manifest: dict[str, Any], store: Any, *, analysis: Any = None) -> None:
-    """Compare a present recorded settings file without reopening observation payloads."""
+    """Compare a present recorded settings file without reopening observation payloads or moved external inputs."""
     path = directory / "config.toml"
+    if analysis is not None and analysis.excluded:
+        scoped_config = output_directory(directory, analysis) / "config.toml"
+        if scoped_config.is_file():
+            path = scoped_config
     if not path.is_file():
         return  # An interrupted init can publish its manifest before config.toml.
+    from ..contracts.roles import require_schema
     from ..core.digest import canonical_json
     from ..stages.configure import resolve
-    from .run import _match_manifest
+    from ..store.protocol import publication_metadata
+    from .run import _frozen_recombination_rows, _match_manifest
     from .settings.load import load_settings
 
-    settings = load_settings(path)
-    resolved = resolve(settings, sample_ids=manifest["sample_ids"],
-                       bound_seeds=manifest["realised_seeds"], analysis=analysis)
+    settings = load_settings(path, check_files=False)
+    included = analysis.included if analysis is not None else tuple(manifest.get("contigs", ()))
+    frozen_recomb = (
+        _frozen_recombination_rows(store, included)
+        if settings.recombination.order_breakpoints is not None
+        and not settings.recombination.order_breakpoints.is_file()
+        else None
+    )
+    resolved = resolve(
+        settings,
+        sample_ids=manifest["sample_ids"],
+        bound_seeds=manifest["realised_seeds"],
+        analysis=analysis,
+        frozen_manifest=manifest,
+        frozen_recombination=frozen_recomb,
+    )
     candidate = resolved.manifest()
     _match_manifest(dict(manifest, **candidate), manifest, recombination=True)
     requested = canonical_json(candidate["parameters"]["recombination"])
     initial = canonical_json(manifest["parameters"]["recombination"])
-    from ..contracts.roles import require_schema
-    from ..store.protocol import publication_metadata
 
     # The immutable configuration record is a small control binding, like the
     # run manifest. Status compares that choice without reconstructing products.
@@ -151,8 +168,9 @@ def run_status(
 
         reuse.install(root, None, "status")  # the run folder's record-reuse state, if any: read it as the commands do
         reader = Results(directory, checkpoints=root)
-        store = CheckpointStore(reader.checkpoint_location)
         selection = reader.analysis
+        if selection.excluded:
+            store = CheckpointStore(reader.checkpoint_location)
         report["analysis"] = selection.document()
         report["analysis_output"] = str(output_directory(directory, selection))
         _configuration(directory, manifest, store, analysis=selection)
@@ -163,19 +181,22 @@ def run_status(
         if selection.excluded and shared_init.is_file():
             markers.append(shared_init)
         report["markers"] = [str(path.relative_to(root)) for path in sorted(markers)]
-        from . import reuse
-
         ledger = reuse.state(root)
         # the explicit record-reuse override: which stages' records are accepted under remembered sources, and when
         report["records_reused"] = dict(stages=ledger["reused"], uses=len(ledger["history"]), last=ledger["history"][-1:])
-        names = (
-            list(contigs)
-            if contigs is not None
-            else list(dict.fromkeys([*manifest.get("contigs", ()), *sorted(store.contig_names(), key=_natural_key)]))
-        )
+        known = list(dict.fromkeys([*manifest.get("contigs", ()), *sorted(store.contig_names(), key=_natural_key)]))
+        if contigs is not None:
+            unknown = [name for name in contigs if name not in known]
+            if unknown:
+                raise SettingsError(
+                    f"unknown contigs: {', '.join(unknown)}; available contigs: {', '.join(known)}"
+                )
+            names = list(dict.fromkeys(contigs))
+        else:
+            names = known
         for name in names:
             file = store.contig(name)
-            row: dict[str, Any] = dict(size_bytes=file.size(), stages={}, complete=[], work=[])
+            row: dict[str, Any] = dict(size_bytes=file.size(), stages={}, complete=[])
             if name in selection.excluded:
                 row["excluded_from_analysis"] = True
             try:

@@ -1,27 +1,10 @@
 """Agree both convention solves and release meiosis chains (FP20, FP21)."""
 
 import numpy as np
-from numba import types
 
 from ...contracts.phase import AgreedRelease, SampleRelease
 from ...core.kernels import kernel
 from .parameters import MEIOSIS_RESET_TOLERANCE, ORIGIN_BIN_BATCH
-
-
-def set_start_bins(set_starts, site_bin, B):
-    """(reset bool [B], blocked bool [B]) of one sample's released phase-set starts (indices into the component's
-    released sites): a meiosis chain resets at the bin holding each start; a start inside a bin (after its first
-    released site) also blocks that bin, whose sites belong to two sets, and resets after it."""
-    reset = np.zeros(B, dtype=bool)
-    blocked = np.zeros(B, dtype=bool)
-    for i in set_starts:
-        b = int(site_bin[i])
-        reset[b] = True
-        if i > 0 and site_bin[i - 1] == b:
-            blocked[b] = True
-            if b + 1 < B:
-                reset[b + 1] = True
-    return reset, blocked
 
 
 def unanchored_frame_bins(agreed: AgreedRelease, site_bin: np.ndarray, B: int) -> np.ndarray:
@@ -99,6 +82,12 @@ def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *,
     ``tau`` (else -1), its support the smaller of the two posteriors.
     """
     B = model.B
+    edges = [(int(model.par[c, k]), c, k) for c, k in zip(*np.nonzero(model.par >= 0), strict=True)]
+    if B <= 0:
+        empty_src = np.empty(0, dtype=np.int8)
+        empty_sup = np.empty(0, dtype=np.float32)
+        empty_rst = np.empty(0, dtype=bool)
+        return {edge: (empty_src.copy(), empty_sup.copy(), empty_rst.copy()) for edge in edges}
     base = np.zeros(B, dtype=bool)
     base[0] = True
     reset_decision = np.asarray(theta_m) >= 0.5 - MEIOSIS_RESET_TOLERANCE
@@ -143,7 +132,6 @@ def edge_chains(model, mirror, chains, mirrored_chains, theta_m, starts, tau, *,
         )
         return edge, (source, support, reset)
 
-    edges = [(int(model.par[c, k]), c, k) for c, k in zip(*np.nonzero(model.par >= 0), strict=True)]
     return dict(map_work(release_edge, edges))
 
 
@@ -169,6 +157,8 @@ def agreement(first: SampleRelease, second: SampleRelease, site_bin: np.ndarray)
 
 def high_noncopy(models, releases, threshold, *, map_work=map):
     """Bins where each solve has at least one track with high propagated noncopy support."""
+    if models[0].B <= 0:
+        return np.zeros((models[0].N, 0), dtype=bool)
 
     def scan_bins(start):
         stop = min(start + ORIGIN_BIN_BATCH, models[0].B)
@@ -237,20 +227,11 @@ def withhold_local_phase(agreed, high, site_bin, tie_starts, parity):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            types.Array(types.int8, 2, "C", readonly=readonly),
-            types.Array(types.boolean, 1, "C", readonly=readonly),
-            types.Array(types.int8, 2, "C", readonly=readonly),
-            types.Array(types.boolean, 1, "C", readonly=readonly),
-            types.Array(types.boolean, 1, "C"),
-            score_type,
-        )
-        for readonly in (False, True)
-        for score_type in (types.none, types.Array(types.float32, 2, "C"))
+    overloads=(
+        "i8[2], b[1], i8[2], b[1], b[1], none|f32[2]",
+        "i8[2]:ro, b[1]:ro, i8[2]:ro, b[1]:ro, b[1], none|f32[2]",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _agree_sites(calls_a, und_a, calls_b, und_b, starts, scores):
     """Scan the fixed cuts and agreed heterozygotes in site order, once per sample."""
@@ -289,7 +270,6 @@ __all__ = [
     "agreement",
     "edge_chains",
     "high_noncopy",
-    "set_start_bins",
     "unanchored_frame_bins",
     "withhold_local_phase",
 ]

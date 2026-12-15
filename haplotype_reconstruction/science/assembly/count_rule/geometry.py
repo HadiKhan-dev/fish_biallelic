@@ -60,8 +60,14 @@ class RowGeometry:
             target = self.calls[block][row]
             candidates = self.calls[block][list(covered)]
             both = (target >= 0)[None, :] & (candidates >= 0)
-            distance = ((candidates != target[None, :]) & both).sum(axis=1)
-            found = tuple(int(covered[i]) for i in np.flatnonzero(distance == distance.min()))
+            overlap = both.sum(axis=1)
+            distance = ((candidates != target[None, :]) & both).sum(axis=1).astype(np.float64)
+            distance[overlap == 0] = np.inf
+            best = distance.min()
+            if np.isinf(best):
+                found = tuple(int(c) for c in covered)
+            else:
+                found = tuple(int(covered[i]) for i in np.flatnonzero(distance == best))
             self._nearest_options[key] = found
         return found
 

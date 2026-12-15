@@ -612,6 +612,10 @@ class SearchParameters:
         },
     )
 
+    def __post_init__(self) -> None:
+        if int(self.seed_min_cluster_size) < 2:
+            raise ValueError(f"seed_min_cluster_size must be at least 2; got {self.seed_min_cluster_size}")
+
     def data_birth_attempts(self, k: int) -> int:
         """Attempt budget of one data-birth call from a K-row panel."""
         return max(16, 2 * (int(k) + 1)) * max(1, int(self.data_birth_attempts_factor))

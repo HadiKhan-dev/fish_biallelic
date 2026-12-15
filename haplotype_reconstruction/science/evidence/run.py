@@ -8,7 +8,7 @@ import numpy as np
 
 from haplotype_reconstruction.contracts.evidence import ContigEvidence, EvidenceDecisions
 from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
-from haplotype_reconstruction.contracts.observations import PairArray, pair_views
+from haplotype_reconstruction.contracts.observations import PairArray, observation_counts, pair_views
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.contracts.source import ContigReads
 from haplotype_reconstruction.core.concurrency import ThreadSource
@@ -97,16 +97,14 @@ def prepare_contig(
         likelihoods, observed, kept.n_sites, excluded=founder_excluded,
         map_work=map_work if map_cohort is None else map_cohort, full_cohort=True,
     )
-    obs_dense = observed if isinstance(observed, np.ndarray) else _observation_mask(counts)
-    active_samples = obs_dense.any(axis=1) & ~founder_excluded
+    active_samples = (observation_counts(observed, axis=1) > 0) & ~founder_excluded
     site_info = site_information(
         likelihoods,
-        obs_dense,
+        observed,
         cohort,
         active_samples=active_samples,
         discovery_sites=discovery_sites,
     )
-    del obs_dense
     evidence = ContigEvidence(
         payload_identity="",
         cohort_frequencies=cohort,

@@ -8,8 +8,8 @@ it is not identified once the panel is good.
 
     maximise  sum_u log[(1 - pi) L_u(eps) + pi L_u(eps_bad)]   over eps < eps_bad on the grid and pi in (0, 1)
 
-(for each pair of grid rates pi is the maximiser of a concave function, found by bisection of its derivative; pairs
-are scanned in parallel). Ties go to the smaller rate.
+(for each pair of grid rates pi is the maximiser of a concave function, found by safeguarded Newton on precomputed
+per-unit ratios; pairs are scanned in parallel). Ties go to the smaller rate.
 
 """
 
@@ -19,7 +19,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...core.kernels import kernel
 from ..shared.observation import refined_maximum
@@ -33,65 +33,79 @@ def rate_grid(low: float, high: float, points: int) -> np.ndarray:
 
 
 @kernel(
-    overloads=((types.Array(types.float64, 2, "C", readonly=True), types.int64, types.int64, types.float64),),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
-def _share_derivative(units, i, j, pi):
-    """d/dpi of sum_u log[(1 - pi) L_u(rate i) + pi L_u(rate j)] (overflow-safe in the log-likelihood ratio)."""
-    total = 0.0
-    for u in range(units.shape[0]):
-        t = units[u, j] - units[u, i]
-        if t > 30.0:
-            e = math.exp(-t)
-            total += (1.0 - e) / (pi + (1.0 - pi) * e)
-        else:
-            x = math.exp(t)
-            total += (x - 1.0) / ((1.0 - pi) + pi * x)
-    return total
-
-
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=True),
-            types.Array(types.int64, 1, "C", readonly=True),
-            types.Array(types.int64, 1, "C", readonly=True),
-            types.Array(types.float64, 1, "C"),
-            types.Array(types.float64, 1, "C"),
-        ),
-    ),
+    overloads="f64[2]:ro, i64[1]:ro*2, f64[1]*2",
     cache=True,
     parallel=True,
     nogil=True,
 )
 def _scan_pairs(units, first, second, log_likelihood, share):
-    """For each grid pair (first[k] < second[k]): the maximised two-level log likelihood and its share pi."""
+    """For each grid pair (first[k] < second[k]): the maximised two-level log likelihood and its share pi.
+
+    Precomputes ``p0[u] = exp(-max(t, 0))``, ``diff[u] = exp(min(t, 0)) - p0[u]``, and ``m_base[u] = max(ui, uj)``
+    once per pair (overflow-safe and cancellation-free via ``expm1``), solves the strictly concave 1D root via
+    safeguarded Newton-bisection, and evaluates the final log-likelihood without extra ``exp()`` calls.
+    """
     n_units = units.shape[0]
     for k in prange(first.shape[0]):
         i = first[k]
         j = second[k]
         low = 1e-12
         high = 1.0 - 1e-12
-        if _share_derivative(units, i, j, low) <= 0.0:
+        p0 = np.empty(n_units, dtype=np.float64)
+        diff = np.empty(n_units, dtype=np.float64)
+        m_base = np.empty(n_units, dtype=np.float64)
+        d_low = 0.0
+        d_high = 0.0
+        for u in range(n_units):
+            ui = units[u, i]
+            uj = units[u, j]
+            t = uj - ui
+            if t > 0.0:
+                a0 = math.exp(-t)
+                df = -math.expm1(-t)
+                m_base[u] = uj
+            else:
+                a0 = 1.0
+                df = math.expm1(t)
+                m_base[u] = ui
+            p0[u] = a0
+            diff[u] = df
+            d_low += df / (a0 + low * df)
+            d_high += df / (a0 + high * df)
+        if d_low <= 0.0:
             pi = low
-        elif _share_derivative(units, i, j, high) >= 0.0:
+        elif d_high >= 0.0:
             pi = high
         else:
-            for _ in range(80):
-                mid = 0.5 * (low + high)
-                if _share_derivative(units, i, j, mid) > 0.0:
-                    low = mid
-                else:
-                    high = mid
             pi = 0.5 * (low + high)
+            for _ in range(60):
+                g = 0.0
+                h = 0.0
+                for u in range(n_units):
+                    q = diff[u] / (p0[u] + pi * diff[u])
+                    g += q
+                    h -= q * q
+                if g > 0.0:
+                    low = pi
+                elif g < 0.0:
+                    high = pi
+                else:
+                    break
+                if high - low <= 1e-15:
+                    pi = 0.5 * (low + high)
+                    break
+                if h < 0.0:
+                    cand = pi - g / h
+                    if cand > low and cand < high:
+                        if abs(cand - pi) <= 1e-15:
+                            pi = cand
+                            break
+                        pi = cand
+                        continue
+                pi = 0.5 * (low + high)
         total = 0.0
         for u in range(n_units):
-            a = units[u, i] + math.log1p(-pi)
-            b = units[u, j] + math.log(pi)
-            m = a if a > b else b
-            total += m + math.log(math.exp(a - m) + math.exp(b - m))
+            total += m_base[u] + math.log(p0[u] + pi * diff[u])
         log_likelihood[k] = total
         share[k] = pi
 
@@ -123,6 +137,8 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
         floor = min(0.5 / max(n_cells, 1), float(grid[-1])) if grid.size else 0.5 / max(n_cells, 1)
         return OutlierEstimate(float(fallback), float(fallback), 0.0, float(fallback), floor, 0, 0, 0.0,
                                tuple(0.0 for _ in grid))
+    if not np.all(np.isfinite(units)):
+        raise ValueError("unit log-likelihoods must be finite")
     floor = min(0.5 / n_cells, float(grid[-1]))
     single = units.sum(axis=0)
     j1 = int(np.argmax(single))  # first maximum: the smaller rate

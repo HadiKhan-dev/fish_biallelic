@@ -28,9 +28,9 @@ from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.core.kernels import declarations
 from haplotype_reconstruction.science.discovery.blocks import hmm_bin_layout, partition_blocks, site_information
 from haplotype_reconstruction.science.discovery.fixed_k.assign import (
+    _viterbi_12_fb_inplace,
     assign,
     pair_indices,
-    viterbi_12_forward_backward,
 )
 from haplotype_reconstruction.science.discovery.fixed_k.fit import fit_families, fit_starts, prepare_workspace
 from haplotype_reconstruction.science.discovery.fixed_k.update import update_founders
@@ -46,7 +46,7 @@ from haplotype_reconstruction.science.shared.calibration import (
     _cal_assign_binned_kernel,
     _cal_meet_pairs,
     _cal_site_em,
-    _cal_transition_cost,
+    _cal_viterbi_12_fb,
     _ro_view,
     assign_states,
     block_terms,
@@ -59,22 +59,66 @@ pytestmark = pytest.mark.method_unit("di04")
 DP_TOL = dict(rtol=1e-9, atol=1e-10)
 
 
+def viterbi_12_forward_backward(emissions, first, second, penalties, unknown_entry, k):
+    """Test helper wrapping live _viterbi_12_fb_inplace (A12-19 retired unused public wrapper)."""
+    n_st, n_b = emissions.shape
+    em_t = np.ascontiguousarray(emissions.T, dtype=np.float64)
+    a_t = np.empty((n_b, n_st), dtype=np.float64)
+    b_t = np.empty((n_b, n_st), dtype=np.float64)
+    v_star = _viterbi_12_fb_inplace(
+        em_t, first, second, penalties, float(unknown_entry), int(k), a_t, b_t,
+        np.empty(k), np.empty(k), np.empty(n_st), np.empty(k), np.empty(k),
+    )
+    a_out, b_out = a_t.T.copy(), b_t.T.copy()
+    return a_out, b_out, a_out + b_out, v_star
+
+
 def _brute_force_viterbi_12_fb(emissions, penalties, unknown_entry, k):
-    """Independent O(B * S^2) brute-force multiset-edit-distance reference DP."""
+    """Independent O(B * S^2) brute-force multiset-edit-distance reference DP (A37-07 symmetric convention).
+
+    Updated from the old asymmetric clamped ``ue < 0`` convention (which broke chromosome-mirror reversibility
+    because bin 0 gave unclamped ``-u * ue`` credit while transitions clamped at 0) to the exact reversible
+    ``add_pen = max(ue, 0)``, ``drop_pen = max(-ue, 0)`` convention matching ``calibration.py`` and ``assign.py``.
+    """
     n_s, n_bins = emissions.shape
     unk = B.unknown_copies(k)
+    add_pen, drop_pen = max(float(unknown_entry), 0.0), max(-float(unknown_entry), 0.0)
     alpha = np.empty((n_s, n_bins), dtype=np.float64)
-    alpha[:, 0] = emissions[:, 0] - unknown_entry * unk
+    alpha[:, 0] = emissions[:, 0] - (add_pen * unk + drop_pen * (2.0 - unk))
     for b in range(1, n_bins):
-        trans = np.maximum(B._transition_cost_matrix(k, float(penalties[b - 1]), unknown_entry), 0.0)
+        trans = B._transition_cost_matrix(k, float(penalties[b - 1]), unknown_entry)
         alpha[:, b] = (alpha[:, b - 1, None] - trans).max(axis=0) + emissions[:, b]
     beta = np.zeros((n_s, n_bins), dtype=np.float64)
     for b in range(n_bins - 2, -1, -1):
-        trans = np.maximum(B._transition_cost_matrix(k, float(penalties[b]), unknown_entry), 0.0)
+        trans = B._transition_cost_matrix(k, float(penalties[b]), unknown_entry)
         g = beta[:, b + 1] + emissions[:, b + 1]
         beta[:, b] = (g[None, :] - trans).max(axis=1)
     marginals = alpha + beta
     return alpha, beta, marginals, float(alpha[:, -1].max())
+
+
+def _brute_force_cal_viterbi_12(emissions, penalties, unknown_entry, k):
+    """Independent O(B * S^2) reference max score for the symmetric entry convention (A08-B02 / A37-07).
+
+    add_pen = max(entry, 0) per gained unknown copy, drop_pen = max(-entry, 0) per gained known copy; bin 0 pays
+    add_pen * unk + drop_pen * (2 - unk), shared by calibration.py, assign.py, and observation/pilot.py.
+    """
+    unk = B.unknown_copies(k)
+    add_pen, drop_pen = max(unknown_entry, 0.0), max(-unknown_entry, 0.0)
+    every = B.states(k)
+    alpha = emissions[:, 0] - (add_pen * unk + drop_pen * (2.0 - unk))
+    for b in range(1, emissions.shape[1]):
+        c1 = float(penalties[b - 1])
+        trans = np.empty((len(every), len(every)))
+        for u, (a0, a1) in enumerate(every):
+            for v, (b0, b1) in enumerate(every):
+                if (a0, a1) == (b0, b1):
+                    trans[u, v] = 0.0
+                    continue
+                dist = 1 if (a0 == b0 or a0 == b1 or a1 == b0 or a1 == b1) else 2
+                trans[u, v] = dist * c1 + add_pen * max(0.0, unk[v] - unk[u]) + drop_pen * max(0.0, unk[u] - unk[v])
+        alpha = (alpha[:, None] - trans).max(axis=0) + emissions[:, b]
+    return float(alpha.max())
 
 
 @pytest.mark.parametrize("k", [1, 2, 6, 8, 12, 30])
@@ -174,13 +218,19 @@ def test_catch3_proven_nonswitching_certificate_catches_5bin_counterexample():
     assign(ws_neg_ok, founders, with_bins=True)
     assert ws_neg_ok.fit_schedule_counts["cert_hits"] == 1
 
-    # With min_pen + unknown_entry <= 0 (w=0.85, K=2 -> u=-9.71, c1=8.0), certificate MUST NOT fire!
+    # Under the A37-07 symmetric add_pen/drop_pen convention, bin-0 cost is >= 0 and every switching edge
+    # pays >= min_pen > 0 for either sign of unknown_entry, so the proven m_all - min_pen bound validly
+    # certifies non-switching even when min_pen + unknown_entry <= 0 (w=0.85, K=2 -> u=-9.71, c1=8.0)!
     ws_neg = prepare_workspace(
         gl_const, obs, FixedKModelParameters(pattern_chunk_sites=1), bin_reset=reset, unknown_copy_mass=0.85
     )
     assert 8.0 + ws_neg.unknown_entry(2) <= 0.0
-    assign(ws_neg, founders, with_bins=True)
-    assert ws_neg.fit_schedule_counts["cert_hits"] == 0
+    _, cost_neg, _, _, _ = assign(ws_neg, founders, with_ties=True, with_bins=True)
+    assert ws_neg.fit_schedule_counts["cert_hits"] == 1
+    ref_neg = B.ref_assign(
+        gl_const, obs, founders, None, 1, ws_neg.switch_cost(2), ws_neg.quanta.sample, ws_neg.unknown_entry(2)
+    )
+    np.testing.assert_allclose(cost_neg, ref_neg[1], **DP_TOL)
 
 
 def test_catch4a_shadows_guards_known_partner_on_seg_b_not_seg_cat():
@@ -692,26 +742,7 @@ def test_cal_assign_binned_kernel_coherent_viterbi_no_stitching_trap():
     second_idx = np.ascontiguousarray(second_idx, dtype=np.int64)
     penalties = np.array([c1], dtype=np.float64)
 
-    def _exact_path_score(a_seq, b_seq, rows_arr, logl_arr, coh_arr, oref, oalt, b_s, b_e, pens, ent, sample_i):
-        k_val = rows_arr.shape[0]
-        score = 0.0
-        for bi in range(len(b_s)):
-            aa, bb = int(a_seq[bi]), int(b_seq[bi])
-            if bi == 0:
-                score -= float((1 if aa == k_val else 0) + (1 if bb == k_val else 0)) * ent
-            else:
-                score -= float(
-                    _cal_transition_cost(
-                        int(a_seq[bi - 1]), int(b_seq[bi - 1]), aa, bb, k_val, float(pens[bi - 1]), ent
-                    )
-                )
-            for l in range(int(b_s[bi]), int(b_e[bi])):
-                score += float(
-                    _cal_site_em(aa, bb, sample_i, l, k_val, _ro_view(rows_arr, np.int64), _ro_view(logl_arr, np.float64), oref, oalt, coh_arr)
-                )
-        return score
-
-    dom_f, dom_s, panel, a_bin, b_bin, car_a, car_b = _cal_assign_binned_kernel(
+    dom_f, dom_s, panel, car_a, car_b = _cal_assign_binned_kernel(
         _ro_view(logl, np.float64),
         cohort_ll,
         one_ref,
@@ -725,24 +756,13 @@ def test_cal_assign_binned_kernel_coherent_viterbi_no_stitching_trap():
         entry,
         sample_tie,
     )
-    v_star_exact = -2.0 * c1
-    decoded_score = _exact_path_score(
-        a_bin[0], b_bin[0], rows, logl, cohort_ll, one_ref, one_alt, bin_starts, bin_stops, penalties, entry, 0
-    )
-    # Gap to v_star must vanish (never -26.19 from independent per-bin stitching!).
-    assert v_star_exact - decoded_score <= 1e-10
-    assert decoded_score >= v_star_exact - sample_tie - 1e-10
-    assert (int(a_bin[0, 0]), int(b_bin[0, 0]), int(a_bin[0, 1]), int(b_bin[0, 1])) in (
-        (1, 1, 1, 1),
-        (2, 2, 0, 0),
-    )
     # Symmetric tie-band carrier meet of {(1,1), (2,2)} at bin 0 and {(0,0), (1,1)} at bin 1 is (k, k).
     assert (int(car_a[0, 0]), int(car_b[0, 0])) == (k, k)
     assert (int(car_a[0, 1]), int(car_b[0, 1])) == (k, k)
     assert (int(dom_f[0]), int(dom_s[0])) == (k, k)
     assert np.all(np.isfinite(panel))
 
-    # Randomized 5-bin coherence stress across positive/negative entry and zero/nonzero sample_tie.
+    # Randomized 5-bin DP exactness stress across positive/negative entry and zero/nonzero sample_tie (A08-S03).
     rng = np.random.default_rng(44012)
     for ent in (4.5, -2.5):
         for tie in (2.0**-13, 0.0):
@@ -776,7 +796,7 @@ def test_cal_assign_binned_kernel_coherent_viterbi_no_stitching_trap():
             si_r = np.ascontiguousarray(si_r, dtype=np.int64)
             pens_r = rng.uniform(0.5, 10.0, size=n_b - 1)
 
-            _, _, _, ab_r, bb_r, _, _ = _cal_assign_binned_kernel(
+            dom_f_r, dom_s_r, panel_r, car_a_r, car_b_r = _cal_assign_binned_kernel(
                 _ro_view(logl_r, np.float64),
                 coh_ll_r,
                 oref_r,
@@ -790,7 +810,10 @@ def test_cal_assign_binned_kernel_coherent_viterbi_no_stitching_trap():
                 ent,
                 tie,
             )
-            # Compare against brute-force v_star for every sample.
+            assert dom_f_r.shape == (n_r,) and dom_s_r.shape == (n_r,)
+            assert car_a_r.shape == (n_r, n_b) and car_b_r.shape == (n_r, n_b)
+            assert np.all(np.isfinite(panel_r))
+            # Compare _cal_viterbi_12_fb against brute-force v_star for every sample.
             n_st = len(fi_r) + k_r + 1
             for s in range(n_r):
                 em_s = np.zeros((n_st, n_b), dtype=np.float64)
@@ -806,10 +829,14 @@ def test_cal_assign_binned_kernel_coherent_viterbi_no_stitching_trap():
                             em_s[st, bi] += float(
                                 _cal_site_em(aa, bb, s, l, k_r, _ro_view(rows_r, np.int64), _ro_view(logl_r, np.float64), oref_r, oalt_r, coh_ll_r)
                             )
-                _, _, _, v_bf = _brute_force_viterbi_12_fb(em_s, pens_r, ent, k_r)
-                p_score = _exact_path_score(ab_r[s], bb_r[s], rows_r, logl_r, coh_ll_r, oref_r, oalt_r, bs_r, be_r, pens_r, ent, s)
-                assert p_score >= v_bf - tie - 1e-10
-                assert p_score <= v_bf + 1e-10
+                v_bf = _brute_force_cal_viterbi_12(em_s, pens_r, ent, k_r)
+                a_c = np.empty((n_st, n_b), dtype=np.float64)
+                b_c = np.empty((n_st, n_b), dtype=np.float64)
+                v_cal = _cal_viterbi_12_fb(
+                    em_s, fi_r, si_r, pens_r, ent, k_r, a_c, b_c,
+                    np.empty(k_r), np.empty(k_r), np.empty(n_st), np.empty(k_r), np.empty(k_r),
+                )
+                np.testing.assert_allclose(v_cal, v_bf, **DP_TOL)
 
 
 def test_wave3b_kernel_overloads_are_fully_declared():
@@ -863,7 +890,6 @@ def test_wave3b_kernel_overloads_are_fully_declared():
     rows_dup.setflags(write=False)
     assign_states(logl_ro, coh_ro, rows_dup, 5.0)
     assign_states(logl_ro, coh_ro, rows_dup, 5.0, morgans=morgans)
-    _cal_transition_cost(0, 1, 1, 2, 3, 5.0, 2.0)
     _cal_meet_pairs(0, 1, 0, 2, 3)
     first_i, second_i = pair_indices(3)
     viterbi_12_forward_backward(em_ro, first_i, second_i, pen_ro, 5.0, 3)

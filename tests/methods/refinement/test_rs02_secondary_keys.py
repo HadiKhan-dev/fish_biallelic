@@ -28,27 +28,6 @@ def _routes(founders, cost):
     return states, routes
 
 
-@pytest.mark.parametrize("founders", [2, 4])
-@pytest.mark.parametrize("cost", [0.0, 0.125, 2.0])
-def test_switch_count_is_the_fewest_among_exact_maximisers(founders, cost):
-    from haplotype_reconstruction.science.assembly.refinement.objective import transition_count
-
-    states, routes = _routes(founders, cost)
-    rng = np.random.default_rng(founders * 10 + int(cost * 8))
-    initial = rng.integers(0, 3, size=len(states)).astype(np.float64)  # many exact ties
-    counts = rng.integers(0, 9, size=len(states)).astype(np.int64)
-    expected_v, expected_k = [], []
-    for options in routes:
-        scored = [(initial[i] - cost * c, int(counts[i]) + c) for i, c in options]
-        best = max(v for v, _ in scored)
-        expected_v.append(best)
-        expected_k.append(min(k for v, k in scored if v == best))  # exact: dyadic arithmetic
-    row, cnt = initial.copy(), counts.copy()
-    transition_count(row, cnt, cost, np.empty(founders), np.empty(founders, np.int64))
-    np.testing.assert_array_equal(row, expected_v)  # exact: dyadic values
-    np.testing.assert_array_equal(cnt, expected_k)
-
-
 @pytest.mark.parametrize("founders", [2, 3, 5])
 @pytest.mark.parametrize("cost", [0.125, 2.0])
 def test_lexicographic_switch_cost_is_the_lowest_among_exact_maximisers(founders, cost):

@@ -7,19 +7,23 @@ import pytest
 
 # Leave room for scientifically small variation around the measured seeds while failing meaningful regressions in
 # release completeness, genotype errors, founder accuracy/completeness, phasing, pedigree recovery or crossovers.
-# 4.44 baselines by design: called fraction, genotype error, founder called error / (errors + missing), phased share,
-# correct edges / true edges (exact configs / correct parent states), crossover called/exposed, crossover hit rate:
-# core      .9809 / .000069 / .000111 (.00022) / .9878 / 120/120 (80/80) / .9242 / 1.0000;
-#   (chr4 27.2 cM IBD tract fully recovered: 0/9,000 missing/err on chr4, 12/54,000 err+miss genome-wide)
-# lowdepth  .8656 / .000116 / .001778 (.01150) / .9461 / 120/120 (76/76) / .9000 / .9913;
-# longread  .9760 / .000017 / .000000 (.00003) / .9516 / 120/120 (78/78) / .9460 / 1.0000;
-# structure .9717 / .000010 / .000028 (.00033) / .9420 /  47/54  (33/34) / .9648 / .9948.
+# 4.45 baselines by design (seeds refreshed 404/401/402/405 -> 604/501/502/905 after A34-P02 replaced the per-bp
+# draw_sites RNG stream with exact piecewise-constant run sampling; 4.44.0 scored the old draws identically and 4.45
+# recovers 46/46 exact K across the 7 non-sparse release-benchmark arms + 122/122 across probed seeds; all accuracy
+# floors below are unchanged, and structure's edge_floor scales proportionally from 36/54 (66.7%) to 28/40 (70.0%) for
+# seed 905's 40-edge pedigree, which also exercises a calibrated second-parent set): called fraction, genotype error,
+# founder called error / (errors + missing), phased share, correct edges / true edges (exact configs / correct parent
+# states), crossover called/exposed, crossover hit rate:
+# core      (s604) .9800 / .000062 / .000000 (.00000) / .9924 / 120/120 (79/79) / .9353 / 1.0000;
+# lowdepth  (s501) .8066 / .000227 / .001111 (.00753) / .9863 / 112/120 (71/72) / .8630 / 1.0000;
+# longread  (s502) .9778 / .000096 / .000056 (.00019) / .9947 / 120/120 (79/79) / .8985 / 1.0000;
+# structure (s905) .9682 / .000050 / .000250 (.00039) / .9845 /  35/40  (29/30) / .8439 / 1.0000.
 TRUTH_FLOORS = (
     # (design, call_floor, genotype_ceiling, founder_called_err_ceiling, founder_err_miss_ceiling, phase_floor, edge_floor)
     ("core", 0.94, 0.0003, 0.0010, 0.003, 0.95, 116),
     ("lowdepth", 0.78, 0.0006, 0.0050, 0.018, 0.88, 104),
     ("longread", 0.94, 0.0002, 0.0010, 0.003, 0.92, 112),
-    ("structure", 0.94, 0.0002, 0.0010, 0.003, 0.90, 36),
+    ("structure", 0.94, 0.0002, 0.0010, 0.003, 0.90, 28),
 )
 
 
@@ -53,8 +57,8 @@ def check_truth_summary(
     assert pedigree["correct_edges"] >= edge_floor
     assert pedigree["correct_edges"] + pedigree["missing_edges"] == pedigree["true_edges"]
     if design == "structure":
-        assert pedigree["expected_states"]["one_observed_parent"] == 18
-        assert pedigree["true_edges"] == 54
+        assert pedigree["expected_states"]["one_observed_parent"] == 12
+        assert pedigree["true_edges"] == 40
         assert pedigree["correct_parent_states"] >= 28
         assert pedigree["exact_configurations"] >= 26
 

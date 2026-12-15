@@ -38,23 +38,9 @@ from haplotype_reconstruction.contracts.painting import (
 )
 from haplotype_reconstruction.contracts.panels import ComponentPanel, CountCall
 from haplotype_reconstruction.contracts.pedigree import (
-    AlternativeExplanationView,
-    BirthOrderRecord,
-    BlockSummaryView,
-    CallExplanationView,
-    CandidatePanel,
     CandidateView,
     ChromosomeSummaryView,
-    ConfigurationSupport,
-    CountDiagnostic,
-    DiagnosticView,
     EligibilityRecord,
-    EvidenceSummaryView,
-    ExclusionEvidenceView,
-    ExclusionSummary,
-    GuardSummary,
-    GuardView,
-    GuardViewRow,
     MaterialReach,
     ParentEdges,
     ParentStateView,
@@ -63,9 +49,7 @@ from haplotype_reconstruction.contracts.pedigree import (
     PedigreeCalls,
     PedigreeViews,
     RelationshipView,
-    RelativeContrasts,
     SearchDiagnosticView,
-    SibshipPrior,
 )
 from haplotype_reconstruction.contracts.phase import PhaseDiagnostics, PhasedSamples
 from haplotype_reconstruction.contracts.recombination import (
@@ -573,11 +557,7 @@ def make_pedigree(
     sample_ids: Sequence[str] = ("a", "b", "c"),
     contigs: Sequence[str] = ("chr1",),
     with_slot_basis: bool = True,
-    exclusion_intervals: bool = False,
-    certifiable: np.ndarray | None = None,
     regime: str = "standard",
-    with_optional: bool = True,
-    with_blocks: bool = True,
     with_empty_tables: bool = False,
 ) -> Pedigree:
     """Build a minimal typed Pedigree with the report views populated."""
@@ -591,26 +571,8 @@ def make_pedigree(
         complete: tuple[RelationshipView, ...] = ()
         cand_sets: tuple[CandidateView, ...] = ()
         state_calls: tuple[ParentStateView, ...] = ()
-        diags: tuple[DiagnosticView, ...] = ()
-        call_expl: tuple[CallExplanationView, ...] = ()
-        alt_expl: tuple[AlternativeExplanationView, ...] = ()
         search_diag: tuple[SearchDiagnosticView, ...] = ()
-        excl_ev = ExclusionEvidenceView(
-            sample=np.zeros(0, dtype=np.int64),
-            candidate_parent=np.zeros(0, dtype=np.int64),
-            log_e=np.zeros(0, dtype=np.float64),
-            observed_sites=np.zeros(0, dtype=np.int64),
-            log_e_lower=np.zeros(0, dtype=np.float64) if exclusion_intervals else None,
-            log_e_upper=np.zeros(0, dtype=np.float64) if exclusion_intervals else None,
-            log_e_exact=np.zeros(0, dtype=bool) if exclusion_intervals else None,
-            certifiable=certifiable,
-        )
-        excl_diag: tuple[CountDiagnostic, ...] = ()
-        ev_sum: tuple[EvidenceSummaryView, ...] = ()
         chr_sum: tuple[ChromosomeSummaryView, ...] = ()
-        rel_c = None
-        guard_v = GuardView(rows=(), cleaning_iterations=0, cleaning_converged=True, cleaning_iteration_bound=10)
-        blocks: tuple[BlockSummaryView, ...] = ()
     else:
         rel_rows = (
             RelationshipView(0, 1, 2, 2, 2.0, "released_two_observed_parents", "unit_resampling", slot_basis[0], None, "family"),
@@ -637,198 +599,12 @@ def make_pedigree(
             ParentStateView(1, 1, 1, 1.0, 1.0, "ok", False, False, False, False, 0.95, True, True, "unit_resampling"),
             ParentStateView(2, -1, 0, float("nan"), 0.0, "unresolved", False, False, False, False, float("nan"), False, False, "none"),
         )
-        diags = tuple(
-            DiagnosticView(
-                sample=i,
-                structure_child_evaluable=True,
-                structure_selected_row_exposure_testable=True,
-                structure_selected_row_cx_compatible=True,
-                structure_parent1_coverage=0.9,
-                structure_parent2_coverage=0.8 if i == 0 else float("nan"),
-                structure_pair_explainability=0.95 if i == 0 else float("nan"),
-                structure_parent1_direction_probability=0.98,
-                structure_parent2_direction_probability=0.97 if i == 0 else float("nan"),
-                best_m1_parent=1 if i == 0 else (2 if i == 1 else -1),
-                best_m1_conditional_identity_margin=5.0,
-                best_m2_parent1=1 if i == 0 else -1,
-                best_m2_parent2=2 if i == 0 else -1,
-                best_m2_conditional_identity_margin=6.0 if i == 0 else float("nan"),
-                local_parent1=1 if i == 0 else (2 if i == 1 else -1),
-                local_parent2=2 if i == 0 else -1,
-                eligible_child=True,
-                eligible_parent_count=2,
-                eligible_parent_pair_count=1,
-                complete_parent1=1 if i == 0 else (2 if i == 1 else -1),
-                complete_parent2=2 if i == 0 else -1,
-                selected_parent_state=2 if i == 0 else (1 if i == 1 else 0),
-                local_winner_parent_state=2 if i == 0 else (1 if i == 1 else 0),
-                observed_parent_count=float(2 - i),
-                local_observed_parent_count=float(2 - i),
-                identifiable=True,
-                dag_displaced=False,
-                graph_conflict=False,
-                order_restricted=False,
-                graph_direction_resolved_alternative=False,
-                local_parent_role_probability=0.99,
-                selected_parent_role_probability=0.99,
-                raw_ancestry_junction_count=4.0,
-                callable_ancestry_haplotype_bin_count=20.0,
-                adjusted_ancestry_junction_burden=4.0,
-                ancestry_painting_callability_fraction=1.0,
-                informative_unit_count=4,
-                informative_morgans=4.0,
-                local_state_bootstrap_fraction=1.0,
-                local_configuration_bootstrap_fraction=1.0,
-                graph_configuration_bootstrap_fraction=1.0,
-                selected_graph_configuration_bootstrap_fraction=1.0,
-                selected_graph_parent1_bootstrap_fraction=1.0,
-                selected_graph_parent2_bootstrap_fraction=1.0,
-                parent1_bootstrap_fraction=1.0,
-                parent2_bootstrap_fraction=1.0,
-                local_state_lobo_fraction=1.0,
-                local_configuration_lobo_fraction=1.0,
-                graph_configuration_lobo_fraction=1.0,
-                selected_graph_configuration_lobo_fraction=1.0,
-                selected_graph_parent1_lobo_fraction=1.0,
-                selected_graph_parent2_lobo_fraction=1.0,
-                parent1_lobo_fraction=1.0,
-                parent2_lobo_fraction=1.0,
-                state_winner_margin=10.0,
-                conditional_identity_margin=5.0,
-                unconstrained_winner_margin=5.0,
-                selected_aggregate_utility=20.0,
-                selected_minus_unconstrained_best=0.0,
-                state_log_evidence0=-20.0,
-                state_log_evidence1=-10.0,
-                state_log_evidence2=-1.0,
-                state_support0=0.01,
-                state_support1=0.09,
-                state_support2=0.90,
-                scored_candidate_count2=1,
-                m2_candidate_screen_incomplete=False,
-                inference_status="ok",
-                released_state_call=i < 2,
-                released_exact_configuration=i < 2,
-                released_exact_pair=i == 0,
-                released_parent1=i < 2,
-                released_parent2=i == 0,
-                configuration_support_set=(
-                    ConfigurationSupport(2, (1, 2), 0.9124),
-                    ConfigurationSupport(0, (), 0.0876),
-                )
-                if i == 0
-                else (ConfigurationSupport(0, (), 1.0),),
-                parent1_candidate_set=(1, 2) if i == 0 else (),
-                parent2_candidate_set=(2,) if i == 0 else (),
-                evidence_configuration_set=((1, 2), (1,)) if i == 0 else (),
-                final_state_call=i < 2,
-                release_evidence="unit_resampling" if i < 2 else "none",
-            )
-            for i in range(n)
-        )
-        call_expl = (
-            CallExplanationView(
-                0, 2, 2.0, 1, 2, (1,), (2,), ((1, 2),), True, "ok", True, True, 2, 2,
-                2, 2, 1, 2, False, 10.0, 5.0, 1.0, 1.0, 1, 1, False, False, "clear M2", True, "unit_resampling",
-            ),
-            CallExplanationView(
-                1, 1, 1.0, 2, -1, (2,), (), ((2,),), True, "ok", True, False, 1, 1,
-                1, 1, 2, -1, False, 8.0, 4.0, 1.0, 1.0, 1, 1, False, False, "clear M1", True, "unit_resampling",
-            ),
-            CallExplanationView(
-                2, -1, float("nan"), -1, -1, (), (), (), False, "unresolved", False, False, 0, 2,
-                0, 0, -1, -1, False, 0.5, float("nan"), 0.5, 0.5, 1, 1, False, False, "ambiguous", False, "none",
-            ),
-        )
-        alt_expl = (
-            AlternativeExplanationView(0, 2, 1, 2, True, True, 1, -1.0, 0.0, True, 2.0, 0.0, 1.0, 1.0, -0.5, 0.0, 0.5, 1.0),
-            AlternativeExplanationView(0, 0, -1, -1, False, False, 1, -20.0, 0.0, True, 0.0, 0.0, -20.0, -20.0, -0.5, 0.0, -20.5, -20.0),
-        )
         search_diag = (
             SearchDiagnosticView(0, 2, 1, 2, 1, 3.0, 0, -1, 1.0, 2.0, False, False),
             SearchDiagnosticView(1, 2, 1, 2, 1, 2.0, 0, -1, 1.0, float("nan"), False, False),
             SearchDiagnosticView(2, 2, 1, 2, 1, 0.5, 1, 0, float("nan"), float("nan"), True, True),
         )
-        excl_ev = ExclusionEvidenceView(
-            sample=np.asarray([2, 2], dtype=np.int64),
-            candidate_parent=np.asarray([0, 1], dtype=np.int64),
-            log_e=np.asarray([12.5, float("nan") if exclusion_intervals else 8.0], dtype=np.float64),
-            observed_sites=np.asarray([100, 90], dtype=np.int64),
-            log_e_lower=np.asarray([12.5, 7.0], dtype=np.float64) if exclusion_intervals else None,
-            log_e_upper=np.asarray([12.5, 9.0], dtype=np.float64) if exclusion_intervals else None,
-            log_e_exact=np.asarray([True, False], dtype=bool) if exclusion_intervals else None,
-            certifiable=certifiable,
-        )
-        excl_diag = (
-            CountDiagnostic(
-                child=2,
-                eligible_candidates=2,
-                compatible=(0,),
-                reverse=(1,),
-                remaining=(),
-                weakest_log_e=12.5 if not exclusion_intervals else float("nan"),
-                threshold_log_e=10.0,
-                complete_evidence=True,
-                released=True,
-                uses_supported_directions=True,
-                weakest_lower=7.0 if exclusion_intervals else None,
-                weakest_upper=9.0 if exclusion_intervals else None,
-                weakest_exact=False if exclusion_intervals else None,
-            ),
-        )
-        ev_sum = (EvidenceSummaryView("chr1", 250, 3.5, 18.0),)
         chr_sum = (ChromosomeSummaryView("chr1", 2, 2, 250, None, 1.5),)
-        rel_c = (
-            RelativeContrasts(
-                pairs=np.asarray([[0, 1]], dtype=np.int64),
-                views=(("released", "complete"),),
-                second_degree=np.asarray([15.2], dtype=np.float64),
-                full_sib=np.asarray([18.4], dtype=np.float64),
-                usable_chromosomes=np.asarray([1], dtype=np.int64),
-                negative_second=np.asarray([0], dtype=np.int64),
-                negative_full=np.asarray([0], dtype=np.int64),
-                minimum_second=np.asarray([15.2], dtype=np.float64),
-            )
-            if with_optional
-            else None
-        )
-        guard_v = (
-            GuardView(
-                rows=(
-                    GuardViewRow(
-                        parent=1,
-                        child=0,
-                        witnesses=3,
-                        set_aside=0,
-                        against=0,
-                        supporting=3,
-                        pair_score=5.0,
-                        family_score=10.0,
-                        score=15.0,
-                        call="kept",
-                        evidence_call="kept",
-                        withdrawal_iteration=0,
-                        withholding_basis="none",
-                        relationship_basis="family",
-                        transmission_call="kept",
-                        transmission_witnesses=3,
-                        transmission_segments=2,
-                        transmission_score=8.5,
-                        transmission_alternative="REL",
-                    ),
-                ),
-                cleaning_iterations=1,
-                cleaning_converged=True,
-                cleaning_iteration_bound=10,
-            )
-            if with_optional
-            else None
-        )
-        blocks = (
-            (BlockSummaryView("chr1", 0, 0, 0, 9, 0, 1.0, 10, 120),)
-            if with_blocks
-            else ()
-        )
 
     views = PedigreeViews(
         relationships=rel_rows,
@@ -836,19 +612,9 @@ def make_pedigree(
         complete_relationships=complete,
         candidate_sets=cand_sets,
         parent_state_calls=state_calls,
-        diagnostics=diags,
-        call_explanations=call_expl,
-        alternative_explanations=alt_expl,
         search_diagnostics=search_diag,
-        exclusion_evidence=excl_ev,
-        exclusion_diagnostics=excl_diag,
-        evidence_summary=ev_sum,
         chromosome_summary=chr_sum,
-        relative_contrasts=rel_c,
-        sibling_guard=guard_v,
-        exclusion_intervals=exclusion_intervals,
         regime=regime,
-        block_summary=blocks,
     )
     calls = PedigreeCalls(
         state=np.asarray([2, 1, -1], dtype=np.int8),
@@ -886,21 +652,6 @@ def make_pedigree(
         sample_metadata=False,
         parent_slot_basis="unordered",
     )
-    birth_order = BirthOrderRecord(10, 50, 20, 0, 0, 0, 0, 0)
-    sibship = SibshipPrior(np.array([0.2]), np.array([0.9]), np.array([6], dtype=np.int64), np.array([5.0]),
-                           np.array([0.75]), 30)
-    guard_summary = GuardSummary("sibling-guard-v1", 3, 1, 0, 1, True, 10, 0, sibship)
-    exclusion = ExclusionSummary(
-        model="mendelian-e-value",
-        alpha=0.05,
-        unresolved_rate_samples=0,
-        conditional_on_supported_edge_directions=True,
-        candidate_dyads=2,
-        contigs=len(contigs),
-        status="scored",
-        released=1,
-        chromosomes=[{"contig": contigs[0], "markers": 250}],
-    )
     return Pedigree(
         sample_ids=names,
         contigs=tuple(contigs),
@@ -911,17 +662,7 @@ def make_pedigree(
         complete=calls,
         reach=reach,
         eligibility=eligibility,
-        panel=CandidatePanel(
-            trios=np.asarray([[0, 1, 2]], dtype=np.int64),
-            screen_scores=np.zeros((n, n), dtype=np.float64),
-        ),
-        support=None,
-        sibling_guard=None,
         views=views,
-        birth_order=birth_order,
-        guard_summary=guard_summary,
-        exclusion=exclusion,
-        retained=None,
         reports_complete=True,
         regime=regime,
     )

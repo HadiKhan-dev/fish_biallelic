@@ -7,7 +7,9 @@ rebalances, and live teams return their loans at work boundaries.
 
 from __future__ import annotations
 
+import bisect
 import logging
+import math
 import signal
 import threading
 import time
@@ -34,6 +36,7 @@ from .graph import (
 from .lanes import CONTIG_LANE_CORES, ChainPlan
 from .memory import (
     GIB,
+    POLL_SECONDS as MEMORY_POLL_SECONDS,
     WAKE_SECONDS,
     AdmissionToken,
     MemoryGovernor,
@@ -413,10 +416,16 @@ class _GraphRun:
                 ),
             )
         )
+        # Elastic lane pool ceiling when contig_lanes is automatic ("auto") and dynamic: allows narrow/I/O-bound
+        # stages to open additional lanes without starving cores while heavy/expanding stages stay at self.lanes.
+        self._max_lanes = (
+            self.lanes
+            if (self.serial_order or self.contig_lanes is not None or not self.dynamic)
+            else min(self.count, max(self.lanes, min(16, self.count)))
+        )
         self.indexed = {task.key: task for task in self.tasks}
         self.writers = {output: task.key for task in self.tasks for output in task.outputs}
         self.pending = set(self.indexed)
-        self.pending_order = list(self.indexed)
         self.requests: dict[TaskKey, AdmissionToken] = {}
         self.gathers: dict[TaskKey, tuple[TaskKey, int]] = {}
         self.expansions: dict[TaskKey, tuple[tuple[TaskKey, ...], Task, int]] = {}
@@ -438,13 +447,33 @@ class _GraphRun:
         self.rank: dict[str | None, int] = {scope: index for index, scope in enumerate(self.serial_order)}
         self.costs: dict[str | None, float] = {chain.affinity: chain.weight for chain in self.chains}
         self.priorities = (
-            {key: self.costs.get(task.affinity, 0.0) for key, task in self.indexed.items()}
+            {key: self.costs.get(self.owners[key], 0.0) for key in self.indexed}
             if self.priorities is None
-            else self.priorities
+            else dict(self.priorities)
         )
         self.group: WorkerGroup | None = None if self._session is None else self._session.group
         self.stopped = False
         self.learned_cost: dict[tuple[str, str, str], tuple[float, int]] = {}
+        self._learned_cpu: dict[tuple[str, str, str], tuple[float, float, int, float, int]] = {}
+        self._pending_floors: dict[str | None, int] = {}
+        self._memory_blocked: set[TaskKey] = set()
+        self._memory_released_seen: int = self.governor._released()
+        self._memory_blocked_at: float = 0.0
+        self._memory_blocked_live: int = 0
+        # Event-driven Kahn dependency tracking + incrementally maintained sorted ready queue.
+        self._remaining_deps: dict[TaskKey, int] = {}
+        self._dependents: dict[TaskKey, list[TaskKey]] = {}
+        self._expansion_remaining: dict[TaskKey, int] = {}
+        self._child_expansion: dict[TaskKey, TaskKey] = {}
+        self._ready_set: set[TaskKey] = set()
+        self._ready_sorted: list[TaskKey] = []
+        self._ready_order_keys: list[tuple[Any, ...]] = []
+        self._newly_ready: list[TaskKey] = []
+        self._ready_needs_resort: bool = False
+        self._ready_compact: bool = False
+        self._results_seen: set[TaskKey] = set(self.results)
+        for task in self.tasks:
+            self._register_task_deps(task)
         self._queue_dirty = True
         self._cached_ready: list[TaskKey] = []
 
@@ -455,16 +484,124 @@ class _GraphRun:
     def cancel(self):
         self.stopped = True
 
+    def _task_kind(self, task: Task) -> tuple[str, str, str]:
+        return (task.key.stage, task.function.__module__, task.function.__qualname__)
+
+    def _effective_width(self, task: Task) -> int:
+        declared = min(self.cores, max(1, int(task.resources.max_cores)))
+        stats = self._learned_cpu.get(self._task_kind(task))
+        if stats is not None:
+            sum_cpu, sum_wall, max_peak, sum_granted, samples = stats
+            if samples >= 1 and sum_wall >= 0.05:
+                # Never treat a wide, CPU-bound or memory-heavy stage as narrow just because a smaller
+                # lane grant or headroom clamp reduced cpu/wall (avoids opening extra lanes in a feedback
+                # spiral that starves painting/repaint of threads and read-state batch RAM).
+                if declared >= CONTIG_LANE_CORES and (
+                    (sum_granted > 0.0 and sum_cpu / sum_granted >= 0.5)
+                    or max_peak >= (8 << 30)
+                ):
+                    return declared
+                return min(declared, max(1, math.ceil(sum_cpu / sum_wall)))
+        return declared
+
+    def _learned_peak_bytes(self, task: Task) -> int:
+        stats = self._learned_cpu.get(self._task_kind(task))
+        return 0 if stats is None else stats[2]
+
+    def _effective_lane_cap(self, ready: Sequence[TaskKey], active_affinities: set[str | None]) -> int:
+        if self.serial_order:
+            return 1
+        if (
+            self._max_lanes <= self.lanes
+            or self.expansions
+            or self.governor.under_pressure()
+        ):
+            return self.lanes
+        fitted = len(active_affinities)
+        if fitted >= self._max_lanes:
+            return self._max_lanes
+        active_eff = sum(self._effective_width(self.indexed[k]) for k in self.running)
+        live, limit = self.governor.pressure_sample()
+        mem_cap = int(0.75 * limit) if limit > 0 else 0
+        seen_owners: set[str | None] = set(active_affinities)
+        for k in ready:
+            if k in self._memory_blocked:
+                continue
+            owner = self.owners[k]
+            if owner is None or owner in seen_owners:
+                continue
+            seen_owners.add(owner)
+            task = self.indexed[k]
+            width = self._effective_width(task)
+            est_mem = max(int(task.resources.working_set_bytes), self._learned_peak_bytes(task))
+            if (
+                width < CONTIG_LANE_CORES
+                and active_eff + width <= self.cores
+                and (mem_cap <= 0 or live + est_mem < mem_cap)
+            ):
+                active_eff += width
+                live += est_mem
+                fitted += 1
+                if fitted >= self._max_lanes:
+                    break
+        return min(self._max_lanes, max(self.lanes, fitted))
+
+    def _register_task_deps(self, task: Task) -> None:
+        unfinished = [dep for dep in dict.fromkeys(task.depends_on) if dep not in self.results]
+        if not unfinished:
+            self._ready_set.add(task.key)
+            self._newly_ready.append(task.key)
+        else:
+            self._remaining_deps[task.key] = len(unfinished)
+            for dep in unfinished:
+                self._dependents.setdefault(dep, []).append(task.key)
+
+    def _activate_gather(self, parent: TaskKey) -> None:
+        _, gather, worker = self.expansions[parent]
+        if gather.key not in self.indexed:
+            self.indexed[gather.key] = gather
+            self.owners[gather.key] = self.owners[parent]
+            self.pending.add(gather.key)
+            self.depths[gather.key] = self.depths[parent]
+            self.gathers[gather.key] = (parent, worker)
+            self._register_task_deps(gather)
+
+    def _unlock_result(self, key: TaskKey) -> None:
+        if key in self._results_seen:
+            return
+        self._results_seen.add(key)
+        for dependent in self._dependents.pop(key, ()):
+            remaining = self._remaining_deps.get(dependent)
+            if remaining is None:
+                continue
+            remaining -= 1
+            if remaining <= 0:
+                del self._remaining_deps[dependent]
+                if dependent in self.pending:
+                    self._ready_set.add(dependent)
+                    self._newly_ready.append(dependent)
+            else:
+                self._remaining_deps[dependent] = remaining
+        parent = self._child_expansion.pop(key, None)
+        if parent is not None and parent in self._expansion_remaining:
+            self._expansion_remaining[parent] -= 1
+            if self._expansion_remaining[parent] <= 0:
+                del self._expansion_remaining[parent]
+                if parent in self.expansions:
+                    self._activate_gather(parent)
+
     def task_order(self, key: TaskKey):
         task = self.indexed[key]
         measured, count_cost = self.learned_cost.get(
             (key.stage, task.function.__module__, task.function.__qualname__), (0.0, 0)
         )
         cost = task.resources.cost or (measured / count_cost if count_cost else 0.0)
+        gather_priority = self.priorities.get(self.gathers[key][0], 0.0) if key in self.gathers else 0.0
         return (
             -self.depths.get(key, 0),
             self.rank.get(self.owners.get(key, task.affinity), len(self.rank)),
             -self.priorities.get(key, 0.0),
+            -gather_priority,
             -cost,
             key,
         )
@@ -478,8 +615,23 @@ class _GraphRun:
         kind = (task.key.stage, task.function.__module__, task.function.__qualname__)
         seconds, samples = self.learned_cost.get(kind, (0.0, 0))
         self.learned_cost[kind] = (seconds + reply.wall_seconds, samples + 1)
+        if not self._ready_needs_resort and len(self._ready_set) > 1:
+            # Re-sort only when ready tasks include a cost==0 task whose learned cost just changed
+            # alongside at least one task of a different kind or explicit cost.
+            has_zero_same = False
+            has_other = False
+            for rk in self._ready_set:
+                rt = self.indexed[rk]
+                if rt.resources.cost == 0.0 and self._task_kind(rt) == kind:
+                    has_zero_same = True
+                else:
+                    has_other = True
+                if has_zero_same and has_other:
+                    self._ready_needs_resort = True
+                    break
         token = self.requests.pop(reply.key)
         self.running.pop(reply.key, None)
+        self.assigned_lanes.pop(reply.key, None)
         for identity, resident in tuple(self.residents.items()):
             if identity[0] == worker and identity[1] not in reply.resident_affinities:
                 resident.release()
@@ -504,8 +656,9 @@ class _GraphRun:
                 _LOG.info("[cooperate] waiting: %s", reply.value.reason)
             self.deferred[reply.key] = time.monotonic() + POLL_SECONDS
             self.pending.add(reply.key)
-            if reply.key not in self.pending_order:
-                self.pending_order.append(reply.key)
+            if reply.key not in self._ready_set:
+                self._ready_set.add(reply.key)
+                self._newly_ready.append(reply.key)
             return
         self.deferred.pop(reply.key, None)
         if isinstance(reply.value, Expansion):
@@ -513,12 +666,26 @@ class _GraphRun:
             if self.on_task is not None:
                 self.on_task(task, reply)
             return
+        if reply.wall_seconds > 0.0:
+            sum_cpu, sum_wall, max_peak, sum_granted, n_samples = self._learned_cpu.get(kind, (0.0, 0.0, 0, 0.0, 0))
+            peak = 0 if reply.peak_bytes is None else max(0, int(reply.peak_bytes))
+            granted = sum(int(c) * float(dt) for c, dt in reply.thread_seconds)
+            self._learned_cpu[kind] = (
+                sum_cpu + max(0.0, float(reply.cpu_seconds)),
+                sum_wall + float(reply.wall_seconds),
+                max(max_peak, peak),
+                sum_granted + max(0.0, granted),
+                n_samples + 1,
+            )
         self.results[reply.key] = _readonly(reply.value)
+        self._unlock_result(reply.key)
         finished = reply.key
         while finished in self.gathers:
             parent, _ = self.gathers.pop(finished)
             self.results[parent] = reply.value
+            self._unlock_result(parent)
             children, continuation, _ = self.expansions.pop(parent)
+            self._expansion_remaining.pop(parent, None)
             if not self.retain_intermediates:
                 self.release_consumed(children, continuation)
             finished = parent
@@ -579,7 +746,7 @@ class _GraphRun:
             for dependency in child.depends_on
             if dependency not in new_keys
         }
-        depends = {key: item.depends_on for key, item in self.indexed.items() if key not in self.results}
+        depends = {key: self.indexed[key].depends_on for key in (*self.pending, *self.running)}
         for parent, (_, continuation, _) in self.expansions.items():
             depends[parent] = (continuation.key,)
             depends[continuation.key] = continuation.depends_on
@@ -603,13 +770,20 @@ class _GraphRun:
         self.governor.suspend(token.id)
         self.requests[task.key] = token
         self.expansions[task.key] = (child_keys, gather, worker)
+        parent_priority = self.priorities.get(task.key, 0.0)
         for child in expansion.subtasks:
             self.indexed[child.key] = child
             self.owners[child.key] = child.affinity if child.affinity is not None else self.owners[task.key]
+            self.priorities.setdefault(child.key, parent_priority)
             self.pending.add(child.key)
-            self.pending_order.append(child.key)
             self.parents[child.key] = task.key
             self.depths[child.key] = self.depths[task.key] + 1
+            self._child_expansion[child.key] = task.key
+            self._register_task_deps(child)
+        if child_keys:
+            self._expansion_remaining[task.key] = len(child_keys)
+        else:
+            self._activate_gather(task.key)
         self.progress.add((*expansion.subtasks, gather))
         self.progress.finished(reply.key)
         self.progress.emit()
@@ -621,11 +795,12 @@ class _GraphRun:
     def release_consumed(self, children, continuation):
         """Release expansion-local values once their gather has consumed them."""
         # Every child is consumed by this gather. Preserve any values
-        # another already-declared task still reads. Child task keys are
-        # private to Expansion; normal caller-supplied results stay public.
+        # another already-declared task still reads (pending or running: a running
+        # task may defer and re-dispatch later). Child task keys are private to
+        # Expansion; normal caller-supplied results stay public.
         candidates = {*children, continuation.key} - self.public_keys
         referenced = set()
-        for key in self.pending:
+        for key in (*self.pending, *self.running):
             referenced.update(_references((self.indexed[key].args, self.indexed[key].kwargs)))
         for _, waiting_gather, _ in self.expansions.values():
             referenced.update(_references((waiting_gather.args, waiting_gather.kwargs)))
@@ -642,7 +817,7 @@ class _GraphRun:
             or WorkerGroup(
                 self.cores,
                 self.count,
-                lanes=self.lanes,
+                lanes=self._max_lanes,
                 chains=self.chains,
                 recycle_bytes=self.recycle_bytes,
                 static_affinities=()
@@ -664,48 +839,155 @@ class _GraphRun:
         )
 
     def ready_tasks(self):
-        for parent, (children, gather, worker) in tuple(self.expansions.items()):
-            if gather.key not in self.indexed and all(key in self.results for key in children):
-                self.indexed[gather.key] = gather
-                self.owners[gather.key] = self.owners[parent]
-                self.pending.add(gather.key)
-                self.pending_order.append(gather.key)
-                self.depths[gather.key] = self.depths[parent]
-                self.gathers[gather.key] = (parent, worker)
-        # Retain the previous sorted run so Timsort handles an almost unchanged
-        # queue in linear time. Recompute every key: learned costs and caller
-        # priorities may change between passes, and new expansions append here.
-        self.pending_order = [key for key in self.pending_order if key in self.pending]
-        self.pending_order.sort(key=self.task_order)
-        eligible = [
-            key
-            for key in self.pending_order
-            if all(dependency in self.results for dependency in self.indexed[key].depends_on)
-        ]
-        ready = eligible
+        # Catch up any results inserted directly outside completed() (e.g. direct unit benchmarks).
+        if len(self.results) > len(self._results_seen):
+            for key in tuple(self.results.keys() - self._results_seen):
+                self._unlock_result(key)
+        # Drop any leading tasks removed directly from self.pending (O(1) per head pop).
+        while self._ready_sorted and self._ready_sorted[0] not in self.pending:
+            popped = self._ready_sorted.pop(0)
+            self._ready_order_keys.pop(0)
+            self._ready_set.discard(popped)
+        if self._ready_needs_resort:
+            self._ready_set &= self.pending
+            pairs = sorted((self.task_order(key), key) for key in self._ready_set)
+            self._ready_order_keys = [pair[0] for pair in pairs]
+            self._ready_sorted = [pair[1] for pair in pairs]
+            self._newly_ready.clear()
+            self._ready_needs_resort = False
+            self._ready_compact = False
+        else:
+            if self._ready_compact or len(self._ready_sorted) > len(self._ready_set):
+                kept_orders: list[tuple[Any, ...]] = []
+                kept_keys: list[TaskKey] = []
+                for order_key, key in zip(self._ready_order_keys, self._ready_sorted, strict=True):
+                    if key in self.pending:
+                        kept_orders.append(order_key)
+                        kept_keys.append(key)
+                    else:
+                        self._ready_set.discard(key)
+                self._ready_order_keys = kept_orders
+                self._ready_sorted = kept_keys
+                self._ready_compact = False
+            if self._newly_ready:
+                existing = set(self._ready_sorted)
+                fresh = [key for key in dict.fromkeys(self._newly_ready) if key in self.pending and key not in existing]
+                self._newly_ready.clear()
+                if fresh:
+                    if not self._ready_sorted:
+                        pairs = sorted((self.task_order(key), key) for key in fresh)
+                        self._ready_order_keys = [pair[0] for pair in pairs]
+                        self._ready_sorted = [pair[1] for pair in pairs]
+                    elif len(fresh) <= 16:
+                        for key in fresh:
+                            order_key = self.task_order(key)
+                            pos = bisect.bisect_left(self._ready_order_keys, order_key)
+                            self._ready_order_keys.insert(pos, order_key)
+                            self._ready_sorted.insert(pos, key)
+                    else:
+                        pairs = [(order_key, key) for order_key, key in zip(self._ready_order_keys, self._ready_sorted, strict=True)]
+                        pairs.extend((self.task_order(key), key) for key in fresh)
+                        pairs.sort()
+                        self._ready_order_keys = [pair[0] for pair in pairs]
+                        self._ready_sorted = [pair[1] for pair in pairs]
+        eligible = self._ready_sorted
         if self.deferred:
             now = time.monotonic()
             ready = [key for key in eligible if self.deferred.get(key, 0.0) <= now]
+        else:
+            ready = list(eligible)
         if not eligible and not self.running:
             raise InvariantError("graph has unfinished work but no executable dependency")
         self._cached_ready = ready
         self._queue_dirty = False
         return ready
 
+    def _can_acquire_lane(
+        self,
+        key: TaskKey,
+        owner: str | None,
+        needed_floor: int,
+        lane_load: Mapping[int, int],
+    ) -> bool:
+        """Non-mutating lane/CPU feasibility check before memory admission so refused tasks never register
+        lanes or claim CPUs."""
+        assert self.group is not None
+        authority = self.group.authority
+        existing = authority.owners.get(owner)
+        if existing is None and len(authority.owners) >= len(authority.groups):
+            return False
+        if not authority.state.lock.acquire(False):
+            return True
+        try:
+            if existing is not None:
+                claim = int(authority.state.claims[existing])
+                if claim >= needed_floor:
+                    if key not in self.gathers:
+                        counters = authority.groups[existing]
+                        lent_claim = claim if authority.state.lent[existing] == 0 else 0
+                        lane_total = max(1, read_counter(counters.total), lent_claim)
+                        rt_cpus = counters.runtime_cpus.value
+                        lane_reserved = max(
+                            counters.effective_reserved(),
+                            min(rt_cpus, lane_total // 2) - 1 if rt_cpus > 0 else 0,
+                        )
+                        min_cores = self.indexed[key].resources.min_cores
+                        if lane_load.get(existing, 0) + lane_reserved + min_cores > lane_total:
+                            return False
+                    return True
+            # CPUs committed to peer lanes (actively held by workers or protected by a running/pending floor)
+            # cannot be reclaimed by acquire(); the remainder is potentially available after refresh().
+            peer_committed = sum(
+                max(read_counter(authority.groups[i].claimed), int(authority.state.floors[i]))
+                for i in authority.owners.values()
+                if i != existing
+            )
+            return authority.state.budget - peer_committed >= needed_floor
+        finally:
+            authority.state.lock.release()
+
     def refresh_lanes(self, ready):
         if self.group is not None:
+            released_now = self.governor._released()
+            live_now, limit_now = self.governor.pressure_sample()
+            if self._memory_blocked:
+                now = time.monotonic()
+                blocked_at = getattr(self, "_memory_blocked_at", 0.0)
+                blocked_live = getattr(self, "_memory_blocked_live", 0)
+                if (
+                    released_now != self._memory_released_seen
+                    or not self.running
+                    or (blocked_live > 0 and live_now < blocked_live)
+                    or (blocked_at > 0.0 and now - blocked_at >= MEMORY_POLL_SECONDS)
+                ):
+                    self._memory_blocked.clear()
+                    self._memory_released_seen = released_now
+                    self._memory_blocked_at = 0.0
+                    self._memory_blocked_live = 0
+            else:
+                self._memory_released_seen = released_now
             active_running = {self.owners[k] for k in self.running}
             active_affinities = {
                 *(self.owners[k] for k in self.running if self.owners.get(k) is not None),
                 *(self.owners[k] for k in self.expansions if self.owners.get(k) is not None),
             }
-            lane_cap = 1 if self.serial_order else self.lanes
-            at_cap = len(active_affinities) >= lane_cap
-            dispatchable = [
-                k
-                for k in ready
-                if (owner := self.owners[k]) is None or owner in active_affinities or not at_cap
-            ]
+            lane_cap = self._effective_lane_cap(ready, active_affinities)
+            new_owner_budget = max(0, lane_cap - len(active_affinities))
+            new_owners: set[str | None] = set()
+            dispatchable: list[TaskKey] = []
+            for k in ready:
+                if k in self._memory_blocked:
+                    continue
+                if self.running and limit_now > 0 and k not in self.gathers:
+                    ws = max(0, int(self.indexed[k].resources.working_set_bytes))
+                    if ws > 0 and live_now + min(ws, limit_now) >= limit_now:
+                        continue
+                owner = self.owners[k]
+                if owner is None or owner in active_affinities or owner in new_owners:
+                    dispatchable.append(k)
+                elif len(new_owners) < new_owner_budget:
+                    new_owners.add(owner)
+                    dispatchable.append(k)
             gathers_ready = [k for k in dispatchable if k in self.gathers]
             active_ready = [k for k in dispatchable if self.owners[k] in active_affinities]
             ready_owners = dict.fromkeys(self.owners[k] for k in (*gathers_ready, *active_ready, *dispatchable))
@@ -715,11 +997,11 @@ class _GraphRun:
                 if self.owners[key] not in active_running:
                     self.group.authority.groups[lane].withdraw_contender()
                     del self.expected[key]
-            floors: dict[str | None, int] = {}
+            running_floors: dict[str | None, int] = {}
             for k in self.running:
                 owner = self.owners[k]
-                floors[owner] = min(self.cores, floors.get(owner, 0) + self.indexed[k].resources.min_cores)
-            self.group.authority.set_floors(floors)
+                running_floors[owner] = min(self.cores, running_floors.get(owner, 0) + self.indexed[k].resources.min_cores)
+            self.group.authority.set_floors(running_floors)
             running_owners = active_running | (active_affinities & ready_owners.keys())
             needed = ready_owners.keys() | running_owners
             done = self.results.keys() if self._session is None else self.results.keys() | self._session.completed
@@ -732,6 +1014,35 @@ class _GraphRun:
                 owner = self.owners[k]
                 demand[owner] = min(self.cores, demand.get(owner, 0) + self.indexed[k].resources.max_cores)
             self.group.authority.limit(demand)
+            # Persist pending floor reservations for ready tasks awaiting CPU shrink across passes
+            # (eliminates floor-rollback livelock when min_cores > cores // lanes or load + min_cores > share).
+            floors = dict(running_floors)
+            total_floors = sum(floors.get(owner, 0) for owner in self.group.authority.owners)
+            pending_floors: dict[str | None, int] = {}
+            reserved_owners: set[str | None] = set()
+            for k in (*gathers_ready, *dispatchable):
+                owner = self.owners[k]
+                if owner in reserved_owners or owner not in self.group.authority.owners or k in self._memory_blocked:
+                    continue
+                task = self.indexed[k]
+                if k in self.gathers:
+                    handle = self.group.handles[self.gathers[k][1]]
+                    if not handle.ready or handle.busy is not None:
+                        continue
+                    needed_floor = min(self.cores, task.resources.min_cores)
+                else:
+                    if task.affinity in self.group.affinities:
+                        handle = self.group.handles[self.group.affinities[task.affinity]]
+                        if not handle.ready or handle.busy is not None:
+                            continue
+                    needed_floor = min(self.cores, running_floors.get(owner, 0) + task.resources.min_cores)
+                current_floor = floors.get(owner, 0)
+                if needed_floor > current_floor and total_floors - current_floor + needed_floor <= self.cores:
+                    floors[owner] = needed_floor
+                    pending_floors[owner] = needed_floor
+                    total_floors = total_floors - current_floor + needed_floor
+                    reserved_owners.add(owner)
+            self._pending_floors = pending_floors
             self.group.authority.set_floors(floors)
             # Ready tasks per lane not yet started: while a lane has some, its long units may widen at runtime
             # (PoolSeat.runtime_team); the counts are a hint, refreshed every pass.
@@ -752,6 +1063,7 @@ class _GraphRun:
             *(self.owners[k] for k in self.running if self.owners.get(k) is not None),
             *(self.owners[k] for k in self.expansions if self.owners.get(k) is not None),
         }
+        lane_cap = self._effective_lane_cap(ready, active_affinities)
         dispatched = False
         running_cores = sum(self.indexed[k].resources.min_cores for k in self.running)
         idle = None if self.group is None else sum(1 for h in self.group.handles if h.ready and h.busy is None)
@@ -775,24 +1087,28 @@ class _GraphRun:
                 *(worker for chain, worker in self.group.affinities.items() if chain in active),
                 *(worker for _, _, worker in self.expansions.values()),
             }
-            pinned = [k for k in ready if k in self.gathers or self.indexed[k].affinity in self.group.affinities]
-            if pinned:
-                chosen = set(pinned)
-                ready = pinned + [k for k in ready if k not in chosen]
+            if self.gathers or self.group.affinities:
+                pinned = [k for k in ready if k in self.gathers or self.indexed[k].affinity in self.group.affinities]
+                if pinned:
+                    chosen = set(pinned)
+                    ready = pinned + [k for k in ready if k not in chosen]
         sends: list[tuple[TaskKey, int, Task, tuple[int, int], int]] = []
         refused: set[TaskKey] = set()  # held back by memory this pass
-        refused_lanes: set[int] = set()
         refused_owners: set[str | None] = set()
+        probed_new_owners: set[str | None] = set()
         for key in ready:
             if idle is not None and idle <= 0:
                 break  # every worker is busy: nothing more can start this pass
+            if key in self._memory_blocked and self.running:
+                refused.add(key)
+                continue
             task = self.indexed[key]
             owner = self.owners[key]
             if key not in self.gathers and task.resources.min_cores >= full.get(owner, self.cores + 1):
                 continue
             affinity = task.affinity
             if owner is not None and owner not in active_affinities:
-                if len(active_affinities) >= (1 if self.serial_order else self.lanes):
+                if owner not in probed_new_owners and len(active_affinities) + len(probed_new_owners) >= lane_cap:
                     continue
             if running_cores + task.resources.min_cores > self.cores:
                 continue
@@ -820,39 +1136,25 @@ class _GraphRun:
                     raise SettingsError(f"{key}: process tasks must be importable module-level functions")
             else:
                 worker = 0
+            needed_floor = 0
             if self.group is not None:
                 existing = self.group.authority.owners.get(owner)
                 current_load = 0 if existing is None else lane_load.get(existing, 0)
                 needed_floor = task.resources.min_cores if key in self.gathers else current_load + task.resources.min_cores
-                lane = self.group.authority.acquire(owner, minimum=needed_floor)
-                if lane is None:
+                if not self._can_acquire_lane(key, owner, needed_floor, lane_load):
                     if key not in self.gathers:
                         full[owner] = min(full.get(owner, self.cores + 1), task.resources.min_cores)
                     continue
-                counters = self.group.authority.groups[lane]
-                # Hand a lane no more tasks than its CPUs admit: the rest would wait in begin_task on their
-                # workers, leaving none for other lanes' ready tasks (head-of-line blocking across contigs).
-                load = lane_load.get(lane, 0) + task.resources.min_cores
-                if key not in self.gathers and load > max(1, read_counter(counters.total)):
-                    self.group.authority.set_floor(owner, lane_load.get(lane, 0))
-                    full[owner] = min(full.get(owner, self.cores + 1), task.resources.min_cores)
-                    continue
-                self.assigned_lanes[key] = lane
-                if not any(self.owners[k] == owner for k in self.running) and (
-                    not read_counter(counters.active)
-                ):
-                    batch = [k for k in ready if self.owners[k] == owner]
-                    # The workers the batch can occupy at once: any of them for unpinned tasks, else one per
-                    # distinct affinity (a contig's pinned worker; per-contig siblings are on different ones).
-                    affinities = {self.indexed[k].affinity for k in batch}
-                    participants = self.count if None in affinities else min(self.count, len(affinities))
-                    counters.start_batch(len(batch), participants)
             token = self.requests.get(key)
+            was_gather_borrowed = False
+            was_granted = False if token is None else bool(token.granted)
             if key in self.gathers and token is None:
                 parent = self.gathers[key][0]
                 token = self.requests.pop(parent)
                 self.requests[key] = token
                 self.governor.queue(token.id)
+                was_gather_borrowed = True
+                was_granted = bool(token.granted)
             elif token is None:
                 parent_key = self.parents.get(key)
                 parent_token = None if parent_key is None else self.requests.get(parent_key)
@@ -862,19 +1164,66 @@ class _GraphRun:
                     outer=True,
                     parent=0 if parent_token is None else parent_token.id,
                     depth=self.depths[key],
+                    working_set_bytes=max(0, int(task.resources.working_set_bytes)),
                 )
                 self.requests[key] = token
             if not token.poll(fresh=True):
                 refused.add(key)
+                self._memory_blocked.add(key)
+                if getattr(self, "_memory_blocked_at", 0.0) <= 0.0:
+                    self._memory_blocked_at = time.monotonic()
+                live_refused = self.governor.pressure_sample()[0]
+                prev_live = getattr(self, "_memory_blocked_live", 0)
+                self._memory_blocked_live = live_refused if prev_live <= 0 else min(prev_live, live_refused)
+                if owner is not None and owner not in active_affinities:
+                    probed_new_owners.add(owner)
                 if self.group is not None:
-                    refused_lane = self.assigned_lanes.pop(key, None)
-                    if refused_lane is not None:
-                        self.group.authority.set_floor(owner, lane_load.get(refused_lane, 0))
-                        refused_lanes.add(refused_lane)
                     refused_owners.add(owner)
                 continue
+            if self.group is not None:
+                lane = self.group.authority.acquire(owner, minimum=needed_floor)
+                if lane is None:
+                    if was_gather_borrowed:
+                        self.requests.pop(key, None)
+                        self.governor.suspend(token.id)
+                        self.requests[self.gathers[key][0]] = token
+                    elif not was_granted:
+                        self.requests.pop(key, None)
+                        token.release(record=False)
+                    if key not in self.gathers:
+                        full[owner] = min(full.get(owner, self.cores + 1), task.resources.min_cores)
+                    continue
+                counters = self.group.authority.groups[lane]
+                # Hand a lane no more tasks than its CPUs admit (accounting for non-reclaimable runtime-straggler
+                # reservations): the rest would wait in begin_task on their workers, starving other lanes.
+                lane_total = max(1, read_counter(counters.total))
+                lane_reserved = max(
+                    counters.effective_reserved(),
+                    min(counters.runtime_cpus.value, lane_total // 2) - 1 if counters.runtime_cpus.value > 0 else 0,
+                )
+                load = lane_load.get(lane, 0) + lane_reserved + task.resources.min_cores
+                if key not in self.gathers and load > lane_total:
+                    if was_gather_borrowed:
+                        self.requests.pop(key, None)
+                        self.governor.suspend(token.id)
+                        self.requests[self.gathers[key][0]] = token
+                    elif not was_granted:
+                        self.requests.pop(key, None)
+                        token.release(record=False)
+                    keep_floor = max(lane_load.get(lane, 0), self._pending_floors.get(owner, 0))
+                    self.group.authority.set_floor(owner, keep_floor)
+                    full[owner] = min(full.get(owner, self.cores + 1), task.resources.min_cores)
+                    continue
+                self.assigned_lanes[key] = lane
+            self._memory_blocked.discard(key)
             action = _resolved_task(task, self.results)
             self.pending.remove(key)
+            self._ready_set.discard(key)
+            if self._ready_sorted and self._ready_sorted[0] == key:
+                self._ready_sorted.pop(0)
+                self._ready_order_keys.pop(0)
+            else:
+                self._ready_compact = True
             self.running[key] = worker
             running_cores += task.resources.min_cores
             if idle is not None:
@@ -886,6 +1235,7 @@ class _GraphRun:
                     self.group.authority.set_floor(owner, min(self.cores, lane_load[held]))
             if owner is not None:
                 active_affinities.add(owner)
+                probed_new_owners.discard(owner)
             dispatched = True
             if self.group is None:
                 self.completed(worker, perform_task(action, token.held, FixedBudget(self.cores)))
@@ -894,11 +1244,9 @@ class _GraphRun:
             self.group.claim(worker, key)
             sends.append((key, worker, action, token.held, self.assigned_lanes[key]))
         if self.group is not None:
-            self.count_arrivals(ready, sends, refused, running_cores)
+            self.count_arrivals(ready, sends, refused, running_cores, lane_load)
             for _, worker, action, token_held, lane in sends:
                 self.group.send(worker, action, token_held, lane=lane)
-            for refused_lane in refused_lanes:
-                self.group.authority.groups[refused_lane].open_gate()
             if refused_owners:
                 running_owners = {self.owners[k] for k in self.running}
                 for refused_owner in refused_owners:
@@ -914,19 +1262,16 @@ class _GraphRun:
             self._queue_dirty = True
         return dispatched, ready
 
-    def count_arrivals(self, ready, sends, refused, running_cores):
+    def count_arrivals(self, ready, sends, refused, running_cores, lane_load):
         # Tasks on their way count as arriving in their lanes before any of this pass's tasks is sent: the
         # pass's sends, and as many further ready tasks as there are workers this pass left free (idle, or
-        # still starting): a sibling the pass did not send because its lane's lease had not grown yet, or
-        # because its worker was still starting, takes one of them next. A task pinned to a worker counts
-        # only for that worker, and of the unpinned tasks sharing an affinity only the first (the others
-        # follow it on the worker it will pin); a task counts only while its minimum fits beside the
-        # CPUs the running, sent and already counted tasks need. This prevents the first starter
-        # from borrowing CPUs its ready siblings need. Tasks awaiting a busy worker or memory
-        # do not count, so their wait does not withhold useful borrowing.
+        # still starting) AND fit within both global cores and their lane's CPU allowance. Bounding per-lane
+        # arrivals prevents queued tasks on a full lane from inflating arriving(), slashing fair share and
+        # blocking work-conserving borrowing.
         counted = {key: lane for key, *_, lane in sends}
         free = {i for i, handle in enumerate(self.group.handles) if handle.busy is None}
         committed = running_cores  # the minima of running tasks, this pass's sends included
+        lane_committed = dict(lane_load)
         prospective: dict[Any, int] = {}  # unpinned affinity -> the worker its first counted task takes
         for key in ready:
             if not free:
@@ -936,6 +1281,15 @@ class _GraphRun:
                 continue
             candidate = self.indexed[key]
             if committed + candidate.resources.min_cores > self.cores:
+                continue
+            counters = self.group.authority.groups[lane]
+            lane_total = max(1, read_counter(counters.total))
+            lane_reserved = max(
+                counters.effective_reserved(),
+                min(counters.runtime_cpus.value, lane_total // 2) - 1 if counters.runtime_cpus.value > 0 else 0,
+            )
+            lane_budget = max(lane_total, int(self.group.authority.state.floors[lane]))
+            if lane_committed.get(lane, 0) + lane_reserved + candidate.resources.min_cores > lane_budget:
                 continue
             seat = None if candidate.affinity is None else self.group.affinities.get(candidate.affinity)
             if seat is None:
@@ -948,6 +1302,7 @@ class _GraphRun:
                 continue
             free.discard(seat)
             committed += candidate.resources.min_cores
+            lane_committed[lane] = lane_committed.get(lane, 0) + candidate.resources.min_cores
             counted[key] = lane
         for key, lane in self.expected.items():
             if counted.get(key) != lane:
@@ -964,9 +1319,6 @@ class _GraphRun:
             self.progress.heartbeat()
             timeout = max(CPU_POLL_SECONDS, min(self.deferred.values()) - time.monotonic())
         if self.group is not None:
-            if ready and all(k not in self.pending for k in ready):
-                for counters in self.group.authority.groups:
-                    counters.open_gate()
             for worker, reply in self.group.receive(timeout=0.0 if dispatched else timeout):
                 self.completed(worker, reply)
             for worker, released_affinities in self.group.released:

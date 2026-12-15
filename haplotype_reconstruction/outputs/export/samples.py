@@ -21,14 +21,23 @@ import numpy as np
 from ...contracts.phase import DISPLAYED_UNDETERMINED
 from ...core.errors import InvariantError
 from ...core.release import writer_release
-from .formatting import sample_line_bytes, sample_lines
-from .records import SiteTable
-from .vcf import FILEFORMAT, RecordWriter, contig_line, site_header_lines
+from .formatting import sample_bcf_chunk, sample_vcf_chunk
+from .records import RULE_DESCRIPTIONS, SiteTable
+from .vcf import FILEFORMAT, BCFWriter, RecordWriter, bcf_filter_table, contig_line, site_header_lines
 
-# Sites formatted at once: CHUNK_SITES, fewer with many samples so that a chunk holds at most CHUNK_CELLS cells (its
-# int64 codes, phase sets and their unique-inverse, and its cell texts are each 8 bytes per cell: 8 MiB at the limit).
+# Sites formatted at once: CHUNK_SITES, fewer with many samples so that a chunk stays compact in L2/L3 cache.
 CHUNK_SITES = 4096
 CHUNK_CELLS = 1 << 20
+_KNOWN_RULE_BITS = sum(1 << int(rule[1:]) for rule in RULE_DESCRIPTIONS)
+_HEADER_SPECIAL = frozenset(',><="\\\t \r\n')
+
+
+def _format_header_value(value: str) -> str:
+    """Quote and escape a structured VCF meta-information value when it contains syntax characters."""
+    if any(ch in _HEADER_SPECIAL for ch in value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
 
 
 def phase_set_starts(components: np.ndarray, breaks) -> list[np.ndarray] | None:
@@ -76,18 +85,28 @@ def write_sample_phase(
     (None = none). ``extra_header``: further meta-information lines (contamination_header) placed before the column
     line."""
     positions = np.asarray(positions)
-    calls = np.asarray(calls)
+    calls_raw = np.asarray(calls)
     components = np.asarray(components)
     names = tuple(names)
     contig = sites.contig
-    if calls.shape != (len(names), len(positions), 2):
+    if calls_raw.shape != (len(names), len(positions), 2):
         raise InvariantError("final phase sample/site axes do not match")
+    if calls_raw.size and (int(calls_raw.min()) < -1 or int(calls_raw.max()) > 1):
+        raise InvariantError("final phase calls must be encoded in {-1, 0, 1}")
+    calls = np.asarray(calls_raw, dtype=np.int8)
+    if components.ndim != 1 or len(components) != len(positions):
+        raise InvariantError("final phase component/site axes do not match")
     if sample_rows is not None:
         sample_rows = np.asarray(sample_rows, dtype=np.int64)
         if sorted(sample_rows.tolist()) != list(range(len(names))):
             raise InvariantError("sample_rows must be a permutation of the call rows")
     if not np.array_equal(sites.positions[sites.kept], positions):
         raise InvariantError(f"{contig}: final phase sites differ from the kept sites of the export")
+    if phase_breaks is not None and len(phase_breaks) != len(names):
+        raise InvariantError("phase breaks need one entry per sample")
+    if frame_undetermined is not None and np.asarray(frame_undetermined).shape != (len(names), len(positions)):
+        raise InvariantError("frame_undetermined sample/site axes do not match")
+
     length = (int(sites.positions[-1]) if len(sites.positions) else 0) if synthetic else sites.contig_length
     header = (
         FILEFORMAT
@@ -102,62 +121,243 @@ def write_sample_phase(
     if synthetic:
         header += '##synthetic_alleles="A/C encode abstract simulated 0/1; not reference-genome bases"\n'
     header += extra_header
-    header += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(names) + "\n"
-    # Phase sets per call row: start indices (component starts, plus the site after each phase break); PS = the
-    # position of the set's first site. Missing alleles remain dots; phase sets never cross components.
-    if phase_breaks is not None and len(phase_breaks) != len(names):
-        raise InvariantError("phase breaks need one entry per sample")
-    if frame_undetermined is not None and np.asarray(frame_undetermined).shape != (len(names), len(positions)):
-        raise InvariantError("frame_undetermined sample/site axes do not match")
+    header += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO" + (
+        "\tFORMAT\t" + "\t".join(names) if names else ""
+    ) + "\n"
+
     set_starts = phase_set_starts(components, phase_breaks)
-    filters = sites.filters()
-    kept_index: np.ndarray = np.cumsum(sites.kept) - 1  # row -> index among the kept sites
-    rows, refs, alts = sites.positions.tolist(), sites.ref.tolist(), sites.alt.tolist()
-    writer = RecordWriter(path, header, file_format, threads=threads)
+    n_samples = len(names)
+    rows_arr = np.arange(n_samples, dtype=np.int64) if sample_rows is None else np.array(sample_rows, dtype=np.int64)
+    has_starts = set_starts is not None
+    shared_starts = has_starts and len(set_starts) == 1
+    if has_starts:
+        starts_offsets = np.zeros(len(set_starts) + 1, dtype=np.int64)
+        starts_offsets[1:] = np.cumsum([len(item) for item in set_starts], dtype=np.int64)
+        starts_flat = (
+            np.concatenate(set_starts).astype(np.int64, copy=False)
+            if starts_offsets[-1]
+            else np.empty(0, dtype=np.int64)
+        )
+    else:
+        starts_offsets = np.zeros(2, dtype=np.int64)
+        starts_flat = np.empty(0, dtype=np.int64)
+    starts_flat = np.array(starts_flat, dtype=np.int64)
+
+    ps_ptr = (
+        np.zeros(n_samples, dtype=np.int64)
+        if not has_starts or shared_starts
+        else starts_offsets[rows_arr].astype(np.int64, copy=True)
+    )
+    has_und = frame_undetermined is not None
+    und_full = np.asarray(frame_undetermined, dtype=np.int8) if has_und else np.empty((1, 1), dtype=np.int8)
+    und_bit = np.int8(DISPLAYED_UNDETERMINED)
+    comp_i32 = np.array(components, dtype=np.int32)
+    pos_i64 = np.array(positions, dtype=np.int64)
+    n_total = len(sites.positions)
+    step = max(1, min(CHUNK_SITES, CHUNK_CELLS // max(1, n_samples)))
+
+    if file_format == "bcf":
+        _write_sample_bcf(
+            path,
+            header,
+            sites,
+            calls,
+            n_samples,
+            n_total,
+            step,
+            rows_arr,
+            comp_i32,
+            pos_i64,
+            has_und,
+            und_full,
+            und_bit,
+            has_starts,
+            shared_starts,
+            starts_flat,
+            starts_offsets,
+            ps_ptr,
+            threads=threads,
+        )
+        return
+
+    # VCF path: validate removed_bits and build 64-entry filter lookup table once.
+    if not sites.full_length:
+        filt_list = [b"."]
+        filter_ids = np.zeros(n_total, dtype=np.uint8)
+    else:
+        if n_total and np.any((sites.removed_bits & np.uint8(~_KNOWN_RULE_BITS & 0xFF)) != 0):
+            bad = int(sites.removed_bits[(sites.removed_bits & np.uint8(~_KNOWN_RULE_BITS & 0xFF)) != 0][0])
+            raise InvariantError(f"{contig}: unknown site-filter removed_bits mask {bad}")
+        filt_list = [
+            b"PASS"
+            if bits == 0
+            else ";".join(rule for rule in RULE_DESCRIPTIONS if (bits >> int(rule[1:])) & 1).encode("ascii")
+            for bits in range(64)
+        ]
+        filter_ids = np.array(sites.removed_bits, dtype=np.uint8)
+    filt_flat = np.array(np.frombuffer(b"".join(filt_list), dtype=np.uint8), dtype=np.uint8)
+    filt_offsets = np.zeros(len(filt_list) + 1, dtype=np.int64)
+    filt_offsets[1:] = np.cumsum([len(item) for item in filt_list], dtype=np.int64)
+    max_filt = max(len(item) for item in filt_list)
+
+    contig_bytes = np.array(np.frombuffer(contig.encode(), dtype=np.uint8), dtype=np.uint8)
+    ref_bytes = np.array(sites.ref.astype("S1").view(np.uint8), dtype=np.uint8)
+    alt_bytes = np.array(sites.alt.astype("S1").view(np.uint8), dtype=np.uint8)
+    ps_buf = np.zeros((n_samples, 12), dtype=np.uint8)
+    ps_len = np.full(n_samples, -1, dtype=np.int32)
+    max_prefix = len(contig_bytes) + max_filt + 40
+    out = np.empty(step * (max_prefix + n_samples * 15 + 1), dtype=np.uint8)
+    line_ends = np.empty(step, dtype=np.int64)
+
+    writer = RecordWriter(path, header, "vcf", threads=threads)
+    kept_cursor = 0
     try:
-        step = max(1, min(CHUNK_SITES, CHUNK_CELLS // max(1, len(names))))
-        for start in range(0, len(rows), step):
-            stop = min(start + step, len(rows))
-            kept = sites.kept[start:stop]
-            selected = kept_index[start:stop][kept]
-            # Genotype codes 3 * (a + 1) + (b + 1) of the chunk's kept sites, int64 [N, sites] in written column order.
-            chunk = calls[:, selected] if sample_rows is None else calls[:, selected][sample_rows]
-            codes = 3 * (chunk[:, :, 0].astype(np.int64) + 1) + chunk[:, :, 1].astype(np.int64) + 1
-            # PS per call row and selected site (-1 = unphased), then in the written column order.
-            phase_sets = np.full((calls.shape[0], len(selected)), -1, dtype=np.int64)
-            if set_starts is not None and len(selected):
-                for row_index in range(calls.shape[0]):
-                    row_starts = set_starts[row_index if len(set_starts) > 1 else 0]
-                    block = np.asarray(np.searchsorted(row_starts, selected, side="right"), dtype=np.int64) - 1
-                    inside = block >= 0
-                    phase_sets[row_index, inside] = positions[row_starts[block[inside]]]
-            phase_sets[:, components[selected] < 0] = -1
-            if frame_undetermined is not None and len(selected):
-                phase_sets[(np.asarray(frame_undetermined)[:, selected] & DISPLAYED_UNDETERMINED) != 0] = -1
-            if sample_rows is not None:
-                phase_sets = phase_sets[sample_rows]
-            # Wholly missing genotype calls (-1, -1; code == 0) carry no phase set: write ./.:. rather than .|.:PS.
-            phase_sets[codes == 0] = -1
-            # the records' text as bytes (formatting.sample_lines: each cell the genotype table's text of
-            # its phase set, the unphased table for -1; "./.:." throughout a removed record), not Python cell strings.
-            prefixes = [
-                f"{contig}\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}\t.\t{filters[row]}\t.\tGT:PS\t".encode()
-                for row in range(start, stop)
-            ]
-            prefix = np.frombuffer(b"".join(prefixes), dtype=np.uint8)
-            prefix_ends = np.cumsum([len(item) for item in prefixes], dtype=np.int64)
-            out = np.empty(sample_line_bytes(len(prefix), stop - start, len(names)), dtype=np.uint8)
-            line_ends = np.empty(stop - start, dtype=np.int64)
-            written = sample_lines(
-                prefix,
-                prefix_ends,
-                np.array(kept, dtype=np.bool_),  # a writable copy: the declared signature (sites.kept may be frozen)
-                np.ascontiguousarray(codes, dtype=np.int64),
-                np.ascontiguousarray(phase_sets, dtype=np.int64),
+        for start in range(0, n_total, step):
+            stop = min(start + step, n_total)
+            kept_chunk = np.array(sites.kept[start:stop], dtype=np.bool_)
+            k_count = int(kept_chunk.sum())
+            if k_count and n_samples:
+                c_slice = calls[:, kept_cursor : kept_cursor + k_count, :]
+                calls_t = np.ascontiguousarray(c_slice[rows_arr].transpose(1, 0, 2), dtype=np.int8)
+                und_t = (
+                    np.ascontiguousarray(und_full[rows_arr, kept_cursor : kept_cursor + k_count].T, dtype=np.int8)
+                    if has_und
+                    else np.empty((1, 1), dtype=np.int8)
+                )
+            else:
+                calls_t = np.empty((0, n_samples, 2), dtype=np.int8)
+                und_t = np.empty((0, n_samples), dtype=np.int8)
+            written = sample_vcf_chunk(
+                contig_bytes,
+                np.array(sites.positions[start:stop], dtype=np.int64),
+                np.array(ref_bytes[start:stop], dtype=np.uint8),
+                np.array(alt_bytes[start:stop], dtype=np.uint8),
+                np.array(filter_ids[start:stop], dtype=np.uint8),
+                filt_flat,
+                filt_offsets,
+                kept_chunk,
+                np.int64(kept_cursor),
+                calls_t,
+                comp_i32,
+                pos_i64,
+                has_und,
+                und_t,
+                und_bit,
+                has_starts,
+                shared_starts,
+                rows_arr,
+                starts_flat,
+                starts_offsets,
+                ps_ptr,
+                ps_buf,
+                ps_len,
                 out,
-                line_ends,
+                line_ends[: stop - start],
             )
-            writer.write_chunk(out[:written], line_ends)
+            kept_cursor += k_count
+            writer.write_chunk(out[:written], line_ends[: stop - start])
+    finally:
+        writer.close()
+
+
+def _write_sample_bcf(
+    path: Path,
+    header: str,
+    sites: SiteTable,
+    calls: np.ndarray,
+    n_samples: int,
+    n_total: int,
+    step: int,
+    rows_arr: np.ndarray,
+    comp_i32: np.ndarray,
+    pos_i64: np.ndarray,
+    has_und: bool,
+    und_full: np.ndarray,
+    und_bit: np.int8,
+    has_starts: bool,
+    shared_starts: bool,
+    starts_flat: np.ndarray,
+    starts_offsets: np.ndarray,
+    ps_ptr: np.ndarray,
+    *,
+    threads: int,
+) -> None:
+    """Direct binary BCF writer for sample phase (zero text formatting / parsing, checked htslib status)."""
+    writer = BCFWriter(path, header, threads=threads)
+    try:
+        if not n_total:
+            return
+        rid = writer.contig_id(sites.contig)
+        filt_table, _filt_keepalive = bcf_filter_table(writer, sites)
+        allele_cache: dict[tuple[str, str], bytes] = {}
+        refs = sites.ref.tolist()
+        alts = sites.alt.tolist()
+        bits_list = sites.removed_bits.tolist() if sites.full_length else None
+
+        ps_val_cache = np.zeros(n_samples, dtype=np.int32)
+        ps_has = np.zeros(n_samples, dtype=np.bool_)
+        gt_buf = np.empty((step, 2 * n_samples), dtype=np.int32) if n_samples else None
+        ps_buf = np.empty((step, n_samples), dtype=np.int32) if n_samples else None
+
+        kept_cursor = 0
+        for start in range(0, n_total, step):
+            stop = min(start + step, n_total)
+            chunk_len = stop - start
+            kept_chunk = np.array(sites.kept[start:stop], dtype=np.bool_)
+            k_count = int(kept_chunk.sum())
+            if n_samples:
+                assert gt_buf is not None and ps_buf is not None
+                if k_count:
+                    c_slice = calls[:, kept_cursor : kept_cursor + k_count, :]
+                    calls_t = np.ascontiguousarray(c_slice[rows_arr].transpose(1, 0, 2), dtype=np.int8)
+                    und_t = (
+                        np.ascontiguousarray(und_full[rows_arr, kept_cursor : kept_cursor + k_count].T, dtype=np.int8)
+                        if has_und
+                        else np.empty((1, 1), dtype=np.int8)
+                    )
+                else:
+                    calls_t = np.empty((0, n_samples, 2), dtype=np.int8)
+                    und_t = np.empty((0, n_samples), dtype=np.int8)
+                sample_bcf_chunk(
+                    kept_chunk,
+                    np.int64(kept_cursor),
+                    calls_t,
+                    comp_i32,
+                    pos_i64,
+                    has_und,
+                    und_t,
+                    und_bit,
+                    has_starts,
+                    shared_starts,
+                    rows_arr,
+                    starts_flat,
+                    starts_offsets,
+                    ps_ptr,
+                    ps_val_cache,
+                    ps_has,
+                    gt_buf[:chunk_len],
+                    ps_buf[:chunk_len],
+                )
+            kept_cursor += k_count
+            allele_pairs = []
+            for row in range(start, stop):
+                pair = (refs[row], alts[row])
+                encoded = allele_cache.get(pair)
+                if encoded is None:
+                    encoded = allele_cache[pair] = f"{pair[0]},{pair[1]}".encode("ascii")
+                allele_pairs.append(encoded)
+            if bits_list is None:
+                filter_ids = [(None, 0)] * chunk_len
+            else:
+                filter_ids = [filt_table[bits_list[row]] for row in range(start, stop)]
+            writer.write_gt_ps_chunk(
+                rid,
+                sites.positions[start:stop],
+                allele_pairs,
+                filter_ids,
+                None if gt_buf is None else gt_buf[:chunk_len],
+                None if ps_buf is None else ps_buf[:chunk_len],
+            )
     finally:
         writer.close()
 
@@ -173,8 +373,10 @@ def contamination_header(decision) -> str:
         values = dict(zip(CONTAMINATION_COLUMNS, row, strict=True))
         if values["corrected"] != "1":
             continue
+        sample_id = _format_header_value(values["sample"])
+        donor_id = _format_header_value(values["donor"] or ".")
         lines.append(
-            f"##contamination=<ID={values['sample']},Tier={values['tier']},Alpha={values['correction_alpha']},"
-            f"Donor={values['donor'] or '.'},AlphaLowerBound={values['alpha_lower_bound']}>\n"
+            f"##contamination=<ID={sample_id},Tier={values['tier']},Alpha={values['correction_alpha']},"
+            f"Donor={donor_id},AlphaLowerBound={values['alpha_lower_bound']}>\n"
         )
     return "".join(lines)

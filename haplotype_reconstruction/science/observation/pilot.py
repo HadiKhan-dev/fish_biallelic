@@ -21,22 +21,23 @@ Samples are decoded in parallel; a sample's path and sums do not depend on the o
 
 from __future__ import annotations
 
-from ..shared.observation import misread_unordered
-
 import hashlib
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...core.kernels import kernel
 from ..discovery.api import edge_penalties, hmm_bin_layout
 from ..shared.emissions import pair_code, predictive_likelihood
+from ..shared.observation import misread_unordered
 from ..shared.parameters import PATH_DIVISOR, UNKNOWN_ALLELE_PRIOR
 from ..shared.symmetry import symmetric_site_cap_split
 
 if UNKNOWN_ALLELE_PRIOR != 0.5:
     raise ValueError("pilot._decode factored form requires UNKNOWN_ALLELE_PRIOR == 0.5")
+
+_LL_FLOOR = 1e-300
 
 __all__ = ["pilot_block_indices", "decode_units"]
 
@@ -44,26 +45,17 @@ __all__ = ["pilot_block_indices", "decode_units"]
 def pilot_block_indices(contig: str, n_blocks: int, count: int) -> np.ndarray:
     """int64[count] ascending: the ``count`` blocks of ``contig`` (of ``n_blocks``) with the smallest keyed hashes,
     a choice that depends only on the contig's name and the block indices."""
-    count = min(int(count), int(n_blocks))
+    n_blocks = max(0, int(n_blocks))
+    count = max(0, min(int(count), n_blocks))
     keys = [hashlib.sha256(f"observation-pilot/{contig}/{index}".encode()).digest() for index in range(n_blocks)]
     chosen = sorted(range(n_blocks), key=lambda index: keys[index])[:count]
     return np.asarray(sorted(chosen), dtype=np.int64)
 
 
-_B1 = types.Array(types.boolean, 2, "C", readonly=True)
-_F3 = types.Array(types.float64, 3, "C", readonly=True)
-_F2 = types.Array(types.float64, 2, "C", readonly=True)
-_F1 = types.Array(types.float64, 1, "C", readonly=True)
-
-
 @kernel(
     overloads=(
-        (
-            _F3, _F2, _B1, types.Array(types.int8, 2, "C", readonly=True),
-            types.Array(types.int64, 1, "C", readonly=True), types.int64,
-            types.float64, _F3, types.float64, _F1, types.float64, _F1,
-            types.Array(types.float64, 2, "C"), types.Array(types.int64, 1, "C"),
-        ),
+        "f64[3]:ro, f64[2]:ro, b[2]:ro, i8[2]:ro, i64[1]:ro, i64, f64, "
+        "f64[3]:ro, f64, f64[1]:ro, f64, f64[1]:ro, f64[2], i64[1]"
     ),
     cache=True,
     parallel=True,
@@ -99,75 +91,130 @@ def _decode(
         second_row[n_pairs + r] = k_founders
     first_row[st_uu] = k_founders
     second_row[st_uu] = k_founders
-    for n in prange(n_samples):
-        transformed = np.empty((n_sites, 3)) if allele_misread != 0.0 else np.empty((0, 3))
+    # Hoist pair_code and single-known allele codes once across all samples (A11-14).
+    pair_codes = np.empty((n_pairs, n_sites), dtype=np.uint8)
+    for st in range(n_pairs):
+        a = first_row[st]
+        b = second_row[st]
+        same = a == b
         for site in range(n_sites):
-            if observed[n, site]:
-                l0, l1, l2 = likelihoods[n, site]
-                if allele_misread != 0.0:
-                    transformed[site, 0], transformed[site, 1], transformed[site, 2] = misread_unordered(l0, l1, l2, allele_misread)
+            pair_codes[st, site] = np.uint8(pair_code(alleles[a, site], alleles[b, site], same))
+    u1_codes = np.empty((k_founders, n_sites), dtype=np.uint8)
+    for r in range(k_founders):
+        for site in range(n_sites):
+            h = alleles[r, site]
+            u1_codes[r, site] = np.uint8(0 if h == 0 else (1 if h == 1 else 2))
+
+    one_m_rate = 1.0 - decode_rate
+    add_pen = unknown_entry if unknown_entry >= 0.0 else 0.0
+    drop_pen = -unknown_entry if unknown_entry < 0.0 else 0.0
+
+    for n in prange(n_samples):
+        transformed = (
+            np.empty((n_sites, 3), dtype=np.float64)
+            if allele_misread != 0.0
+            else np.empty((0, 3), dtype=np.float64)
+        )
+        valid = np.zeros(n_sites, dtype=np.bool_)
+        em_known = np.zeros((n_sites, 7), dtype=np.float64)
+        em_u1 = np.zeros((n_sites, 3), dtype=np.float64)
+        em_u2 = np.zeros(n_sites, dtype=np.float64)
+        for site in range(n_sites):
+            if not observed[n, site]:
+                continue
+            l0 = likelihoods[n, site, 0]
+            l1 = likelihoods[n, site, 1]
+            l2 = likelihoods[n, site, 2]
+            gl_sum = l0 + l1 + l2
+            if not (l0 >= 0.0 and l1 >= 0.0 and l2 >= 0.0 and math.isfinite(gl_sum) and gl_sum > 0.0):
+                continue
+            valid[site] = True
+            if allele_misread != 0.0:
+                l0, l1, l2 = misread_unordered(l0, l1, l2, allele_misread)
+                transformed[site, 0] = l0
+                transformed[site, 1] = l1
+                transformed[site, 2] = l2
+            bg_term = decode_rate * background_likelihoods[n, site]
+            for code in range(7):
+                p = predictive_likelihood(l0, l1, l2, code)
+                val = one_m_rate * p + bg_term
+                if val < _LL_FLOOR:
+                    val = _LL_FLOOR
+                em_known[site, code] = math.log(val)
+            q0 = cohort[n, site, 0]
+            q2 = cohort[n, site, 1]
+            q1 = 1.0 - (q0 + q2)
+            if q1 < 0.0:
+                q1 = 0.0
+            half_q1 = 0.5 * q1
+            f_alt = q2 + half_q1
+            f_ref = q0 + half_q1
+            w0 = f_ref * l0 + f_alt * l1
+            w1 = f_ref * l1 + f_alt * l2
+            v0 = one_m_rate * w0 + bg_term
+            if v0 < _LL_FLOOR:
+                v0 = _LL_FLOOR
+            v1 = one_m_rate * w1 + bg_term
+            if v1 < _LL_FLOOR:
+                v1 = _LL_FLOOR
+            v2 = one_m_rate * (UNKNOWN_ALLELE_PRIOR * (w0 + w1)) + bg_term
+            if v2 < _LL_FLOOR:
+                v2 = _LL_FLOOR
+            em_u1[site, 0] = math.log(v0)
+            em_u1[site, 1] = math.log(v1)
+            em_u1[site, 2] = math.log(v2)
+            p_uu = (q0 * l0 + q2 * l2) + q1 * l1
+            v_uu = one_m_rate * p_uu + bg_term
+            if v_uu < _LL_FLOOR:
+                v_uu = _LL_FLOOR
+            em_u2[site] = math.log(v_uu)
+
         retained = transformed if allele_misread != 0.0 else likelihoods[n]
-        emission = np.zeros((n_states, n_bins))
-        for st in range(n_states):
-            a = first_row[st]
-            b = second_row[st]
-            same = (a == b) and (a < k_founders)
-            u_cnt = (1 if a == k_founders else 0) + (1 if b == k_founders else 0)
+        emission = np.zeros((n_states, n_bins), dtype=np.float64)
+        for st in range(n_pairs):
             for b_idx in range(n_bins):
                 total = 0.0
                 for site in range(bin_edges[b_idx], bin_edges[b_idx + 1]):
-                    if not observed[n, site]:
-                        continue
-                    l0 = retained[site, 0]
-                    l1 = retained[site, 1]
-                    l2 = retained[site, 2]
-                    background = background_likelihoods[n, site]
-                    q0 = cohort[n, site, 0]
-                    q2 = cohort[n, site, 1]
-                    q1 = 1.0 - (q0 + q2)
-                    if q1 < 0.0:
-                        q1 = 0.0
-                    if u_cnt == 2:
-                        # two unexplained copies: the genotype drawn from the cohort genotype law
-                        p = (q0 * l0 + q2 * l2) + q1 * l1
-                    elif u_cnt == 1:
-                        # one unexplained copy beside a fitted row: its allele drawn from the cohort (ALT with
-                        # f = q2 + q1 / 2); an uncalled allele of the row keeps the shared UNKNOWN_ALLELE_PRIOR = 0.5
-                        # (Bernoulli(1/2)) of an unknown founder allele
-                        h = alleles[a, site]
-                        half_q1 = 0.5 * q1
-                        f_alt = q2 + half_q1
-                        f_ref = q0 + half_q1
-                        with_ref = f_ref * l0 + f_alt * l1
-                        with_alt = f_ref * l1 + f_alt * l2
-                        p = (
-                            with_ref
-                            if h == 0
-                            else (with_alt if h == 1 else UNKNOWN_ALLELE_PRIOR * (with_ref + with_alt))
-                        )
-                    else:
-                        p = predictive_likelihood(l0, l1, l2, pair_code(alleles[a, site], alleles[b, site], same))
-                    total += math.log((1.0 - decode_rate) * p + decode_rate * background)
+                    total += em_known[site, pair_codes[st, site]]
                 emission[st, b_idx] = total
-        # Exact O(B K^2) H4 1+2-homologue Viterbi recurrence (exact for any sign of unknown_entry).
-        # Transition cost from s' to s across edge b_idx - 1 (c1 = switch_penalties[b_idx - 1], c2 = 2 * c1):
-        #   d_edit(s', s) * c1 + unknown_entry * max(0, u(s) - u(s')),
-        # clamped non-negative when u(s) > u(s') (B-280: prevents known <-> unknown oscillation arbitrage
-        # when unknown_entry < 0 and c1 is small, matching fixed_k/assign.py and shared/calibration.py).
+        for r in range(k_founders):
+            st = n_pairs + r
+            for b_idx in range(n_bins):
+                total = 0.0
+                for site in range(bin_edges[b_idx], bin_edges[b_idx + 1]):
+                    total += em_u1[site, u1_codes[r, site]]
+                emission[st, b_idx] = total
+        for b_idx in range(n_bins):
+            total = 0.0
+            for site in range(bin_edges[b_idx], bin_edges[b_idx + 1]):
+                total += em_u2[site]
+            emission[st_uu, b_idx] = total
+
+        # Exact O(B K^2) H4 1+2-homologue Viterbi recurrence with symmetric entry/drop penalties (A37-07,
+        # matching science/shared/calibration.py and science/discovery/fixed_k/assign.py):
+        # - unknown_entry >= 0: add_pen = unknown_entry, drop_pen = 0 (gaining unknown pays add_pen; bin 0: u*add_pen)
+        # - unknown_entry < 0 : add_pen = 0, drop_pen = -unknown_entry (gaining known pays drop_pen; bin 0: (2-u)*drop)
+        # Every transition cost is >= d * c1 >= 0 with exact detailed balance and chromosome-reversal invariance.
         # Tie-breaking: staying wins ties (score[st] >= enter); among switches, earliest source index wins.
         score = np.empty(n_states, dtype=np.float64)
         new_score = np.empty(n_states, dtype=np.float64)
         for st in range(n_pairs):
-            score[st] = emission[st, 0]
+            score[st] = emission[st, 0] - 2.0 * drop_pen
         for r in range(k_founders):
-            score[n_pairs + r] = emission[n_pairs + r, 0] - unknown_entry
-        score[st_uu] = emission[st_uu, 0] - 2.0 * unknown_entry
+            score[n_pairs + r] = emission[n_pairs + r, 0] - add_pen - drop_pen
+        score[st_uu] = emission[st_uu, 0] - 2.0 * add_pen
         back = np.zeros((n_bins, n_states), dtype=np.int64)
         best_wk = np.empty(k_founders, dtype=np.float64)
         best_wk_src = np.empty(k_founders, dtype=np.int64)
         for b_idx in range(1, n_bins):
             c1 = switch_penalties[b_idx - 1]
             c2 = 2.0 * c1
+            c1_ku = c1 + add_pen
+            c2_ku = c2 + add_pen
+            c2_2u = c2 + 2.0 * add_pen
+            c1_uk = c1 + drop_pen
+            c2_uk = c2 + drop_pen
+            c2_2k = c2 + 2.0 * drop_pen
             for r in range(k_founders):
                 best_wk[r] = -np.inf
                 best_wk_src[r] = -1
@@ -194,91 +241,86 @@ def _decode(
                     best1 = v
                     best1_src = n_pairs + r
             best2 = score[st_uu]
-            best2_src = st_uu
-            all_best = best0
-            all_src = best0_src
-            if best1_src >= 0 and (all_src < 0 or best1 > all_best):
-                all_best = best1
-                all_src = best1_src
-            if all_src < 0 or best2 > all_best:
-                all_best = best2
-                all_src = best2_src
             # Update known pairs {i, j} (u = 0)
-            for st in range(n_pairs):
-                i = first_row[st]
-                j = second_row[st]
-                s1 = best_wk[i]
-                s1_src = best_wk_src[i]
-                if j != i:
-                    v = best_wk[j]
-                    src = best_wk_src[j]
-                    if v > s1 or (v == s1 and src < s1_src):
-                        s1 = v
-                        s1_src = src
-                v = score[n_pairs + i]
-                src = n_pairs + i
-                if v > s1 or (v == s1 and src < s1_src):
-                    s1 = v
-                    s1_src = src
-                if j != i:
-                    v = score[n_pairs + j]
-                    src = n_pairs + j
-                    if v > s1 or (v == s1 and src < s1_src):
-                        s1 = v
-                        s1_src = src
-                enter = s1 - c1
-                enter_src = s1_src
-                v2 = all_best - c2
-                if v2 > enter or (v2 == enter and all_src < enter_src):
-                    enter = v2
-                    enter_src = all_src
-                if score[st] >= enter:
-                    back[b_idx, st] = st
-                    new_score[st] = score[st] + emission[st, b_idx]
-                else:
-                    back[b_idx, st] = enter_src
-                    new_score[st] = enter + emission[st, b_idx]
+            if n_pairs > 0:
+                d2_to_pair = best0 - c2
+                d2_to_pair_src = best0_src
+                v_tmp = best1 - c2_uk
+                if v_tmp > d2_to_pair:
+                    d2_to_pair = v_tmp
+                    d2_to_pair_src = best1_src
+                v_tmp = best2 - c2_2k
+                if v_tmp > d2_to_pair:
+                    d2_to_pair = v_tmp
+                    d2_to_pair_src = st_uu
+                for st in range(n_pairs):
+                    i = first_row[st]
+                    j = second_row[st]
+                    enter = best_wk[i] - c1
+                    enter_src = best_wk_src[i]
+                    if j != i:
+                        v = best_wk[j] - c1
+                        src = best_wk_src[j]
+                        if v > enter or (v == enter and src < enter_src):
+                            enter = v
+                            enter_src = src
+                    v = score[n_pairs + i] - c1_uk
+                    src = n_pairs + i
+                    if v > enter or (v == enter and src < enter_src):
+                        enter = v
+                        enter_src = src
+                    if j != i:
+                        v = score[n_pairs + j] - c1_uk
+                        src = n_pairs + j
+                        if v > enter or (v == enter and src < enter_src):
+                            enter = v
+                            enter_src = src
+                    if d2_to_pair > enter or (d2_to_pair == enter and d2_to_pair_src < enter_src):
+                        enter = d2_to_pair
+                        enter_src = d2_to_pair_src
+                    if score[st] >= enter:
+                        back[b_idx, st] = st
+                        new_score[st] = score[st] + emission[st, b_idx]
+                    else:
+                        back[b_idx, st] = enter_src
+                        new_score[st] = enter + emission[st, b_idx]
             # Update (r, U) (u = 1)
-            c1_ku = c1 + unknown_entry
-            if c1_ku < 0.0:
-                c1_ku = 0.0
-            c2_ku = c2 + unknown_entry
-            if c2_ku < 0.0:
-                c2_ku = 0.0
-            c2_2u = c2 + 2.0 * unknown_entry
-            if c2_2u < 0.0:
-                c2_2u = 0.0
-            b12 = best1
-            b12_src = best1_src
-            if b12_src < 0 or best2 > b12:
-                b12 = best2
-                b12_src = best2_src
-            v_d2_u1 = best0 - c2_ku
-            for r in range(k_founders):
-                st = n_pairs + r
-                enter = best_wk[r] - c1_ku
-                enter_src = best_wk_src[r]
-                v_b12 = b12 - c1
-                if v_b12 > enter or (v_b12 == enter and b12_src < enter_src):
-                    enter = v_b12
-                    enter_src = b12_src
-                if v_d2_u1 > enter or (v_d2_u1 == enter and best0_src < enter_src):
-                    enter = v_d2_u1
-                    enter_src = best0_src
-                if score[st] >= enter:
-                    back[b_idx, st] = st
-                    new_score[st] = score[st] + emission[st, b_idx]
-                else:
-                    back[b_idx, st] = enter_src
-                    new_score[st] = enter + emission[st, b_idx]
+            if k_founders > 0:
+                tail_u1 = best0 - c2_ku
+                tail_u1_src = best0_src
+                v_tmp = best1 - c1
+                if v_tmp > tail_u1:
+                    tail_u1 = v_tmp
+                    tail_u1_src = best1_src
+                v_tmp = best2 - c1_uk
+                if v_tmp > tail_u1:
+                    tail_u1 = v_tmp
+                    tail_u1_src = st_uu
+                for r in range(k_founders):
+                    st = n_pairs + r
+                    enter = best_wk[r] - c1_ku
+                    enter_src = best_wk_src[r]
+                    if tail_u1 > enter or (tail_u1 == enter and tail_u1_src < enter_src):
+                        enter = tail_u1
+                        enter_src = tail_u1_src
+                    if score[st] >= enter:
+                        back[b_idx, st] = st
+                        new_score[st] = score[st] + emission[st, b_idx]
+                    else:
+                        back[b_idx, st] = enter_src
+                        new_score[st] = enter + emission[st, b_idx]
             # Update (U, U) (u = 2)
-            enter = best1 - c1_ku
-            enter_src = best1_src
-            v2 = best0 - c2_2u
-            if best0_src >= 0 and (enter_src < 0 or v2 > enter or (v2 == enter and best0_src < enter_src)):
-                enter = v2
+            enter = -np.inf
+            enter_src = -1
+            if best0_src >= 0:
+                enter = best0 - c2_2u
                 enter_src = best0_src
-            if score[st_uu] >= enter:
+            if best1_src >= 0:
+                v1 = best1 - c1_ku
+                if enter_src < 0 or v1 > enter:
+                    enter = v1
+                    enter_src = best1_src
+            if enter_src < 0 or score[st_uu] >= enter:
                 back[b_idx, st_uu] = st_uu
                 new_score[st_uu] = score[st_uu] + emission[st_uu, b_idx]
             else:
@@ -299,20 +341,20 @@ def _decode(
             st = path[b_idx]
             if st >= n_pairs:
                 continue
-            a = first_row[st]
-            b = second_row[st]
-            same = a == b
             for site in range(bin_edges[b_idx], bin_edges[b_idx + 1]):
-                if not observed[n, site]:
+                if not valid[site]:
                     continue
                 l0 = retained[site, 0]
                 l1 = retained[site, 1]
                 l2 = retained[site, 2]
-                p = predictive_likelihood(l0, l1, l2, pair_code(alleles[a, site], alleles[b, site], same))
+                p = predictive_likelihood(l0, l1, l2, int(pair_codes[st, site]))
                 background = background_likelihoods[n, site]
                 cells += 1
                 for g in range(grid.shape[0]):
-                    unit_ll[n, g] += math.log((1.0 - grid[g]) * p + grid[g] * background)
+                    val = (1.0 - grid[g]) * p + grid[g] * background
+                    if val < _LL_FLOOR:
+                        val = _LL_FLOOR
+                    unit_ll[n, g] += math.log(val)
         unit_cells[n] = cells
 
 

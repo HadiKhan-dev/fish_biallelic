@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 from numpy.testing import assert_array_equal
 
-from haplotype_reconstruction.contracts.assembly import CountDecisionRecord
 from haplotype_reconstruction.science.assembly.count_rule.criterion import founder_code
 from haplotype_reconstruction.science.assembly.count_rule.geometry import RowGeometry
 from haplotype_reconstruction.science.assembly.count_rule.parameters import CountRuleParameters
@@ -127,63 +126,6 @@ def test_refit_family_expansion_keeps_both_endpoints_before_resolving_the_conten
     # Content ranks both tied endpoints ahead of a decisively lower objective, in either convention.
     pick, members = count._refit_choice([5.0, 5.0, 4.0], [first_key, second_key, first_key], 5.0, reverse=True)
     assert pick == 1 and members == [1, 0]
-
-
-@pytest.mark.method_unit("rc15")
-def test_restored_comparisons_attach_the_recorded_failed_deletion_and_computed_adjacent_fit():
-    fixture = count_fixture(redundant=True)
-    engine, geometry, rows, budget = count_inputs(fixture)
-    smaller = rows[:2].copy()
-    larger_scores = engine.per_sample(rows, budget)
-    smaller_scores = engine.per_sample(smaller, budget)
-    rule = CountRuleParameters(bootstrap_resamples=40)
-    view = count._CountSamples(engine.workspace.count_samples)
-    actual, _, _, _ = count._symmetric_decision(
-        engine,
-        geometry,
-        rows,
-        larger_scores,
-        smaller_scores,
-        budget,
-        code(fixture),
-        rule,
-        ["restore", 5],
-        "deletion",
-        view,
-    )
-    entry = CountDecisionRecord(
-        "deletion",
-        "r2",
-        3,
-        False,
-        actual.accept_larger,
-        actual.ambiguous,
-        margin=actual.margin,
-        band=actual.band,
-        criterion=actual.record(),
-    )
-    best = {2: (float(smaller_scores.sum()), smaller, "r2.del", smaller_scores, None)}
-    comparison = count._restored_comparisons(
-        engine,
-        geometry,
-        budget,
-        rows,
-        larger_scores,
-        best,
-        [entry],
-        [(rows, smaller)],
-        code(fixture),
-        rule,
-        ["restore", 5],
-        view,
-    )
-    assert comparison["ambiguous"] and comparison["fails_own_deletion_test"]
-    assert comparison["own_deletion_test"]["source"] == "recorded_round"
-    assert comparison["own_deletion_test"]["round"] == "r2"
-    adjacent = comparison["deletion_vs_best_smaller"]
-    assert adjacent["fit"] == "r2.del" and adjacent["founders"] == 2
-    assert not adjacent["accept_larger"] and adjacent["margin"] < -0.1
-    assert comparison["addition_vs_best_larger"] is None
 
 
 @pytest.mark.method_unit("rc16")

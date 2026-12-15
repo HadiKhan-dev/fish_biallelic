@@ -852,8 +852,7 @@ def test_phase_code_identity_catalog_and_declared_overloads():
         shared_yl._sample_yield_carrier_terms,
         shared_yl._patch_site_posteriors_yield,
         rkernels.site_posteriors,
-        sr_mod.contract_bin_b1,
-        sr_mod.contract_site_zone_meiosis,
+        sr_mod._contract_sparse_core,
     ):
         declared = set(kern.kernel_declaration.overloads)
         compiled = {tuple(sig) for sig in kern.signatures}

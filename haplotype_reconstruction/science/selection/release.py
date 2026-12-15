@@ -12,6 +12,8 @@ Unknown-copy summaries preserve the no-depth slot and unknown_count_band policy.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.special import expit
 
@@ -23,17 +25,24 @@ from .objective import ContextFounders
 from .parameters import FAVOURABLE_CENSUS_WINDOW, UNKNOWN_CENSUS_WINDOW, PathReleaseParameters
 from ..shared.copying_model import PreparedBlock, release_statistics
 
-__all__ = ["context_witnessed", "release", "local_panel"]
+__all__ = ["context_witnessed", "release", "release_with_witness", "local_panel"]
 
 
 def context_witnessed(panel: np.ndarray, context: ContextFounders, witness: np.ndarray) -> np.ndarray:
-    """bool[K, L]: cells whose allele equals the call of the context founder claiming the row in the panel's
-    shortest description, where the context refit released that call for any input founder merged into that
-    claimer (``witness``: one row per assembled founder, aligned with the founders ``context`` was built from)."""
+    """bool[K, L]: cells whose allele equals the call of every context founder claiming the row across all
+    equal-cost shortest-description matchings (requiring the row to be claimed in every optimal matching),
+    where the context refit released that call for at least one input founder merged into each such claimer
+    (``witness``: one row per assembled founder, aligned with the founders ``context`` was built from)."""
     panel = np.asarray(panel, dtype=np.int64)
     out = np.zeros(panel.shape, dtype=np.bool_)
-    for founder, row in context.matched(panel):
-        out[row] |= (panel[row] == context.founders[founder]) & witness[context.members[founder]].any(axis=0)
+    always_claimed, claimers = context.optimal_claimers(panel)
+    for row, founders in enumerate(claimers):
+        if not always_claimed[row] or not founders:
+            continue
+        agreed = np.ones(panel.shape[1], dtype=np.bool_)
+        for founder in founders:
+            agreed &= (panel[row] == context.founders[founder]) & witness[context.members[founder]].any(axis=0)
+        out[row] = agreed
     return out
 
 
@@ -101,6 +110,31 @@ def release(
         unknown_slots=slots,
         unknown_mass=unknown_copy_mass(slots, has_depth),
         favourable_band_cells=int(statistics["band_cells"]),
+        context_cells=context_cells,
+    )
+
+
+def release_with_witness(
+    fit: PathFit,
+    base: PathRelease,
+    config: PathReleaseParameters,
+    context: ContextFounders | None = None,
+    witness: np.ndarray | None = None,
+) -> PathRelease:
+    """Apply O(K*L) context-witness rescue onto a direct (context_cells == 0) PathRelease without
+    recomputing the O(N*L*K^2) release E-step. Returns ``base`` unchanged when no cell is rescued."""
+    if context is None or witness is None or not len(context):
+        return base
+    need = (base.probability >= config.min_call_probability) & (base.calls < 0)
+    if not need.any():
+        return base
+    rescue = context_witnessed(fit.panel, context, witness) & need
+    context_cells = int(rescue.sum())
+    if context_cells == 0:
+        return base
+    return replace(
+        base,
+        calls=np.where(rescue, fit.panel, base.calls).astype(np.int8),
         context_cells=context_cells,
     )
 

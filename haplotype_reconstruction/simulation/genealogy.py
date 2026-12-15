@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import numba as nb
 import numpy as np
 
 from ..contracts.roles import frozen_array, record_field, schema_field
@@ -20,14 +19,6 @@ from ..core.kernels import kernel
 from .parameters import GENEALOGY_INTERVAL_LIMIT, GENEALOGY_RECORD_BLOCK, GENEALOGY_WORK_LIMIT
 
 __all__ = ['separating_length', 'mutations', 'tree_summaries', 'TreeSummary', 'validate_population_tree']
-
-_I = nb.types.Array(nb.int64, 1, 'C')
-_F = nb.types.Array(nb.float64, 1, 'C')
-_IR = nb.types.Array(nb.int64, 1, 'C', readonly=True)
-_FR = nb.types.Array(nb.float64, 1, 'C', readonly=True)
-_BR = nb.types.Array(nb.boolean, 2, 'C', readonly=True)
-_G = nb.types.NumPyRandomGeneratorType('NumPyRandomGeneratorType')
-_TREE = (_I, _I, _I, _F, _I)
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,14 +77,14 @@ def validate_population_tree(leaf_pop, pop_parent, pop_split, pop_size):
     return lp, pp, ps, pz
 
 
-@kernel(overloads=((nb.int64, nb.float64, _IR, _FR),), cache=True)
+@kernel(overloads="i64, f64, i64[1]:ro, f64[1]:ro", cache=True)
 def _ancestor(p, t, pp, ps):
     while pp[p] >= 0 and t >= ps[p]:
         p = pp[p]
     return p
 
 
-@kernel(overloads=((_F, nb.float64),), cache=True)
+@kernel(overloads="f64[1], f64", cache=True)
 def _positive_choice(masses, u):
     """Residual upper-tail mass selects the last positive entry, including u == sum."""
     last = -1
@@ -108,7 +99,7 @@ def _positive_choice(masses, u):
     return last
 
 
-@kernel(overloads=((_IR, _IR, _FR, _FR, _G, *_TREE),), cache=True)
+@kernel(overloads="i64[1]:ro, i64[1]:ro, f64[1]:ro, f64[1]:ro, rng, i64[1]*3, f64[1], i64[1]", cache=True)
 def _first_tree(lp, pp, ps, pz, rng, parent, left, right, time, npop):
     n = len(lp)
     P = len(pp)
@@ -162,27 +153,7 @@ def _first_tree(lp, pp, ps, pz, rng, parent, left, right, time, npop):
     return live[0]
 
 
-@kernel(overloads=((nb.int64, _I, _I),), cache=True)
-def _postorder(root, left, right):
-    """Topology order remains valid at zero-length edges and equal node times."""
-    M = len(left)
-    stack = np.empty(M, np.int64)
-    order = np.empty(M, np.int64)
-    stack[0], top, k = root, 0, 0
-    while top >= 0:
-        v = stack[top]
-        top -= 1
-        order[k] = v
-        k += 1
-        if left[v] >= 0:
-            top += 1
-            stack[top] = left[v]
-            top += 1
-            stack[top] = right[v]
-    return order[::-1].copy()
-
-
-@kernel(overloads=((nb.int64, _I, _I, _I, _I),), cache=True)
+@kernel(overloads="i64, i64[1]*4", cache=True)
 def _postorder_into(root, left, right, stack, order):
     """Write the same topology order into traversal-owned scratch arrays."""
     stack[0], top, k = root, 0, len(order) - 1
@@ -198,7 +169,7 @@ def _postorder_into(root, left, right, stack, order):
             stack[top] = right[v]
 
 
-@kernel(overloads=((nb.int64, _I, _F, _I, _I),), cache=True)
+@kernel(overloads="i64, i64[1], f64[1], i64[1], i64[1]", cache=True)
 def _time_order_into(n, postorder, time, order, scratch):
     """Stable internal-node time order; topology order breaks equal-time ties."""
     # Only one internal node changes time per cut. Keep the preceding order and
@@ -218,8 +189,7 @@ def _time_order_into(n, postorder, time, order, scratch):
         order[j] = node
 
 
-@kernel(overloads=((nb.int64, nb.int64, _I, _I, _I, _F, _BR, nb.int64,
-                    _I, _I, _F, nb.boolean),), cache=True)
+@kernel(overloads="i64, i64, i64[1]*3, f64[1], b[2]:ro, i64, i64[1], i64[1], f64[1], b", cache=True)
 def _masses_into(n, root, parent, left, right, time, carried, j, order, below, masses, recount):
     """Refresh counts only for a changed topology or carried set; reuse storage."""
     if recount:
@@ -235,11 +205,15 @@ def _masses_into(n, root, parent, left, right, time, carried, j, order, below, m
             masses[c] = time[parent[c]] - time[c]
 
 
-@kernel(overloads=((nb.int64, nb.int64, _I, _I, _I, _F),), cache=True)
+@kernel(overloads="i64, i64, i64[1]*3, f64[1]", cache=True)
 def _summary(n, root, parent, left, right, time):
-    below = np.zeros(len(parent), np.int64)
+    m = len(parent)
+    below = np.zeros(m, np.int64)
     below[:n] = 1
-    for v in _postorder(root, left, right):
+    stack = np.empty(m, np.int64)
+    order = np.empty(m, np.int64)
+    _postorder_into(root, left, right, stack, order)
+    for v in order:
         if v >= n:
             below[v] = below[left[v]] + below[right[v]]
     out = np.zeros(n + 4)
@@ -253,7 +227,7 @@ def _summary(n, root, parent, left, right, time):
     return out
 
 
-@kernel(overloads=((_I, _F, nb.float64),), cache=True)
+@kernel(overloads="i64[1], f64[1], f64", cache=True)
 def _cut(parent, time, u):
     b, t = -1, 0.0
     for c in range(len(parent)):
@@ -269,7 +243,7 @@ def _cut(parent, time, u):
     return b, t
 
 
-@kernel(overloads=((nb.int64, nb.int64, nb.int64, _I, _I),), cache=True)
+@kernel(overloads="i64*3, i64[1], i64[1]", cache=True)
 def _swap_child(q, old, new, left, right):
     if left[q] == old:
         left[q] = new
@@ -277,7 +251,10 @@ def _swap_child(q, old, new, left, right):
         right[q] = new
 
 
-@kernel(overloads=((nb.int64, nb.int64, nb.float64, _IR, _FR, _FR, _G, *_TREE, _I, _F, _I),), cache=True)
+@kernel(
+    overloads="i64, i64, f64, i64[1]:ro, f64[1]:ro, f64[1]:ro, rng, i64[1]*3, f64[1], i64[1], i64[1], f64[1], i64[1]",
+    cache=True,
+)
 def _reattach_cached(n, root, lam, pp, ps, pz, rng, parent, left, right, time, npop, order, cnt, targets):
     """One cut; return tree-change kind 0 unchanged, 1 times, 2 topology."""
     M, P = len(parent), len(pp)
@@ -349,10 +326,15 @@ def _reattach_cached(n, root, lam, pp, ps, pz, rng, parent, left, right, time, n
     return root, 2
 
 
-@kernel(overloads=((nb.int64, nb.float64, _IR, _FR, _FR, _G, _FR, _BR, _FR, _FR, _FR, _FR,
-                    nb.boolean, nb.int64, nb.int64, *_TREE),), cache=True)
-def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
-              seg_bp, site_bp, record, block, ceiling, parent, left, right, time, npop):
+@kernel(
+    overloads=(
+        "i64, f64, i64[1]:ro, f64[1]:ro, f64[1]:ro, rng, f64[1]:ro, b[2]:ro, f64[1]:ro*4, b, i64, i64, i64[1]*3, "
+        "f64[1], i64[1], i64"
+    ),
+    cache=True,
+)
+def _traverse_kernel(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
+                     seg_bp, site_bp, record, block, ceiling, parent, left, right, time, npop, exclude_leaf):
     n, L = carried.shape[1], len(site_x)
     cap = min(block, ceiling) if record else 0
     rx, rs = np.empty(cap), np.empty(cap)
@@ -407,6 +389,11 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
             if masses_changed:
                 _masses_into(
                     n, root, parent, left, right, time, carried, j, postorder, below, masses, np.bool_(below_changed))
+                if exclude_leaf >= 0:
+                    v = exclude_leaf
+                    while v >= 0:
+                        masses[v] = 0.0
+                        v = parent[v]
                 sep = masses.sum()
                 below_changed = masses_changed = False
             if record:
@@ -467,6 +454,14 @@ def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
     return rx[:nrec].copy(), rs[:nrec].copy(), cuts, out, _summary(n, root, parent, left, right, time), rb[:nrec].copy()
 
 
+def _traverse(root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
+              seg_bp, site_bp, record, block, ceiling, parent, left, right, time, npop, exclude_leaf=-1):
+    return _traverse_kernel(
+        root, length, pp, ps, pz, rng, seg_x, carried, site_x, branch_u,
+        seg_bp, site_bp, record, block, ceiling, parent, left, right, time, npop, int(exclude_leaf),
+    )
+
+
 def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, seg_bp=None):
     lp, pp, ps, pz = validate_population_tree(leaf_pop, pop_parent, pop_split, pop_size)
     if not isinstance(rng, np.random.Generator):
@@ -505,7 +500,7 @@ def _inputs(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carri
 
 
 def _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, record,
-         *, seg_bp=None, site_bp=None):
+         *, seg_bp=None, site_bp=None, exclude_leaf: int = -1):
     lp, pp, ps, pz, length, sx, car, sites, uniforms = _inputs(
         leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u, seg_bp)
     boundaries = frozen_array([] if seg_bp is None else seg_bp, np.float64)
@@ -525,7 +520,7 @@ def _run(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried,
                              f'= work proxy {proxy}; limit {GENEALOGY_WORK_LIMIT}')
         result = _traverse(root, length, pp, ps, pz, rng, sx, car, sites, uniforms,
                            boundaries, positions, record, GENEALOGY_RECORD_BLOCK, GENEALOGY_INTERVAL_LIMIT,
-                           parent, left, right, time, npop)
+                           parent, left, right, time, npop, exclude_leaf=int(exclude_leaf))
     except ValueError as error:
         if 'interval record reached' in str(error):
             raise InputError(f'genealogy interval record reached ceiling {GENEALOGY_INTERVAL_LIMIT} intervals '
@@ -554,14 +549,16 @@ def separating_intervals_by_bp(leaf_pop, pop_parent, pop_split, pop_size, length
 
 
 def mutations(leaf_pop, pop_parent, pop_split, pop_size, length, rng, seg_x, carried, site_x, u,
-              *, seg_bp=None, site_bp=None):
+              *, seg_bp=None, site_bp=None, exclude_leaf: int = -1):
     """Pass 2: int8[n,L] derived alleles, after the caller restores the pass-1 RNG state.
 
     Equal site coordinates are legal (flat maps). An S=0 site is an InputError;
     every supplied site is consumed. Reference orientation belongs to the caller.
+    ``exclude_leaf`` (>= 0): zero branch mass on all ancestors of that leaf (non-reference SV placement).
     """
     result, _ = _run(leaf_pop, pop_parent, pop_split, pop_size,
-                     length, rng, seg_x, carried, site_x, u, False, seg_bp=seg_bp, site_bp=site_bp)
+                     length, rng, seg_x, carried, site_x, u, False,
+                     seg_bp=seg_bp, site_bp=site_bp, exclude_leaf=exclude_leaf)
     return result[3]
 
 

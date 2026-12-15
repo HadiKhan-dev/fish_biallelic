@@ -76,8 +76,8 @@ def test_independent_scientific_map_paths_and_export_switches_survive_resolution
 @pytest.mark.parametrize(
     ("override", "match"),
     [
-        ("family_phase.protected_intervals=true", r"protected_intervals.*path"),
-        ("recombination.order_breakpoints=12", r"order_breakpoints.*path"),
+        ("family_phase.protected_intervals=[true]", r"protected_intervals.*path"),
+        ("recombination.order_breakpoints=[12]", r"order_breakpoints.*path"),
         ('export.full_length="false"', r"full_length.*true or false"),
         ("input.source_populations=3", r"source_populations must be 1 or 2"),
     ],
@@ -85,6 +85,18 @@ def test_independent_scientific_map_paths_and_export_switches_survive_resolution
 def test_section_validation_identifies_the_user_field(config, tmp_path, override, match):
     with pytest.raises(SettingsError, match=match):
         load_settings(config, cwd=tmp_path, overrides=[override])
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"family_phase": {"protected_intervals": True}}, r"protected_intervals.*path"),
+        ({"recombination": {"order_breakpoints": 12}}, r"order_breakpoints.*path"),
+    ],
+)
+def test_section_validation_rejects_non_string_paths_in_mapping_inputs(config, tmp_path, options, match):
+    with pytest.raises(SettingsError, match=match):
+        load_settings(config, cwd=tmp_path, options=options)
 
 
 @pytest.mark.settings_section("simulation")

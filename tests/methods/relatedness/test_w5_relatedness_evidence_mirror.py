@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import ast
-import math
 import subprocess
 import sys
 from pathlib import Path
@@ -30,8 +29,6 @@ from haplotype_reconstruction.contracts.payload import from_payload, to_payload
 from haplotype_reconstruction.core.errors import InputError
 from haplotype_reconstruction.science.evidence import read_sharing as rs_mod
 from haplotype_reconstruction.science.painting import states as painting_states
-from haplotype_reconstruction.science.pedigree import map_scale
-from haplotype_reconstruction.science.pedigree.map_scale_parameters import MapScaleParameters
 from haplotype_reconstruction.science.relatedness import ancestry, search
 from haplotype_reconstruction.science.relatedness.parameters import FamilyParameters
 from haplotype_reconstruction.science.relatedness.partition import _Partition
@@ -190,19 +187,12 @@ def test_b020_ancestry_fit_is_sample_perm_01_swap_and_mirror_invariant():
     )
     base_terms = _pack_terms(gl, obs, coords)
     base = ancestry.fit_sources(base_terms, params)
-    # Different source_seed yields identical deterministic spectral fit.
-    base_other_seed = ancestry.fit_sources(base_terms, FamilyParameters(
-        source_populations=2,
-        source_fit_sites=60,
-        source_starts=4,
-        source_iterations=40,
-        source_site_iterations=8,
-        source_chunk=25,
-        source_seed=999999,
-    ))
-    # Identical deterministic spectral EM trajectory regardless of source_seed; rtol=1e-9/atol=1e-10 well above float64 rounding.
-    np.testing.assert_allclose(base_other_seed.sample_shares, base.sample_shares, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(base_other_seed.loglik, base.loglik, rtol=1e-9, atol=1e-10)
+    # A10-S02: dead source_seed parameter retired; deterministic spectral EM repeats identically.
+    assert not hasattr(params, "source_seed")
+    base_repeat = ancestry.fit_sources(base_terms, params)
+    # Identical deterministic spectral EM trajectory; rtol=1e-9/atol=1e-10 well above float64 rounding.
+    np.testing.assert_allclose(base_repeat.sample_shares, base.sample_shares, rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(base_repeat.loglik, base.loglik, rtol=1e-9, atol=1e-10)
 
     # 1. Sample permutation invariance:
     # Iterative EM with permuted summation order: 1e-6 on shares/freqs is far below biological scale; 1e-9/1e-8 on loglik.
@@ -457,73 +447,8 @@ def test_b243_contracts_have_zero_top_level_runtime_science_imports_and_round_tr
 
 
 # ---------------------------------------------------------------------------
-# Wave 5 Review (5R-2) regressions: B-221, B-271/B-135, B-243, B-020, B-140
+# Wave 5 Review (5R-2) regressions: B-271/B-135, B-243, B-020, B-140
 # ---------------------------------------------------------------------------
-
-
-def test_b221_consistency_avoids_neg_inf_subtraction_nan_and_guards_nonfinite_deviance():
-    """Shared -inf cells (e.g. impossible error-run nuisance) must not turn pooled - fam[f] into NaN and collapse an
-    outlier's z-score to 0.0; non-finite family estimates must remain unresolved (NaN, consistent=False)."""
-    params = MapScaleParameters(bootstrap_replicates=32)
-    grid = params.error_run_grid()
-    R = len(grid)
-
-    # 1. Nuisance 0 is -inf for all families; nuisance 1 has 3 clean families at 4.0 and an extreme outlier at 15.0.
-    # Previously pooled - fam[3] produced (-inf) - (-inf) = NaN at nuisance 0, poisoning rest and collapsing z to 0.0!
-    cells = np.full((6, 4, R, 2), -np.inf, dtype=np.float64)
-    clean_prof = -80.0 * (np.log(grid) - np.log(4.0)) ** 2
-    bad_prof = -80.0 * (np.log(grid) - np.log(15.0)) ** 2
-    for f in range(3):
-        cells[:, f, :, 1] = clean_prof[None, :]
-    cells[:, 3, :, 1] = bad_prof[None, :]
-
-    kept, dropped, rows, z_crit, consistent, _ = map_scale.consistency(cells, grid, params)
-    assert kept == [0, 1, 2]
-    assert [f for f, _ in dropped] == [3]
-    assert math.isfinite(dropped[0][1]) and abs(dropped[0][1]) > z_crit * params.drop_margin
-    assert consistent is True
-    assert all(math.isfinite(r[1]) for r in rows)
-
-    # 2. Disjoint finite support on an outlier (pf + pr == -inf everywhere) yields z = +-inf and drops the outlier.
-    disjoint = np.full((4, 3, R, 1), -np.inf, dtype=np.float64)
-    mid = R // 2
-    disjoint[:, 0, mid - 2 : mid + 3, 0] = clean_prof[mid - 2 : mid + 3]
-    disjoint[:, 1, mid - 2 : mid + 3, 0] = clean_prof[mid - 2 : mid + 3]
-    disjoint[:, 2, -1, 0] = -10.0  # finite only at top grid point where f=0,1 are -inf
-    kept_d, dropped_d, _, _, consistent_d, _ = map_scale.consistency(disjoint, grid, params)
-    assert kept_d == [0, 1]
-    assert [f for f, _ in dropped_d] == [2]
-    assert math.isinf(dropped_d[0][1])
-    assert consistent_d is True
-
-    # 3. Non-finite family (all -inf) must never collapse via max(0.0, nan) == 0.0 into consistent=True.
-    all_bad_fam = np.full((4, 3, R, 1), -np.inf, dtype=np.float64)
-    all_bad_fam[:, 0, :, 0] = clean_prof[None, :]
-    all_bad_fam[:, 1, :, 0] = clean_prof[None, :]
-    _, dropped_b, rows_b, _, consistent_b, _ = map_scale.consistency(all_bad_fam, grid, params)
-    assert dropped_b == []
-    assert consistent_b is False
-    assert all(math.isnan(r[1]) for r in rows_b)
-
-
-def test_b221_curvature_variance_returns_inf_on_adjacent_neg_inf_and_masks_nan():
-    """_curvature_variance must return inf (never 0.0) when a neighbor of the peak is -inf, and mask NaN to -inf."""
-    grid = np.geomspace(1.0, 10.0, 9)
-    # Interior peak at index 4, left neighbor index 3 is -inf -> curvature c = -inf -> must return inf, not 0.0!
-    table_adj = np.full((9, 2), -np.inf, dtype=np.float64)
-    table_adj[4, 0] = -1.0
-    table_adj[5, 0] = -2.0
-    assert math.isinf(map_scale._curvature_variance(table_adj, grid))
-
-    # NaN in one nuisance must be masked to -inf so the clean nuisance still yields its exact finite curvature variance.
-    clean = -20.0 * (np.log(grid) - np.log(3.0)) ** 2
-    table_clean = clean[:, None]
-    table_nan = np.column_stack((np.full(9, np.nan, dtype=np.float64), clean))
-    v_clean = map_scale._curvature_variance(table_clean, grid)
-    v_nan = map_scale._curvature_variance(table_nan, grid)
-    assert math.isfinite(v_clean) and v_clean > 0.0
-    # Identical 3-point finite difference after masking NaN nuisance; rtol=1e-9/atol=1e-10 well above rounding.
-    np.testing.assert_allclose(v_nan, v_clean, rtol=1e-9, atol=1e-10)
 
 
 def test_b271_ceil_snap_abs_tol_and_small_limit_morgan_bins():

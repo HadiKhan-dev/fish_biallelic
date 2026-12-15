@@ -15,8 +15,7 @@ Implementation: [contracts/genetic_map.py](../../haplotype_reconstruction/contra
 `[genetic_map] rate_estimate` governs whether the [early relatedness estimate](relatedness.md#rl20)
 can update the fallback rate on map-free contigs and beyond file knots. Both `veto` (the default) and
 `ignore` retain the supplied rate. With `adopt`, relatedness can replace it before discovery. Distances
-inside map knots remain fixed. The [painting estimate](pedigree.md#map-scale) is diagnostic in all three
-modes. A change to the working map can change the paintings. A map length alone cannot release an answer.
+inside map knots remain fixed. A change to the working map can change the paintings. A map length alone cannot release an answer.
 
 Parameters by name: `rate_cm_per_mb`, `rate_estimate`. Values and provenance are in the [generated parameter reference](../reference/parameters.md).
 

@@ -1,22 +1,11 @@
 """Enumerate unordered sample pairs for family fitting."""
 
-import numba
 import numpy as np
 
 from ...core.kernels import kernel
 
 
-@kernel(
-    overloads=(
-        (
-            numba.int64,
-            numba.int64,
-            numba.int64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64*3", cache=True, nogil=True)
 def pair_indices(n, lo, hi):
     """Unordered sample pairs [lo, hi) in row-major upper-triangle order, without triu temporaries."""
     out = np.empty((hi - lo, 2), dtype=np.int64)

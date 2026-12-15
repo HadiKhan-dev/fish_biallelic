@@ -84,9 +84,10 @@ def test_refinement_overloads_pruned_dead_keys_and_collapsed_debit():
     assert proposals._debit.kernel_declaration.overloads == ()
     assert len(proposals._debit_core.kernel_declaration.overloads) == 1
     assert len(proposals._charge_window.kernel_declaration.overloads) == 10
-    assert len(proposals.window_dp.kernel_declaration.overloads) == 4
-    assert len(proposals._canonical_restricted.kernel_declaration.overloads) == 2
-    assert len(proposals._restricted_programme.kernel_declaration.overloads) == 2
+    # A19-09 replaced fragile lit(64) pin with FRONTIER = lit(64)|i64 (4->8 and 2->4 overloads).
+    assert len(proposals.window_dp.kernel_declaration.overloads) == 8
+    assert len(proposals._canonical_restricted.kernel_declaration.overloads) == 4
+    assert len(proposals._restricted_programme.kernel_declaration.overloads) == 4
 
     # Verify _debit / _debit_core arithmetic across empty budget, shift=0, shift>0, and overflow.
     empty = np.empty(0, dtype=np.int64)
@@ -132,7 +133,6 @@ def test_inline_refinement_and_exchange_kernels_declare_cache_true():
         exchange._site_terms,
         objective.pair_code7,
         objective.transition,
-        objective.transition_count,
         gains.dense_blocks,
         gains.dense_blocks_lex,
         gains.max_close,
@@ -231,7 +231,6 @@ def test_warmup_second_pass_has_zero_missing_and_zero_cache_tar_rewrite(tmp_path
             exchange._site_terms,
             objective.pair_code7,
             objective.transition,
-            objective.transition_count,
         ):
             for sig in disp.kernel_declaration.overloads:
                 disp.compile(sig)
@@ -263,7 +262,6 @@ def test_warmup_second_pass_has_zero_missing_and_zero_cache_tar_rewrite(tmp_path
             "site_terms_cached": (exchange.__name__, "_site_terms") in present_inline,
             "pair_code7_cached": (objective.__name__, "pair_code7") in present_inline,
             "transition_cached": (objective.__name__, "transition") in present_inline,
-            "transition_count_cached": (objective.__name__, "transition_count") in present_inline,
         }
         print("RESULT " + json.dumps(out))
     """
@@ -286,7 +284,6 @@ def test_warmup_second_pass_has_zero_missing_and_zero_cache_tar_rewrite(tmp_path
         "site_terms_cached": True,
         "pair_code7_cached": True,
         "transition_cached": True,
-        "transition_count_cached": True,
     }
 
 
@@ -417,28 +414,27 @@ def test_catalog_covers_shared_and_evidence_kernels_and_excludes_removed_roots()
     assert "haplotype_reconstruction.science.shared.reads" in painting_kmods
     assert "haplotype_reconstruction.science.shared.cohort" in painting_kmods
     assert "haplotype_reconstruction.science.shared.observation" in painting_kmods
-    assert "haplotype_reconstruction.science.evidence.read_model.emission" in painting_kmods
+    # v4.45.0 (I06): science.evidence.likelihoods no longer imports read_model.emission, so painting's import closure
+    # (hence its warm-up kernel set) holds likelihoods but not the read-model emission kernels it never calls.
+    assert "haplotype_reconstruction.science.evidence.likelihoods" in painting_kmods
+    assert "haplotype_reconstruction.science.evidence.read_model.emission" not in painting_kmods
 
-    # Pedigree narrows away from wildcard science.pedigree to exact live 4.42/4.43 modules.
+    # Pedigree narrows away from wildcard science.pedigree to exact live modules.
     ped_roots = STAGES["pedigree"].kernel_roots
     assert "science.pedigree" not in ped_roots
     for live_root in (
         "science.pedigree.budget",
-        "science.pedigree.map_scale_kernels",
-        "science.pedigree.map_scale",
-        "science.pedigree.map_scale_reads",
         "science.pedigree.junctions",
         "science.pedigree.prepare",
     ):
         assert live_root in ped_roots
 
     ped_kmods = set(stage_kernel_modules(SimpleNamespace(key=TaskKey("pedigree", "run"))))
-    assert "haplotype_reconstruction.science.pedigree.budget.decide" in ped_kmods
-    assert "haplotype_reconstruction.science.pedigree.map_scale_kernels" in ped_kmods
+    assert "haplotype_reconstruction.science.pedigree.budget.graph_release" in ped_kmods
     assert "haplotype_reconstruction.science.pedigree.prepare" in ped_kmods
     assert "haplotype_reconstruction.science.shared.reads" in ped_kmods
     assert "haplotype_reconstruction.science.shared.cohort" in ped_kmods
-    for legacy in ("read_m2", "read_forward", "forward", "certificates", "family_fit", "relatives"):
+    for legacy in ("read_m2", "read_forward", "forward", "certificates", "family_fit", "relatives", "map_scale"):
         assert f"haplotype_reconstruction.science.pedigree.{legacy}" not in ped_kmods
 
     # Every live science.* @kernel module in the package is covered by at least one stage in STAGES.
@@ -499,9 +495,6 @@ def test_refinement_proposals_and_objective_compile_zero_undeclared_overloads():
     row = np.zeros(states, dtype=np.float64)
     scratch = np.empty(founders, dtype=np.float64)
     objective.transition(row, 1.5, scratch)
-    cnt = np.zeros(states, dtype=np.int64)
-    rc = np.empty(founders, dtype=np.int64)
-    objective.transition_count(row, cnt, 1.5, scratch, rc)
 
     # Every compiled overload across proposals and objective must be declared.
     for mod in (proposals, objective):

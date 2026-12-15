@@ -199,8 +199,8 @@ Run the pedigree or publish a checkpoint step of the scattered workflow.
 | `--tie-keep` | + | `()` | — | Keep these tie conventions (developer). |
 | `--tie-census` | 1 | `—` | — | Record tie diagnostics (developer). |
 | `--set` | 1 | `[]` | — | Override one setting (repeatable), e.g. quality.read_calibration=false. |
-| `--contig` | 1 | `—` | — | Analysed contig for prepare, map-inputs or map-frames. |
-| `--stage` | 1 | `—` | contamination, refit-priors, prepare, map-inputs, map-pairs, map-frames, gather | Publish one checkpoint step. With --contig alone, run prepare. |
+| `--contig` | 1 | `—` | — | Analysed contig for prepare. |
+| `--stage` | 1 | `—` | contamination, refit-priors, prepare, gather | Publish one checkpoint step. With --contig alone, run prepare. |
 
 ## phase
 

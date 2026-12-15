@@ -1,7 +1,7 @@
 """Publish complete pedigree records as plain stored-field dictionaries and lists.
 
 The record codec owns recursive field/schema/type validation. This pedigree adapter owns only
-whole-product completeness of schema-15 products: composed reports and views, a search row for
+whole-product completeness of schema-16 products: composed reports and views, a search row for
 every sample and a summary for every configured chromosome. A cold reader never repairs reports
 or reruns science.
 """
@@ -32,10 +32,10 @@ _ASSERTION_BOUNDS: dict[str, tuple[int, int, int]] = {
 
 
 class PedigreeAdapter:
-    """Lossless schema-15 fields (observed-parent budget assessment), decoded
+    """Lossless schema-16 fields (observed-parent budget assessment), decoded
     to read-only arrays by the shared record codec."""
 
-    schema = 15
+    schema = 16
 
     def encode(self, product: records.Pedigree) -> Mapping[str, Any]:
         require_schema({"schema": product.schema}, self.schema)
@@ -52,7 +52,7 @@ class PedigreeAdapter:
 def _complete(product: records.Pedigree) -> None:
     """Refuse an incomplete product: a reader never repairs absent report/scientific state."""
     if not product.reports_complete:
-        raise InputError("pedigree report inputs are incomplete; finish PE2/PE3 report composition before publication")
+        raise InputError("pedigree report inputs are incomplete; finish report composition before publication")
     rows = product.views
     if product.regime != "budget" or rows.regime != product.regime:
         raise InputError("pedigree requires a budget assessment")
@@ -91,7 +91,7 @@ def _complete(product: records.Pedigree) -> None:
             raise InputError("pedigree edge slot must be 0 or 1")
         if np.any(parents == children):
             raise InputError("pedigree edges cannot contain self-edges")
-        keys = 2 * children + slots
+        keys = 2 * children.astype(np.int64) + slots.astype(np.int64)
         if np.any(np.diff(keys) <= 0):
             raise InputError("pedigree edges must have unique slots in child/slot order")
     edge_parents = np.full((n, 2), records.NO_PARENT, dtype=np.int64)
@@ -154,6 +154,17 @@ def _complete(product: records.Pedigree) -> None:
             or not 0.0 <= group.set_risk <= risk.release_error_budget
         ):
             raise InputError("pedigree joint assertion disagrees with its anchor, candidate set or risk")
+        reached = np.zeros(n, dtype=bool)
+        reached[i] = True
+        stack = [i]
+        while stack:
+            node = stack.pop()
+            for child in outgoing[node]:
+                if not reached[child]:
+                    reached[child] = True
+                    stack.append(child)
+        if any(bool(reached[c]) for c in candidates):
+            raise InputError("pedigree second-parent set contains a descendant of the child")
     if not np.array_equal(lo, named + has_set):
         raise InputError("pedigree counts disagree with named edges and set assertions")
     if np.any(has_set & (hi != 2)):

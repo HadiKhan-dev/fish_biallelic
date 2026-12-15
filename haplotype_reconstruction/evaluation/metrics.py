@@ -29,13 +29,13 @@ every count is an integer, so results do not depend on the thread count.
 from __future__ import annotations
 
 import numpy as np
-from numba import types
 
 from ..core.errors import InputError
 from ..core.kernels import kernel
 
 # Long switches: both orientation runs around the change hold at least this many scored sites.
-from .parameters import LONG_SWITCH_MIN_RUN, SITE_TILE as _PHASE_CHUNK
+from .parameters import LONG_SWITCH_MIN_RUN
+from .parameters import SITE_TILE as _PHASE_CHUNK
 
 # Per-sample counts returned by released_phase_counts, in this column order.
 SAMPLE_COLUMNS = (
@@ -51,38 +51,18 @@ SAMPLE_COLUMNS = (
 )
 
 
-@kernel(
-    overloads=tuple(
-        (
-            types.Array(types.int8, 2, "C", readonly=calls_readonly),
-            types.Array(types.int8, 2, "C", readonly=truth_readonly),
-            types.int64[::1],
-            types.Array(types.boolean, 1, "C", readonly=mask_readonly),
-            types.boolean[::1],
-            types.Array(types.int64, 1, "C", readonly=positions_readonly),
-            types.int64,
-            types.int64[::1],
-            types.int64[::1],
-        )
-        for calls_readonly in (False, True)
-        for truth_readonly in (False, True)
-        for mask_readonly in (False, True)
-        for positions_readonly in (False, True)
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i8[2]:?, i8[2]:?, i64[1], b[1]:?, b[1], i64[1]:?, i64, i64[1], i64[1]", cache=True, nogil=True)
 def _sample_phase(calls, truth, set_ids, undetermined, absent, positions, minimum_run, spans, released_spans):
     """One sample's released-phase counts (module docstring).
 
     calls, truth int8 [L, 2]; set_ids int64 [L] (phase_set_ids: the sample's released set of each site, -1 outside
     components); undetermined bool [L] (displayed phase undetermined); absent bool [L] (structurally absent truth
     cells, excluded from scored genotype/phase counts while leaving truth-free released sets unmodified); positions
-    int64 [L]; minimum_run int (long switches); spans, released_spans int64 [L] output buffers. Returns int64 [9] in
-    SAMPLE_COLUMNS order; the first ``phase_sets`` entries of ``spans`` and the first ``released_phase_sets`` of
-    ``released_spans`` are written.
+    int64 [L]; minimum_run int (long switches); spans, released_spans int64 [L] output buffers. Returns int64 [11]:
+    the first 9 entries in SAMPLE_COLUMNS order, out[9] = called_alleles (non-absent), out[10] = absent_cells;
+    the first ``phase_sets`` entries of ``spans`` and the first ``released_phase_sets`` of ``released_spans`` are written.
     """
-    out = np.zeros(9, dtype=np.int64)
+    out = np.zeros(11, dtype=np.int64)
     # The open scored set: its id (-1: none), scored sites, flipped sites, first/last scored position, the previous
     # scored site's orientation, the current orientation run (orientation, length) and the last kept long run's
     # orientation (-1: none yet in this set).
@@ -105,6 +85,10 @@ def _sample_phase(calls, truth, set_ids, undetermined, absent, positions, minimu
             x, y = truth[site, 0], truth[site, 1]
             set_id = set_ids[site]
             site_absent = bool(absent[site])
+            if site_absent:
+                out[10] += 1
+            else:
+                out[9] += (1 if a >= 0 else 0) + (1 if b >= 0 else 0)
         released_called = (not end) and a >= 0 and b >= 0
         called = released_called and (not site_absent)
         correct = called and a + b == x + y
@@ -156,33 +140,15 @@ def _sample_phase(calls, truth, set_ids, undetermined, absent, positions, minimu
     return out
 
 
-@kernel(
-    overloads=(
-        (
-            types.int8[:, ::1],
-            types.int8[:, ::1],
-            types.int64[::1],
-            types.boolean[::1],
-            types.boolean[::1],
-            types.int64[::1],
-            types.int64,
-            types.int64[::1],
-            types.int64[::1],
-            types.int64[::1],
-            types.int64[::1],
-            types.boolean,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i8[2], i8[2], i64[1], b[1], b[1], i64[1], i64, i64[1]*4, b", cache=True, nogil=True)
 def _sample_phase_chunk(
     calls, truth, set_ids, undetermined, absent, positions, minimum_run, state, out, spans, released_spans, is_final
 ):
     """Stream one bounded site chunk through the exact _sample_phase state machine.
 
     ``state`` int64 [12] carries (current, scored, flipped, first, last, previous, run_flip, run_length, kept,
-    released, released_first, released_last) across chunks; ``out`` int64 [9] accumulates SAMPLE_COLUMNS counts.
+    released, released_first, released_last) across chunks; ``out`` int64 [11] accumulates SAMPLE_COLUMNS counts
+    plus out[9] = called_alleles (non-absent) and out[10] = absent_cells.
     Returns (spans_written, released_spans_written) into the caller's chunk-sized buffers.
     """
     current = state[0]
@@ -211,6 +177,10 @@ def _sample_phase_chunk(
             x, y = truth[site, 0], truth[site, 1]
             set_id = set_ids[site]
             site_absent = bool(absent[site])
+            if site_absent:
+                out[10] += 1
+            else:
+                out[9] += (1 if a >= 0 else 0) + (1 if b >= 0 else 0)
         released_called = (not end) and a >= 0 and b >= 0
         called = released_called and (not site_absent)
         correct = called and a + b == x + y
@@ -273,17 +243,6 @@ def _sample_phase_chunk(
     state[10] = released_first
     state[11] = released_last
     return n_spans, n_released
-
-
-def phase_set_ids(components, boundaries):
-    """int64 [L]: a sample's released phase set of every site (-1 outside components): a new set starts at each
-    component change and after each released boundary (marker i separates sites i and i + 1)."""
-    components = np.asarray(components)
-    cut = np.zeros(len(components), dtype=np.bool_)
-    cut[1:] = components[1:] != components[:-1]
-    indices = np.asarray(boundaries, dtype=np.int64) + 1
-    cut[indices[(indices > 0) & (indices < len(components))]] = True
-    return np.where(components >= 0, np.cumsum(cut), -1).astype(np.int64)
 
 
 def _fill_chunk_set_ids(
@@ -358,6 +317,7 @@ def released_phase_counts(
     absent=None,
     truth_columns=None,
     absent_intervals=None,
+    return_allele_counts: bool = False,
     _chunk_size=_PHASE_CHUNK,
 ):
     """Per-sample released-phase counts of one chromosome (module docstring).
@@ -370,7 +330,7 @@ def released_phase_counts(
     axis per chunk (avoiding a full copy after site QC); optional ``absent_intervals`` supplies sparse deletion
     intervals ``(starts, ends, carries_bool_N_D)`` to avoid materializing a dense ``[N, L]`` mask. Returns
     (counts int64 [N, len(SAMPLE_COLUMNS)], [per-sample scored-set spans], [per-sample released-set spans]); spans
-    in bp.
+    in bp. When ``return_allele_counts=True``, appends ``(called_alleles, absent_cells)`` totals across samples.
     """
     calls, truth = np.asarray(calls), np.asarray(truth)
     samples, sites, _ = calls.shape
@@ -388,6 +348,8 @@ def released_phase_counts(
     components = np.asarray(components)
     counts = np.zeros((samples, len(SAMPLE_COLUMNS)), dtype=np.int64)
     spans, released_spans = [], []
+    called_alleles = 0
+    absent_cells = 0
     order = np.arange(samples) if sample_order is None else np.asarray(sample_order, dtype=np.int64)
     if order.shape != (samples,) or not np.array_equal(np.sort(order), np.arange(samples)):
         raise InputError("sample_order must permute the released sample axis")
@@ -444,9 +406,13 @@ def released_phase_counts(
                 spans_buf,
                 released_buf,
             )
-            counts[sample] = result
+            counts[sample] = result[:9]
+            called_alleles += int(result[9])
+            absent_cells += int(result[10])
             spans.append(spans_buf[: int(result[4])].copy())
             released_spans.append(released_buf[: int(result[8])].copy())
+        if return_allele_counts:
+            return counts, spans, released_spans, called_alleles, absent_cells
         return counts, spans, released_spans
 
     # Streamed multi-chunk path (sites > _chunk_size): O(_chunk_size) total working memory across all samples.
@@ -454,7 +420,7 @@ def released_phase_counts(
     truth_buf = np.empty((chunk_cap, 2), dtype=np.int8)
     pos_buf = np.empty(chunk_cap, dtype=np.int64)
     state = np.empty(12, dtype=np.int64)
-    out = np.empty(9, dtype=np.int64)
+    out = np.empty(11, dtype=np.int64)
     for sample in range(samples):
         source = int(order[sample])
         boundaries = () if phase_breaks is None else phase_breaks[source]
@@ -504,9 +470,13 @@ def released_phase_counts(
                 sample_spans.append(spans_buf[:n_sp].copy())
             if n_rel:
                 sample_released.append(released_buf[:n_rel].copy())
-        counts[sample] = out
+        counts[sample] = out[:9]
+        called_alleles += int(out[9])
+        absent_cells += int(out[10])
         spans.append(np.concatenate(sample_spans) if sample_spans else np.empty(0, dtype=np.int64))
         released_spans.append(np.concatenate(sample_released) if sample_released else np.empty(0, dtype=np.int64))
+    if return_allele_counts:
+        return counts, spans, released_spans, called_alleles, absent_cells
     return counts, spans, released_spans
 
 

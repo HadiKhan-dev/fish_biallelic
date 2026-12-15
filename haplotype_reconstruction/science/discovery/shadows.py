@@ -25,7 +25,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 
-import numba
 import numpy as np
 
 from haplotype_reconstruction.core.kernels import kernel
@@ -49,27 +48,8 @@ __all__ = ["dropout_null_evidence", "shadow_drop_candidates", "merge_dropout_sha
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=h_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=False),
-            numba.types.Array(numba.float64, 3, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=o_ro),
-            numba.int64,
-            numba.int64,
-        )
-        for h_ro in (False, True)
-        for o_ro in (False, True)
-    ),
-    cache=True,
-    nogil=True,
+    overloads="i64[2]:?, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, b[1]:?, f64[3]:?, b[2]:?, i64, i64",
+    cache=True, nogil=True,
 )
 def _dropout_null_evidence_binned(
     haplotypes,
@@ -91,6 +71,7 @@ def _dropout_null_evidence_binned(
     CRITICAL (Wave 0A Catch #4a): guards known-partner segments strictly on ``seg_b[seg] < k``,
     never ``seg_cat == 0``, because a tied category-0 meet like ``{(r, 1), (r, 2)}`` produces
     ``seg_cat == 0`` with ``seg_a == r, seg_b == k``.
+    Returns ``(S(r | x), n_car, n_diff_obs)``.
     """
     k, length = haplotypes.shape
     n = len(active)
@@ -111,12 +92,13 @@ def _dropout_null_evidence_binned(
                 if b < k and (a == r or b == r):
                     n_car += 1
                     break
-        return 0.0, n_car
+        return 0.0, n_car, 0
 
     opp_hom = 0.0
     het_over_hom = 0.0
     hom_pen = 0.0
     n_car = 0
+    n_diff_obs = 0
     for s in range(n):
         if not active[s]:
             continue
@@ -132,6 +114,7 @@ def _dropout_null_evidence_binned(
             if a == r and b == r:
                 for l in range(lo, hi):
                     if observed[s, l] and haplotypes[r, l] != haplotypes[x, l]:
+                        n_diff_obs += 1
                         gr = 2 * haplotypes[r, l]
                         gx = 2 * haplotypes[x, l]
                         opp_hom += log_likelihoods[s, l, gr] - log_likelihoods[s, l, gx]
@@ -139,6 +122,7 @@ def _dropout_null_evidence_binned(
                 p = b if a == r else a
                 for l in range(lo, hi):
                     if observed[s, l] and haplotypes[r, l] != haplotypes[x, l]:
+                        n_diff_obs += 1
                         hr = haplotypes[r, l]
                         hx = haplotypes[x, l]
                         hp = haplotypes[p, l]
@@ -150,23 +134,11 @@ def _dropout_null_evidence_binned(
         if has_car:
             n_car += 1
     if n_car == 0:
-        return 0.0, 0
-    return (het_over_hom + opp_hom) + hom_pen, n_car
+        return 0.0, 0, 0
+    return (het_over_hom + opp_hom) + hom_pen, n_car, n_diff_obs
 
 
-@kernel(
-    overloads=(
-        (
-            numba.int64,
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64, i32[1]:ro, i16[1]:ro, i16[1]:ro, b[1]:?", cache=True, nogil=True)
 def _binned_known_carrier_counts(k, seg_offsets, seg_a, seg_b, active):
     """Per-founder count of active samples with at least one known-partner segment (seg_b < k)."""
     n = len(active)
@@ -190,6 +162,82 @@ def _binned_known_carrier_counts(k, seg_offsets, seg_a, seg_b, active):
     return counts
 
 
+def _dropout_null_evidence_with_obs(
+    haplotypes: np.ndarray,
+    assignments: np.ndarray,
+    active: np.ndarray,
+    log_likelihoods: np.ndarray,
+    observed: np.ndarray,
+    r: int,
+    x: int,
+    *,
+    carriers: np.ndarray | None = None,
+    bin_assignments: BinAssignments | None = None,
+) -> tuple[float, int, int]:
+    """Cell-wise symmetric dropout-null LLR ``S(r | x)``, carrier count, and observed differing cell count."""
+    if bin_assignments is not None:
+        rle = bin_assignments
+        val, n_car, n_diff_obs = _dropout_null_evidence_binned(
+            np.ascontiguousarray(haplotypes, dtype=np.int64),
+            rle.bin_starts,
+            rle.bin_stops,
+            rle.seg_offsets,
+            rle.seg_bstart,
+            rle.seg_bstop,
+            rle.seg_a,
+            rle.seg_b,
+            np.ascontiguousarray(active, dtype=np.bool_),
+            np.ascontiguousarray(log_likelihoods, dtype=np.float64),
+            np.ascontiguousarray(observed, dtype=np.bool_),
+            int(r),
+            int(x),
+        )
+        return float(val), int(n_car), int(n_diff_obs)
+
+    k = haplotypes.shape[0]
+    a = assignments[:, 0]
+    b = assignments[:, 1]
+    if carriers is None:
+        car = np.flatnonzero(active & (b < k) & ((a == r) | (b == r)))
+    else:
+        car = carriers
+    n_car = int(car.size)
+    if n_car == 0:
+        return 0.0, 0, 0
+    diff_sites = np.flatnonzero(haplotypes[r] != haplotypes[x])
+    if diff_sites.size == 0:
+        return 0.0, n_car, 0
+
+    a_c = a[car]
+    b_c = b[car]
+    is_hom_rr = (a_c == r) & (b_c == r)
+    partner = np.where(a_c == r, b_c, a_c)
+
+    hr = haplotypes[r, diff_sites]
+    hx = haplotypes[x, diff_sites]
+    hp = haplotypes[partner][:, diff_sites]
+    obs_cd = observed[car][:, diff_sites]
+    n_diff_obs = int(np.count_nonzero(obs_cd))
+    if n_diff_obs == 0:
+        return 0.0, n_car, 0
+    ll_cd = log_likelihoods[car][:, diff_sites, :]
+
+    m_opp = is_hom_rr[:, None] & obs_cd
+    het_car = (~is_hom_rr)[:, None] & obs_cd
+    m_hom_het = het_car & (hr[None, :] == hp)
+    m_het_hom = het_car & (hr[None, :] != hp)
+
+    g_r = np.where(is_hom_rr[:, None], 2 * hr[None, :], hr[None, :] + hp)
+    g_x = np.where(is_hom_rr[:, None], 2 * hx[None, :], hx[None, :] + hp)
+    c_idx, d_idx = np.indices(obs_cd.shape)
+    delta = ll_cd[c_idx, d_idx, g_r] - ll_cd[c_idx, d_idx, g_x]
+
+    opp_hom = float(delta[m_opp].sum()) if m_opp.any() else 0.0
+    het_over_hom = float(delta[m_het_hom].sum()) if m_het_hom.any() else 0.0
+    hom_pen = float(np.minimum(0.0, delta[m_hom_het]).sum()) if m_hom_het.any() else 0.0
+    return (het_over_hom + opp_hom) + hom_pen, n_car, n_diff_obs
+
+
 def dropout_null_evidence(
     haplotypes: np.ndarray,
     assignments: np.ndarray,
@@ -208,68 +256,18 @@ def dropout_null_evidence(
     segment (guarded strictly on ``seg_b < K``, never ``seg_cat == 0``), bit-for-bit invariant
     under REF/ALT (0/1) exchange.
     """
-    if bin_assignments is not None:
-        rle = bin_assignments
-        act_arr = np.array(active, dtype=np.bool_, order="C", copy=True)
-        ll_arr = np.ascontiguousarray(log_likelihoods, dtype=np.float64)
-        if not ll_arr.flags.writeable:
-            ll_arr = ll_arr.copy()
-        val, n_car = _dropout_null_evidence_binned(
-            np.ascontiguousarray(haplotypes, dtype=np.int64),
-            rle.bin_starts,
-            rle.bin_stops,
-            rle.seg_offsets,
-            rle.seg_bstart,
-            rle.seg_bstop,
-            rle.seg_a,
-            rle.seg_b,
-            act_arr,
-            ll_arr,
-            np.ascontiguousarray(observed, dtype=np.bool_),
-            int(r),
-            int(x),
-        )
-        return float(val), int(n_car)
-
-    k = haplotypes.shape[0]
-    a = assignments[:, 0]
-    b = assignments[:, 1]
-    if carriers is None:
-        car = np.flatnonzero(active & (b < k) & ((a == r) | (b == r)))
-    else:
-        car = carriers
-    n_car = int(car.size)
-    if n_car == 0:
-        return 0.0, 0
-    diff_sites = np.flatnonzero(haplotypes[r] != haplotypes[x])
-    if diff_sites.size == 0:
-        return 0.0, n_car
-
-    a_c = a[car]
-    b_c = b[car]
-    is_hom_rr = (a_c == r) & (b_c == r)
-    partner = np.where(a_c == r, b_c, a_c)
-
-    hr = haplotypes[r, diff_sites]
-    hx = haplotypes[x, diff_sites]
-    hp = haplotypes[partner][:, diff_sites]
-    obs_cd = observed[car][:, diff_sites]
-    ll_cd = log_likelihoods[car][:, diff_sites, :]
-
-    m_opp = is_hom_rr[:, None] & obs_cd
-    het_car = (~is_hom_rr)[:, None] & obs_cd
-    m_hom_het = het_car & (hr[None, :] == hp)
-    m_het_hom = het_car & (hr[None, :] != hp)
-
-    g_r = np.where(is_hom_rr[:, None], 2 * hr[None, :], hr[None, :] + hp)
-    g_x = np.where(is_hom_rr[:, None], 2 * hx[None, :], hx[None, :] + hp)
-    c_idx, d_idx = np.indices(obs_cd.shape)
-    delta = ll_cd[c_idx, d_idx, g_r] - ll_cd[c_idx, d_idx, g_x]
-
-    opp_hom = float(delta[m_opp].sum()) if m_opp.any() else 0.0
-    het_over_hom = float(delta[m_het_hom].sum()) if m_het_hom.any() else 0.0
-    hom_pen = float(np.minimum(0.0, delta[m_hom_het]).sum()) if m_hom_het.any() else 0.0
-    return (het_over_hom + opp_hom) + hom_pen, n_car
+    val, n_car, _ = _dropout_null_evidence_with_obs(
+        haplotypes,
+        assignments,
+        active,
+        log_likelihoods,
+        observed,
+        r,
+        x,
+        carriers=carriers,
+        bin_assignments=bin_assignments,
+    )
+    return val, n_car
 
 
 def shadow_drop_candidates(
@@ -291,19 +289,17 @@ def shadow_drop_candidates(
     if bin_assignments is not None:
         rle = bin_assignments
         h_arr = np.ascontiguousarray(haplotypes, dtype=np.int64)
-        act_arr = np.array(active, dtype=np.bool_, order="C", copy=True)
+        act_arr = np.ascontiguousarray(active, dtype=np.bool_)
         ll_arr = np.ascontiguousarray(log_likelihoods, dtype=np.float64)
-        if not ll_arr.flags.writeable:
-            ll_arr = ll_arr.copy()
         obs_arr = np.ascontiguousarray(observed, dtype=np.bool_)
         carrier_counts = _binned_known_carrier_counts(k, rle.seg_offsets, rle.seg_a, rle.seg_b, act_arr)
-        cache: dict[tuple[int, int], float] = {}
+        cache: dict[tuple[int, int], tuple[float, int]] = {}
 
-        def stat_binned(row_a: int, row_b: int) -> float:
+        def stat_binned(row_a: int, row_b: int) -> tuple[float, int]:
             pair = (row_a, row_b)
             value = cache.get(pair)
             if value is None:
-                val, _ = _dropout_null_evidence_binned(
+                val, _, n_obs = _dropout_null_evidence_binned(
                     h_arr,
                     rle.bin_starts,
                     rle.bin_stops,
@@ -318,7 +314,7 @@ def shadow_drop_candidates(
                     row_a,
                     row_b,
                 )
-                value = float(val)
+                value = (float(val), int(n_obs))
                 cache[pair] = value
             return value
 
@@ -331,8 +327,10 @@ def shadow_drop_candidates(
                 continue
             for x in np.flatnonzero(ham[r] == min_h):
                 xi = int(x)
-                if stat_binned(r, xi) <= 0.0:
-                    if carrier_counts[xi] > 0 and stat_binned(xi, r) > 0.0:
+                val_rx, n_obs_rx = stat_binned(r, xi)
+                if n_obs_rx > 0 and val_rx <= 0.0:
+                    val_xr, n_obs_xr = stat_binned(xi, r)
+                    if carrier_counts[xi] > 0 and n_obs_xr > 0 and val_xr > 0.0:
                         drops.add(r)
                     else:
                         drops.add(r)
@@ -344,15 +342,16 @@ def shadow_drop_candidates(
     known = active & (b < k)
     carriers = [np.flatnonzero(known & ((a == r) | (b == r))) for r in range(k)]
 
-    cache_whole: dict[tuple[int, int], float] = {}
+    cache_whole: dict[tuple[int, int], tuple[float, int]] = {}
 
-    def stat(row_a: int, row_b: int) -> float:
+    def stat(row_a: int, row_b: int) -> tuple[float, int]:
         pair = (row_a, row_b)
         value = cache_whole.get(pair)
         if value is None:
-            value, _ = dropout_null_evidence(
+            val, _, n_obs = _dropout_null_evidence_with_obs(
                 haplotypes, assignments, active, log_likelihoods, observed, row_a, row_b, carriers=carriers[row_a]
             )
+            value = (val, n_obs)
             cache_whole[pair] = value
         return value
 
@@ -365,8 +364,10 @@ def shadow_drop_candidates(
             continue
         for x in np.flatnonzero(ham[r] == min_h):
             xi = int(x)
-            if stat(r, xi) <= 0.0:
-                if carriers[xi].size > 0 and stat(xi, r) > 0.0:
+            val_rx, n_obs_rx = stat(r, xi)
+            if n_obs_rx > 0 and val_rx <= 0.0:
+                val_xr, n_obs_xr = stat(xi, r)
+                if carriers[xi].size > 0 and n_obs_xr > 0 and val_xr > 0.0:
                     drops.add(r)
                 else:
                     drops.add(r)
@@ -414,6 +415,7 @@ def merge_dropout_shadows(
     reverse: bool,
     counter: TieCounter | None = None,
     archive_scores: Mapping[int, tuple[PanelScore, ...]] | None = None,
+    clean_cache: dict[bytes, bool] | None = None,
 ) -> tuple[tuple[PanelScore, ...], int, int, bool]:
     """Greedily eliminate dropout-null shadow rows from the selected panel set.
 
@@ -425,14 +427,15 @@ def merge_dropout_shadows(
     if not winners or all(score.k < 2 for score in winners):
         return winners, 0, 0, False
 
-    ll = np.where(observed[:, :, None], np.log(np.maximum(likelihood, _LIKELIHOOD_FLOOR)), 0.0)
+    ll = workspace.log_probs
     frontier = tuple(winners)
     max_archive_k = max(score.k for score in frontier)
     max_steps = max(0, max_archive_k - 1)
     exact_added = 0
     hits_added = 0
     merged_any = False
-    clean_cache: dict[bytes, bool] = {}
+    if clean_cache is None:
+        clean_cache = {}
 
     def _is_shadow_free(sc: PanelScore) -> bool:
         key = sc.solution.key

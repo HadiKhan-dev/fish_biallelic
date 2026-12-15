@@ -29,11 +29,11 @@ import math
 from dataclasses import replace
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from ...contracts.genetic_map import ChromosomeGeneticMap
-from ...contracts.painting import PaintingBins, PaintingStates
-from ...core.kernels import kernel
+from ...contracts.painting import PaintingBins, PaintingStates, call_frequency
+from ...core.kernels import kernel, overload_table
 from ..shared.symmetry import (
     _CEIL_SNAP_TOLERANCE,
     _COORD_ULP_SCALE,
@@ -48,15 +48,8 @@ COHORT_CHUNK_SITES = 65536
 
 
 def background_alt_frequency(named_alleles: np.ndarray) -> np.ndarray:
-    """BACKGROUND's ALT probability per site: (1 + ALT calls) / (2 + calls).
-
-    ``named_alleles`` int8[C, L] holds -1 / 0 / 1; the result is the Beta(1, 1)
-    posterior mean of the called class alleles at each site.
-    """
-    called = named_alleles >= 0
-    alt_calls = np.sum(named_alleles == 1, axis=0)
-    calls = np.sum(called, axis=0)
-    return (1.0 + alt_calls) / (2.0 + calls)
+    """BACKGROUND's ALT probability per site: (1 + ALT calls) / (2 + calls) (delegates to call_frequency)."""
+    return call_frequency(named_alleles)
 
 
 def with_cohort(panels, loo_frequencies):
@@ -367,34 +360,20 @@ def _symmetric_coalesce_spans(
     return current
 
 
-def build_reference_windows(
+def _build_reference_windows_from_morgans(
     positions: np.ndarray,
-    genetic_map: ChromosomeGeneticMap,
-    parameters: PaintingParameters | None = None,
+    morgans: np.ndarray,
+    *,
+    has_map: bool,
+    fallback_rate: float,
+    coord_scale: float,
+    cfg: PaintingParameters,
 ) -> list[tuple[int, int]]:
-    """Build mirror-symmetric coarsened reference windows (H12) over selected ``positions``.
-
-    Respects ``reference_window_morgans`` (0.20 cM), ``reference_window_max_bp`` (200 kb on dense
-    windows), ``reference_window_min_bp`` (25 kb, subordinate to ``max_sites`` and
-    ``merge_max_morgans``), ``reference_window_max_sites`` (1024), and
-    ``reference_window_min_sites`` (25, guarded by ``<= reference_window_merge_max_morgans`` = 2.0 cM).
-    """
-    cfg = PaintingParameters() if parameters is None else parameters
-    positions = np.asarray(positions, dtype=np.int64)
     n_sites = len(positions)
     if n_sites == 0:
         return []
     if n_sites == 1:
         return [(0, 1)]
-
-    has_map = bool(getattr(genetic_map, "has_map", True))
-    fallback_rate = float(getattr(genetic_map, "fallback_rate_per_bp", 0.0)) if not has_map else 0.0
-    morgans = (
-        np.empty(0, dtype=np.float64)
-        if not has_map
-        else np.asarray(genetic_map.cumulative_morgans(positions), dtype=np.float64).reshape(-1)
-    )
-    coord_scale = _map_coord_scale(genetic_map, morgans, has_map)
 
     # Step 1: Equal-Morgan split at <= reference_window_morgans (empty intervals omitted).
     windows = _symmetric_morgan_split(
@@ -442,6 +421,39 @@ def build_reference_windows(
     )
 
 
+def build_reference_windows(
+    positions: np.ndarray,
+    genetic_map: ChromosomeGeneticMap,
+    parameters: PaintingParameters | None = None,
+) -> list[tuple[int, int]]:
+    """Build mirror-symmetric coarsened reference windows (H12) over selected ``positions``.
+
+    Respects ``reference_window_morgans`` (0.20 cM), ``reference_window_max_bp`` (200 kb on dense
+    windows), ``reference_window_min_bp`` (25 kb, subordinate to ``max_sites`` and
+    ``merge_max_morgans``), ``reference_window_max_sites`` (1024), and
+    ``reference_window_min_sites`` (25, guarded by ``<= reference_window_merge_max_morgans`` = 2.0 cM).
+    """
+    cfg = PaintingParameters() if parameters is None else parameters
+    positions = np.asarray(positions, dtype=np.int64)
+    n_sites = len(positions)
+    if n_sites == 0:
+        return []
+    if n_sites == 1:
+        return [(0, 1)]
+
+    has_map = bool(getattr(genetic_map, "has_map", True))
+    fallback_rate = float(getattr(genetic_map, "fallback_rate_per_bp", 0.0)) if not has_map else 0.0
+    morgans = (
+        np.empty(0, dtype=np.float64)
+        if not has_map
+        else np.asarray(genetic_map.cumulative_morgans(positions), dtype=np.float64).reshape(-1)
+    )
+    coord_scale = _map_coord_scale(genetic_map, morgans, has_map)
+    return _build_reference_windows_from_morgans(
+        positions, morgans, has_map=has_map, fallback_rate=fallback_rate, coord_scale=coord_scale, cfg=cfg
+    )
+
+
 def build_bins(
     positions: np.ndarray,
     genetic_map: ChromosomeGeneticMap,
@@ -474,7 +486,17 @@ def build_bins(
         )
 
     ref_only = bool(cfg.reference_grid) if reference_only is None else bool(reference_only)
-    windows = build_reference_windows(positions, genetic_map, cfg)
+    has_map = bool(getattr(genetic_map, "has_map", True))
+    fallback_rate = float(getattr(genetic_map, "fallback_rate_per_bp", 0.0)) if not has_map else 0.0
+    morgans = (
+        np.empty(0, dtype=np.float64)
+        if not has_map or n_sites <= 1
+        else np.asarray(genetic_map.cumulative_morgans(positions), dtype=np.float64).reshape(-1)
+    )
+    coord_scale = _map_coord_scale(genetic_map, morgans, has_map)
+    windows = _build_reference_windows_from_morgans(
+        positions, morgans, has_map=has_map, fallback_rate=fallback_rate, coord_scale=coord_scale, cfg=cfg
+    )
     starts_list: list[int] = []
     stops_list: list[int] = []
     win_idx_list: list[int] = []
@@ -485,14 +507,6 @@ def build_bins(
             stops_list.append(we)
             win_idx_list.append(w)
     else:
-        has_map = bool(getattr(genetic_map, "has_map", True))
-        fallback_rate = float(getattr(genetic_map, "fallback_rate_per_bp", 0.0)) if not has_map else 0.0
-        morgans = (
-            np.empty(0, dtype=np.float64)
-            if not has_map
-            else np.asarray(genetic_map.cumulative_morgans(positions), dtype=np.float64).reshape(-1)
-        )
-        coord_scale = _map_coord_scale(genetic_map, morgans, has_map)
         max_m = float(cfg.max_bin_morgans)
         max_sites = int(cfg.max_bin_sites)
         fine_min_sites = min(int(cfg.min_bin_sites), max_sites)
@@ -540,6 +554,8 @@ def build_bins(
     edges = np.empty(len(starts) + 1, dtype=np.int64)
     edges[0] = positions[0]
     if len(starts) > 1:
+        # Half-open integer bin boundary [edges[b], edges[b + 1]): on even bp gaps the single integer midpoint
+        # is self-mirroring and must belong to one bin (inherent 1-bp parity on half-open integer grids; A37-15a).
         edges[1:-1] = (positions[stops[:-1] - 1] + positions[starts[1:]] + 1) // 2
     edges[-1] = positions[-1] + 1
     return PaintingBins(starts, stops, centers, edges, window_index)
@@ -654,20 +670,14 @@ def build_calibration_fold_blocks(
     return blocks
 
 # Supported layouts for typed stage routes.
-_OVERLOADS = {
-    "_local_allele_keys_kernel": (
-        (
-            types.Array(types.int8, 2, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=False, aligned=True),
+_OVERLOADS = overload_table(
+    {
+        "_local_allele_keys_kernel": (
+            "i8[2], i64[1]*2",
+            "i8[2]:ro, i64[1]:ro*2",
         ),
-        (
-            types.Array(types.int8, 2, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-            types.Array(types.int64, 1, "C", readonly=True, aligned=True),
-        ),
-    ),
-}
+    }
+)
 
 
 @kernel(overloads=_OVERLOADS["_local_allele_keys_kernel"], cache=True, parallel=True, nogil=True)

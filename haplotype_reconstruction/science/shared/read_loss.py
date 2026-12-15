@@ -135,8 +135,8 @@ def _shape_row(row, *, depth, site_bin, gap_index, bins, unique):
     return squared, exposure
 
 
-def _anchored_shape_fit(depth, rows, gaps, edges, grid, loss, map_work):
-    """Fit unit covering masses and empirical lag-bin stats using actual depth-exposure-weighted gaps."""
+def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
+    """Fit unit covering masses using the actual depth-exposure-weighted gaps in each lag bin."""
     unique, gap_index = np.unique(gaps, return_inverse=True)
     bins = len(edges) - 1
     bin_index = np.clip(np.searchsorted(edges, unique, side="right") - 1, 0, bins - 1)
@@ -189,15 +189,7 @@ def _anchored_shape_fit(depth, rows, gaps, edges, grid, loss, map_work):
         gradient += amount * (gram[:, enter] - gram[:, leave])
     if p @ gradient - gradient.min() > 3e-7:
         return None
-    excess = 1.0 - squares[active_bins] / den[active_bins]
-    error = np.sqrt(squares[active_bins] + 1.0) / den[active_bins]
-    return p, active_bins, excess, error
-
-
-def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
-    """Fit unit covering masses using the actual depth-exposure-weighted gaps in each lag bin."""
-    fitted = _anchored_shape_fit(depth, rows, gaps, edges, grid, loss, map_work)
-    return None if fitted is None else fitted[0]
+    return p
 
 
 def check_zero_loss(law, depth, rows, positions, edges, parameters, z, *, map_work=map):

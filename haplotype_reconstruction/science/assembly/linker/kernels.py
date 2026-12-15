@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -28,11 +28,11 @@ from ..parameters import LINKER_EDGE_PRODUCT_FOUNDERS as _EDGE_PRODUCT_FOUNDERS
 # Bound on the total exponent spread of a diploid product (not of each factor alone).
 from ..parameters import LINKER_MAX_PRODUCT_LOG_RANGE as _MAX_PRODUCT_LOG_RANGE
 
-# Haplotype counts from which propagation (16) and edge counts (32) use matrix products.
+# Haplotype counts from which propagation (16) and edge counts (12) use matrix products.
 from ..parameters import LINKER_PROPAGATION_PRODUCT_FOUNDERS as _PROPAGATION_PRODUCT_FOUNDERS
 
 
-@kernel(overloads=((types.Array(types.float64, 2, "C", readonly=False),),), cache=True, nogil=True)
+@kernel(overloads="f64[2]", cache=True, nogil=True)
 def entrywise_log(probabilities: np.ndarray) -> np.ndarray:
     """float64 log of every entry of a matrix (the scalar libm log, identical to Python's math.log; NumPy's
     vectorised log can differ in the last bit)."""
@@ -46,21 +46,10 @@ def entrywise_log(probabilities: np.ndarray) -> np.ndarray:
 
 @kernel(
     overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "F", readonly=False),
-        ),
-        (
-            types.Array(types.float64, 2, "F", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
+        "f64[2], f64[2]|f64[2]:F",
+        "f64[2]:F, f64[2]",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def log_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """log(exp(a) @ exp(b)) by a max-shifted sum per output cell (cells without a finite term stay -inf)."""
@@ -79,17 +68,7 @@ def log_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return out
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2]", cache=True, parallel=True, nogil=True)
 def _log_propagation(scores, log_transition):
     """log(T^T exp(scores[s]) T) per sample in two stable contractions (quadratic temporary state)."""
     n_samples = scores.shape[0]
@@ -125,17 +104,7 @@ def _log_propagation(scores, log_transition):
     return result
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2]", cache=True, parallel=True, nogil=True)
 def _scaled_propagation(scores, log_transition):
     """The same contraction with max-scaled matrix products where the exponent spread is safe."""
     n_samples = scores.shape[0]
@@ -157,16 +126,7 @@ def _scaled_propagation(scores, log_transition):
     return result
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64[2]", cache=True, nogil=True)
 def propagate_pair_priors(scores: np.ndarray, log_transition: np.ndarray) -> np.ndarray:
     """float64[S, K_r^2] log priors of the ordered pair at the right block from the left block's scores.
 
@@ -179,12 +139,7 @@ def propagate_pair_priors(scores: np.ndarray, log_transition: np.ndarray) -> np.
     return _scaled_propagation(scores, log_transition)
 
 
-@kernel(
-    overloads=((types.Array(types.float64, 2, "C", readonly=False),),),
-    cache=True,
-    inline="always",
-    nogil=True,
-)
+@kernel(overloads="f64[2]", cache=True, inline="always", nogil=True)
 def _is_symmetric(matrix: np.ndarray) -> bool:
     """True when square matrix satisfies matrix[i, j] == matrix[j, i] for every off-diagonal pair."""
     n = matrix.shape[0]
@@ -197,17 +152,7 @@ def _is_symmetric(matrix: np.ndarray) -> bool:
     return True
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2]*3", cache=True, nogil=True)
 def _log_sample_counts(a, b, log_t):
     """One sample's log edge counts by the stable cubic log path (zero transitions, impossible states).
 
@@ -241,17 +186,7 @@ def _log_sample_counts(a, b, log_t):
     return out
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2]*3", cache=True, nogil=True)
 def _probability_sample_counts(a, b, log_t):
     """One sample's log edge counts by max-scaled cubic contractions (deterministic reduction order).
 
@@ -338,18 +273,7 @@ def _probability_sample_counts(a, b, log_t):
     return out
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.Array(types.float64, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2]*3", cache=True, parallel=True, nogil=True)
 def edge_log_counts(s: np.ndarray, r: np.ndarray, log_t: np.ndarray) -> np.ndarray:
     """float64[K_l, K_r] log posterior homologue edge counts of one boundary, summed over samples.
 
@@ -386,18 +310,7 @@ def edge_log_counts(s: np.ndarray, r: np.ndarray, log_t: np.ndarray) -> np.ndarr
     return result
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64*3", cache=True, nogil=True)
 def regularised_rows(
     log_counts: np.ndarray, log_pseudo: float, min_log_probability: float, uniform_mix: float
 ) -> np.ndarray:
@@ -431,8 +344,8 @@ def regularised_rows(
             for v_i in range(n_n):
                 s += np.exp(smoothed_row[v_i] - m)
             row_total = m + np.log(s)
-        # The floor keeps every p > 0, so the renormalising sum is positive.
-        renorm_sum = 0.0
+        # Shift log_p by row_max_log_p before exp so extreme min_log_probability (e.g. -800) never underflows to 0/0 (A15-05).
+        row_max_log_p = -np.inf
         temp_p = np.empty(n_n, dtype=np.float64)
         for v_i in range(n_n):
             if row_total == -np.inf:
@@ -441,27 +354,29 @@ def regularised_rows(
                 log_p = smoothed_row[v_i] - row_total
             if log_p < min_log_probability:
                 log_p = min_log_probability
-            p = np.exp(log_p)
-            temp_p[v_i] = p
-            renorm_sum += p
-        for v_i in range(n_n):
-            norm_p = temp_p[v_i] / renorm_sum
-            final_p[u_i, v_i] = norm_p * (1.0 - uniform_mix) + uniform_val * uniform_mix
+            temp_p[v_i] = log_p
+            if log_p > row_max_log_p:
+                row_max_log_p = log_p
+        if not np.isfinite(row_max_log_p):
+            for v_i in range(n_n):
+                final_p[u_i, v_i] = uniform_val
+        else:
+            renorm_sum = 0.0
+            for v_i in range(n_n):
+                p = np.exp(temp_p[v_i] - row_max_log_p)
+                temp_p[v_i] = p
+                renorm_sum += p
+            if renorm_sum <= 0.0 or not np.isfinite(renorm_sum):
+                for v_i in range(n_n):
+                    final_p[u_i, v_i] = uniform_val
+            else:
+                for v_i in range(n_n):
+                    norm_p = temp_p[v_i] / renorm_sum
+                    final_p[u_i, v_i] = norm_p * (1.0 - uniform_mix) + uniform_val * uniform_mix
     return final_p
 
 
-@kernel(
-    overloads=(
-        (
-            types.Array(types.float64, 2, "C", readonly=False),
-            types.float64,
-            types.float64,
-            types.float64,
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[2], f64*3", cache=True, nogil=True)
 def regularised_symmetric(
     log_counts: np.ndarray, log_pseudo: float, min_log_probability: float, uniform_mix: float
 ) -> np.ndarray:

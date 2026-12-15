@@ -51,12 +51,10 @@ def destination_law(n_states: int, mass: float) -> np.ndarray:
 def track_transition(reset: np.ndarray, destination: np.ndarray) -> np.ndarray:
     """float64[E, 2, S] C-contiguous: per edge, [0, L] the probability that a track on label L stays on it,
     1 - rho (1 - pi_L), and [1, L] the probability that a track on another label moves into L, rho pi_L."""
-    reset = np.asarray(reset, dtype=np.float64)[:, None]
-    destination = np.asarray(destination, dtype=np.float64)[None, :]
-    out = np.empty((reset.shape[0], 2, destination.shape[1]))
-    out[:, 0, :] = 1.0 - reset * (1.0 - destination)
-    out[:, 1, :] = reset * destination
-    return np.ascontiguousarray(out)
+    dest = np.array(destination, dtype=np.float64, copy=True)
+    return PaintingTransitions(
+        n_states=len(dest), reset=np.array(reset, dtype=np.float64, copy=True), destination=dest
+    ).track()
 
 
 def copying_transitions(

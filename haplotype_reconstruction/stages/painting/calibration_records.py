@@ -4,18 +4,29 @@ The calibration's boundary_profile contains nominal independent-cell likelihood 
 Shared reads can lower coverage substantially, to at most 18.13% in the round-2 stress case.
 """
 
-import threading
-from dataclasses import dataclass
+from __future__ import annotations
+
+from collections.abc import Mapping
 from typing import Any
 
 from ...contracts.contigs import AnalysisContigs
-from ...core.concurrency import threaded_each
 from ...contracts.payload import from_payload
-from ...core.errors import InvariantError
-from ...contracts.roles import require_schema
+from ...core.concurrency import threaded_each
+from ...core.digest import json_digest
+from ...core.errors import InputError, InvariantError
 from ...science.painting.parameters import PaintingParameters
 from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation, NumericalPolicy, read_items
+from ...store.protocol import read_items
+from ...store.store import CheckpointStore
+from ..record_support import (
+    DerivationCache,
+    RecordReader,
+    dict_reader,
+    manifest_policy_and_ties,
+    result_reader_if_present,
+    stage_derivation,
+    validated_contig,
+)
 
 KEYS = dict(
     read_setup="painting/calibration/read_setup",
@@ -26,112 +37,149 @@ KEYS = dict(
     divisor="painting/calibration/divisor",
     calibration="painting/calibration",
 )
+_RUN_PRODUCTS = frozenset(("outlier", "calibration"))
+_CONTIG_PRODUCTS = frozenset(("read_setup", "reference", "reference_fold", "divisor_fit", "divisor"))
+_CODE_ROOTS = (
+    "science.painting.calibration",
+    "science.painting.genotype_laws",
+    "science.painting.observation_fit",
+    "stages.painting.calibration_tasks",
+    "stages.painting.calibration_records",
+)
 
 
-@dataclass(frozen=True)
-class Reader:
-    identity: str
-    key: str
-    schema: int = 1
-    items: tuple | None = None
-
-    def decode(self, payload):
-        require_schema(payload, self.schema)
-        return dict(payload)
+def Reader(
+    identity: str, key: str, schema: int = 1, items: tuple[str, ...] | None = None
+) -> RecordReader[dict[str, Any]]:
+    return dict_reader(identity, key, schema=schema, items=items)
 
 
-def reference_fold_key(fold):
+def reference_fold_key(fold: int) -> str:
     return f"{KEYS['reference_fold']}/{int(fold)}"
 
 
-def fit_round(fold, divisor=None):
+def fit_round(fold: int, divisor: float | None = None) -> str:
     return str(fold) if divisor is None else f"{fold}-{float(divisor)}"
 
 
-def fit_key(fold, divisor):
+def fit_key(fold: int, divisor: float) -> str:
     return f"{KEYS['divisor_fit']}/{fit_round(fold, divisor)}"
 
 
-# The run calibration's derived requests per process: (records.run_binding, code identity) -> (manifest, the
-# contigs' bound upstream identities, {request: Reader}). A request's identity is a pure function of
-# the manifest, those upstream identities (records.bound_upstream, bound once per process) and the code identity, so
-# a hit checks the manifest and the upstream identities equal and returns the same value. Every painting reader
-# derives the run calibration's identity, and each derivation digests about four identities per analysed contig over
-# all contigs: uncached, one TroMau pedigree preparation derived 12,558 calibration identities (19 s of digests).
-_EXPECTED: dict[tuple, tuple[Any, dict[str, str], dict[tuple, Reader]]] = {}
-_EXPECTED_GUARD = threading.Lock()
+_EXPECTED: DerivationCache[RecordReader[dict[str, Any]]] = DerivationCache()
 
 
-def expected(store, manifest, *, product="calibration", contig=None, fold=None, divisor=None):
-    # Pooled over the analysed contigs (the reconstruction axis), like the pedigree.
+def _validate_request(
+    manifest: Mapping[str, Any],
+    product: str,
+    contig: str | None,
+    fold: int | None,
+    divisor: float | None,
+    *,
+    require_extra: bool = True,
+) -> tuple[tuple[str, ...], str | None]:
+    """Validate calibration request arguments upfront before evaluating any upstream DAG (A23-B8)."""
+    if product not in KEYS:
+        raise InputError(f"unsupported calibration product {product!r}")
     contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
-    from .records import bound_upstream, run_binding
+    if product in _RUN_PRODUCTS:
+        if contig is not None:
+            raise InputError(f"calibration product {product!r} is run-scoped and takes no contig")
+        return contigs, None
+    contig = validated_contig(manifest, contig, "calibration")
+    if contig not in contigs:
+        raise InputError(f"calibration product {product!r} requires an included contig, got {contig!r}")
+    if require_extra:
+        if product in ("reference_fold", "divisor_fit") and fold is None:
+            raise InputError(f"calibration product {product!r} requires fold")
+        if product == "divisor_fit" and divisor is None:
+            raise InputError(f"calibration product {product!r} requires divisor")
+    return contigs, contig
 
-    inputs = {}
-    # each contig's chain (header reads and decodes back to discovery) is independent of the others, and is bound
-    # once per process (bound_upstream): every contig's painting reader derives this identity
+
+def expected(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    *,
+    product: str = "calibration",
+    contig: str | None = None,
+    fold: int | None = None,
+    divisor: float | None = None,
+) -> RecordReader[dict[str, Any]]:
+    # Validate (product, contig, fold, divisor) upfront before computing any upstream DAG (A23-B8).
+    contigs, contig = _validate_request(manifest, product, contig, fold, divisor, require_extra=True)
+    # Pooled over the analysed contigs (the reconstruction axis), like the pedigree.
+    from .records import bound_upstream
+
+    inputs: dict[str, str] = {}
     for c, bound in zip(contigs, threaded_each(lambda c: bound_upstream(store, manifest, c), contigs), strict=True):
         if bound is None:
             raise InvariantError("painting calibration requires every final assembly and evidence product")
         inputs[c + "/assembly"], inputs[c + "/evidence"], inputs[c + "/map"] = bound[1], bound[3], bound[4]
-    code = code_dependency_identity(
-        ("science.painting.calibration", "science.painting.genotype_laws", "science.painting.observation_fit",
-         "stages.painting.calibration_tasks", "stages.painting.calibration_records")
+    code = code_dependency_identity(_CODE_ROOTS)
+    scope = (product, contig, fold, None if divisor is None else float(divisor))
+    found = _EXPECTED.get_or_compute(
+        store,
+        manifest,
+        scope,
+        lambda: _derive(manifest, contigs, inputs, code, product, contig, fold, divisor),
+        contigs=contigs,
+        extra=(code.digest, json_digest(inputs)),
     )
-    binding = (*run_binding(store), code.digest)
-    request = (product, contig, fold, None if divisor is None else float(divisor))
-    with _EXPECTED_GUARD:
-        entry = _EXPECTED.get(binding)
-        if entry is not None and (entry[0] is manifest or entry[0] == manifest) and entry[1] == inputs:
-            found = entry[2].get(request)
-            if found is not None:
-                return found
-    result = _derive(manifest, contigs, inputs, code, product, contig, fold, divisor)
-    with _EXPECTED_GUARD:
-        entry = _EXPECTED.get(binding)
-        if entry is None or not (entry[0] is manifest or entry[0] == manifest) or entry[1] != inputs:
-            entry = _EXPECTED[binding] = (manifest, inputs, {})
-        entry[2][request] = result
-    return result
+    assert found is not None
+    return found
 
 
-def _derive(manifest, contigs, inputs, code, product, contig, fold, divisor):
+def _derive(
+    manifest: Mapping[str, Any],
+    contigs: tuple[str, ...],
+    inputs: Mapping[str, str],
+    code: Any,
+    product: str,
+    contig: str | None,
+    fold: int | None,
+    divisor: float | None,
+) -> RecordReader[dict[str, Any]]:
     """The calibration request ``product`` (expected), derived afresh."""
     params = from_payload(PaintingParameters, manifest["parameters"]["painting"])
-    policy = NumericalPolicy(**manifest["numerical_policy"])
+    policy, ties = manifest_policy_and_ties(manifest)
 
-    def identity(which, scope=None, upstream=None):
-        return Derivation(
-            code,
+    def identity(which: str, scope: str | None = None, upstream: Mapping[str, str] | None = None) -> str:
+        return stage_derivation(
+            _CODE_ROOTS,
             dict(product=which, contig=scope, contigs=contigs, parameters=params),
-            policy,
             dict(inputs, **(upstream or {})),
-            tie_reverse=manifest["ties"]["reverse"],
-            tie_keep=tuple(manifest["ties"]["keep"]),
+            policy=policy,
+            reverse=ties.reverse,
+            keep=ties.keep,
+            code=code,
         ).identity
 
     setups = {c + "/read_setup": identity("read_setup", c) for c in contigs}
-
     divisors = {c: identity("divisor", c, setups) for c in contigs}
 
-    def fold_identity(c, f):
+    def fold_identity(c: str, f: int) -> str:
         return identity(f"reference_fold/{f}", c, divisors)
 
-    def reference_identity(c):
+    def reference_identity(c: str) -> str:
         folds = {f"fold/{f}": fold_identity(c, f) for f in range(params.observation_fit_folds)}
         return identity("reference", c, folds)
 
     if product == "read_setup":
+        assert contig is not None
         result = setups[contig + "/read_setup"]
     elif product == "reference_fold":
-        key = reference_fold_key(fold)
-        return Reader(fold_identity(contig, fold), key)
+        assert contig is not None and fold is not None
+        return Reader(fold_identity(contig, fold), reference_fold_key(fold))
     elif product == "divisor_fit":
+        assert contig is not None and fold is not None and divisor is not None
         key = fit_key(fold, divisor)
         return Reader(identity(key, contig, setups), key)
     elif product == "divisor":
+        assert contig is not None
         result = divisors[contig]
     elif product == "reference":
+        assert contig is not None
         result = reference_identity(contig)
     else:
         references = {c + "/reference": reference_identity(c) for c in contigs}
@@ -142,14 +190,14 @@ def _derive(manifest, contigs, inputs, code, product, contig, fold, divisor):
     return Reader(result, KEYS[product])
 
 
-def read_setup(store, manifest, contig):
+def read_setup(store: CheckpointStore, manifest: Mapping[str, Any], contig: str) -> Any:
     """Read the fitted library laws from the contig's checked read-setup record."""
     request = expected(store, manifest, product="read_setup", contig=contig)
     record = read_items(store.contig(contig), request.key, request.identity, ("read_setup",))
     return None if record is None else record.payload.get("read_setup")
 
 
-def reference_law(store, manifest, contig, evidence):
+def reference_law(store: CheckpointStore, manifest: Mapping[str, Any], contig: str, evidence: Any) -> Any:
     """Load the held-out painting prediction used by painting's own emissions."""
     from ...science.shared.cohort import GenotypePredictions, PaintingCohort
 
@@ -160,10 +208,14 @@ def reference_law(store, manifest, contig, evidence):
     return PaintingCohort(evidence, (GenotypePredictions(**found.payload),))
 
 
-
-def result_reader(store, manifest, *, product="calibration", contig=None):
+def result_reader(
+    store: CheckpointStore, manifest: Mapping[str, Any], *, product: str = "calibration", contig: str | None = None
+) -> RecordReader[dict[str, Any]] | None:
+    _, contig = _validate_request(manifest, product, contig, None, None, require_extra=True)
     file = store.run if contig is None else store.contig(contig)
-    if not file.has(KEYS[product]):
-        return None
-    request = expected(store, manifest, product=product, contig=contig)
-    return request if read_items(file, request.key, request.identity, ("schema",)) is not None else None
+    return result_reader_if_present(
+        file,
+        KEYS[product],
+        lambda: expected(store, manifest, product=product, contig=contig),
+        verify_identity=True,
+    )

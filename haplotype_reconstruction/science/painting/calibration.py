@@ -12,7 +12,7 @@ from ...contracts.observations import gather_observed
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, misread_matrix
 from . import emissions, fidelity
-from .genotype_laws import dosage_laws
+from .genotype_laws import dosage_laws, unnormalized_dosage_laws
 from .parameters import EMISSION_CACHE_MAX_BYTES, NOMINAL_WINDOW_SITES
 from .label_continuity import relabel_component
 from .run import component_model, decoding_grid, decoding_model, _raw_batches
@@ -47,8 +47,11 @@ def hidden_part(bins, b, fold, folds):
 
 def correlation(divisor, reference_sites=NOMINAL_WINDOW_SITES):
     """Site correlation r = (divisor - 1) / (NOMINAL_WINDOW_SITES - 1) applied per reference window via
-    D = 1 + max(n_w - 1, 0) * r."""
-    return (float(divisor) - 1.0) / (int(reference_sites) - 1)
+    D = 1 + max(n_w - 1, 0) * r (0.0 when reference_sites <= 1)."""
+    denom = int(reference_sites) - 1
+    if denom <= 0:
+        return 0.0
+    return (float(divisor) - 1.0) / denom
 
 
 def _normalised(values, cohort, allele_misread=0.0):
@@ -64,31 +67,6 @@ def _normalised(values, cohort, allele_misread=0.0):
 
 
 _PREDICTION_FLOOR = float(np.finfo(np.float64).tiny)
-
-
-def predictive_score(mass, probabilities, values, observed, epsilon, cohort, allele_misread=0.0):
-    """Total proper log predictive density and observed-cell count for one hidden bin.
-
-    mass is [N,S,S], including independently background-mapped error tracks;
-    probabilities is [S,L] and values [N,L,3] are normalized here as in site emissions; cohort [L,3] the sites' cohort
-    genotype frequencies: a cell is redrawn from them at rate epsilon (science.shared.observation).
-    """
-    gl, background = _normalised(values, cohort, allele_misread)
-    p2 = np.einsum("nij,il,jl->nl", mass, probabilities, probabilities, optimize=True)
-    ref = 1.0 - probabilities
-    p0 = np.einsum("nij,il,jl->nl", mass, ref, ref, optimize=True)
-    # a repeated class (not BACKGROUND) shares one allele: its pair law is (1 - p, 0, p), not the independent one
-    named = probabilities.shape[0] - 1
-    repeated = np.einsum("nii->ni", mass)[:, :named]
-    shared = probabilities[:named] * ref[:named]
-    p2 = p2 + repeated @ shared
-    p0 = p0 + repeated @ shared
-    p1 = np.maximum(0.0, mass.sum(axis=(1, 2))[:, None] - p0 - p2)
-    prediction = np.maximum(
-        (1.0 - epsilon) * (p0 * gl[:, :, 0] + p1 * gl[:, :, 1] + p2 * gl[:, :, 2]) + epsilon * background,
-        _PREDICTION_FLOOR,
-    )
-    return float(np.log(prediction[observed]).sum()), int(np.count_nonzero(observed))
 
 
 def path_score(paths, probabilities, values, observed, epsilon, cohort, allele_misread=0.0):
@@ -128,46 +106,26 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
     samples, pairs, _ = mass.shape
     states = probabilities.shape[0]
     sites = len(site_bin)
-    chunk = max(1, SCORE_CHUNK_BYTES // (8 * samples * pairs))
-    reference = 1.0 - probabilities
-    predictive = np.zeros((samples, sites))
-    path = np.zeros((samples, sites))
-    for low in range(0, sites, chunk):
-        high = min(sites, low + chunk)
-        bins = site_bin[low:high]
-        alt, ref = probabilities[:, low:high], reference[:, low:high]
-        seen = observed[:, low:high]
-        g0, g1, g2 = gl[:, low:high, 0], gl[:, low:high, 1], gl[:, low:high, 2]
-        redraw = epsilon * background[:, low:high]
-        m = mass[:, :, bins]
-        total = np.zeros((samples, high - low))
-        p0 = np.zeros((samples, high - low))
-        p2 = np.zeros((samples, high - low))
-        for pair in range(pairs):
-            first, second = divmod(pair, states)
-            weight = m[:, pair, :]
-            total += weight
-            if first == second and first < states - 1:
-                # the two homologues of one class share one allele (painting.emissions._pair_bin_score)
-                p2 += weight * alt[first]
-                p0 += weight * ref[first]
-            else:
-                p2 += weight * (alt[first] * alt[second])
-                p0 += weight * (ref[first] * ref[second])
-        del m
-        p1 = np.maximum(0.0, total - p0 - p2)
-        prediction = np.maximum((1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw, _PREDICTION_FLOOR)
-        np.log(prediction, out=predictive[:, low:high], where=seen)
-        columns = np.arange(low, high)[None, :]
-        first_label, second_label = paths[:, 0, bins], paths[:, 1, bins]
-        first = probabilities[first_label, columns]
-        second = probabilities[second_label, columns]
-        repeated = (first_label == second_label) & (first_label < states - 1)
-        p2 = np.where(repeated, first, first * second)
-        p0 = np.where(repeated, 1.0 - first, (1.0 - first) * (1.0 - second))
-        p1 = np.maximum(0.0, 1.0 - p0 - p2)
-        prediction = np.maximum((1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw, _PREDICTION_FLOOR)
-        np.log(prediction, out=path[:, low:high], where=seen)
+    if samples == 0 or sites == 0 or pairs == 0:
+        return np.zeros(samples, dtype=np.float64), np.zeros(samples, dtype=np.float64), 0
+    laws = unnormalized_dosage_laws(mass, site_bin, probabilities)
+    p0, p1, p2 = laws[:, :, 0], laws[:, :, 1], laws[:, :, 2]
+    g0, g1, g2 = gl[:, :, 0], gl[:, :, 1], gl[:, :, 2]
+    redraw = epsilon * background
+    predictive = np.zeros((samples, sites), dtype=np.float64)
+    prediction = np.maximum((1.0 - epsilon) * (p0 * g0 + p1 * g1 + p2 * g2) + redraw, _PREDICTION_FLOOR)
+    np.log(prediction, out=predictive, where=observed)
+    path = np.zeros((samples, sites), dtype=np.float64)
+    columns = np.arange(sites)[None, :]
+    first_label, second_label = paths[:, 0, site_bin], paths[:, 1, site_bin]
+    first = probabilities[first_label, columns]
+    second = probabilities[second_label, columns]
+    repeated = (first_label == second_label) & (first_label < states - 1)
+    p2_path = np.where(repeated, first, first * second)
+    p0_path = np.where(repeated, 1.0 - first, (1.0 - first) * (1.0 - second))
+    p1_path = np.maximum(0.0, 1.0 - p0_path - p2_path)
+    prediction = np.maximum((1.0 - epsilon) * (p0_path * g0 + p1_path * g1 + p2_path * g2) + redraw, _PREDICTION_FLOOR)
+    np.log(prediction, out=path, where=observed)
     return predictive.sum(axis=1), path.sum(axis=1), int(np.count_nonzero(observed))
 
 
@@ -271,9 +229,8 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
     for raw, _, start, stop, _, batch_observed in _raw_batches(
         states, bins, evidence.likelihoods, masked, selected, reference, batch_samples, shared, epsilon, r
     )():
-        structured = fidelity.structured_emissions(raw, tracks)
         *_, masses = fidelity.chain_statistics(
-            structured,
+            raw,
             tracks,
             capable,
             model.transition,
@@ -282,8 +239,8 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
             np.ones(stop - start, dtype=np.bool_),
             model.destination,
             emission_masses=True,
+            need_stats=False,
         )
-        del structured
         if law is not None:
             law[start:stop] = dosage_laws(masses, site_bin, probabilities)
             continue

@@ -247,9 +247,10 @@ def merge_lower_bound(
     return log_likelihood_value + float(flip_gains[row, changed].sum()) + frequency_term
 
 
-def merge_bounds(panel, drops, merges, prepared, buffers=None):
+def merge_bounds(panel, drops, merges, prepared, buffers=None, *, drop_scores=None):
     """EM lower bounds of all merges (one forward-backward per drop panel, sharing one K - 1
-    workspace); each merge takes the larger of its two bounds. Returns (bounds, passes)."""
+    workspace); each merge takes the larger of its two bounds. Returns (bounds, passes).
+    When ``drop_scores`` dict is provided, records each evaluated drop panel's log-likelihood."""
     workspace = PathWorkspace(len(panel) - 1, prepared, buffers)
     statistics, orders = {}, {}
 
@@ -258,8 +259,11 @@ def merge_bounds(panel, drops, merges, prepared, buffers=None):
         if dropped not in statistics:
             state = workspace.state(drop_panel, drop_frequency, FLIPS)
             counts = (state["initial_copy_counts"] + state["redraw_destination_counts"])[:-1]
+            ll = float(state["log_likelihood"])
             # the bound is on the log likelihood: the emission part of the gains, without the founder prior's change
-            statistics[dropped] = (state["log_likelihood"], state["data_flip_gains"], counts)
+            statistics[dropped] = (ll, state["data_flip_gains"], counts)
+            if drop_scores is not None:
+                drop_scores[dropped] = ll
             order = unique_rows(np.delete(panel, dropped, axis=0), return_inverse=True)[1]
             orders[dropped] = np.asarray(order).reshape(-1)
         return merge_lower_bound(
@@ -443,8 +447,10 @@ class LikelihoodMemo:
         self.bounds = {bytes.fromhex(key): list(value) for key, value in state.bounds.items()}
         self.hits = dict(fits=0, scores=0, bounds=0, completed=0)
 
-    def state(self) -> SelectionMemo:
-        """Freeze exact memo state for the next round; hex keys are a reversible encoding."""
+    def state(self, *, keep_context_free: bool = True) -> SelectionMemo:
+        """Freeze exact memo state for the next round; hex keys are a reversible encoding.
+        When ``keep_context_free=False`` (covered context rounds), drops 20-byte context-free
+        initial fits that cannot hit in subsequent covered context rounds."""
         fits = {
             key.hex(): PackedFit(
                 panel=PackedPanel(*value["panel"]),
@@ -461,6 +467,7 @@ class LikelihoodMemo:
                 snap_ties=value["snap_ties"],
             )
             for key, value in self.fits.items()
+            if keep_context_free or len(key) > 20
         }
         return SelectionMemo(
             fits=fits,
@@ -509,24 +516,50 @@ class LikelihoodMemo:
         )
 
 
+def context_digest(
+    founders: np.ndarray | ContextFounders | None,
+    site_frequency: np.ndarray | None = None,
+) -> tuple[str, str] | None:
+    """Canonical deduplicated digest of ContextFounders (invariant to row multiplicity and order)."""
+    if founders is None:
+        return None
+    context = (
+        founders
+        if isinstance(founders, ContextFounders)
+        else ContextFounders(founders, site_frequency=site_frequency)
+    )
+    if len(context):
+        order = sorted(
+            range(len(context.founders)),
+            key=lambda f: (context.founders[f].tobytes(), context.called[f].tobytes()),
+        )
+        c_founders = np.ascontiguousarray(context.founders[order], dtype=np.int64)
+        c_called = np.ascontiguousarray(context.called[order], dtype=np.bool_)
+    else:
+        c_founders = context.founders
+        c_called = context.called
+    return (array_digest(c_founders), array_digest(c_called))
+
+
 def search_input_key(
     start: np.ndarray,
     bank: np.ndarray,
     prepared: PreparedBlock,
     search_config: PathSearchParameters,
-    founders: np.ndarray | None,
+    founders: np.ndarray | ContextFounders | None,
     reverse: bool = False,
 ) -> str:
-    """Exact deterministic-search inputs: start, bank, data, model and search settings, context
-    founders and the tie convention (a reuse key, not a likelihood test)."""
-    arrays = (start, bank, prepared.gl, prepared.observed, prepared.rates, founders)
+    """Exact deterministic-search inputs: start, bank, data (including site_frequency), model and
+    search settings, deduplicated canonical context founders, and the tie convention."""
+    arrays = (start, bank, prepared.gl, prepared.observed, prepared.rates, prepared.site_frequency)
     return json_digest(
         {
             # The allowance and convention affect the shortlist, so both belong to search identity.
-            "version": "selection-search-v2",
+            "version": "selection-search-v3",
             "merge_exact_codes_per_round": MERGE_EXACT_CODES_PER_ROUND,
             "reverse": bool(reverse),
-            "arrays": tuple(None if value is None else array_digest(value) for value in arrays),
+            "arrays": tuple(array_digest(value) for value in arrays),
+            "context": context_digest(founders, prepared.site_frequency),
             "unknown_mass": prepared.unknown_mass,
             "search": search_config,
         }
@@ -765,7 +798,7 @@ def search_panel(
     search_config: PathSearchParameters,
     *,
     incumbent: SearchOutcome | None = None,
-    founders: np.ndarray | None = None,
+    founders: np.ndarray | ContextFounders | None = None,
     memo: LikelihoodMemo | None = None,
     ties: TieCounter | None = None,
     census_key: str | None = None,
@@ -784,31 +817,27 @@ def search_panel(
     number, the current fit exactly as held (with or without its posterior arrays, which decide whether the next
     round completes it by an E-step), the trace, the start labels and the work counters. The memo and tie
     counter it updates are the caller's (select_block's "block" frame). A resumed search continues from that
-    round. The search-local fit, score and completion caches are not saved: with the memo restored, a fit or
-    score the uninterrupted search found in them is the memo's entry of identical value (fit hits are stripped
+    round. The search-local completion cache is not saved: with the memo restored, a fit or
+    score the uninterrupted search found in it is the memo's entry of identical value (fit hits are stripped
     either way; completion is a deterministic E-step of (panel, frequencies)), so only the work and memo-hit
     counters (execution observations) can differ."""
     tolerance = search_config.decision_tolerance
     ties = TieCounter() if ties is None else ties
     collect = census_key is not None and census_enabled(sink=census_sink)
-    input_key = search_input_key(start, bank, prepared, search_config, founders, reverse)
-    if incumbent is not None and incumbent.input_key == input_key:
-        return replace(incumbent, search_start="reused", work=(("reused_previous_search", 1),))
+    context = (
+        None
+        if founders is None
+        else (founders if isinstance(founders, ContextFounders) else ContextFounders(founders, site_frequency=prepared.site_frequency))
+    )
+    input_key = search_input_key(start, bank, prepared, search_config, context, reverse)
+    if incumbent is not None and incumbent.input_key.partition("|")[0] == input_key:
+        return replace(incumbent, input_key=input_key, search_start="reused", work=(("reused_previous_search", 1),))
     memo = LikelihoodMemo() if memo is None else memo
-    # Fits keep their posterior arrays only while they are this round's trials; the cache keeps
-    # them without (one E-step restores a cached fit that becomes the incumbent fit).
-    score_cache: dict[tuple[bytes, bytes], float] = {}
-    fit_cache: dict[tuple[bytes, bytes | None], PathFit] = {}
     buffers = WorkspaceBuffers()
-    work = dict(score_calls=0, score_cache_hits=0, fit_calls=0, fit_cache_hits=0, bound_passes=0, exact_merges=0)
-    context = None if founders is None else ContextFounders(founders, site_frequency=prepared.site_frequency)
+    work = dict(score_calls=0, fit_calls=0, bound_passes=0, exact_merges=0)
     incumbent_fit = None if incumbent is None else incumbent.fit
 
     def fit_panel(panel, frequencies=None) -> PathFit:
-        key = (panel.tobytes(), None if frequencies is None else frequencies.tobytes())
-        if key in fit_cache:
-            work["fit_cache_hits"] += 1
-            return fit_cache[key]
         # fit_fixed depends on its input only through this canonical start.
         start_panel, start_frequencies = canonical(panel, frequencies)
         memo_key = content_key(start_panel, start_frequencies) + _context_key(context)
@@ -833,7 +862,6 @@ def search_panel(
             )
             work["fit_calls"] += 1
             memo.add_fit(memo_key, result)
-        fit_cache[key] = replace(result, allele_probability=None, occupancy=None)
         return result
 
     completed: dict = {}
@@ -858,10 +886,6 @@ def search_panel(
         return replace(value, allele_probability=allele_probability, occupancy=occupancy)
 
     def score(panel, frequency) -> float:
-        key = (panel.tobytes(), frequency.tobytes())
-        if key in score_cache:
-            work["score_cache_hits"] += 1
-            return score_cache[key]
         memo_key = content_key(panel, frequency)
         value = memo.scores.get(memo_key)
         if value is None:
@@ -870,7 +894,6 @@ def search_panel(
             memo.scores[memo_key] = value
         else:
             memo.hits["scores"] += 1
-        score_cache[key] = value
         return value
 
     def objective(value: PathFit) -> float:
@@ -907,8 +930,8 @@ def search_panel(
             round_backstop = True
             break
         ranked: dict[str, list] = {}
-        seen: set = set()
         drops: dict = {}
+        drop_items: list = []
         merges: list = []
         fit = complete(fit)
         # One matching pass supplies every drop/add code; merge requests share one round allowance.
@@ -922,10 +945,6 @@ def search_panel(
             reverse=reverse,
             census_sink=census_sink,
         ):
-            tagged_key = (kind, panel.tobytes(), frequency.tobytes())
-            if tagged_key in seen:
-                continue
-            seen.add(tagged_key)
             if kind == "merge":
                 # Screened below by its EM lower bound, not an exact forward.
                 ranked.setdefault(kind, [])
@@ -938,21 +957,37 @@ def search_panel(
             else:
                 added = next(row for row in panel if row.tobytes() not in current_rows)
                 code = regularizer(panel, frequency, screen.add(added)[1])
-            value = score(panel, frequency) + code
-            ranked.setdefault(kind, []).append((value, panel, frequency))
             if kind == "drop":
+                ranked.setdefault(kind, [])
                 drops[origin] = (panel, frequency)
+                drop_items.append((origin, panel, frequency, code))
+            else:
+                value = score(panel, frequency) + code
+                ranked.setdefault(kind, []).append((value, panel, frequency))
+        drop_scores: dict[int, float] = {}
         if merges:
             # Key merge bounds by (panel, frequencies) AND the canonical merge list so a 1-ULP
             # consensus flip between fresh and completed posteriors cannot reuse mismatched bounds.
             bounds_key = _merge_bounds_key(fit.panel, fit.frequencies, merges)
             bounds = memo.bounds.get(bounds_key)
             if bounds is None:
-                bounds, passes = merge_bounds(fit.panel, drops, merges, prepared, buffers)
+                bounds, passes = merge_bounds(fit.panel, drops, merges, prepared, buffers, drop_scores=drop_scores)
                 work["bound_passes"] += passes
                 memo.bounds[bounds_key] = bounds
             else:
                 memo.hits["bounds"] += 1
+        for origin, panel, frequency, code in drop_items:
+            memo_key = content_key(panel, frequency)
+            ll = memo.scores.get(memo_key)
+            if ll is not None:
+                memo.hits["scores"] += 1
+            elif origin in drop_scores:
+                ll = drop_scores[origin]
+                memo.scores[memo_key] = ll
+            else:
+                ll = score(panel, frequency)
+            ranked["drop"].append((ll + code, panel, frequency))
+        if merges:
             exact = double_removal_merges(fit.panel, merges, bounds, tolerance, ties, reverse=reverse)
             work["exact_merges"] += len(exact)
             if screen is not None:

@@ -35,8 +35,8 @@ Method: docs/methods/relatedness.md#rl21.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import math
+from dataclasses import dataclass, replace
 
 import numba
 import numpy as np
@@ -76,6 +76,15 @@ _GENOTYPE = np.asarray([c[1] for c in CONFIGURATIONS], dtype=np.int64)
 _GIVES_A = np.asarray([1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0])  # probability of transmitting an A homologue
 
 _TINY = 1e-300
+_EM_TILE = 128
+
+
+def _ro_array(array: np.ndarray, dtype=None) -> np.ndarray:
+    out = np.ascontiguousarray(array) if dtype is None else np.ascontiguousarray(array, dtype=dtype)
+    if out.flags.writeable:
+        out = out.view()
+        out.setflags(write=False)
+    return out
 
 
 @dataclass(frozen=True)
@@ -139,32 +148,124 @@ def state_laws(frequencies: np.ndarray) -> np.ndarray:
     return out
 
 
+@kernel(
+    overloads="f64[3]:ro, b[2]:ro, f64[2]:ro, f64[1]:ro, f64[1]:ro, f64[2]*3",
+    parallel=True, cache=True, nogil=True,
+)
+def _expectations_kernel(g, observed, z, a, b, mass, alt, ref):
+    """Single-pass tile-parallel E step with fixed tile boundaries (thread-count invariant, zero site temporaries)."""
+    N, M = g.shape[0], g.shape[1]
+    for n in range(N):
+        mass[n, 0] = 0.0
+        mass[n, 1] = 0.0
+        mass[n, 2] = 0.0
+    if N == 0 or M == 0:
+        for m in range(M):
+            alt[0, m] = 0.0
+            alt[1, m] = 0.0
+            ref[0, m] = 0.0
+            ref[1, m] = 0.0
+        return 0.0
+    n_tiles = (M + _EM_TILE - 1) // _EM_TILE
+    tile_ll = np.zeros(n_tiles, dtype=np.float64)
+    tile_mass = np.zeros((n_tiles, N, 3), dtype=np.float64)
+    for tile in numba.prange(n_tiles):
+        lo = tile * _EM_TILE
+        hi = lo + _EM_TILE
+        if hi > M:
+            hi = M
+        ll_acc = 0.0
+        for m in range(lo, hi):
+            am = a[m]
+            bm = b[m]
+            one_m_a = 1.0 - am
+            one_m_b = 1.0 - bm
+            f00 = one_m_a * one_m_a
+            f01 = am * one_m_a
+            f02 = am * am
+            f10 = one_m_a * one_m_b
+            f1a = am * one_m_b
+            f1b = one_m_a * bm
+            f12 = am * bm
+            f20 = one_m_b * one_m_b
+            f21 = bm * one_m_b
+            f22 = bm * bm
+            alt0 = 0.0
+            ref0 = 0.0
+            alt1 = 0.0
+            ref1 = 0.0
+            for n in range(N):
+                if not observed[n, m]:
+                    continue
+                g0 = g[n, m, 0]
+                g1 = g[n, m, 1]
+                g2 = g[n, m, 2]
+                j0_00 = f00 * g0
+                j0_10 = f01 * g1
+                j0_11 = f02 * g2
+                l0 = j0_00 + 2.0 * j0_10 + j0_11
+                q0 = z[n, 0] * l0
+                j1_00 = f10 * g0
+                j1_10 = f1a * g1
+                j1_01 = f1b * g1
+                j1_11 = f12 * g2
+                l1 = j1_00 + j1_10 + j1_01 + j1_11
+                q1 = z[n, 1] * l1
+                j2_00 = f20 * g0
+                j2_10 = f21 * g1
+                j2_11 = f22 * g2
+                l2 = j2_00 + 2.0 * j2_10 + j2_11
+                q2 = z[n, 2] * l2
+                tot = q0 + q1 + q2
+                if tot < _TINY:
+                    tot = _TINY
+                ll_acc += math.log(tot)
+                inv_tot = 1.0 / tot
+                r0 = q0 * inv_tot
+                r1 = q1 * inv_tot
+                r2 = q2 * inv_tot
+                tile_mass[tile, n, 0] += r0
+                tile_mass[tile, n, 1] += r1
+                tile_mass[tile, n, 2] += r2
+                d0 = (j0_10 + j0_11) / (l0 if l0 > _TINY else _TINY)
+                d1a = (j1_10 + j1_11) / (l1 if l1 > _TINY else _TINY)
+                d1b = (j1_01 + j1_11) / (l1 if l1 > _TINY else _TINY)
+                d2 = (j2_10 + j2_11) / (l2 if l2 > _TINY else _TINY)
+                alt0 += 2.0 * r0 * d0 + r1 * d1a
+                ref0 += 2.0 * r0 * (1.0 - d0) + r1 * (1.0 - d1a)
+                alt1 += 2.0 * r2 * d2 + r1 * d1b
+                ref1 += 2.0 * r2 * (1.0 - d2) + r1 * (1.0 - d1b)
+            alt[0, m] = alt0
+            alt[1, m] = alt1
+            ref[0, m] = ref0
+            ref[1, m] = ref1
+        tile_ll[tile] = ll_acc
+    loglik = 0.0
+    for tile in range(n_tiles):
+        loglik += tile_ll[tile]
+        for n in range(N):
+            mass[n, 0] += tile_mass[tile, n, 0]
+            mass[n, 1] += tile_mass[tile, n, 1]
+            mass[n, 2] += tile_mass[tile, n, 2]
+    return loglik
+
+
 def _expectations(g, weight, z, a, b):
     """One E step on scaled likelihoods g [N, S, 3] (unobserved cells 1, weight 0): (log likelihood of the observed
     cells, state responsibilities summed over sites [N, 3], expected ALT and REF copies attributed to each source
     [2, S] each)."""
-    alt = np.zeros((2, g.shape[1]))
-    ref = np.zeros((2, g.shape[1]))
-    mass = np.zeros_like(z)
-    total = np.zeros(g.shape[:2])
-    parts = []
-    for s, (f1, f2) in enumerate(((a, a), (a, b), (b, b))):
-        j00 = ((1 - f1) * (1 - f2))[None] * g[..., 0]
-        j10 = (f1 * (1 - f2))[None] * g[..., 1]
-        j01 = ((1 - f1) * f2)[None] * g[..., 1]
-        j11 = (f1 * f2)[None] * g[..., 2]
-        like = j00 + j10 + j01 + j11
-        joint = z[:, s, None] * like
-        total += joint
-        parts.append((joint, (j10 + j11) / np.maximum(like, _TINY), (j01 + j11) / np.maximum(like, _TINY)))
-    total = np.maximum(total, _TINY)
-    loglik = float(np.sum(weight * np.log(total)))
-    for s, (joint, h1, h2) in enumerate(parts):
-        r = weight * joint / total
-        mass[:, s] = r.sum(axis=1)
-        for source, dose in ((0 if s < 2 else 1, h1), (0 if s < 1 else 1, h2)):
-            alt[source] += (r * dose).sum(axis=0)
-            ref[source] += (r * (1 - dose)).sum(axis=0)
+    g_ro = _ro_array(g, np.float64)
+    obs_ro = _ro_array(np.asarray(weight) > 0.0, np.bool_)
+    z_ro = _ro_array(z, np.float64)
+    a_ro = _ro_array(a, np.float64)
+    b_ro = _ro_array(b, np.float64)
+    n_samples, n_sites = g_ro.shape[0], g_ro.shape[1]
+    mass = np.empty((n_samples, 3), dtype=np.float64)
+    alt = np.empty((2, n_sites), dtype=np.float64)
+    ref = np.empty((2, n_sites), dtype=np.float64)
+    n_tiles = max(1, (n_sites + _EM_TILE - 1) // _EM_TILE)
+    with bounded_team(n_tiles):
+        loglik = float(_expectations_kernel(g_ro, obs_ro, z_ro, a_ro, b_ro, mass, alt, ref))
     return loglik, mass, alt, ref
 
 
@@ -274,12 +375,11 @@ def _spectral_starts(g: np.ndarray, observed: np.ndarray, weight: np.ndarray, ca
     return inits, d
 
 
-def _fit(g, observed, *, starts, iterations, tolerance, seed, clip):
+def _fit(g, observed, *, starts, iterations, tolerance, clip):
     """(z [N, 3], frequencies [2, S], log likelihood, iterations, every start's log likelihood): the EM over the
     samples' state shares and the sites' source frequencies, best of ``starts`` deterministic spectral starts, each
-    until its log likelihood gains less than ``tolerance`` (relative) or for ``iterations``. ``seed`` is retained for
-    API compatibility; initialization is sample-order-, 0/1-swap-, and mirror-invariant."""
-    del seed
+    until its log likelihood gains less than ``tolerance`` (relative) or for ``iterations``. Initialization is
+    sample-order-, 0/1-swap-, and mirror-invariant (A10-S02: retired dead seed parameter)."""
     weight = observed.astype(np.float64)
     raw_calls = weight.sum(axis=1)
     calls = np.maximum(raw_calls, 1.0)
@@ -287,48 +387,191 @@ def _fit(g, observed, *, starts, iterations, tolerance, seed, clip):
     inits, d = _spectral_starts(g, observed, weight, calls, unobserved, starts)
     p_dose = 0.5 * d
     one_minus_p = 1.0 - p_dose
+    g_ro = _ro_array(g, np.float64)
+    obs_ro = _ro_array(observed, np.bool_)
+    mass_buf = np.empty((g_ro.shape[0], 3), dtype=np.float64)
+    alt_buf = np.empty((2, g_ro.shape[1]), dtype=np.float64)
+    ref_buf = np.empty((2, g_ro.shape[1]), dtype=np.float64)
+    n_tiles = max(1, (g_ro.shape[1] + _EM_TILE - 1) // _EM_TILE)
     best, logliks = None, []
-    for z_init in inits:
-        z = z_init.copy()
-        w_a = z[:, 0] + 0.5 * z[:, 1]
-        w_b = z[:, 2] + 0.5 * z[:, 1]
-        alt0 = np.stack(
-            ((weight * w_a[:, None] * p_dose).sum(axis=0), (weight * w_b[:, None] * p_dose).sum(axis=0)),
-            axis=0,
-        )
-        ref0 = np.stack(
-            ((weight * w_a[:, None] * one_minus_p).sum(axis=0), (weight * w_b[:, None] * one_minus_p).sum(axis=0)),
-            axis=0,
-        )
-        f = _frequencies(alt0, ref0, clip)
-        previous, used = -np.inf, 0
-        for used in range(1, int(iterations) + 1):
-            loglik, mass, alt, ref = _expectations(g, weight, z, f[0], f[1])
-            z = mass / calls[:, None]
-            if np.any(unobserved):
-                z[unobserved] = 1.0 / 3.0
-            f = _frequencies(alt, ref, clip)
-            if loglik - previous <= tolerance * abs(loglik):
-                break
-            previous = loglik
-        loglik = _expectations(g, weight, z, f[0], f[1])[0]
-        logliks.append(loglik)
-        if best is None or loglik > best[2] + 1e-12 * max(1.0, abs(best[2])):
-            best = (z, f, loglik, used)
+    with bounded_team(n_tiles):
+        for z_init in inits:
+            z = z_init.copy()
+            w_a = z[:, 0] + 0.5 * z[:, 1]
+            w_b = z[:, 2] + 0.5 * z[:, 1]
+            alt0 = np.stack(
+                ((weight * w_a[:, None] * p_dose).sum(axis=0), (weight * w_b[:, None] * p_dose).sum(axis=0)),
+                axis=0,
+            )
+            ref0 = np.stack(
+                ((weight * w_a[:, None] * one_minus_p).sum(axis=0), (weight * w_b[:, None] * one_minus_p).sum(axis=0)),
+                axis=0,
+            )
+            f = _frequencies(alt0, ref0, clip)
+            previous, used = -np.inf, 0
+            for step in range(1, int(iterations) + 1):
+                used = step
+                loglik = float(
+                    _expectations_kernel(
+                        g_ro, obs_ro, _ro_array(z, np.float64), _ro_array(f[0], np.float64),
+                        _ro_array(f[1], np.float64), mass_buf, alt_buf, ref_buf,
+                    )
+                )
+                z = mass_buf / calls[:, None]
+                if np.any(unobserved):
+                    z[unobserved] = 1.0 / 3.0
+                f = _frequencies(alt_buf, ref_buf, clip)
+                if loglik - previous <= tolerance * abs(loglik):
+                    break
+                previous = loglik
+            loglik = float(
+                _expectations_kernel(
+                    g_ro, obs_ro, _ro_array(z, np.float64), _ro_array(f[0], np.float64),
+                    _ro_array(f[1], np.float64), mass_buf, alt_buf, ref_buf,
+                )
+            )
+            logliks.append(loglik)
+            if best is None or loglik > best[2] + 1e-12 * max(1.0, abs(best[2])):
+                best = (z, f, loglik, used)
     return (*best, tuple(logliks))
 
 
-def _site_frequencies(g, observed, z, start, iterations, clip, chunk):
-    """float64 [2, M]: EM of every site's source frequencies at fixed sample shares z, from ``start`` [2, M]."""
-    out = np.empty_like(start)
-    for lo in range(0, g.shape[1], chunk):
-        gc = np.asarray(g[:, lo : lo + chunk], dtype=np.float64)
-        weight = np.asarray(observed[:, lo : lo + chunk], dtype=np.float64)
-        f = start[:, lo : lo + chunk].copy()
-        for _ in range(int(iterations)):
-            _, _, alt, ref = _expectations(gc, weight, z, f[0], f[1])
-            f = _frequencies(alt, ref, clip)
-        out[:, lo : lo + chunk] = f
+@kernel(
+    overloads="f32[3]:ro|f64[3]:ro, b[2]:ro, f64[2]:ro, f64[2]:ro, b, i64, f64, f64[2]",
+    parallel=True, cache=True, nogil=True,
+)
+def _site_frequencies_kernel(g, observed, z, start, use_dosage_init, iterations, clip, out):
+    """Site-parallel zero-temporary EM for source allele frequencies at fixed sample state shares ``z``."""
+    N, M = g.shape[0], g.shape[1]
+    hi_clip = 1.0 - clip
+    for m in numba.prange(M):
+        if use_dosage_init:
+            alt0 = 0.0
+            ref0 = 0.0
+            alt1 = 0.0
+            ref1 = 0.0
+            for n in range(N):
+                if not observed[n, m]:
+                    continue
+                g0 = float(g[n, m, 0])
+                g1 = float(g[n, m, 1])
+                g2 = float(g[n, m, 2])
+                gs = g0 + g1 + g2
+                if gs < _TINY:
+                    gs = _TINY
+                p_dose = (0.5 * g1 + g2) / gs
+                one_m_p = 1.0 - p_dose
+                wa = z[n, 0] + 0.5 * z[n, 1]
+                wb = z[n, 2] + 0.5 * z[n, 1]
+                alt0 += wa * p_dose
+                ref0 += wa * one_m_p
+                alt1 += wb * p_dose
+                ref1 += wb * one_m_p
+            m0 = alt0 + ref0
+            m1 = alt1 + ref1
+            mt = m0 + m1
+            pooled = (alt0 + alt1) / (mt if mt > _TINY else _TINY) if mt > 1e-9 else 0.5
+            a = alt0 / (m0 if m0 > _TINY else _TINY) if m0 > 1e-9 else pooled
+            b = alt1 / (m1 if m1 > _TINY else _TINY) if m1 > 1e-9 else pooled
+            if a < clip:
+                a = clip
+            elif a > hi_clip:
+                a = hi_clip
+            if b < clip:
+                b = clip
+            elif b > hi_clip:
+                b = hi_clip
+        else:
+            a = start[0, m]
+            b = start[1, m]
+        for _ in range(iterations):
+            one_m_a = 1.0 - a
+            one_m_b = 1.0 - b
+            f00 = one_m_a * one_m_a
+            f01 = a * one_m_a
+            f02 = a * a
+            f10 = one_m_a * one_m_b
+            f1a = a * one_m_b
+            f1b = one_m_a * b
+            f12 = a * b
+            f20 = one_m_b * one_m_b
+            f21 = b * one_m_b
+            f22 = b * b
+            alt0 = 0.0
+            ref0 = 0.0
+            alt1 = 0.0
+            ref1 = 0.0
+            for n in range(N):
+                if not observed[n, m]:
+                    continue
+                g0 = float(g[n, m, 0])
+                g1 = float(g[n, m, 1])
+                g2 = float(g[n, m, 2])
+                j0_00 = f00 * g0
+                j0_10 = f01 * g1
+                j0_11 = f02 * g2
+                l0 = j0_00 + 2.0 * j0_10 + j0_11
+                q0 = z[n, 0] * l0
+                j1_00 = f10 * g0
+                j1_10 = f1a * g1
+                j1_01 = f1b * g1
+                j1_11 = f12 * g2
+                l1 = j1_00 + j1_10 + j1_01 + j1_11
+                q1 = z[n, 1] * l1
+                j2_00 = f20 * g0
+                j2_10 = f21 * g1
+                j2_11 = f22 * g2
+                l2 = j2_00 + 2.0 * j2_10 + j2_11
+                q2 = z[n, 2] * l2
+                tot = q0 + q1 + q2
+                if tot < _TINY:
+                    tot = _TINY
+                inv_tot = 1.0 / tot
+                r0 = q0 * inv_tot
+                r1 = q1 * inv_tot
+                r2 = q2 * inv_tot
+                d0 = (j0_10 + j0_11) / (l0 if l0 > _TINY else _TINY)
+                d1a = (j1_10 + j1_11) / (l1 if l1 > _TINY else _TINY)
+                d1b = (j1_01 + j1_11) / (l1 if l1 > _TINY else _TINY)
+                d2 = (j2_10 + j2_11) / (l2 if l2 > _TINY else _TINY)
+                alt0 += 2.0 * r0 * d0 + r1 * d1a
+                ref0 += 2.0 * r0 * (1.0 - d0) + r1 * (1.0 - d1a)
+                alt1 += 2.0 * r2 * d2 + r1 * d1b
+                ref1 += 2.0 * r2 * (1.0 - d2) + r1 * (1.0 - d1b)
+            m0 = alt0 + ref0
+            m1 = alt1 + ref1
+            mt = m0 + m1
+            pooled = (alt0 + alt1) / (mt if mt > _TINY else _TINY) if mt > 1e-9 else 0.5
+            a = alt0 / (m0 if m0 > _TINY else _TINY) if m0 > 1e-9 else pooled
+            b = alt1 / (m1 if m1 > _TINY else _TINY) if m1 > 1e-9 else pooled
+            if a < clip:
+                a = clip
+            elif a > hi_clip:
+                a = hi_clip
+            if b < clip:
+                b = clip
+            elif b > hi_clip:
+                b = hi_clip
+        out[0, m] = a
+        out[1, m] = b
+
+
+def _site_frequencies(g, observed, z, start, iterations, clip, chunk=0):
+    """float64 [2, M]: EM of every site's source frequencies at fixed sample shares z, from ``start`` [2, M]
+    (or each site's own z-weighted expected ALT dosage when ``start`` is None)."""
+    del chunk
+    n_sites = g.shape[1]
+    out = np.empty((2, n_sites), dtype=np.float64)
+    if n_sites == 0:
+        return out
+    g_arr = np.asarray(g)
+    g_ro = _ro_array(g_arr, np.float32 if g_arr.dtype == np.float32 else np.float64)
+    obs_ro = _ro_array(observed, np.bool_)
+    z_ro = _ro_array(z, np.float64)
+    use_dosage_init = start is None
+    start_ro = _ro_array(np.empty((2, 0), dtype=np.float64) if use_dosage_init else start, np.float64)
+    with bounded_team(n_sites):
+        _site_frequencies_kernel(g_ro, obs_ro, z_ro, start_ro, use_dosage_init, int(iterations), float(clip), out)
     return out
 
 
@@ -343,18 +586,15 @@ def configuration_laws(frequencies: np.ndarray) -> np.ndarray:
     return out
 
 
-_f1 = numba.types.Array(numba.float64, 1, "C", readonly=False)
-_f2 = numba.types.Array(numba.float64, 2, "C", readonly=False)
-_f3 = numba.types.Array(numba.float64, 3, "C", readonly=False)
-
-
-@kernel(overloads=((_f3, _f2, _f1, numba.float64, _f3, _f3),), parallel=True, cache=True, nogil=True)
+@kernel(overloads="f64[3], f64[2], f64[1], f64, f64[3], f64[3]", parallel=True, cache=True, nogil=True)
 def local_states(emission, shares, coordinates, rate, others, smoothed):
     """Per sample n, the three-state ancestry chain along one contig: emission [N, M, 3] (each state's probability of
     the sample's reads at the site), start and redraw law shares[n], coordinates [M] in Morgans (stay with
     probability exp(-rate x distance), else redraw from the shares). others[n, i]: the state probabilities at site
     i given the sample's reads at every other site of the contig; smoothed[n, i]: given all of them."""
     N, M = emission.shape[0], emission.shape[1]
+    if M == 0:
+        return
     write_smoothed = smoothed.shape[0] == N and smoothed.shape[1] == M
     for n in numba.prange(N):
         z = shares[n]
@@ -415,11 +655,7 @@ def local_states(emission, shares, coordinates, rate, others, smoothed):
                     others[n, i, s] = others[n, i, s] / total if total > 0.0 else z[s]
 
 
-_i2 = numba.types.Array(numba.int64, 2, "C", readonly=False)
-_f4 = numba.types.Array(numba.float64, 4, "C", readonly=False)
-
-
-@kernel(overloads=((_f3, _f2, _f1, numba.float64, _i2, _f2),), parallel=True, cache=True, nogil=True)
+@kernel(overloads="f64[3], f64[2], f64[1], f64, i64[2], f64[2]", parallel=True, cache=True, nogil=True)
 def state_logliks(emission, shares, gaps, rate, ranges, out):
     """out[r, n] = the log-likelihood of sample n's reads over sites ranges[r] = [lo, hi) under its own ancestry
     chain (local_states' chain: start and redraw law shares[n]; gaps[i] the Morgans from site i - 1, infinite at a
@@ -447,7 +683,7 @@ def state_logliks(emission, shares, gaps, rate, ranges, out):
             out[r, n] = total
 
 
-@kernel(overloads=((_f3, _f1, _f1, numba.float64, _i2, _f4),), parallel=True, cache=True, nogil=True)
+@kernel(overloads="f64[3], f64[1], f64[1], f64, i64[2], f64[4]", parallel=True, cache=True, nogil=True)
 def transmission_logliks(emission, types, gaps, rate, ranges, out):
     """out[r, n, a, b] = the log-likelihood of sample n's reads over sites ranges[r] when it received one homologue
     from a parent whose transmitted homologues have share types[a] of source B and one from a parent of share
@@ -572,24 +808,31 @@ def _build_child_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarra
 
 
 _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V = _build_child_tables()
-_f2_ro = numba.types.Array(numba.float64, 2, "C", readonly=True)
-_f3_ro = numba.types.Array(numba.float64, 3, "C", readonly=True)
-_i1_ro = numba.types.Array(numba.int64, 1, "C", readonly=True)
+PACKED_PAIR_COUNT = len(_CHILD_U)
 
 
 @kernel(
-    overloads=((_f3_ro, _f3_ro, _f3_ro, _f2_ro, _i1_ro, _i1_ro, numba.float64, numba.float64, _f3),),
-    parallel=True,
-    cache=True,
-    nogil=True,
+    overloads="f64[3]:ro, f64[3]:ro, b[2]:ro, f64[3]:ro, f64[2]:ro, i64[1]:ro, i64[1]:ro, f64, f64, i64, b, f64[3]",
+    parallel=True, cache=True, nogil=True,
 )
-def _child_terms_kernel(g, states, coeff, err_flag, pair_u, pair_v, error, floor, out):
-    """Single-pass sample-parallel child_terms exploiting (hu, hv) symmetry with zero intermediate arrays."""
+def _child_terms_kernel(g, states, observed, coeff, err_flag, pair_u, pair_v, error, floor, col_offset, packed, out):
+    """Single-pass sample-parallel child_terms exploiting (hu, hv) symmetry with zero intermediate arrays.
+
+    Unobserved cells (``not observed[n, m]``) emit exact 0.0, matching 1-source ``family_terms`` neutrality.
+    When ``packed`` is True, writes the 55 upper-triangle (u <= v) entries to ``out[n, col_offset + m, idx]``;
+    otherwise writes the symmetric 100-entry (G x G) table.
+    """
     N, M = g.shape[0], g.shape[1]
     G = 10
     n_pairs = len(pair_u)
+    width = n_pairs if packed else G * G
     for n in numba.prange(N):
         for m in range(M):
+            dest = col_offset + m
+            if not observed[n, m]:
+                for k in range(width):
+                    out[n, dest, k] = 0.0
+                continue
             g0 = g[n, m, 0]
             g1 = g[n, m, 1]
             g2 = g[n, m, 2]
@@ -602,36 +845,47 @@ def _child_terms_kernel(g, states, coeff, err_flag, pair_u, pair_v, error, floor
                 t2 = coeff[idx, 2, 0] * g0 + coeff[idx, 2, 1] * g1 + coeff[idx, 2, 2] * g2 + err_flag[idx, 2] * error
                 term = s0 * t0 + s1 * t1 + s2 * t2
                 val = math.log(term if term > floor else floor)
-                u = pair_u[idx]
-                v = pair_v[idx]
-                out[n, m, G * u + v] = val
-                if u != v:
-                    out[n, m, G * v + u] = val
+                if packed:
+                    out[n, dest, idx] = val
+                else:
+                    u = pair_u[idx]
+                    v = pair_v[idx]
+                    out[n, dest, G * u + v] = val
+                    if u != v:
+                        out[n, dest, G * v + u] = val
 
 
-def _ro_f3(array: np.ndarray) -> np.ndarray:
-    out = np.ascontiguousarray(array, dtype=np.float64)
-    if out.flags.writeable:
-        out = out.view()
-        out.setflags(write=False)
-    return out
-
-
-def child_terms(g: np.ndarray, states: np.ndarray, error: float, floor: float) -> np.ndarray:
-    """float64 [N, M, G x G]: each sample's log term for every pair of parental configurations (h_u, h_v): the
-    probability of its reads (scaled likelihoods g [N, M, 3], unobserved cells 1) given the configurations and its
-    own local ancestry state, averaged over ``states`` [N, M, 3] (its state probabilities from its other sites).
-    An A/A child received an A homologue from each parent, a B/B child a B homologue from each, an A/B child an A
-    homologue from one and a B homologue from the other (both ways weighted by the parents' chances of giving
-    them); a state the configurations cannot produce contributes ``error``."""
+def child_terms(
+    g: np.ndarray,
+    states: np.ndarray,
+    error: float,
+    floor: float,
+    observed: np.ndarray | None = None,
+    *,
+    packed: bool = False,
+    out: np.ndarray | None = None,
+    col_offset: int = 0,
+) -> np.ndarray:
+    """float64 [N, M, G x G] (or [N, M, G(G+1)/2] when ``packed=True``): each sample's log term for every pair of
+    parental configurations (h_u, h_v): the probability of its reads (scaled likelihoods g [N, M, 3]) given the
+    configurations and its own local ancestry state, averaged over ``states`` [N, M, 3] (its state probabilities from
+    its other sites). Unobserved cells (``observed[n, m] == False``) emit exact 0.0 (neutral, matching 1-source
+    ``family_terms``); when ``observed`` is omitted every cell is treated as observed. An A/A child received an A
+    homologue from each parent, a B/B child a B homologue from each, an A/B child an A homologue from one and a B
+    homologue from the other (both ways weighted by the parents' chances of giving them); a state the configurations
+    cannot produce contributes ``error``."""
     G = len(CONFIGURATIONS)
-    g_ro = _ro_f3(g)
-    states_ro = _ro_f3(states)
-    out = np.empty(g_ro.shape[:2] + (G * G,), dtype=np.float64)
+    g_ro = _ro_array(g, np.float64)
+    states_ro = _ro_array(states, np.float64)
+    obs_ro = _ro_array(np.ones(g_ro.shape[:2], dtype=np.bool_) if observed is None else observed, np.bool_)
+    width = PACKED_PAIR_COUNT if packed else G * G
+    if out is None:
+        out = np.empty(g_ro.shape[:2] + (width,), dtype=np.float64)
     if g_ro.shape[0] and g_ro.shape[1]:
         with bounded_team(g_ro.shape[0]):
             _child_terms_kernel(
-                g_ro, states_ro, _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V, float(error), float(floor), out
+                g_ro, states_ro, obs_ro, _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V,
+                float(error), float(floor), int(col_offset), bool(packed), out,
             )
     return out
 
@@ -686,43 +940,72 @@ def fit_sources(terms, parameters: FamilyParameters) -> SourceModel:
     observed = np.concatenate(
         [np.asarray(t.observed[:, i], dtype=np.bool_) for t, i in zip(terms, picks, strict=True)], axis=1
     )
-    z, fitted, loglik, used, logliks = _fit(
+    z, _fitted, loglik, used, logliks = _fit(
         g, observed, starts=parameters.source_starts, iterations=parameters.source_iterations,
-        tolerance=parameters.source_tolerance, seed=parameters.source_seed, clip=clip,
+        tolerance=parameters.source_tolerance, clip=clip,
     )
     del g, observed
-    frequencies, offset = [], 0
-    for t, pick in zip(terms, picks, strict=True):
-        # every site starts from its symmetric nearest fit site (averaging on exact midpoint ties)
-        m = len(t.coordinates)
-        if len(pick):
-            idx = np.arange(m, dtype=np.int64)
-            right_pos = np.searchsorted(pick, idx, side="left")
-            left_idx = np.maximum(right_pos - 1, 0)
-            right_idx = np.minimum(right_pos, len(pick) - 1)
-            d_left = np.abs(idx - pick[left_idx])
-            d_right = np.abs(pick[right_idx] - idx)
-            f_left = fitted[:, offset + left_idx]
-            f_right = fitted[:, offset + right_idx]
-            start = np.ascontiguousarray(
-                np.where(
-                    (d_left < d_right)[None, :],
-                    f_left,
-                    np.where((d_right < d_left)[None, :], f_right, 0.5 * (f_left + f_right)),
-                )
-            )
-        else:
-            start = np.full((2, m), 0.5)
-        offset += len(pick)
-        frequencies.append(
-            _site_frequencies(
-                t.scaled, t.observed, z, start, parameters.source_site_iterations, clip, int(parameters.source_chunk)
-            )
+    # Initialize every site from its own z-weighted expected ALT dosage (per-site REF/ALT-swap and mirror invariant).
+    frequencies = [
+        _site_frequencies(
+            t.scaled, t.observed, z, None, parameters.source_site_iterations, clip, int(parameters.source_chunk)
         )
+        for t in terms
+    ]
     return SourceModel(
         shares, class_types(shares), tuple(frequencies), np.ascontiguousarray(z), float(loglik), logliks, int(used),
         int(sum(len(i) for i in picks)), read_depth(terms),
     )
+
+
+def apply_contig_into(
+    scaled: np.ndarray,
+    observed: np.ndarray,
+    coordinates: np.ndarray,
+    frequencies: np.ndarray,
+    sample_shares: np.ndarray,
+    mix: np.ndarray,
+    parameters: FamilyParameters,
+    *,
+    lo: int,
+    log_posterior: np.ndarray,
+    class_prior: np.ndarray,
+    ancestry_prior: np.ndarray,
+    ancestry_child: np.ndarray,
+    ancestry_posterior: np.ndarray,
+    ancestry_emission: np.ndarray,
+    packed: bool = True,
+) -> None:
+    """Compute one contig's two-source terms directly into preallocated combined slices ``[:, lo : lo + m]``."""
+    g = np.asarray(scaled, dtype=np.float64)
+    n, m = g.shape[:2]
+    if m == 0:
+        return
+    hi = lo + m
+    states = state_laws(frequencies)  # [3, M, 3]
+    emission = np.ascontiguousarray(np.einsum("nmg,smg->nms", g, states))
+    ancestry_emission[:, lo:hi] = emission
+    others = np.empty((n, m, 3), dtype=np.float64)
+    local_states(
+        emission, sample_shares, np.ascontiguousarray(coordinates, dtype=np.float64),
+        float(parameters.source_switch_rate), others, np.empty((0, 0, 3), dtype=np.float64),
+    )
+    configurations = configuration_laws(frequencies)  # [3, M, G]
+    joint = others[:, :, _STATE] * configurations[_STATE, :, np.arange(len(_STATE))].T[None] * g[:, :, _GENOTYPE]
+    joint /= np.maximum(joint.sum(axis=2, keepdims=True), _TINY)
+    genotype = np.zeros((n, m, 3), dtype=np.float64)
+    for h, value in enumerate(_GENOTYPE):
+        genotype[..., value] += joint[..., h]
+    log_posterior[:, lo:hi] = np.log(np.maximum(genotype, parameters.term_floor))
+    class_prior[:, lo:hi] = np.log(np.maximum(np.einsum("ks,smg->kmg", mix, states), parameters.term_floor))
+    ancestry_prior[:, lo:hi] = np.log(
+        np.maximum(np.einsum("ks,smg->kmg", mix, configurations), parameters.term_floor)
+    )
+    child_terms(
+        g, others, float(parameters.source_state_error), parameters.term_floor, observed=observed,
+        packed=packed, out=ancestry_child, col_offset=lo,
+    )
+    ancestry_posterior[:, lo:hi] = np.log(np.maximum(joint, parameters.term_floor))
 
 
 def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
@@ -733,6 +1016,7 @@ def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
     probability of the sample's reads), ``class_prior`` [K, M, 3] (log; each class's genotype law) and
     ``log_posterior`` [N, M, 3] rebuilt as the genotype marginal of the configuration posterior."""
     mix = class_shares(model.shares, model.classes)
+    sample_shares = np.ascontiguousarray(model.sample_shares, dtype=np.float64)
     out = []
     for t, f in zip(terms, model.frequencies, strict=True):
         g = np.asarray(t.scaled, dtype=np.float64)
@@ -750,7 +1034,7 @@ def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
         emission = np.ascontiguousarray(np.einsum("nmg,smg->nms", g, states))
         others = np.empty((n, m, 3), dtype=np.float64)
         local_states(
-            emission, np.ascontiguousarray(model.sample_shares), np.ascontiguousarray(t.coordinates, dtype=np.float64),
+            emission, sample_shares, np.ascontiguousarray(t.coordinates, dtype=np.float64),
             float(parameters.source_switch_rate), others, np.empty((0, 0, 3), dtype=np.float64),
         )
         configurations = configuration_laws(f)  # [3, M, G]
@@ -771,7 +1055,9 @@ def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
                     np.log(np.maximum(np.einsum("ks,smg->kmg", mix, configurations), parameters.term_floor))
                 ),
                 ancestry_child=np.ascontiguousarray(
-                    child_terms(g, others, float(parameters.source_state_error), parameters.term_floor)
+                    child_terms(
+                        g, others, float(parameters.source_state_error), parameters.term_floor, observed=t.observed
+                    )
                 ),
                 ancestry_posterior=np.ascontiguousarray(np.log(np.maximum(joint, parameters.term_floor))),
                 ancestry_emission=emission,
@@ -794,7 +1080,7 @@ def source_warnings(strong_fraction: float, depth: float, parameters: FamilyPara
             "sources for a one-population cohort splits sibships: use source_populations = 1 unless the cross is "
             "known to be between two diverged sources."
         )
-    if depth < parameters.source_validated_depth:
+    if not depth >= parameters.source_validated_depth:
         out.append(
             f"[input] source_populations = 2 at an estimated {depth:.1f} reads per family site and sample. The "
             f"setting is validated at about 5 reads; below {parameters.source_validated_depth:g} it is not shown "

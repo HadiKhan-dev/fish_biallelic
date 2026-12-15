@@ -106,7 +106,8 @@ def common_masks(
     """
     from .hierarchy.batches import informative_masks
 
-    if usable_masks is None:
+    default_usable = usable_masks is None
+    if default_usable:
         usable_masks, _ = common_site_masks(choices, prepared)
     shared = informative_masks(
         tuple(values[0] for values in choices),
@@ -119,21 +120,26 @@ def common_masks(
         coldspot_cap=coldspot_cap,
     )
     # Restriding the shared site set can expose a sample absent from an original
-    # proxy cohort. Preserve eligibility under every original alternative too.
-    flat = tuple(component for values in choices for component in values)
-    original = informative_masks(
-        flat,
-        prepared,
-        neutral,
-        max_sites,
-        genetic_map=genetic_map,
-        endpoint_anchors=endpoint_anchors,
-        coldspot_cap=coldspot_cap,
-    )
-    cursor = 0
-    for index, values in enumerate(choices):
-        shared[index] &= np.logical_and.reduce(original[cursor : cursor + len(values)])
-        cursor += len(values)
+    # proxy cohort. Preserve eligibility under every original alternative too,
+    # skipping single-alternative components whose default usable mask was already evaluated.
+    need_original = [
+        (index, values) for index, values in enumerate(choices) if len(values) > 1 or not default_usable
+    ]
+    if need_original:
+        flat = tuple(component for _, values in need_original for component in values)
+        original = informative_masks(
+            flat,
+            prepared,
+            neutral,
+            max_sites,
+            genetic_map=genetic_map,
+            endpoint_anchors=endpoint_anchors,
+            coldspot_cap=coldspot_cap,
+        )
+        cursor = 0
+        for index, values in need_original:
+            shared[index] &= np.logical_and.reduce(original[cursor : cursor + len(values)])
+            cursor += len(values)
     return shared
 
 
@@ -165,9 +171,11 @@ def terminal_winners(
             descending=True,
             reverse=reverse,
         )
-        members: np.ndarray | list[int] = classes.members(int(classes.classes[classes.winner]))
-        if float(classes.spans[int(classes.classes[classes.winner])]) > WIDE_CLASS_QUANTA * classes.quantum:
-            members = [classes.winner]
+        win_cls = int(classes.classes[classes.winner])
+        members: np.ndarray | list[int] = classes.members(win_cls)
+        if float(classes.spans[win_cls]) > WIDE_CLASS_QUANTA * classes.quantum:
+            top = max(values[int(index)] for index in members)
+            members = [int(index) for index in members if top - values[int(index)] <= classes.quantum]
         winners.extend(group[int(index)] for index in members)
     distinct: dict[tuple, Any] = {}
     for result in winners:

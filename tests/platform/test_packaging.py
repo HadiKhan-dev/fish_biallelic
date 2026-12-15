@@ -70,7 +70,8 @@ def test_runtime_imports_match_declared_dependencies():
     unused_declared = sorted(declared - imported - {"llvmlite"})
     assert not extra_imports, f"undeclared runtime imports: {extra_imports}"
     assert not unused_declared, f"declared dependencies never imported: {unused_declared}"
-    assert "hdbscan" in imported
+    # v4.45.0 retired hdbscan: discovery builds its MST in-package (science/discovery, Prim).
+    assert "hdbscan" not in imported
 
 
 def test_package_files_contain_no_site_specific_paths():

@@ -60,12 +60,10 @@ def storage_width(distinct, sites):
 
 
 def _keys(counts):
-    """One unsigned row; in-place conversion avoids signed/unsigned ufunc promotion."""
-    keys = np.empty(len(counts), np.uint64)
-    np.copyto(keys, counts[:, 0], casting="unsafe")
-    keys <<= np.uint64(32)
-    np.bitwise_or(keys, counts[:, 1], out=keys, casting="unsafe", dtype=np.uint64)
-    return keys
+    """One unsigned row; mask via uint32 so negative int32 values never sign-extend into upper bits."""
+    hi = counts[:, 0].astype(np.uint32).astype(np.uint64)
+    lo = counts[:, 1].astype(np.uint32).astype(np.uint64)
+    return (hi << np.uint64(32)) | lo
 
 
 def _sample_plan(counts, size):

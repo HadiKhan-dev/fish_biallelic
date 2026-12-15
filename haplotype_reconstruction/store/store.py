@@ -17,9 +17,9 @@ from dataclasses import dataclass
 
 from ..core.errors import InvariantError, SettingsError
 from . import codec
-from .container import CheckpointFile, CheckpointMismatch, RecordInfo
-from .namespace import NamespacedFile, StoreLocation
+from .container import CheckpointFile, CheckpointMismatch
 from .identity import jsonable
+from .namespace import NamespacedFile, StoreLocation
 from .releases import CHECKPOINT_LAYOUT, unsupported_release
 
 CONTIG_DIRECTORY = "contigs"
@@ -236,57 +236,10 @@ class CheckpointStore:
             raise OSError(f"checkpoint record {key!r} is missing for: " + ", ".join(missing))
 
 
-class RecordScope:
-    """The raw records under ``prefix`` of one container.
-
-    Cheap and picklable: pool workers record through pickled copies (each record is one append, safe across
-    processes). ``scoped`` narrows to ``<prefix>/<sub>``. Scientific products use
-    store.protocol publication and derivation identities instead of this raw prefix helper.
-    Records are written at ``clevel`` (FAST_CLEVEL by default: transient or superseded state) with
-    ``nthreads`` compression threads (the file's default when None).
-    """
-
-    def __init__(self, file: CheckpointFile, prefix: str, *, nthreads=None, clevel=codec.FAST_CLEVEL):
-        if not prefix or prefix.startswith("/") or prefix.endswith("/"):
-            raise ValueError(f"invalid record prefix: {prefix!r}")
-        self.file = file
-        self.prefix = prefix
-        self.nthreads = nthreads
-        self.clevel = clevel
-
-    def __repr__(self):
-        return f"RecordScope({self.file.label!r}, {self.prefix!r})"
-
-    def scoped(self, sub: str, *, nthreads=None) -> RecordScope:
-        """The records under ``<prefix>/<sub>``, within the same container."""
-        scope = copy.copy(self)
-        scope.prefix = self.key(sub)
-        if nthreads is not None:
-            scope.nthreads = nthreads
-        return scope
-
-    def key(self, name: str) -> str:
-        return f"{self.prefix}/{name}"
-
-    def has(self, name: str) -> bool:
-        return self.file.has(self.key(name))
-
-    def load(self, name: str):
-        """The record ``name``, or None when it is absent."""
-        key = self.key(name)
-        return self.file.get(key, nthreads=self.nthreads) if self.file.has(key) else None
-
-    def save(self, name: str, payload) -> RecordInfo:
-        return self.file.put(self.key(name), payload, nthreads=self.nthreads, clevel=self.clevel)
-
-    def keys(self, prefix: str = "") -> tuple[str, ...]:
-        """Names (relative to this scope) of the live records starting with ``prefix``."""
-        start = f"{self.prefix}/"
-        return tuple(key[len(start) :] for key in self.file.keys(start + prefix))
-
-
 class ReadOnlyCheckpointFile(CheckpointFile):
     """A run-container reader that refuses every normal append entry point."""
+
+    _group_commit_enabled: bool = False
 
     def _append_lock(self):
         raise InvariantError("scatter tasks cannot append run.ckpt")
@@ -294,6 +247,8 @@ class ReadOnlyCheckpointFile(CheckpointFile):
 
 class ReadOnlyNamespacedFile(NamespacedFile, ReadOnlyCheckpointFile):
     """A namespaced run-container reader that refuses every normal append entry point."""
+
+    _group_commit_enabled: bool = False
 
     def _append_lock(self):
         raise InvariantError("scatter tasks cannot append run.ckpt")
@@ -309,7 +264,6 @@ class ScatterView:
 
 __all__ = [
     "CheckpointStore",
-    "RecordScope",
     "ScatterView",
     "ReadOnlyCheckpointFile",
     "LAYOUT",

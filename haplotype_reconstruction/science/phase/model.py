@@ -45,6 +45,30 @@ import numpy as np
 from ...core.errors import InvariantError
 from ...core.numerics import ordered_sum
 from . import kernels
+from .parameters import IMPOSSIBLE_LOG_WEIGHT
+
+
+def pedigree_depths(par: np.ndarray) -> np.ndarray:
+    """int64[N]: topological generation depth per sample (0 for unlinked roots, 1 + max parent depth).
+
+    Raises ``InvariantError`` if the parent graph contains a directed cycle.
+    """
+    n_samples = len(par)
+    depth = np.zeros(n_samples, dtype=np.int64)
+    for _ in range(n_samples):
+        changed = False
+        for c in range(n_samples):
+            for k in range(2):
+                p = int(par[c, k])
+                if p >= 0 and depth[c] < depth[p] + 1:
+                    depth[c] = depth[p] + 1
+                    changed = True
+        if not changed:
+            break
+    else:
+        if n_samples:
+            raise InvariantError("phase pedigree depth did not converge: directed cycle")
+    return depth
 
 
 class LabelModel:
@@ -58,7 +82,8 @@ class LabelModel:
     """
 
     def __init__(self, E, par, reset, theta_m, alpha, beta, config, reverse=False, destination=None):
-        self.E = np.ascontiguousarray(E, dtype=np.float64)
+        raw_e = np.asarray(E)
+        self.E = np.ascontiguousarray(raw_e, dtype=np.float32 if raw_e.dtype == np.float32 else np.float64)
         self.N, self.S, _, self.B = self.E.shape
         S = self.S
         self.config = config
@@ -67,13 +92,24 @@ class LabelModel:
         reset = np.asarray(reset, dtype=np.float64)[:, None]
         # per edge and label: a track stays with 1 - reset (1 - pi_L), moves into L with reset pi_L
         self.lstay = np.ascontiguousarray(np.log1p(-reset * (1.0 - destination[None, :])))
-        self.lmove = np.ascontiguousarray(np.log(reset * destination[None, :]))
-        self.ldest = np.ascontiguousarray(np.log(destination))
+        move_prob = reset * destination[None, :]
+        lmove = np.full(move_prob.shape, IMPOSSIBLE_LOG_WEIGHT, dtype=np.float64)
+        np.log(move_prob, out=lmove, where=move_prob > 0.0)
+        self.lmove = np.ascontiguousarray(lmove)
+        ldest = np.full(destination.shape, IMPOSSIBLE_LOG_WEIGHT, dtype=np.float64)
+        np.log(destination, out=ldest, where=destination > 0.0)
+        self.ldest = np.ascontiguousarray(ldest)
         self.mstay = np.log1p(-theta_m)
         self.mmove = np.log(theta_m)
         self.ain = np.log(alpha)
         self.astay = np.log1p(-alpha)
-        self.bout = np.log(beta)
+        beta_arr = np.asarray(beta, dtype=np.float64)
+        bout = np.full(beta_arr.shape, IMPOSSIBLE_LOG_WEIGHT, dtype=np.float64)
+        np.log(beta_arr, out=bout, where=beta_arr > 0.0)
+        self.bout = np.ascontiguousarray(bout, dtype=np.float64)
+        bstay = np.full(beta_arr.shape, IMPOSSIBLE_LOG_WEIGHT, dtype=np.float64)
+        np.log1p(-beta_arr, out=bstay, where=beta_arr < 1.0)
+        self.bstay = np.ascontiguousarray(bstay, dtype=np.float64)
         # initial not-a-copy mass of a linked homologue: the stationary share lambda / (lambda + mu) of the
         # entry/exit process (odds lambda / mu = rate x length), the law every edge transition keeps (inputs.edge_rates)
         occupancy = config.failure_rate * config.failure_length
@@ -87,20 +123,7 @@ class LabelModel:
                 if self.par[c, k] >= 0:
                     children[self.par[c, k]].append(2 * c + k)
         self.child_tracks = [np.asarray(sorted(t), dtype=np.int64) for t in children]
-        depth = np.zeros(N, dtype=np.int64)
-        for _ in range(N):
-            changed = False
-            for c in range(N):
-                for k in range(2):
-                    p = self.par[c, k]
-                    if p >= 0 and depth[c] < depth[p] + 1:
-                        depth[c] = depth[p] + 1
-                        changed = True
-            if not changed:
-                break
-        else:
-            if N:
-                raise InvariantError("phase pedigree depth did not converge: directed cycle")
+        depth = pedigree_depths(self.par)
         # pedigree order: ancestors first; within a depth by sample index (an arbitrary convention: reversed under
         # explicit convention reversal)
         self.reverse = bool(reverse)
@@ -204,6 +227,7 @@ class LabelModel:
             self.init_copy,
             self.init_bottom,
             self.ldest,
+            self.bstay,
         )
 
     def _terms(self, X, V, rows):
@@ -223,6 +247,7 @@ class LabelModel:
             self.init_copy,
             self.init_bottom,
             self.ldest,
+            self.bstay,
         )
 
     def _gain(self, rows, X0, V0):
@@ -294,6 +319,7 @@ class LabelModel:
             cur[1],
             self.config.tie_quantum,
             self.reverse,
+            self.bstay,
         )
 
     def apply(self, n, path0, path1, gpath, kinds):
@@ -374,8 +400,6 @@ class LabelModel:
         ``max_sweeps`` sweeps have run (every applied block raised the objective, so the state is still valid). A
         block is applied when its local gain (_gain over n and its descendants) exceeds the gain quantum; J itself is
         evaluated once per sweep, for ``history``."""
-        quantum = self.config.gain_quantum
-        accept = lambda change: change > quantum  # noqa: E731
         J = self.objective()
         self.history.append(float(J))
         concurrent = self.map_work is not None
@@ -383,21 +407,13 @@ class LabelModel:
             self._sweep_waves = self._waves(self.order)
         for sweep_index in range(self.config.max_sweeps):
             accepted = 0
-            for members in self._sweep_waves if concurrent else ():
-                accepted += sum(self._concurrent(self._sweep_block, members))
-            for n in () if concurrent else self.order:
-                n = int(n)
-                rows = self.affected[n]
-                X0, V0 = self.X[rows], self.V[rows]
-                kinds = self.kinds(n)
-                path0, path1, gpath, _ = self.block(n, kinds)
-                self.apply(n, path0, path1, gpath, kinds)
-                gain, changed = self._gain(rows, X0, V0)
-                taken = accept(gain)
-                if taken:
-                    accepted += 1
-                else:
-                    self._restore(rows, X0, V0, changed)
+            if concurrent:
+                for members in self._sweep_waves:
+                    accepted += sum(self._concurrent(self._sweep_block, members))
+            else:
+                for n in self.order:
+                    if self._sweep_block(int(n)):
+                        accepted += 1
             J = self.objective()
             self.history.append(float(J))
             if accepted == 0:
@@ -520,4 +536,10 @@ class LabelModel:
 
 
 
-__all__ = ["LabelModel"]
+    @property
+    def theta_m(self) -> np.ndarray:
+        """Per-edge meiosis switch probabilities recovered from ``mmove = log(theta_m)`` (FP10 junctions)."""
+        return np.exp(self.mmove)
+
+
+__all__ = ["LabelModel", "pedigree_depths"]

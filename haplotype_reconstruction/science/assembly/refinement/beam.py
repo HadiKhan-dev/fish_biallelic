@@ -23,10 +23,10 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from numba import prange, types
+from numba import prange
 from numba.typed import List
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, sigs
 
 from ...shared.alleles import complement_calls
 from .. import orders as tie_rules
@@ -69,10 +69,10 @@ def compose_bin_resets(flags, hazards):
 
 @kernel(overloads=overloads_for(__name__, "rank_table"), cache=True, parallel=True, nogil=True)
 def rank_table(emissions, bin_offsets, max_pairs):
-    """(S, bins, 3 + max_pairs) surrogate table: column 0 the informative-bin flag, columns 3 + pair
+    """(S, bins, 1 + max_pairs) surrogate table: column 0 the informative-bin flag, columns 1 + pair
     the binned pair emissions (component_workspace.binned_emissions laid out per bin)."""
     samples = emissions[0].shape[0]
-    out = np.zeros((samples, bin_offsets[-1], 3 + max_pairs))
+    out = np.zeros((samples, bin_offsets[-1], 1 + max_pairs))
     for s in prange(samples):
         for b in range(len(emissions)):
             e = emissions[b]
@@ -81,10 +81,90 @@ def rank_table(emissions, bin_offsets, max_pairs):
                 informative = False
                 for z in range(e.shape[1]):
                     v = e[s, z, t]
-                    out[s, j, 3 + z] = v
+                    out[s, j, 1 + z] = v
                     if v != 0.0:
                         informative = True
                 out[s, j, 0] = 1.0 if informative else 0.0
+    return out
+
+
+@kernel(overloads=overloads_for(__name__, "rank_table_ragged"), cache=True, parallel=True, nogil=True)
+def rank_table_ragged(emissions, bin_offsets, col_offsets):
+    """Compact ragged surrogate table ``flat[S, sum_j (1 + pairs_j)]`` plus ``informative[S, bins]``.
+
+    Eliminates both the 2 unused columns and up to 13x rectangular padding across mixed-R blocks (A18-10).
+    """
+    samples = emissions[0].shape[0]
+    total_bins = bin_offsets[-1]
+    flat = np.zeros((samples, col_offsets[-1]), np.float64)
+    inf = np.zeros((samples, total_bins), np.bool_)
+    for s in prange(samples):
+        for b in range(len(emissions)):
+            e = emissions[b]
+            for t in range(e.shape[2]):
+                j = bin_offsets[b] + t
+                base = col_offsets[j]
+                informative = False
+                for z in range(e.shape[1]):
+                    v = e[s, z, t]
+                    flat[s, base + 1 + z] = v
+                    if v != 0.0:
+                        informative = True
+                flat[s, base] = 1.0 if informative else 0.0
+                inf[s, j] = informative
+    return flat, inf
+
+
+@kernel(overloads=overloads_for(__name__, "potts_bin_messages_ragged"), cache=True, parallel=True, nogil=True)
+def potts_bin_messages_ragged(haps, flat_logs, col_offsets, offsets, rho):
+    """Normalised Potts flank messages directly over compact ragged bin emissions (zero 3D padding)."""
+    first, second = unordered_pairs(len(haps))
+    qn = len(first)
+    blocks = len(offsets) - 1
+    n = flat_logs.shape[0]
+    f = np.zeros((blocks + 1, n, qn))
+    g = np.zeros_like(f)
+    for s in prange(n):
+        row = np.zeros(qn)
+        for b in range(blocks):
+            for j in range(offsets[b], offsets[b + 1]):
+                base = col_offsets[j]
+                if flat_logs[s, base] == 0.0:
+                    continue
+                floor = row_max(row) - bin_cost(rho, s, j, qn)
+                for q in range(qn):
+                    row[q] = max(row[q], floor) + flat_logs[s, base + 1 + pair(haps[first[q], j], haps[second[q], j])]
+            row -= row_max(row)
+            f[b + 1, s] = row
+        row = np.zeros(qn)
+        for b in range(blocks - 1, -1, -1):
+            for j in range(offsets[b + 1] - 1, offsets[b] - 1, -1):
+                base = col_offsets[j]
+                if flat_logs[s, base] == 0.0:
+                    continue
+                for q in range(qn):
+                    row[q] += flat_logs[s, base + 1 + pair(haps[first[q], j], haps[second[q], j])]
+                floor = row_max(row) - bin_cost(rho, s, j, qn)
+                for q in range(qn):
+                    row[q] = max(row[q], floor)
+            row -= row_max(row)
+            g[b, s] = row
+    return f, g
+
+
+@kernel(overloads=overloads_for(__name__, "_slice_unit_logs_ragged"), cache=True, nogil=True)
+def _slice_unit_logs_ragged(flat_logs, col_offsets, lo, hi, unit_max_pairs):
+    """Materialise one active unit's compact (S, hi - lo, 1 + unit_max_pairs) table from ragged storage."""
+    n = flat_logs.shape[0]
+    width = hi - lo
+    out = np.zeros((n, width, 1 + unit_max_pairs), np.float64)
+    for s in range(n):
+        for t in range(width):
+            j = lo + t
+            base = col_offsets[j]
+            ncols = col_offsets[j + 1] - base
+            for k in range(ncols):
+                out[s, t, k] = flat_logs[s, base + k]
     return out
 
 
@@ -106,7 +186,7 @@ def potts_bin_messages(haps, logs, offsets, rho):
                     continue
                 floor = row_max(row) - bin_cost(rho, s, j, qn)
                 for q in range(qn):
-                    row[q] = max(row[q], floor) + logs[s, j, 3 + pair(haps[first[q], j], haps[second[q], j])]
+                    row[q] = max(row[q], floor) + logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
             row -= row_max(row)
             f[b + 1, s] = row
         row = np.zeros(qn)
@@ -115,7 +195,7 @@ def potts_bin_messages(haps, logs, offsets, rho):
                 if logs[s, j, 0] == 0.0:
                     continue
                 for q in range(qn):
-                    row[q] += logs[s, j, 3 + pair(haps[first[q], j], haps[second[q], j])]
+                    row[q] += logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
                 floor = row_max(row) - bin_cost(rho, s, j, qn)
                 for q in range(qn):
                     row[q] = max(row[q], floor)
@@ -124,16 +204,8 @@ def potts_bin_messages(haps, logs, offsets, rho):
     return f, g
 
 
-_I16_3 = types.Array(types.int16, 3, "C", readonly=False)
-_I64_1 = types.Array(types.int64, 1, "C", readonly=False)
-_I64_2 = types.Array(types.int64, 2, "C", readonly=False)
-_F64_2 = types.Array(types.float64, 2, "C", readonly=False)
-_F64_3 = types.Array(types.float64, 3, "C", readonly=False)
-_LST_F64_2 = types.ListType(_F64_2)
-_LST_F64_3 = types.ListType(_F64_3)
-_LST_I64_2 = types.ListType(_I64_2)
-_BEAM_TABLE = types.Tuple((_F64_3, _F64_3, _I16_3, _I16_3, _F64_3, _F64_3))
-_LST_BEAM_TABLE = types.ListType(_BEAM_TABLE)
+_F64_3 = sigs("f64[3]")[0][0]
+_BEAM_TABLE = sigs("(f64[3]*2, i16[3]*2, f64[3]*2)")[0][0]
 
 
 @kernel(overloads=(), inline="always", cache=True, nogil=True)
@@ -190,7 +262,7 @@ def _fill_unit_prefix_seg(logs, cols, first, second, bg, prefix, seg):
             if logs[s, j, 0] != 0.0:
                 for zi in range(nb):
                     state = bg[zi]
-                    e = logs[s, j, 3 + pair(cols[first[state], j], cols[second[state], j])]
+                    e = logs[s, j, 1 + pair(cols[first[state], j], cols[second[state], j])]
                     prefix[s, j + 1, zi] = prefix[s, j, zi] + e
             else:
                 for zi in range(nb):
@@ -205,11 +277,7 @@ def _fill_unit_prefix_seg(logs, cols, first, second, bg, prefix, seg):
                 seg[s, t, j] = best
 
 
-@kernel(
-    overloads=((_F64_3, _I64_2, _I64_1, _I64_1),),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="f64[3], i64[2], i64[1], i64[1]", cache=True, nogil=True)
 def _beam_state_tables(logs, cols, first, second):
     """Focal-independent unit tables shared across all focals of a window:
     all_prefix[s, j, z] = sum_{m < j} e_m(z) and per-(s, t, j) top-state segment maxima
@@ -226,7 +294,7 @@ def _beam_state_tables(logs, cols, first, second):
         for j in range(b):
             if logs[s, j, 0] != 0.0:
                 for z in range(q):
-                    e = logs[s, j, 3 + pair(cols[first[z], j], cols[second[z], j])]
+                    e = logs[s, j, 1 + pair(cols[first[z], j], cols[second[z], j])]
                     all_prefix[s, j + 1, z] = all_prefix[s, j, z] + e
             else:
                 for z in range(q):
@@ -296,7 +364,7 @@ def _extend_inplace(buf, logs, rho, states, cols, candidate, first, second, foca
                 v = buf[s, z]
                 if floor > v:
                     v = floor
-                buf[s, z] = v + logs[s, j, 3 + pair(ra, rb)]
+                buf[s, z] = v + logs[s, j, 1 + pair(ra, rb)]
 
 
 @kernel(overloads=(), inline="always", cache=True, nogil=True)
@@ -321,7 +389,7 @@ def _extend_normalize_into(src, dst, logs, rho, states, cols, candidate, first, 
                 v = dst[s, z]
                 if floor > v:
                     v = floor
-                dst[s, z] = v + logs[s, j, 3 + pair(ra, rb)]
+                dst[s, z] = v + logs[s, j, 1 + pair(ra, rb)]
         top = row_max(dst[s])
         for z in range(q):
             dst[s, z] -= top
@@ -330,26 +398,8 @@ def _extend_normalize_into(src, dst, logs, rho, states, cols, candidate, first, 
 
 
 @kernel(
-    overloads=(
-        (
-            _F64_3,
-            _F64_2,
-            types.int64,
-            _I64_2,
-            _I64_2,
-            types.int64,
-            _I64_1,
-            _I64_1,
-            _I64_1,
-            _F64_3,
-            _F64_3,
-            _F64_2,
-            _F64_2,
-            _F64_2,
-        ),
-    ),
-    cache=True,
-    nogil=True,
+    overloads="f64[3], f64[2], i64, i64[2], i64[2], i64, i64[1]*3, f64[3], f64[3], f64[2]*3",
+    cache=True, nogil=True,
 )
 def _box_unit_core(
     logs,
@@ -430,7 +480,7 @@ def _box_unit_core(
                 for zi in range(k):
                     other = active_other[zi]
                     rb = cr if other == focal else cols[other, j]
-                    v = vals[zi] + logs[s, j, 3 + pair(cr, rb)]
+                    v = vals[zi] + logs[s, j, 1 + pair(cr, rb)]
                     vals[zi] = v
                     if v > top:
                         top = v
@@ -468,28 +518,8 @@ def _box_unit_core(
 
 
 @kernel(
-    overloads=(
-        (
-            _F64_3,
-            types.int64,
-            _F64_3,
-            _F64_2,
-            types.int64,
-            _I64_2,
-            _I64_2,
-            types.int64,
-            _I64_1,
-            _I64_1,
-            _I64_1,
-            _F64_3,
-            _F64_3,
-            _F64_2,
-            _F64_2,
-            _F64_2,
-        ),
-    ),
-    cache=True,
-    nogil=True,
+    overloads="f64[3], i64, f64[3], f64[2], i64, i64[2], i64[2], i64, i64[1]*3, f64[3], f64[3], f64[2]*3",
+    cache=True, nogil=True,
 )
 def _rank_children_core(
     messages,
@@ -583,7 +613,7 @@ def _rank_children_core(
                             v = focalvals[zi]
                             if fl > v:
                                 v = fl
-                            focalvals[zi] = v + logs[s, j, 3 + pair(cr, rb)]
+                            focalvals[zi] = v + logs[s, j, 1 + pair(cr, rb)]
                     else:
                         floors[j] = -np.inf
                     bgmax = bgbase[j]
@@ -736,36 +766,11 @@ def dominates(loser, loser_total, winner, winner_total, tolerance):
 
 @kernel(
     overloads=(
-        (
-            _LST_F64_3,
-            _LST_F64_2,
-            types.int64,
-            _LST_I64_2,
-            _LST_I64_2,
-            _I64_1,
-            _I64_1,
-            types.int64,
-            _I64_2,
-            _F64_3,
-            _F64_3,
-            types.int64,
-            types.int64,
-            types.int64,
-            _I64_2,
-            types.float64,
-            types.float64,
-            _I64_1,
-            _I64_1,
-            _I64_1,
-            _LST_F64_3,
-            _LST_F64_3,
-            _LST_F64_2,
-            _LST_BEAM_TABLE,
-            _F64_3,
-        ),
+        "list(f64[3]), list(f64[2]), i64, list(i64[2]), list(i64[2]), i64[1], i64[1], i64, i64[2], f64[2], f64[3], "
+        "i64*3, i64[2], f64, f64, i64[1]*3, list(f64[3]), list(f64[3]), list(f64[2]), "
+        "list((f64[3], f64[3], i16[3], i16[3], f64[3], f64[3])), f64[3]"
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _beam_forward_loop(
     logs,
@@ -777,7 +782,7 @@ def _beam_forward_loop(
     second,
     focal,
     groups,
-    fwd,
+    start_msg,
     upper,
     a,
     c,
@@ -795,7 +800,7 @@ def _beam_forward_loop(
     seg_buf,
 ):
     """Allocation-minimized forward beam sweep reusing preallocated scratch and ping-pong buffers."""
-    n, q = fwd.shape[1:]
+    n, q = start_msg.shape
     w = c - a
     use_shared = len(shared_tables) > 0
     cap = width if width > 1 else 1
@@ -815,7 +820,6 @@ def _beam_forward_loop(
     selected = np.empty(cap, np.int64)
 
     # Normalise start message directly into messages[0] (zero extra copy).
-    start_msg = fwd[groups[a, 0]]
     initial = 0.0
     for s in range(n):
         top = row_max(start_msg[s])
@@ -1001,6 +1005,34 @@ def _beam_forward_loop(
     return chosen, best - incumbent, counts, cert
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _zero_inactive_flanks(logs, a, c, start_in, end_in):
+    """Return (start_msg, end_msg) with samples lacking informative bins in [a, c) zeroed out.
+
+    Guarantees exact invariance of beam bounds, box-skip tolerances, and certificates to arbitrary
+    flanks of samples with zero evidence in [a, c) (matching PolishStores.beam_problem's active key).
+    """
+    n, q = start_in.shape
+    start_out = start_in.copy()
+    end_out = end_in.copy()
+    for s in range(n):
+        has = False
+        for u in range(a, c):
+            lu = logs[u]
+            bu = lu.shape[1]
+            for j in range(bu):
+                if lu[s, j, 0] != 0.0:
+                    has = True
+                    break
+            if has:
+                break
+        if not has:
+            for z in range(q):
+                start_out[s, z] = 0.0
+                end_out[s, z] = 0.0
+    return start_out, end_out
+
+
 @kernel(overloads=overloads_for(__name__, "beam_template"), cache=True, nogil=True)
 def beam_template(
     logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum
@@ -1019,8 +1051,9 @@ def beam_template(
         prefixes.append(np.empty((n, b_u + 1, nb)))
         segs.append(np.full((n, b_u, b_u), -np.inf))
         endsegs.append(np.empty((n, b_u)))
+    start_msg, end_msg = _zero_inactive_flanks(logs, a, c, fwd[groups[a, 0]], bwd[groups[c - 1, 1]])
     upper = np.empty((w + 1, n, q))
-    upper[w] = bwd[groups[c - 1, 1]]
+    upper[w] = end_msg
     for u in range(c - 1, a - 1, -1):
         _fill_unit_prefix_seg(logs[u], cols[u], first, second, bg, prefixes[u - a], segs[u - a])
         _box_unit_core(
@@ -1039,7 +1072,7 @@ def beam_template(
             upper[u - a],
             endsegs[u - a],
         )
-    base = fwd[groups[a, 0]].copy()
+    base = start_msg.copy()
     for u in range(a, c):
         _extend_inplace(base, logs[u], costs[u], states, cols[u], candidates[u][current[u, focal]], first, second, focal)
     incumbent = 0.0
@@ -1050,9 +1083,8 @@ def beam_template(
     # so the beam is skipped by the box certificate. The margin covers the bound's
     # different summation order.
     bound = 0.0
-    start = fwd[groups[a, 0]]
     for s in range(n):
-        bound += _sum_max_row(start[s], upper[0, s])
+        bound += _sum_max_row(start_msg[s], upper[0, s])
     if not bound > incumbent + quantum - PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent)):
         return (
             np.full(w, -1, np.int64),
@@ -1072,7 +1104,7 @@ def beam_template(
         second,
         focal,
         groups,
-        fwd,
+        start_msg,
         upper,
         a,
         c,
@@ -1093,28 +1125,10 @@ def beam_template(
 
 @kernel(
     overloads=(
-        (
-            _LST_F64_3,
-            _LST_F64_2,
-            types.int64,
-            _LST_I64_2,
-            _LST_I64_2,
-            _I64_1,
-            _I64_1,
-            types.int64,
-            _I64_2,
-            _F64_3,
-            _F64_3,
-            types.int64,
-            types.int64,
-            types.int64,
-            _I64_2,
-            types.float64,
-            _LST_BEAM_TABLE,
-        ),
+        "list(f64[3]), list(f64[2]), i64, list(i64[2]), list(i64[2]), i64[1], i64[1], i64, i64[2], f64[3], f64[3], "
+        "i64*3, i64[2], f64, list((f64[3], f64[3], i16[3], i16[3], f64[3], f64[3]))"
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _beam_template_shared(
     logs,
@@ -1147,8 +1161,9 @@ def _beam_template_shared(
             max_b = b_u
         endsegs.append(np.empty((n, b_u)))
     seg_buf = np.full((n, max_b, max_b), -np.inf)
+    start_msg, end_msg = _zero_inactive_flanks(logs, a, c, fwd[groups[a, 0]], bwd[groups[c - 1, 1]])
     upper = np.empty((w + 1, n, q))
-    upper[w] = bwd[groups[c - 1, 1]]
+    upper[w] = end_msg
     for u in range(c - 1, a - 1, -1):
         all_prefix, seg_best, seg_bx, seg_by, seg_mx, seg_my = shared_tables[u - a]
         _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_buf)
@@ -1168,16 +1183,15 @@ def _beam_template_shared(
             upper[u - a],
             endsegs[u - a],
         )
-    base = fwd[groups[a, 0]].copy()
+    base = start_msg.copy()
     for u in range(a, c):
         _extend_inplace(base, logs[u], costs[u], states, cols[u], candidates[u][current[u, focal]], first, second, focal)
     incumbent = 0.0
     for s in range(n):
         incumbent += _sum_max_row(base[s], upper[w, s])
     bound = 0.0
-    start = fwd[groups[a, 0]]
     for s in range(n):
-        bound += _sum_max_row(start[s], upper[0, s])
+        bound += _sum_max_row(start_msg[s], upper[0, s])
     if not bound > incumbent + quantum - PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent)):
         return (
             np.full(w, -1, np.int64),
@@ -1197,7 +1211,7 @@ def _beam_template_shared(
         second,
         focal,
         groups,
-        fwd,
+        start_msg,
         upper,
         a,
         c,
@@ -1235,14 +1249,27 @@ class WindowBeam:
         emissions = workspace.emissions
         self.bin_counts = np.asarray([e.shape[2] for e in emissions], np.int64)
         self.bin_offsets = np.r_[0, np.cumsum(self.bin_counts)].astype(np.int64)
-        max_pairs = max(e.shape[1] for e in emissions)
-        self.logs = rank_table(List(emissions), self.bin_offsets, max_pairs)
+        pair_counts = [int(e.shape[1]) for e in emissions]
+        self._max_pairs = max(pair_counts)
+        self._min_pairs = min(pair_counts)
+        self.n_samples = int(emissions[0].shape[0])
+        self._bin_pair_counts = np.repeat(np.asarray(pair_counts, np.int64), self.bin_counts)
+        self._dense_logs_lazy = None
+        if self._min_pairs == self._max_pairs:
+            self._dense_logs = rank_table(List(emissions), self.bin_offsets, self._max_pairs)
+            self._flat_logs = None
+            self._col_offsets = None
+            self.informative = np.ascontiguousarray(self._dense_logs[:, :, 0] != 0.0)
+        else:
+            self._dense_logs = None
+            self._col_offsets = np.r_[0, np.cumsum(1 + self._bin_pair_counts)].astype(np.int64)
+            self._flat_logs, self.informative = rank_table_ragged(List(emissions), self.bin_offsets, self._col_offsets)
         centers = np.asarray(workspace.bin_centers_morgans, np.float64)
         hazards = np.zeros(len(centers), np.float64)
         if len(centers) > 1:
             floor_hazard = -math.log1p(-float(probability_floor))
             hazards[1:] = np.maximum(float(reset_rate) * np.maximum(np.diff(centers), 0.0), floor_hazard)
-        self.rho = compose_bin_resets(np.ascontiguousarray(self.logs[:, :, 0] != 0.0), hazards)
+        self.rho = compose_bin_resets(self.informative, hazards)
         self.coarse = (
             None
             if context is None
@@ -1257,9 +1284,24 @@ class WindowBeam:
             self.blocks, None if self.coarse is None else self.coarse[0], windows=self.windows
         )
 
+    @property
+    def logs(self):
+        """3D (S, total_bins, 1 + max_pairs) view: zero-copy when uniform-R, lazily materialised on demand if mixed-R."""
+        if self._dense_logs is not None:
+            return self._dense_logs
+        if self._dense_logs_lazy is None:
+            self._dense_logs_lazy = rank_table(List(self.ws.emissions), self.bin_offsets, self._max_pairs)
+        return self._dense_logs_lazy
+
+    @property
+    def _logs_nbytes(self) -> int:
+        if self._dense_logs is not None:
+            return int(self._dense_logs.nbytes)
+        return int(self._flat_logs.nbytes + self._col_offsets.nbytes + self.informative.nbytes)
+
     def nbytes(self):
         keys = sum(len(key) for block in self.leaf_content_keys for key in block)
-        return int(self.logs.nbytes + self.rho.nbytes + keys)
+        return int(self._logs_nbytes + self.rho.nbytes + keys)
 
     def scratch_bytes(self, founders, threads=1, templates=None, width=None):
         n = self.ws.samples
@@ -1275,7 +1317,7 @@ class WindowBeam:
         return int(
             max(1, threads) * (8 * n * q * (6 * width + 12 + b) + 8 * n * b * b)
             + 16 * (self.blocks + 1) * n * q
-            + 2 * (self.logs.nbytes + self.rho.nbytes)
+            + 2 * (self._logs_nbytes + self.rho.nbytes)
             + 16 * founders * int(self.bin_offsets[-1])
         )
 
@@ -1291,10 +1333,21 @@ class WindowBeam:
                 paths.append(np.asarray(sorted(unique), np.int64))
         return groups, paths
 
-    def generate(self, X, budget, convention=None, focals=None, templates=None, width=None, stores=None):
+    def potts_messages(self, X, budget):
+        """Compute Potts bin-level forward/backward messages once for panel X."""
+        X = np.ascontiguousarray(X, np.int64)
+        haps = np.ascontiguousarray(np.repeat(X, self.bin_counts, axis=1), np.int64)
+        threads = max(1, int(budget.threads()))
+        with budget.scope(threads):
+            if self._dense_logs is not None:
+                return potts_bin_messages(haps, self._dense_logs, self.bin_offsets, self.rho)
+            return potts_bin_messages_ragged(haps, self._flat_logs, self._col_offsets, self.bin_offsets, self.rho)
+
+    def generate(self, X, budget, convention=None, focals=None, templates=None, width=None, stores=None, *, potts=None):
         """Proposals [(kind, first block, end block, founder, rows)] for panel X and statistics. templates:
         [(kind, first unit, end unit)] to solve instead of the component's (the polish's long windows).
-        stores: this polish search's last beam problems, restored in current focal order."""
+        stores: this polish search's last beam problems, restored in current focal order.
+        potts: optional precomputed (ff, gg) from potts_messages(X, budget) for reuse across escapes."""
         templates = self.templates if templates is None else templates
         width = BEAM_WIDTH if width is None else int(width)
         X = np.ascontiguousarray(X, np.int64)
@@ -1330,310 +1383,303 @@ class WindowBeam:
         quantum = float(tie_rules.quantum("refine_F", 0.0))
         haps = np.ascontiguousarray(np.repeat(X, self.bin_counts, axis=1), np.int64)
         threads = max(1, int(budget.threads()))
-        with budget.reserve(
-            self.scratch_bytes(len(X), threads, templates, width), label="founder_refinement window beam"
-        ):
+        if potts is not None:
+            ff, gg = potts
+        else:
             with budget.scope(threads):
-                ff, gg = potts_bin_messages(haps, self.logs, self.bin_offsets, self.rho)
-                per = len(focals)
-                # Polish requests every focal. Other callers' restricted banks
-                # remain fresh; no partial result can populate a complete slot.
-                retained = stores is not None and np.array_equal(focals, np.arange(len(X)))
-                # Shared zero-byte C-contiguous dummy arrays keep inactive unit slots
-                # type- and index-identical inside the Numba typed Lists without slicing.
-                empty_logs = np.empty((0, 0, self.logs.shape[2]), np.float64)
-                empty_cc = np.empty((0, 0), np.float64)
-                empty_cols = np.empty((0, 0), np.int64)
-                empty_choices = np.empty((0, 0), np.int64)
-
-                for kind in ("fine", "coarse"):
-                    if kind == "coarse" and self.coarse is None:
-                        continue
-                    kind_templates = [(a, c) for label, a, c in templates if label == kind]
-                    if not kind_templates:
-                        continue
-                    groups = [(b, b + 1) for b in range(self.blocks)] if kind == "fine" else self.coarse[0]
-                    tasks = np.asarray(
-                        [(a, c, int(f)) for a, c in kind_templates for f in focals], np.int64
+                if self._dense_logs is not None:
+                    ff, gg = potts_bin_messages(haps, self._dense_logs, self.bin_offsets, self.rho)
+                else:
+                    ff, gg = potts_bin_messages_ragged(
+                        haps, self._flat_logs, self._col_offsets, self.bin_offsets, self.rho
                     )
-                    results = [None] * len(tasks)
-                    problems = []
-                    if retained:
-                        for j, (a, c) in enumerate(kind_templates):
-                            A, C = groups[a][0], groups[c - 1][1]
-                            key, frame, position = stores.beam_problem(
-                                kind, a, c, width, reverse, X[:, A:C], ff[A], gg[C]
-                            )
-                            slot = kind, int(a), int(c)
-                            found = stores.lookup(stores.beam, slot, key)
-                            problems.append((slot, key, frame))
-                            if found is not None:
-                                results[j * per : (j + 1) * per] = [found[position[f]] for f in focals]
-                    todo = [t for t in range(len(tasks)) if results[t] is None]
+        per = len(focals)
+        # Polish requests every focal. Other callers' restricted banks
+        # remain fresh; no partial result can populate a complete slot.
+        retained = stores is not None and np.array_equal(focals, np.arange(len(X)))
+        # Shared zero-byte C-contiguous dummy arrays keep inactive unit slots
+        # type- and index-identical inside the Numba typed Lists without slicing.
+        empty_logs = np.empty((0, 0, 1), np.float64)
+        empty_cc = np.empty((0, 0), np.float64)
+        empty_cols = np.empty((0, 0), np.int64)
+        empty_choices = np.empty((0, 0), np.int64)
 
-                    # Lazy per-unit alphabet construction (prepared-row content orders each
-                    # unit's alphabet; unknown aliases are row-specific): only build units
-                    # needed by uncached todo tasks or by winning offers decoded below.
-                    alphabets_cache: dict[int, np.ndarray] = {}
+        for kind in ("fine", "coarse"):
+            if kind == "coarse" and self.coarse is None:
+                continue
+            kind_templates = [(a, c) for label, a, c in templates if label == kind]
+            if not kind_templates:
+                continue
+            groups = [(b, b + 1) for b in range(self.blocks)] if kind == "fine" else self.coarse[0]
+            tasks = np.asarray(
+                [(a, c, int(f)) for a, c in kind_templates for f in focals], np.int64
+            )
+            results = [None] * len(tasks)
+            problems = []
+            if retained:
+                for j, (a, c) in enumerate(kind_templates):
+                    A, C = groups[a][0], groups[c - 1][1]
+                    key, frame, position = stores.beam_problem(
+                        kind, a, c, width, reverse, X[:, A:C], ff[A], gg[C]
+                    )
+                    slot = kind, int(a), int(c), int(width)
+                    found = stores.lookup(stores.beam, slot, key)
+                    problems.append((slot, key, frame))
+                    if found is not None:
+                        results[j * per : (j + 1) * per] = [found[position[f]] for f in focals]
+            todo = [t for t in range(len(tasks)) if results[t] is None]
 
-                    def get_alphabet(
-                        u: int,
-                        _kind: str = kind,
-                        _groups: list[tuple[int, int]] = groups,
-                        _cache: dict[int, np.ndarray] = alphabets_cache,
-                    ) -> np.ndarray:
-                        arr = _cache.get(u)
-                        if arr is not None:
-                            return arr
-                        a, c = _groups[u]
-                        if _kind == "fine":
-                            p = np.arange(self.ws.panels[a].rows, dtype=np.int64)[:, None]
-                        else:
-                            context = self.coarse[1]
-                            unique = {tuple(map(int, row)) for row in (*X[:, a:c], *context[u])}
-                            p = np.asarray(sorted(unique), np.int64)
-                        order_u = sorted(
-                            range(len(p)),
-                            key=lambda r: (
-                                tuple(self.leaf_content_keys[b][p[r, b - a]] for b in range(a, c)),
-                                tuple(p[r]),
-                            ),
-                            reverse=reverse,
+            # Lazy per-unit alphabet construction (prepared-row content orders each
+            # unit's alphabet; unknown aliases are row-specific): only build units
+            # needed by uncached todo tasks or by winning offers decoded below.
+            alphabets_cache: dict[int, np.ndarray] = {}
+
+            def get_alphabet(
+                u: int,
+                _kind: str = kind,
+                _groups: list[tuple[int, int]] = groups,
+                _cache: dict[int, np.ndarray] = alphabets_cache,
+            ) -> np.ndarray:
+                arr = _cache.get(u)
+                if arr is not None:
+                    return arr
+                a, c = _groups[u]
+                if _kind == "fine":
+                    p = np.arange(self.ws.panels[a].rows, dtype=np.int64)[:, None]
+                else:
+                    context = self.coarse[1]
+                    unique = {tuple(map(int, row)) for row in (*X[:, a:c], *context[u])}
+                    p = np.asarray(sorted(unique), np.int64)
+                order_u = sorted(
+                    range(len(p)),
+                    key=lambda r: (
+                        tuple(self.leaf_content_keys[b][p[r, b - a]] for b in range(a, c)),
+                        tuple(p[r]),
+                    ),
+                    reverse=reverse,
+                )
+                arr = p[order_u]
+                _cache[u] = arr
+                return arr
+
+            if todo:
+                # Only units touched by at least one uncached todo task are sliced.
+                active_u = np.zeros(len(groups), dtype=np.bool_)
+                for t in todo:
+                    a, c, _ = tasks[t]
+                    active_u[a:c] = True
+                cur = np.zeros((len(groups), len(X)), np.int64)
+                logs = List()
+                cc = List()
+                cols = List()
+                choices = List()
+                unit_cost = np.zeros(len(groups), np.int64)
+                for u, (a, c) in enumerate(groups):
+                    if not active_u[u]:
+                        logs.append(empty_logs)
+                        cc.append(empty_cc)
+                        cols.append(empty_cols)
+                        choices.append(empty_choices)
+                        continue
+                    p = get_alphabet(u)
+                    for f in range(len(X)):
+                        cur[u, f] = next(r for r, path in enumerate(p) if np.array_equal(path, X[f, a:c]))
+                    lo, hi = int(self.bin_offsets[a]), int(self.bin_offsets[c])
+                    if self._dense_logs is not None:
+                        logs.append(np.ascontiguousarray(self._dense_logs[:, lo:hi]))
+                    else:
+                        unit_max_pairs = int(self._bin_pair_counts[lo:hi].max()) if hi > lo else 0
+                        logs.append(
+                            _slice_unit_logs_ragged(self._flat_logs, self._col_offsets, lo, hi, unit_max_pairs)
                         )
-                        arr = p[order_u]
-                        _cache[u] = arr
-                        return arr
+                    cc.append(np.ascontiguousarray(self.rho[:, lo:hi]))
+                    cols.append(np.ascontiguousarray(haps[:, lo:hi]))
+                    choices.append(
+                        np.ascontiguousarray(
+                            np.concatenate(
+                                [
+                                    np.repeat(p[:, b - a : b - a + 1], self.bin_counts[b], axis=1)
+                                    for b in range(a, c)
+                                ],
+                                axis=1,
+                            ),
+                            np.int64,
+                        )
+                    )
+                    unit_cost[u] = len(p) * int(hi - lo)
+                groups_arr = np.asarray(groups, np.int64)
+                # Group uncached tasks by window template (a, c) so focal-independent unit
+                # state tables are built once per unique active unit (even across overlapping
+                # templates, in memory-bounded waves) when sharing beats per-focal tables.
+                unit_work = np.r_[0, np.cumsum(unit_cost)]
+                nb = states - len(X)
+                by_template: dict[tuple[int, int], list[int]] = {}
+                for t in todo:
+                    key_t = (int(tasks[t, 0]), int(tasks[t, 1]))
+                    by_template.setdefault(key_t, []).append(t)
+                shared_templates = []
+                direct_tasks = []
+                for (a_t, c_t), ts in by_template.items():
+                    if len(ts) * (nb - 1) > 3 * states:
+                        shared_templates.append((a_t, c_t, ts))
+                    else:
+                        direct_tasks.extend(ts)
 
-                    if todo:
-                        # The alphabet and unit preparation below is serial Python: one thread (the rest
-                        # returned to peers); the beam re-claims up to its reserved scratch team before its
-                        # kernel. Only units touched by at least one uncached todo task are sliced.
-                        active_u = np.zeros(len(groups), dtype=np.bool_)
-                        for t in todo:
-                            a, c, _ = tasks[t]
-                            active_u[a:c] = True
-                        cur = np.zeros((len(groups), len(X)), np.int64)
-                        logs = List()
-                        cc = List()
-                        cols = List()
-                        choices = List()
-                        unit_cost = np.zeros(len(groups), np.int64)
-                        for u, (a, c) in enumerate(groups):
-                            if not active_u[u]:
-                                logs.append(empty_logs)
-                                cc.append(empty_cc)
-                                cols.append(empty_cols)
-                                choices.append(empty_choices)
-                                continue
-                            p = get_alphabet(u)
-                            for f in range(len(X)):
-                                cur[u, f] = next(r for r, path in enumerate(p) if np.array_equal(path, X[f, a:c]))
-                            lo, hi = self.bin_offsets[a], self.bin_offsets[c]
-                            logs.append(np.ascontiguousarray(self.logs[:, lo:hi]))
-                            cc.append(np.ascontiguousarray(self.rho[:, lo:hi]))
-                            cols.append(np.ascontiguousarray(haps[:, lo:hi]))
-                            choices.append(
-                                np.ascontiguousarray(
-                                    np.concatenate(
-                                        [
-                                            np.repeat(p[:, b - a : b - a + 1], self.bin_counts[b], axis=1)
-                                            for b in range(a, c)
-                                        ],
-                                        axis=1,
-                                    ),
-                                    np.int64,
-                                )
+                if direct_tasks:
+                    direct_order = sorted(
+                        direct_tasks,
+                        key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
+                    )
+
+                    def solve_direct(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                        tasks, logs, cc, cols, choices, groups, current = problem
+                        a, c, f = tasks[t]
+                        return beam_template(
+                            logs,
+                            cc,
+                            states,
+                            cols,
+                            choices,
+                            first,
+                            second,
+                            f,
+                            groups,
+                            ff,
+                            gg,
+                            a,
+                            c,
+                            width,
+                            current,
+                            quantum,
+                        )
+
+                    for t, result in zip(direct_order, budget.map(solve_direct, direct_order), strict=True):
+                        results[t] = result
+                    del solve_direct
+
+                if shared_templates:
+                    # Build _beam_state_tables ONCE per unique active shared unit in <= 128 MiB waves,
+                    # avoiding 2x-4x redundant builds across overlapping windows (e.g. long_repair).
+                    shared_templates.sort(key=lambda item: (item[0], item[1]))
+                    n_samples = self.n_samples
+                    table_budget = 128 << 20
+                    wave_templates: list[list[tuple[int, int, list[int]]]] = []
+                    cur_wave: list[tuple[int, int, list[int]]] = []
+                    cur_units: set[int] = set()
+                    cur_bytes = 0
+                    for item in shared_templates:
+                        a_t, c_t, _ = item
+                        add_bytes = 0
+                        for u in range(a_t, c_t):
+                            if u not in cur_units:
+                                bu = int(logs[u].shape[1])
+                                add_bytes += 8 * n_samples * ((bu + 1) * states + 5 * bu * bu)
+                        if cur_wave and cur_bytes + add_bytes > table_budget:
+                            wave_templates.append(cur_wave)
+                            cur_wave = []
+                            cur_units = set()
+                            cur_bytes = 0
+                            add_bytes = sum(
+                                8 * n_samples * ((int(logs[u].shape[1]) + 1) * states + 5 * int(logs[u].shape[1]) ** 2)
+                                for u in range(a_t, c_t)
                             )
-                            unit_cost[u] = len(p) * int(hi - lo)
-                        groups_arr = np.asarray(groups, np.int64)
-                        # Group uncached tasks by window template (a, c) so focal-independent unit
-                        # state tables are built once per window instead of 2*K times when sharing
-                        # is strictly cheaper than per-focal tables (F * (nb - 1) > 3 * states).
-                        unit_work = np.r_[0, np.cumsum(unit_cost)]
-                        nb = states - len(X)
-                        by_template: dict[tuple[int, int], list[int]] = {}
-                        for t in todo:
-                            key_t = (int(tasks[t, 0]), int(tasks[t, 1]))
-                            by_template.setdefault(key_t, []).append(t)
-                        shared_templates = []
-                        direct_tasks = []
-                        for (a_t, c_t), ts in by_template.items():
-                            if len(ts) * (nb - 1) > 3 * states:
-                                shared_templates.append((a_t, c_t, ts))
-                            else:
-                                direct_tasks.extend(ts)
+                        cur_wave.append(item)
+                        cur_units.update(range(a_t, c_t))
+                        cur_bytes += add_bytes
+                    if cur_wave:
+                        wave_templates.append(cur_wave)
 
-                        if direct_tasks:
-                            direct_order = sorted(
-                                direct_tasks,
-                                key=lambda t: (-int(unit_work[tasks[t, 1]] - unit_work[tasks[t, 0]]), t),
+                    def build_unit_table(u, _logs=logs, _cols=cols):
+                        return _beam_state_tables(_logs[u], _cols[u], first, second)
+
+                    def solve_shared(item, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
+                        tasks, logs, cc, cols, choices, groups, current = problem
+                        t, st_list = item
+                        a, c, f = tasks[t]
+                        return _beam_template_shared(
+                            logs,
+                            cc,
+                            states,
+                            cols,
+                            choices,
+                            first,
+                            second,
+                            f,
+                            groups,
+                            ff,
+                            gg,
+                            a,
+                            c,
+                            width,
+                            current,
+                            quantum,
+                            st_list,
+                        )
+
+                    for wave in wave_templates:
+                        wave_units = sorted({u for a_t, c_t, _ in wave for u in range(a_t, c_t)})
+                        unit_tables_map = dict(
+                            zip(wave_units, budget.map(build_unit_table, wave_units), strict=True)
+                        )
+                        shared_work_items = []
+                        for a_t, c_t, ts in wave:
+                            st_list = List.empty_list(_BEAM_TABLE)
+                            for u in range(a_t, c_t):
+                                st_list.append(unit_tables_map[u])
+                            for t in ts:
+                                shared_work_items.append((t, st_list))
+                        shared_work_items.sort(
+                            key=lambda pair_t: (
+                                -int(unit_work[tasks[pair_t[0], 1]] - unit_work[tasks[pair_t[0], 0]]),
+                                pair_t[0],
                             )
+                        )
+                        for (t, _), result in zip(
+                            shared_work_items, budget.map(solve_shared, shared_work_items), strict=True
+                        ):
+                            results[t] = result
+                        del shared_work_items, unit_tables_map
+                    del build_unit_table, solve_shared
+                if retained:
+                    for j in sorted({t // per for t in todo}):
+                        slot, key, frame = problems[j]
+                        block = results[j * per : (j + 1) * per]
+                        stores.put(stores.beam, slot, key, [block[f] for f in frame])
+                del logs, cc, cols, choices
 
-                            def solve_direct(t, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
-                                tasks, logs, cc, cols, choices, groups, current = problem
-                                a, c, f = tasks[t]
-                                return beam_template(
-                                    logs,
-                                    cc,
-                                    states,
-                                    cols,
-                                    choices,
-                                    first,
-                                    second,
-                                    f,
-                                    groups,
-                                    ff,
-                                    gg,
-                                    a,
-                                    c,
-                                    width,
-                                    current,
-                                    quantum,
-                                )
-
-                            for t, result in zip(direct_order, budget.map(solve_direct, direct_order), strict=True):
-                                results[t] = result
-                            del solve_direct
-
-                        if shared_templates:
-                            shared_templates.sort(
-                                key=lambda item: (-int(unit_work[item[1]] - unit_work[item[0]]), item[0], item[1])
-                            )
-                            if len(shared_templates) >= threads or threads == 1:
-                                def solve_window(item, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
-                                    tasks, logs, cc, cols, choices, groups, current = problem
-                                    a, c, ts = item
-                                    st_list = List.empty_list(_BEAM_TABLE)
-                                    for u in range(a, c):
-                                        st_list.append(_beam_state_tables(logs[u], cols[u], first, second))
-                                    out_block = []
-                                    for t in ts:
-                                        f = int(tasks[t, 2])
-                                        out_block.append(
-                                            (
-                                                t,
-                                                _beam_template_shared(
-                                                    logs,
-                                                    cc,
-                                                    states,
-                                                    cols,
-                                                    choices,
-                                                    first,
-                                                    second,
-                                                    f,
-                                                    groups,
-                                                    ff,
-                                                    gg,
-                                                    a,
-                                                    c,
-                                                    width,
-                                                    current,
-                                                    quantum,
-                                                    st_list,
-                                                ),
-                                            )
-                                        )
-                                    return out_block
-
-                                for block in budget.map(solve_window, shared_templates):
-                                    for t, result in block:
-                                        results[t] = result
-                                del solve_window
-                            else:
-                                active_shared_u = sorted({u for a, c, _ in shared_templates for u in range(a, c)})
-
-                                def build_unit_table(u, _logs=logs, _cols=cols):
-                                    return _beam_state_tables(_logs[u], _cols[u], first, second)
-
-                                unit_tables_map = dict(
-                                    zip(active_shared_u, budget.map(build_unit_table, active_shared_u), strict=True)
-                                )
-                                del build_unit_table
-                                shared_lists = {}
-                                shared_work_items = []
-                                for a, c, ts in shared_templates:
-                                    st_list = List.empty_list(_BEAM_TABLE)
-                                    for u in range(a, c):
-                                        st_list.append(unit_tables_map[u])
-                                    shared_lists[(a, c)] = st_list
-                                    for t in ts:
-                                        shared_work_items.append((t, st_list))
-                                shared_work_items.sort(
-                                    key=lambda pair_t: (
-                                        -int(unit_work[tasks[pair_t[0], 1]] - unit_work[tasks[pair_t[0], 0]]),
-                                        pair_t[0],
-                                    )
-                                )
-
-                                def solve_shared(item, problem=(tasks, logs, cc, cols, choices, groups_arr, cur)):
-                                    tasks, logs, cc, cols, choices, groups, current = problem
-                                    t, st_list = item
-                                    a, c, f = tasks[t]
-                                    return _beam_template_shared(
-                                        logs,
-                                        cc,
-                                        states,
-                                        cols,
-                                        choices,
-                                        first,
-                                        second,
-                                        f,
-                                        groups,
-                                        ff,
-                                        gg,
-                                        a,
-                                        c,
-                                        width,
-                                        current,
-                                        quantum,
-                                        st_list,
-                                    )
-
-                                for (t, _), result in zip(
-                                    shared_work_items, budget.map(solve_shared, shared_work_items), strict=True
-                                ):
-                                    results[t] = result
-                                del solve_shared, shared_work_items, shared_lists, unit_tables_map
-                        if retained:
-                            for j in sorted({t // per for t in todo}):
-                                slot, key, frame = problems[j]
-                                block = results[j * per : (j + 1) * per]
-                                stores.put(stores.beam, slot, key, [block[f] for f in frame])
-                        del logs, cc, cols, choices
-
-                    paths = [result[0] for result in results]
-                    values = np.asarray([result[1] for result in results])
-                    counts = np.asarray([result[2] for result in results])
-                    cert = np.asarray([result[3] for result in results])
-                    del results
-                    stats["max_frontier"] = max(stats["max_frontier"], int(counts[:, 0].max(initial=0)))
-                    stats["children"] += int(counts[:, 1].sum())
-                    stats["beam_cut"] += int(counts[:, 2].sum())
-                    stats["beam_tie_cut"] += int(counts[:, 3].sum())
-                    stats["dominated"] += int(counts[:, 4].sum())
-                    stats["beam_binding"] += int(np.count_nonzero(counts[:, 2]))
-                    stats["box_max_gap"] = max(stats["box_max_gap"], float(cert[:, 2].max(initial=0.0)))
-                    for t, (i, j, f) in enumerate(tasks):
-                        a, c = groups[i][0], groups[j - 1][1]
-                        stats["certified"] += int(cert[t, 2] <= quantum)
-                        path = paths[t][: j - i]
-                        if np.any(path < 0):
-                            continue
-                        # Offer only a surrogate improvement above the offer quantum.
-                        if not values[t] > quantum:
-                            continue
-                        rows = np.concatenate([get_alphabet(u)[path[u - i]] for u in range(i, j)])
-                        if np.array_equal(rows, X[f, a:c]):
-                            continue
-                        key = kind, a, c, int(f), tuple(map(int, rows))
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        proposals.append((kind, a, c, int(f), rows))
-                    stats["windows"] += len(tasks)
-                    stats["dp"] += len(todo)
-                    stats["templates_solved"] += len(todo) // max(1, per)
-                    stats["templates_reused"] += (len(tasks) - len(todo)) // max(1, per)
+            paths = [result[0] for result in results]
+            values = np.asarray([result[1] for result in results])
+            counts = np.asarray([result[2] for result in results])
+            cert = np.asarray([result[3] for result in results])
+            del results
+            stats["max_frontier"] = max(stats["max_frontier"], int(counts[:, 0].max(initial=0)))
+            stats["children"] += int(counts[:, 1].sum())
+            stats["beam_cut"] += int(counts[:, 2].sum())
+            stats["beam_tie_cut"] += int(counts[:, 3].sum())
+            stats["dominated"] += int(counts[:, 4].sum())
+            stats["beam_binding"] += int(np.count_nonzero(counts[:, 2]))
+            stats["box_max_gap"] = max(stats["box_max_gap"], float(cert[:, 2].max(initial=0.0)))
+            for t, (i, j, f) in enumerate(tasks):
+                a, c = groups[i][0], groups[j - 1][1]
+                stats["certified"] += int(cert[t, 2] <= quantum)
+                path = paths[t][: j - i]
+                if np.any(path < 0):
+                    continue
+                # Offer only a surrogate improvement above the offer quantum.
+                if not values[t] > quantum:
+                    continue
+                rows = np.concatenate([get_alphabet(u)[path[u - i]] for u in range(i, j)])
+                if np.array_equal(rows, X[f, a:c]):
+                    continue
+                key = kind, a, c, int(f), tuple(map(int, rows))
+                if key in seen:
+                    continue
+                seen.add(key)
+                proposals.append((kind, a, c, int(f), rows))
+            stats["windows"] += len(tasks)
+            stats["dp"] += len(todo)
+            stats["templates_solved"] += len(todo) // max(1, per)
+            stats["templates_reused"] += (len(tasks) - len(todo)) // max(1, per)
         stats.update(changed=len(proposals))
         return proposals, stats
 

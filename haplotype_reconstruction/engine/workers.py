@@ -125,6 +125,21 @@ class _FilePin:
         os.close(self.fd)
 
 
+def _plain_dtype(dtype: np.dtype) -> bool:
+    """Whether ``dtype.str``, which a SharedArrayRef carries, names ``dtype`` exactly (no objects, fields, subarrays or
+    metadata)."""
+    if dtype.hasobject or dtype.fields is not None or dtype.subdtype is not None or dtype.metadata is not None:
+        return False
+    return np.dtype(dtype.str) == dtype
+
+
+def _require_plain_dtype(dtype: np.dtype, *, context: str = "shared memory") -> None:
+    if dtype.hasobject:
+        raise TypeError(f"object arrays cannot be transported by {context}")
+    if not _plain_dtype(dtype):
+        raise TypeError(f"structured or non-plain dtype {dtype!r} cannot be transported by {context}")
+
+
 def _read_only_mapping(array: np.ndarray) -> bool:
     """Cheap candidate check; actual mapping permissions are checked before reuse."""
     if not array.nbytes or not _plain_dtype(array.dtype):
@@ -139,7 +154,40 @@ def _read_only_mapping(array: np.ndarray) -> bool:
     return isinstance(item, mmap.mmap)
 
 
-def _mapped_source(array: np.ndarray) -> tuple[int, int, int, str] | None:
+def _parse_proc_maps() -> list[tuple[int, int, str, int, int, int, str]] | None:
+    """Parse /proc/self/maps once into (first, last, permissions, offset, device, inode, path) tuples."""
+    try:
+        lines = Path("/proc/self/maps").read_text().splitlines()
+    except OSError:
+        return None
+    entries: list[tuple[int, int, str, int, int, int, str]] = []
+    for line in lines:
+        parts = line.split(None, 5)
+        if len(parts) != 6:
+            continue
+        span, permissions, offset, device, inode_text, path = parts
+        inode = int(inode_text)
+        if not inode:
+            continue
+        first_s, last_s = span.split("-")
+        major_s, minor_s = device.split(":")
+        entries.append(
+            (
+                int(first_s, 16),
+                int(last_s, 16),
+                permissions,
+                int(offset, 16),
+                os.makedev(int(major_s, 16), int(minor_s, 16)),
+                inode,
+                path,
+            )
+        )
+    return entries
+
+
+def _mapped_source(
+    array: np.ndarray, *, maps: list[tuple[int, int, str, int, int, int, str]] | None = None
+) -> tuple[int, int, int, str] | None:
     """Device, inode, byte offset and path of a contiguous immutable file region.
 
     A private copy-on-write mapping may differ from the file and must be copied.
@@ -149,22 +197,16 @@ def _mapped_source(array: np.ndarray) -> tuple[int, int, int, str] | None:
     if not _read_only_mapping(array):
         return None
     address = int(array.__array_interface__["data"][0])
-    try:
-        lines = Path("/proc/self/maps").read_text().splitlines()
-    except OSError:
+    entries = _parse_proc_maps() if maps is None else maps
+    if not entries:
         return None
-    for line in lines:
-        parts = line.split(None, 5)
-        if len(parts) != 6:
-            continue
-        span, permissions, offset, device, inode, path = parts
-        first, last = (int(value, 16) for value in span.split("-"))
-        if first <= address and address + array.nbytes <= last:
+    end = address + array.nbytes
+    for first, last, permissions, offset, device, inode, path in entries:
+        if first <= address and end <= last:
             shared_tmpfs = path.startswith("/dev/shm/") and permissions.endswith("s")
-            if not int(inode) or ("w" in permissions and not shared_tmpfs):
+            if "w" in permissions and not shared_tmpfs:
                 return None
-            major, minor = (int(value, 16) for value in device.split(":"))
-            return os.makedev(major, minor), int(inode), int(offset, 16) + address - first, path
+            return device, inode, offset + address - first, path
     return None
 
 
@@ -235,16 +277,7 @@ def new_segment(size: int, *, name: str | None = None, track: bool = True) -> Sh
     raise FileExistsError("no free shared-memory segment name")
 
 
-@kernel(
-    overloads=(
-        (numba.types.uint8[::1], numba.types.uint8[::1]),
-        # Declare read-only sources as well as writable sources for frozen record-array bytes.
-        (numba.types.Array(numba.types.uint8, 1, "C", readonly=True), numba.types.uint8[::1]),
-    ),
-    cache=True,
-    parallel=True,
-    nogil=True,
-)
+@kernel(overloads="u8[1]:?, u8[1]", cache=True, parallel=True, nogil=True)
 def _copy_shared_bytes(source, destination):
     chunk = COPY_CHUNK_BYTES
     for part in numba.prange((source.size + chunk - 1) // chunk):
@@ -255,8 +288,7 @@ def _copy_shared_bytes(source, destination):
 
 def _shareable(array) -> np.ndarray:
     contiguous = np.ascontiguousarray(array)
-    if contiguous.dtype.hasobject:
-        raise TypeError("object arrays cannot be transported by shared memory")
+    _require_plain_dtype(contiguous.dtype)
     return contiguous
 
 
@@ -289,8 +321,7 @@ def empty_shared_array(shape, dtype) -> tuple[SharedMemory, SharedArrayRef, np.n
     (close_shared_memory([handle], unlink=True)).
     """
     dtype = np.dtype(dtype)
-    if dtype.hasobject:
-        raise TypeError("object arrays cannot be transported by shared memory")
+    _require_plain_dtype(dtype)
     shape = tuple(int(extent) for extent in shape)
     handle = new_segment(math.prod(shape) * dtype.itemsize)
     try:
@@ -622,8 +653,7 @@ def _share_plan(value: Any, name: str, arrays: dict[str, np.ndarray]) -> Any:
     from dataclasses import fields, is_dataclass
 
     if isinstance(value, np.ndarray):
-        if value.dtype.hasobject:
-            raise TypeError(f"{name}: object arrays cannot be shared")
+        _require_plain_dtype(value.dtype, context=f"shared memory ({name})")
         if value.flags.c_contiguous:
             arrays[name] = value
             return ("array", name, "C")
@@ -642,6 +672,7 @@ def _share_plan(value: Any, name: str, arrays: dict[str, np.ndarray]) -> Any:
         and value
         and all(isinstance(part, np.ndarray) and part.ndim == 1 for part in value)
         and len({part.dtype for part in value}) == 1
+        and _plain_dtype(value[0].dtype)
     ):
         lengths = np.asarray([len(part) for part in value], dtype=np.int64)
         arrays[name + "/offsets"] = np.concatenate(([0], np.cumsum(lengths))).astype(np.int64)
@@ -686,13 +717,20 @@ def share_value(value: Any, key: str, *, copy_threads: int = 1) -> SharedValue:
     copied: dict[tuple[int, int], SharedArrayRef | MappedArrayRef] = {}
     reference: SharedArrayRef | MappedArrayRef
     pinned: set[_SharedBacking] = set()
+    proc_maps: list[tuple[int, int, str, int, int, int, str]] | None = None
+    maps_loaded = False
     try:
         for name, array in arrays.items():
             descriptor = (array.__array_interface__["data"][0], array.nbytes)
             if descriptor in copied:
                 references.append((name, _array_reference(copied[descriptor], array)))
                 continue
-            source = _mapped_source(array)
+            source = None
+            if _read_only_mapping(array):
+                if not maps_loaded:
+                    proc_maps = _parse_proc_maps()
+                    maps_loaded = True
+                source = _mapped_source(array, maps=proc_maps)
             cache_key = (
                 ("file", *source[:2]) if source is not None else (("copy", *descriptor) if _fixed(array) else None)
             )
@@ -885,12 +923,13 @@ class RecyclingPolicy:
         if retained or self.threshold <= 0:
             return False
         now = time.monotonic() if now is None else now
-        if affinity:
-            release_memory()
-        elif self.baseline is not None and now - self.checked_at < RECYCLE_CHECK_SECONDS:
+        if not affinity and self.baseline is not None and now - self.checked_at < RECYCLE_CHECK_SECONDS:
             return False
-        elif self.baseline is None:
-            malloc_trim()
+        if self.baseline is None:
+            if affinity:
+                release_memory()
+            else:
+                malloc_trim()
         self.checked_at = now
         private = _private_bytes()
         if private is None:
@@ -900,12 +939,12 @@ class RecyclingPolicy:
             return False
         if private - self.baseline <= self.threshold:
             return False
-        if not affinity:
+        if affinity:
+            release_memory()
+        else:
             malloc_trim()
-            private = _private_bytes()
-            if private is None or private - self.baseline <= self.threshold:
-                return False
-        return True
+        private = _private_bytes()
+        return private is not None and private - self.baseline > self.threshold
 
 
 def _task_peak_threads() -> int:
@@ -1009,7 +1048,6 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
     that is terminated instead leaves them to its coordinator, which knows their names (_announce_shared).
     """
     global _OWNER_CHANNEL, _SHARED_UNCLOSED
-    from dataclasses import replace
 
     from .cooperation import watch_coordinator
 
@@ -1048,33 +1086,48 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                 # Failed native descendants cannot be interrupted by Python unwind.
                 # The graph aborts and reaps this worker; keep its seat until then.
                 reply = perform_task(task, token, PoolShareBudget(), keep_gathers=True)
-                retire = policy.eligible(affinity=task.affinity is not None, retained=bool(_RESIDENT or _SHARED_OWNED))
+                is_affinity = task.affinity is not None
+                from .cooperation import Deferred
+
+                is_deferred = isinstance(reply.value, Deferred)
                 # Pack the reply while the task holds its CPUs, using its team plus idle lane CPUs.
                 # Expanding chain steps return large child arrays; parallel copying keeps their
                 # shared-memory transfer from holding up the contig.
                 team = cpu.authority_threads(_task_peak_threads())
                 packed = _pack_reply(
-                    replace(reply, retire=retire), copy_threads=team + cpu.idle_lane_cpus(), affinity=task.affinity
+                    reply, copy_threads=team + cpu.idle_lane_cpus(), affinity=task.affinity
                 )
                 _LIVE_TRANSPORT_SEGMENTS.clear()
-                from .cooperation import Deferred
-
-                seat.end_task(sample=not isinstance(reply.value, Deferred))
-                connection.send(("result", packed))
-                # Idle workers retain only explicitly registered affinity state.
-                del reply, packed, task, token, message
+                seat.end_task(sample=not is_deferred)
+                # Drop transient reply/task objects and unreferenced mappings BEFORE checking
+                # worker USS for retirement so large returned arrays do not cause false recycling.
+                del reply, task, token, message
+                _TASK_ATTACHED.clear()
                 _SHARED_UNCLOSED = _close_unreferenced(_SHARED_UNCLOSED)
                 _retry_reply_closes()
+                retire = policy.eligible(affinity=is_affinity, retained=bool(_RESIDENT or _SHARED_OWNED))
+                connection.send(("result", (packed, retire)))
+                del packed
                 if retire:
                     return
     except BaseException as error:
         # A failed task fails its graph: release this worker's shared values before reporting.
         _LIVE_TRANSPORT_SEGMENTS.clear()
         _release_all_shared()
+        trace = traceback.format_exc()
         try:
-            connection.send(("error", (error, traceback.format_exc())))
+            connection.send(("error", (error, trace)))
         except BaseException:
-            pass
+            # Unpicklable exceptions must not collapse into silent EOF / BrokenProcessPool.
+            fallback = RuntimeError(f"{type(error).__name__}: {error}")
+            for attr in ("publish_lock_wait_seconds", "publish_fsync_seconds"):
+                val = getattr(error, attr, None)
+                if val is not None:
+                    setattr(fallback, attr, val)
+            try:
+                connection.send(("error", (fallback, trace)))
+            except BaseException:
+                pass
     finally:
         _LIVE_TRANSPORT_SEGMENTS.clear()
         _release_all_shared()
@@ -1090,14 +1143,6 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
 # The transport never changes a caller's array. Tasks receive read-only arguments (_perform freezes them),
 # so a shared view preserves their access semantics while avoiding O(tasks x bytes) coordinator pickling.
 TRANSPORT_SHARE_BYTES = 8 << 20
-
-
-def _plain_dtype(dtype: np.dtype) -> bool:
-    """Whether ``dtype.str``, which a SharedArrayRef carries, names ``dtype`` exactly (no objects, fields, subarrays or
-    metadata)."""
-    if dtype.hasobject or dtype.fields is not None or dtype.subdtype is not None or dtype.metadata is not None:
-        return False
-    return np.dtype(dtype.str) == dtype
 
 
 def _fixed(array: np.ndarray) -> bool:
@@ -1212,8 +1257,8 @@ class _PackedReply:
 
     payload: bytes
 
-    def load(self, transport: _ArrayTransport) -> WorkerReply:
-        return cast(WorkerReply, _TransportUnpickler(io.BytesIO(self.payload), transport).load())
+    def load(self, transport: _ArrayTransport, *, adopted: set[str] | None = None) -> WorkerReply:
+        return cast(WorkerReply, _TransportUnpickler(io.BytesIO(self.payload), transport, adopted=adopted).load())
 
 
 class _TransportPickler(ForkingPickler):
@@ -1224,14 +1269,24 @@ class _TransportPickler(ForkingPickler):
         # The arrays referenced, alive until pack() has recorded their flight: a reducer may build temporary arrays,
         # whose segment would otherwise be released (the transport holds sources weakly) before then.
         self.kept: list[np.ndarray] = []
+        self._maps: list[tuple[int, int, str, int, int, int, str]] | None = None
+        self._maps_loaded = False
 
     def reducer_override(self, obj: Any) -> Any:
         # reducer_override, unlike persistent_id, is not called for atoms, strings or builtin containers: pickling
         # an object-heavy task costs about a third less (persistent_id ran Python code for every int and float).
         if isinstance(obj, np.ndarray) and obj.nbytes >= TRANSPORT_SHARE_BYTES:
             reference = _passed_through(obj, self.transport)
-            if reference is None and (_fixed(obj) or _read_only_mapping(obj)):
-                reference = self.transport.reference(obj)
+            if reference is None:
+                is_mapped = _read_only_mapping(obj)
+                if is_mapped or _fixed(obj):
+                    maps = None
+                    if is_mapped:
+                        if not self._maps_loaded:
+                            self._maps = _parse_proc_maps()
+                            self._maps_loaded = True
+                        maps = self._maps
+                    reference = self.transport.reference(obj, maps=maps)
             if reference is not None:
                 self.names.add(reference[1].name)
                 self.kept.append(obj)
@@ -1352,6 +1407,7 @@ def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1, affinity: str | No
     made: dict[tuple, tuple] = {}
     kept: list[np.ndarray] = []
     used: set[str] = set()
+    shared: frozenset[int] = frozenset()
     try:
         if isinstance(reply.value, Expansion):
             expansion = reply.value
@@ -1372,7 +1428,7 @@ def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1, affinity: str | No
                     used.update(task.args[0].names)
             reply = replace(reply, value=replace(expansion, subtasks=children, gather=gather))
         buffer = io.BytesIO()
-        pickler = _ReplyPickler(buffer, made, kept, copy_threads=copy_threads)
+        pickler = _ReplyPickler(buffer, made, kept, shared=shared, copy_threads=copy_threads)
         pickler.dump(reply)
         used.update(reference[1].name for reference in pickler.references)
     except BaseException:
@@ -1391,20 +1447,16 @@ def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1, affinity: str | No
 
 
 _KEPT_NUMBERS = count()
+_PRIMITIVE_TYPES = (str, bytes, int, float, complex, bool, type(None), np.generic)
 
 
-def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...]]:
-    """Collect ResultRef keys (first-appearance order) and live transport segment names reachable from
-    a kept continuation's arguments so the coordinator keeps those segments alive across hand-offs."""
-    from .graph import _references
-
-    refs = tuple(dict.fromkeys(_references(root)))
-    names: set[str] = set()
+def _walk_transport_items(roots: tuple[Any, ...]):
+    """Yield every non-object ndarray and PackedCall reachable from ``roots`` once per identity."""
     seen: set[int] = set()
-    pending: list[Any] = [root]
+    pending: list[Any] = list(roots)
     while pending:
         item = pending.pop()
-        if isinstance(item, (str, bytes, int, float, complex, bool, type(None), np.generic)):
+        if isinstance(item, _PRIMITIVE_TYPES):
             continue
         item_id = id(item)
         if item_id in seen:
@@ -1414,12 +1466,10 @@ def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...
             if item.dtype.hasobject:
                 pending.extend(item.flat)
             else:
-                reference = _passed_through(item, None)
-                if reference is not None:
-                    names.add(reference[1].name)
+                yield item
             continue
         if isinstance(item, PackedCall):
-            names.update(item.names)
+            yield item
             continue
         if isinstance(item, functools.partial):
             pending.append(item.args)
@@ -1433,6 +1483,22 @@ def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...
             pending.extend(item)
         elif isinstance(item, Mapping):
             pending.extend(item.values())
+
+
+def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...]]:
+    """Collect ResultRef keys (first-appearance order) and live transport segment names reachable from
+    a kept continuation's arguments so the coordinator keeps those segments alive across hand-offs."""
+    from .graph import _references
+
+    refs = tuple(dict.fromkeys(_references(root)))
+    names: set[str] = set()
+    for item in _walk_transport_items((root,)):
+        if isinstance(item, PackedCall):
+            names.update(item.names)
+        else:
+            reference = _passed_through(item, None)
+            if reference is not None:
+                names.add(reference[1].name)
     return refs, tuple(sorted(names))
 
 
@@ -1452,40 +1518,15 @@ def _attach_made_for_kept(task: Task, made: dict[tuple, tuple], affinity: str | 
         return task
     _, args, kwargs = entry
     extra: set[str] = set()
-    seen: set[int] = set()
-    pending: list[Any] = [args, kwargs]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, (str, bytes, int, float, complex, bool, type(None), np.generic)):
-            continue
-        item_id = id(item)
-        if item_id in seen:
-            continue
-        seen.add(item_id)
-        if isinstance(item, np.ndarray):
-            if item.dtype.hasobject:
-                pending.extend(item.flat)
-            elif _fixed(item) and (item.flags.c_contiguous or item.flags.f_contiguous):
-                span = (int(item.__array_interface__["data"][0]), item.nbytes)
-                reference = made.get(span)
-                if reference is not None:
-                    transposed = not item.flags.c_contiguous
-                    bound = _pid(_array_reference(reference[1], item.T if transposed else item), transposed)
-                    _register_attached(item, bound, _TASK_NUMBER)
-                    extra.add(reference[1].name)
-            continue
-        if isinstance(item, functools.partial):
-            pending.append(item.args)
-            if item.keywords:
-                pending.append(item.keywords)
-            continue
-        field_names = _field_names(item)
-        if field_names is not None:
-            pending.extend(getattr(item, name) for name in field_names)
-        elif isinstance(item, (list, tuple, set, frozenset)):
-            pending.extend(item)
-        elif isinstance(item, Mapping):
-            pending.extend(item.values())
+    for item in _walk_transport_items((args, kwargs)):
+        if isinstance(item, np.ndarray) and _fixed(item) and (item.flags.c_contiguous or item.flags.f_contiguous):
+            span = (int(item.__array_interface__["data"][0]), item.nbytes)
+            reference = made.get(span)
+            if reference is not None:
+                transposed = not item.flags.c_contiguous
+                bound = _pid(_array_reference(reference[1], item.T if transposed else item), transposed)
+                _register_attached(item, bound, _TASK_NUMBER)
+                extra.add(reference[1].name)
     if not extra:
         return task
     names = tuple(sorted(set(packed.names) | extra))
@@ -1514,40 +1555,22 @@ def _kept_task(task: Task, affinity: str) -> Task:
     return replace(task, function=_call_packed, args=(PackedCall(b"", names, refs, kept=name),), kwargs={})
 
 
-_kept_gather = _kept_task
-
-
 SHARED_CHILD_ARRAY_BYTES = 64 << 10  # smaller arrays several packed calls carry are copied into each
 
 
 def _shared_arrays(tasks: tuple[Task, ...]) -> frozenset[int]:
     """Ids of the arrays of at least SHARED_CHILD_ARRAY_BYTES that two or more of ``tasks`` carry (through tuples,
-    lists, mappings, dataclasses and object arrays): each packed call is pickled on its own, so such an array would
-    otherwise be copied into every call that carries it (16 calls sharing 1 MiB made a 16 MiB reply)."""
+    lists, mappings, sets, partials, dataclasses and object arrays): each packed call is pickled on its own, so such
+    an array would otherwise be copied into every call that carries it (16 calls sharing 1 MiB made a 16 MiB reply)."""
     seen: dict[int, int] = {}
     for number, task in enumerate(tasks):
-        visited: set[int] = set()
-        pending: list[Any] = [task.args, task.kwargs]
-        while pending:
-            item = pending.pop()
-            if isinstance(item, (str, bytes, int, float, complex, bool, type(None), np.generic)):
-                continue
-            if id(item) in visited:
-                continue
-            visited.add(id(item))
-            if isinstance(item, np.ndarray):
-                if item.dtype.hasobject:
-                    pending.extend(item.flat)
-                elif item.nbytes >= SHARED_CHILD_ARRAY_BYTES and seen.setdefault(id(item), number) != number:
-                    seen[id(item)] = -1
-                continue
-            names = _field_names(item)
-            if names is not None:
-                pending.extend(getattr(item, name) for name in names)
-            elif isinstance(item, (list, tuple)):
-                pending.extend(item)
-            elif isinstance(item, Mapping):
-                pending.extend(item.values())
+        for item in _walk_transport_items((task.args, task.kwargs)):
+            if (
+                isinstance(item, np.ndarray)
+                and item.nbytes >= SHARED_CHILD_ARRAY_BYTES
+                and seen.setdefault(id(item), number) != number
+            ):
+                seen[id(item)] = -1
     return frozenset(key for key, number in seen.items() if number == -1)
 
 
@@ -1621,9 +1644,10 @@ class _TransportUnpickler(pickle.Unpickler):
     """Attaches each shared-memory reference once per payload (a repeated array stays one object) and registers it
     for pass-through; in the coordinator (``owner`` a transport) the attached array also holds its segment."""
 
-    def __init__(self, file: Any, owner: Any):
+    def __init__(self, file: Any, owner: Any, *, adopted: set[str] | None = None):
         super().__init__(file)
         self.owner = owner
+        self.adopted = adopted
         # In a worker, every payload of the current task shares one memo (its message and its packed call: an
         # array both carried and referenced stays one object, as when the coordinator pickled the whole task).
         self.attached: Any = _TASK_ATTACHED if type(owner) is int and owner == _TASK_NUMBER else {}
@@ -1648,6 +1672,8 @@ class _TransportUnpickler(pickle.Unpickler):
     def _shared_array(self, kind: str, reference: SharedArrayRef | MappedArrayRef, transposed: bool) -> np.ndarray:
         if kind != "shared-array":
             raise pickle.UnpicklingError(f"unknown task transport reference {kind!r}")
+        if self.adopted is not None:
+            self.adopted.add(reference.name)
         key = (reference, transposed)
         if key in self.attached:
             return self.attached[key]
@@ -1660,10 +1686,11 @@ class _Segment:
     """One transport segment in the coordinator: its handle (None when adopted from a worker), the arrays here that
     refer to it (sources or attached views) and the tasks in flight that carry it."""
 
-    __slots__ = ("flight", "handle", "holders")
+    __slots__ = ("file_key", "flight", "handle", "holders")
 
-    def __init__(self, handle: SharedMemory | _FilePin | None):
+    def __init__(self, handle: SharedMemory | _FilePin | None, *, file_key: tuple[int, int] | None = None):
         self.handle = handle
+        self.file_key = file_key
         self.holders: dict[int, weakref.ref] = {}  # by the reference's id (arrays are not hashable)
         self.flight = 0
 
@@ -1683,6 +1710,7 @@ class _ArrayTransport:
         self.closed = False
         self.sources: dict[tuple, tuple[dict[int, weakref.ref], tuple]] = {}
         self.segments: dict[str, _Segment] = {}
+        self.file_pins: dict[tuple[int, int], str] = {}  # (dev, ino) -> active _FilePin segment name
         self.filling: dict[str, SharedMemory | None] = {}  # by name, from before its creation until its entry
         self.in_flight: dict[int, set[str]] = {}
         self.copied: dict[tuple, list[int]] = {}  # large arrays sent by value: (shape, dtype) -> [tasks, bytes]
@@ -1702,18 +1730,20 @@ class _ArrayTransport:
             self.in_flight[index] = pickler.names
         return _PackedTask(buffer.getvalue())
 
-    def receive(self, reply: Any) -> Any:
+    def receive(self, reply: Any, *, adopted: set[str] | None = None) -> Any:
         """A worker's reply, its shared-memory references attached and held here; an expansion's packed children
         hold the segments their calls refer to until the children finish (their arguments are then dropped)."""
         if not isinstance(reply, _PackedReply):
             return reply
-        reply = reply.load(self)
+        reply = reply.load(self, adopted=adopted)
         if isinstance(reply.value, Expansion):
             for child in (*reply.value.subtasks, reply.value.gather):
                 for packed in child.args:
                     if isinstance(packed, PackedCall):
                         for name in packed.names:
                             self.hold(name, packed)
+                            if adopted is not None:
+                                adopted.add(name)
         return reply
 
     def done(self, index: int) -> None:
@@ -1742,7 +1772,9 @@ class _ArrayTransport:
             holder = weakref.ref(array, functools.partial(self._released, name))
             segment.holders[id(holder)] = holder
 
-    def reference(self, array: np.ndarray) -> tuple | None:
+    def reference(
+        self, array: np.ndarray, *, maps: list[tuple[int, int, str, int, int, int, str]] | None = None
+    ) -> tuple | None:
         if not (array.flags.c_contiguous or array.flags.f_contiguous):
             return None
         key = (int(array.__array_interface__["data"][0]), array.nbytes)
@@ -1754,9 +1786,20 @@ class _ArrayTransport:
                 reference = _array_reference(entry[1][1], contiguous)
                 self._source_hold(key, entry[0], array, reference.name)
                 return _pid(reference, transposed)
-            source = _mapped_source(array)
+            source = _mapped_source(array, maps=maps)
             if source is None and not _fixed(array):
                 return None
+            file_key: tuple[int, int] | None = None
+            if source is not None:
+                file_key = (source[0], source[1])
+                existing_name = self.file_pins.get(file_key)
+                if existing_name is not None and existing_name in self.segments:
+                    reference = MappedArrayRef(existing_name, source[2], tuple(contiguous.shape), array.dtype.str)
+                    pid = _pid(reference, transposed)
+                    sources: dict[int, weakref.ref] = {}
+                    self.sources[key] = (sources, pid)
+                    self._source_hold(key, sources, array, existing_name)
+                    return pid
             handle = self._new_segment(array.nbytes) if source is None else _pin_file(source)
             if handle is None:
                 return None  # the ordinary by-value route still supports non-reopenable mappings
@@ -1766,13 +1809,17 @@ class _ArrayTransport:
                 else:
                     reference = MappedArrayRef(handle.name, source[2], tuple(contiguous.shape), array.dtype.str)
                 pid = _pid(reference, transposed)
-                self.segments[handle.name] = _Segment(handle)
-                sources: dict[int, weakref.ref] = {}
+                self.segments[handle.name] = _Segment(handle, file_key=file_key)
+                if file_key is not None:
+                    self.file_pins[file_key] = handle.name
+                sources = {}
                 self.sources[key] = (sources, pid)
                 self._source_hold(key, sources, array, handle.name)
             except BaseException:
                 self.sources.pop(key, None)
                 self.segments.pop(handle.name, None)
+                if file_key is not None and self.file_pins.get(file_key) == handle.name:
+                    del self.file_pins[file_key]
                 _unlink_segment(handle.name, handle)
                 raise
             finally:
@@ -1821,6 +1868,8 @@ class _ArrayTransport:
         if segment.holders or segment.flight > 0:
             return
         del self.segments[name]
+        if segment.file_key is not None and self.file_pins.get(segment.file_key) == name:
+            del self.file_pins[segment.file_key]
         _unlink_segment(name, segment.handle)
 
     def close(self) -> None:
@@ -1832,6 +1881,7 @@ class _ArrayTransport:
             copied = sorted(self.copied.items(), key=lambda item: -item[1][1])
             self.sources.clear()
             self.segments.clear()
+            self.file_pins.clear()
             self.filling.clear()
             self.in_flight.clear()
             self.copied.clear()
@@ -2123,8 +2173,21 @@ class WorkerGroup:
                             break
                     elif kind == "result":
                         received = time.perf_counter()
-                        size = len(value.payload) if isinstance(value, _PackedReply) else 0
-                        value = self.transport.receive(value)
+                        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], bool):
+                            raw_reply, retire_override = value
+                        else:
+                            raw_reply, retire_override = value, None
+                        size = len(raw_reply.payload) if isinstance(raw_reply, _PackedReply) else 0
+                        adopted_names: set[str] = set()
+                        value = self.transport.receive(raw_reply, adopted=adopted_names)
+                        if retire_override is not None and value.retire != retire_override:
+                            value = replace(value, retire=retire_override)
+                        if adopted_names:
+                            owned = self.shared.get(index)
+                            if owned is not None:
+                                owned.difference_update(adopted_names)
+                                if not owned:
+                                    self.shared.pop(index, None)
                         self._count("reply", value.key.stage, size, time.perf_counter() - received, received - began)
                         if value.key != handle.busy:
                             raise InvariantError("worker replied for a different task")
@@ -2154,6 +2217,22 @@ class WorkerGroup:
         self.failed_task = None
         return replies
 
+    @staticmethod
+    def _force_kill(handles: tuple[_WorkerHandle, ...], process_alive: Callable[[int, int], bool]) -> int:
+        forced = 0
+        for handle in handles:
+            if handle.started is not None and process_alive(handle.process.pid, handle.started):
+                try:
+                    handle.process.kill()
+                except (ProcessLookupError, OSError):
+                    pass
+                forced += 1
+            try:
+                handle.process.join(timeout=1.0)
+            except BaseException:
+                pass
+        return forced
+
     def close(self, *, abort: bool = False) -> None:
         if self.closed:
             return
@@ -2162,55 +2241,57 @@ class WorkerGroup:
             group.closed.get_obj().value = 1
         from .memory import process_alive
 
-        if not abort:
-            for handle in self.handles:
-                try:
-                    handle.connection.send(None)
-                except (BrokenPipeError, OSError):
-                    pass
         retiring = [handle for handle, _ in self.retiring]
         self.retiring = []
-        for handle in (*self.handles, *retiring):
-            process = handle.process
-            if abort and handle.started is not None and process_alive(process.pid, handle.started):
-                try:
-                    process.terminate()
-                except (ProcessLookupError, OSError):
-                    pass
-        deadline = time.monotonic() + GROUP_TERMINATE_GRACE_SECONDS
-        for handle in (*self.handles, *retiring):
-            handle.process.join(timeout=max(0.0, deadline - time.monotonic()))
+        all_handles = (*self.handles, *retiring)
         forced = 0
-        for handle in (*self.handles, *retiring):
-            if handle.started is not None and process_alive(handle.process.pid, handle.started):
-                try:
-                    handle.process.kill()
-                except (ProcessLookupError, OSError):
-                    pass
-                forced += 1
-            handle.process.join(timeout=1.0)
-        if forced and abort:
+        try:
+            try:
+                if not abort:
+                    for handle in self.handles:
+                        try:
+                            handle.connection.send(None)
+                        except (BrokenPipeError, OSError):
+                            pass
+                for handle in all_handles:
+                    process = handle.process
+                    if abort and handle.started is not None and process_alive(process.pid, handle.started):
+                        try:
+                            process.terminate()
+                        except (ProcessLookupError, OSError):
+                            pass
+                deadline = time.monotonic() + GROUP_TERMINATE_GRACE_SECONDS
+                for handle in all_handles:
+                    handle.process.join(timeout=max(0.0, deadline - time.monotonic()))
+            except BaseException:
+                # A second interrupt during graceful shutdown immediately escalates to SIGKILL
+                # before unwinding so workers and /dev/shm segments are never leaked.
+                self._force_kill(all_handles, process_alive)
+                raise
+            forced = self._force_kill(all_handles, process_alive)
+        finally:
+            try:
+                for index, handle in enumerate(self.handles):
+                    self._drain_shared(index, handle)
+                    try:
+                        handle.connection.close()
+                    except OSError:
+                        pass
+                for handle in retiring:
+                    try:
+                        handle.connection.close()
+                    except OSError:
+                        pass
+                self._unlink_shared()
+            finally:
+                self.transport.close()
+        if forced:
             _LOG.warning(
                 "%d worker(s) did not stop within %.0f s and were killed; the resource tracker reclaims "
                 "anything they still owned",
                 forced,
                 GROUP_TERMINATE_GRACE_SECONDS,
             )
-        try:
-            for index, handle in enumerate(self.handles):
-                self._drain_shared(index, handle)
-                try:
-                    handle.connection.close()
-                except OSError:
-                    pass
-            for handle in retiring:
-                try:
-                    handle.connection.close()
-                except OSError:
-                    pass
-            self._unlink_shared()
-        finally:
-            self.transport.close()
         if self.traffic:
             rows = sorted(self.traffic.items(), key=lambda item: -(item[1][2] + item[1][3]))
             _LOG.info(
@@ -2220,11 +2301,11 @@ class WorkerGroup:
                     for (direction, stage), (n, size, pickled, receiving) in rows[:12]
                 )
             )
-        # A retired worker that crashed or hung after delivering its result still fails the graph.
-        failed = [handle for handle in retiring if handle.process.exitcode != 0]
+        # Any worker (active or retiring) that crashed or hung during clean shutdown still fails the graph.
+        failed = [handle for handle in all_handles if handle.process.exitcode != 0]
         if failed and not abort:
             handle = failed[0]
-            raise RuntimeError(f"retired worker {handle.process.pid} exited with status {handle.process.exitcode}")
+            raise RuntimeError(f"worker {handle.process.pid} exited with status {handle.process.exitcode}")
 
     def _drain_shared(self, index: int, handle: _WorkerHandle) -> None:
         """Read announcements still queued from a stopped worker (other messages no longer matter)."""

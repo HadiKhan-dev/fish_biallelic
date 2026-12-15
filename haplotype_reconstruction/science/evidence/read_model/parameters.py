@@ -56,7 +56,7 @@ class ReadModelParameters:
         },
     )
     em_starts: tuple[tuple[float, float], ...] = field(
-        default=((0.02, 0.5), (0.01, 0.35), (0.08, 0.65)),
+        default=((0.02, 0.5), (0.01, 0.35), (0.01, 0.65), (0.08, 0.35), (0.08, 0.65)),
         metadata={
             "provenance": (
                 "Initial shared-model pairs of error probability and heterozygote ALT fraction "

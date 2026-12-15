@@ -29,6 +29,7 @@ from ...store import identity as source_identity
 from ...store.container import CheckpointFile
 from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.store import CheckpointStore
+from ..record_support import manifest_policy_and_ties, record_progress, stage_derivation, validated_contig
 
 __all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "MISS_PROFILE", "MISS_FIT", "SCHEMA",
            "Adapter", "write", "load", "site_miss", "site_class_overrides", "missed_evidence"]
@@ -40,6 +41,8 @@ PRIORS = "founder_refit/priors"  # run: the class priors pooled over every analy
 MISS_PROFILE = "founder_refit/miss_profile"  # per contig: the sites' profile log likelihoods of the allele-loss rate
 MISS_FIT = "founder_refit/miss_fit"  # run: the site-class mixture and every contig's site allele-loss rates (4.34)
 SCHEMA = 7  # 4.41: per-move provenance (move_source, NaN yield gains, yield_reversed_alleles)
+_CODE_ROOTS = ("science.refit", "stages.refit.tasks", "stages.refit.records")
+_DEFAULT_TIES = TieSettings()
 _PRODUCT_KEYS = {
     "refit": FOUNDER_REFIT,
     "summary": SUMMARY,
@@ -50,10 +53,6 @@ _PRODUCT_KEYS = {
     "miss_fit": MISS_FIT,
 }
 _RUN_PRODUCTS = ("priors", "miss_fit")
-
-
-from ...store.identity import code_dependency_identity
-from ...store.protocol import Derivation
 
 
 def derivation(
@@ -81,41 +80,51 @@ def derivation(
             upstream["contamination"] = contamination_identity
     if product in ("refit", "histogram"):
         upstream["miss"] = miss_identity
-    return Derivation(
-        code_dependency_identity(("science.refit", "stages.refit.tasks", "stages.refit.records")),
+    return stage_derivation(
+        _CODE_ROOTS,
         dict(parameters=parameters, contig=contig, sample_ids=sample_ids, product=product),
-        numerical_policy or NumericalPolicy.current(),
         upstream,
-        tie_reverse=ties.reverse,
-        tie_keep=ties.keep,
+        policy=numerical_policy,
+        reverse=ties.reverse,
+        keep=ties.keep,
         schema=SCHEMA,
     ).identity
 
 
-def priors_derivation(parameters: RefitParameters, histograms: Mapping[str, str], *, ties: TieSettings = TieSettings(),
-                      numerical_policy: NumericalPolicy | None = None) -> str:
+def priors_derivation(
+    parameters: RefitParameters,
+    histograms: Mapping[str, str],
+    *,
+    ties: TieSettings = _DEFAULT_TIES,
+    numerical_policy: NumericalPolicy | None = None,
+) -> str:
     """The run's class priors over the analysed contigs' histogram identities."""
-    return Derivation(
-        code_dependency_identity(("science.refit", "stages.refit.tasks", "stages.refit.records")),
+    return stage_derivation(
+        _CODE_ROOTS,
         dict(parameters=parameters, product="priors"),
-        numerical_policy or NumericalPolicy.current(),
-        dict(histograms),
-        tie_reverse=ties.reverse,
-        tie_keep=ties.keep,
+        histograms,
+        policy=numerical_policy,
+        reverse=ties.reverse,
+        keep=ties.keep,
         schema=SCHEMA,
     ).identity
 
 
-def miss_derivation(parameters: RefitParameters, profiles: Mapping[str, str], *, ties: TieSettings = TieSettings(),
-                    numerical_policy: NumericalPolicy | None = None) -> str:
+def miss_derivation(
+    parameters: RefitParameters,
+    profiles: Mapping[str, str],
+    *,
+    ties: TieSettings = _DEFAULT_TIES,
+    numerical_policy: NumericalPolicy | None = None,
+) -> str:
     """The run's site allele-loss fit over the analysed contigs' profile identities."""
-    return Derivation(
-        code_dependency_identity(("science.refit", "stages.refit.tasks", "stages.refit.records")),
+    return stage_derivation(
+        _CODE_ROOTS,
         dict(parameters=parameters, product="miss_fit"),
-        numerical_policy or NumericalPolicy.current(),
-        dict(profiles),
-        tie_reverse=ties.reverse,
-        tie_keep=ties.keep,
+        profiles,
+        policy=numerical_policy,
+        reverse=ties.reverse,
+        keep=ties.keep,
         schema=SCHEMA,
     ).identity
 
@@ -126,12 +135,7 @@ def progress(file: CheckpointFile) -> dict[str, Any]:
     This is work status only; the result reader checks schema and compatibility
     with the independently bound request before exposing scientific products.
     """
-    info = file.info(FOUNDER_REFIT)
-    return dict(
-        stage=FOUNDER_REFIT,
-        complete=info is not None,
-        **({} if info is None else dict(decoded_bytes=info.decoded_bytes)),
-    )
+    return record_progress(file, FOUNDER_REFIT)
 
 
 class Adapter:
@@ -145,10 +149,6 @@ class Adapter:
         if set(payload) != {"schema", "refit"}:
             raise InvariantError("unexpected founder-refit envelope fields")
         refit_payload = payload["refit"]
-        if isinstance(refit_payload, Mapping) and type(refit_payload.get("schema")) is int and refit_payload["schema"] == 2:
-            # Backward-compatibility normalization for 4.42.0 checkpoints written with outer
-            # SCHEMA=7 and legacy inner FounderRefit.schema=2.
-            refit_payload = {**refit_payload, "schema": FounderRefit.schema}
         if isinstance(refit_payload, Mapping) and isinstance(refit_payload.get("components"), (list, tuple)):
             components_payload = []
             normalized = False
@@ -245,11 +245,10 @@ class Reader:
         return Adapter().decode(payload, painting=self.painting)
 
 
-def _settings(manifest):
+def _settings(manifest: Mapping[str, Any]) -> tuple[RefitParameters, TieSettings, NumericalPolicy]:
     parameters = from_payload(RefitParameters, manifest["parameters"]["founder_refit"])
-    settings = manifest["ties"]
-    ties = TieSettings(reverse=bool(settings["reverse"]), keep=tuple(settings["keep"]))
-    return parameters, ties, NumericalPolicy(**manifest["numerical_policy"])
+    policy, ties = manifest_policy_and_ties(manifest)
+    return parameters, ties, policy
 
 
 @dataclass
@@ -342,8 +341,8 @@ def site_miss(store, manifest, contig: str):
     return SiteMiss(loss_sites, loss_rates, float(saved.payload["homozygote_factor"]))
 
 
-def _deployed_read_model(store, manifest, contig: str, n_samples: int):
-    """The contig's deployed library read model (the one its genotype likelihoods were made with)."""
+def deployed_read_model(store, manifest, contig: str, n_samples: int):
+    """The contig's deployed library read model (the one its genotype likelihoods were made with) (A24-20)."""
     from ...science.evidence.read_model.fit import fixed_model
     from ..evidence import records as evidence_records
 
@@ -351,7 +350,7 @@ def _deployed_read_model(store, manifest, contig: str, n_samples: int):
     summary_req = evidence_records.expected(store, manifest, product="summary", contig=contig)
     saved = read_items(file, summary_req.key, summary_req.identity, summary_req.items)
     if saved is None:
-        raise InvariantError(f"{contig}: site-class overrides require the evidence summary")
+        raise InvariantError(f"{contig}: founder refit requires the evidence summary")
     decisions = summary_req.decode(saved.payload).read_model
     if decisions.applied:
         return decisions.candidates[decisions.selected]
@@ -419,7 +418,7 @@ def site_class_overrides(
     sub_laws = np.ascontiguousarray(gather_laws(cohort, class_sites), dtype=np.float64)
 
     if read_model is None:
-        read_model = _deployed_read_model(store, manifest, contig, sub_counts.shape[0])
+        read_model = deployed_read_model(store, manifest, contig, sub_counts.shape[0])
     error, heterozygote = read_model.error_and_heterozygote()
     inverse = read_model.heterozygote_inverse_concentration
 
@@ -575,7 +574,14 @@ def result_reader(
     """Request the published product, attaching painted panels to a complete refit when requested."""
     if product not in _PRODUCT_KEYS:
         raise InputError(f"unsupported refit reader product {product!r}")
-    file = store.run if product in _RUN_PRODUCTS else store.contig(contig)
+    # A24-11b: validate contig upfront before calling store.contig(contig).
+    if product in _RUN_PRODUCTS:
+        if contig is not None:
+            raise InputError(f"refit reader product {product!r} is run-scoped and takes no contig")
+        file = store.run
+    else:
+        contig = validated_contig(manifest, contig, "refit")
+        file = store.contig(contig)
     if not file.has(_PRODUCT_KEYS[product]):
         return None
     request = expected(store, manifest, product=product, contig=contig)

@@ -25,6 +25,7 @@ from typing import ClassVar
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ..core.errors import InvariantError
 from .roles import record_field
 
 __all__ = [
@@ -75,14 +76,14 @@ class PreparedPanel:
     support: float64[R, L] directional site supporters (local selection; carried for reports).
     """
 
-    block: int = record_field("state", axes=(), units="block", dtype="int")
-    site_start: int = record_field("state", axes=(), units="site", dtype="int")
-    positions: NDArray[np.int64] = record_field("obs", axes=("L",), units="bp", dtype="int64")
-    kept: NDArray[np.bool_] = record_field("state", axes=("L",), units="1", dtype="bool")
-    released: NDArray[np.int8] = record_field("call", axes=("R", "L"), units="1", dtype="int8")
-    inference: NDArray[np.int8] = record_field("state", axes=("R", "L"), units="1", dtype="int8")
-    alt_probability: NDArray[np.float64] = record_field("state", axes=("R", "L"), units="probability", dtype="float64")
-    support: NDArray[np.float64] = record_field("report", axes=("R", "L"), units="count", dtype="float64")
+    block: int = record_field("state", units="block")
+    site_start: int = record_field("state", units="site")
+    positions: NDArray[np.int64] = record_field("obs", units="bp")
+    kept: NDArray[np.bool_] = record_field("state")
+    released: NDArray[np.int8] = record_field("call")
+    inference: NDArray[np.int8] = record_field("state")
+    alt_probability: NDArray[np.float64] = record_field("state", units="probability")
+    support: NDArray[np.float64] = record_field("report", units="count")
 
     def __post_init__(self) -> None:
         for name in ("positions", "kept", "released", "inference", "alt_probability", "support"):
@@ -124,13 +125,13 @@ class CountStepDecision:
     ambiguous: the band contains zero in its interior.
     """
 
-    kind: str = record_field("call", axes=(), units="1", dtype="str")
-    founders: int = record_field("call", axes=(), units="1", dtype="int")
-    accept_larger: bool = record_field("call", axes=(), units="1", dtype="bool")
-    skipped_by_bound: bool = record_field("call", axes=(), units="1", dtype="bool")
-    margin: float | None = record_field("call", axes=(), units="nats", dtype="float | None")
-    band: tuple[float, float] | None = record_field("call", axes=(), units="nats", dtype="tuple[float, float] | None")
-    ambiguous: bool = record_field("call", axes=(), units="1", dtype="bool")
+    kind: str = record_field("call")
+    founders: int = record_field("call")
+    accept_larger: bool = record_field("call")
+    skipped_by_bound: bool = record_field("call")
+    margin: float | None = record_field("call", units="nats")
+    band: tuple[float, float] | None = record_field("call", units="nats")
+    ambiguous: bool = record_field("call")
 
 
 @dataclass(frozen=True)
@@ -144,13 +145,11 @@ class CountCall:
     reason: why no count step ran ("single_block_or_founder"), else None.
     """
 
-    founders: int | None = record_field("call", axes=(), units="1", dtype="int | None")
-    founders_before: int | None = record_field("call", axes=(), units="1", dtype="int | None")
-    ambiguous: bool = record_field("call", axes=(), units="1", dtype="bool")
-    decisions: tuple[CountStepDecision, ...] = record_field(
-        "call", axes=(), units="1", dtype="tuple[CountStepDecision, ...]"
-    )
-    reason: str | None = record_field("call", axes=(), units="1", dtype="str | None", default=None)
+    founders: int | None = record_field("call")
+    founders_before: int | None = record_field("call")
+    ambiguous: bool = record_field("call")
+    decisions: tuple[CountStepDecision, ...] = record_field("call")
+    reason: str | None = record_field("call", default=None)
 
 
 @dataclass(frozen=True)
@@ -169,12 +168,12 @@ class FounderComponent:
     count_call: the last count step's call (final assembly, after founder refinement), else None.
     """
 
-    start: int = record_field("call", axes=(), units="block", dtype="int")
-    stop: int = record_field("call", axes=(), units="block", dtype="int")
-    rows: NDArray[np.int32] = record_field("call", axes=("K", "B"), units="1", dtype="int32")
-    break_before: str | None = record_field("call", axes=(), units="1", dtype="str | None", default=None)
-    break_after: str | None = record_field("call", axes=(), units="1", dtype="str | None", default=None)
-    count_call: CountCall | None = record_field("call", axes=(), units="1", dtype="CountCall | None", default=None)
+    start: int = record_field("call", units="block")
+    stop: int = record_field("call", units="block")
+    rows: NDArray[np.int32] = record_field("call")
+    break_before: str | None = record_field("call", default=None)
+    break_after: str | None = record_field("call", default=None)
+    count_call: CountCall | None = record_field("call", default=None)
 
     def __post_init__(self) -> None:
         for name in ("rows",):
@@ -211,33 +210,25 @@ class ComponentPanel:
 
     __payload_view__: ClassVar[bool] = True
 
-    index: int = record_field("state", axes=(), units="1", dtype="int", stored=False)
-    start: int = record_field("call", axes=(), units="block", dtype="int", stored=False)
-    stop: int = record_field("call", axes=(), units="block", dtype="int", stored=False)
-    positions: NDArray[np.int64] = record_field("obs", axes=("L",), units="bp", dtype="int64", stored=False)
-    released: NDArray[np.int8] = record_field("call", axes=("K", "L"), units="1", dtype="int8", stored=False)
-    inference: NDArray[np.int8] = record_field("state", axes=("K", "L"), units="1", dtype="int8", stored=False)
-    kept: NDArray[np.bool_] = record_field("state", axes=("L",), units="1", dtype="bool", stored=False)
-    alt_probability: NDArray[np.float64] = record_field(
-        "state", axes=("K", "L"), units="probability", dtype="float64", stored=False
-    )
-    support: NDArray[np.float64] = record_field("report", axes=("K", "L"), units="count", dtype="float64", stored=False)
-    atomic_offsets: NDArray[np.int64] = record_field("state", axes=("B",), units="site", dtype="int64", stored=False)
-    atomic_site_starts: NDArray[np.int64] = record_field(
-        "state", axes=("B",), units="site", dtype="int64", stored=False
-    )
-    rows: NDArray[np.int32] = record_field("call", axes=("K", "B"), units="1", dtype="int32", stored=False)
-    break_before: str | None = record_field("call", axes=(), units="1", dtype="str | None", stored=False, default=None)
-    break_after: str | None = record_field("call", axes=(), units="1", dtype="str | None", stored=False, default=None)
-    count_call: CountCall | None = record_field(
-        "call", axes=(), units="1", dtype="CountCall | None", stored=False, default=None
-    )
+    index: int = record_field("state", stored=False)
+    start: int = record_field("call", units="block", stored=False)
+    stop: int = record_field("call", units="block", stored=False)
+    positions: NDArray[np.int64] = record_field("obs", units="bp", stored=False)
+    released: NDArray[np.int8] = record_field("call", stored=False)
+    inference: NDArray[np.int8] = record_field("state", stored=False)
+    kept: NDArray[np.bool_] = record_field("state", stored=False)
+    alt_probability: NDArray[np.float64] = record_field("state", units="probability", stored=False)
+    support: NDArray[np.float64] = record_field("report", units="count", stored=False)
+    atomic_offsets: NDArray[np.int64] = record_field("state", units="site", stored=False)
+    atomic_site_starts: NDArray[np.int64] = record_field("state", units="site", stored=False)
+    rows: NDArray[np.int32] = record_field("call", stored=False)
+    break_before: str | None = record_field("call", stored=False, default=None)
+    break_after: str | None = record_field("call", stored=False, default=None)
+    count_call: CountCall | None = record_field("call", stored=False, default=None)
     # float64[L] the sites' cohort ALT allele frequency, the law of a copy that is no class of the panel (the
     # painting's BACKGROUND state; science.shared.misfit). Attached by the painting stage (science.painting.states.
     # with_cohort); None = not attached, the painting then falls back to the frequency of the panel's own calls.
-    cohort_alt: NDArray[np.float64] | None = record_field(
-        "state", axes=("L",), units="probability", dtype="float64 | None", stored=False, default=None
-    )
+    cohort_alt: NDArray[np.float64] | None = record_field("state", units="probability", stored=False, default=None)
 
     def __post_init__(self) -> None:
         for name in (
@@ -252,6 +243,8 @@ class ComponentPanel:
             "rows",
         ):
             object.__setattr__(self, name, _readonly(getattr(self, name)))
+        if self.cohort_alt is not None:
+            object.__setattr__(self, "cohort_alt", _readonly(self.cohort_alt))
 
     @property
     def founders(self) -> int:
@@ -351,13 +344,31 @@ def relabel_rows(panel: ComponentPanel, row_maps: ArrayLike) -> ComponentPanel:
 
     Every founder-axis array is permuted (per-site arrays within each span's sites, the row
     paths per span); positions, kept, offsets, breaks and the count call are unchanged.
+    Zero-width stripped fields (from :func:`strip_prepared_for_join`) are preserved untouched.
     """
-    row_maps = np.asarray(row_maps, dtype=np.int64)
+    raw = np.asarray(row_maps)
+    if raw.size and (raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer)):
+        raise InvariantError(f"row_maps must have integer dtype, got {raw.dtype}")
+    row_maps = np.asarray(raw, dtype=np.int64)
     counts = panel.atomic_counts
+    n_spans, n_founders = len(counts), panel.founders
+    if row_maps.shape != (n_spans, n_founders):
+        raise InvariantError(f"row_maps shape {row_maps.shape} != expected {(n_spans, n_founders)}")
+    if n_spans and n_founders:
+        expected = np.arange(n_founders, dtype=np.int64)
+        if not np.array_equal(np.sort(row_maps, axis=1), np.broadcast_to(expected, (n_spans, n_founders))):
+            raise InvariantError("each row of row_maps must be a permutation of 0 .. K - 1")
     site_map = np.repeat(row_maps.T, counts, axis=1)  # (K, L): old founder per new k
-    site_index = np.arange(len(panel.positions))[None, :]
-    changes = {name: getattr(panel, name)[site_map, site_index] for name in SITE_FOUNDER_FIELDS}
-    span_index = np.arange(len(counts))[None, :]
+    n_sites = len(panel.positions)
+    site_index = np.arange(n_sites)[None, :]
+    changes = {}
+    for name in SITE_FOUNDER_FIELDS:
+        arr = getattr(panel, name)
+        if arr.shape[1] == 0:
+            changes[name] = arr
+        else:
+            changes[name] = arr[site_map, site_index]
+    span_index = np.arange(n_spans)[None, :]
     for name in SPAN_FOUNDER_FIELDS:
         changes[name] = getattr(panel, name)[row_maps.T, span_index]
     return replace(panel, **changes)
@@ -389,16 +400,16 @@ class LocalPanel:
         spatial MAP unknown-copy fraction (a report; base ``wildcard_mass``); not a probability of any unknown state.
     """
 
-    block: int = record_field("state", axes=(), units="block", dtype="int")
-    site_start: int = record_field("state", axes=(), units="site", dtype="int")
-    positions: NDArray[np.int64] = record_field("obs", axes=("L",), units="bp", dtype="int64")
-    kept: NDArray[np.bool_] = record_field("state", axes=("L",), units="1", dtype="bool")
-    calls: NDArray[np.int8] = record_field("call", axes=("K", "L"), units="1", dtype="int8")
-    alt_probability: NDArray[np.float64] = record_field("state", axes=("K", "L"), units="probability", dtype="float64")
-    support: NDArray[np.float64] = record_field("report", axes=("K", "L"), units="count", dtype="float64")
-    has_depth: NDArray[np.bool_] = record_field("state", axes=("N",), units="1", dtype="bool")
-    unknown_slots: NDArray[np.int8] = record_field("state", axes=("N",), units="count", dtype="int8")
-    unknown_mass: float = record_field("state", axes=(), units="1", dtype="float")
+    block: int = record_field("state", units="block")
+    site_start: int = record_field("state", units="site")
+    positions: NDArray[np.int64] = record_field("obs", units="bp")
+    kept: NDArray[np.bool_] = record_field("state")
+    calls: NDArray[np.int8] = record_field("call")
+    alt_probability: NDArray[np.float64] = record_field("state", units="probability")
+    support: NDArray[np.float64] = record_field("report", units="count")
+    has_depth: NDArray[np.bool_] = record_field("state")
+    unknown_slots: NDArray[np.int8] = record_field("state", units="count")
+    unknown_mass: float = record_field("state")
 
     def __post_init__(self) -> None:
         for name in ("positions", "kept", "calls", "alt_probability", "support", "has_depth", "unknown_slots"):
@@ -427,12 +438,12 @@ class PartnerChange:
     """Row ``row`` at the junction before block ``block`` (component-local, 1 .. B-1): its local rows on blocks
     block - 1 and block, and its partner founder rows there (disjoint, both non-empty)."""
 
-    row: int = record_field("report", axes=(), units="1", dtype="int")
-    block: int = record_field("report", axes=(), units="block", dtype="int")
-    left_local_row: int = record_field("report", axes=(), units="1", dtype="int")
-    right_local_row: int = record_field("report", axes=(), units="1", dtype="int")
-    left_partners: tuple[int, ...] = record_field("report", axes=(), units="1", dtype="tuple[int, ...]")
-    right_partners: tuple[int, ...] = record_field("report", axes=(), units="1", dtype="tuple[int, ...]")
+    row: int = record_field("report")
+    block: int = record_field("report", units="block")
+    left_local_row: int = record_field("report")
+    right_local_row: int = record_field("report")
+    left_partners: tuple[int, ...] = record_field("report")
+    right_partners: tuple[int, ...] = record_field("report")
 
 
 def partner_changes(rows: ArrayLike) -> tuple[PartnerChange, ...]:

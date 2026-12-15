@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, TypeVar
 
-import numba
 import numpy as np
 
 from haplotype_reconstruction.core.ties import BlockQuanta, TieCounter, class_sort, fixed_policy
@@ -149,17 +148,10 @@ def _readonly(array):
 
 @kernel(
     overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-        ),
+        "i64[2], i64[2]",
+        "i64[2]:ro, i64[2]:ro",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _canonical_panel_kernel(haplotypes, assignments):
     """Stable insertion sort of the rows by their int8 bytes compared as unsigned values
@@ -211,16 +203,7 @@ def _canonical_panel_kernel(haplotypes, assignments):
     return canonical_haplotypes, canonical_assignments, canonical_bytes, inverse
 
 
-@kernel(
-    overloads=(
-        (numba.types.Array(numba.boolean, 2, "C", readonly=False),),
-        (numba.types.Array(numba.int64, 2, "C", readonly=False),),
-        (numba.types.Array(numba.uint8, 2, "C", readonly=False),),
-        (numba.types.Array(numba.int64, 2, "C", readonly=True),),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="b[2]|i64[2]|u8[2]|i64[2]:ro", cache=True, nogil=True)
 def lexicographic_row_order(rows):
     """The stable lexicographic order of a panel's rows compared numerically, first site most significant: the
     permutation ``np.lexsort(rows.T[::-1])``, computed by one compiled insertion sort."""
@@ -258,19 +241,11 @@ def _state_pairs(k):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int64, 1, "C", readonly=readonly),
-            numba.types.Array(numba.int32, 1, "C", readonly=readonly),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.int64,
-        )
-        for readonly in (False, True)
+    overloads=(
+        "i64[1], i32[1], i64[1], i64[1]:ro, i64[1]:ro, i64",
+        "i64[1]:ro, i32[1]:ro, i64[1], i64[1]:ro, i64[1]:ro, i64",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _remap_tie_states(offsets, states, inverse, first, second, k):
     """Relabel tied states by the founder permutation; preserve sorted membership per sample."""
@@ -293,22 +268,11 @@ def _remap_tie_states(offsets, states, inverse, first, second, k):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int16, 1, "C", readonly=ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=inv_ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.int64,
-        )
-        for ro in (False, True)
-        for inv_ro in (False, True)
+    overloads=(
+        "i16[1], i16[1], i32[1], i32[1], i64[1]:?, i64[1]:ro, i64[1]:ro, i64",
+        "i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro, i64[1]:?, i64[1]:ro, i64[1]:ro, i64",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _remap_bin_assignments_kernel(seg_a, seg_b, tie_offsets, tie_states, inverse, first, second, k):
     """Relabel RLE segment pairs and tied state indices by the canonical founder permutation."""
@@ -375,23 +339,11 @@ def remap_bin_assignments(rle: BinAssignments, inverse: np.ndarray) -> BinAssign
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=ro),
-            numba.types.Array(numba.int16, 1, "C", readonly=ro),
-            numba.types.Array(numba.int8, 1, "C", readonly=ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int32, 1, "C", readonly=ro),
-            numba.types.Array(numba.int64, 1, "C", readonly=s_ro),
-        )
-        for ro in (False, True)
-        for s_ro in (False, True)
+    overloads=(
+        "i32[1]*3, i16[1], i16[1], i8[1], i32[1], i32[1], i64[1]:?",
+        "i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i8[1]:ro, i32[1]:ro, i32[1]:ro, i64[1]:?",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _subset_bin_assignments_kernel(
     seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, seg_cat, tie_offsets, tie_states, samples
@@ -530,7 +482,7 @@ def restricted(solution: FixedKSolution, samples: np.ndarray) -> FixedKSolution:
     )
 
 
-@kernel(overloads=((numba.types.Array(numba.uint8, 2, "C", readonly=False),),), cache=True, nogil=True)
+@kernel(overloads="u8[2]", cache=True, nogil=True)
 def _compact_ties(mask):
     offsets = np.zeros(len(mask) + 1, dtype=np.int64)
     for sample in range(len(mask)):
@@ -580,39 +532,11 @@ def solution_tie_mask(solution: FixedKSolution) -> np.ndarray:
 
 @kernel(
     overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-            numba.types.Omitted(None),
-            numba.types.Omitted(None),
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-            numba.types.none,
-            numba.types.none,
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.int64,
-            numba.types.none,
-            numba.types.none,
-        ),
+        "i64[2]:?, i64, i64[1]:ro, i32[1]:ro",
+        "i64[2], i64, omit(None), omit(None)",
+        "i64[2]:?, i64, none, none",
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def assignment_tie_mask(assignments, k, offsets=None, states=None):
     """Full state membership; explicit multi-state segments replace the singleton pair."""
@@ -696,21 +620,125 @@ def deduplicate(
         previous = unique.get(solution.key)
         if previous is None or solution.nll < previous.nll - q:
             unique[solution.key] = solution
+        elif solution.fixed_point and not previous.fixed_point and not previous.nll < solution.nll - q:
+            unique[solution.key] = solution
     ordered = sort_solutions(unique.values(), quanta, reverse=reverse)
     return tuple(ordered if beam_width is None else ordered[:beam_width])
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-            numba.int64,
-            numba.types.Array(numba.uint8, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+def whole_block_bin_assignments(
+    k: int,
+    length: int,
+    assignments: np.ndarray,
+    tie_mask: np.ndarray | None = None,
+) -> BinAssignments:
+    """Wrap whole-block assignments (and optional ``tie_mask``) as a single-bin :class:`BinAssignments`."""
+    k = int(k)
+    length = int(length)
+    asg = np.ascontiguousarray(assignments, dtype=np.int64)
+    n = int(asg.shape[0])
+    bin_starts = _readonly(np.array([0], dtype=np.int64))
+    bin_stops = _readonly(np.array([length], dtype=np.int64))
+    seg_offsets = _readonly(np.arange(n + 1, dtype=np.int32))
+    seg_bstart = _readonly(np.zeros(n, dtype=np.int32))
+    seg_bstop = _readonly(np.ones(n, dtype=np.int32))
+    if tie_mask is None:
+        a = np.minimum(asg[:, 0], asg[:, 1]) if n else np.empty(0, dtype=np.int64)
+        b = np.maximum(asg[:, 0], asg[:, 1]) if n else np.empty(0, dtype=np.int64)
+        seg_a = _readonly(np.ascontiguousarray(a, dtype=np.int16))
+        seg_b = _readonly(np.ascontiguousarray(b, dtype=np.int16))
+        seg_cat = _readonly(np.ascontiguousarray((a >= k).astype(np.int8) + (b >= k).astype(np.int8)))
+        tie_offsets = _readonly(np.zeros(n + 1, dtype=np.int32))
+        tie_states = _readonly(np.empty(0, dtype=np.int32))
+        unknown_float = _readonly(np.ascontiguousarray(seg_cat, dtype=np.float64))
+        return BinAssignments(
+            k=k,
+            n_samples=n,
+            n_bins=1,
+            bin_starts=bin_starts,
+            bin_stops=bin_stops,
+            seg_offsets=seg_offsets,
+            seg_bstart=seg_bstart,
+            seg_bstop=seg_bstop,
+            seg_a=seg_a,
+            seg_b=seg_b,
+            seg_cat=seg_cat,
+            tie_offsets=tie_offsets,
+            tie_states=tie_states,
+            unknown_float=unknown_float,
+        )
+    mask = np.ascontiguousarray(tie_mask, dtype=np.uint8)
+    first, second = _state_pairs(k)
+    n_pairs = k * (k + 1) // 2
+    seg_a_arr = np.empty(n, dtype=np.int16)
+    seg_b_arr = np.empty(n, dtype=np.int16)
+    seg_cat_arr = np.empty(n, dtype=np.int8)
+    tie_off_arr = np.zeros(n + 1, dtype=np.int32)
+    unk_arr = np.empty(n, dtype=np.float64)
+    tie_chunks: list[np.ndarray] = []
+    tie_cursor = 0
+    for s in range(n):
+        active_states = np.flatnonzero(mask[s])
+        cnt = int(len(active_states))
+        if cnt == 0:
+            a_i = int(asg[s, 0])
+            b_i = int(asg[s, 1])
+            if b_i < a_i:
+                a_i, b_i = b_i, a_i
+            seg_a_arr[s] = a_i
+            seg_b_arr[s] = b_i
+            cat = (1 if a_i >= k else 0) + (1 if b_i >= k else 0)
+            seg_cat_arr[s] = cat
+            unk_arr[s] = float(cat)
+            tie_off_arr[s + 1] = tie_cursor
+        elif cnt == 1:
+            st = int(active_states[0])
+            a_i = int(first[st])
+            b_i = int(second[st])
+            seg_a_arr[s] = a_i
+            seg_b_arr[s] = b_i
+            cat = 0 if st < n_pairs else (1 if st < n_pairs + k else 2)
+            seg_cat_arr[s] = cat
+            unk_arr[s] = float(cat)
+            tie_off_arr[s + 1] = tie_cursor
+        else:
+            a_i = int(asg[s, 0])
+            b_i = int(asg[s, 1])
+            if b_i < a_i:
+                a_i, b_i = b_i, a_i
+            seg_a_arr[s] = a_i
+            seg_b_arr[s] = b_i
+            st0 = int(active_states[0])
+            seg_cat_arr[s] = 0 if st0 < n_pairs else (1 if st0 < n_pairs + k else 2)
+            n_unk = int(np.count_nonzero(active_states >= n_pairs)) + int(
+                np.count_nonzero(active_states >= n_pairs + k)
+            )
+            unk_arr[s] = float(n_unk) / float(cnt)
+            tie_chunks.append(active_states.astype(np.int32, copy=False))
+            tie_cursor += cnt
+            tie_off_arr[s + 1] = tie_cursor
+    tie_states_arr = (
+        np.concatenate(tie_chunks).astype(np.int32, copy=False) if tie_chunks else np.empty(0, dtype=np.int32)
+    )
+    return BinAssignments(
+        k=k,
+        n_samples=n,
+        n_bins=1,
+        bin_starts=bin_starts,
+        bin_stops=bin_stops,
+        seg_offsets=seg_offsets,
+        seg_bstart=seg_bstart,
+        seg_bstop=seg_bstop,
+        seg_a=_readonly(seg_a_arr),
+        seg_b=_readonly(seg_b_arr),
+        seg_cat=_readonly(seg_cat_arr),
+        tie_offsets=_readonly(tie_off_arr),
+        tie_states=_readonly(np.ascontiguousarray(tie_states_arr, dtype=np.int32)),
+        unknown_float=_readonly(unk_arr),
+    )
+
+
+@kernel(overloads="b[2], i64, u8[2]", cache=True, nogil=True)
 def _unknown_alleles_from_membership(observed, k, mask):
     """Exact Boolean carrier union, without per-founder fancy-index temporaries."""
     n, length = observed.shape
@@ -737,26 +765,11 @@ def _unknown_alleles_from_membership(observed, k, mask):
 
 
 @kernel(
-    overloads=tuple(
-        (
-            numba.int64,
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int16, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int32, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.int64, 1, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=o_ro),
-        )
-        for o_ro in (False, True)
+    overloads=(
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, "
+        "b[2]:?"
     ),
-    cache=True,
-    nogil=True,
+    cache=True, nogil=True,
 )
 def _unknown_alleles_binned(
     k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, tie_offsets, tie_states, first, second, observed
@@ -840,20 +853,7 @@ def unknown_alleles(
     return ~known
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.types.Array(numba.boolean, 2, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2]:?, b[2]", cache=True, nogil=True)
 def _known_content_bytes(haplotypes, unknown):
     k, length = haplotypes.shape
     masked = np.empty((k, length), dtype=np.uint8)
@@ -939,14 +939,7 @@ def whole_class_cut(
     return kept, cut
 
 
-@kernel(
-    overloads=(
-        (numba.types.Array(numba.int64, 2, "C", readonly=False),),
-        (numba.types.Array(numba.int64, 2, "C", readonly=True),),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2]:?", cache=True, nogil=True)
 def _unique_binary_indices(rows):
     # packbits compares truth values. Preserve its equivalence classes and keep-first rule.
     binary = rows != 0
@@ -998,28 +991,7 @@ def log_haplotype_set_count(n_sites: int, k: int) -> float:
     return result
 
 
-@kernel(
-    overloads=(
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=False),
-            numba.int64,
-            numba.types.Array(numba.uint8, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-        ),
-        (
-            numba.types.Array(numba.int64, 2, "C", readonly=True),
-            numba.int64,
-            numba.types.Array(numba.uint8, 2, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-            numba.types.Array(numba.int64, 1, "C", readonly=False),
-        ),
-    ),
-    cache=True,
-    nogil=True,
-)
+@kernel(overloads="i64[2]:?, i64, u8[2], i64[1]*3", cache=True, nogil=True)
 def state_membership(assignments, k, tie_mask, state_kind, state_first, state_second):
     """Compact full membership and actual founder pairs (K denotes the unknown copy)."""
     n_samples = assignments.shape[0]

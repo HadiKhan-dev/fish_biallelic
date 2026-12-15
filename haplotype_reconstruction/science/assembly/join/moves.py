@@ -26,6 +26,10 @@ KINDS = ("replace", "local", "onesided", "splice", "birth")
 REPLACE, LOCAL, ONESIDED, SPLICE, BIRTH = range(5)
 # Structural moves bounded per structural_bounds call (their per-sample values are held at once).
 MOVES_PER_CHUNK = 8192
+# Relative bound-vs-exact rounding slack (measured disagreement <= 1.2e-10 relative; strictly < 0.25 * IMPROVEMENT_RELATIVE
+# so -threshold + bound_eps <= -0.75 * threshold < 0.0, preventing 1-ULP zero-bound survivor explosions while
+# guaranteeing no improving move is ever excluded).
+_BOUND_RELATIVE = 2.5e-10
 
 
 class Moves:
@@ -301,6 +305,17 @@ def structural_move_bounds(forwards, moves, local_new, offsets, keep, limit=MOVE
     return result, kept
 
 
+def improvement_cutoff(current_score: float) -> tuple[float, float]:
+    """Return ``(threshold, bound_eps)`` for ``current_score = -2 LL``.
+
+    ``threshold = max(IMPROVEMENT_ABSOLUTE, IMPROVEMENT_RELATIVE * (1 + |score|))`` is the strict
+    improvement threshold; ``bound_eps = _BOUND_RELATIVE * (1 + |score|)`` is the two-region
+    summation-order rounding margin (strictly smaller than ``threshold`` so ``-threshold + bound_eps < 0``).
+    """
+    scale = 1.0 + abs(float(current_score))
+    return max(IMPROVEMENT_ABSOLUTE, IMPROVEMENT_RELATIVE * scale), _BOUND_RELATIVE * scale
+
+
 def lower_bounds(moves, forwards, likelihood, to_local, offsets, replaced=None):
     """Lower bound of every move's change of the join score -2 LL: -2 (sum_s U_s - LL(P)).
 
@@ -312,11 +327,10 @@ def lower_bounds(moves, forwards, likelihood, to_local, offsets, replaced=None):
     (PanelForwards.pool_bounds); the caller excludes the others."""
     totals = np.empty(len(moves))
     likelihood = float(likelihood)
-    eps = IMPROVEMENT_RELATIVE * (1.0 + abs(-2.0 * likelihood))
-    threshold = max(IMPROVEMENT_ABSOLUTE, eps)
+    threshold, bound_eps = improvement_cutoff(-2.0 * likelihood)
 
     def keep(sums):
-        return -2.0 * (sums - likelihood) <= -threshold + eps
+        return -2.0 * (sums - likelihood) <= -threshold + bound_eps
 
     sample_bounds = {}
     pool = moves.pool_moves
@@ -362,9 +376,12 @@ def best_improvement(
     admissible panel, including flat neighbors. It does not widen the bounded search
     or make a non-improving move eligible for acceptance.
     """
-    eps = IMPROVEMENT_RELATIVE * (1.0 + abs(float(current_score)))
-    threshold = max(IMPROVEMENT_ABSOLUTE, eps)
-    survivors = np.flatnonzero(bounds <= -threshold + eps)
+    threshold, bound_eps = improvement_cutoff(current_score)
+    # Without an observer, only moves that can strictly improve (bound <= -threshold + bound_eps < 0) survive.
+    # With an observer (terminal plateau tracking), exact-tie flat neighbors (bound <= +bound_eps) are retained
+    # so 1-ULP sum-order drift or small |LL| never drops them, and scored only if no improving move exists.
+    cutoff = bound_eps if observe is not None else -threshold + bound_eps
+    survivors = np.flatnonzero(bounds <= cutoff)
     if not len(survivors):
         return None, 0, 0
     keys = canonical[survivors]
@@ -375,8 +392,11 @@ def best_improvement(
     best_change = None
     scored = 0
     for move in order.tolist():
-        limit = -threshold if best_change is None else min(-threshold, best_change + reach)
-        if bounds[move] > limit + eps:
+        if best_change is None:
+            limit = 0.0 if observe is not None else -threshold
+        else:
+            limit = min(-threshold, best_change + reach)
+        if bounds[move] > limit + bound_eps:
             break
         panel = materialize(move)
         key = signature(panel)
@@ -423,6 +443,7 @@ __all__ = [
     "Moves",
     "replaced_row",
     "structural_move_bounds",
+    "improvement_cutoff",
     "lower_bounds",
     "best_improvement",
     "improves",

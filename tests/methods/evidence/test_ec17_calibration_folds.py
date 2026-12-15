@@ -28,7 +28,8 @@ def _data(rng, n=5, length=800):
 
 def _reference(counts, positions, config):
     width = config.maximum_fit_depth + 1
-    training = (positions // config.fold_window_bp) % 4 < 2
+    # A09-09: folds are palindromic H|T|T|H physical cycles over [p_lo, p_hi].
+    training, _ = _fold_assignment(positions, config)
     depth = counts.sum(axis=2)
     alt = counts[:, :, 1]
     admitted = (depth > 0) & (depth <= config.maximum_fit_depth)
@@ -67,13 +68,13 @@ def test_folds_are_physical_and_complete_cells_are_conserved(rng):
     train, held, _, _, used, _ = histograms(counts, positions, config)
     assert train.sum() + held.sum() == used
     shifted = positions.copy()
-    shifted[5] += 3  # stays in window 0
+    shifted[5] += 3  # stays in the outer held quarter (A09-09 palindromic folds)
     assert_array_equal(histograms(counts, shifted, config)[0], train)
     moved = positions.copy()
-    moved[:100] += 2000  # window 0 (training) -> window 2 (held out); fold membership is per site
+    moved[100:200] += 2000  # interior training window -> interior held window (endpoints unchanged)
     train2, held2, _, _, _, _ = histograms(counts, moved, config)
-    first = counts[:, :100].sum(axis=2)
-    moved_cells = int(((first > 0) & (first <= 48)).sum())
+    slab = counts[:, 100:200].sum(axis=2)
+    moved_cells = int(((slab > 0) & (slab <= 48)).sum())
     assert train2.sum() == train.sum() - moved_cells and held2.sum() == held.sum() + moved_cells
 
 
@@ -85,12 +86,13 @@ def test_held_out_stretch_scores_sum_the_predictive_table(rng):
     scores, exposure = block_scores(counts, positions, config, depth, alt, [model])
     table = log_predictive(model, depth, alt)
     lookup = {(int(d), int(a)): c for c, (d, a) in enumerate(zip(depth, alt, strict=True))}
-    held = (positions // 20_000) % 4 >= 2
-    stretches = np.unique(positions[held] // 80_000)
+    training, stretch_ids = _fold_assignment(positions, config)
+    held = ~training
+    stretches = np.unique(stretch_ids[held])
     expected = np.zeros(len(stretches))
     cells = np.zeros(len(stretches), int)
     for site in np.flatnonzero(held):
-        row = int(np.searchsorted(stretches, positions[site] // 80_000))
+        row = int(np.searchsorted(stretches, stretch_ids[site]))
         for s in range(counts.shape[0]):
             d, a = int(counts[s, site].sum()), int(counts[s, site, 1])
             if 0 < d <= 48:
@@ -178,8 +180,13 @@ def test_short_contig_interior_gap_uses_symmetric_rank_quarters():
     assert_array_equal(train_m, train_mask[::-1])
     assert_array_equal(stretch_m[~train_m], 1 - stretch[~train_mask][::-1])
 
-    # Standard mode is preserved verbatim whenever standard folds already span both train and held-out.
+    # A09-09: all contigs (including those straddling absolute 2 Mb coordinate boundaries) use mirror-symmetric
+    # palindromic H|T|T|H cycles anchored to [p_lo, p_hi].
     straddle = np.array([1_500_000, 1_800_000, 2_100_000, 2_400_000], dtype=np.int64)
     train_s, stretch_s = _fold_assignment(straddle, config)
-    assert_array_equal(train_s, [True, True, False, False])
-    assert_array_equal(stretch_s, [-1, -1, 0, 0])
+    assert_array_equal(train_s, [False, True, True, False])
+    assert_array_equal(stretch_s, [0, -1, -1, 1])
+    straddle_m = 4_000_000 - straddle[::-1]
+    train_sm, stretch_sm = _fold_assignment(straddle_m, config)
+    assert_array_equal(train_sm, train_s[::-1])
+    assert_array_equal(stretch_sm[~train_sm], 1 - stretch_s[~train_s][::-1])

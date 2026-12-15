@@ -123,11 +123,9 @@ class PairSharing:
     """
 
     __payload_view__: ClassVar[bool] = True
-    sample_ids: tuple[str, ...] = record_field("obs", axes=("N",), dtype="str", stored=False)
-    contigs: tuple[str, ...] = record_field("obs", axes=("C",), dtype="str", stored=False)
-    lengths: NDArray[np.float64] = record_field(
-        "report", axes=("P", "6"), units="Morgans", dtype="float64", stored=False
-    )
+    sample_ids: tuple[str, ...] = record_field("obs", stored=False)
+    contigs: tuple[str, ...] = record_field("obs", stored=False)
+    lengths: NDArray[np.float64] = record_field("report", units="Morgans", stored=False)
 
     def __post_init__(self) -> None:
         n_samples = len(self.sample_ids)

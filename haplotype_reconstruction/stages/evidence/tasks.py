@@ -25,12 +25,33 @@ __all__ = ["run_contig", "task"]
 
 
 def _search_alleles_reversed(ref: Iterable[str], alt: Iterable[str]) -> bool:
-    # The first distinct nucleotide pair chooses one frame for the contig. A
-    # global REF/ALT exchange toggles this bit, even for self-complementary panels.
-    for ref_base, alt_base in zip(ref, alt, strict=True):
-        first, second = ref_base.upper(), alt_base.upper()
-        if first != second:
-            return first > second
+    """Choose a canonical allele frame that toggles under global REF/ALT exchange and stays invariant under
+    chromosome mirroring (reversing site order). Inspects symmetric outer pairs (i, n - 1 - i) and selects the
+    smaller unordered nucleotide pair key (swap-invariant); balanced opposing pairs skip inward."""
+    ref_list = list(ref)
+    alt_list = list(alt)
+    if len(ref_list) != len(alt_list):
+        raise ValueError("ref and alt must have equal length")
+    n = len(ref_list)
+    for i in range((n + 1) // 2):
+        j = n - 1 - i
+        a1, b1 = ref_list[i].upper(), alt_list[i].upper()
+        a2, b2 = ref_list[j].upper(), alt_list[j].upper()
+        ok1 = a1 != b1
+        ok2 = (j != i) and (a2 != b2)
+        if not ok1 and not ok2:
+            continue
+        if ok1 and not ok2:
+            return a1 > b1
+        if ok2 and not ok1:
+            return a2 > b2
+        key1 = (a1, b1) if a1 < b1 else (b1, a1)
+        key2 = (a2, b2) if a2 < b2 else (b2, a2)
+        if key1 != key2:
+            return (a1 > b1) if key1 < key2 else (a2 > b2)
+        bit1, bit2 = a1 > b1, a2 > b2
+        if bit1 == bit2:
+            return bit1
     return False
 
 
@@ -69,12 +90,15 @@ def run_contig(
         reads, reversed_alleles = decoded.pop()
     else:
         reads = source.reads(contig, team)
-        ref, alt, _ = source.site_alleles(contig, reads.positions[:1])
+        end_pos = reads.positions[[0, -1]] if len(reads.positions) > 1 else reads.positions[:1]
+        ref, alt, _ = source.site_alleles(contig, end_pos)
         reversed_alleles = _search_alleles_reversed(ref, alt)
+    n_samples = reads.n_samples
+
     def cohort_windows(function, windows):
         # The 116-library TroMau contigs used 85% of two seats in the
         # archived exact LOO replay. Wider leases stall on tile gathering.
-        if reads.n_samples <= 128 and len(windows) <= 84:
+        if n_samples <= 128 and len(windows) <= 84:
             with thread_team(cap=2) as width, budget_context(CpuBudget.fixed(width)):
                 return threaded_each(function, windows)
         return threaded_each(function, windows)
@@ -92,8 +116,13 @@ def run_contig(
     return derivation
 
 
+# Evidence contig work (VCF decode, site QC, read calibration, LOO frequencies, site info) saturates at ~2-4 threads;
+# right-sizing max_cores lets the scheduler open more contig lanes on wide nodes (A35-06).
+_EVIDENCE_MAX_CORES = 4
+
+
 def task(key, context) -> Task:
-    """Declare one production evidence contig with its unchanged runtime team."""
+    """Declare one production evidence contig with a right-sized core lease."""
     from ...core.errors import SettingsError
 
     if context.source is None:
@@ -101,5 +130,5 @@ def task(key, context) -> Task:
     return Task(key, run_contig,
                 args=(context.root, context.source, key.scope, context.resolved.parameters.evidence),
                 outputs=(RecordKey(key.scope, records.EVIDENCE),),
-                resources=ResourceRequest(min_cores=1, max_cores=context.cores),
+                resources=ResourceRequest(min_cores=1, max_cores=min(max(1, int(context.cores)), _EVIDENCE_MAX_CORES)),
                 affinity=key.scope, thread_argument="team")

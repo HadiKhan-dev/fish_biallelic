@@ -2,8 +2,7 @@
 
 Per painted component with observed non-uniform selected-marker evidence: at most ``markers_per_bin`` evenly spaced
 selected markers per painting bin with founder ``named_alleles`` and ``bin_sizes``, the released painted
-``state_classes``, and the meiotic switch probability and fallback-rate bp per bin boundary. Also retains
-``path_correlation`` and ``scalar_emissions`` for the painting-based map-scale diagnostic.
+``state_classes``, and the meiotic switch probability and fallback-rate bp per bin boundary.
 
 Method: docs/methods/pedigree.md#preparation-markers-and-source-factors
 """
@@ -14,24 +13,23 @@ from collections.abc import Callable
 
 import numpy as np
 
-from haplotype_reconstruction.science.painting.parameters import NOMINAL_WINDOW_SITES, PaintingParameters
-
 from ...contracts.evidence import ContigEvidence
 from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.likelihoods import gather_likelihoods
 from ...contracts.painting import ComponentPainting, Painting, TrackStatus
 from ...contracts.pedigree import PreparedChromosome, PreparedComponent
 from ...core.errors import InputError
-from ..painting import api as painting_hmm
 from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from ..shared.recombination import haldane_fraction
-from .numerical_parameters import SELECTOR_SWITCH_FLOOR
-from .scoring_parameters import PreparationParameters
+from .parameters import PreparationParameters
 
-# Painting tracks whose class is not an anchored founder identity (painting TrackStatus values).
+# Painting tracks whose class is not an anchored whole-path founder identity (painting TrackStatus values).
 _BACKGROUND_STATUS = TrackStatus.BACKGROUND
 _UNANCHORED_STATUS = TrackStatus.UNANCHORED_TRAJECTORY
+_LOCAL_ALLELE_EQUIVALENCE_STATUS = TrackStatus.LOCAL_ALLELE_EQUIVALENCE
+SELECTOR_SWITCH_FLOOR = 1e-15
+_EVIDENCE_CHECK_CHUNK = 256
 OMITTED = "no_observed_nonuniform_component_evidence"
 
 
@@ -83,54 +81,14 @@ def _evidence_sites(evidence_positions: np.ndarray, positions: np.ndarray, *, co
     return indices.astype(np.int64)
 
 
-def path_correlation(painting: Painting) -> float:
-    """r of the painting's PATH strength, (path_divisor - 1) / (NOMINAL_WINDOW_SITES - 1), the strength at which the
-    pedigree map-scale diagnostic reads the painting's evidence (painting.calibration.correlation)."""
-    return (float(painting.path_divisor) - 1.0) / (NOMINAL_WINDOW_SITES - 1)
-
-
-def scalar_emissions(
-    likelihoods,
-    observed,
-    sites: np.ndarray,
-    samples: slice,
-    alt_probability: np.ndarray,
-    background_frequency: np.ndarray,
-    bin_starts: np.ndarray,
-    bin_stops: np.ndarray,
-    config: PaintingParameters,
-    *,
-    cohort: np.ndarray,
-    robustness_epsilon: float,
-    allele_misread: float = 0.0,
-    site_correlation: float,
-    parts=None,
-    columns=None,
-    window_index: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Tempered scalar label emissions of one sample batch (painting.emissions.EmissionBuilder; ``cohort`` float64
-    [L, 3] bound by the caller): binned log emissions of the mixed window divided by the reference window's design
-    effect at ``site_correlation``, with the observed flags and informative sites. Used by the map-scale read builder."""
-    if parts is not None or columns is not None:
-        raise InputError("the pedigree's source emissions take whole bins of contig columns")
-    values, seen = painting_hmm.gather_sites(likelihoods, observed, sites, samples)
-    values = painting_hmm.mix_window(values, background_likelihoods(values, gather_laws(cohort, sites, samples)),
-                                     robustness_epsilon, allele_misread)
-    emissions = painting_hmm.binned_emissions(
-        values, seen, alt_probability, background_frequency, bin_starts, bin_stops, log_floor=config.emission_log_floor
-    )
-    w_idx = (
-        np.arange(len(bin_starts), dtype=np.int64)
-        if window_index is None
-        else np.asarray(window_index, dtype=np.int64)
-    )
-    emissions /= painting_hmm.design_effect(values, seen, bin_starts, site_correlation, w_idx)[:, None, :]
-    return emissions, seen, painting_hmm.informative_sites(values, seen)
-
-
 def released_state_classes(painted: ComponentPainting) -> np.ndarray:
-    """int16 [N, B, 2]: released painted classes (-1 where a track is not released, BACKGROUND or unanchored)."""
-    unknown = (painted.status == _BACKGROUND_STATUS) | (painted.status == _UNANCHORED_STATUS)
+    """int16 [N, B, 2]: released anchored whole-path painted classes (-1 where a track is not released,
+    BACKGROUND, unanchored, or stage-2 LOCAL_ALLELE_EQUIVALENCE carrying a bin-local IBS key)."""
+    unknown = (
+        (painted.status == _BACKGROUND_STATUS)
+        | (painted.status == _UNANCHORED_STATUS)
+        | (painted.status == _LOCAL_ALLELE_EQUIVALENCE_STATUS)
+    )
     released = np.where(unknown, -1, painted.classes).astype(np.int64)
     return np.ascontiguousarray(np.transpose(released, (0, 2, 1)).astype(np.int16))
 
@@ -155,12 +113,16 @@ def _prepare_component(
         return None
     marker_sites = sites[chosen]
     claim_threads()
-    raw_gl = gather_likelihoods(evidence.likelihoods, marker_sites)
-    gl = mix_likelihoods(
-        raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, marker_sites)), robustness_epsilon, allele_misread,
-    )
-    has_evidence = bool(np.any((gl[..., 0] != gl[..., 1]) | (gl[..., 1] != gl[..., 2])))
-    del raw_gl, gl
+    has_evidence = False
+    for lo in range(0, len(marker_sites), _EVIDENCE_CHECK_CHUNK):
+        sub = marker_sites[lo : lo + _EVIDENCE_CHECK_CHUNK]
+        raw_gl = gather_likelihoods(evidence.likelihoods, sub)
+        gl = mix_likelihoods(
+            raw_gl, background_likelihoods(raw_gl, gather_laws(cohort, sub)), robustness_epsilon, allele_misread,
+        )
+        if bool(np.any((gl[..., 0] != gl[..., 1]) | (gl[..., 1] != gl[..., 2]))):
+            has_evidence = True
+            break
     if not has_evidence:
         return None
     # One meiosis's Haldane recombination fraction between adjacent bin centres, kept within [floor, 1/2].

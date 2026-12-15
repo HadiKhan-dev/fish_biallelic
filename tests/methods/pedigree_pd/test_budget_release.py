@@ -46,7 +46,7 @@ def test_no_prepared_bins_abstain_and_fitted_model_contents_bind_the_derivation(
     assert result.second_set.shape == (4, 4) and not np.any(result.second_set)
     assert result.set_risk.shape == (4,)
     ids = ("a", "b", "x", "y")
-    deps = records.PedigreeDependencies("all", (("c", "p"),), (("c", "e"),), "scale", records.fitted_assets())
+    deps = records.PedigreeDependencies("all", (("c", "p"),), (("c", "e"),), records.fitted_assets())
     parameters = builders.fast_parameters()
     one = records.expected(parameters, ids, ("c",), (), deps)
     other = records.expected(parameters, ids, ("c",), (), replace(deps, fitted_assets="other fitted curves"))
@@ -55,7 +55,7 @@ def test_no_prepared_bins_abstain_and_fitted_model_contents_bind_the_derivation(
 
 @pytest.mark.method_unit("pd18")
 def test_competing_paths_withdraw_only_the_implicated_edges_and_dependent_answers():
-    from haplotype_reconstruction.science.pedigree.budget.competition import GENERATION_SCALE, withhold
+    from haplotype_reconstruction.science.pedigree.budget.graph_release import GENERATION_SCALE, withhold
 
     # A weak pair at 0 supports the direction of singleton 1, which in turn excludes a reverse edge at 2.
     # A weak individual edge at 3 is the reverse-direction exclusion at 4. Pair 5 is corroborated.
@@ -146,13 +146,28 @@ def test_second_parent_set_roundtrip_keeps_count_uncertainty_and_only_one_edge(t
 
 @pytest.mark.method_unit("pd18", "pd20")
 def test_second_parent_candidates_must_be_individually_graph_compatible():
-    from haplotype_reconstruction.science.pedigree.budget.second import feasible
+    from haplotype_reconstruction.science.pedigree.budget import parameters, second_set
 
-    # Child 1 is the parent of 2 and grandparent of 3. Neither can also be a parent of 1.
-    edges = np.array([[-1, -1], [0, -1], [1, -1], [2, -1], [-1, -1], [-1, -1]], dtype=np.int32)
-    membership = np.array([False, False, False, False, True, True])
-    assert feasible(edges, 1, membership)
-    for relative in (2, 3):
-        proposed = membership.copy()
-        proposed[relative] = True
-        assert not feasible(edges, 1, proposed)
+    # Child 1 (anchor 0) is the parent of 2 and grandparent of 3. Neither descendant can enter 1's second-parent set.
+    n, b = 7, 20
+    ends = np.array([b], dtype=np.int64)
+    raw = np.empty((n, b, 2), dtype=np.int16)
+    raw[0, :] = [0, 1]  # anchor of 1 and parent of pair 6
+    raw[1, :] = [0, 2]  # partial target needing allele 2
+    raw[2, :] = [2, 3]  # child of 1 — matches allele 2, must be excluded as descendant!
+    raw[3, :] = [2, 4]  # grandchild of 1 — matches allele 2, must be excluded as descendant!
+    raw[4, :] = [2, 5]  # valid candidate 1
+    raw[5, :] = [2, 6]  # valid candidate 2
+    raw[6, :] = [0, 7]  # corroborated pair child of (0, 5) so pairs > 0
+    d = np.zeros((n, n, 8), dtype=np.int32)
+    d[:, :, parameters.D_KNOWN] = b
+    np.fill_diagonal(d[:, :, parameters.D_KNOWN], 0)
+    x = np.zeros((n, parameters.X_WIDTH))
+    x[:, parameters.X_SINGLE_DONOR] = -1.0
+    p_prop = np.full((n, 2), -1, dtype=np.int32)
+    p_prop[6] = [0, 5]
+    kind = np.array([1, 3, 3, 3, -1, -1, 0], dtype=np.int32)
+    edges = np.array([[-1, -1], [0, -1], [1, -1], [2, -1], [-1, -1], [-1, -1], [0, 5]], dtype=np.int32)
+    members, _ = second_set.propose(x, p_prop, d, b, raw, ends, kind, edges, (0.0, 0.0, 0.0, np.zeros(n)))
+    assert not members[1, 1] and not members[1, 2] and not members[1, 3]
+    assert members[1, 4] and members[1, 5]

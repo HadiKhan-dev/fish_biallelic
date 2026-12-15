@@ -31,8 +31,6 @@ __all__ = [
     "MemoHits",
     "SelectionSummary",
     "BlockSelection",
-    "SelectionProposals",
-    "SelectionSelected",
 ]
 
 
@@ -40,7 +38,9 @@ __all__ = [
 class PathFit:
     """A fitted (panel, frequencies) of a block.
 
-    panel: int64[K, L] binary rows in canonical (lexicographic) order; frequencies: float64[K]
+    panel: int64[K, L] binary rows in the canonical search allele frame (lexicographic order,
+    reversed when ``search_alleles_reversed=True`` so REF/ALT row identity stays equivariant);
+    frequencies: float64[K]
     (sum 1). allele_probability: float64[K, L] probability of ALT per founder allele (the exact
     one-bit conditional posterior); occupancy: float64[K, L] expected copies per site (both are
     None while a fit is restored from a memo). log_likelihood, objective (log_likelihood +
@@ -59,26 +59,20 @@ class PathFit:
     snap_ties: the snap steps decided inside a tie class (by content).
     """
 
-    panel: NDArray[np.int64] = record_field("state", axes=("K", "L_kept"), units="1", dtype="int64")
-    frequencies: NDArray[np.float64] = record_field("state", axes=("K",), units="probability", dtype="float64")
-    allele_probability: NDArray[np.float64] | None = record_field(
-        "state", axes=("K", "L_kept"), units="probability", dtype="float64"
-    )
-    occupancy: NDArray[np.float64] | None = record_field("state", axes=("K", "L_kept"), units="copies", dtype="float64")
-    log_likelihood: float = record_field("state", axes=(), units="nats", dtype="float64")
-    objective: float = record_field("state", axes=(), units="nats", dtype="float64")
-    converged: bool = record_field("state", axes=(), units="1", dtype="bool")
-    termination: str = record_field("state", axes=(), units="1", dtype="str")
-    selected: str = record_field("state", axes=(), units="1", dtype="str", default="endpoint")
-    selected_update: int = record_field("state", axes=(), units="1", dtype="int", default=-1)
-    endpoint_selection: float | None = record_field(
-        "state", axes=(), units="nats", dtype="float64 | None", default=None
-    )
-    selected_selection: float | None = record_field(
-        "state", axes=(), units="nats", dtype="float64 | None", default=None
-    )
-    context_snaps: int = record_field("state", axes=(), units="1", dtype="int", default=0)
-    snap_ties: int = record_field("state", axes=(), units="1", dtype="int", default=0)
+    panel: NDArray[np.int64] = record_field("state", storage_dtype=np.int8)
+    frequencies: NDArray[np.float64] = record_field("state", units="probability")
+    allele_probability: NDArray[np.float64] | None = record_field("state", units="probability")
+    occupancy: NDArray[np.float64] | None = record_field("state", units="copies")
+    log_likelihood: float = record_field("state", units="nats")
+    objective: float = record_field("state", units="nats")
+    converged: bool = record_field("state")
+    termination: str = record_field("state")
+    selected: str = record_field("state", default="endpoint")
+    selected_update: int = record_field("state", default=-1)
+    endpoint_selection: float | None = record_field("state", units="nats", default=None)
+    selected_selection: float | None = record_field("state", units="nats", default=None)
+    context_snaps: int = record_field("state", default=0)
+    snap_ties: int = record_field("state", default=0)
 
     @property
     def update_backstop(self) -> bool:
@@ -93,18 +87,13 @@ class RoundTrace:
     """One search round: proposals per kind, refits, K before and of the best refit, its gain,
     kind and rank within its kind."""
 
-    proposals: tuple[tuple[str, int], ...] = record_field(
-        "state", axes=(), units="1", dtype="tuple[tuple[str, int], ...]"
-    )
-    refits: int = record_field("state", axes=(), units="1", dtype="int")
-    old_k: int = record_field("state", axes=(), units="1", dtype="int")
-    best_k: int = record_field("state", axes=(), units="1", dtype="int")
-    gain: float = record_field("state", axes=(), units="nats", dtype="float64")
-    kind: str = record_field("state", axes=(), units="1", dtype="str")
-    winner_rank: int = record_field("state", axes=(), units="1", dtype="int")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    proposals: tuple[tuple[str, int], ...] = record_field("state")
+    refits: int = record_field("state")
+    old_k: int = record_field("state")
+    best_k: int = record_field("state")
+    gain: float = record_field("state", units="nats")
+    kind: str = record_field("state")
+    winner_rank: int = record_field("state")
 
 
 @dataclass(frozen=True)
@@ -115,21 +104,16 @@ class SearchOutcome:
     reached the incumbent's panel, from which the search then continued."""
 
     schema: int = schema_field(1)
-    fit: PathFit = record_field("state", axes=(), units="1", dtype="PathFit")
-    selection_objective: float = record_field("state", axes=(), units="nats", dtype="float64")
-    trace: tuple[RoundTrace, ...] = record_field("state", axes=(), units="1", dtype="tuple[RoundTrace, ...]")
-    search_start: str = record_field("state", axes=(), units="1", dtype="str")
-    round_backstop: bool = record_field("state", axes=(), units="1", dtype="bool")
-    context_founders: int | None = record_field("state", axes=(), units="1", dtype="int | None")
-    free_rows: int = record_field("state", axes=(), units="1", dtype="int")
-    input_key: str = record_field("state", axes=(), units="1", dtype="str")
-    work: tuple[tuple[str, int], ...] = record_field(
-        "diagnostic", axes=(), units="1", dtype="tuple[tuple[str, int], ...]"
-    )
-    start_was_incumbent_panel: bool = record_field("state", axes=(), units="1", dtype="bool", default=False)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    fit: PathFit = record_field("state")
+    selection_objective: float = record_field("state", units="nats")
+    trace: tuple[RoundTrace, ...] = record_field("state")
+    search_start: str = record_field("state")
+    round_backstop: bool = record_field("state")
+    context_founders: int | None = record_field("state")
+    free_rows: int = record_field("state")
+    input_key: str = record_field("state")
+    work: tuple[tuple[str, int], ...] = record_field("diagnostic")
+    start_was_incumbent_panel: bool = record_field("state", default=False)
 
 
 @dataclass(frozen=True)
@@ -140,15 +124,15 @@ class PathRelease:
     unknown_slots int8[N]; unknown_mass float; favourable_band_cells: observed carrier cells whose
     gain lies inside the favourable band (diagnostic; defaults to zero)."""
 
-    calls: NDArray[np.int8] = record_field("call", axes=("K", "L_kept"), units="1", dtype="int8")
-    probability: NDArray[np.float64] = record_field("state", axes=("K", "L_kept"), units="probability", dtype="float64")
-    supporters: NDArray[np.int64] = record_field("state", axes=("K", "L_kept"), units="count", dtype="int64")
-    unknown_copy_fraction: float = record_field("report", axes=(), units="probability", dtype="float64")
-    has_depth: NDArray[np.bool_] = record_field("state", axes=("N",), units="1", dtype="bool")
-    unknown_slots: NDArray[np.int8] = record_field("state", axes=("N",), units="copies", dtype="int8")
-    unknown_mass: float = record_field("state", axes=(), units="1", dtype="float")
-    favourable_band_cells: int = record_field("diagnostic", axes=(), units="1", dtype="int", default=0)
-    context_cells: int = record_field("state", axes=(), units="1", dtype="int", default=0)
+    calls: NDArray[np.int8] = record_field("call")
+    probability: NDArray[np.float64] = record_field("state", units="probability")
+    supporters: NDArray[np.int64] = record_field("state", units="count", storage_dtype=np.int32)
+    unknown_copy_fraction: float = record_field("report", units="probability")
+    has_depth: NDArray[np.bool_] = record_field("state")
+    unknown_slots: NDArray[np.int8] = record_field("state", units="copies")
+    unknown_mass: float = record_field("state")
+    favourable_band_cells: int = record_field("diagnostic", default=0)
+    context_cells: int = record_field("state", default=0)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -157,22 +141,19 @@ class PathRelease:
 @dataclass(frozen=True)
 class BankSummary:
     """bank_rows: distinct candidate rows; fitted_starts / scored: novel starts fitted and
-    panels admitted; selected_k: the BIC-selected K; rounds: neighbourhood rounds; budget_bound:
-    a reported backstop was hit (start, score or round backstop). selected_tied:
-    members of the final BIC tie set (all join the bank); starts: distinct path-search starts (the
+    panels admitted; selected_k: the selected K (marginal-likelihood winner); rounds: neighbourhood
+    rounds; budget_bound: a reported backstop was hit (start, score or round backstop). selected_tied:
+    members of the final selection tie set (all join the bank); starts: distinct path-search starts (the
     cavity-best tie set over all sources). Both default to 1."""
 
-    bank_rows: int = record_field("state", axes=(), units="1", dtype="int")
-    fitted_starts: int = record_field("state", axes=(), units="1", dtype="int")
-    scored: int = record_field("state", axes=(), units="1", dtype="int")
-    selected_k: int = record_field("state", axes=(), units="1", dtype="int")
-    rounds: int = record_field("state", axes=(), units="1", dtype="int")
-    budget_bound: bool = record_field("state", axes=(), units="1", dtype="bool")
-    selected_tied: int = record_field("state", axes=(), units="1", dtype="int", default=1)
-    starts: int = record_field("state", axes=(), units="1", dtype="int", default=1)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    bank_rows: int = record_field("state")
+    fitted_starts: int = record_field("state")
+    scored: int = record_field("state")
+    selected_k: int = record_field("state")
+    rounds: int = record_field("state")
+    budget_bound: bool = record_field("state")
+    selected_tied: int = record_field("state", default=1)
+    starts: int = record_field("state", default=1)
 
 
 @dataclass(frozen=True)
@@ -180,7 +161,8 @@ class ContextProposal:
     """One block's proposal of a context round.
 
     covered: a context component covered the block; then ``calls`` are the distinct local rows
-    of the component's refitted founders (lexicographic order; -1 uncalled), ``multiplicity``
+    of the component's refitted founders (canonical search-frame lexicographic order, reversed
+    when ``search_alleles_reversed=True``; -1 uncalled), ``multiplicity``
     the number of the component's assembled founders carrying each, ``posterior_alt``/``support``
     the refit's ALT posterior and carrier support, ``unknown_slots`` the MAP number of background
     copies per sample (2 without depth), ``witnessed`` where the refit itself released
@@ -189,22 +171,14 @@ class ContextProposal:
     and the other fields None.
     """
 
-    block: int = record_field("state", axes=(), units="1", dtype="int")
-    covered: bool = record_field("state", axes=(), units="1", dtype="bool")
-    calls: NDArray[np.int8] = record_field("state", axes=("R", "L"), units="1", dtype="int8")
-    posterior_alt: NDArray[np.float64] | None = record_field(
-        "report", axes=("R", "L"), units="probability", dtype="float64", default=None
-    )
-    support: NDArray[np.float64] | None = record_field(
-        "report", axes=("R", "L"), units="expected count", dtype="float64", default=None
-    )
-    unknown_slots: NDArray[np.int8] | None = record_field(
-        "report", axes=("N",), units="copies", dtype="int8", default=None
-    )
-    multiplicity: NDArray[np.int64] | None = record_field(
-        "state", axes=("R",), units="count", dtype="int64", default=None
-    )
-    witnessed: NDArray[np.bool_] | None = record_field("state", axes=("R", "L"), units="1", dtype="bool", default=None)
+    block: int = record_field("state")
+    covered: bool = record_field("state")
+    calls: NDArray[np.int8] = record_field("state")
+    posterior_alt: NDArray[np.float64] | None = record_field("report", units="probability", default=None)
+    support: NDArray[np.float64] | None = record_field("report", units="expected count", default=None)
+    unknown_slots: NDArray[np.int8] | None = record_field("report", units="copies", default=None)
+    multiplicity: NDArray[np.int64] | None = record_field("state", units="count", default=None)
+    witnessed: NDArray[np.bool_] | None = record_field("state", default=None)
 
     @property
     def founders(self) -> NDArray[np.int8] | None:
@@ -242,28 +216,21 @@ class RefitSummary:
     band of an exact 1/2; "ls.refit.support.band": a founder's support mass within the band of the
     threshold, its count below it)."""
 
-    components: int = record_field("report", axes=(), units="1", dtype="int")
-    skipped: int = record_field("report", axes=(), units="1", dtype="int")
-    allele_changes: int = record_field("report", axes=(), units="1", dtype="int")
-    filled_alleles: int = record_field("report", axes=(), units="1", dtype="int")
-    site_posterior: tuple[tuple[str, int], ...] = record_field(
-        "report", axes=(), units="1", dtype="tuple[tuple[str, int], ...]"
-    )
-    max_founders: int = record_field("report", axes=(), units="1", dtype="int")
-    tie_events: TieCounts | None = record_field(
-        "diagnostic", axes=(), units="1", dtype="TieCounts | None", default=None
-    )
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    components: int = record_field("report")
+    skipped: int = record_field("report")
+    allele_changes: int = record_field("report")
+    filled_alleles: int = record_field("report")
+    site_posterior: tuple[tuple[str, int], ...] = record_field("report")
+    max_founders: int = record_field("report")
+    tie_events: TieCounts | None = record_field("diagnostic", default=None)
 
 
 @dataclass(frozen=True)
 class PackedPanel:
     """Exact bit-packed panel rows and the unpadded site count."""
 
-    sites: int = record_field("state", dtype="int", units="site")
-    rows: NDArray[np.uint8] = record_field("state", axes=("K", "L_bytes"), dtype="uint8", units="packed bits")
+    sites: int = record_field("state", units="site")
+    rows: NDArray[np.uint8] = record_field("state", units="packed bits")
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -273,22 +240,18 @@ class PackedPanel:
 class PackedFit:
     """Memo fit: panel=(site count, packbits rows); posteriors are recomputed."""
 
-    panel: PackedPanel = record_field("state", dtype="PackedPanel")
-    frequencies: NDArray[np.float64] = record_field("state", axes=("K",), units="probability", dtype="float64")
-    log_likelihood: float = record_field("state", axes=(), units="nats", dtype="float64")
-    objective: float = record_field("state", axes=(), units="nats", dtype="float64")
-    converged: bool = record_field("state", axes=(), units="1", dtype="bool")
-    termination: str = record_field("state", axes=(), units="1", dtype="str")
-    selected: str = record_field("state", axes=(), units="1", dtype="str", default="endpoint")
-    selected_update: int = record_field("state", axes=(), units="1", dtype="int", default=-1)
-    endpoint_selection: float | None = record_field(
-        "state", axes=(), units="nats", dtype="float64 | None", default=None
-    )
-    selected_selection: float | None = record_field(
-        "state", axes=(), units="nats", dtype="float64 | None", default=None
-    )
-    context_snaps: int = record_field("state", axes=(), units="1", dtype="int", default=0)
-    snap_ties: int = record_field("state", axes=(), units="1", dtype="int", default=0)
+    panel: PackedPanel = record_field("state")
+    frequencies: NDArray[np.float64] = record_field("state", units="probability")
+    log_likelihood: float = record_field("state", units="nats")
+    objective: float = record_field("state", units="nats")
+    converged: bool = record_field("state")
+    termination: str = record_field("state")
+    selected: str = record_field("state", default="endpoint")
+    selected_update: int = record_field("state", default=-1)
+    endpoint_selection: float | None = record_field("state", units="nats", default=None)
+    selected_selection: float | None = record_field("state", units="nats", default=None)
+    context_snaps: int = record_field("state", default=0)
+    snap_ties: int = record_field("state", default=0)
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
@@ -303,65 +266,48 @@ class SelectionMemo:
     """
 
     schema: int = schema_field(1)
-    fits: Mapping[str, PackedFit] = record_field(
-        "state", axes=(), units="1", dtype="mapping[str,PackedFit]", default_factory=dict
-    )
-    scores: Mapping[str, float] = record_field(
-        "state", axes=(), units="nats", dtype="mapping[str,float64]", default_factory=dict
-    )
-    bounds: Mapping[str, tuple[float, ...]] = record_field(
-        "state", axes=(), units="nats", dtype="mapping[str,tuple[float64]]", default_factory=dict
-    )
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    fits: Mapping[str, PackedFit] = record_field("state", default_factory=dict)
+    scores: Mapping[str, float] = record_field("state", units="nats", default_factory=dict)
+    bounds: Mapping[str, tuple[float, ...]] = record_field("state", units="nats", default_factory=dict)
 
 
 @dataclass(frozen=True)
 class MemoHits:
     """Reported deterministic memo hits; no scientific choice reads these counts."""
 
-    fits: int = record_field("diagnostic", axes=(), units="count", dtype="int", default=0)
-    scores: int = record_field("diagnostic", axes=(), units="count", dtype="int", default=0)
-    bounds: int = record_field("diagnostic", axes=(), units="count", dtype="int", default=0)
-    completed: int = record_field("diagnostic", axes=(), units="count", dtype="int", default=0)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    fits: int = record_field("diagnostic", units="count", default=0)
+    scores: int = record_field("diagnostic", units="count", default=0)
+    bounds: int = record_field("diagnostic", units="count", default=0)
+    completed: int = record_field("diagnostic", units="count", default=0)
 
 
 @dataclass(frozen=True)
 class SelectionSummary:
     """Typed block outcome; seconds live in run records, scientific fallbacks remain state."""
 
-    incumbent_retained: bool = record_field("state", axes=(), units="1", dtype="bool")
-    release_reused: bool = record_field("diagnostic", axes=(), units="1", dtype="bool")
-    bank: BankSummary | None = record_field("state", axes=(), units="1", dtype="BankSummary | None")
-    attempted_objective: float = record_field("state", axes=(), units="nats", dtype="float64")
-    selection_objective: float = record_field("state", axes=(), units="nats", dtype="float64")
-    search_start: str = record_field("state", axes=(), units="1", dtype="str")
-    search_rounds: int = record_field("state", axes=(), units="count", dtype="int")
-    start_was_incumbent_panel: bool = record_field("state", axes=(), units="1", dtype="bool")
-    incumbent_margin: float | None = record_field("state", axes=(), units="nats", dtype="float | None")
-    round_backstop: bool = record_field("state", axes=(), units="1", dtype="bool")
-    update_backstop: bool = record_field("state", axes=(), units="1", dtype="bool")
-    trajectory_best: bool = record_field("state", axes=(), units="1", dtype="bool")
-    context_snaps: int = record_field("state", axes=(), units="count", dtype="int")
-    context_founders: int | None = record_field("state", axes=(), units="count", dtype="int | None")
-    free_rows: int = record_field("state", axes=(), units="count", dtype="int")
-    starts: int = record_field("state", axes=(), units="count", dtype="int")
-    searched_starts: int = record_field("state", axes=(), units="count", dtype="int")
-    tied_alternatives: int = record_field("state", axes=(), units="count", dtype="int")
-    withheld_by_ties: int = record_field("state", axes=(), units="count", dtype="int")
-    context_witnessed: int = record_field("state", axes=(), units="count", dtype="int")
-    cut_overflow: int = record_field("state", axes=(), units="count", dtype="int")
-    tie_events: TieCounts = record_field(
-        "diagnostic", axes=(), units="1", dtype="TieCounts", default_factory=lambda: TieCounts(())
-    )
-    memo_hits: MemoHits = record_field("diagnostic", axes=(), units="1", dtype="MemoHits", default_factory=MemoHits)
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    incumbent_retained: bool = record_field("state")
+    release_reused: bool = record_field("diagnostic")
+    bank: BankSummary | None = record_field("state")
+    attempted_objective: float = record_field("state", units="nats")
+    selection_objective: float = record_field("state", units="nats")
+    search_start: str = record_field("state")
+    search_rounds: int = record_field("state", units="count")
+    start_was_incumbent_panel: bool = record_field("state")
+    incumbent_margin: float | None = record_field("state", units="nats")
+    round_backstop: bool = record_field("state")
+    update_backstop: bool = record_field("state")
+    trajectory_best: bool = record_field("state")
+    context_snaps: int = record_field("state", units="count")
+    context_founders: int | None = record_field("state", units="count")
+    free_rows: int = record_field("state", units="count")
+    starts: int = record_field("state", units="count")
+    searched_starts: int = record_field("state", units="count")
+    tied_alternatives: int = record_field("state", units="count")
+    withheld_by_ties: int = record_field("state", units="count")
+    context_witnessed: int = record_field("state", units="count")
+    cut_overflow: int = record_field("state", units="count")
+    tie_events: TieCounts = record_field("diagnostic", default_factory=lambda: TieCounts(()))
+    memo_hits: MemoHits = record_field("diagnostic", default_factory=MemoHits)
 
 
 @dataclass(frozen=True)
@@ -369,36 +315,9 @@ class BlockSelection:
     """One block outcome with immutable selected panel, release and optional next-round memo."""
 
     schema: int = schema_field(1)
-    index: int = record_field("state", axes=(), units="block", dtype="int")
-    panel: LocalPanel = record_field("call", axes=(), units="1", dtype="LocalPanel")
-    outcome: SearchOutcome = record_field("state", axes=(), units="1", dtype="SearchOutcome")
-    release: PathRelease = record_field("call", axes=(), units="1", dtype="PathRelease")
-    memo: SelectionMemo | None = record_field("state", axes=(), units="1", dtype="SelectionMemo | None")
-    summary: SelectionSummary = record_field("report", axes=(), units="1", dtype="SelectionSummary")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class SelectionProposals:
-    """Context-round proposals in panel order and refit summary."""
-
-    schema: int = schema_field(1)
-    proposals: tuple[ContextProposal, ...] = record_field("state", axes=("B",), units="1", dtype="ContextProposal")
-    summary: RefitSummary = record_field("report", axes=(), units="1", dtype="RefitSummary")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
-
-
-@dataclass(frozen=True)
-class SelectionSelected:
-    """Completed round: ordered block indices and released panels."""
-
-    schema: int = schema_field(1)
-    indices: NDArray[np.int64] = record_field("state", axes=("B",), units="block", dtype="int64")
-    panels: tuple[LocalPanel, ...] = record_field("call", axes=("B",), units="1", dtype="LocalPanel")
-
-    def __post_init__(self) -> None:
-        freeze_record_arrays(self)
+    index: int = record_field("state", units="block")
+    panel: LocalPanel = record_field("call")
+    outcome: SearchOutcome = record_field("state")
+    release: PathRelease = record_field("call")
+    memo: SelectionMemo | None = record_field("state")
+    summary: SelectionSummary = record_field("report")

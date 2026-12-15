@@ -18,6 +18,11 @@ if TYPE_CHECKING:
 from .tables import contig_part, write_contig_tables
 
 
+def _fmt_finite(value: object, spec: str) -> str:
+    number = float(value)
+    return "" if not math.isfinite(number) else format(number, spec)
+
+
 def contig_quality(
     output: str | Path,
     results: Results,
@@ -71,7 +76,14 @@ decision governs likelihood correction and downstream tiers from the repaint onw
 """
 
 
-def flagged_libraries(samples):
+def _finite_numeric(series):
+    import pandas as pd
+
+    values = pd.to_numeric(series, errors="coerce")
+    return values.map(math.isfinite)
+
+
+def flagged_libraries(samples, *, input_ids: Sequence[str] | None = None):
     """Rows of flagged_libraries.csv from the concatenated samples table (a DataFrame), or None when nothing is
     flagged."""
     import pandas as pd
@@ -82,27 +94,50 @@ def flagged_libraries(samples):
     hit = flags[flags["flagged"]]
     if hit.empty:
         return None
+    assessed_mask = flags["flagged"].copy()
+    if "lrt" in flags:
+        assessed_mask |= _finite_numeric(flags["lrt"])
+    elif "foreign_fraction" in flags:
+        assessed_mask |= _finite_numeric(flags["foreign_fraction"])
+    assessed_counts = flags.loc[assessed_mask].groupby("sample", sort=False).size().to_dict()
+
+    grouped = {str(name): group for name, group in hit.groupby("sample", sort=False)}
+    if input_ids is not None:
+        rank = {str(name): idx for idx, name in enumerate(input_ids)}
+        ordered_names = sorted(grouped, key=lambda name: (rank.get(name, len(rank)), name))
+    else:
+        ordered_names = list(grouped)
+
     rows = []
-    for name, group in hit.groupby("sample", sort=True):
-        assessed = int((flags["sample"] == name).sum())
+    for name in ordered_names:
+        group = grouped[name]
+        assessed = int(assessed_counts.get(name, len(group)))
         fractions = pd.to_numeric(group["foreign_fraction"], errors="coerce")
         valid = fractions[fractions.map(math.isfinite)]
         if valid.empty:
             max_fraction = "NA"
             ceiling = "NA"
         else:
-            top = valid.idxmax()
-            max_fraction = f"{valid.loc[top]:.4f}"
+            top_val = float(valid.max())
+            max_fraction = f"{top_val:.4f}"
             if "foreign_fraction_at_ceiling" in group:
-                raw_ceiling = group.loc[top, "foreign_fraction_at_ceiling"]
-                ceiling = "NA" if pd.isna(raw_ceiling) or str(raw_ceiling) == "" else str(raw_ceiling)
+                tied_rows = group.loc[valid.index[valid == top_val], "foreign_fraction_at_ceiling"]
+                raw_vals = [
+                    str(v) for v in tied_rows.tolist() if not pd.isna(v) and str(v) not in ("", "NA")
+                ]
+                if not raw_vals:
+                    ceiling = "NA"
+                elif "1" in raw_vals:
+                    ceiling = "1"
+                else:
+                    ceiling = raw_vals[0]
             else:
                 ceiling = "NA"
         rows.append([str(name), str(len(group)), str(assessed), max_fraction, ceiling])
     return rows
 
 
-def write_quality(output, parts) -> list[Path]:
+def write_quality(output, parts, *, input_ids: Sequence[str] | None = None) -> list[Path]:
     """Publish QC CSVs once, with contigs in configured order, and the per-library flag summary."""
     import pandas as pd
 
@@ -111,7 +146,10 @@ def write_quality(output, parts) -> list[Path]:
     paths = write_contig_tables(output, "quality", parts)
     samples_path = next((Path(path) for path in paths if Path(path).name == "samples.csv"), None)
     if samples_path is not None and samples_path.exists():
-        rows = flagged_libraries(pd.read_csv(samples_path, dtype=str, keep_default_na=False, na_values=()))
+        rows = flagged_libraries(
+            pd.read_csv(samples_path, dtype=str, keep_default_na=False, na_values=()),
+            input_ids=input_ids,
+        )
         if rows:
             target = samples_path.with_name("flagged_libraries.csv")
             write_rows(target, [dict(zip(FLAGGED_COLUMNS, row, strict=True)) for row in rows], columns=FLAGGED_COLUMNS)
@@ -147,6 +185,17 @@ CONTAMINATION_COLUMNS = (
 """
 
 
+def contamination_tiers(decision) -> dict[str, str]:
+    """Map each sample identifier to its contamination tier without formatting float report columns."""
+    sample_ids = decision["sample_ids"]
+    flagged = decision["flagged"]
+    care = decision["interpret_with_care"]
+    return {
+        str(name): ("interpret_with_care" if bool(care[i]) else "corrected" if bool(flagged[i]) else "clean")
+        for i, name in enumerate(sample_ids)
+    }
+
+
 def contamination_rows(decision) -> list[list[str]]:
     """Rows of contamination.csv from the run's decision (results.Results.contamination)."""
     sample_ids = [str(s) for s in decision["sample_ids"]]
@@ -154,22 +203,27 @@ def contamination_rows(decision) -> list[list[str]]:
     rows = []
     for i, name in enumerate(sample_ids):
         flagged = bool(decision["flagged"][i])
-        alpha = float(decision["donor_alpha"][i] if donor[i] >= 0 else decision["alpha"][i])
-        residual = float(decision["residual"][i])
+        has_donor = flagged and donor[i] >= 0
+        alpha = float(decision["donor_alpha"][i] if has_donor else decision["alpha"][i])
         care = bool(decision["interpret_with_care"][i])
         bound = bool(decision["alpha_lower_bound"][i]) if "alpha_lower_bound" in decision else False
         rows.append([
-            name, f"{float(decision['alpha'][i]):.5f}", f"{float(decision['error'][i]):.2e}", "1" if bound else "0",
-            f"{float(decision['z'][i]):.2f}", "1" if flagged else "0",
-            sample_ids[donor[i]] if donor[i] >= 0 else "", f"{alpha:.5f}" if flagged else "",
-            "" if not math.isfinite(residual) else f"{residual:.4f}",
+            name,
+            _fmt_finite(decision["alpha"][i], ".5f"),
+            _fmt_finite(decision["error"][i], ".2e"),
+            "1" if bound else "0",
+            _fmt_finite(decision["z"][i], ".2f"),
+            "1" if flagged else "0",
+            sample_ids[donor[i]] if has_donor else "",
+            _fmt_finite(alpha, ".5f") if flagged else "",
+            _fmt_finite(decision["residual"][i], ".4f"),
             "interpret_with_care" if care else "corrected" if flagged else "clean",
         ])
     return rows
 
 
 def write_contamination(output, results) -> list[Path]:
-    """Publish quality/contamination.csv from the run's contamination decision (nothing before it exists)."""
+    """Publish quality/contamination.csv in input sample order (nothing before the decision exists)."""
     from .tables import write_rows
 
     decision = results.contamination()
@@ -178,6 +232,13 @@ def write_contamination(output, results) -> list[Path]:
     target = Path(output) / "quality" / "contamination.csv"
     target.parent.mkdir(parents=True, exist_ok=True)
     rows = contamination_rows(decision)
-    write_rows(target, [dict(zip(CONTAMINATION_COLUMNS, row, strict=True)) for row in rows],
-               columns=CONTAMINATION_COLUMNS)
+    input_ids = getattr(results, "input_sample_ids", None)
+    if input_ids is not None:
+        rank = {str(name): index for index, name in enumerate(input_ids)}
+        rows.sort(key=lambda row: rank.get(row[0], len(rank)))
+    write_rows(
+        target,
+        [dict(zip(CONTAMINATION_COLUMNS, row, strict=True)) for row in rows],
+        columns=CONTAMINATION_COLUMNS,
+    )
     return [target]

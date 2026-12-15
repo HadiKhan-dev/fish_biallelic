@@ -39,7 +39,6 @@ from haplotype_reconstruction.core.ties import count_vector_classes, motion, qua
 from haplotype_reconstruction.science.shared.parameters import COPYING_RATE
 
 from ..linker.em import Transitions
-from ..orders import path_class_order, path_codes
 from .state import DEFAULT_TIE_SETTINGS
 
 # Beam-cut census: scores of the paths within this many ranks of an endpoint's quota are recorded per cut.
@@ -128,7 +127,7 @@ def _ordered_archive(archive, blocks, *, tie_settings: ties.TieSettings = DEFAUL
     keys = list(archive.keys())
     paths = np.asarray(keys, dtype=np.int64).reshape(len(archive), blocks)
     scores = np.asarray(list(archive.values()), dtype=np.float64)
-    ranked, _, _, _ = _ranked(paths, scores, tie_settings=tie_settings)
+    ranked, _, _, _ = _ranked(paths, scores, dedup=False, tie_settings=tie_settings)
     # The archive's keys are tuples of Python ints already (scores: Python floats of the same float64 values).
     return list(zip([keys[i] for i in ranked.tolist()], scores[ranked].tolist(), strict=False))
 
@@ -275,67 +274,85 @@ def _step_scores_many(paths, lookup, gap_limit: int, weights=None) -> np.ndarray
     return steps
 
 
-def _affected_steps(paths, step_scores, changed_block, choices, lookup, gap_limit: int, weights=None):
-    """float64[P, choices, n] per-step scores of every path with every founder choice at ``changed_block``.
-
-    Only step ``changed_block`` (transitions into it) and steps changed_block + 1 .. changed_block + gap_limit
-    (transitions out of it) change; each follows the scalar recursion (float64 sums in past-block order),
-    so the values equal :func:`_step_scores` bit for bit.
-    """
-    n_paths, num_blocks = paths.shape
-    if weights is None:
-        weights = _edge_weights(lookup, gap_limit)
-    steps = np.repeat(step_scores[:, None, :], choices, axis=1)
-    first = max(1, changed_block)  # step 0 is always 0
-    last = min(changed_block + gap_limit, num_blocks - 1)
-    for current in range(first, last + 1):
-        earliest = max(0, current - gap_limit)
-        step_total = np.zeros((n_paths, choices), dtype=np.float64)
-        for past in range(earliest, current):
-            matrix = lookup[past][current]
-            if matrix is not None:
-                w = weights[past][current]
-                if current == changed_block:
-                    step_total += w * matrix[paths[:, past], :]
-                elif past == changed_block:
-                    step_total += w * matrix[:, paths[:, current]].T
-                else:
-                    step_total += w * matrix[paths[:, past], paths[:, current]][:, None]
-        steps[:, :, current] = step_total
-    return steps
+def _pack_rows(arr: np.ndarray, *, reverse: bool = False) -> np.ndarray:
+    """Single-column lexicographic byte view of int64[n, m] (1 byte/col when values fit in 0..255)."""
+    n, m = arr.shape
+    if n == 0 or m == 0:
+        return np.zeros(n, dtype=np.int64)
+    mn = int(arr.min())
+    mx = int(arr.max())
+    if mn >= 0 and mx < 256:
+        packed = np.ascontiguousarray(arr, dtype=np.uint8)
+        if reverse:
+            packed = np.uint8(255) - packed
+        return packed.view(f"V{m}").ravel()
+    # Order-preserving unsigned big-endian encoding for arbitrary int64 values.
+    ordered = arr.astype(np.uint64) ^ np.uint64(1 << 63)
+    if reverse:
+        ordered = ~ordered
+    return np.ascontiguousarray(ordered, dtype=">u8").view(f"V{8 * m}").ravel()
 
 
-def _ranked(paths, scores, *, tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS):
-    """Tie-class order of the candidates, identical paths kept once (their best-scoring copy, the first index among
-    equal scores). Tie classes break by mirror-symmetric ``(min(path, path[::-1]), path)`` (reversed when
-    ``tie_settings.reverse=True``). Returns (kept indices in decision order, their classes in that order, wide
-    classes, the quantum)."""
+def _ranked(paths, scores, *, dedup: bool = True, tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS):
+    """Tie-class order of the candidates, identical paths kept once when ``dedup`` is true (their best-scoring
+    copy, the first index among equal scores). Tie classes break by mirror-symmetric
+    ``(min(path, path[::-1]), path)`` (reversed when ``tie_settings.reverse=True``). Returns (kept indices in
+    decision order, their classes in that order, wide classes, the quantum)."""
     scores = np.asarray(scores, dtype=np.float64)
+    paths = np.asarray(paths, dtype=np.int64)
     count = len(paths)
-    if count > 1:
-        codes = path_codes(paths)
-        if codes is not None:
-            # One mixed-radix code per path gives the same stable order as sorting by columns.
-            grouped = np.lexsort((-scores, codes))
-            ordered = codes[grouped]
-            first = np.ones(count, dtype=bool)
-            first[1:] = ordered[1:] != ordered[:-1]
-        else:
-            grouped = np.lexsort((-scores,) + tuple(paths[:, column] for column in range(paths.shape[1] - 1, -1, -1)))
-            ordered = paths[grouped]
-            first = np.ones(count, dtype=bool)
-            first[1:] = np.any(ordered[1:] != ordered[:-1], axis=1)
+    if count == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), 0, quantum("beam", 0.0)
+    if np.isnan(scores).any():
+        raise ValueError("tie classes of NaN are undefined")
+    if dedup and count > 1:
+        packed = _pack_rows(paths)
+        grouped = np.lexsort((-scores, packed))
+        ordered_p = packed[grouped]
+        first = np.empty(count, dtype=bool)
+        first[0] = True
+        first[1:] = ordered_p[1:] != ordered_p[:-1]
         representatives = grouped[first]
     else:
         representatives = np.arange(count, dtype=np.int64)
     values = scores[representatives]
+    n = len(values)
     finite = values[np.isfinite(values)]
     q = quantum("beam", float(np.max(np.abs(finite))) if finite.size else 0.0)
-    sym_keys = _mirror_path_keys(paths[representatives])
-    order, classes, wide, _ = path_class_order(
-        values, sym_keys, q, descending=True, reverse=tie_settings.reverse
-    )
-    return representatives[order], classes[order], wide, q
+    if n == 1:
+        return representatives, np.zeros(1, dtype=np.int64), 0, q
+
+    signed = -values
+    order = np.argsort(signed, kind="mergesort")
+    ordered = signed[order]
+    with np.errstate(invalid="ignore"):
+        gaps = np.diff(ordered)
+    new = np.ones(n, dtype=bool)
+    # A new class where the gap exceeds q (equal values, inf - inf included, never split).
+    new[1:] = (ordered[1:] != ordered[:-1]) & ~(gaps <= q)
+    class_sorted = np.cumsum(new) - 1
+    starts = np.flatnonzero(new)
+    ends = np.r_[starts[1:], n]
+    with np.errstate(invalid="ignore"):
+        spans = ordered[ends - 1] - ordered[starts]
+    spans = np.where(np.isfinite(spans), spans, 0.0)
+    wide = spans > ties.WIDE_CLASS_QUANTA * q
+    wide_count = int(np.count_nonzero(wide))
+
+    # Materialize mirror-symmetric keys and tie-break only for multi-member classes.
+    sizes = ends - starts
+    in_multi = sizes[class_sorted] > 1
+    if np.any(in_multi):
+        m_pos = np.flatnonzero(in_multi)
+        m_cls = class_sorted[m_pos]
+        m_idx = order[m_pos]
+        m_val = np.where(wide[m_cls], ordered[m_pos], 0.0)
+        sym = _mirror_path_keys(paths[representatives[m_idx]])
+        m_key = _pack_rows(sym, reverse=tie_settings.reverse)
+        sub_ord = np.lexsort((m_key, m_val, m_cls))
+        order[m_pos] = m_idx[sub_ord]
+
+    return representatives[order].astype(np.int64), class_sorted.astype(np.int64), wide_count, q
 
 
 def _cut_boundaries(values, classes, cut_classes, q):
@@ -344,19 +361,23 @@ def _cut_boundaries(values, classes, cut_classes, q):
     motions of q. Only these gaps decide which paths a quota keeps; gaps elsewhere in the candidate list are
     not exposures of the cut."""
     guard_motion = motion("beam")
-    if guard_motion is None or not cut_classes:
+    if guard_motion is None or not cut_classes or len(values) == 0:
         return ()
     starts = np.flatnonzero(np.r_[True, classes[1:] != classes[:-1]])
-    finite = np.where(np.isfinite(values), values, 0.0)
-    high = np.maximum.reduceat(finite, starts)
-    low = np.minimum.reduceat(finite, starts)
+    high = np.maximum.reduceat(values, starts)
+    low = np.minimum.reduceat(values, starts)
     guard = ties.BOUNDARY_GUARD * guard_motion
-    events = set()
+    events: dict[int, float] = {}
     for c in sorted(cut_classes):
-        for gap in ((low[c - 1] - high[c]) if c > 0 else None, (low[c] - high[c + 1]) if c + 1 < len(starts) else None):
-            if gap is not None and abs(gap - q) <= guard:
-                events.add((int(c), float(gap)))
-    return tuple(gap for _, gap in sorted(events))
+        if c > 0:
+            gap = float(low[c - 1] - high[c])
+            if math.isfinite(gap) and abs(gap - q) <= guard:
+                events[int(c - 1)] = gap
+        if c + 1 < len(starts):
+            gap = float(low[c] - high[c + 1])
+            if math.isfinite(gap) and abs(gap - q) <= guard:
+                events[int(c)] = gap
+    return tuple(events[edge] for edge in sorted(events))
 
 
 def _endpoint_order(
@@ -366,6 +387,7 @@ def _endpoint_order(
     quota,
     overrides,
     *,
+    dedup: bool = True,
     counter=None,
     census_key=None,
     tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
@@ -376,34 +398,41 @@ def _endpoint_order(
     paths occur once. Keep at most the endpoint quota, splitting the cut class in
     that content order. Prepared local row indices are canonical content ranks.
     """
-    ranked, in_order, wide, q = _ranked(paths, scores, tie_settings=tie_settings)
+    ranked, in_order, wide, q = _ranked(paths, scores, dedup=dedup, tie_settings=tie_settings)
     endpoint = paths[ranked, block]
-    kept = np.zeros(len(ranked), dtype=bool)
+    n = len(ranked)
+    kept = np.zeros(n, dtype=bool)
     collect = census_key is not None and ties.census_enabled(sink=tie_settings.census)
     scores = np.asarray(scores, dtype=np.float64)
     inside = False
     cut_classes = set()
-    for founder in np.unique(endpoint).tolist():
-        members = np.flatnonzero(endpoint == founder)
-        limit = int(quota)
-        if overrides:
-            limit = int(overrides.get((block, founder), limit))
-        if collect and len(members) > 1:
-            low, high = max(0, limit - _CENSUS_RANKS), min(len(members), limit + _CENSUS_RANKS)
-            if high - low > 1:
-                ties.census(
-                    "assembly.beam_cut",
-                    f"{census_key}/e{founder}",
-                    scores[ranked[members[low:high]]].tolist(),
-                    sink=tie_settings.census,
-                )
-        if len(members) <= limit:
-            kept[members] = True
-            continue
-        cut = in_order[members[limit - 1]]
-        cut_classes.add(int(cut))
-        inside |= in_order[members[limit]] == cut
-        kept[members[:limit]] = True
+    if n > 0:
+        ep_order = np.argsort(endpoint, kind="stable")
+        ep_sorted = endpoint[ep_order]
+        boundaries = np.flatnonzero(np.r_[True, ep_sorted[1:] != ep_sorted[:-1], True])
+        for idx in range(len(boundaries) - 1):
+            lo, hi = int(boundaries[idx]), int(boundaries[idx + 1])
+            founder = int(ep_sorted[lo])
+            members = ep_order[lo:hi]
+            limit = int(quota)
+            if overrides:
+                limit = int(overrides.get((block, founder), limit))
+            if collect and len(members) > 1:
+                low, high = max(0, limit - _CENSUS_RANKS), min(len(members), limit + _CENSUS_RANKS)
+                if high - low > 1:
+                    ties.census(
+                        "assembly.beam_cut",
+                        f"{census_key}/e{founder}",
+                        scores[ranked[members[low:high]]].tolist(),
+                        sink=tie_settings.census,
+                    )
+            if len(members) <= limit:
+                kept[members] = True
+                continue
+            cut = in_order[members[limit - 1]]
+            cut_classes.add(int(cut))
+            inside |= bool(in_order[members[limit]] == cut)
+            kept[members[:limit]] = True
     boundary = _cut_boundaries(scores[ranked], in_order, cut_classes, q)
     count_vector_classes(counter, "assembly.beam_cut", wide, boundary, inside)
     return ranked[kept]
@@ -462,6 +491,7 @@ def _single_direction_beam(
             current,
             quota,
             overrides,
+            dedup=False,
             counter=counter,
             census_key=None if key is None else f"{key}/p1/b{current}",
             tie_settings=tie_settings,
@@ -470,37 +500,52 @@ def _single_direction_beam(
 
     scaffold_paths = beam_paths
     scaffold_steps = _step_scores_many(beam_paths, lookup, gap_limit, weights=weights)
-    scaffold_totals = np.array([np.sum(steps) for steps in scaffold_steps])
+    scaffold_totals = scaffold_steps.sum(axis=1)
     archive: dict[tuple[int, ...], float] = {}
-    for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals, strict=False):
+    for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals.tolist(), strict=False):
         archive.setdefault(path, float(total))
     for refine_block in range(num_blocks - 1, -1, -1):
         choices = int(transitions.founders[refine_block])
         n_scaffolds = len(scaffold_paths)
-        steps = _affected_steps(scaffold_paths, scaffold_steps, refine_block, choices, lookup, gap_limit, weights=weights)
-        totals = steps.reshape(-1, num_blocks).sum(axis=1).reshape(n_scaffolds, choices)
+        first = max(1, refine_block)
+        last = min(refine_block + gap_limit, num_blocks - 1)
+        old_sub = scaffold_steps[:, first : last + 1].sum(axis=1)
+        new_sub = np.zeros((n_scaffolds, choices), dtype=np.float64)
+        for cur in range(first, last + 1):
+            earliest = max(0, cur - gap_limit)
+            step_total = np.zeros((n_scaffolds, choices), dtype=np.float64)
+            for past in range(earliest, cur):
+                matrix = lookup[past][cur]
+                if matrix is not None:
+                    w = weights[past][cur]
+                    if cur == refine_block:
+                        step_total += w * matrix[scaffold_paths[:, past], :]
+                    elif past == refine_block:
+                        step_total += w * matrix[:, scaffold_paths[:, cur]].T
+                    else:
+                        step_total += w * matrix[scaffold_paths[:, past], scaffold_paths[:, cur]][:, None]
+            new_sub += step_total
+        totals_2d = (scaffold_totals - old_sub)[:, None] + new_sub
         original = scaffold_paths[:, refine_block]
-        rows = np.arange(n_scaffolds)
-        steps[rows, original] = scaffold_steps
-        totals[rows, original] = scaffold_totals
+        totals_2d[np.arange(n_scaffolds), original] = scaffold_totals
         paths = np.repeat(scaffold_paths, choices, axis=0)
         paths[:, refine_block] = np.tile(np.arange(choices, dtype=np.int64), n_scaffolds)
-        totals = totals.ravel()
+        totals = totals_2d.ravel()
         kept = _endpoint_order(
             paths,
             totals,
             refine_block,
             quota,
             overrides,
+            dedup=True,
             counter=counter,
             census_key=None if key is None else f"{key}/p2/b{refine_block}",
             tie_settings=tie_settings,
         )
         scaffold_paths = paths[kept]
-        scaffold_steps = steps.reshape(-1, num_blocks)[kept]
-        scaffold_totals = totals[kept]
-        new_paths = list(map(tuple, scaffold_paths.tolist()))
-        for path, total in zip(new_paths, scaffold_totals, strict=False):
+        scaffold_steps = _step_scores_many(scaffold_paths, lookup, gap_limit, weights=weights)
+        scaffold_totals = scaffold_steps.sum(axis=1)
+        for path, total in zip(map(tuple, scaffold_paths.tolist()), scaffold_totals.tolist(), strict=False):
             archive[path] = float(total)
     return archive
 
@@ -612,9 +657,12 @@ def max_gap(
         expected_changes = np.mean(morgans) * rate
     else:
         expected_changes = np.mean(spans) * genetic_map.fallback_rate_per_bp * rate
-    if expected_changes <= 0:
+    if expected_changes <= 0.0:
         return len(blocks)
-    return max(1, 1 + int(math.floor(tolerance / expected_changes)))
+    ratio = float(tolerance) / float(expected_changes)
+    if not math.isfinite(ratio):
+        return len(blocks)
+    return max(1, 1 + int(math.floor(ratio)))
 
 
 __all__ = ["CartesianBeamFamily", "path_linkage", "endpoint_beam", "max_gap"]

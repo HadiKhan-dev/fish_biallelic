@@ -9,6 +9,7 @@ consumed on read by SweepEngine; each continuation has fresh selection state.
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,8 +43,9 @@ class FitLedger:
         self.fits: dict[FitToken, tuple[Fit, ...]] = {}
         self.scores: dict[PanelKey, NDArray[np.float64]] = {}
         self._score_admission = _ScoreAdmission()
-        self.minimum_switches: dict[PanelKey, int] = {}
-        self.death_classes: dict[tuple[tuple[int, ...], bytes], list[int]] = {}
+        self.minimum_switches: OrderedDict[PanelKey, int] = OrderedDict()
+        self.death_classes: OrderedDict[tuple[tuple[int, ...], bytes], list[int]] = OrderedDict()
+        self._meta_lock = threading.Lock()
         self.invocations: dict[str, PanelKey] = {}
         self.fit_scores: dict[str, NDArray[np.float64]] = {}
         self.chosen_panels: dict[FitToken, PanelKey] = {}
@@ -67,8 +69,48 @@ class FitLedger:
         child._score_admission = self._score_admission
         child.minimum_switches = self.minimum_switches
         child.death_classes = self.death_classes
+        child._meta_lock = self._meta_lock
         child.forced_panels = dict(choices)
         return child
+
+    def get_death_class(self, token: tuple[tuple[int, ...], bytes]) -> list[int] | None:
+        """Thread-safe LRU read of cached canonical death tie-class members."""
+        with self._meta_lock:
+            members = self.death_classes.get(token)
+            if members is not None:
+                self.death_classes.move_to_end(token)
+                return list(members)
+            return None
+
+    def remember_death_class(
+        self, token: tuple[tuple[int, ...], bytes], members: list[int], *, max_entries: int = 64
+    ) -> list[int]:
+        """Thread-safe bounded LRU write of canonical death tie-class members."""
+        stored = list(members)
+        with self._meta_lock:
+            self.death_classes[token] = stored
+            self.death_classes.move_to_end(token)
+            while len(self.death_classes) > max_entries:
+                self.death_classes.popitem(last=False)
+        return list(stored)
+
+    def get_minimum_switches(self, key: PanelKey) -> int | None:
+        """Thread-safe LRU read of cached exact minimum switch count."""
+        with self._meta_lock:
+            value = self.minimum_switches.get(key)
+            if value is not None:
+                self.minimum_switches.move_to_end(key)
+            return value
+
+    def remember_minimum_switches(self, key: PanelKey, value: int, *, max_entries: int = 4096) -> int:
+        """Thread-safe bounded LRU write of exact minimum switch count."""
+        val = int(value)
+        with self._meta_lock:
+            self.minimum_switches[key] = val
+            self.minimum_switches.move_to_end(key)
+            while len(self.minimum_switches) > max_entries:
+                self.minimum_switches.popitem(last=False)
+        return val
 
     def remember_score(self, key: PanelKey, scores: NDArray[np.float64]) -> None:
         """Retain an owned exact miss vector if its key and storage fit the allowance.

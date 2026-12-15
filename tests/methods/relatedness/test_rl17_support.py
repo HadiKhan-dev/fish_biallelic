@@ -28,6 +28,24 @@ def _reference_support(C, logpi, logpost, fitted, ranges, weights):
         u, v = pair
         return B.family_loglik(S, (logpi if u < 0 else logpost[u])[lo:hi], (logpi if v < 0 else logpost[v])[lo:hi])
 
+    def blocked_families(sample):
+        """Families descending from ``sample`` through parent-slot edges (matching Partition.blocked_for / support.py)."""
+        reached = {sample}
+        blocked = set()
+        queue = [sample]
+        while queue:
+            u = queue.pop()
+            for g, pair in enumerate(slots):
+                if g not in blocked and u in pair:
+                    blocked.add(g)
+                    for child in families[g]:
+                        if child not in reached:
+                            reached.add(child)
+                            queue.append(child)
+        return blocked
+
+    blocked_by_sample = [blocked_families(c) for c in range(n)]
+
     for (lo, hi), w in zip(ranges, weights):
         if hi <= lo:
             continue
@@ -39,7 +57,7 @@ def _reference_support(C, logpi, logpost, fitted, ranges, weights):
             stay = llk[f] - (ll(rest, slots[f], lo, hi) if rest else 0.0)
             elsewhere = ll([c], (-1, -1), lo, hi)
             for g, members in enumerate(families):
-                if g != f and c not in slots[g]:
+                if g != f and g not in blocked_by_sample[c]:
                     elsewhere = max(elsewhere, ll(members + [c], slots[g], lo, hi) - llk[g])
             hits[c] += w * (stay > elsewhere + TOLERANCE)
         for f, (u, v) in enumerate(slots):

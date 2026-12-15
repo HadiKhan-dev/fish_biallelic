@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import tempfile
-import threading
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -26,19 +24,26 @@ from ..results.paths import RunPaths, active_exclusions
 from ..stages.context import default_scratch
 from ..stages.export import records as export_records
 from .report_resume import bind_report_tasks
+from .report_tasks import (
+    _RECORD_FILE_CACHE as _RECORD_FILE_CACHE,  # re-exported: callers and tests clear the record-file cache here
+)
+from .report_tasks import (
+    _map_output,
+    _phase_report,
+    _recombination_contig,
+    _task_seconds,
+)
 from .settings.load import default_output
 from .settings.schema import Settings
 
 if TYPE_CHECKING:
     from ..contracts.contigs import AnalysisContigs
     from ..contracts.genetic_map import GeneticMapSet
-    from ..contracts.recombination import RecombinationMap
     from ..core.ties import TieCensus
     from ..engine.graph import Task, TaskKey
     from ..engine.records import RunRecorder
-    from ..results.reader import Results
     from ..stages.configure import ResolvedConfiguration, StageConfigs
-    from ..stages.graph import Cut, RunGraph
+    from ..stages.graph import Cut, Node, RunGraph
     from ..stages.inputs.sources import CanonicalOrderSource
     from ..store.store import CheckpointStore
 
@@ -77,8 +82,12 @@ def resolve_cores(settings: Settings) -> int:
 
 def error_report(error: BaseException, args: argparse.Namespace) -> Path:
     """Atomically write an internal-error traceback and return the report path."""
-    directory = getattr(args, "output", None) or getattr(args, "run_directory", None)
-    directory = Path(directory) / "logs" if directory else Path(tempfile.gettempdir()) / "haplotypes-errors"
+    if getattr(args, "command", None) == "observations":
+        # observations requires a new or empty --output directory; never poison it with logs/ on failure.
+        directory = Path(tempfile.gettempdir()) / "haplotypes-errors"
+    else:
+        target = getattr(args, "output", None) or getattr(args, "run_directory", None)
+        directory = Path(target) / "logs" if target else Path(tempfile.gettempdir()) / "haplotypes-errors"
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%f")
     path = directory / f"error_{stamp}_{os.getpid()}.json"
@@ -299,7 +308,7 @@ def _match_bound_configuration(
             "resolved recombination configuration differs from init without a complete stage binding; "
             "use the recombination command on an independent upstream root"
         )
-    _check_recombination_bindings(store, manifest, resolved)
+    _check_recombination_bindings(store, resolved)
 
 
 def _output_selection(output: Path, settings: Settings) -> None:
@@ -450,10 +459,12 @@ def _analysis_reader(prepared, selection):
     from ..results.reader import Results
     from ..stages.analysis import location
 
+    # location() already scopes an excluded-contig selection into its StoreLocation namespace (and Results rejects a
+    # second exclusion beside an explicit StoreLocation); () keeps a full selection from adopting active exclusions.
     return Results(
         prepared.paths.output,
         checkpoints=location(prepared.paths.checkpoints, selection),
-        exclude_contigs=selection.excluded,
+        exclude_contigs=(),
     )
 
 
@@ -494,42 +505,6 @@ def _report_rate(prepared: PreparedRun) -> None:
         print(f"WARNING: {rate.warning}", flush=True)
 
 
-def _report_map_scale(prepared: PreparedRun) -> None:
-    """Print the painting-based fallback-rate diagnostic once in the run log."""
-    from ..core.errors import InputError
-    from ..stages.analysis import location
-    from ..stages.pedigree import map_scale
-    from ..stages.pedigree.records import run_parameters
-    from ..store.protocol import NumericalPolicy
-    from ..store.store import CheckpointStore
-
-    store = CheckpointStore(location(prepared.paths.checkpoints, prepared.analysis))
-    manifest = store.manifest("run")
-    if manifest is None:
-        return
-    parameters = run_parameters(manifest)  # with the run's tie convention, as the record's producer
-    try:
-        identity = map_scale.expected(store, manifest, parameters, NumericalPolicy(**manifest["numerical_policy"]))
-        value = map_scale.load(store, identity)
-    except InputError:
-        return
-    if math.isfinite(value.estimate_cm_per_mb):
-        interval = (
-            f", 95 % interval [{value.interval_low_cm_per_mb:.2f}, {value.interval_high_cm_per_mb:.2f}]"
-            if math.isfinite(value.interval_low_cm_per_mb) and math.isfinite(value.interval_high_cm_per_mb)
-            else ""
-        )
-        text = (f"painting estimate of the fallback rate {value.estimate_cm_per_mb:.3g} cM/Mb{interval} "
-                f"({value.expected_events:.0f} expected crossovers, {sum(s == 'used' for s in value.family_status)} "
-                f"families; {'passes quality checks' if value.adopted else 'usable' if value.usable else 'not usable'}: "
-                f"{value.gate_reason})")
-    else:
-        text = f"painting estimate of the fallback rate not determined ({value.gate_reason})"
-    print(text, flush=True)
-    if value.warning:
-        print(f"WARNING: {value.warning}", flush=True)
-
-
 def _pedigree_identity(receipt: Any) -> str | None:
     """The published pedigree product's identity in a task reply (decision.product_receipt), else None."""
     from collections.abc import Mapping
@@ -556,13 +531,6 @@ def _report_material(prepared: PreparedRun, receipt: Any) -> None:
     material = None if record is None else record.payload.get("reach")
     if material and material.get("statement"):
         print(material["statement"], flush=True)
-
-
-def _map_output(function, items):
-    """Supply formatters an ordered map bounded by this task's live CPU claim."""
-    from ..engine.cpu import current_budget
-
-    return current_budget().thread_map(function, items, label="independent output writers")
 
 
 def _phase_costs(prepared: PreparedRun, resolved: ResolvedConfiguration) -> dict[str, float]:
@@ -597,6 +565,7 @@ def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_
     from ..stages.analysis.records import ANALYSIS_STAGES
     from ..stages.catalog import STAGES
     from ..stages.context import StageRun
+    from ..stages.graph import Node
 
     context = StageRun(
         str(prepared.paths.checkpoints),
@@ -618,7 +587,11 @@ def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_
             manifest=dict(prepared.manifest, analysis=analysis.document()),
             output=str(output_directory(prepared.paths.output, analysis)),
         )
-    actions = {} if outputs is None else {key: value for key, value in outputs.items() if key in cut.nodes}
+    actions = (
+        {}
+        if outputs is None
+        else {key: value for key, value in outputs.items() if key in cut.nodes and not isinstance(value, Node)}
+    )
     for key in cut.nodes:
         if key not in actions:
             module = importlib.import_module("haplotype_reconstruction." + STAGES[key.stage].tasks)
@@ -698,7 +671,7 @@ def _complete_workflow(
     step = cut.step
     if step == "reconstruct" and not any(key.stage == "painting" for key in nodes):
         # Before the run calibration a reconstruction stops at the contig's final assembly, and its marker says
-        # so. reconstruct.CONTIG.done includes painting, the refit's gain histogram and contamination cells.
+        # so. reconstruct.CONTIG.done includes painting, the contig's site allele-loss profile and contamination cells.
         step = "assembly"
     if step == "calibrate" and len(nodes) == 1:
         step += "." + nodes[0].stage.removeprefix("calibration_")
@@ -728,123 +701,51 @@ def _complete_workflow(
             temporary.write_text("complete\n")
 
 
-_RECORD_FILE_CACHE: dict[
-    tuple[str, tuple[int, int], tuple[int, int] | None],
-    tuple[frozenset[str], dict[str, dict[str, float]]],
-] = {}
-_RECORD_FILE_CACHE_LOCK = threading.Lock()
-
-
-def _record_complete_seconds(path: Path) -> tuple[frozenset[str], dict[str, dict[str, float]]]:
-    """Parse completed per-contig task wall_seconds from one invocation record, cached by file stats."""
-    from ..engine.records import record_tasks, task_log_path
-
-    st = path.stat()
-    json_sig = (st.st_size, st.st_mtime_ns)
-    tasks_path = task_log_path(path)
-    try:
-        tst = tasks_path.stat()
-        tasks_sig: tuple[int, int] | None = (tst.st_size, tst.st_mtime_ns)
-    except OSError:
-        tasks_sig = None
-    cache_key = (str(path), json_sig, tasks_sig)
-    with _RECORD_FILE_CACHE_LOCK:
-        cached = _RECORD_FILE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    record = json.loads(path.read_text())
-    excluded = frozenset(record.get("config", {}).get("run", {}).get("exclude_contigs", ()))
-    by_stage: dict[str, dict[str, float]] = {}
-    for task in record_tasks(path, record):
-        if task.get("state") in {"failed", "deferred", "expanded"}:
-            continue
-        key = task["key"]
-        if key.get("unit") == "contig":
-            value = task.get("wall_seconds")
-            if isinstance(value, (float, int)) and not isinstance(value, bool):
-                by_stage.setdefault(key["stage"], {})[key["scope"]] = float(value)
-    result = (excluded, by_stage)
-    with _RECORD_FILE_CACHE_LOCK:
-        if len(_RECORD_FILE_CACHE) >= 256:
-            _RECORD_FILE_CACHE.clear()
-        _RECORD_FILE_CACHE[cache_key] = result
-    return result
-
-
-def _task_seconds(reader: Results, stage: str) -> dict[str, float]:
-    """Read the latest completed contig timings from invocations for the reader's analysis selection."""
-    seconds: dict[str, float] = {}
-    excluded = frozenset(reader.analysis.excluded)
-    for path in sorted((reader.root / "run_records").glob("*.json")):
-        rec_excluded, by_stage = _record_complete_seconds(path)
-        if rec_excluded != excluded:
-            continue
-        stage_seconds = by_stage.get(stage)
-        if stage_seconds:
-            seconds.update(stage_seconds)
-    return seconds
-
-
-def _recombination_contig(
-    output: Path,
-    reader: Results,
-    contig: str,
-    *,
-    elapsed_seconds: float | None = None,
-    lookup_elapsed: bool = True,
-) -> tuple[tuple[str, dict[str, Path]], RecombinationMap]:
-    """Attach observed task timings from invocation records to recombination's report rows."""
-    from ..outputs.reports.recombination import contig_recombination
-
-    if lookup_elapsed:
-        elapsed_seconds = _task_seconds(reader, "recombination").get(contig)
-    return contig_recombination(output, reader, contig, elapsed_seconds=elapsed_seconds)
-
-
-def _phase_report(output: Path, reader: Results) -> Path:
-    """Format family phase's exact per-contig summaries with measured invocation task times."""
-    from ..outputs.reports.tables import write_family_phase
-
-    return write_family_phase(output, reader.phase_summaries(elapsed_seconds=_task_seconds(reader, "phase")))
-
-
 def _output_actions(
     prepared: PreparedRun, resolved: ResolvedConfiguration, *, report_only: bool = False
-) -> dict[TaskKey, Task]:
+) -> dict[TaskKey, Task | Node]:
     """Declare output dependencies before cuts, preserving separate scientific release records."""
 
     from ..engine.graph import ResourceRequest, TaskKey
     from ..outputs.reports.tasks import run_tasks
     from ..stages.analysis import location, output_directory
+    from ..stages.context import StageRun
+    from ..stages.graph import Node
+    from ..stages.sites.tasks import task as sites_task
 
     reader = _analysis_reader(prepared, resolved.analysis)
     root = location(prepared.paths.checkpoints, resolved.analysis)
     output = output_directory(prepared.paths.output, resolved.analysis)
-    actions = {}
+    manifest = (
+        dict(prepared.manifest, analysis=resolved.analysis.document())
+        if prepared.manifest is not None and resolved.analysis.excluded
+        else prepared.manifest
+    )
+    context = StageRun(
+        root,
+        str(output),
+        resolved,
+        prepared.genetic_maps,
+        manifest,
+        prepared.cores,
+        source=prepared.source,
+    )
+    actions: dict[TaskKey, Task | Node] = {}
 
     def key(stage: str, c: str = "run") -> TaskKey:
         return TaskKey(stage, "run" if c == "run" else "contig", c)
 
+    if prepared.settings.export.enabled:
+        from ..stages.export.tasks import task as export_task
+
     for c in resolved.analysis.included:
-        from ..stages.context import StageRun
-        from ..stages.sites.tasks import task as sites_task
-
-        context = StageRun(
-            root,
-            str(output),
-            resolved,
-            prepared.genetic_maps,
-            prepared.manifest,
-            prepared.cores,
-            source=prepared.source,
-        )
         actions[key("sites", c)] = sites_task(key("sites", c), context)
-        from ..stages.release.tasks import task as release_task
-
-        actions[key("release", c)] = release_task(key("release", c), context)
+        # Defer release task construction (and its _has_matching_release check) to _model_actions so
+        # commands whose cut omits release never inspect release checkpoints serially across every contig.
+        actions[key("release", c)] = Node(
+            key("release", c), tuple(key(stage, c) for stage in ("assembly", "painting", "refit", "evidence"))
+        )
         if prepared.settings.export.enabled:
-            from ..stages.export.tasks import task as export_task
-
             actions[key("export", c)] = export_task(
                 key("export", c), context, full_length=prepared.settings.export.full_length
             )
@@ -927,7 +828,8 @@ def _attach_reports(graph: RunGraph, cut: Cut) -> Cut:
 
 def _prerequisites(prepared, resolved, cut):
     """Resolve the cut's prerequisites through stage-owned requests and one receipt check."""
-    from ..outputs.export.records import SCHEMA, ExportConfig, ExportRecord, complete as export_complete
+    from ..outputs.export.records import SCHEMA, ExportConfig, ExportRecord
+    from ..outputs.export.records import complete as export_complete
     from ..results.reader import Results
     from ..stages.analysis import output_directory
     from ..stages.analysis.records import ANALYSIS_STAGES
@@ -1069,35 +971,62 @@ def execute(
     if list_divisor_fits:
         from ..stages.analysis import location
         from ..stages.painting.calibration_tasks import divisor_fit_plan, divisor_plan
+        from ..store.store import CheckpointStore
 
         assert resolved is not None
+        upstream_store = CheckpointStore(prepared.paths.checkpoints)
+        missing_evidence = [
+            c
+            for c in resolved.analysis.included
+            if not upstream_store.contig(c).has("input/payload") or not upstream_store.contig(c).has("evidence")
+        ]
+        if missing_evidence:
+            raise SettingsError(
+                "calibrate --stage divisor --list-fits requires published evidence and observation pilot "
+                f"(missing evidence for {', '.join(missing_evidence)})"
+            )
+        obs_reader = _analysis_reader(prepared, resolved.analysis)
+        obs_request = obs_reader.stage_request("observation")
+        if obs_request is None or obs_reader.receipt(obs_request) is None:
+            raise SettingsError(
+                "calibrate --stage divisor --list-fits requires the observation pilot to be published first"
+            )
         plan = divisor_plan(location(prepared.paths.checkpoints, resolved.analysis), resolved, prepared.genetic_maps)
         print(json.dumps(divisor_fit_plan(plan, resolved)))
         return RunResult("complete", "divisor", tuple(plan[2]))
     if resolved is not None:
-        if command == "phase" and contig not in resolved.analysis.included:
-            raise SettingsError(
-                f"{contig}: excluded from the final analysis; included contigs: "
-                + ", ".join(resolved.analysis.included)
-            )
+        if command == "phase" and contig is not None:
+            if contig not in resolved.contigs:
+                raise SettingsError(
+                    f"unknown contig {contig!r}; configured contigs: {', '.join(resolved.contigs)}"
+                )
+            if contig in resolved.analysis.excluded:
+                raise SettingsError(
+                    f"{contig}: excluded from the final analysis; included contigs: "
+                    + ", ".join(resolved.analysis.included)
+                )
     tasks: tuple[Task, ...] = ()
     completed: dict[TaskKey, Any] = {}
     cut = None
+    scheduling: dict[str, Any] = {}
     if command != "init":
         assert resolved is not None
-        from ..engine.graph import run_graph
+        from ..engine.graph import TaskKey, run_graph
         from ..stages.graph import (
             Node,
             bind_tasks,
             build_graph,
             execution_options,
+            preload_modules,
             task_preloads,
             with_kernel_tasks,
             workflow_cut,
         )
 
         output_actions = _output_actions(prepared, resolved, report_only=command == "report")
-        output_nodes = tuple(Node(task.key, task.depends_on) for task in output_actions.values())
+        output_nodes = tuple(
+            item if isinstance(item, Node) else Node(item.key, item.depends_on) for item in output_actions.values()
+        )
         graph = build_graph(
             settings.input.contigs,
             output_nodes=output_nodes,
@@ -1105,10 +1034,14 @@ def execute(
             adopt_rate=resolved.parameters.relatedness.infers_rate,
             divisor_fit=divisor_fit,
         )
-        reader = _analysis_reader(prepared, resolved.analysis)
         painted: tuple[str, ...] = ()
-        if settings.execution.max_contigs:
-            painted = tuple(c for c in resolved.analysis.included if reader.stage_present(c, "painting"))
+        calibrated = False
+        if (command == "run" and settings.execution.max_contigs) or command == "reconstruct":
+            reader = _analysis_reader(prepared, resolved.analysis)
+            if command == "run" and settings.execution.max_contigs:
+                painted = tuple(c for c in resolved.analysis.included if reader.stage_present(c, "painting"))
+            if command == "reconstruct":
+                calibrated = bool(reader.stage_request("calibration"))
         if pedigree_stage is not None:
             from ..stages.graph import pedigree_scatter_cut
 
@@ -1125,7 +1058,7 @@ def execute(
                 serial=settings.serial if command == "run" else False,
                 max_contigs=(settings.execution.max_contigs or None) if command == "run" else None,
                 painted=painted,
-                calibrated=bool(reader.stage_request("calibration")),
+                calibrated=calibrated,
             )
         cut = _attach_reports(graph, cut)
         completed = _prerequisites(prepared, resolved, cut)
@@ -1143,12 +1076,32 @@ def execute(
             prepared, resolved, cut, outputs=output_actions, ties=ties,
             divisor_gather=command == "calibrate" and calibration_stage == "divisor",
         )
-        tasks = bind_report_tasks(bind_tasks(graph, cut, actions, completed=completed))
+        painting_report_key = TaskKey("report", "run", "run", "painting")
+        contamination_key = TaskKey("contamination", "run", "run")
+        if (
+            painting_report_key in actions
+            and (contamination_key in cut.nodes or contamination_key in completed)
+            and contamination_key not in actions[painting_report_key].depends_on
+        ):
+            # When contamination is in the active cut (or already published), order the painting report after it
+            # so sample_switches.csv deterministically includes contamination_tier and the report receipt binds it.
+            actions[painting_report_key] = replace(
+                actions[painting_report_key],
+                depends_on=(*actions[painting_report_key].depends_on, contamination_key),
+            )
+        bound = bind_tasks(graph, cut, actions, completed=completed)
+        tasks = bind_report_tasks(bound)
         # the contigs' size estimates (sites x samples) also order and weight the chromosome chains:
         # the largest contigs claim lanes first and a chain at least twice the median keeps a proportional floor.
-        sizes = None if command == "calibrate" and calibration_stage == "divisor" else _phase_costs(prepared, resolved)
+        need_sizes = (
+            bool(cut.nodes)
+            and command != "report"
+            and contig is None
+            and not (command == "calibrate" and calibration_stage == "divisor")
+        )
+        sizes = _phase_costs(prepared, resolved) if need_sizes else None
         scheduling = execution_options(graph, cut, contig_costs=sizes, phase_costs=sizes)
-        preload = task_preloads(tasks)
+        preload = tuple(dict.fromkeys((*task_preloads(bound), *preload_modules(tasks))))
         if command == "reconstruct":
             # Both reconstruction passes share one kernel cache, through assembly and then painting,
             # refit histograms and contamination cells.
@@ -1156,19 +1109,24 @@ def execute(
 
             preload = tuple(dict.fromkeys((*preload, *step_preloads("reconstruct"))))
     else:
-        preload = ()
+        preload = (
+            ("haplotype_reconstruction.stages.inputs.simulation",)
+            if prepared.source is not None and prepared.source.kind == "simulation"
+            else ()
+        )
     # Init reads its source's header and binds the manifest; it runs kernels only when it simulates the source.
-    # Warming kernels during observation-only init would duplicate the following run's compile-pool startup.
-    warm = command != "init" or (prepared.source is not None and prepared.source.kind == "simulation")
+    # Warming kernels during observation-only init or an empty cut avoids redundant compile-pool startup.
+    warm = (command != "init" and bool(tasks)) or (
+        command == "init" and prepared.source is not None and prepared.source.kind == "simulation"
+    )
     if warm:
         _start_runtime(prepared, preload=preload)
-    # else: an observation init (no kernel, pool or worker) installs no numerical runtime, so the run that follows in
-    # this interpreter starts the only one: its kernels bind to that runtime's cache directory, and a live
-    # forkserver's settings are never replaced by init's.
-    if command != "init" and not in_process:
+    # else: an observation init or empty cut (no kernel, pool or worker) installs no numerical runtime, so a
+    # run that follows in this interpreter starts the only one and a live forkserver is never replaced.
+    if command != "init" and bool(tasks) and not in_process:
         from ..engine.runtime import start_forkserver
 
-        start_forkserver()  # its workers' imports run while the graph is planned
+        start_forkserver()
     prepared.paths.logs.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%f")
     log = prepared.paths.logs / f"{command}_{stamp}_{os.getpid()}.log"
@@ -1181,7 +1139,7 @@ def execute(
     )
     # Worker-pool graphs compile missing kernels beside unrelated work. Each scientific root waits for its own
     # numerical modules before it can expand into workers; init's simulation and in-process graphs warm eagerly.
-    defer = command != "init" and not in_process
+    defer = command != "init" and bool(tasks) and not in_process
     with (
         run_log(log),
         record_run(
@@ -1219,20 +1177,21 @@ def execute(
             if task.key.stage == "pedigree" and pedigree_receipt is None and _pedigree_identity(reply.value):
                 pedigree_receipt = reply.value
 
-        values = run_graph(
-            tasks,
-            cores=prepared.cores,
-            in_process=in_process,
-            initial_results=completed,
-            **scheduling,
-            on_task=on_task,
-            contig_lanes=None if settings.execution.contig_lanes == "auto" else int(settings.execution.contig_lanes),
-            preload=preload,
+        values = (
+            {}
+            if not tasks
+            else run_graph(
+                tasks,
+                cores=prepared.cores,
+                in_process=in_process,
+                initial_results=completed,
+                **scheduling,
+                on_task=on_task,
+                contig_lanes=None if settings.execution.contig_lanes == "auto" else int(settings.execution.contig_lanes),
+                preload=preload,
+            )
         )
-        # Binding the diagnostic's upstream identities took 88 s on a 76-core TroMau replay. Report the completed
-        # product outside the scheduler so pending stages can run while their CPUs are available.
         if pedigree_receipt is not None:
-            _report_map_scale(prepared)
             _report_material(prepared, pedigree_receipt)
         if defer:
             from ..engine.kernels import record_compiled
@@ -1267,12 +1226,58 @@ def execute(
     )
 
 
+def _frozen_recombination_rows(
+    store: CheckpointStore, contigs: Sequence[str]
+) -> tuple[tuple[str, int, int, str], ...] | None:
+    """Read frozen order_breakpoints rows from a recorded configuration/recombination binding, if present."""
+    from ..contracts.roles import require_schema
+    from ..store.protocol import publication_metadata
+
+    for contig in contigs:
+        file = store.contig(contig)
+        if file.has("configuration/recombination"):
+            metadata = publication_metadata(file, "configuration/recombination", ("schema", "parameters"))
+            if metadata is not None:
+                require_schema(metadata.fields, 1)
+                rows = metadata.fields["parameters"].get("order_breakpoints", ())
+                return tuple((str(c), int(s), int(e), str(r)) for c, s, e, r in rows)
+    return None
+
+
+def _recorded_config_path(directory: Path, active: tuple[str, ...] | None) -> Path:
+    """Locate the recorded config.toml for the active analysis, falling back to the base run snapshot."""
+    base = directory / "config.toml"
+    if not active or not base.is_file():
+        return base
+    import tomllib
+
+    from ..core.digest import json_digest
+
+    try:
+        raw = tomllib.loads(base.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return base
+    contigs = tuple(raw.get("input", {}).get("contigs", ()))
+    if not contigs:
+        return base
+    excluded = set(active)
+    included = tuple(c for c in contigs if c not in excluded)
+    if not included or len(included) == len(contigs):
+        return base
+    scoped = directory / "analyses" / json_digest(dict(included_contigs=included)) / "config.toml"
+    return scoped if scoped.is_file() else base
+
+
 def _recorded_run(
     settings: Settings, directory: str | Path, *, recombination: bool = False
 ) -> tuple[PreparedRun, ResolvedConfiguration]:
     """Check settings against an initialized run without reopening its observation source."""
-
+    from ..contracts.contigs import AnalysisContigs
+    from ..contracts.genetic_map import GeneticMapSet
     from ..engine.runtime import configure_worker
+    from ..stages.analysis import location
+    from ..stages.configure import configure, genetic_maps, resolve
+    from ..store.store import CheckpointStore
 
     cores = resolve_cores(settings)
     configure_worker(cores)
@@ -1280,14 +1285,48 @@ def _recorded_run(
     settings = replace(settings, run=replace(settings.run, output=paths.output, checkpoints=paths.checkpoints))
     _apply_record_reuse(paths, settings, "recombination" if recombination else "read")
     store = _existing_store(paths)
-    from ..stages.configure import configure, genetic_maps, resolve
-
-    parameters = configure(settings)
-    maps = genetic_maps(settings)
     manifest = None if store is None else store.manifest("run")
     if manifest is None or store is None:
         raise SettingsError(f"{paths.output}: run has not been initialized; use haplotypes init")
-    resolved = resolve(settings, sample_ids=manifest["sample_ids"], maps=maps, bound_seeds=manifest["realised_seeds"])
+    analysis = AnalysisContigs(tuple(settings.input.contigs), tuple(settings.run.exclude_contigs))
+    if recombination:
+        if (
+            settings.recombination.order_breakpoints is not None
+            and not settings.recombination.order_breakpoints.is_file()
+        ):
+            raise SettingsError(
+                f"{settings.recombination.order_breakpoints}: No such file or directory"
+            )
+        parameters = configure(settings, frozen_manifest=manifest)
+        maps = genetic_maps(settings)
+        resolved = resolve(
+            settings,
+            sample_ids=manifest["sample_ids"],
+            maps=maps,
+            bound_seeds=manifest["realised_seeds"],
+            analysis=analysis,
+            frozen_manifest=manifest,
+        )
+    else:
+        scoped_store = CheckpointStore(location(store.root, analysis)) if analysis.excluded else store
+        frozen_recomb = (
+            _frozen_recombination_rows(scoped_store, analysis.included)
+            if settings.recombination.order_breakpoints is not None
+            and not settings.recombination.order_breakpoints.is_file()
+            else None
+        )
+        parameters = configure(settings, frozen_manifest=manifest, frozen_recombination=frozen_recomb)
+        maps_missing = settings.genetic_map.file is not None and not settings.genetic_map.file.is_file()
+        maps = GeneticMapSet({}, settings.genetic_map.rate_cm_per_mb) if maps_missing else genetic_maps(settings)
+        resolved = resolve(
+            settings,
+            sample_ids=manifest["sample_ids"],
+            maps=None if maps_missing else maps,
+            bound_seeds=manifest["realised_seeds"],
+            analysis=analysis,
+            frozen_manifest=manifest,
+            frozen_recombination=frozen_recomb,
+        )
     from ..core.digest import jsonable
     from ..store.protocol import NumericalPolicy
 
@@ -1303,16 +1342,20 @@ def _load_recorded_settings(
     options: Mapping[str, Mapping[str, Any]] | None = None,
     overrides: Sequence[str] = (),
 ) -> Settings:
-    """Check provenance before settings decoding, after establishing numerical policy."""
+    """Load recorded settings with transient execution fields reset, then configure the numerical runtime once."""
     from ..engine.runtime import configure_worker
     from .settings.load import load_settings
 
-    # The container codec needs NumPy; settings validation remains numerical-library lazy.
-    # Select the actual Numba capacity after the checked settings have been read.
-    configure_worker(1)
-    paths = RunPaths.from_directory(directory)
-    _existing_store(paths)
-    requested: dict[str, dict[str, Any]] = {}
+    directory = Path(directory).expanduser().resolve()
+    requested: dict[str, dict[str, Any]] = {
+        "execution": {
+            "cores": "auto",
+            "scratch": "",
+            "memory_limit": "auto",
+            "max_contigs": 0,
+            "serial": False,
+        }
+    }
     active = active_exclusions(directory)
     if active is not None:
         requested["run"] = {"exclude_contigs": list(active)}
@@ -1320,8 +1363,28 @@ def _load_recorded_settings(
         requested.setdefault(name, {}).update(values)
     if cores is not None:
         requested.setdefault("execution", {})["cores"] = cores
-    settings = load_settings(directory / "config.toml", options=requested, overrides=overrides)
+    config_path = _recorded_config_path(directory, active)
+    if not config_path.is_file():
+        # Check release/layout provenance before failing with missing config.toml (e.g. older release export dir).
+        target_cores = (
+            1
+            if cores is None
+            else resolve_cores(replace(Settings(), execution=replace(Settings().execution, cores=cores)))
+        )
+        configure_worker(target_cores)
+        paths = RunPaths.from_directory(directory)
+        _existing_store(paths)
+    try:
+        settings = load_settings(config_path, options=requested, overrides=overrides, check_files=False)
+    except SettingsError:
+        # An older release's config.toml may fail current schema parsing; surface its release mismatch first.
+        configure_worker(1)
+        paths = RunPaths.from_directory(directory)
+        _existing_store(paths)
+        raise
     configure_worker(resolve_cores(settings))
+    paths = RunPaths.from_directory(directory)
+    _existing_store(paths)
     return settings
 
 
@@ -1363,13 +1426,8 @@ def _evaluation_tasks(tasks: Any, reader: Any, *, cores: int, recorder: Any) -> 
             resources=ResourceRequest(
                 working_set_bytes=task.working_set_bytes(
                     reader.record_bytes(task.contig, "truth"),
-                    [
-                        reader.record_bytes(task.contig, stage)
-                        for stage in (
-                            *task.founder_stages,
-                            *(stage for stage in ("family_phase", "recombination") if stage in task.requested),
-                        )
-                    ],
+                    # product_names() includes the automatic family_phase/recombination reads of "available"/"all".
+                    [reader.record_bytes(task.contig, stage) for stage in task.product_names()],
                 )
             ),
         )
@@ -1400,18 +1458,16 @@ def observations_command(args: argparse.Namespace) -> int:
 def evaluate_command(args: argparse.Namespace) -> int:
     """Validate every requested product before runtime writes, then schedule evaluation."""
     if getattr(args, "truth", None) is not None:
-        from ..engine.runtime import affinity_cpus, configure_worker
+        from ..engine.runtime import configure_worker
         from .observations import evaluate_with_truth
+        from .settings.schema import ExecutionSection
 
-        available = affinity_cpus()
-        if args.cores is None:
-            cores = available
-        else:
-            if isinstance(args.cores, bool) or not isinstance(args.cores, int) or args.cores < 1:
-                raise SettingsError("[execution] cores must be auto or a positive integer")
-            if args.cores > available:
-                raise ResourceError(f"[execution] cores = {args.cores} exceeds the CPU affinity ({available})")
-            cores = int(args.cores)
+        cores = resolve_cores(
+            replace(
+                Settings(),
+                execution=replace(ExecutionSection(), cores="auto" if args.cores is None else args.cores),
+            )
+        )
         configure_worker(cores)
         evaluate_with_truth(
             args.run_directory,
@@ -1531,14 +1587,12 @@ def export_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_recombination_bindings(
-    store: CheckpointStore, manifest: dict[str, Any], resolved: ResolvedConfiguration
-) -> None:
+def _check_recombination_bindings(store: CheckpointStore, resolved: ResolvedConfiguration) -> None:
     """Check all downstream bindings before any recombination task or report is written."""
     from ..contracts.roles import require_schema
     from ..core.errors import InvariantError
-    from ..stages.inputs.protocol import check_receipt
     from ..stages.analysis import location
+    from ..stages.inputs.protocol import check_receipt
     from ..stages.recombination import records
     from ..store.protocol import read_items
     from ..store.store import CheckpointStore
@@ -1587,27 +1641,29 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
     from ..engine.graph import run_graph
     from ..engine.records import record_run, run_log
     from ..engine.runtime import kernel_run
-    from ..stages.graph import Node, bind_tasks, build_graph, task_preloads, workflow_cut
+    from ..stages.analysis import output_directory
+    from ..stages.graph import Node, bind_tasks, build_graph, preload_modules, task_preloads, workflow_cut
     from ..store.store import CheckpointStore
     from .settings.load import write_settings
     from .settings.schema import to_dict
 
     store = CheckpointStore(prepared.paths.checkpoints, nthreads=prepared.cores)
     assert prepared.manifest is not None
-    _check_recombination_bindings(store, prepared.manifest, resolved)
+    _check_recombination_bindings(store, resolved)
     outputs = _output_actions(prepared, resolved)
     graph = build_graph(
         resolved.contigs,
-        output_nodes=tuple(Node(task.key, task.depends_on) for task in outputs.values()),
+        output_nodes=tuple(
+            item if isinstance(item, Node) else Node(item.key, item.depends_on) for item in outputs.values()
+        ),
         analysis=resolved.analysis,
         adopt_rate=resolved.parameters.relatedness.infers_rate,
     )
     cut = _attach_reports(graph, workflow_cut(graph, "recombination"))
     completed = _prerequisites(prepared, resolved, cut)
-    tasks = bind_report_tasks(
-        bind_tasks(graph, cut, _model_actions(prepared, resolved, cut, outputs=outputs), completed=completed)
-    )
-    preload = task_preloads(tasks)
+    bound = bind_tasks(graph, cut, _model_actions(prepared, resolved, cut, outputs=outputs), completed=completed)
+    tasks = bind_report_tasks(bound)
+    preload = tuple(dict.fromkeys((*task_preloads(bound), *preload_modules(tasks))))
     _start_runtime(prepared, preload=preload)
     prepared.paths.logs.mkdir(parents=True, exist_ok=True)
     log = prepared.paths.logs / f"recombination_{datetime.now(UTC).strftime('%Y%m%dT%H%M%S_%f')}_{os.getpid()}.log"
@@ -1646,12 +1702,21 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
         )
         from .settings.load import load_settings
 
-        saved = load_settings(prepared.paths.output / "config.toml")
-        # Active exclusion is owned by analysis_selection.json, not by this settings snapshot.
+        saved = load_settings(prepared.paths.output / "config.toml", check_files=False)
+        # Preserve saved execution limits (never save invocation --cores or reset fields).
+        # Under an active exclusion, write a per-analysis config snapshot so the shared
+        # OUTPUT/config.toml remains valid for the base analysis.
         recorded = replace(
-            prepared.settings, run=replace(prepared.settings.run, exclude_contigs=saved.run.exclude_contigs)
+            prepared.settings,
+            run=replace(prepared.settings.run, exclude_contigs=saved.run.exclude_contigs),
+            execution=saved.execution,
         )
-        write_settings(recorded, prepared.paths.output / "config.toml")
+        target_config = (
+            output_directory(prepared.paths.output, resolved.analysis) / "config.toml"
+            if resolved.analysis.excluded
+            else prepared.paths.output / "config.toml"
+        )
+        write_settings(recorded, target_config)
     return RunResult("complete", None, resolved.analysis.included)
 
 
@@ -1670,8 +1735,8 @@ def _start_runtime(prepared: PreparedRun, *, preload: tuple[str, ...] = ()) -> N
     from ..engine.runtime import start_run
 
     # evidence forwards the registered declarations after importing these roots. Keep
-    # the caller roots stable across repeated calls in the same interpreter.
-    roots = tuple(dict.fromkeys(("haplotype_reconstruction.interface.run", *preload)))
+    # the caller roots narrow to the active task closure instead of pulling interface.run.
+    roots = tuple(dict.fromkeys(preload))
     cache = None
     if prepared.settings.execution.scratch is not None:
         from ..engine.kernels import cache_directory, package_cache_key

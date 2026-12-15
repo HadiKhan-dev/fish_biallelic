@@ -155,17 +155,6 @@ Parameters: supplied typed inputs and the stage’s [parameter record](../refere
 
 Cost and scope: Up to one extra symmetric decision per tied class member and a minimum-switch score per distinct tied panel.
 
-<a id="rc15"></a>
-## rc15 Best-F panel restoration and restored adjacent-K comparisons
-
-Remember a fit at each count only when it clears the named F improvement band. Restore a decisively better fit at the final count, then inspect its recorded comparisons and compare adjacent remembered counts with dedicated restored-comparison streams. A restored panel failing its own deletion test marks the call ambiguous. Retain unresolved shadows and unverified comparisons; terminal-family selection can subsequently replace the representative within its F class.
-
-Implementation: [science/assembly/refinement/count.py](../../haplotype_reconstruction/science/assembly/refinement/count.py).
-
-Parameters: supplied typed inputs and the stage’s [parameter record](../reference/parameters.md); any convention is an explicit [tie policy](../developer/ties.md). This unit has no additional independent setting.
-
-Cost and scope: At most one restored comparison for each adjacent remembered count, plus recorded-decision inspection.
-
 <a id="rc16"></a>
 ## rc16 Terminal same-K equal-F family and its representative
 

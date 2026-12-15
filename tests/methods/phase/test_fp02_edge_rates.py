@@ -114,15 +114,12 @@ def test_not_copy_entry_and_exit_follow_the_painting_failure_process_on_the_work
 
 
 def test_default_failure_process_is_the_runs_shared_one():
-    from haplotype_reconstruction.science.pedigree.relationship_parameters import RelationshipParameters
     from haplotype_reconstruction.science.shared.parameters import FAILURE_LENGTH, FAILURE_RATE
 
-    config, relationship = PhaseParameters(), RelationshipParameters()
-    # exact: the same stored constants in family phase; retired dead fields are absent on RelationshipParameters
+    config = PhaseParameters()
+    # exact: the same stored constants in family phase
     assert config.failure_rate == FAILURE_RATE
     assert config.failure_length == FAILURE_LENGTH
-    assert not hasattr(relationship, "failure_region_rate")
-    assert not hasattr(relationship, "failure_region_length")
 
 
 @pytest.mark.parametrize("rate, mean", [(0.1, 0.05), (0.03, 0.002), (5.0, 0.4)])

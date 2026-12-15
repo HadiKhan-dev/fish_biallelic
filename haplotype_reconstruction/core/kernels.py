@@ -10,17 +10,20 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import functools
 import hashlib
 import itertools
 import os
 import pickle
+import re
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
 import numba
+from numba import types as _nt
 from numba.core.serialize import dumps
 
 # Numba names a parallel loop's native function after hash(parfor), the loop's IR object (numba's IR objects hash by
@@ -84,6 +87,8 @@ __all__ = [
     "SAMPLES_PER_THREAD",
     "bounded_team",
     "sample_team",
+    "sigs",
+    "overload_table",
     "kernel",
     "install_signature_guard",
     "install_compile_lock",
@@ -94,6 +99,221 @@ __all__ = [
     "manifest",
     "requests_from_manifest",
 ]
+
+_SCALARS: dict[str, Any] = {
+    "b": _nt.boolean,
+    "bool": _nt.boolean,
+    "i8": _nt.int8,
+    "i16": _nt.int16,
+    "i32": _nt.int32,
+    "i64": _nt.int64,
+    "u8": _nt.uint8,
+    "u16": _nt.uint16,
+    "u32": _nt.uint32,
+    "u64": _nt.uint64,
+    "f32": _nt.float32,
+    "f64": _nt.float64,
+    "none": _nt.none,
+    "rng": _nt.NumPyRandomGeneratorType("NumPyRandomGeneratorType"),
+}
+
+_ARRAY_RE = re.compile(
+    r"^(b|bool|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64)\[(\d+)\]((?::(?:ro|rw|C|A|F|\?))*)$"
+)
+_MATCHING = {")": "(", "]": "["}
+
+
+def _split_top(text: str, sep: str) -> list[str]:
+    """Split ``text`` on ``sep`` outside balanced parentheses and brackets."""
+    parts: list[str] = []
+    stack: list[str] = []
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in "([":
+            stack.append(ch)
+        elif ch in ")]":
+            if not stack or stack[-1] != _MATCHING[ch]:
+                raise ValueError(f"unbalanced delimiter in signature {text!r}")
+            stack.pop()
+        elif ch == sep and not stack:
+            parts.append(text[start:idx])
+            start = idx + 1
+    if stack:
+        raise ValueError(f"unbalanced delimiter in signature {text!r}")
+    parts.append(text[start:])
+    return parts
+
+
+def _wrapped_call(text: str, prefix: str) -> str | None:
+    """Return the inner argument text when ``text`` is a single ``prefix...)`` call."""
+    if not (text.startswith(prefix) and text.endswith(")")):
+        return None
+    depth = 0
+    for idx in range(len(prefix) - 1, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[len(prefix) : -1] if idx == len(text) - 1 else None
+    return None
+
+
+def _parse_literal_value(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty literal value")
+    if s == "True":
+        return True
+    if s == "False":
+        return False
+    if s == "None":
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return float(s)
+
+
+def _expand_atom(expr: str, aliases: Mapping[str, tuple[Any, ...]]) -> tuple[Any, ...]:
+    s = expr.strip()
+    if not s:
+        raise ValueError("empty type expression")
+    if "|" in s:
+        alts = _split_top(s, "|")
+        if len(alts) > 1:
+            out: list[Any] = []
+            for alt in alts:
+                out.extend(_expand_atom(alt, aliases))
+            return tuple(dict.fromkeys(out))
+    if s in aliases:
+        return aliases[s]
+    if s in _SCALARS:
+        return (_SCALARS[s],)
+    match = _ARRAY_RE.match(s)
+    if match:
+        dtype = _SCALARS[match.group(1)]
+        ndim = int(match.group(2))
+        layout = "C"
+        ro_choices: tuple[bool, ...] = (False,)
+        for mod in (p for p in match.group(3).split(":") if p):
+            if mod in ("C", "A", "F"):
+                layout = mod
+            elif mod == "ro":
+                ro_choices = (True,)
+            elif mod == "rw":
+                ro_choices = (False,)
+            elif mod == "?":
+                ro_choices = (False, True)
+        return tuple(_nt.Array(dtype, ndim, layout, readonly=ro, aligned=True) for ro in ro_choices)
+    if (inner := _wrapped_call(s, "lit(")) is not None:
+        return (_nt.literal(_parse_literal_value(inner)),)
+    if (inner := _wrapped_call(s, "omit(")) is not None:
+        return (_nt.Omitted(_parse_literal_value(inner)),)
+    if (inner := _wrapped_call(s, "list(")) is not None:
+        return tuple(_nt.ListType(item) for item in _expand_atom(inner, aliases))
+    if (inner := _wrapped_call(s, "opt(")) is not None:
+        return tuple(_nt.Optional(item) for item in _expand_atom(inner, aliases))
+    if (inner := _wrapped_call(s, "uni(")) is not None:
+        args = _split_top(inner, ",")
+        if len(args) != 2:
+            raise ValueError(f"uni() expects 2 args: {s!r}")
+        count = int(args[1].strip())
+        if count < 0:
+            raise ValueError(f"uni() count must be non-negative: {s!r}")
+        return tuple(_nt.UniTuple(item, count) for item in _expand_atom(args[0], aliases))
+    if (inner := _wrapped_call(s, "(")) is not None:
+        stripped = inner.strip()
+        if not stripped:
+            return (_nt.Tuple(()),)
+        return tuple(_nt.Tuple(combo) for combo in _expand_arg_list(stripped, aliases))
+    raise ValueError(f"unknown Numba type expression: {s!r}")
+
+
+def _expand_arg_list(spec: str, aliases: Mapping[str, tuple[Any, ...]]) -> tuple[tuple[Any, ...], ...]:
+    """Expand a comma-separated DSL argument list into exact Numba signature tuples."""
+    s = spec.strip()
+    if not s:
+        return ((),)
+    raw_items = [p.strip() for p in _split_top(s, ",")]
+    if raw_items and raw_items[-1] == "":
+        raw_items.pop()
+    slots: list[tuple[Any, ...]] = []
+    for item in raw_items:
+        if "*" in item:
+            parts = _split_top(item, "*")
+            if len(parts) > 2:
+                raise ValueError(f"invalid repeat expression: {item!r}")
+            if len(parts) == 2:
+                raw_count = parts[1].strip()
+                if not raw_count.isdigit() or int(raw_count) < 1:
+                    raise ValueError(f"repeat count must be a positive integer: {item!r}")
+                expanded = _expand_atom(parts[0], aliases)
+                slots.extend([expanded] * int(raw_count))
+                continue
+        slots.append(_expand_atom(item, aliases))
+    return tuple(itertools.product(*slots))
+
+
+def _resolve_aliases(aliases: Mapping[str, Any] | None) -> dict[str, tuple[Any, ...]]:
+    """Resolve DSL aliases in declaration order (later aliases may reference earlier ones)."""
+    if not aliases:
+        return {}
+    resolved: dict[str, tuple[Any, ...]] = {}
+    for name, val in aliases.items():
+        if isinstance(val, str):
+            resolved[name] = _expand_atom(val, resolved)
+        elif isinstance(val, (tuple, list)):
+            out: list[Any] = []
+            for item in val:
+                if isinstance(item, str):
+                    out.extend(_expand_atom(item, resolved))
+                else:
+                    out.append(item)
+            resolved[name] = tuple(dict.fromkeys(out))
+        else:
+            resolved[name] = (val,)
+    return resolved
+
+
+@functools.cache
+def _cached_sigs_no_ns(spec: str) -> tuple[tuple[Any, ...], ...]:
+    return tuple(dict.fromkeys(_expand_arg_list(spec, {})))
+
+
+def sigs(*specs: str | tuple[Any, ...], **aliases: Any) -> tuple[tuple[Any, ...], ...]:
+    """Expand compact signature strings or raw Numba type tuples into deduplicated overload tuples."""
+    resolved = _resolve_aliases(aliases) if aliases else None
+    out: list[tuple[Any, ...]] = []
+    for spec in specs:
+        if isinstance(spec, str):
+            if resolved is None:
+                out.extend(_cached_sigs_no_ns(spec))
+            else:
+                out.extend(_expand_arg_list(spec, resolved))
+        else:
+            out.append(tuple(spec))
+    return tuple(dict.fromkeys(out))
+
+
+def overload_table(
+    entries: Mapping[str, str | Iterable[str | tuple[Any, ...]]],
+    **aliases: Any,
+) -> dict[str, tuple[tuple[Any, ...], ...]]:
+    """Build a module's ``{name: overloads}`` dict once using shared DSL aliases."""
+    resolved = _resolve_aliases(aliases)
+    out: dict[str, tuple[tuple[Any, ...], ...]] = {}
+    for key, spec in entries.items():
+        specs = (spec,) if isinstance(spec, str) else tuple(spec)
+        expanded: list[tuple[Any, ...]] = []
+        for item in specs:
+            if isinstance(item, str):
+                expanded.extend(_expand_arg_list(item, resolved) if resolved else _cached_sigs_no_ns(item))
+            else:
+                expanded.append(tuple(item))
+        out[key] = tuple(dict.fromkeys(expanded))
+    return out
 
 
 @dataclass(frozen=True)
@@ -129,10 +349,11 @@ def _activate_dispatcher_cache(dispatcher: Any) -> bool:
         return True
 
 
-def kernel(*, overloads: Iterable[tuple[Any, ...]], **options: Any) -> Callable:
+def kernel(*, overloads: str | Iterable[str | tuple[Any, ...]], **options: Any) -> Callable:
     """Decorate a function with lazy njit and record its intended overloads.
 
-    ``overloads`` contains argument-type tuples, never explicit return signatures.
+    ``overloads`` accepts a compact DSL string, or an iterable of DSL strings and/or
+    argument-type tuples, never explicit return signatures.
     Exact duplicate overload tuples are deduplicated while preserving declaration order.
     Compilation options go unchanged to njit except cache=True, which is activated
     explicitly by enable_caches at runtime (and automatically for lazily imported
@@ -140,7 +361,16 @@ def kernel(*, overloads: Iterable[tuple[Any, ...]], **options: Any) -> Callable:
     numerical policy excludes it. No compilation happens here, and actual dispatch
     stays open to additional signatures so the audit can find missing declarations.
     """
-    signatures = tuple(dict.fromkeys(tuple(signature) for signature in overloads))
+    if isinstance(overloads, str):
+        signatures = sigs(overloads)
+    else:
+        expanded: list[tuple[Any, ...]] = []
+        for signature in overloads:
+            if isinstance(signature, str):
+                expanded.extend(sigs(signature))
+            else:
+                expanded.append(tuple(signature))
+        signatures = tuple(dict.fromkeys(expanded))
     cache = bool(options.pop("cache", False))
     if options.get("fastmath", False):
         raise ValueError("kernel numerical policy requires fastmath=False")
@@ -245,6 +475,9 @@ def _compile_lock(path: str):
         except OSError:  # a filesystem without locks
             os.close(descriptor)
             descriptor = None
+        except BaseException:
+            os.close(descriptor)
+            raise
     if descriptor is None:
         yield
         return
@@ -370,9 +603,14 @@ def enable_caches(directory: str | os.PathLike[str] | None | object = _UNSET) ->
 
     with _CACHE_STATE_LOCK:
         if directory is None:
+            from numba.core.caching import NullCache
+
+            for dispatcher in tuple(_CACHED_DISPATCHERS):
+                dispatcher._cache = NullCache()
             _CACHES_ENABLED = False
             _ENABLED_CACHE_DIR = None
             _CACHED_DISPATCHERS.clear()
+            numba.config.CACHE_DIR = ""
             return ()
 
         if directory is _UNSET:
