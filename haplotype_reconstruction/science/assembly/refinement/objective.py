@@ -59,11 +59,11 @@ import math
 import numpy as np
 from numba import prange
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 
 from .emissions import CENTER
 from .overloads import overloads_for
-from .window import capacity, cover, locate, site_cost, site_logs, sites_of
+from .window import _ro_win, capacity, cover, locate, site_cost, site_logs, sites_of
 
 # Largest pair-dosage strip (sites x states int8) allocated by chunked panel scoring
 # (matches messages.DOSAGE_BYTES so pair tables stay L3-resident and concurrent waves fit memory).
@@ -100,7 +100,7 @@ def unordered_pairs(founders):
 @kernel(overloads=overloads_for(__name__, "pair_founders"), cache=True, inline="always", nogil=True)
 def pair_founders(states):
     """K of a row of Q = K(K+1)/2 unordered states."""
-    founders = 1
+    founders = np.int64(1)
     while founders * (founders + 1) // 2 < states:
         founders += 1
     return founders
@@ -122,6 +122,19 @@ def selected_alleles(leaves, offsets, selected):
         for founder in range(founders):
             result[founder, offsets[block] : offsets[block + 1]] = leaf[selected[founder, block]]
     return result
+
+
+_selected_alleles_kernel = selected_alleles
+
+
+def selected_alleles(leaves, offsets, selected):
+    """Python boundary normalising ``offsets`` and ``selected`` to zero-copy read-only views."""
+    return _selected_alleles_kernel(leaves, ro_view(offsets), ro_view(selected))
+
+
+selected_alleles.__doc__ = _selected_alleles_kernel.__doc__
+selected_alleles.kernel_declaration = _selected_alleles_kernel.kernel_declaration  # type: ignore[attr-defined]
+selected_alleles.overloads = _selected_alleles_kernel.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "pair_dosages"), cache=True, parallel=True, nogil=True)
@@ -603,6 +616,22 @@ def normalise(row):
 # The whole-component score kernels run stretch by stretch (at most the window's capacity of sites, the
 # whole component for a resident window), each sample's row carried from stretch to stretch: the same
 # site steps in the same order as one pass.
+@kernel(overloads=(), cache=True, nogil=True)
+def _score_dosages_sample(rows, s, s0, dosages, dos_base, win, lo, hi, founders):
+    """Advance one sample's forward score row over ``[lo, hi)`` using a hoisted dosage table."""
+    R = np.empty(founders)
+    e = np.empty(7)
+    forward_sites(rows[s - s0], dosages, dos_base, win, s, lo, hi, R, e)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _score_direct_sample(rows, s, s0, haps, win, lo, hi, founders):
+    """Advance one sample's forward score row over ``[lo, hi)`` directly from coded alleles."""
+    R = np.empty(founders)
+    e = np.empty(7)
+    forward_sites_direct(rows[s - s0], haps, np.int64(0), win, s, lo, hi, R, e)
+
+
 @kernel(overloads=overloads_for(__name__, "score_dosages"), cache=True, parallel=True, nogil=True)
 def score_dosages(dosages, win, s0, s1):
     """Per-sample max-path F_s (without the panel-independent normalisers) of samples [s0, s1) from the
@@ -610,20 +639,33 @@ def score_dosages(dosages, win, s0, s1):
     per-homologue switch costs of the panel's K."""
     sites = sites_of(win)
     states = dosages.shape[1]
-    founders = pair_founders(states)
+    founders = np.int64(pair_founders(states))
     rows = np.zeros((s1 - s0, states))
     step = capacity(win)
+    zero = np.int64(0)
+    fwd_flag = np.bool_(False)
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
-        cover(win, lo, hi, s0, s1, False)
+        cover(win, lo, hi, s0, s1, fwd_flag)
         for s in prange(s0, s1):
-            R = np.empty(founders)
-            e = np.empty(7)
-            forward_sites(rows[s - s0], dosages, 0, win, s, lo, hi, R, e)
+            _score_dosages_sample(rows, np.int64(s), s0, dosages, zero, win, lo, hi, founders)
     answer = np.empty(s1 - s0)
     for s in prange(s0, s1):
         answer[s - s0] = row_max(rows[s - s0])
     return answer
+
+
+_score_dosages_kernel = score_dosages
+
+
+def score_dosages(dosages, win, s0, s1):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _score_dosages_kernel(dosages, _ro_win(win), s0, s1)
+
+
+score_dosages.__doc__ = _score_dosages_kernel.__doc__
+score_dosages.kernel_declaration = _score_dosages_kernel.kernel_declaration  # type: ignore[attr-defined]
+score_dosages.overloads = _score_dosages_kernel.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -689,17 +731,59 @@ def score_direct(haps, win, s0, s1):
     states = founders * (founders + 1) // 2
     rows = np.zeros((s1 - s0, states))
     step = capacity(win)
+    fwd_flag = np.bool_(False)
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
-        cover(win, lo, hi, s0, s1, False)
+        cover(win, lo, hi, s0, s1, fwd_flag)
         for s in prange(s0, s1):
-            R = np.empty(founders)
-            e = np.empty(7)
-            forward_sites_direct(rows[s - s0], haps, 0, win, s, lo, hi, R, e)
+            _score_direct_sample(rows, np.int64(s), s0, haps, win, lo, hi, founders)
     answer = np.empty(s1 - s0)
     for s in prange(s0, s1):
         answer[s - s0] = row_max(rows[s - s0])
     return answer
+
+
+_score_direct_kernel = score_direct
+
+
+def score_direct(haps, win, s0, s1):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _score_direct_kernel(haps, _ro_win(win), s0, s1)
+
+
+score_direct.__doc__ = _score_direct_kernel.__doc__
+score_direct.kernel_declaration = _score_direct_kernel.kernel_declaration  # type: ignore[attr-defined]
+score_direct.overloads = _score_direct_kernel.overloads  # type: ignore[attr-defined]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _score_switches_sample(rows, counts, s, s0, dos, lo, hi, win, founders):
+    """Advance one sample's lexicographic (score, -switch count) row over ``[lo, hi)``."""
+    row = rows[s - s0]
+    count = counts[s - s0]
+    R = np.empty(founders)
+    Rc = np.empty(founders, np.int64)
+    Rn = np.empty(founders)
+    Rcn = np.empty(founders, np.int64)
+    e = np.empty(7)
+    ec = np.empty(7)
+    scanned = False
+    for j in range(lo, hi):
+        f, k, r = locate(win, s, j)
+        if not site_logs(win, s, f, k, r, e):
+            continue
+        centred(e, ec)
+        c = site_cost(win, s, f, k, r)
+        if c < np.inf:
+            if not scanned:
+                lex_founder_maxima(row, count, R, Rc)
+            _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+        else:
+            lex_emit_scan(row, count, Rn, Rcn, ec, dos, j - lo)
+        for x in range(founders):
+            R[x] = Rn[x]
+            Rc[x] = Rcn[x]
+        scanned = True
 
 
 @kernel(overloads=overloads_for(__name__, "score_switches_direct"), cache=True, parallel=True, nogil=True)
@@ -715,36 +799,13 @@ def score_switches_direct(haps, win, s0, s1):
     rows = np.zeros((s1 - s0, states))
     counts = np.zeros((s1 - s0, states), np.int64)
     step = min(capacity(win), max(1, SCORE_DOSAGE_BYTES // max(1, states)))
+    fwd_flag = np.bool_(False)
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
-        cover(win, lo, hi, s0, s1, False)
+        cover(win, lo, hi, s0, s1, fwd_flag)
         dos = pair_dosages(haps, first, second, lo, hi)
         for s in prange(s0, s1):
-            row = rows[s - s0]
-            count = counts[s - s0]
-            R = np.empty(founders)
-            Rc = np.empty(founders, np.int64)
-            Rn = np.empty(founders)
-            Rcn = np.empty(founders, np.int64)
-            e = np.empty(7)
-            ec = np.empty(7)
-            scanned = False
-            for j in range(lo, hi):
-                f, k, r = locate(win, s, j)
-                if not site_logs(win, s, f, k, r, e):
-                    continue
-                centred(e, ec)
-                c = site_cost(win, s, f, k, r)
-                if c < np.inf:
-                    if not scanned:
-                        lex_founder_maxima(row, count, R, Rc)
-                    _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, j - lo, True)
-                else:
-                    lex_emit_scan(row, count, Rn, Rcn, ec, dos, j - lo)
-                for x in range(founders):
-                    R[x] = Rn[x]
-                    Rc[x] = Rcn[x]
-                scanned = True
+            _score_switches_sample(rows, counts, np.int64(s), s0, dos, lo, hi, win, founders)
     scores = np.empty(s1 - s0)
     switches = np.empty(s1 - s0, np.int64)
     for s in prange(s0, s1):
@@ -761,15 +822,24 @@ def score_switches_direct(haps, win, s0, s1):
     return scores, switches
 
 
+_score_switches_direct_kernel = score_switches_direct
+
+
+def score_switches_direct(haps, win, s0, s1):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _score_switches_direct_kernel(haps, _ro_win(win), s0, s1)
+
+
+score_switches_direct.__doc__ = _score_switches_direct_kernel.__doc__
+score_switches_direct.kernel_declaration = _score_switches_direct_kernel.kernel_declaration  # type: ignore[attr-defined]
+score_switches_direct.overloads = _score_switches_direct_kernel.overloads  # type: ignore[attr-defined]
+
+
 @kernel(
-    overloads=(
-        "i16[2], "
-        "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-        "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-        "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
-        "i64*3"
-    ),
-    cache=True, parallel=True, nogil=True,
+    overloads="i16[2], (f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), i64*3",
+    cache=True,
+    parallel=True,
+    nogil=True,
 )
 def score_chunked(haps, win, s0, s1, strip_bytes):
     """Per-sample F_s of samples [s0, s1) building pair_dosages in <= strip_bytes L3-resident strips."""
@@ -781,18 +851,30 @@ def score_chunked(haps, win, s0, s1, strip_bytes):
     states = len(first)
     rows = np.zeros((s1 - s0, states))
     step = min(capacity(win), max(1, strip_bytes // max(1, states)))
+    fwd_flag = np.bool_(False)
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
-        cover(win, lo, hi, s0, s1, False)
+        cover(win, lo, hi, s0, s1, fwd_flag)
         dos = pair_dosages(haps, first, second, lo, hi)
         for s in prange(s0, s1):
-            R = np.empty(founders)
-            e = np.empty(7)
-            forward_sites(rows[s - s0], dos, lo, win, s, lo, hi, R, e)
+            _score_dosages_sample(rows, np.int64(s), s0, dos, lo, win, lo, hi, founders)
     answer = np.empty(s1 - s0)
     for s in prange(s0, s1):
         answer[s - s0] = row_max(rows[s - s0])
     return answer
+
+
+_score_chunked_kernel = score_chunked
+
+
+def score_chunked(haps, win, s0, s1, strip_bytes):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _score_chunked_kernel(haps, _ro_win(win), s0, s1, strip_bytes)
+
+
+score_chunked.__doc__ = _score_chunked_kernel.__doc__
+score_chunked.kernel_declaration = _score_chunked_kernel.kernel_declaration  # type: ignore[attr-defined]
+score_chunked.overloads = _score_chunked_kernel.overloads  # type: ignore[attr-defined]
 
 
 def score_panel(haps, win, ranges, table_bytes, team):

@@ -107,6 +107,30 @@ def _key(stage: str, contig: str = "run", round_: str = "") -> TaskKey:
     return TaskKey(stage, "run" if contig == "run" else "contig", contig, round_)
 
 
+def _barrier_key(name: str) -> TaskKey:
+    """Run-scoped calibration barrier hub key (stage stays 'calibration' so STAGES/ANALYSIS_STAGES stay intact)."""
+    return TaskKey("calibration", "barrier", "run", name)
+
+
+def _expand_barrier_deps(graph: RunGraph, key: TaskKey) -> tuple[TaskKey, ...]:
+    """Expand a barrier hub into its transitive non-barrier dependencies in deterministic order."""
+    if key.unit != "barrier":
+        return (key,)
+    out: list[TaskKey] = []
+    seen: set[TaskKey] = set()
+    stack = list(reversed(graph.node(key).dependencies))
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if cur.unit == "barrier":
+            stack.extend(reversed(graph.node(cur).dependencies))
+        else:
+            out.append(cur)
+    return tuple(out)
+
+
 def build_graph(
     contigs: Sequence[str],
     *,
@@ -179,21 +203,31 @@ def build_graph(
             )
         )
     # The run-level painting calibration is pooled over the analysed contigs (the reconstruction axis), like the
-    # pedigree: an excluded contig contributes evidence to relatedness only.
+    # pedigree: an excluded contig contributes evidence to relatedness only. Three run-scoped barrier hubs replace
+    # the 4 C^2 direct complete-bipartite edges with O(C) edges while preserving the exact partial order (ACT-60).
     calibrated = piloted
     assemblies = tuple(_key("assembly", c) for c in calibrated)
     setups = tuple(_key("calibration_read_setup", c) for c in calibrated)
     divisors = tuple(_key("calibration_divisor", c) for c in calibrated)
-    for c, setup, divisor in zip(calibrated, setups, divisors, strict=True):
-        nodes.append(Node(setup, assemblies))
-        dependencies = setups + (_key("observation"), _key("assembly", c))
+    assemblies_ready = _barrier_key("assemblies")
+    setups_ready = _barrier_key("setups")
+    divisors_ready = _barrier_key("divisors")
+    nodes.append(Node(assemblies_ready, assemblies))
+    for setup in setups:
+        nodes.append(Node(setup, (assemblies_ready,)))
+    nodes.append(Node(setups_ready, setups))
+    observation_key = _key("observation")
+    for c, divisor in zip(calibrated, divisors, strict=True):
+        dependencies = (setups_ready, observation_key, _key("assembly", c))
         if divisor_fit is not None and divisor_fit.scope == c:
             nodes.append(Node(divisor_fit, dependencies))
         nodes.append(Node(divisor, dependencies))
-        nodes.append(Node(_key("calibration_reference", c), assemblies + divisors + (_key("observation"),)))
-    calibration_inputs = setups + tuple(_key("calibration_reference", c) for c in calibrated)
+    nodes.append(Node(divisors_ready, divisors))
+    for c in calibrated:
+        nodes.append(Node(_key("calibration_reference", c), (assemblies_ready, divisors_ready, observation_key)))
+    calibration_inputs = (setups_ready,) + tuple(_key("calibration_reference", c) for c in calibrated)
     nodes.append(Node(_key("calibration_outlier"), calibration_inputs))
-    nodes.append(Node(_key("calibration"), (_key("calibration_outlier"),) + divisors))
+    nodes.append(Node(_key("calibration"), (_key("calibration_outlier"), divisors_ready)))
     # the run's site allele-loss fit pools every analysed contig's profile (4.34, science.refit.miss)
     nodes.append(Node(_key("miss_fit"), tuple(_key("miss_profile", c) for c in calibrated)))
     # the founder refit's class priors pool every analysed contig's gain histogram (ADVICE2 16.2, N0run frozen by G7')
@@ -375,10 +409,21 @@ def workflow_cut(
         selected = {k for k in selected
                     if k.stage not in {"painting", "refit", "refit_histogram", "contamination_cells", "repaint",
                                        "miss_profile"}}
-    prerequisites = {p for n in graph.nodes if n.key in selected for p in n.dependencies} - selected
+    raw_prereqs = {p for s in selected for p in graph.node(s).dependencies} - selected
+    prerequisites: set[TaskKey] = set()
+    for p in raw_prereqs:
+        if p.unit == "barrier":
+            prerequisites.update(_expand_barrier_deps(graph, p))
+        else:
+            prerequisites.add(p)
+    prerequisites -= selected
     if calibration_round:
         # Every calibration record's identity binds all final assemblies, even in rounds that read earlier fits.
-        prerequisites.update(k for k in graph.closure(tuple(selected)) if k.stage == "assembly" and not k.round)
+        assemblies_ready = _barrier_key("assemblies")
+        if assemblies_ready in keys:
+            prerequisites.update(graph.node(assemblies_ready).dependencies)
+        else:
+            prerequisites.update(k for k in graph.closure(tuple(selected)) if k.stage == "assembly" and not k.round)
     return Cut(
         step,
         tuple(n.key for n in graph.nodes if n.key in selected),
@@ -406,6 +451,7 @@ def bind_tasks(
     missing = set(cut.prerequisites) - completed.keys()
     if missing:
         raise SettingsError(f"workflow prerequisites are not published: {sorted(missing)}")
+    cut_node_set = frozenset(cut.nodes)
     tasks = []
     for key in cut.nodes:
         if key not in actions:
@@ -413,7 +459,13 @@ def bind_tasks(
         node, task = graph.node(key), actions[key]
         if task.key != key:
             raise SettingsError(f"stage action key {task.key} does not match logical graph key {key}")
-        dependencies = tuple(dict.fromkeys((*node.dependencies, *task.depends_on)))
+        raw_deps: list[TaskKey] = []
+        for dep in node.dependencies:
+            if dep.unit == "barrier" and dep not in cut_node_set and dep not in completed:
+                raw_deps.extend(_expand_barrier_deps(graph, dep))
+            else:
+                raw_deps.append(dep)
+        dependencies = tuple(dict.fromkeys((*raw_deps, *task.depends_on)))
         # A contig's inference chain shares its pinned worker. Recombination, export and reports consume
         # published records and retain no chain state, so any free worker may run them.
         affinity = task.affinity
@@ -458,7 +510,7 @@ def execution_options(
     priorities = {
         key: (
             4 * scale
-            if key.stage in ("observation_counts", "observation_fits", "observation")
+            if key.unit == "barrier" or key.stage in ("observation_counts", "observation_fits", "observation")
             else 3 * scale
             if key.stage in ("refit", "refit_histogram", "refit_priors", "contamination_cells", "contamination",
                              "repaint", "miss_profile", "miss_fit")
@@ -553,6 +605,8 @@ def complete_cut(
 
 def stage_modules(task):
     """Return the implementation owners behind a task's stage."""
+    if task.key.unit == "barrier":
+        return ()
     spec = STAGES.get(task.key.stage)
     if spec is None:
         return None
@@ -594,6 +648,8 @@ def task_preloads(tasks: Sequence[Task]) -> tuple[str, ...]:
 
 def stage_kernel_modules(task: Task) -> tuple[str, ...]:
     """Numerical ownership within the stage's static closure, including dynamically expanded work."""
+    if task.key.unit == "barrier":
+        return ()
     from ..store.identity import code_dependency_identity
 
     spec = STAGES.get(task.key.stage)
@@ -630,6 +686,8 @@ def stage_kernel_modules(task: Task) -> tuple[str, ...]:
 
 def _needs_kernel_warmup(task: Task) -> bool:
     """A checkpoint's presence is a warm-up hint. The stage still verifies its full derivation."""
+    if task.key.unit == "barrier":
+        return False
     from ..store.namespace import StoreLocation
     from ..store.store import CheckpointStore
 
@@ -695,7 +753,14 @@ def with_kernel_tasks(
     # Report and export tasks render from published records; a report re-rendered by a finishing run compiles its
     # few kernels lazily. Whether work is pending is decided by the scientific stages.
     if any(_needs_kernel_warmup(task) for task in tasks if task.key.stage not in {"report", "export"}):
-        task_modules = {task.key: stage_kernel_modules(task) for task in tasks}
+        kernel_cache: dict[tuple[str, str, str], tuple[str, ...]] = {}
+        task_modules = {}
+        for task in tasks:
+            sig = (task.key.stage, task.key.unit, task.key.round)
+            cached = kernel_cache.get(sig)
+            if cached is None:
+                cached = kernel_cache[sig] = stage_kernel_modules(task)
+            task_modules[task.key] = cached
     else:
         restrict_warmup(state, set())
         task_modules = {}

@@ -211,6 +211,9 @@ def stratum_counts(panels, matches, truth, counts) -> dict:
     return result
 
 
+_MISMATCH_CHUNK_BYTES = 16 << 20  # transient scratch budget per kept-window chunk in _component_window_mismatches
+
+
 def _component_window_mismatches(
     calls: np.ndarray, index: np.ndarray, window: np.ndarray, prepared: IdentityTruth
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -247,35 +250,54 @@ def _component_window_mismatches(
         stops = stops[keep]
         lengths = lengths[keep]
         occ_w = window[starts]
-        called = calls >= 0
-        cs = np.empty((n_rows, len(window) + 1), dtype=np.int32)
-        cs[:, 0] = 0
-        np.cumsum(called, axis=1, out=cs[:, 1:])
-        n_counts = cs[:, stops] - cs[:, starts]
-        signed_call = np.where(called, 2 * calls.astype(np.int8) - 1, 0).astype(np.float32)
+        n_kept = len(occ_w)
         assert prepared.signed_haplotypes is not None
-        st_idx = prepared.signed_haplotypes[:, index]
-        mismatches = np.empty((n_rows, founders, len(occ_w)), dtype=np.int32)
-        full_mask = lengths == IDENTITY_WINDOW_MARKERS
-        full_idx = np.flatnonzero(full_mask)
-        if len(full_idx):
-            w_size = IDENTITY_WINDOW_MARKERS
-            if len(full_idx) == 1 or bool(np.all(starts[full_idx[1:]] == stops[full_idx[:-1]])):
-                s0 = int(starts[full_idx[0]])
-                e0 = int(stops[full_idx[-1]])
-                nf = len(full_idx)
-                sc_b = signed_call[:, s0:e0].reshape(n_rows, nf, w_size).transpose(1, 0, 2)
-                st_b = st_idx[:, s0:e0].reshape(founders, nf, w_size).transpose(1, 2, 0)
-            else:
-                offs = starts[full_idx][:, None] + np.arange(w_size, dtype=np.int64)[None, :]
-                sc_b = signed_call[:, offs].transpose(1, 0, 2)
-                st_b = st_idx[:, offs].transpose(1, 2, 0)
-            dots = np.matmul(sc_b, st_b).transpose(1, 2, 0)
-            mismatches[:, :, full_idx] = (n_counts[:, None, full_idx] - np.rint(dots).astype(np.int32)) // 2
-        for wi in np.flatnonzero(~full_mask).tolist():
-            s, e = int(starts[wi]), int(stops[wi])
-            dots = signed_call[:, s:e] @ st_idx[:, s:e].T
-            mismatches[:, :, wi] = (n_counts[:, wi : wi + 1] - np.rint(dots).astype(np.int32)) // 2
+        n_counts = np.empty((n_rows, n_kept), dtype=np.int32)
+        mismatches = np.empty((n_rows, founders, n_kept), dtype=np.int32)
+        w_size = IDENTITY_WINDOW_MARKERS
+        chunk_bytes = max(1, int(_MISMATCH_CHUNK_BYTES))
+        site_bytes = max(1, n_rows * 9 + founders * 4)
+        max_sites = max(w_size, chunk_bytes // site_bytes)
+        max_windows = max(1, chunk_bytes // max(1, 4 * n_rows * founders))
+        w0 = 0
+        while w0 < n_kept:
+            limit_pos = int(starts[w0]) + max_sites
+            w1 = w0 + int(np.searchsorted(stops[w0:], limit_pos, side="right"))
+            w1 = max(w0 + 1, min(n_kept, w0 + max_windows, w1))
+            base = int(starts[w0])
+            end = int(stops[w1 - 1])
+            rel_starts = starts[w0:w1] - base
+            rel_stops = stops[w0:w1] - base
+            rel_lengths = lengths[w0:w1]
+            c_calls = calls[:, base:end]
+            called = c_calls >= 0
+            cs = np.empty((n_rows, end - base + 1), dtype=np.int32)
+            cs[:, 0] = 0
+            np.cumsum(called, axis=1, out=cs[:, 1:])
+            chunk_counts = cs[:, rel_stops] - cs[:, rel_starts]
+            n_counts[:, w0:w1] = chunk_counts
+            signed_call = np.where(called, 2 * c_calls.astype(np.int8) - 1, 0).astype(np.float32)
+            st_idx = prepared.signed_haplotypes[:, index[base:end]]
+            full_mask = rel_lengths == w_size
+            full_idx = np.flatnonzero(full_mask)
+            if len(full_idx):
+                if len(full_idx) == 1 or bool(np.all(rel_starts[full_idx[1:]] == rel_stops[full_idx[:-1]])):
+                    s0 = int(rel_starts[full_idx[0]])
+                    e0 = int(rel_stops[full_idx[-1]])
+                    nf = len(full_idx)
+                    sc_b = signed_call[:, s0:e0].reshape(n_rows, nf, w_size).transpose(1, 0, 2)
+                    st_b = st_idx[:, s0:e0].reshape(founders, nf, w_size).transpose(1, 2, 0)
+                else:
+                    offs = rel_starts[full_idx][:, None] + np.arange(w_size, dtype=np.int64)[None, :]
+                    sc_b = signed_call[:, offs].transpose(1, 0, 2)
+                    st_b = st_idx[:, offs].transpose(1, 2, 0)
+                dots = np.matmul(sc_b, st_b).transpose(1, 2, 0)
+                mismatches[:, :, w0 + full_idx] = (chunk_counts[:, None, full_idx] - np.rint(dots).astype(np.int32)) // 2
+            for wi in np.flatnonzero(~full_mask).tolist():
+                s, e = int(rel_starts[wi]), int(rel_stops[wi])
+                dots = signed_call[:, s:e] @ st_idx[:, s:e].T
+                mismatches[:, :, w0 + wi] = (chunk_counts[:, wi : wi + 1] - np.rint(dots).astype(np.int32)) // 2
+            w0 = w1
         return occ_w, n_counts, mismatches
 
     # Fallback for unsorted sites or non-binary alleles in direct unit calls.

@@ -8,19 +8,17 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any
 
 import numpy as np
 
-from ...contracts.contigs import AnalysisContigs
 from ...contracts.painting import Painting
 from ...contracts.payload import from_payload, to_payload
 from ...contracts.refit import FounderRefit, RefitMoveSource
 from ...contracts.roles import require_schema
-from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
 from ...core.ties import TieSettings
 from ...science.refit.parameters import RefitParameters
@@ -30,17 +28,23 @@ from ...store.container import CheckpointFile
 from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.store import CheckpointStore
 from ..record_support import (
+    contigs_stamp,
+    included_contig_set,
+    included_contigs,
     manifest_digest,
     manifest_policy_and_ties,
-    path_stamp,
     record_progress,
+    scoped_map,
     stage_derivation,
+    stamp_contigs,
+    stamp_scope,
     store_binding,
     validated_contig,
 )
 
-__all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "MISS_PROFILE", "MISS_FIT", "SCHEMA",
-           "Adapter", "write", "load", "site_miss", "site_class_overrides", "missed_evidence"]
+__all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "MISS_PROFILE", "MISS_FIT",
+           "miss_fit_contig_key", "SCHEMA", "Adapter", "write", "load", "site_miss", "site_class_overrides",
+           "missed_evidence"]
 FOUNDER_REFIT = "founder_refit"
 SUMMARY = "founder_refit/summary"
 IDENTITY = "identity/founder_refit"
@@ -61,6 +65,26 @@ _PRODUCT_KEYS = {
     "miss_fit": MISS_FIT,
 }
 _RUN_PRODUCTS = ("priors", "miss_fit")
+_MISS_FIT_SHARD_FIELDS = ("schema", "sites", "rates", "positions", "weight", "class_sites", "class_weights")
+_RUN_KEYS = ("observation", "relatedness/families", "painting/calibration")
+_CONTIG_KEYS = ("input/payload", "evidence", "assembly/final", "painting")
+
+
+def miss_fit_contig_key(contig: str) -> str:
+    """Record key of one non-empty contig's split ``miss_fit`` shard in ``store.run`` (ACT-61)."""
+    return f"{MISS_FIT}/{contig}"
+
+
+def _empty_contig_miss(payload: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    width = 1 + 2 * len(payload.get("conversion_grid", ())) + len(payload.get("misfit_grid", ()))
+    return dict(
+        sites=np.empty(0, dtype=np.int64),
+        rates=np.empty(0, dtype=np.float64),
+        positions=np.empty(0, dtype=np.int64),
+        weight=np.empty(0, dtype=np.float64),
+        class_sites=np.empty(0, dtype=np.int64),
+        class_weights=np.empty((0, width), dtype=np.float64),
+    )
 
 
 def derivation(
@@ -77,6 +101,7 @@ def derivation(
     miss_identity: str = "",
     contamination_identity: str = "",
     product: str = "refit",
+    code: Any = None,
 ) -> str:
     """A contig's refit (bound to the run's priors, site allele-loss rates, and contamination decision), with
     ``product`` = histogram its gain histogram (bound to the rates), or with ``product`` = miss_profile its sites'
@@ -96,6 +121,7 @@ def derivation(
         reverse=ties.reverse,
         keep=ties.keep,
         schema=SCHEMA,
+        code=code,
     ).identity
 
 
@@ -105,6 +131,7 @@ def priors_derivation(
     *,
     ties: TieSettings = _DEFAULT_TIES,
     numerical_policy: NumericalPolicy | None = None,
+    code: Any = None,
 ) -> str:
     """The run's class priors over the analysed contigs' histogram identities."""
     return stage_derivation(
@@ -115,6 +142,7 @@ def priors_derivation(
         reverse=ties.reverse,
         keep=ties.keep,
         schema=SCHEMA,
+        code=code,
     ).identity
 
 
@@ -124,6 +152,7 @@ def miss_derivation(
     *,
     ties: TieSettings = _DEFAULT_TIES,
     numerical_policy: NumericalPolicy | None = None,
+    code: Any = None,
 ) -> str:
     """The run's site allele-loss fit over the analysed contigs' profile identities."""
     return stage_derivation(
@@ -134,6 +163,7 @@ def miss_derivation(
         reverse=ties.reverse,
         keep=ties.keep,
         schema=SCHEMA,
+        code=code,
     ).identity
 
 
@@ -238,13 +268,55 @@ class Reader:
     painting: Painting | None = None
     key: str = FOUNDER_REFIT
     schema: int = SCHEMA
+    _run_file: CheckpointFile | None = field(default=None, repr=False, compare=False)
 
-    def decode(self, payload: Mapping[str, Any]) -> FounderRefit | RefitSummary | tuple[()]:
+    def decode(self, payload: Mapping[str, Any]) -> FounderRefit | RefitSummary | dict[str, Any] | tuple[()]:
         if self.product == "tie_sources":
             # founder refit has no shared tie census (its carrier-specific relation is a local rule).
             require_schema(payload, SCHEMA)
             return ()
-        if self.product in ("miss_fit", "miss_profile", "histogram", "priors"):
+        if self.product == "miss_fit":
+            require_schema(payload, SCHEMA)
+            out = dict(payload)
+            if out.pop("contigs_split", False):
+                contig_order = tuple(out.pop("contig_order", ()))
+                nonempty = tuple(out.pop("nonempty_contigs", ()))
+                run_file = self._run_file
+                if run_file is None:
+                    raise InvariantError("split miss_fit reader requires its bound run container")
+                rebuilt: dict[str, dict[str, Any]] = {}
+                batch_ctx = getattr(run_file, "batch", None)
+                if nonempty and callable(batch_ctx):
+                    with batch_ctx() as batch_reader:
+                        for c in nonempty:
+                            saved = read_items(
+                                run_file,
+                                miss_fit_contig_key(c),
+                                self.identity,
+                                _MISS_FIT_SHARD_FIELDS,
+                                reader=batch_reader,
+                            )
+                            if saved is None:
+                                raise InvariantError(f"{c}: missing split miss_fit contig shard")
+                            require_schema(saved.payload, SCHEMA)
+                            rebuilt[c] = {k: v for k, v in saved.payload.items() if k != "schema"}
+                else:
+                    for c in nonempty:
+                        saved = resume(run_file, miss_fit_contig_key(c), self.identity)
+                        if saved is None:
+                            raise InvariantError(f"{c}: missing split miss_fit contig shard")
+                        require_schema(saved.payload, SCHEMA)
+                        rebuilt[c] = {k: v for k, v in saved.payload.items() if k != "schema"}
+                if len(rebuilt) < len(contig_order):
+                    template = _empty_contig_miss(out)
+                    out["contigs"] = {
+                        c: rebuilt[c] if c in rebuilt else {k: v.copy() for k, v in template.items()}
+                        for c in contig_order
+                    }
+                else:
+                    out["contigs"] = {c: rebuilt[c] for c in contig_order}
+            return out
+        if self.product in ("miss_profile", "histogram", "priors"):
             require_schema(payload, SCHEMA)
             return dict(payload)
         if self.product == "summary":
@@ -265,11 +337,11 @@ class _Bindings:
 
     manifest_hash: str
     pins: int
-    priors: tuple[tuple[tuple[int, int, int, int] | None, ...], str] | None = None
+    priors: tuple[bytes, str] | None = None
     priors_lock: Lock = field(default_factory=Lock)
-    miss: tuple[tuple[tuple[int, int, int, int] | None, ...], str] | None = None
+    miss: tuple[bytes, str] | None = None
     miss_lock: Lock = field(default_factory=Lock)
-    upstream: dict[str, tuple[tuple[int, int, int, int] | None, tuple[str, str, str]]] = field(default_factory=dict)
+    upstream: dict[str, tuple[bytes, tuple[str, str, str]]] = field(default_factory=dict)
     contig_locks: dict[str, Lock] = field(default_factory=dict)
 
 
@@ -277,7 +349,9 @@ _BINDINGS_MAX = 64
 _BINDINGS: OrderedDict[tuple[Any, ...], _Bindings] = OrderedDict()
 _BINDINGS_LOCK = Lock()
 _MISS_FIT_CACHE_MAX = 2
-_MISS_FIT_CACHE: OrderedDict[tuple[str, int, int, int, str], dict[str, Any]] = OrderedDict()
+_MISS_FIT_CACHE: OrderedDict[tuple[str, int, int, str, str], tuple[dict[str, Any], frozenset[str] | None]] = OrderedDict()
+_MISS_FIT_CONTIG_CACHE_MAX = 4
+_MISS_FIT_CONTIG_CACHE: OrderedDict[tuple[str, int, int, str, str], dict[str, Any]] = OrderedDict()
 _MISS_FIT_LOCK = Lock()
 
 
@@ -289,7 +363,7 @@ def _bindings(store: CheckpointStore, manifest: Mapping[str, Any]) -> _Bindings 
         return None
     pins = source_identity.pin_generation()
     m_hash = manifest_digest(manifest)
-    key = (store_binding(store), m_hash, pins)
+    key = (store_binding(store, run_keys=_RUN_KEYS), m_hash, pins)
     with _BINDINGS_LOCK:
         bound = _BINDINGS.get(key)
         if bound is None:
@@ -302,23 +376,92 @@ def _bindings(store: CheckpointStore, manifest: Mapping[str, Any]) -> _Bindings 
         return bound
 
 
-def _derive_priors(store, manifest) -> str:
+def _stamp_contigs(manifest: Mapping[str, Any]) -> tuple[str, ...]:
+    from ..relatedness.working_map import infers_rate
+
+    return stamp_contigs(manifest, include_excluded=infers_rate(manifest))
+
+
+def _included_stamps(store, manifest, *, extra_contig: str | None = None) -> bytes:
+    """32-byte digest of upstream contig key stamps (includes excluded contigs under adopt, T2-08)."""
+    contigs = _stamp_contigs(manifest)
+    if extra_contig is not None and extra_contig not in included_contig_set(manifest) and extra_contig not in contigs:
+        contigs = (*contigs, extra_contig)
+    return contigs_stamp(store, contigs, contig_keys=_CONTIG_KEYS)
+
+
+def _derive_miss_from(
+    store,
+    manifest,
+    contigs: tuple[str, ...],
+    upstreams: Sequence[tuple[str, str, str]] | None = None,
+    *,
+    code: Any = None,
+) -> str:
     parameters, ties, policy = _settings(manifest)
-    contigs = AnalysisContigs.from_manifest(manifest).included
-    identities = threaded_each(lambda c: expected(store, manifest, product="histogram", contig=c).identity, contigs)
-    histograms = dict(zip(contigs, identities, strict=True))
-    return priors_derivation(parameters, histograms, ties=ties, numerical_policy=policy)
+    sample_ids = tuple(manifest["sample_ids"])
+    if code is None:
+        code = source_identity.code_dependency_identity(_CODE_ROOTS)
+    if upstreams is None:
+        upstreams = scoped_map(lambda c: _upstream(store, manifest, c), contigs)
+    profiles = {
+        c: derivation(
+            parameters,
+            contig=c,
+            sample_ids=sample_ids,
+            painting_identity=up[0],
+            evidence_identity=up[1],
+            payload_identity=up[2],
+            ties=ties,
+            numerical_policy=policy,
+            product="miss_profile",
+            code=code,
+        )
+        for c, up in zip(contigs, upstreams, strict=True)
+    }
+    return miss_derivation(parameters, profiles, ties=ties, numerical_policy=policy, code=code)
+
+
+def _derive_priors_and_miss(store, manifest, *, reuse_miss_cache: bool = False) -> tuple[str, str]:
+    with stamp_scope():
+        parameters, ties, policy = _settings(manifest)
+        sample_ids = tuple(manifest["sample_ids"])
+        code = source_identity.code_dependency_identity(_CODE_ROOTS)
+        contigs = included_contigs(manifest)
+        upstreams = scoped_map(lambda c: _upstream(store, manifest, c), contigs)
+        # Hoist miss_id once outside the histogram loop instead of calling _miss_identity C times (ACT-41).
+        if reuse_miss_cache:
+            miss_id = _miss_identity(store, manifest)
+        else:
+            miss_id = _derive_miss_from(store, manifest, contigs, upstreams, code=code)
+        histograms = {
+            c: derivation(
+                parameters,
+                contig=c,
+                sample_ids=sample_ids,
+                painting_identity=up[0],
+                evidence_identity=up[1],
+                payload_identity=up[2],
+                ties=ties,
+                numerical_policy=policy,
+                miss_identity=miss_id,
+                product="histogram",
+                code=code,
+            )
+            for c, up in zip(contigs, upstreams, strict=True)
+        }
+        priors_id = priors_derivation(parameters, histograms, ties=ties, numerical_policy=policy, code=code)
+        return priors_id, miss_id
+
+
+def _derive_priors(store, manifest) -> str:
+    priors_id, _ = _derive_priors_and_miss(store, manifest, reuse_miss_cache=True)
+    return priors_id
 
 
 def _derive_miss(store, manifest) -> str:
-    parameters, ties, policy = _settings(manifest)
-    contigs = AnalysisContigs.from_manifest(manifest).included
-    identities = threaded_each(lambda c: expected(store, manifest, product="miss_profile", contig=c).identity, contigs)
-    return miss_derivation(parameters, dict(zip(contigs, identities, strict=True)), ties=ties, numerical_policy=policy)
-
-
-def _included_stamps(store, manifest) -> tuple[tuple[int, int, int, int] | None, ...]:
-    return tuple(path_stamp(store.contig(c).path) for c in AnalysisContigs.from_manifest(manifest).included)
+    with stamp_scope():
+        return _derive_miss_from(store, manifest, included_contigs(manifest))
 
 
 def _miss_identity(store, manifest) -> str:
@@ -326,11 +469,34 @@ def _miss_identity(store, manifest) -> str:
     bound = _bindings(store, manifest)
     if bound is None:
         return _derive_miss(store, manifest)
-    stamps = _included_stamps(store, manifest)
     with bound.miss_lock:
+        # Sample stamps inside the lock so an older derivation is never stored under a newer stamp (T2-08).
+        stamps = _included_stamps(store, manifest)
         if bound.miss is None or bound.miss[0] != stamps:
-            bound.miss = (stamps, _derive_miss(store, manifest))
+            with stamp_scope():
+                bound.miss = (stamps, _derive_miss(store, manifest))
         return bound.miss[1]
+
+
+def _miss_fit_cache_key(
+    run_file: Any, record_key: str, derivation_id: str
+) -> tuple[str, int, int, str, str] | None:
+    """(realpath, st_dev, st_ino, RecordInfo.identity, derivation_id), or None when uncacheable (T2-10)."""
+    try:
+        raw_path = run_file.path
+        if raw_path is None:
+            return None
+        fs_path = os.fspath(raw_path)
+        st = os.stat(fs_path)
+        info = run_file.info(record_key) if hasattr(run_file, "info") else None
+        if info is None:
+            return None
+        rec_id = getattr(info, "identity", None)
+        if not isinstance(rec_id, str) or not rec_id:
+            return None
+        return (os.fsdecode(os.path.realpath(fs_path)), st.st_dev, st.st_ino, rec_id, derivation_id)
+    except (OSError, AttributeError, TypeError):
+        return None
 
 
 def site_miss(store, manifest, contig: str):
@@ -339,34 +505,58 @@ def site_miss(store, manifest, contig: str):
     Raises when the fit is not published."""
     from ...contracts.refit import SiteMiss
 
+    run_file = store.run
     request = expected(store, manifest, product="miss_fit")
     payload: dict[str, Any] | None = None
-    cache_key: tuple[str, int, int, int, str] | None = None
-    try:
-        st = os.stat(store.run.path)
-        info = store.run.info(request.key) if hasattr(store.run, "info") else None
-        seq = -1 if info is None else int(info.seq)
-        cache_key = (os.path.realpath(os.fspath(store.run.path)), st.st_dev, st.st_ino, seq, request.identity)
-    except (OSError, AttributeError):
-        cache_key = None
+    nonempty_set: frozenset[str] | None = None
+    cache_key = _miss_fit_cache_key(run_file, request.key, request.identity)
     if cache_key is not None:
         with _MISS_FIT_LOCK:
-            payload = _MISS_FIT_CACHE.get(cache_key)
-            if payload is not None:
+            cached = _MISS_FIT_CACHE.get(cache_key)
+            if cached is not None:
                 _MISS_FIT_CACHE.move_to_end(cache_key)
+                payload, nonempty_set = cached
     if payload is None:
-        saved = resume(store.run, request.key, request.identity)
+        saved = resume(run_file, request.key, request.identity)
         if saved is None:
             raise InvariantError("the founder refit and every later stage require the run's site allele-loss fit")
         require_schema(saved.payload, SCHEMA)
         payload = saved.payload
-        if cache_key is not None:
+        nonempty_set = frozenset(payload.get("nonempty_contigs", ())) if payload.get("contigs_split") else None
+        if cache_key is not None and _miss_fit_cache_key(run_file, request.key, request.identity) == cache_key:
             with _MISS_FIT_LOCK:
-                _MISS_FIT_CACHE[cache_key] = payload
+                _MISS_FIT_CACHE[cache_key] = (payload, nonempty_set)
                 _MISS_FIT_CACHE.move_to_end(cache_key)
                 if len(_MISS_FIT_CACHE) > _MISS_FIT_CACHE_MAX:
                     _MISS_FIT_CACHE.popitem(last=False)
-    rates = payload["contigs"].get(contig)
+    if payload.get("contigs_split"):
+        if nonempty_set is None or contig not in nonempty_set:
+            return None
+        shard_key = miss_fit_contig_key(contig)
+        rates: dict[str, Any] | None = None
+        shard_cache_key = _miss_fit_cache_key(run_file, shard_key, request.identity)
+        if shard_cache_key is not None:
+            with _MISS_FIT_LOCK:
+                rates = _MISS_FIT_CONTIG_CACHE.get(shard_cache_key)
+                if rates is not None:
+                    _MISS_FIT_CONTIG_CACHE.move_to_end(shard_cache_key)
+        if rates is None:
+            shard = resume(run_file, shard_key, request.identity)
+            if shard is None:
+                raise InvariantError(f"{contig}: missing split miss_fit contig shard")
+            require_schema(shard.payload, SCHEMA)
+            rates = shard.payload
+            if (
+                shard_cache_key is not None
+                and _miss_fit_cache_key(run_file, shard_key, request.identity) == shard_cache_key
+            ):
+                with _MISS_FIT_LOCK:
+                    _MISS_FIT_CONTIG_CACHE[shard_cache_key] = rates
+                    _MISS_FIT_CONTIG_CACHE.move_to_end(shard_cache_key)
+                    if len(_MISS_FIT_CONTIG_CACHE) > _MISS_FIT_CONTIG_CACHE_MAX:
+                        _MISS_FIT_CONTIG_CACHE.popitem(last=False)
+    else:
+        rates = payload["contigs"].get(contig)
     if rates is None:
         return None
     loss_sites = np.asarray(rates["sites"], dtype=np.int64)
@@ -404,6 +594,9 @@ def deployed_read_model(store, manifest, contig: str, n_samples: int):
     return fixed_model(manifest["parameters"]["evidence"]["read_model"]["fixed_error"], n_samples)
 
 
+_OVERRIDE_CHUNK_BYTES = 128 << 20
+
+
 def site_class_overrides(
     store,
     manifest,
@@ -414,18 +607,22 @@ def site_class_overrides(
     corrected_rows: tuple[int, ...] = (),
     painting=None,
     read_model=None,
+    chunk_bytes: int = _OVERRIDE_CHUNK_BYTES,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Materialize sparse ``(override_sites int64[M], override_gl float64[N, M, 3])`` for the contig's gated
     conversion/misfit sites (science.refit.miss.site_class_likelihoods), or None when the contig has no gated class
     sites (zero cost and zero extra disk reads on clean contigs)."""
     if site is None or not site.has_classes:
         return None
-    from ...science.refit.miss import site_class_likelihoods
+    from contextlib import nullcontext
+
+    from ...science.refit import miss as refit_miss
     from ...science.shared.cohort import gather_laws, painting_cohort
     from ..evidence import records as evidence_records
     from ..painting import records as painting_records
 
     class_sites = np.asarray(site.class_sites, dtype=np.int64)
+    n_sites = len(class_sites)
     file = store.contig(contig)
     ev_req = None
 
@@ -434,16 +631,6 @@ def site_class_overrides(
         if ev_req is None:
             ev_req = evidence_records.expected(store, manifest, product="evidence", contig=contig)
         return ev_req.identity
-
-    counts_source = getattr(evidence, "counts", None)
-    if counts_source is not None:
-        if isinstance(counts_source, np.ndarray):
-            sub_counts = np.ascontiguousarray(counts_source[:, class_sites], dtype=np.int32)
-        else:
-            sub_counts = np.ascontiguousarray(counts_source.gather(slice(None), class_sites), dtype=np.int32)
-    else:
-        with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity()) as windows:
-            sub_counts = np.ascontiguousarray(windows["counts"].gather(slice(None), class_sites), dtype=np.int32)
 
     positions = getattr(evidence, "positions", None)
     if positions is None:
@@ -462,24 +649,82 @@ def site_class_overrides(
         painting = painted.decode(saved.payload)
 
     cohort = painting_cohort(painting, positions, evidence.loo_frequencies)
-    sub_laws = np.ascontiguousarray(gather_laws(cohort, class_sites), dtype=np.float64)
-
-    if read_model is None:
-        read_model = deployed_read_model(store, manifest, contig, sub_counts.shape[0])
-    error, heterozygote = read_model.error_and_heterozygote()
-    inverse = read_model.heterozygote_inverse_concentration
-
-    override_gl = site_class_likelihoods(
-        sub_counts,
-        sub_laws,
-        site.class_weights,
-        error,
-        heterozygote,
-        inverse,
-        site.conversion_grid,
-        site.misfit_grid,
-        excluded_rows=corrected_rows,
+    counts_source = getattr(evidence, "counts", None)
+    counts_ctx = (
+        nullcontext(counts_source)
+        if counts_source is not None
+        else evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity())
     )
+    with counts_ctx as handle:
+        src = handle if counts_source is not None else handle["counts"]
+        src_shape = getattr(src, "shape", None)
+        n_samples = int(src_shape[0]) if src_shape is not None else len(evidence.sample_ids)
+        if read_model is None:
+            read_model = deployed_read_model(store, manifest, contig, n_samples)
+        error, heterozygote = read_model.error_and_heterozygote()
+        inverse = read_model.heterozygote_inverse_concentration
+        # Transient per (sample, site) cell: sub_counts (8 B) + sub_laws (16 B) + chunk_gl (24 B) = 48 B.
+        # When float(inverse) != 0, one Beta-Binomial prefix table ``tables`` of shape
+        # (1 + 2 * len(conversion_grid), n_samples, 3, depth + 1) float64 is also held outside chunk_bytes
+        # (depth <= MISS_COUNT_TABLE_DEPTH = 512; ~322.9 MiB at Gc=5, N=2500, depth=512) and reused/grown
+        # across chunks instead of being rebuilt per chunk.
+        step = max(1, min(n_sites, max(1, int(chunk_bytes)) // max(1, n_samples * 48))) if n_sites else 0
+        is_ndarray = isinstance(src, np.ndarray)
+
+        def _gather_counts(cols: np.ndarray) -> np.ndarray:
+            if is_ndarray:
+                return np.ascontiguousarray(src[:, cols], dtype=np.int32)
+            return np.ascontiguousarray(src.gather(slice(None), cols), dtype=np.int32)
+
+        if step >= n_sites:
+            sub_counts = _gather_counts(class_sites)
+            sub_laws = np.ascontiguousarray(gather_laws(cohort, class_sites), dtype=np.float64)
+            override_gl = refit_miss.site_class_likelihoods(
+                sub_counts,
+                sub_laws,
+                site.class_weights,
+                error,
+                heterozygote,
+                inverse,
+                site.conversion_grid,
+                site.misfit_grid,
+                excluded_rows=corrected_rows,
+            )
+            del sub_counts, sub_laws
+            return class_sites, override_gl
+
+        override_gl = np.empty((n_samples, n_sites, 3), dtype=np.float64)
+        inv = float(inverse)
+        tables: np.ndarray | None = None
+        for c0 in range(0, n_sites, step):
+            c1 = min(n_sites, c0 + step)
+            cols = class_sites[c0:c1]
+            sub_counts = _gather_counts(cols)
+            sub_laws = np.ascontiguousarray(gather_laws(cohort, cols), dtype=np.float64)
+            if inv != 0.0 and n_samples > 0 and (tables is None or tables.shape[3] <= refit_miss.MISS_COUNT_TABLE_DEPTH):
+                depth = refit_miss._max_count_depth(sub_counts, refit_miss.MISS_COUNT_TABLE_DEPTH)
+                if tables is None or tables.shape[3] <= depth:
+                    target = (
+                        depth
+                        if tables is None
+                        else int(min(refit_miss.MISS_COUNT_TABLE_DEPTH, max(depth, 2 * (tables.shape[3] - 1))))
+                    )
+                    tables = None
+                    tables = refit_miss.site_class_het_tables(heterozygote, site.conversion_grid, inv, target)
+            override_gl[:, c0:c1, :] = refit_miss.site_class_likelihoods(
+                sub_counts,
+                sub_laws,
+                site.class_weights[c0:c1],
+                error,
+                heterozygote,
+                inverse,
+                site.conversion_grid,
+                site.misfit_grid,
+                excluded_rows=corrected_rows,
+                tables=tables,
+            )
+            del sub_counts, sub_laws
+        del tables
     return class_sites, override_gl
 
 
@@ -526,11 +771,14 @@ def _priors_identity(store, manifest) -> str:
     # The contig checks run independently. The run identity needs all their checked histogram identities.
     bound = _bindings(store, manifest)
     if bound is None:
-        return _derive_priors(store, manifest)
-    stamps = _included_stamps(store, manifest)
+        priors_id, _ = _derive_priors_and_miss(store, manifest, reuse_miss_cache=False)
+        return priors_id
     with bound.priors_lock:
+        # Sample stamps inside the lock so an older derivation is never stored under a newer stamp (T2-08).
+        stamps = _included_stamps(store, manifest)
         if bound.priors is None or bound.priors[0] != stamps:
-            bound.priors = (stamps, _derive_priors(store, manifest))
+            with stamp_scope():
+                bound.priors = (stamps, _derive_priors(store, manifest))
         return bound.priors[1]
 
 
@@ -539,19 +787,20 @@ def _checked_upstream(store, manifest, contig: str) -> tuple[str, str, str]:
     from ..painting import records as painting_records
 
     file = store.contig(contig)
-    # Identity construction checks headers; result_reader attaches panels only when requested.
-    painted = painting_records.result_reader(
-        store, manifest, product="painting", contig=contig, panels=False, emissions=False
-    )
-    evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
-    if painted is None or evidence is None:
-        raise InvariantError("refit requires published painting and evidence")
-    painting_record = read_items(file, painted.key, painted.identity, ("schema",))
-    checked_evidence = read_items(file, evidence.key, evidence.identity, ("schema",))
-    if painting_record is None or checked_evidence is None:
-        raise InvariantError("refit upstream publication is incomplete")
-    painting_records.require_evidence_binding(file, painted.identity, evidence.identity)
-    return painted.identity, evidence.identity, bound_payload_identity(file)
+    with stamp_scope():
+        # Identity construction checks headers; result_reader attaches panels only when requested.
+        painted = painting_records.result_reader(
+            store, manifest, product="painting", contig=contig, panels=False, emissions=False
+        )
+        evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+        if painted is None or evidence is None:
+            raise InvariantError("refit requires published painting and evidence")
+        painting_record = read_items(file, painted.key, painted.identity, ("schema",))
+        checked_evidence = read_items(file, evidence.key, evidence.identity, ("schema",))
+        if painting_record is None or checked_evidence is None:
+            raise InvariantError("refit upstream publication is incomplete")
+        painting_records.require_evidence_binding(file, painted.identity, evidence.identity)
+        return painted.identity, evidence.identity, bound_payload_identity(file)
 
 
 def _upstream(store, manifest, contig: str) -> tuple[str, str, str]:
@@ -563,11 +812,14 @@ def _upstream(store, manifest, contig: str) -> tuple[str, str, str]:
         if lock is None:
             lock = bound.contig_locks[contig] = Lock()
     # The histogram and refit share these checks. Fetching a contig never acquires the priors lock.
-    stamp = path_stamp(store.contig(contig).path)
+    # Painting binds cross-contig calibration/observation (and excluded contigs under adopt), so stamp all of them
+    # inside the lock (T2-08).
     with lock:
+        stamp = _included_stamps(store, manifest, extra_contig=contig)
         entry = bound.upstream.get(contig)
         if entry is None or entry[0] != stamp:
-            checked = _checked_upstream(store, manifest, contig)
+            with stamp_scope():
+                checked = _checked_upstream(store, manifest, contig)
             bound.upstream[contig] = (stamp, checked)
             return checked
         return entry[1]
@@ -585,18 +837,30 @@ def expected(
     if product == "priors":
         return Reader(_priors_identity(store, manifest), product, key=PRIORS)
     if product == "miss_fit":
-        return Reader(_miss_identity(store, manifest), product, key=MISS_FIT)
-    if contig is None or contig not in manifest["contigs"]:
-        raise InputError("refit reader requires a bound contig")
+        return Reader(_miss_identity(store, manifest), product, key=MISS_FIT, _run_file=getattr(store, "run", None))
+    contig = validated_contig(manifest, contig, "refit")
     if product not in _PRODUCT_KEYS:
         raise InputError(f"unsupported refit reader product {product!r}")
-    painting_identity, evidence_identity, payload_identity = _upstream(store, manifest, contig)
-    parameters, ties, policy = _settings(manifest)
-    contamination_id = ""
-    if product not in ("histogram", "miss_profile"):
-        from ..painting import contamination_records
+    with stamp_scope():
+        parameters, ties, policy = _settings(manifest)
+        contamination_id = ""
+        priors_id = ""
+        miss_id = ""
+        if product == "miss_profile":
+            painting_identity, evidence_identity, payload_identity = _upstream(store, manifest, contig)
+        elif product == "histogram":
+            painting_identity, evidence_identity, payload_identity = _upstream(store, manifest, contig)
+            miss_id = _miss_identity(store, manifest)
+        else:
+            from ..painting import contamination_records
 
-        contamination_id = contamination_records.expected(store, manifest, product="contamination").identity
+            painting_identity, evidence_identity, payload_identity = _upstream(store, manifest, contig)
+            contamination_id = contamination_records.expected(store, manifest, product="contamination").identity
+            if source_identity._SOURCES_FIXED:
+                priors_id = _priors_identity(store, manifest)
+                miss_id = _miss_identity(store, manifest)
+            else:
+                priors_id, miss_id = _derive_priors_and_miss(store, manifest, reuse_miss_cache=False)
     expected_identity = derivation(
         parameters,
         contig=contig,
@@ -606,8 +870,8 @@ def expected(
         payload_identity=payload_identity,
         ties=ties,
         numerical_policy=policy,
-        priors_identity="" if product in ("histogram", "miss_profile") else _priors_identity(store, manifest),
-        miss_identity="" if product == "miss_profile" else _miss_identity(store, manifest),
+        priors_identity=priors_id,
+        miss_identity=miss_id,
         contamination_identity=contamination_id,
         product=product if product in ("histogram", "miss_profile") else "refit",
     )

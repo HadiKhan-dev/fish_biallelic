@@ -68,6 +68,7 @@ Method: docs/methods/refit.md#fr09
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 import math
 from dataclasses import dataclass
 
@@ -76,7 +77,7 @@ from numba import prange
 
 from ...contracts.likelihoods import readonly
 from ...core.errors import InvariantError
-from ...core.kernels import bounded_team, kernel
+from ...core.kernels import bounded_team, kernel, ro_view
 from ..shared.cohort import gather_laws, painting_cohort
 from ..shared.observation import misread_unordered, miss_unordered
 from ..shared.parameters import HOMOZYGOTE_MISS_FACTOR, RELEASE_POSTERIOR
@@ -95,9 +96,12 @@ from .parameters import (
     MISS_SITE_TILE,
 )
 
-__all__ = ["CLASSES", "CountLaw", "posterior_carriers", "site_profiles", "SiteProfiles",
+__all__ = ["CLASSES", "CountLaw", "iter_posterior_carriers", "posterior_carriers", "site_profiles", "SiteProfiles",
            "SiteClasses", "fit_site_classes", "site_rates", "gated_site_classes", "site_class_likelihoods",
            "class_weights"]
+
+# Target transient working-set cap per streamed posterior-carrier chunk (dimension-only: matches _REFIT_CHUNK_BYTES).
+_MISS_CARRIER_CHUNK_BYTES = 256 << 20
 
 CLASSES = ("ordinary", "loss", "conversion", "misfit", "balance")
 """The site classes (each graded class in both allele directions), in the component table's block order
@@ -154,109 +158,429 @@ class SiteClasses:
     capped: bool = False
 
 
-def posterior_carriers(painting, evidence, emission_cohort) -> list[tuple[np.ndarray, np.ndarray, np.ndarray,
-                                                                         np.ndarray]]:
-    """Per component of ``painting`` (the fine painting): (evidence columns int64[S] of its selected sites, first and
-    second carrier rows int64[N, S], -1 where none, and each cell's held-out pair mass float64[N, S]), the founder
-    refit's posterior carriers at the selected sites (science.refit.weights.carrier_labels and carrier_masses; module
-    docstring). ``evidence``: the contig's evidence (its founder view's likelihoods and the observation flags);
-    ``emission_cohort``: the redraw law of the painting's emissions (the calibration's reference law)."""
+@dataclass(frozen=True)
+class _ComponentCarrierStream:
+    """Lazy bounded-RAM carrier producer for one component, yielding (start, stop, first, second, weight) chunks."""
+
+    columns: np.ndarray
+    n_samples: int
+    iter_chunks: Callable[[], Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]]
+
+
+def _compact_sorted_bins(site_bin: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (unique_bins, local_index) for a 1D int64 bin-index array (O(len) when non-decreasing)."""
+    n = len(site_bin)
+    if n == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    if n > 1 and bool(np.any(site_bin[1:] < site_bin[:-1])):
+        used, inv = np.unique(site_bin, return_inverse=True)
+        return np.ascontiguousarray(used, dtype=np.int64), np.ascontiguousarray(inv, dtype=np.int64)
+    breaks = np.r_[0, np.flatnonzero(site_bin[1:] != site_bin[:-1]) + 1]
+    used = np.ascontiguousarray(site_bin[breaks], dtype=np.int64)
+    local = np.repeat(np.arange(len(used), dtype=np.int64), np.diff(np.r_[breaks, n]))
+    return used, local
+
+
+def _slice_rows_bins(array: np.ndarray, row_slice: slice, bin_idx: np.ndarray) -> np.ndarray:
+    """Slice ``array[row_slice, bin_idx]``, preferring a contiguous slice when ``bin_idx`` is a unit-step run."""
+    if len(bin_idx) and int(bin_idx[-1]) - int(bin_idx[0]) + 1 == len(bin_idx):
+        return array[row_slice, int(bin_idx[0]) : int(bin_idx[-1]) + 1]
+    return array[row_slice][:, bin_idx]
+
+
+def _slice_carrier_rows(
+    paths: np.ndarray,
+    singleton: np.ndarray,
+    row_of_state: np.ndarray,
+    eligible: np.ndarray,
+    row_slice: slice,
+    bin_idx: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (carriers int64[n, U, 2], founder_rows int64[n, U, 2]) for ``row_slice`` and ``bin_idx``."""
+    if len(bin_idx) and int(bin_idx[-1]) - int(bin_idx[0]) + 1 == len(bin_idx):
+        p_sub = np.asarray(paths[row_slice, :, int(bin_idx[0]) : int(bin_idx[-1]) + 1], dtype=np.int64)
+    else:
+        p_sub = np.asarray(paths[row_slice][:, :, bin_idx], dtype=np.int64)
+    named = (p_sub >= 0) & singleton[np.maximum(p_sub, 0)] & eligible[row_slice, None, None]
+    both = named[:, 0, :] & named[:, 1, :]
+    carriers = np.where(both[:, :, None], np.transpose(p_sub, (0, 2, 1)), -1)
+    row_labels = np.where(carriers >= 0, row_of_state[np.maximum(carriers, 0)], -1)
+    return carriers, row_labels
+
+
+def iter_posterior_carriers(
+    painting, evidence, emission_cohort, *, chunk_bytes: int | None = None
+) -> list[_ComponentCarrierStream]:
+    """Stream per-component posterior carriers in bounded site/sample chunks (``<= chunk_bytes``, default
+    ``_MISS_CARRIER_CHUNK_BYTES = 256 MiB``) without materializing full ``[N, S]`` label or weight arrays.
+
+    Each returned stream entry holds ``columns`` (int64[S] evidence columns of the component's selected sites) and
+    ``iter_chunks()``, yielding ``(start, stop, first, second, weight)`` slices matching ``posterior_carriers``.
+    """
     from ...contracts.likelihoods import gather_likelihoods
     from ...contracts.observations import gather_observed
+    from ...contracts.painting import state_alt_probabilities
     from . import weights as _weights
-    from .parameters import WEIGHT_BLOCK_BYTES
-    from .weights import (
-        _carrier_bin_masses,
-        _divisors,
-        _frozen,
-        carrier_labels,
-        carrier_pairs,
-        held_out_masses,
-        painting_mixed,
-    )
+    from .weights import _carrier_bin_masses, _divisors, _frozen, _held_out_kernel, painting_mixed
 
+    budget = max(1, int(_MISS_CARRIER_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
     founder = evidence.founder_view()
     native_weights = (
         getattr(_weights.carrier_masses, "__module__", None) == _weights.__name__
         and getattr(_weights.carrier_masses, "__name__", None) == "carrier_masses"
+        and getattr(_weights.carrier_labels, "__module__", None) == _weights.__name__
+        and getattr(_weights.carrier_labels, "__name__", None) == "carrier_labels"
     )
     use_fast_path = native_weights and hasattr(painting, "parameters")
     gl_route = (painting.parameters.read_classes == 1) if use_fast_path else True
-    out = []
+    streams: list[_ComponentCarrierStream] = []
+
     for component in painting.components:
         selected = np.asarray(component.states.site_indices, dtype=np.int64)
         panel = component.panel
         sites = np.asarray(panel.site_indices(), dtype=np.int64)
-        columns = sites[selected]
+        columns = np.ascontiguousarray(sites[selected], dtype=np.int64)
         n_samples = int(component.labels.shape[0])
-        if not len(selected):
-            empty = np.empty((n_samples, 0), dtype=np.int64)
-            out.append((columns, empty, empty.copy(), np.empty((n_samples, 0))))
-            continue
-        labels = np.asarray(carrier_labels(component, np.asarray(component.states.positions)), dtype=np.int64)
-        if not use_fast_path:
-            raw = gather_likelihoods(founder.likelihoods, sites)
-            obs = gather_observed(evidence.observed, sites)
-            weight = _weights.carrier_masses(painting, component, panel, raw, obs, sites, emission_cohort)
-            weight = np.ascontiguousarray(weight[:, selected, 0])
-            del raw, obs
-            both = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
-            out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1),
-                        np.where(both, weight, 0.0)))
-            continue
-        bins = component.bins
         n_sel = len(selected)
-        if bins.n_bins == 0:
-            weight = np.ones((n_samples, n_sel), dtype=np.float64)
-        else:
-            if component.pair_masses is None or component.pair_states is None:
-                raise InvariantError("the refit's posterior carrier masses need the painting's pair masses")
-            carriers = carrier_pairs(component)
-            weight = np.ones((n_samples, n_sel), dtype=np.float64)
-            if not gl_route:
+        if not n_sel:
+            streams.append(_ComponentCarrierStream(columns, n_samples, lambda: iter(())))
+            continue
+        if not use_fast_path:
+            def _fallback_iter(
+                component=component, panel=panel, sites=sites, selected=selected,
+                n_samples=n_samples, n_sel=n_sel,
+            ):
+                raw = gather_likelihoods(founder.likelihoods, sites)
+                obs = gather_observed(evidence.observed, sites)
+                weight_full = _weights.carrier_masses(painting, component, panel, raw, obs, sites, emission_cohort)
+                del raw, obs
+                labels = np.asarray(_weights.carrier_labels(component, np.asarray(component.states.positions)))
+                step = max(1, budget // max(1, n_samples * 32))
+                for s0 in range(0, n_sel, step):
+                    s1 = min(n_sel, s0 + step)
+                    l0 = labels[:, 0, s0:s1]
+                    l1 = labels[:, 1, s0:s1]
+                    both = (l0 >= 0) & (l1 >= 0)
+                    yield (
+                        s0, s1,
+                        np.ascontiguousarray(np.where(both, l0, -1), dtype=np.int64),
+                        np.ascontiguousarray(np.where(both, l1, -1), dtype=np.int64),
+                        np.ascontiguousarray(np.where(both, weight_full[:, selected[s0:s1], 0], 0.0), dtype=np.float64),
+                    )
+                del labels, weight_full
+
+            streams.append(_ComponentCarrierStream(columns, n_samples, _fallback_iter))
+            continue
+
+        bins = component.bins
+        n_bins = int(bins.n_bins)
+        if n_bins == 0:
+            def _empty_bins_iter(n_samples=n_samples, n_sel=n_sel):
+                step = max(1, budget // max(1, n_samples * 24))
+                for s0 in range(0, n_sel, step):
+                    s1 = min(n_sel, s0 + step)
+                    width = s1 - s0
+                    yield (
+                        s0, s1,
+                        np.full((n_samples, width), -1, dtype=np.int64),
+                        np.full((n_samples, width), -1, dtype=np.int64),
+                        np.zeros((n_samples, width), dtype=np.float64),
+                    )
+
+            streams.append(_ComponentCarrierStream(columns, n_samples, _empty_bins_iter))
+            continue
+
+        if component.paths is None:
+            raise InvariantError("the refit's posterior carriers need the painting's decoded pair path")
+        if component.pair_masses is None or component.pair_states is None:
+            raise InvariantError("the refit's posterior carrier masses need the painting's pair masses")
+
+        states = component.states
+        n_states = int(states.n_states)
+        anchored = np.asarray(states.anchored, dtype=bool)
+        singleton = np.zeros(n_states, dtype=bool)
+        singleton[:-1] = anchored & np.asarray([len(members) == 1 for members in states.classes], dtype=bool)
+        row_of_state = np.full(n_states, -1, dtype=np.int64)
+        for state, members in enumerate(states.classes):
+            if len(members) == 1:
+                row_of_state[state] = members[0]
+        eligible = np.asarray(component.eligible, dtype=bool)
+        paths = np.asarray(component.paths)
+        pair_states = np.asarray(component.pair_states)
+        pair_masses = np.asarray(component.pair_masses)
+        top = int(pair_masses.shape[2])
+        positions = np.asarray(states.positions, dtype=np.int64)
+        edges = np.asarray(bins.edges, dtype=np.int64)
+
+        if not gl_route:
+            def _read_state_iter(
+                n_samples=n_samples, n_sel=n_sel, n_bins=n_bins, top=top,
+                positions=positions, edges=edges, paths=paths, pair_states=pair_states,
+                pair_masses=pair_masses, singleton=singleton, row_of_state=row_of_state, eligible=eligible,
+            ):
                 # Read-state route uses full-data bin pair masses directly and never materialises raw GLs.
-                positions = np.asarray(component.states.positions, dtype=np.int64)
-                site_bin = np.searchsorted(bins.edges, positions, side="right") - 1
-                inside = np.flatnonzero((site_bin >= 0) & (site_bin < bins.n_bins))
-                inside_bin = site_bin[inside]
-                per_sample = 24 * max(1, bins.n_bins)
-                block = max(1, int(WEIGHT_BLOCK_BYTES // per_sample))
-                for start in range(0, n_samples, block):
-                    stop = min(n_samples, start + block)
-                    full = _carrier_bin_masses(
-                        _frozen(component.pair_states[start:stop], np.uint8),
-                        _frozen(component.pair_masses[start:stop], np.float32),
-                        _frozen(carriers[start:stop], np.int64),
-                    )
-                    weight[start:stop, inside] = full[:, inside_bin, 0]
-                    del full
-            else:
-                # GL route gathers only the selected columns per sample block to bound peak RAM.
-                local_sel = np.arange(n_sel, dtype=np.int64)
-                starts = np.asarray(bins.starts, dtype=np.int64)
-                per_sample = 90 * max(1, n_sel) + 24 * max(1, bins.n_bins)
-                block = max(1, int(WEIGHT_BLOCK_BYTES // per_sample))
-                for start in range(0, n_samples, block):
-                    stop = min(n_samples, start + block)
-                    raw_sel = gather_likelihoods(founder.likelihoods, columns, slice(start, stop))
-                    obs_sel = gather_observed(evidence.observed, columns, slice(start, stop))
-                    laws = gather_laws(emission_cohort, columns, slice(start, stop))
-                    mixed, counts = painting_mixed(
-                        raw_sel, local_sel, laws, obs_sel,
-                        painting.robustness_epsilon, painting.allele_misread, starts,
-                    )
+                per_cell = 64 + 6 * top
+                chunk_sites = max(1, budget // max(1, n_samples * per_cell))
+                sample_block = max(1, min(n_samples, budget // max(1, chunk_sites * per_cell))) if n_samples else 1
+                for s0 in range(0, n_sel, chunk_sites):
+                    s1 = min(n_sel, s0 + chunk_sites)
+                    width = s1 - s0
+                    f_ch = np.full((n_samples, width), -1, dtype=np.int64)
+                    s_ch = np.full((n_samples, width), -1, dtype=np.int64)
+                    w_ch = np.zeros((n_samples, width), dtype=np.float64)
+                    if n_samples:
+                        pos_bin = np.searchsorted(edges, positions[s0:s1], side="right") - 1
+                        inside = np.flatnonzero((pos_bin >= 0) & (pos_bin < n_bins))
+                        if len(inside):
+                            pos_used, pos_loc = _compact_sorted_bins(pos_bin[inside])
+                            for r0 in range(0, n_samples, sample_block):
+                                r1 = min(n_samples, r0 + sample_block)
+                                r_slice = slice(r0, r1)
+                                carriers_sub, labels_sub = _slice_carrier_rows(
+                                    paths, singleton, row_of_state, eligible, r_slice, pos_used,
+                                )
+                                with bounded_team(r1 - r0):
+                                    full = _carrier_bin_masses(
+                                        _frozen(_slice_rows_bins(pair_states, r_slice, pos_used), np.uint8),
+                                        _frozen(_slice_rows_bins(pair_masses, r_slice, pos_used), np.float32),
+                                        _frozen(carriers_sub, np.int64),
+                                    )
+                                f_in = labels_sub[:, pos_loc, 0]
+                                s_in = labels_sub[:, pos_loc, 1]
+                                both = (f_in >= 0) & (s_in >= 0)
+                                f_ch[r0:r1, inside] = np.where(both, f_in, -1)
+                                s_ch[r0:r1, inside] = np.where(both, s_in, -1)
+                                w_ch[r0:r1, inside] = np.where(both, full[:, pos_loc, 0], 0.0)
+                                del carriers_sub, labels_sub, full
+                    yield s0, s1, f_ch, s_ch, w_ch
+
+            streams.append(_ComponentCarrierStream(columns, n_samples, _read_state_iter))
+            continue
+
+        # GL route: group reference windows up to chunk_bytes (single pass); split oversized windows in 2 passes.
+        starts = np.asarray(bins.starts, dtype=np.int64)
+        stops = np.asarray(bins.stops, dtype=np.int64)
+        w_idx = np.asarray(bins.window_index, dtype=np.int64)
+        if w_idx.ndim != 1 or len(w_idx) != n_bins:
+            raise ValueError(f"window_index must have shape ({n_bins},); got {w_idx.shape}")
+        if n_bins > 1 and bool(np.any(w_idx[1:] < w_idx[:-1])):
+            raise ValueError("window_index must be non-decreasing")
+        sel_bin = np.repeat(np.arange(n_bins, dtype=np.int64), stops - starts)
+        contiguous_bins = (
+            int(starts[0]) == 0
+            and int(stops[-1]) == n_sel
+            and bool(np.all(stops >= starts))
+            and (n_bins == 1 or bool(np.array_equal(starts[1:], stops[:-1])))
+        )
+        named_alleles = np.asarray(states.named_alleles)
+        bg_freq = np.asarray(states.background_frequency, dtype=np.float64)
+        corr = float(component.transitions.site_correlation)
+        floor_prob = float(math.exp(painting.parameters.emission_log_floor))
+        eps = float(painting.robustness_epsilon)
+        mis = float(painting.allele_misread)
+
+        def _gl_iter(
+            columns=columns, n_samples=n_samples, n_sel=n_sel, n_bins=n_bins, n_states=n_states, top=top,
+            positions=positions, edges=edges, paths=paths, pair_states=pair_states, pair_masses=pair_masses,
+            singleton=singleton, row_of_state=row_of_state, eligible=eligible, starts=starts, stops=stops,
+            w_idx=w_idx, sel_bin=sel_bin, contiguous_bins=contiguous_bins, named_alleles=named_alleles,
+            bg_freq=bg_freq, corr=corr, floor_prob=floor_prob, eps=eps, mis=mis,
+        ):
+            per_cell = 137 + 6 * top
+            chunk_sites = max(1, budget // max(1, n_samples * per_cell + 8 * n_states))
+            max_bins = max(1, budget // max(1, n_samples * (24 + 6 * top)))
+            sample_block = max(1, min(n_samples, budget // max(1, chunk_sites * per_cell))) if n_samples else 1
+            one_bin = np.zeros(1, dtype=np.int64)
+
+            def _emit_slice(
+                s0: int, s1: int, sel_used: np.ndarray, loc_sb: np.ndarray,
+                local_starts: np.ndarray, win_sub: np.ndarray | None, div_override: np.ndarray | None,
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                width = s1 - s0
+                f_ch = np.full((n_samples, width), -1, dtype=np.int64)
+                s_ch = np.full((n_samples, width), -1, dtype=np.int64)
+                w_ch = np.zeros((n_samples, width), dtype=np.float64)
+                if not n_samples:
+                    return f_ch, s_ch, w_ch
+                cols_sub = columns[s0:s1]
+                local_sel = np.arange(width, dtype=np.int64)
+                alt_sub = _frozen(
+                    np.vstack((state_alt_probabilities(named_alleles[:, s0:s1]), bg_freq[s0:s1][None, :])),
+                    np.float64,
+                )
+                bg_sub = _frozen(bg_freq[s0:s1], np.float64)
+                loc_sb_f = _frozen(loc_sb, np.int64)
+                pos_bin = np.searchsorted(edges, positions[s0:s1], side="right") - 1
+                same_bins = bool(np.array_equal(pos_bin, sel_used[loc_sb]))
+                inside = np.empty(0, dtype=np.int64)
+                pos_used = inside
+                pos_loc = inside
+                if not same_bins:
+                    inside = np.flatnonzero((pos_bin >= 0) & (pos_bin < n_bins))
+                    if len(inside):
+                        pos_used, pos_loc = _compact_sorted_bins(pos_bin[inside])
+                for r0 in range(0, n_samples, sample_block):
+                    r1 = min(n_samples, r0 + sample_block)
+                    r_slice = slice(r0, r1)
+                    raw_sel = gather_likelihoods(founder.likelihoods, cols_sub, r_slice)
+                    obs_sel = gather_observed(evidence.observed, cols_sub, r_slice)
+                    laws = gather_laws(emission_cohort, cols_sub, r_slice)
+                    mixed, counts = painting_mixed(raw_sel, local_sel, laws, obs_sel, eps, mis, local_starts)
                     del raw_sel, laws
-                    held = held_out_masses(
-                        component, component.pair_states[start:stop], component.pair_masses[start:stop],
-                        mixed, obs_sel, carriers[start:stop],
-                        emission_log_floor=painting.parameters.emission_log_floor,
-                        divisor=_divisors(counts, component.transitions.site_correlation, bins.window_index),
+                    if div_override is None:
+                        div = _divisors(counts, corr, win_sub)
+                    elif div_override.ndim == 1:
+                        div = np.broadcast_to(div_override[r0:r1, None], (r1 - r0, len(sel_used)))
+                    else:
+                        div = _slice_rows_bins(div_override, r_slice, sel_used)
+                    del counts
+                    carriers_sub, sel_labels = _slice_carrier_rows(
+                        paths, singleton, row_of_state, eligible, r_slice, sel_used,
                     )
-                    weight[start:stop, :] = held[:, :, 0]
-                    del mixed, counts, obs_sel, held
-        both = (labels[:, 0] >= 0) & (labels[:, 1] >= 0)
-        out.append((columns, np.where(both, labels[:, 0], -1), np.where(both, labels[:, 1], -1),
-                    np.where(both, weight, 0.0)))
+                    with bounded_team(r1 - r0):
+                        held = _held_out_kernel(
+                            _frozen(mixed, np.float64),
+                            _frozen(obs_sel, np.bool_),
+                            alt_sub,
+                            bg_sub,
+                            loc_sb_f,
+                            _frozen(div, np.float64),
+                            _frozen(_slice_rows_bins(pair_states, r_slice, sel_used), np.uint8),
+                            _frozen(_slice_rows_bins(pair_masses, r_slice, sel_used), np.float32),
+                            _frozen(carriers_sub, np.int64),
+                            floor_prob,
+                        )
+                    del mixed, obs_sel, div, carriers_sub
+                    if same_bins:
+                        f_in = sel_labels[:, loc_sb, 0]
+                        s_in = sel_labels[:, loc_sb, 1]
+                        both = (f_in >= 0) & (s_in >= 0)
+                        f_ch[r0:r1] = np.where(both, f_in, -1)
+                        s_ch[r0:r1] = np.where(both, s_in, -1)
+                        w_ch[r0:r1] = np.where(both, held[:, :, 0], 0.0)
+                    elif len(inside):
+                        _, pos_labels = _slice_carrier_rows(
+                            paths, singleton, row_of_state, eligible, r_slice, pos_used,
+                        )
+                        f_in = pos_labels[:, pos_loc, 0]
+                        s_in = pos_labels[:, pos_loc, 1]
+                        both = (f_in >= 0) & (s_in >= 0)
+                        f_ch[r0:r1, inside] = np.where(both, f_in, -1)
+                        s_ch[r0:r1, inside] = np.where(both, s_in, -1)
+                        w_ch[r0:r1, inside] = np.where(both, held[:, inside, 0], 0.0)
+                        del pos_labels
+                    del held, sel_labels
+                return f_ch, s_ch, w_ch
+
+            if not contiguous_bins:
+                counts_all = np.zeros((n_samples, n_bins), dtype=np.int64)
+                for s0 in range(0, n_sel, chunk_sites):
+                    s1 = min(n_sel, s0 + chunk_sites)
+                    cols_sub = columns[s0:s1]
+                    local_sel = np.arange(s1 - s0, dtype=np.int64)
+                    local_starts = np.clip(starts - s0, 0, s1 - s0)
+                    for r0 in range(0, n_samples, sample_block):
+                        r1 = min(n_samples, r0 + sample_block)
+                        r_slice = slice(r0, r1)
+                        raw_sel = gather_likelihoods(founder.likelihoods, cols_sub, r_slice)
+                        obs_sel = gather_observed(evidence.observed, cols_sub, r_slice)
+                        laws = gather_laws(emission_cohort, cols_sub, r_slice)
+                        _, counts = painting_mixed(raw_sel, local_sel, laws, obs_sel, eps, mis, local_starts)
+                        counts_all[r0:r1] += counts
+                        del raw_sel, obs_sel, laws, counts
+                div_all = _divisors(counts_all, corr, w_idx)
+                del counts_all
+                for s0 in range(0, n_sel, chunk_sites):
+                    s1 = min(n_sel, s0 + chunk_sites)
+                    sel_used, loc_sb = _compact_sorted_bins(sel_bin[s0:s1])
+                    f_ch, s_ch, w_ch = _emit_slice(s0, s1, sel_used, loc_sb, one_bin, None, div_all)
+                    yield s0, s1, f_ch, s_ch, w_ch
+                return
+
+            w_starts = np.r_[0, np.flatnonzero(w_idx[1:] != w_idx[:-1]) + 1, n_bins]
+            n_win = len(w_starts) - 1
+            w = 0
+            while w < n_win:
+                b0 = int(w_starts[w])
+                sel0 = int(starts[b0])
+                b1 = int(w_starts[w + 1])
+                sel1 = int(stops[b1 - 1])
+                w_end = w + 1
+                if sel1 <= sel0:
+                    w = w_end
+                    continue
+                if sel1 - sel0 <= chunk_sites and b1 - b0 <= max_bins:
+                    while w_end < n_win:
+                        cand_b1 = int(w_starts[w_end + 1])
+                        cand_sel1 = int(stops[cand_b1 - 1])
+                        if cand_sel1 - sel0 > chunk_sites or cand_b1 - b0 > max_bins:
+                            break
+                        b1, sel1 = cand_b1, cand_sel1
+                        w_end += 1
+                    sel_used = np.arange(b0, b1, dtype=np.int64)
+                    loc_sb = sel_bin[sel0:sel1] - b0
+                    local_starts = np.ascontiguousarray(starts[b0:b1] - sel0, dtype=np.int64)
+                    f_ch, s_ch, w_ch = _emit_slice(sel0, sel1, sel_used, loc_sb, local_starts, w_idx[b0:b1], None)
+                    yield sel0, sel1, f_ch, s_ch, w_ch
+                else:
+                    # Single reference window exceeds budget: all its bins share one divisor sum.
+                    win_total = np.zeros(n_samples, dtype=np.int64)
+                    for s0 in range(sel0, sel1, chunk_sites):
+                        s1 = min(sel1, s0 + chunk_sites)
+                        cols_sub = columns[s0:s1]
+                        local_sel = np.arange(s1 - s0, dtype=np.int64)
+                        for r0 in range(0, n_samples, sample_block):
+                            r1 = min(n_samples, r0 + sample_block)
+                            r_slice = slice(r0, r1)
+                            raw_sel = gather_likelihoods(founder.likelihoods, cols_sub, r_slice)
+                            obs_sel = gather_observed(evidence.observed, cols_sub, r_slice)
+                            laws = gather_laws(emission_cohort, cols_sub, r_slice)
+                            _, counts = painting_mixed(raw_sel, local_sel, laws, obs_sel, eps, mis, one_bin)
+                            win_total[r0:r1] += counts[:, 0]
+                            del raw_sel, obs_sel, laws, counts
+                    win_div = 1.0 + np.maximum(win_total - 1, 0) * corr
+                    del win_total
+                    for s0 in range(sel0, sel1, chunk_sites):
+                        s1 = min(sel1, s0 + chunk_sites)
+                        sel_used, loc_sb = _compact_sorted_bins(sel_bin[s0:s1])
+                        f_ch, s_ch, w_ch = _emit_slice(s0, s1, sel_used, loc_sb, one_bin, None, win_div)
+                        yield s0, s1, f_ch, s_ch, w_ch
+                w = w_end
+
+        streams.append(_ComponentCarrierStream(columns, n_samples, _gl_iter))
+    return streams
+
+
+def posterior_carriers(
+    painting, evidence, emission_cohort, *, chunk_bytes: int | None = None
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Per component of ``painting`` (the fine painting): (evidence columns int64[S] of its selected sites, first and
+    second carrier rows int64[N, S], -1 where none, and each cell's held-out pair mass float64[N, S]), the founder
+    refit's posterior carriers at the selected sites (science.refit.weights.carrier_labels and carrier_masses; module
+    docstring). ``evidence``: the contig's evidence (its founder view's likelihoods and the observation flags);
+    ``emission_cohort``: the redraw law of the painting's emissions (the calibration's reference law).
+
+    Populates the returned ``24 N S`` arrays directly from bounded ``iter_posterior_carriers`` chunks without the
+    intermediate ``labels``/``np.where`` copies; streaming callers such as ``site_profiles`` should pass
+    ``iter_posterior_carriers`` directly to avoid retaining ``[N, S]`` buffers.
+    """
+    out = []
+    for stream in iter_posterior_carriers(painting, evidence, emission_cohort, chunk_bytes=chunk_bytes):
+        n_samples, n_sel = stream.n_samples, len(stream.columns)
+        if not n_sel:
+            empty = np.empty((n_samples, 0), dtype=np.int64)
+            out.append((stream.columns, empty, empty.copy(), np.empty((n_samples, 0), dtype=np.float64)))
+            continue
+        first = np.empty((n_samples, n_sel), dtype=np.int64)
+        second = np.empty((n_samples, n_sel), dtype=np.int64)
+        weight = np.empty((n_samples, n_sel), dtype=np.float64)
+        for s0, s1, f_ch, s_ch, w_ch in stream.iter_chunks():
+            first[:, s0:s1] = f_ch
+            second[:, s0:s1] = s_ch
+            weight[:, s0:s1] = w_ch
+            del f_ch, s_ch, w_ch
+        out.append((stream.columns, first, second, weight))
     return out
 
 
@@ -333,11 +657,320 @@ def _row_pid_less(adj_pid, row_off, r1, r2):
 
 @kernel(
     overloads=(
-        "i32[3]:?, f64[3], b[2], f64[2], i64[2], i64[2], i8[2], i8[2], b[1], f64[1], f64[1], f64[4], f64*4, "
+        "i64, i32[3]:ro, f64[3], b[2], f64[2], i64[2], i64[2], i8[2], i8[2], b[1], f64[1], f64[1], f64[4], f64*4, "
+        "f64[1]*4, i64, f64[1], f64[2]*7"
+    ),
+    cache=True, nogil=True,
+)
+def _count_profiles_tile(
+    tile, counts, laws, scored, weight, first, second, start, alternate, balanced, error, het, tables,
+    inverse, epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
+    sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit, ref_deficit,
+):
+    n_samples, n_sites, _ = counts.shape
+    n_rows = start.shape[0]
+    g_loss, g_conv, g_mis, g_bal = len(loss_grid), len(conversion_grid), len(misfit_grid), len(balance_grid)
+    models = 1 + 2 * g_loss + 2 * g_conv + g_mis + 2 * g_bal
+    keep = 1.0 - epsilon
+    is_binom = inverse == 0.0
+    tile_sz = 64
+    max_pairs = min(n_samples, n_rows * (n_rows + 1) // 2)
+    index = np.empty(n_samples, dtype=np.int64)
+    base = np.empty((n_samples, 3), dtype=np.float64)
+    base_y = np.empty((n_samples, 3), dtype=np.float64)
+    base_drawn = np.empty(n_samples, dtype=np.float64)
+    q0_c = np.empty(n_samples, dtype=np.float64)
+    q1_c = np.empty(n_samples, dtype=np.float64)
+    q2_c = np.empty(n_samples, dtype=np.float64)
+    w_c = np.empty(n_samples, dtype=np.float64)
+    converted = np.empty((n_samples, 2 * g_conv, 3), dtype=np.float64)
+    shifted = np.empty((n_samples, 2 * g_bal), dtype=np.float64)
+    scale = np.empty(n_samples, dtype=np.float64)
+    lc = np.empty((2 * g_conv, 3), dtype=np.float64)
+    lb = np.empty(2 * g_bal, dtype=np.float64)
+    pair_map = np.full(n_rows * n_rows, -1, dtype=np.int64)
+    cell_pid = np.empty(n_samples, dtype=np.int64)
+    pair_a = np.empty(max_pairs, dtype=np.int64)
+    pair_b = np.empty(max_pairs, dtype=np.int64)
+    row_deg = np.empty(n_rows, dtype=np.int64)
+    row_off = np.empty(n_rows + 1, dtype=np.int64)
+    cursor = np.empty(n_rows, dtype=np.int64)
+    adj_pid = np.empty(2 * max_pairs, dtype=np.int64)
+    adj_other = np.empty(2 * max_pairs, dtype=np.int64)
+    pair_ll = np.empty((max_pairs, 3), dtype=np.float64)
+    alleles = np.empty(n_rows, dtype=np.int64)
+    row_delta = np.empty(n_rows, dtype=np.float64)
+    row_touched = np.empty(n_rows, dtype=np.bool_)
+    pos_rows = np.empty(n_rows, dtype=np.int64)
+
+    s_end = min(n_sites, (tile + 1) * tile_sz)
+    for s in range(tile * tile_sz, s_end):
+        cells = 0
+        for n in range(n_samples):
+            if scored[n, s]:
+                index[cells] = n
+                cells += 1
+        if cells == 0:
+            ordinary[s] = 0.0
+            for i in range(g_loss):
+                alt_loss[s, i] = 0.0
+                ref_loss[s, i] = 0.0
+            for i in range(g_conv):
+                ref_to_alt[s, i] = 0.0
+                alt_to_ref[s, i] = 0.0
+            for i in range(g_mis):
+                misfit[s, i] = 0.0
+            for i in range(g_bal):
+                alt_deficit[s, i] = 0.0
+                ref_deficit[s, i] = 0.0
+            continue
+        # every cell's unnormalised count likelihoods, on one per-cell scale shared by every class
+        for c in range(cells):
+            n = index[c]
+            ref = np.int64(counts[n, s, 0])
+            alt = np.int64(counts[n, s, 1])
+            q0 = laws[n, s, 0]
+            q2 = laws[n, s, 1]
+            q1 = max(0.0, (1.0 - q0) - q2)
+            q0_c[c] = q0
+            q1_c[c] = q1
+            q2_c[c] = q2
+            w_c[c] = weight[n, s]
+            e = error[n]
+            h = het[n]
+            l0 = _hom_log(alt, ref, e)
+            l1 = _hom_log(alt, ref, h) if is_binom else _het_log(tables, 0, n, h, inverse, alt, ref)
+            l2 = _hom_log(ref, alt, e)
+            top = max(l0, max(l1, l2))
+            for i in range(g_conv):
+                rate = conversion_grid[i]
+                up = e + (1.0 - e) * rate
+                down = e * (1.0 - rate)
+                h_up = h + (1.0 - h) * rate
+                h_dn = h * (1.0 - rate)
+                # REF -> ALT: ALT means rise at hom-REF and het cells, a hom-ALT cell's REF mean falls
+                lc[i, 0] = _hom_log(alt, ref, up)
+                lc[i, 1] = (
+                    _hom_log(alt, ref, h_up) if is_binom else _het_log(tables, 1 + i, n, h_up, inverse, alt, ref)
+                )
+                lc[i, 2] = _hom_log(ref, alt, down)
+                # ALT -> REF: the mirror image
+                lc[g_conv + i, 0] = _hom_log(alt, ref, down)
+                lc[g_conv + i, 1] = (
+                    _hom_log(alt, ref, h_dn)
+                    if is_binom
+                    else _het_log(tables, 1 + g_conv + i, n, h_dn, inverse, alt, ref)
+                )
+                lc[g_conv + i, 2] = _hom_log(ref, alt, up)
+                top = max(top, max(lc[i, 0], max(lc[i, 1], lc[i, 2])))
+                top = max(top, max(lc[g_conv + i, 0], max(lc[g_conv + i, 1], lc[g_conv + i, 2])))
+            for i in range(g_bal):
+                b_val = balance_grid[i]
+                if is_binom:
+                    lb[i] = _hom_log(alt, ref, b_val)
+                    lb[g_bal + i] = _hom_log(alt, ref, 1.0 - b_val)
+                else:
+                    lb[i] = _het_log(tables, 1 + 2 * g_conv + i, n, b_val, inverse, alt, ref)
+                    lb[g_bal + i] = _het_log(tables, 1 + 2 * g_conv + g_bal + i, n, 1.0 - b_val, inverse, alt, ref)
+                top = max(top, max(lb[i], lb[g_bal + i]))
+            scale[c] = top
+            b0 = math.exp(l0 - top)
+            b1 = math.exp(l1 - top)
+            b2 = math.exp(l2 - top)
+            base[c, 0] = b0
+            base[c, 1] = b1
+            base[c, 2] = b2
+            base_drawn[c] = q0 * b0 + q1 * b1 + q2 * b2
+            by0, by1, by2 = misread_unordered(b0, b1, b2, misread)
+            base_y[c, 0] = by0
+            base_y[c, 1] = by1
+            base_y[c, 2] = by2
+            for i in range(2 * g_conv):
+                for g in range(3):
+                    converted[c, i, g] = math.exp(lc[i, g] - top)
+            for i in range(2 * g_bal):
+                shifted[c, i] = math.exp(lb[i] - top)
+
+        # Build the site's compact active unordered carrier-pair table and per-row CSR adjacency ONCE
+        # across all models: pid order follows sample scan order (invariant under founder-row permutation).
+        for r in range(n_rows):
+            row_deg[r] = 0
+        n_act = np.int64(0)
+        for c in range(cells):
+            n = index[c]
+            a = first[n, s]
+            b = second[n, s]
+            lo_r = a if a <= b else b
+            hi_r = b if a <= b else a
+            key = lo_r * n_rows + hi_r
+            pid = pair_map[key]
+            if pid < 0:
+                pid = n_act
+                pair_map[key] = pid
+                pair_a[pid] = lo_r
+                pair_b[pid] = hi_r
+                row_deg[lo_r] += 1
+                if hi_r != lo_r:
+                    row_deg[hi_r] += 1
+                n_act += 1
+            cell_pid[c] = pid
+        row_off[0] = 0
+        for r in range(n_rows):
+            row_off[r + 1] = row_off[r] + row_deg[r]
+            cursor[r] = row_off[r]
+        for pid in range(n_act):
+            a = pair_a[pid]
+            b = pair_b[pid]
+            pair_map[a * n_rows + b] = -1
+            pos = cursor[a]
+            adj_pid[pos] = pid
+            adj_other[pos] = b
+            cursor[a] = pos + 1
+            if b != a:
+                pos = cursor[b]
+                adj_pid[pos] = pid
+                adj_other[pos] = a
+                cursor[b] = pos + 1
+
+        for t in range(models):
+            for pid in range(n_act):
+                pair_ll[pid, 0] = 0.0
+                pair_ll[pid, 1] = 0.0
+                pair_ll[pid, 2] = 0.0
+            for c in range(cells):
+                w = w_c[c]
+                sc = scale[c]
+                if t == 0:
+                    drawn = base_drawn[c]
+                    y0, y1, y2 = base_y[c, 0], base_y[c, 1], base_y[c, 2]
+                elif t <= 2 * g_loss:
+                    # the observation law's channel at the signed rate: ALT loss, then REF loss
+                    signed = loss_grid[t - 1] if t <= g_loss else -loss_grid[t - 1 - g_loss]
+                    x0, x1, x2 = miss_unordered(base[c, 0], base[c, 1], base[c, 2], signed, homozygote_factor)
+                    drawn = q0_c[c] * x0 + q1_c[c] * x1 + q2_c[c] * x2
+                    y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
+                elif t <= 2 * g_loss + 2 * g_conv:
+                    i = t - 1 - 2 * g_loss
+                    x0, x1, x2 = converted[c, i, 0], converted[c, i, 1], converted[c, i, 2]
+                    drawn = q0_c[c] * x0 + q1_c[c] * x1 + q2_c[c] * x2
+                    y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
+                elif t <= 2 * g_loss + 2 * g_conv + g_mis:
+                    rate = misfit_grid[t - 1 - 2 * g_loss - 2 * g_conv]
+                    drawn = base_drawn[c]
+                    dr = rate * drawn
+                    mr = 1.0 - rate
+                    y0 = mr * base_y[c, 0] + dr
+                    y1 = mr * base_y[c, 1] + dr
+                    y2 = mr * base_y[c, 2] + dr
+                else:
+                    x0, x1, x2 = base[c, 0], shifted[c, t - 1 - 2 * g_loss - 2 * g_conv - g_mis], base[c, 2]
+                    drawn = q0_c[c] * x0 + q1_c[c] * x1 + q2_c[c] * x2
+                    y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
+                # a carrier of mass w: its law with w, a cohort draw of the same class law with 1 - w (w = 1: the law)
+                wk = w * keep
+                rem = (w * epsilon + (1.0 - w)) * drawn
+                pid = cell_pid[c]
+                pair_ll[pid, 0] += sc + math.log(max(wk * y0 + rem, MISS_LOG_FLOOR))
+                pair_ll[pid, 1] += sc + math.log(max(wk * y1 + rem, MISS_LOG_FLOOR))
+                pair_ll[pid, 2] += sc + math.log(max(wk * y2 + rem, MISS_LOG_FLOOR))
+            best_total = -np.inf
+            for attempt in range(2 if balanced[s] else 1):
+                for r in range(n_rows):
+                    alleles[r] = start[r, s] if attempt == 0 else alternate[r, s]
+                for _ in range(sweeps):
+                    # Score every active row against the sweep's start state, then flip a non-interacting
+                    # steepest-ascent independent set (founder-row permutation and 0/1 swap invariant).
+                    n_pos = 0
+                    for row in range(n_rows):
+                        lo = row_off[row]
+                        hi = row_off[row + 1]
+                        if lo == hi:
+                            continue
+                        ar = alleles[row]
+                        flip = 1 - 2 * ar                    # +1 REF -> ALT, -1 ALT -> REF
+                        delta = 0.0
+                        for idx in range(lo, hi):
+                            pid = adj_pid[idx]
+                            other_r = adj_other[idx]
+                            if other_r == row:
+                                old = 2 * ar
+                                new = 2 - old
+                            else:
+                                old = ar + alleles[other_r]
+                                new = old + flip
+                            delta += pair_ll[pid, new] - pair_ll[pid, old]
+                        if delta > 1e-12:                    # strictly better (above ULP drift): cannot cycle
+                            row_delta[row] = delta
+                            row_touched[row] = False
+                            pos_rows[n_pos] = row
+                            n_pos += 1
+                    if n_pos == 0:
+                        break
+                    while True:
+                        max_d = -1.0
+                        for i in range(n_pos):
+                            r = pos_rows[i]
+                            if not row_touched[r] and row_delta[r] > max_d:
+                                max_d = row_delta[r]
+                        if max_d <= 0.0:
+                            break
+                        best_r = -1
+                        tie_cut = max_d - 1e-12
+                        for i in range(n_pos):
+                            r = pos_rows[i]
+                            if not row_touched[r] and row_delta[r] >= tie_cut:
+                                if best_r < 0 or _row_pid_less(adj_pid, row_off, r, best_r):
+                                    best_r = r
+                        alleles[best_r] = 1 - alleles[best_r]
+                        row_touched[best_r] = True
+                        for idx in range(row_off[best_r], row_off[best_r + 1]):
+                            row_touched[adj_other[idx]] = True
+                total = 0.0
+                for pid in range(n_act):
+                    total += pair_ll[pid, alleles[pair_a[pid]] + alleles[pair_b[pid]]]
+                best_total = max(best_total, total)
+            total = best_total
+            if t == 0:
+                ordinary[s] = total
+            elif t <= g_loss:
+                alt_loss[s, t - 1] = total
+            elif t <= 2 * g_loss:
+                ref_loss[s, t - 1 - g_loss] = total
+            elif t <= 2 * g_loss + g_conv:
+                ref_to_alt[s, t - 1 - 2 * g_loss] = total
+            elif t <= 2 * g_loss + 2 * g_conv:
+                alt_to_ref[s, t - 1 - 2 * g_loss - g_conv] = total
+            elif t <= 2 * g_loss + 2 * g_conv + g_mis:
+                misfit[s, t - 1 - 2 * g_loss - 2 * g_conv] = total
+            elif t <= 2 * g_loss + 2 * g_conv + g_mis + g_bal:
+                alt_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis] = total
+            else:
+                ref_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis - g_bal] = total
+
+@kernel(
+    overloads=(
+        "i32[3]:ro, f64[3], b[2], f64[2], i64[2], i64[2], i8[2], i8[2], b[1], f64[1], f64[1], f64[4], f64*4, "
         "f64[1]*4, i64, f64[1], f64[2]*7"
     ),
     cache=True, parallel=True, nogil=True,
 )
+def _count_profiles_kernel(
+    counts, laws, scored, weight, first, second, start, alternate, balanced, error, het, tables,
+    inverse, epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
+    sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit, ref_deficit,
+):
+    n_sites = counts.shape[1]
+    tile_sz = 64
+    n_tiles = (n_sites + tile_sz - 1) // tile_sz
+    for tile in prange(n_tiles):
+        _count_profiles_tile(
+            np.int64(tile), counts, laws, scored, weight, first, second, start, alternate, balanced, error, het,
+            tables, inverse, epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid,
+            balance_grid, sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit,
+            ref_deficit,
+        )
+
+
 def _count_profiles(counts, laws, scored, weight, first, second, start, alternate, balanced, error, het, tables,
                     inverse, epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
                     sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit, ref_deficit):
@@ -349,287 +982,11 @@ def _count_profiles(counts, laws, scored, weight, first, second, start, alternat
     ALT deficit, REF deficit. ``start`` int8[K, T] the search's start alleles; at a ``balanced`` site (bool[T]) the
     search also starts from ``alternate`` (the uncalled alleles at the other allele) and the larger of the two profiles
     is kept (_start_alleles: the two starts exchange under swapping REF and ALT)."""
-    n_samples, n_sites, _ = counts.shape
-    n_rows = start.shape[0]
-    g_loss, g_conv, g_mis, g_bal = len(loss_grid), len(conversion_grid), len(misfit_grid), len(balance_grid)
-    models = 1 + 2 * g_loss + 2 * g_conv + g_mis + 2 * g_bal
-    keep = 1.0 - epsilon
-    is_binom = inverse == 0.0
-    tile_sz = 64
-    n_tiles = (n_sites + tile_sz - 1) // tile_sz
-    max_pairs = min(n_samples, n_rows * (n_rows + 1) // 2)
-    for tile in prange(n_tiles):
-        index = np.empty(n_samples, dtype=np.int64)
-        base = np.empty((n_samples, 3), dtype=np.float64)
-        base_y = np.empty((n_samples, 3), dtype=np.float64)
-        base_drawn = np.empty(n_samples, dtype=np.float64)
-        q0_c = np.empty(n_samples, dtype=np.float64)
-        q1_c = np.empty(n_samples, dtype=np.float64)
-        q2_c = np.empty(n_samples, dtype=np.float64)
-        w_c = np.empty(n_samples, dtype=np.float64)
-        converted = np.empty((n_samples, 2 * g_conv, 3), dtype=np.float64)
-        shifted = np.empty((n_samples, 2 * g_bal), dtype=np.float64)
-        scale = np.empty(n_samples, dtype=np.float64)
-        lc = np.empty((2 * g_conv, 3), dtype=np.float64)
-        lb = np.empty(2 * g_bal, dtype=np.float64)
-        pair_map = np.full(n_rows * n_rows, -1, dtype=np.int64)
-        cell_pid = np.empty(n_samples, dtype=np.int64)
-        pair_a = np.empty(max_pairs, dtype=np.int64)
-        pair_b = np.empty(max_pairs, dtype=np.int64)
-        row_deg = np.empty(n_rows, dtype=np.int64)
-        row_off = np.empty(n_rows + 1, dtype=np.int64)
-        cursor = np.empty(n_rows, dtype=np.int64)
-        adj_pid = np.empty(2 * max_pairs, dtype=np.int64)
-        adj_other = np.empty(2 * max_pairs, dtype=np.int64)
-        pair_ll = np.empty((max_pairs, 3), dtype=np.float64)
-        alleles = np.empty(n_rows, dtype=np.int64)
-        row_delta = np.empty(n_rows, dtype=np.float64)
-        row_touched = np.empty(n_rows, dtype=np.bool_)
-        pos_rows = np.empty(n_rows, dtype=np.int64)
-
-        s_end = min(n_sites, (tile + 1) * tile_sz)
-        for s in range(tile * tile_sz, s_end):
-            cells = 0
-            for n in range(n_samples):
-                if scored[n, s]:
-                    index[cells] = n
-                    cells += 1
-            if cells == 0:
-                ordinary[s] = 0.0
-                for i in range(g_loss):
-                    alt_loss[s, i] = 0.0
-                    ref_loss[s, i] = 0.0
-                for i in range(g_conv):
-                    ref_to_alt[s, i] = 0.0
-                    alt_to_ref[s, i] = 0.0
-                for i in range(g_mis):
-                    misfit[s, i] = 0.0
-                for i in range(g_bal):
-                    alt_deficit[s, i] = 0.0
-                    ref_deficit[s, i] = 0.0
-                continue
-            # every cell's unnormalised count likelihoods, on one per-cell scale shared by every class
-            for c in range(cells):
-                n = index[c]
-                ref = np.int64(counts[n, s, 0])
-                alt = np.int64(counts[n, s, 1])
-                q0 = laws[n, s, 0]
-                q2 = laws[n, s, 1]
-                q1 = max(0.0, (1.0 - q0) - q2)
-                q0_c[c] = q0
-                q1_c[c] = q1
-                q2_c[c] = q2
-                w_c[c] = weight[n, s]
-                e = error[n]
-                h = het[n]
-                l0 = _hom_log(alt, ref, e)
-                l1 = _hom_log(alt, ref, h) if is_binom else _het_log(tables, 0, n, h, inverse, alt, ref)
-                l2 = _hom_log(ref, alt, e)
-                top = max(l0, max(l1, l2))
-                for i in range(g_conv):
-                    rate = conversion_grid[i]
-                    up = e + (1.0 - e) * rate
-                    down = e * (1.0 - rate)
-                    h_up = h + (1.0 - h) * rate
-                    h_dn = h * (1.0 - rate)
-                    # REF -> ALT: ALT means rise at hom-REF and het cells, a hom-ALT cell's REF mean falls
-                    lc[i, 0] = _hom_log(alt, ref, up)
-                    lc[i, 1] = (
-                        _hom_log(alt, ref, h_up) if is_binom else _het_log(tables, 1 + i, n, h_up, inverse, alt, ref)
-                    )
-                    lc[i, 2] = _hom_log(ref, alt, down)
-                    # ALT -> REF: the mirror image
-                    lc[g_conv + i, 0] = _hom_log(alt, ref, down)
-                    lc[g_conv + i, 1] = (
-                        _hom_log(alt, ref, h_dn)
-                        if is_binom
-                        else _het_log(tables, 1 + g_conv + i, n, h_dn, inverse, alt, ref)
-                    )
-                    lc[g_conv + i, 2] = _hom_log(ref, alt, up)
-                    top = max(top, max(lc[i, 0], max(lc[i, 1], lc[i, 2])))
-                    top = max(top, max(lc[g_conv + i, 0], max(lc[g_conv + i, 1], lc[g_conv + i, 2])))
-                for i in range(g_bal):
-                    b_val = balance_grid[i]
-                    if is_binom:
-                        lb[i] = _hom_log(alt, ref, b_val)
-                        lb[g_bal + i] = _hom_log(alt, ref, 1.0 - b_val)
-                    else:
-                        lb[i] = _het_log(tables, 1 + 2 * g_conv + i, n, b_val, inverse, alt, ref)
-                        lb[g_bal + i] = _het_log(tables, 1 + 2 * g_conv + g_bal + i, n, 1.0 - b_val, inverse, alt, ref)
-                    top = max(top, max(lb[i], lb[g_bal + i]))
-                scale[c] = top
-                b0 = math.exp(l0 - top)
-                b1 = math.exp(l1 - top)
-                b2 = math.exp(l2 - top)
-                base[c, 0] = b0
-                base[c, 1] = b1
-                base[c, 2] = b2
-                base_drawn[c] = q0 * b0 + q1 * b1 + q2 * b2
-                by0, by1, by2 = misread_unordered(b0, b1, b2, misread)
-                base_y[c, 0] = by0
-                base_y[c, 1] = by1
-                base_y[c, 2] = by2
-                for i in range(2 * g_conv):
-                    for g in range(3):
-                        converted[c, i, g] = math.exp(lc[i, g] - top)
-                for i in range(2 * g_bal):
-                    shifted[c, i] = math.exp(lb[i] - top)
-
-            # Build the site's compact active unordered carrier-pair table and per-row CSR adjacency ONCE
-            # across all models: pid order follows sample scan order (invariant under founder-row permutation).
-            for r in range(n_rows):
-                row_deg[r] = 0
-            n_act = np.int64(0)
-            for c in range(cells):
-                n = index[c]
-                a = first[n, s]
-                b = second[n, s]
-                lo_r = a if a <= b else b
-                hi_r = b if a <= b else a
-                key = lo_r * n_rows + hi_r
-                pid = pair_map[key]
-                if pid < 0:
-                    pid = n_act
-                    pair_map[key] = pid
-                    pair_a[pid] = lo_r
-                    pair_b[pid] = hi_r
-                    row_deg[lo_r] += 1
-                    if hi_r != lo_r:
-                        row_deg[hi_r] += 1
-                    n_act += 1
-                cell_pid[c] = pid
-            row_off[0] = 0
-            for r in range(n_rows):
-                row_off[r + 1] = row_off[r] + row_deg[r]
-                cursor[r] = row_off[r]
-            for pid in range(n_act):
-                a = pair_a[pid]
-                b = pair_b[pid]
-                pair_map[a * n_rows + b] = -1
-                pos = cursor[a]
-                adj_pid[pos] = pid
-                adj_other[pos] = b
-                cursor[a] = pos + 1
-                if b != a:
-                    pos = cursor[b]
-                    adj_pid[pos] = pid
-                    adj_other[pos] = a
-                    cursor[b] = pos + 1
-
-            for t in range(models):
-                for pid in range(n_act):
-                    pair_ll[pid, 0] = 0.0
-                    pair_ll[pid, 1] = 0.0
-                    pair_ll[pid, 2] = 0.0
-                for c in range(cells):
-                    w = w_c[c]
-                    sc = scale[c]
-                    if t == 0:
-                        drawn = base_drawn[c]
-                        y0, y1, y2 = base_y[c, 0], base_y[c, 1], base_y[c, 2]
-                    elif t <= 2 * g_loss:
-                        # the observation law's channel at the signed rate: ALT loss, then REF loss
-                        signed = loss_grid[t - 1] if t <= g_loss else -loss_grid[t - 1 - g_loss]
-                        x0, x1, x2 = miss_unordered(base[c, 0], base[c, 1], base[c, 2], signed, homozygote_factor)
-                        drawn = q0_c[c] * x0 + q1_c[c] * x1 + q2_c[c] * x2
-                        y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
-                    elif t <= 2 * g_loss + 2 * g_conv:
-                        i = t - 1 - 2 * g_loss
-                        x0, x1, x2 = converted[c, i, 0], converted[c, i, 1], converted[c, i, 2]
-                        drawn = q0_c[c] * x0 + q1_c[c] * x1 + q2_c[c] * x2
-                        y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
-                    elif t <= 2 * g_loss + 2 * g_conv + g_mis:
-                        rate = misfit_grid[t - 1 - 2 * g_loss - 2 * g_conv]
-                        drawn = base_drawn[c]
-                        dr = rate * drawn
-                        mr = 1.0 - rate
-                        y0 = mr * base_y[c, 0] + dr
-                        y1 = mr * base_y[c, 1] + dr
-                        y2 = mr * base_y[c, 2] + dr
-                    else:
-                        x0, x1, x2 = base[c, 0], shifted[c, t - 1 - 2 * g_loss - 2 * g_conv - g_mis], base[c, 2]
-                        drawn = q0_c[c] * x0 + q1_c[c] * x1 + q2_c[c] * x2
-                        y0, y1, y2 = misread_unordered(x0, x1, x2, misread)
-                    # a carrier of mass w: its law with w, a cohort draw of the same class law with 1 - w (w = 1: the law)
-                    wk = w * keep
-                    rem = (w * epsilon + (1.0 - w)) * drawn
-                    pid = cell_pid[c]
-                    pair_ll[pid, 0] += sc + math.log(max(wk * y0 + rem, MISS_LOG_FLOOR))
-                    pair_ll[pid, 1] += sc + math.log(max(wk * y1 + rem, MISS_LOG_FLOOR))
-                    pair_ll[pid, 2] += sc + math.log(max(wk * y2 + rem, MISS_LOG_FLOOR))
-                best_total = -np.inf
-                for attempt in range(2 if balanced[s] else 1):
-                    for r in range(n_rows):
-                        alleles[r] = start[r, s] if attempt == 0 else alternate[r, s]
-                    for _ in range(sweeps):
-                        # Score every active row against the sweep's start state, then flip a non-interacting
-                        # steepest-ascent independent set (founder-row permutation and 0/1 swap invariant).
-                        n_pos = 0
-                        for row in range(n_rows):
-                            lo = row_off[row]
-                            hi = row_off[row + 1]
-                            if lo == hi:
-                                continue
-                            ar = alleles[row]
-                            flip = 1 - 2 * ar                    # +1 REF -> ALT, -1 ALT -> REF
-                            delta = 0.0
-                            for idx in range(lo, hi):
-                                pid = adj_pid[idx]
-                                other_r = adj_other[idx]
-                                if other_r == row:
-                                    old = 2 * ar
-                                    new = 2 - old
-                                else:
-                                    old = ar + alleles[other_r]
-                                    new = old + flip
-                                delta += pair_ll[pid, new] - pair_ll[pid, old]
-                            if delta > 1e-12:                    # strictly better (above ULP drift): cannot cycle
-                                row_delta[row] = delta
-                                row_touched[row] = False
-                                pos_rows[n_pos] = row
-                                n_pos += 1
-                        if n_pos == 0:
-                            break
-                        while True:
-                            max_d = -1.0
-                            for i in range(n_pos):
-                                r = pos_rows[i]
-                                if not row_touched[r] and row_delta[r] > max_d:
-                                    max_d = row_delta[r]
-                            if max_d <= 0.0:
-                                break
-                            best_r = -1
-                            tie_cut = max_d - 1e-12
-                            for i in range(n_pos):
-                                r = pos_rows[i]
-                                if not row_touched[r] and row_delta[r] >= tie_cut:
-                                    if best_r < 0 or _row_pid_less(adj_pid, row_off, r, best_r):
-                                        best_r = r
-                            alleles[best_r] = 1 - alleles[best_r]
-                            row_touched[best_r] = True
-                            for idx in range(row_off[best_r], row_off[best_r + 1]):
-                                row_touched[adj_other[idx]] = True
-                    total = 0.0
-                    for pid in range(n_act):
-                        total += pair_ll[pid, alleles[pair_a[pid]] + alleles[pair_b[pid]]]
-                    best_total = max(best_total, total)
-                total = best_total
-                if t == 0:
-                    ordinary[s] = total
-                elif t <= g_loss:
-                    alt_loss[s, t - 1] = total
-                elif t <= 2 * g_loss:
-                    ref_loss[s, t - 1 - g_loss] = total
-                elif t <= 2 * g_loss + g_conv:
-                    ref_to_alt[s, t - 1 - 2 * g_loss] = total
-                elif t <= 2 * g_loss + 2 * g_conv:
-                    alt_to_ref[s, t - 1 - 2 * g_loss - g_conv] = total
-                elif t <= 2 * g_loss + 2 * g_conv + g_mis:
-                    misfit[s, t - 1 - 2 * g_loss - 2 * g_conv] = total
-                elif t <= 2 * g_loss + 2 * g_conv + g_mis + g_bal:
-                    alt_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis] = total
-                else:
-                    ref_deficit[s, t - 1 - 2 * g_loss - 2 * g_conv - g_mis - g_bal] = total
+    _count_profiles_kernel(
+        ro_view(counts), laws, scored, weight, first, second, start, alternate, balanced, error, het, tables,
+        inverse, epsilon, misread, homozygote_factor, loss_grid, conversion_grid, misfit_grid, balance_grid,
+        sweeps, ordinary, alt_loss, ref_loss, ref_to_alt, alt_to_ref, misfit, alt_deficit, ref_deficit,
+    )
 
 
 def _max_count_depth(counts, cap: int) -> int:
@@ -757,28 +1114,44 @@ def site_profiles(painting, carriers, evidence, error, heterozygote, inverse, *,
     widths = (1, len(loss_grid), len(loss_grid), len(conversion_grid), len(conversion_grid), len(misfit_grid),
               len(balance_grid), len(balance_grid))
     parts = []
-    for component, (columns, first, second, weight) in zip(painting.components, carriers, strict=True):
+    budget = max(1, int(_MISS_CARRIER_CHUNK_BYTES))
+    for component, entry in zip(painting.components, carriers, strict=True):
+        if isinstance(entry, _ComponentCarrierStream):
+            columns = entry.columns
+            n_samples = entry.n_samples
+        else:
+            columns, first, second, weight = entry
+            n_samples = int(first.shape[0])
         if not len(columns):
             continue
         selected = np.asarray(component.states.site_indices, dtype=np.int64)
         own = np.asarray(component.panel.site_indices(), dtype=np.int64)[selected]
-        released = np.asarray(component.panel.released)[:, selected[np.searchsorted(own, columns)]]
+        rel_cols = selected[np.searchsorted(own, columns)]
+        panel_released = np.asarray(component.panel.released)
         out = [np.empty(len(columns)) if w == 1 and i == 0 else np.empty((len(columns), w))
                for i, w in enumerate(widths)]
         cells = np.empty(len(columns), dtype=np.int64)
         # site tiles bound the gathered counts and laws (dimension-only: no value depends on the tile)
-        for left in range(0, len(columns), MISS_SITE_TILE):
-            right = min(len(columns), left + MISS_SITE_TILE)
-            readable, tile_counts, laws = law.readable(columns[left:right])
-            tile_weight = np.ascontiguousarray(weight[:, left:right], dtype=np.float64)
-            scored = np.ascontiguousarray(readable & (first[:, left:right] >= 0) & (second[:, left:right] >= 0)
-                                          & (tile_weight > 0.0))
-            start, alternate, balanced = _start_alleles(released[:, left:right], laws)
-            _count_profiles(tile_counts, laws, scored, tile_weight, np.ascontiguousarray(first[:, left:right]),
-                            np.ascontiguousarray(second[:, left:right]), start, alternate, balanced,
-                            law.error, law.heterozygote, law.tables, law.inverse, law.epsilon, law.misread,
-                            float(homozygote_factor), *law.grids, int(sweeps), *(array[left:right] for array in out))
-            cells[left:right] = scored.sum(axis=0)
+        tile_width = max(1, min(MISS_SITE_TILE, budget // max(1, n_samples * 56)))
+        chunk_iter = entry.iter_chunks() if isinstance(entry, _ComponentCarrierStream) else (
+            (0, len(columns), first, second, weight),
+        )
+        for s0, s1, ch_first, ch_second, ch_weight in chunk_iter:
+            for left in range(s0, s1, tile_width):
+                right = min(s1, left + tile_width)
+                loc_l, loc_r = left - s0, right - s0
+                readable, tile_counts, laws = law.readable(columns[left:right])
+                tile_first = np.ascontiguousarray(ch_first[:, loc_l:loc_r], dtype=np.int64)
+                tile_second = np.ascontiguousarray(ch_second[:, loc_l:loc_r], dtype=np.int64)
+                tile_weight = np.ascontiguousarray(ch_weight[:, loc_l:loc_r], dtype=np.float64)
+                scored = np.ascontiguousarray(readable & (tile_first >= 0) & (tile_second >= 0) & (tile_weight > 0.0))
+                start, alternate, balanced = _start_alleles(panel_released[:, rel_cols[left:right]], laws)
+                _count_profiles(tile_counts, laws, scored, tile_weight, tile_first, tile_second,
+                                start, alternate, balanced, law.error, law.heterozygote, law.tables, law.inverse,
+                                law.epsilon, law.misread, float(homozygote_factor), *law.grids, int(sweeps),
+                                *(array[left:right] for array in out))
+                cells[left:right] = scored.sum(axis=0)
+            del ch_first, ch_second, ch_weight
         parts.append((columns, cells, *out))
     if not parts:
         empty = [np.zeros(0) if i == 0 else np.zeros((0, w)) for i, w in enumerate(widths)]
@@ -1152,6 +1525,174 @@ def gated_site_classes(profile: SiteProfiles, fit: SiteClasses) -> tuple[np.ndar
 
 @kernel(
     overloads=(
+        "i64, i32[3]:ro, f64[3]:ro, f64[2]:ro, b[1]:ro, f64[1]:ro*2, "
+        "f64[4], f64, f64[1]:ro*2, f64[3]"
+    ),
+    cache=True, nogil=True,
+)
+def _site_class_likelihoods_site(
+    s, counts, laws, weights, excluded, error, het, tables, inverse, conv_grid, mis_grid, out,
+):
+    n_samples = counts.shape[0]
+    g_conv = len(conv_grid)
+    g_mis = len(mis_grid)
+    idx_r2a = 1
+    idx_a2r = 1 + g_conv
+    idx_mis = 1 + 2 * g_conv
+    is_binom = inverse == 0.0
+    w_self = weights[s, 0]
+    w_draw = 0.0
+    for i in range(g_mis):
+        wm = weights[s, idx_mis + i]
+        if wm > 0.0:
+            rate = mis_grid[i]
+            w_self += wm * (1.0 - rate)
+            w_draw += wm * rate
+    has_base = w_self > 0.0 or w_draw > 0.0
+    log_ws = math.log(w_self) if w_self > 0.0 else -math.inf
+    log_wd = math.log(w_draw) if w_draw > 0.0 else -math.inf
+
+    has_conv = False
+    log_wc = np.empty(2 * g_conv, dtype=np.float64)
+    for i in range(2 * g_conv):
+        wc = weights[s, idx_r2a + i]
+        if wc > 0.0:
+            has_conv = True
+            log_wc[i] = math.log(wc)
+        else:
+            log_wc[i] = -math.inf
+
+    lc = np.empty((2 * g_conv, 3), dtype=np.float64)
+    for n in range(n_samples):
+        if excluded[n]:
+            out[n, s, 0] = math.nan
+            out[n, s, 1] = math.nan
+            out[n, s, 2] = math.nan
+            continue
+        ref = np.int64(counts[n, s, 0])
+        alt = np.int64(counts[n, s, 1])
+        if ref + alt == 0:
+            out[n, s, 0] = 1.0 / 3.0
+            out[n, s, 1] = 1.0 / 3.0
+            out[n, s, 2] = 1.0 / 3.0
+            continue
+        e = error[n]
+        h = het[n]
+        top = -math.inf
+
+        l0 = 0.0
+        l1 = 0.0
+        l2 = 0.0
+        q0 = 0.0
+        q1 = 0.0
+        q2 = 0.0
+        if has_base:
+            l0 = _hom_log(alt, ref, e)
+            l1 = _hom_log(alt, ref, h) if is_binom else _het_log(tables, 0, n, h, inverse, alt, ref)
+            l2 = _hom_log(ref, alt, e)
+            if w_draw > 0.0:
+                q0 = laws[n, s, 0]
+                q2 = laws[n, s, 1]
+                q1 = max(0.0, 1.0 - (q0 + q2))
+                wb0 = w_self + w_draw * q0
+                wb1 = w_self + w_draw * q1
+                wb2 = w_self + w_draw * q2
+            else:
+                wb0 = w_self
+                wb1 = w_self
+                wb2 = w_self
+            tb0 = math.log(wb0) + l0 if wb0 > 0.0 else -math.inf
+            tb1 = math.log(wb1) + l1 if wb1 > 0.0 else -math.inf
+            tb2 = math.log(wb2) + l2 if wb2 > 0.0 else -math.inf
+            top = max(top, max(max(tb0, tb2), tb1))
+
+        if has_conv:
+            for i in range(g_conv):
+                w1 = weights[s, idx_r2a + i]
+                w2 = weights[s, idx_a2r + i]
+                if w1 > 0.0 or w2 > 0.0:
+                    rate = conv_grid[i]
+                    up = e + (1.0 - e) * rate
+                    down = e * (1.0 - rate)
+                    h_up = h + (1.0 - h) * rate
+                    h_dn = h * (1.0 - rate)
+                    t1 = -math.inf
+                    t2 = -math.inf
+                    if w1 > 0.0:
+                        lc[i, 0] = _hom_log(alt, ref, up)
+                        lc[i, 1] = (
+                            _hom_log(alt, ref, h_up)
+                            if is_binom
+                            else _het_log(tables, 1 + i, n, h_up, inverse, alt, ref)
+                        )
+                        lc[i, 2] = _hom_log(ref, alt, down)
+                        t1 = log_wc[i] + max(max(lc[i, 0], lc[i, 2]), lc[i, 1])
+                    if w2 > 0.0:
+                        lc[g_conv + i, 0] = _hom_log(alt, ref, down)
+                        lc[g_conv + i, 1] = (
+                            _hom_log(alt, ref, h_dn)
+                            if is_binom
+                            else _het_log(tables, 1 + g_conv + i, n, h_dn, inverse, alt, ref)
+                        )
+                        lc[g_conv + i, 2] = _hom_log(ref, alt, up)
+                        t2 = log_wc[g_conv + i] + max(max(lc[g_conv + i, 0], lc[g_conv + i, 2]), lc[g_conv + i, 1])
+                    top = max(top, max(t1, t2))
+
+        if math.isinf(top):
+            out[n, s, 0] = 1.0 / 3.0
+            out[n, s, 1] = 1.0 / 3.0
+            out[n, s, 2] = 1.0 / 3.0
+            continue
+
+        f0 = 0.0
+        f1 = 0.0
+        f2 = 0.0
+        if w_self > 0.0:
+            f0 = math.exp(log_ws + l0 - top)
+            f1 = math.exp(log_ws + l1 - top)
+            f2 = math.exp(log_ws + l2 - top)
+
+        if w_draw > 0.0:
+            d0 = math.exp(log_wd + math.log(q0) + l0 - top) if q0 > 0.0 else 0.0
+            d1 = math.exp(log_wd + math.log(q1) + l1 - top) if q1 > 0.0 else 0.0
+            d2 = math.exp(log_wd + math.log(q2) + l2 - top) if q2 > 0.0 else 0.0
+            mix_d = (d0 + d2) + d1
+            f0 += mix_d
+            f1 += mix_d
+            f2 += mix_d
+
+        if has_conv:
+            for i in range(g_conv):
+                w1 = weights[s, idx_r2a + i]
+                w2 = weights[s, idx_a2r + i]
+                if w1 > 0.0 or w2 > 0.0:
+                    lw1 = log_wc[i]
+                    lw2 = log_wc[g_conv + i]
+                    c0 = (math.exp(lw1 + lc[i, 0] - top) if w1 > 0.0 else 0.0) + (
+                        math.exp(lw2 + lc[g_conv + i, 0] - top) if w2 > 0.0 else 0.0
+                    )
+                    c1 = (math.exp(lw1 + lc[i, 1] - top) if w1 > 0.0 else 0.0) + (
+                        math.exp(lw2 + lc[g_conv + i, 1] - top) if w2 > 0.0 else 0.0
+                    )
+                    c2 = (math.exp(lw1 + lc[i, 2] - top) if w1 > 0.0 else 0.0) + (
+                        math.exp(lw2 + lc[g_conv + i, 2] - top) if w2 > 0.0 else 0.0
+                    )
+                    f0 += c0
+                    f1 += c1
+                    f2 += c2
+
+        sf = (f0 + f2) + f1
+        if sf > 0.0:
+            out[n, s, 0] = f0 / sf
+            out[n, s, 1] = f1 / sf
+            out[n, s, 2] = f2 / sf
+        else:
+            out[n, s, 0] = 1.0 / 3.0
+            out[n, s, 1] = 1.0 / 3.0
+            out[n, s, 2] = 1.0 / 3.0
+
+@kernel(
+    overloads=(
         "i32[3]:ro, f64[3]:ro, f64[2]:ro, b[1]:ro, f64[1]:ro*2, "
         "f64[4], f64, f64[1]:ro*2, f64[3]"
     ),
@@ -1164,165 +1705,37 @@ def _site_class_likelihoods(counts, laws, weights, excluded, error, het, tables,
     weights columns: [ordinary, ref_to_alt[0..Gc-1], alt_to_ref[0..Gc-1], misfit[0..Gm-1]].
     Excluded rows (e.g. QC-A corrected libraries) receive NaN so consumers keep their source likelihoods;
     zero-depth cells receive flat (1/3, 1/3, 1/3)."""
-    n_samples, n_sites, _ = counts.shape
-    g_conv = len(conv_grid)
-    g_mis = len(mis_grid)
-    idx_r2a = 1
-    idx_a2r = 1 + g_conv
-    idx_mis = 1 + 2 * g_conv
-    is_binom = inverse == 0.0
-
+    n_sites = counts.shape[1]
     for s in prange(n_sites):
-        w_self = weights[s, 0]
-        w_draw = 0.0
-        for i in range(g_mis):
-            wm = weights[s, idx_mis + i]
-            if wm > 0.0:
-                rate = mis_grid[i]
-                w_self += wm * (1.0 - rate)
-                w_draw += wm * rate
-        has_base = w_self > 0.0 or w_draw > 0.0
-        log_ws = math.log(w_self) if w_self > 0.0 else -math.inf
-        log_wd = math.log(w_draw) if w_draw > 0.0 else -math.inf
+        _site_class_likelihoods_site(
+            np.int64(s), counts, laws, weights, excluded, error, het, tables, inverse, conv_grid, mis_grid, out,
+        )
 
-        has_conv = False
-        log_wc = np.empty(2 * g_conv, dtype=np.float64)
-        for i in range(2 * g_conv):
-            wc = weights[s, idx_r2a + i]
-            if wc > 0.0:
-                has_conv = True
-                log_wc[i] = math.log(wc)
-            else:
-                log_wc[i] = -math.inf
 
-        lc = np.empty((2 * g_conv, 3), dtype=np.float64)
-        for n in range(n_samples):
-            if excluded[n]:
-                out[n, s, 0] = math.nan
-                out[n, s, 1] = math.nan
-                out[n, s, 2] = math.nan
-                continue
-            ref = np.int64(counts[n, s, 0])
-            alt = np.int64(counts[n, s, 1])
-            if ref + alt == 0:
-                out[n, s, 0] = 1.0 / 3.0
-                out[n, s, 1] = 1.0 / 3.0
-                out[n, s, 2] = 1.0 / 3.0
-                continue
-            e = error[n]
-            h = het[n]
-            top = -math.inf
-
-            l0 = 0.0
-            l1 = 0.0
-            l2 = 0.0
-            q0 = 0.0
-            q1 = 0.0
-            q2 = 0.0
-            if has_base:
-                l0 = _hom_log(alt, ref, e)
-                l1 = _hom_log(alt, ref, h) if is_binom else _het_log(tables, 0, n, h, inverse, alt, ref)
-                l2 = _hom_log(ref, alt, e)
-                if w_draw > 0.0:
-                    q0 = laws[n, s, 0]
-                    q2 = laws[n, s, 1]
-                    q1 = max(0.0, 1.0 - (q0 + q2))
-                    wb0 = w_self + w_draw * q0
-                    wb1 = w_self + w_draw * q1
-                    wb2 = w_self + w_draw * q2
-                else:
-                    wb0 = w_self
-                    wb1 = w_self
-                    wb2 = w_self
-                tb0 = math.log(wb0) + l0 if wb0 > 0.0 else -math.inf
-                tb1 = math.log(wb1) + l1 if wb1 > 0.0 else -math.inf
-                tb2 = math.log(wb2) + l2 if wb2 > 0.0 else -math.inf
-                top = max(top, max(max(tb0, tb2), tb1))
-
-            if has_conv:
-                for i in range(g_conv):
-                    w1 = weights[s, idx_r2a + i]
-                    w2 = weights[s, idx_a2r + i]
-                    if w1 > 0.0 or w2 > 0.0:
-                        rate = conv_grid[i]
-                        up = e + (1.0 - e) * rate
-                        down = e * (1.0 - rate)
-                        h_up = h + (1.0 - h) * rate
-                        h_dn = h * (1.0 - rate)
-                        t1 = -math.inf
-                        t2 = -math.inf
-                        if w1 > 0.0:
-                            lc[i, 0] = _hom_log(alt, ref, up)
-                            lc[i, 1] = (
-                                _hom_log(alt, ref, h_up)
-                                if is_binom
-                                else _het_log(tables, 1 + i, n, h_up, inverse, alt, ref)
-                            )
-                            lc[i, 2] = _hom_log(ref, alt, down)
-                            t1 = log_wc[i] + max(max(lc[i, 0], lc[i, 2]), lc[i, 1])
-                        if w2 > 0.0:
-                            lc[g_conv + i, 0] = _hom_log(alt, ref, down)
-                            lc[g_conv + i, 1] = (
-                                _hom_log(alt, ref, h_dn)
-                                if is_binom
-                                else _het_log(tables, 1 + g_conv + i, n, h_dn, inverse, alt, ref)
-                            )
-                            lc[g_conv + i, 2] = _hom_log(ref, alt, up)
-                            t2 = log_wc[g_conv + i] + max(max(lc[g_conv + i, 0], lc[g_conv + i, 2]), lc[g_conv + i, 1])
-                        top = max(top, max(t1, t2))
-
-            if math.isinf(top):
-                out[n, s, 0] = 1.0 / 3.0
-                out[n, s, 1] = 1.0 / 3.0
-                out[n, s, 2] = 1.0 / 3.0
-                continue
-
-            f0 = 0.0
-            f1 = 0.0
-            f2 = 0.0
-            if w_self > 0.0:
-                f0 = math.exp(log_ws + l0 - top)
-                f1 = math.exp(log_ws + l1 - top)
-                f2 = math.exp(log_ws + l2 - top)
-
-            if w_draw > 0.0:
-                d0 = math.exp(log_wd + math.log(q0) + l0 - top) if q0 > 0.0 else 0.0
-                d1 = math.exp(log_wd + math.log(q1) + l1 - top) if q1 > 0.0 else 0.0
-                d2 = math.exp(log_wd + math.log(q2) + l2 - top) if q2 > 0.0 else 0.0
-                mix_d = (d0 + d2) + d1
-                f0 += mix_d
-                f1 += mix_d
-                f2 += mix_d
-
-            if has_conv:
-                for i in range(g_conv):
-                    w1 = weights[s, idx_r2a + i]
-                    w2 = weights[s, idx_a2r + i]
-                    if w1 > 0.0 or w2 > 0.0:
-                        lw1 = log_wc[i]
-                        lw2 = log_wc[g_conv + i]
-                        c0 = (math.exp(lw1 + lc[i, 0] - top) if w1 > 0.0 else 0.0) + (
-                            math.exp(lw2 + lc[g_conv + i, 0] - top) if w2 > 0.0 else 0.0
-                        )
-                        c1 = (math.exp(lw1 + lc[i, 1] - top) if w1 > 0.0 else 0.0) + (
-                            math.exp(lw2 + lc[g_conv + i, 1] - top) if w2 > 0.0 else 0.0
-                        )
-                        c2 = (math.exp(lw1 + lc[i, 2] - top) if w1 > 0.0 else 0.0) + (
-                            math.exp(lw2 + lc[g_conv + i, 2] - top) if w2 > 0.0 else 0.0
-                        )
-                        f0 += c0
-                        f1 += c1
-                        f2 += c2
-
-            sf = (f0 + f2) + f1
-            if sf > 0.0:
-                out[n, s, 0] = f0 / sf
-                out[n, s, 1] = f1 / sf
-                out[n, s, 2] = f2 / sf
-            else:
-                out[n, s, 0] = 1.0 / 3.0
-                out[n, s, 1] = 1.0 / 3.0
-                out[n, s, 2] = 1.0 / 3.0
+def site_class_het_tables(
+    heterozygote: np.ndarray,
+    conversion_grid: np.ndarray,
+    inverse: float,
+    depth: int,
+) -> np.ndarray:
+    """Build C-contiguous float64[1 + 2*Gc, N, 3, cap + 1] heterozygote prefix tables for ``site_class_likelihoods``."""
+    het = np.ascontiguousarray(heterozygote, dtype=np.float64)
+    conv = np.ascontiguousarray(conversion_grid, dtype=np.float64)
+    if het.ndim != 1:
+        raise ValueError(f"heterozygote must be 1D, got {het.shape}")
+    cap = int(min(MISS_COUNT_TABLE_DEPTH, max(0, int(depth))))
+    means = np.ascontiguousarray(
+        np.vstack(
+            [het[None, :]]
+            + [(het + (1.0 - het) * c)[None, :] for c in conv]
+            + [(het * (1.0 - c))[None, :] for c in conv]
+        ),
+        dtype=np.float64,
+    )
+    out = np.empty((means.shape[0], means.shape[1], 3, cap + 1), dtype=np.float64)
+    if means.shape[1] > 0:
+        _het_tables(means, float(inverse), out)
+    return out
 
 
 def site_class_likelihoods(
@@ -1335,6 +1748,7 @@ def site_class_likelihoods(
     conversion_grid: np.ndarray,
     misfit_grid: np.ndarray,
     excluded_rows=(),
+    tables: np.ndarray | None = None,
 ) -> np.ndarray:
     """Exact posterior-marginalized likelihoods float64[N, M, 3] for the ``M`` sparse gated conversion/misfit sites.
 
@@ -1342,7 +1756,9 @@ def site_class_likelihoods(
     ``weights`` float64[M, 1 + 2*Gc + Gm] normalized component weights from ``gated_site_classes``
     ([ordinary, ref_to_alt..., alt_to_ref..., misfit...]); ``error`` and ``heterozygote`` float64[N] and ``inverse``
     from the deployed library read model; ``excluded_rows`` sample indices (or bool[N] mask) whose cells are skipped
-    and filled with NaN (e.g. QC-A contamination-corrected rows). Zero-depth cells receive flat (1/3, 1/3, 1/3)."""
+    and filled with NaN (e.g. QC-A contamination-corrected rows); optional ``tables`` precomputed by
+    ``site_class_het_tables`` reused when ``inverse != 0`` and ``tables.shape[3] > depth``. Zero-depth cells receive
+    flat (1/3, 1/3, 1/3)."""
     counts = np.ascontiguousarray(counts, dtype=np.int32)
     if counts.ndim != 3 or counts.shape[2] != 2:
         raise ValueError(f"counts must have shape (N, M, 2), got {counts.shape}")
@@ -1371,16 +1787,28 @@ def site_class_likelihoods(
     if n_samples == 0 or n_sites == 0:
         return np.empty((n_samples, n_sites, 3), dtype=np.float64)
     if float(inverse) == 0.0:
-        tables = np.zeros((1, 1, 3, 1), dtype=np.float64)
+        het_tables = np.zeros((1, 1, 3, 1), dtype=np.float64)
     else:
-        means = np.vstack(
-            [het[None, :]]
-            + [(het + (1.0 - het) * c)[None, :] for c in conv]
-            + [(het * (1.0 - c))[None, :] for c in conv]
-        )
-        depth = int(min(MISS_COUNT_TABLE_DEPTH, int(counts.sum(axis=2).max(initial=0))))
-        tables = np.empty((means.shape[0], means.shape[1], 3, depth + 1), dtype=np.float64)
-        _het_tables(np.ascontiguousarray(means), float(inverse), tables)
+        n_tables = 1 + 2 * len(conv)
+        if tables is not None and (
+            tables.ndim != 4
+            or tables.shape[:3] != (n_tables, n_samples, 3)
+            or tables.dtype != np.float64
+            or not tables.flags.c_contiguous
+            or not tables.flags.writeable
+        ):
+            raise ValueError(
+                f"tables must be C-contiguous writable float64 with shape ({n_tables}, {n_samples}, 3, D), "
+                f"got shape={tables.shape} dtype={tables.dtype}"
+            )
+        if tables is not None and tables.shape[3] > MISS_COUNT_TABLE_DEPTH:
+            het_tables = tables
+        else:
+            depth = _max_count_depth(counts, MISS_COUNT_TABLE_DEPTH)
+            if tables is not None and tables.shape[3] > depth:
+                het_tables = tables
+            else:
+                het_tables = site_class_het_tables(het, conv, float(inverse), depth)
     out = np.empty((n_samples, n_sites, 3), dtype=np.float64)
     with bounded_team(n_sites):
         _site_class_likelihoods(
@@ -1390,7 +1818,7 @@ def site_class_likelihoods(
             readonly(excluded, np.bool_),
             readonly(err, np.float64),
             readonly(het, np.float64),
-            tables,
+            het_tables,
             float(inverse),
             readonly(conv, np.float64),
             readonly(mis, np.float64),

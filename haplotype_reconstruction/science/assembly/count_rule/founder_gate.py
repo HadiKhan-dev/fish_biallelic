@@ -69,12 +69,21 @@ from __future__ import annotations
 import math
 import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import numba
 import numpy as np
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
+
+
+def _bind_wrapper(wrapper: Any, dispatcher: Any) -> None:
+    """Expose live dispatcher inspection attributes on a read-only-view Python wrapper."""
+    wrapper.kernel_declaration = dispatcher.kernel_declaration
+    wrapper.overloads = dispatcher.overloads
+    wrapper.signatures = dispatcher.overloads.keys()
+    wrapper.py_func = dispatcher.py_func
 
 from ...shared.emissions import centred_likelihoods as _centred_likelihoods
 from ..parameters import SEQUENCE_MISMATCH_RATE
@@ -109,6 +118,14 @@ _ACCUM_BUDGET_BYTES = 256 << 20
 # Byte and entry caps for cached run-length-encoded pi+_s paths reused across strips and gate queries (R-NEW-2).
 _PI_RLE_BUDGET_BYTES = 128 << 20
 _PI_CACHE_MAX_ENTRIES = 16
+# Entry and byte caps for hoisted seq_step_c and raw-int64-key result LRU caches (AUDIT-02 B8).
+_STEP_C_CACHE_MAX_ENTRIES = 8
+_STEP_C_CACHE_MAX_BYTES = 64 << 20
+_PANEL_CACHE_MAX_ENTRIES = 1024
+_PANEL_CACHE_MAX_BYTES = 32 << 20
+_ROW_CACHE_MAX_ENTRIES = 4096
+_ROW_EVIDENCE_MAX_BYTES = 64 << 20
+_ROW_UPPER_MAX_BYTES = 32 << 20
 _NO_SITE = np.uint16(65535)
 
 # Single-copy haplotype-sequence copying mosaic penalties (nats; calibrated via SEQUENCE_MISMATCH_RATE = 0.12
@@ -465,10 +482,91 @@ def _precompute_step_c_kernel(kept_idx, hazards, floor, k_eff):
 
 
 @kernel(
-    overloads="f32[3]:?, i64[1], b[1], b[1], f64[1], i16[2], i64[1]*3, f64, i64, i64, b, b, u16[2], b[1]",
+    overloads="i64, f32[3]:ro, i64[1], b[1]*2, f64[1], i16[2]:ro, i64[1], f64[1], f64*3, i64*3, b*2, u16[2], b[1]",
+    cache=True,
+    nogil=True,
+)
+def _pi_plus_viterbi_sample(
+    bi,
+    evidence,
+    columns,
+    kept,
+    partial,
+    hazards,
+    coded,
+    sample_indices,
+    adj_step_cost,
+    floor,
+    one_minus_inv_k,
+    log_k,
+    chk_step,
+    length,
+    states,
+    reverse,
+    check_ties,
+    out_path,
+    out_had_tie,
+):
+    """Run one sample's checkpointed diploid ``pi+_s`` Viterbi (outlined from _pi_plus_viterbi_impl)."""
+    s = np.int64(sample_indices[bi])
+    for f in range(length):
+        out_path[bi, f] = _NO_SITE
+    if check_ties:
+        out_had_tie[bi] = False
+    active = np.empty(length, np.int32)
+    step_cost = np.empty(length, np.float64)
+    count = collect_active_sites(
+        evidence,
+        s,
+        columns,
+        True,
+        kept,
+        hazards,
+        adj_step_cost,
+        floor,
+        one_minus_inv_k,
+        log_k,
+        active,
+        step_cost,
+    )
+    if count == 0:
+        return
+    direct = count <= chk_step
+    ckpt_rows = 1 if direct else (count - 1) // chk_step + 1
+    seg_len = count if direct else chk_step + 1
+    ckpt = np.empty((ckpt_rows, states), np.float64)
+    seg_back = np.empty((seg_len, states), np.int16)
+    path = np.empty(count, np.int16)
+    _, had_tie = decode_sample_active(
+        coded,
+        evidence,
+        s,
+        columns,
+        np.bool_(True),
+        partial,
+        np.bool_(True),
+        active,
+        step_cost,
+        np.int64(count),
+        np.int64(chk_step),
+        np.bool_(reverse),
+        np.bool_(check_ties),
+        np.bool_(False),
+        ckpt,
+        seg_back,
+        path,
+    )
+    for idx in range(count):
+        out_path[bi, active[idx]] = np.uint16(path[idx])
+    if check_ties and count >= 2:
+        out_had_tie[bi] = had_tie
+
+
+@kernel(
+    overloads="f32[3]:ro, i64[1], b[1], b[1], f64[1], i16[2]:ro, i64[1]*3, f64, i64, i64, b, b, u16[2], b[1]",
     cache=True, parallel=True, nogil=True,
 )
-def _pi_plus_viterbi_kernel(
+def _pi_plus_viterbi_impl(
     evidence,
     columns,
     kept,
@@ -505,58 +603,69 @@ def _pi_plus_viterbi_kernel(
     adj_step_cost = precompute_adj_step_cost(length, hazards, floor, one_minus_inv_k, log_k)
 
     for bi in numba.prange(bs):
-        s = sample_indices[bi]
-        for f in range(length):
-            out_path[bi, f] = _NO_SITE
-        if check_ties:
-            out_had_tie[bi] = False
-        active = np.empty(length, np.int32)
-        step_cost = np.empty(length, np.float64)
-        count = collect_active_sites(
+        _pi_plus_viterbi_sample(
+            np.int64(bi),
             evidence,
-            s,
             columns,
-            True,
             kept,
+            partial,
             hazards,
+            coded,
+            sample_indices,
             adj_step_cost,
             floor,
             one_minus_inv_k,
             log_k,
-            active,
-            step_cost,
-        )
-        if count == 0:
-            continue
-        direct = count <= chk_step
-        ckpt_rows = 1 if direct else (count - 1) // chk_step + 1
-        seg_len = count if direct else chk_step + 1
-        ckpt = np.empty((ckpt_rows, states), np.float64)
-        seg_back = np.empty((seg_len, states), np.int16)
-        path = np.empty(count, np.int16)
-        _, had_tie = decode_sample_active(
-            coded,
-            evidence,
-            s,
-            columns,
-            True,
-            partial,
-            True,
-            active,
-            step_cost,
-            count,
             chk_step,
+            length,
+            states,
             reverse,
             check_ties,
-            False,
-            ckpt,
-            seg_back,
-            path,
+            out_path,
+            out_had_tie,
         )
-        for idx in range(count):
-            out_path[bi, active[idx]] = np.uint16(path[idx])
-        if check_ties and count >= 2:
-            out_had_tie[bi] = had_tie
+
+
+def _pi_plus_viterbi_kernel(
+    evidence,
+    columns,
+    kept,
+    partial,
+    hazards,
+    coded,
+    first,
+    second,
+    sample_indices,
+    floor,
+    chk_step,
+    n_chk,
+    reverse,
+    check_ties,
+    out_path,
+    out_had_tie,
+):
+    """Run ``_pi_plus_viterbi_impl`` with zero-copy read-only views on ``evidence`` and ``coded``."""
+    return _pi_plus_viterbi_impl(
+        ro_view(evidence),
+        columns,
+        kept,
+        partial,
+        hazards,
+        ro_view(coded),
+        first,
+        second,
+        sample_indices,
+        floor,
+        chk_step,
+        n_chk,
+        reverse,
+        check_ties,
+        out_path,
+        out_had_tie,
+    )
+
+
+_bind_wrapper(_pi_plus_viterbi_kernel, _pi_plus_viterbi_impl)
 
 
 # Legacy name alias for tests inspecting the module's diploid Viterbi kernel declaration.
@@ -565,12 +674,181 @@ _mosaic_evidence_components_kernel = _pi_plus_viterbi_kernel
 
 @kernel(
     overloads=(
-        "f32[3]:?, i64[1], b[1], i16[2], i64[1]*4, i64[1], i32[1], b, u16[2], u16[2], i64[1], i64*3, i32[2], "
+        "i64, f32[3]:ro, i64[1], b[1], i16[2], i64[1]*5, i32[1], b, u16[2]*2, i64[1],"
+        " i64*4, i32[2], f64[2], f64[3], f64[2]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _accum_strip_chunk(
+    chunk,
+    evidence,
+    columns,
+    partial,
+    coded,
+    first,
+    second,
+    head,
+    nxt,
+    site_lat_start,
+    site_lat_count,
+    has_alt_unk,
+    batch_path,
+    batch_path_rev,
+    tie_slot,
+    s0,
+    bs,
+    n_chunks,
+    length,
+    N_f,
+    E_r,
+    E_slot,
+    E_lat,
+):
+    """Accumulate one disjoint site chunk in ascending sample order (outlined from _accum_strip_impl)."""
+    c_lo = (length * chunk) // n_chunks
+    c_hi = (length * (chunk + 1)) // n_chunks
+    em = np.empty(7, np.float64)
+    for bi in range(bs):
+        s = s0 + bi
+        slot = tie_slot[bi]
+        for f in range(c_lo, c_hi):
+            q_fwd = batch_path[bi, f]
+            if q_fwd == _NO_SITE:
+                continue
+            if slot >= 0:
+                q_rev = batch_path_rev[slot, f]
+                if q_rev == q_fwd:
+                    a = first[q_fwd]
+                    b = second[q_fwd]
+                    if head[a] < 0 and (b == a or head[b] < 0):
+                        continue
+                    column = columns[f]
+                    _site_emissions(
+                        np.float64(evidence[s, column, 0]),
+                        np.float64(evidence[s, column, 1]),
+                        np.float64(evidence[s, column, 2]),
+                        partial[f],
+                        em,
+                    )
+                    _accum_carrier_site_max(
+                        q_fwd,
+                        np.int64(2),
+                        2.0,
+                        first,
+                        second,
+                        head,
+                        nxt,
+                        coded,
+                        site_lat_start,
+                        site_lat_count,
+                        has_alt_unk,
+                        em,
+                        f,
+                        N_f,
+                        E_r,
+                        E_slot,
+                        E_lat,
+                    )
+                else:
+                    a1 = first[q_fwd]
+                    b1 = second[q_fwd]
+                    a2 = first[q_rev]
+                    b2 = second[q_rev]
+                    need1 = head[a1] >= 0 or (b1 != a1 and head[b1] >= 0)
+                    need2 = head[a2] >= 0 or (b2 != a2 and head[b2] >= 0)
+                    if not (need1 or need2):
+                        continue
+                    column = columns[f]
+                    _site_emissions(
+                        np.float64(evidence[s, column, 0]),
+                        np.float64(evidence[s, column, 1]),
+                        np.float64(evidence[s, column, 2]),
+                        partial[f],
+                        em,
+                    )
+                    if need1:
+                        _accum_carrier_site_max(
+                            q_fwd,
+                            np.int64(1),
+                            1.0,
+                            first,
+                            second,
+                            head,
+                            nxt,
+                            coded,
+                            site_lat_start,
+                            site_lat_count,
+                            has_alt_unk,
+                            em,
+                            f,
+                            N_f,
+                            E_r,
+                            E_slot,
+                            E_lat,
+                        )
+                    if need2:
+                        _accum_carrier_site_max(
+                            q_rev,
+                            np.int64(1),
+                            1.0,
+                            first,
+                            second,
+                            head,
+                            nxt,
+                            coded,
+                            site_lat_start,
+                            site_lat_count,
+                            has_alt_unk,
+                            em,
+                            f,
+                            N_f,
+                            E_r,
+                            E_slot,
+                            E_lat,
+                        )
+            else:
+                a = first[q_fwd]
+                b = second[q_fwd]
+                if head[a] < 0 and (b == a or head[b] < 0):
+                    continue
+                column = columns[f]
+                _site_emissions(
+                    np.float64(evidence[s, column, 0]),
+                    np.float64(evidence[s, column, 1]),
+                    np.float64(evidence[s, column, 2]),
+                    partial[f],
+                    em,
+                )
+                _accum_carrier_site_max(
+                    q_fwd,
+                    np.int64(2),
+                    2.0,
+                    first,
+                    second,
+                    head,
+                    nxt,
+                    coded,
+                    site_lat_start,
+                    site_lat_count,
+                    has_alt_unk,
+                    em,
+                    f,
+                    N_f,
+                    E_r,
+                    E_slot,
+                    E_lat,
+                )
+
+
+@kernel(
+    overloads=(
+        "f32[3]:ro, i64[1], b[1], i16[2], i64[1]*4, i64[1], i32[1], b, u16[2], u16[2], i64[1], i64*3, i32[2], "
         "f64[2], f64[3], f64[2]"
     ),
     cache=True, parallel=True, nogil=True,
 )
-def _accum_strip_kernel(
+def _accum_strip_impl(
     evidence,
     columns,
     partial,
@@ -596,139 +874,83 @@ def _accum_strip_kernel(
     """Accumulate E_r, E_slot, sparse E_lat, and N_f in strict ascending sample order across disjoint site chunks."""
     length = coded.shape[1]
     for chunk in numba.prange(n_chunks):
-        c_lo = (length * chunk) // n_chunks
-        c_hi = (length * (chunk + 1)) // n_chunks
-        em = np.empty(7, np.float64)
-        for bi in range(bs):
-            s = s0 + bi
-            slot = tie_slot[bi]
-            for f in range(c_lo, c_hi):
-                q_fwd = batch_path[bi, f]
-                if q_fwd == _NO_SITE:
-                    continue
-                if slot >= 0:
-                    q_rev = batch_path_rev[slot, f]
-                    if q_rev == q_fwd:
-                        a = first[q_fwd]
-                        b = second[q_fwd]
-                        if head[a] < 0 and (b == a or head[b] < 0):
-                            continue
-                        column = columns[f]
-                        _site_emissions(
-                            np.float64(evidence[s, column, 0]),
-                            np.float64(evidence[s, column, 1]),
-                            np.float64(evidence[s, column, 2]),
-                            partial[f],
-                            em,
-                        )
-                        _accum_carrier_site_max(
-                            q_fwd,
-                            2,
-                            2.0,
-                            first,
-                            second,
-                            head,
-                            nxt,
-                            coded,
-                            site_lat_start,
-                            site_lat_count,
-                            has_alt_unk,
-                            em,
-                            f,
-                            N_f,
-                            E_r,
-                            E_slot,
-                            E_lat,
-                        )
-                    else:
-                        a1 = first[q_fwd]
-                        b1 = second[q_fwd]
-                        a2 = first[q_rev]
-                        b2 = second[q_rev]
-                        need1 = head[a1] >= 0 or (b1 != a1 and head[b1] >= 0)
-                        need2 = head[a2] >= 0 or (b2 != a2 and head[b2] >= 0)
-                        if not (need1 or need2):
-                            continue
-                        column = columns[f]
-                        _site_emissions(
-                            np.float64(evidence[s, column, 0]),
-                            np.float64(evidence[s, column, 1]),
-                            np.float64(evidence[s, column, 2]),
-                            partial[f],
-                            em,
-                        )
-                        if need1:
-                            _accum_carrier_site_max(
-                                q_fwd,
-                                1,
-                                1.0,
-                                first,
-                                second,
-                                head,
-                                nxt,
-                                coded,
-                                site_lat_start,
-                                site_lat_count,
-                                has_alt_unk,
-                                em,
-                                f,
-                                N_f,
-                                E_r,
-                                E_slot,
-                                E_lat,
-                            )
-                        if need2:
-                            _accum_carrier_site_max(
-                                q_rev,
-                                1,
-                                1.0,
-                                first,
-                                second,
-                                head,
-                                nxt,
-                                coded,
-                                site_lat_start,
-                                site_lat_count,
-                                has_alt_unk,
-                                em,
-                                f,
-                                N_f,
-                                E_r,
-                                E_slot,
-                                E_lat,
-                            )
-                else:
-                    a = first[q_fwd]
-                    b = second[q_fwd]
-                    if head[a] < 0 and (b == a or head[b] < 0):
-                        continue
-                    column = columns[f]
-                    _site_emissions(
-                        np.float64(evidence[s, column, 0]),
-                        np.float64(evidence[s, column, 1]),
-                        np.float64(evidence[s, column, 2]),
-                        partial[f],
-                        em,
-                    )
-                    _accum_carrier_site_max(
-                        q_fwd,
-                        2,
-                        2.0,
-                        first,
-                        second,
-                        head,
-                        nxt,
-                        coded,
-                        site_lat_start,
-                        site_lat_count,
-                        has_alt_unk,
-                        em,
-                        f,
-                        N_f,
-                        E_r,
-                        E_slot,
-                        E_lat,
-                    )
+        _accum_strip_chunk(
+            np.int64(chunk),
+            evidence,
+            columns,
+            partial,
+            coded,
+            first,
+            second,
+            head,
+            nxt,
+            site_lat_start,
+            site_lat_count,
+            has_alt_unk,
+            batch_path,
+            batch_path_rev,
+            tie_slot,
+            s0,
+            bs,
+            n_chunks,
+            length,
+            N_f,
+            E_r,
+            E_slot,
+            E_lat,
+        )
+
+
+def _accum_strip_kernel(
+    evidence,
+    columns,
+    partial,
+    coded,
+    first,
+    second,
+    head,
+    nxt,
+    site_lat_start,
+    site_lat_count,
+    has_alt_unk,
+    batch_path,
+    batch_path_rev,
+    tie_slot,
+    s0,
+    bs,
+    n_chunks,
+    N_f,
+    E_r,
+    E_slot,
+    E_lat,
+):
+    """Run ``_accum_strip_impl`` with a zero-copy read-only view on ``evidence``."""
+    return _accum_strip_impl(
+        ro_view(evidence),
+        columns,
+        partial,
+        coded,
+        first,
+        second,
+        head,
+        nxt,
+        site_lat_start,
+        site_lat_count,
+        has_alt_unk,
+        batch_path,
+        batch_path_rev,
+        tie_slot,
+        s0,
+        bs,
+        n_chunks,
+        N_f,
+        E_r,
+        E_slot,
+        E_lat,
+    )
+
+
+_bind_wrapper(_accum_strip_kernel, _accum_strip_impl)
 
 
 @kernel(overloads="u16[2], i64, i64[1]", cache=True, parallel=True, nogil=True)
@@ -778,14 +1000,179 @@ def _rle_find_run(starts, lo, hi, target):
 
 @kernel(
     overloads=(
-        "f32[3]:?, i64[1], b[1], b[1], i16[2], i64[1]*4, i64[1], i32[1], b,"
+        "i64, f32[3]:ro, i64[1], b[1]*2, i16[2], i64[1]*5, i32[1], b, i64[1], i32[1], u16[1],"
+        " i64[1]*2, i32[1], u16[1], i64*4, i32[2], f64[2], f64[3], f64[2]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _accum_strip_rle_chunk(
+    chunk,
+    evidence,
+    columns,
+    kept,
+    partial,
+    coded,
+    first,
+    second,
+    head,
+    nxt,
+    site_lat_start,
+    site_lat_count,
+    has_alt_unk,
+    fwd_off,
+    fwd_starts,
+    fwd_states,
+    rev_slot,
+    rev_off,
+    rev_starts,
+    rev_states,
+    s0,
+    bs,
+    n_chunks,
+    length,
+    N_f,
+    E_r,
+    E_slot,
+    E_lat,
+):
+    """Accumulate one disjoint RLE site chunk in ascending sample order (outlined from _accum_strip_rle_impl)."""
+    c_lo = (length * chunk) // n_chunks
+    c_hi = (length * (chunk + 1)) // n_chunks
+    if c_lo >= c_hi:
+        return
+    em = np.empty(7, np.float64)
+    for bi in range(bs):
+        f_lo = fwd_off[bi]
+        f_hi = fwd_off[bi + 1]
+        if f_lo == f_hi:
+            continue
+        first_active = int(fwd_starts[f_lo])
+        if first_active >= c_hi:
+            continue
+        s = s0 + bi
+        r_sl = rev_slot[bi]
+        start_pos = c_lo if c_lo > first_active else first_active
+        fi = f_lo if start_pos == first_active else _rle_find_run(fwd_starts, f_lo, f_hi, start_pos)
+        if r_sl < 0:
+            while fi < f_hi:
+                rs = int(fwd_starts[fi])
+                if rs >= c_hi:
+                    break
+                r_lo = rs if rs > start_pos else start_pos
+                re = int(fwd_starts[fi + 1]) if fi + 1 < f_hi else length
+                r_hi = re if re < c_hi else c_hi
+                q_fwd = fwd_states[fi]
+                a = first[q_fwd]
+                b = second[q_fwd]
+                if head[a] >= 0 or (b != a and head[b] >= 0):
+                    for f in range(r_lo, r_hi):
+                        if not kept[f]:
+                            continue
+                        column = columns[f]
+                        ok, _, _, _ = _centred_likelihoods(
+                            evidence[s, column, 0], evidence[s, column, 1], evidence[s, column, 2]
+                        )
+                        if not ok:
+                            continue
+                        _site_emissions(
+                            np.float64(evidence[s, column, 0]),
+                            np.float64(evidence[s, column, 1]),
+                            np.float64(evidence[s, column, 2]),
+                            partial[f],
+                            em,
+                        )
+                        _accum_carrier_site_max(
+                            q_fwd, np.int64(2), 2.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
+                            has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
+                        )
+                fi += 1
+        else:
+            v_lo = rev_off[r_sl]
+            v_hi = rev_off[r_sl + 1]
+            vi = v_lo if start_pos == first_active else _rle_find_run(rev_starts, v_lo, v_hi, start_pos)
+            pos = start_pos
+            while pos < c_hi and fi < f_hi and vi < v_hi:
+                f_end = int(fwd_starts[fi + 1]) if fi + 1 < f_hi else length
+                v_end = int(rev_starts[vi + 1]) if vi + 1 < v_hi else length
+                nxt_pos = f_end if f_end < v_end else v_end
+                if nxt_pos > c_hi:
+                    nxt_pos = c_hi
+                q_fwd = fwd_states[fi]
+                q_rev = rev_states[vi]
+                if q_rev == q_fwd:
+                    a = first[q_fwd]
+                    b = second[q_fwd]
+                    if head[a] >= 0 or (b != a and head[b] >= 0):
+                        for f in range(pos, nxt_pos):
+                            if not kept[f]:
+                                continue
+                            column = columns[f]
+                            ok, _, _, _ = _centred_likelihoods(
+                                evidence[s, column, 0], evidence[s, column, 1], evidence[s, column, 2]
+                            )
+                            if not ok:
+                                continue
+                            _site_emissions(
+                                np.float64(evidence[s, column, 0]),
+                                np.float64(evidence[s, column, 1]),
+                                np.float64(evidence[s, column, 2]),
+                                partial[f],
+                                em,
+                            )
+                            _accum_carrier_site_max(
+                                q_fwd, np.int64(2), 2.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
+                                has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
+                            )
+                else:
+                    a1, b1 = first[q_fwd], second[q_fwd]
+                    a2, b2 = first[q_rev], second[q_rev]
+                    need1 = head[a1] >= 0 or (b1 != a1 and head[b1] >= 0)
+                    need2 = head[a2] >= 0 or (b2 != a2 and head[b2] >= 0)
+                    if need1 or need2:
+                        for f in range(pos, nxt_pos):
+                            if not kept[f]:
+                                continue
+                            column = columns[f]
+                            ok, _, _, _ = _centred_likelihoods(
+                                evidence[s, column, 0], evidence[s, column, 1], evidence[s, column, 2]
+                            )
+                            if not ok:
+                                continue
+                            _site_emissions(
+                                np.float64(evidence[s, column, 0]),
+                                np.float64(evidence[s, column, 1]),
+                                np.float64(evidence[s, column, 2]),
+                                partial[f],
+                                em,
+                            )
+                            if need1:
+                                _accum_carrier_site_max(
+                                    q_fwd, np.int64(1), 1.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
+                                    has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
+                                )
+                            if need2:
+                                _accum_carrier_site_max(
+                                    q_rev, np.int64(1), 1.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
+                                    has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
+                                )
+                pos = nxt_pos
+                if f_end == pos:
+                    fi += 1
+                if v_end == pos:
+                    vi += 1
+
+
+@kernel(
+    overloads=(
+        "f32[3]:ro, i64[1], b[1], b[1], i16[2], i64[1]*4, i64[1], i32[1], b,"
         " i64[1], i32[1], u16[1], i64[1], i64[1], i32[1], u16[1], i64*3, i32[2], f64[2], f64[3], f64[2]"
     ),
     cache=True,
     parallel=True,
     nogil=True,
 )
-def _accum_strip_rle_kernel(
+def _accum_strip_rle_impl(
     evidence,
     columns,
     kept,
@@ -821,130 +1208,98 @@ def _accum_strip_rle_kernel(
     """
     length = coded.shape[1]
     for chunk in numba.prange(n_chunks):
-        c_lo = (length * chunk) // n_chunks
-        c_hi = (length * (chunk + 1)) // n_chunks
-        if c_lo >= c_hi:
-            continue
-        em = np.empty(7, np.float64)
-        for bi in range(bs):
-            f_lo = fwd_off[bi]
-            f_hi = fwd_off[bi + 1]
-            if f_lo == f_hi:
-                continue
-            first_active = int(fwd_starts[f_lo])
-            if first_active >= c_hi:
-                continue
-            s = s0 + bi
-            r_sl = rev_slot[bi]
-            start_pos = c_lo if c_lo > first_active else first_active
-            fi = f_lo if start_pos == first_active else _rle_find_run(fwd_starts, f_lo, f_hi, start_pos)
-            if r_sl < 0:
-                while fi < f_hi:
-                    rs = int(fwd_starts[fi])
-                    if rs >= c_hi:
-                        break
-                    r_lo = rs if rs > start_pos else start_pos
-                    re = int(fwd_starts[fi + 1]) if fi + 1 < f_hi else length
-                    r_hi = re if re < c_hi else c_hi
-                    q_fwd = fwd_states[fi]
-                    a = first[q_fwd]
-                    b = second[q_fwd]
-                    if head[a] >= 0 or (b != a and head[b] >= 0):
-                        for f in range(r_lo, r_hi):
-                            if not kept[f]:
-                                continue
-                            column = columns[f]
-                            ok, _, _, _ = _centred_likelihoods(
-                                evidence[s, column, 0], evidence[s, column, 1], evidence[s, column, 2]
-                            )
-                            if not ok:
-                                continue
-                            _site_emissions(
-                                np.float64(evidence[s, column, 0]),
-                                np.float64(evidence[s, column, 1]),
-                                np.float64(evidence[s, column, 2]),
-                                partial[f],
-                                em,
-                            )
-                            _accum_carrier_site_max(
-                                q_fwd, 2, 2.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
-                                has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
-                            )
-                    fi += 1
-            else:
-                v_lo = rev_off[r_sl]
-                v_hi = rev_off[r_sl + 1]
-                vi = v_lo if start_pos == first_active else _rle_find_run(rev_starts, v_lo, v_hi, start_pos)
-                pos = start_pos
-                while pos < c_hi and fi < f_hi and vi < v_hi:
-                    f_end = int(fwd_starts[fi + 1]) if fi + 1 < f_hi else length
-                    v_end = int(rev_starts[vi + 1]) if vi + 1 < v_hi else length
-                    nxt_pos = f_end if f_end < v_end else v_end
-                    if nxt_pos > c_hi:
-                        nxt_pos = c_hi
-                    q_fwd = fwd_states[fi]
-                    q_rev = rev_states[vi]
-                    if q_rev == q_fwd:
-                        a = first[q_fwd]
-                        b = second[q_fwd]
-                        if head[a] >= 0 or (b != a and head[b] >= 0):
-                            for f in range(pos, nxt_pos):
-                                if not kept[f]:
-                                    continue
-                                column = columns[f]
-                                ok, _, _, _ = _centred_likelihoods(
-                                    evidence[s, column, 0], evidence[s, column, 1], evidence[s, column, 2]
-                                )
-                                if not ok:
-                                    continue
-                                _site_emissions(
-                                    np.float64(evidence[s, column, 0]),
-                                    np.float64(evidence[s, column, 1]),
-                                    np.float64(evidence[s, column, 2]),
-                                    partial[f],
-                                    em,
-                                )
-                                _accum_carrier_site_max(
-                                    q_fwd, 2, 2.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
-                                    has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
-                                )
-                    else:
-                        a1, b1 = first[q_fwd], second[q_fwd]
-                        a2, b2 = first[q_rev], second[q_rev]
-                        need1 = head[a1] >= 0 or (b1 != a1 and head[b1] >= 0)
-                        need2 = head[a2] >= 0 or (b2 != a2 and head[b2] >= 0)
-                        if need1 or need2:
-                            for f in range(pos, nxt_pos):
-                                if not kept[f]:
-                                    continue
-                                column = columns[f]
-                                ok, _, _, _ = _centred_likelihoods(
-                                    evidence[s, column, 0], evidence[s, column, 1], evidence[s, column, 2]
-                                )
-                                if not ok:
-                                    continue
-                                _site_emissions(
-                                    np.float64(evidence[s, column, 0]),
-                                    np.float64(evidence[s, column, 1]),
-                                    np.float64(evidence[s, column, 2]),
-                                    partial[f],
-                                    em,
-                                )
-                                if need1:
-                                    _accum_carrier_site_max(
-                                        q_fwd, 1, 1.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
-                                        has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
-                                    )
-                                if need2:
-                                    _accum_carrier_site_max(
-                                        q_rev, 1, 1.0, first, second, head, nxt, coded, site_lat_start, site_lat_count,
-                                        has_alt_unk, em, f, N_f, E_r, E_slot, E_lat,
-                                    )
-                    pos = nxt_pos
-                    if f_end == pos:
-                        fi += 1
-                    if v_end == pos:
-                        vi += 1
+        _accum_strip_rle_chunk(
+            np.int64(chunk),
+            evidence,
+            columns,
+            kept,
+            partial,
+            coded,
+            first,
+            second,
+            head,
+            nxt,
+            site_lat_start,
+            site_lat_count,
+            has_alt_unk,
+            fwd_off,
+            fwd_starts,
+            fwd_states,
+            rev_slot,
+            rev_off,
+            rev_starts,
+            rev_states,
+            s0,
+            bs,
+            n_chunks,
+            length,
+            N_f,
+            E_r,
+            E_slot,
+            E_lat,
+        )
+
+
+def _accum_strip_rle_kernel(
+    evidence,
+    columns,
+    kept,
+    partial,
+    coded,
+    first,
+    second,
+    head,
+    nxt,
+    site_lat_start,
+    site_lat_count,
+    has_alt_unk,
+    fwd_off,
+    fwd_starts,
+    fwd_states,
+    rev_slot,
+    rev_off,
+    rev_starts,
+    rev_states,
+    s0,
+    bs,
+    n_chunks,
+    N_f,
+    E_r,
+    E_slot,
+    E_lat,
+):
+    """Run ``_accum_strip_rle_impl`` with a zero-copy read-only view on ``evidence``."""
+    return _accum_strip_rle_impl(
+        ro_view(evidence),
+        columns,
+        kept,
+        partial,
+        coded,
+        first,
+        second,
+        head,
+        nxt,
+        site_lat_start,
+        site_lat_count,
+        has_alt_unk,
+        fwd_off,
+        fwd_starts,
+        fwd_states,
+        rev_slot,
+        rev_off,
+        rev_starts,
+        rev_states,
+        s0,
+        bs,
+        n_chunks,
+        N_f,
+        E_r,
+        E_slot,
+        E_lat,
+    )
+
+
+_bind_wrapper(_accum_strip_rle_kernel, _accum_strip_rle_impl)
 
 
 def _rle_encode_batch(
@@ -1057,7 +1412,11 @@ def _finalize_site_max_kernel(coded, tested, t0, N_f, E_r, E_slot):
 # ---------------------------------------------------------------- Kernel 2: uncapped 1-D z_data DP
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(
+    overloads="f64[2], f64[3], f64[2], i64[1], i32[1], i32[2], i16[2], i64*2, b, i32[1], i64, f64[1], b*2, u8[1]",
+    cache=True,
+    nogil=True,
+)
 def _viterbi_data_pass_1d(
     E_r,
     E_slot,
@@ -1274,6 +1633,97 @@ def _viterbi_data_pass_1d(
 
 @kernel(
     overloads=(
+        "i64, f64[2], f64[3], f64[2], i64[1], i32[1], i32[2], i16[2], f64[1], i64[1], i64, b, f64, i64*2, f64[1]*2"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _viterbi_data_strip_row(
+    ti,
+    E_r,
+    E_slot,
+    E_lat,
+    site_lat_start,
+    site_lat_count,
+    N_f,
+    alternative,
+    hazards,
+    tested,
+    t0,
+    exclude,
+    floor,
+    length,
+    ka,
+    out_g,
+    out_sw,
+):
+    """Run one tested row's 1-D ``z_data`` Viterbi pass (outlined from _viterbi_data_strip_kernel)."""
+    r = tested[t0 + ti]
+    cov = np.empty(length, np.int32)
+    n_cov = np.int64(0)
+    for f in range(length):
+        if N_f[ti, f] > 0:
+            cov[n_cov] = f
+            n_cov += 1
+    if n_cov == 0:
+        out_g[t0 + ti] = 0.0
+        out_sw[t0 + ti] = 0.0
+        return
+    step_c = np.zeros(n_cov, np.float64)
+    prev_f = int(cov[0])
+    for idx in range(1, n_cov):
+        f = int(cov[idx])
+        mass = 0.0
+        for g in range(prev_f + 1, f + 1):
+            mass += hazards[g]
+        prev_f = f
+        step_c[idx] = _step_switch_cost(mass, floor, ka)
+    z_buf = np.empty(n_cov, np.uint8)
+    g_fwd, sw_fwd, data_tie = _viterbi_data_pass_1d(
+        E_r,
+        E_slot,
+        E_lat,
+        site_lat_start,
+        site_lat_count,
+        N_f,
+        alternative,
+        ti,
+        r,
+        exclude,
+        cov,
+        n_cov,
+        step_c,
+        np.bool_(False),
+        np.bool_(True),
+        z_buf,
+    )
+    if data_tie and n_cov >= 2:
+        g_rev, sw_rev, _ = _viterbi_data_pass_1d(
+            E_r,
+            E_slot,
+            E_lat,
+            site_lat_start,
+            site_lat_count,
+            N_f,
+            alternative,
+            ti,
+            r,
+            exclude,
+            cov,
+            n_cov,
+            step_c,
+            np.bool_(True),
+            np.bool_(False),
+            z_buf,
+        )
+        g_fwd = 0.5 * (g_fwd + g_rev)
+        sw_fwd = 0.5 * (sw_fwd + sw_rev)
+    out_g[t0 + ti] = g_fwd
+    out_sw[t0 + ti] = sw_fwd
+
+
+@kernel(
+    overloads=(
         "f64[2], f64[3], f64[2], i64[1], i32[1], i32[2], i16[2], "
         "f64[1], i64[1], i64, b, f64, f64[1]*2"
     ),
@@ -1300,28 +1750,8 @@ def _viterbi_data_strip_kernel(
     alternatives = alternative.shape[0]
     ka = alternatives - 1 if exclude else alternatives
     for ti in numba.prange(ts):
-        r = tested[t0 + ti]
-        cov = np.empty(length, np.int32)
-        n_cov = 0
-        for f in range(length):
-            if N_f[ti, f] > 0:
-                cov[n_cov] = f
-                n_cov += 1
-        if n_cov == 0:
-            out_g[t0 + ti] = 0.0
-            out_sw[t0 + ti] = 0.0
-            continue
-        step_c = np.zeros(n_cov, np.float64)
-        prev_f = int(cov[0])
-        for idx in range(1, n_cov):
-            f = int(cov[idx])
-            mass = 0.0
-            for g in range(prev_f + 1, f + 1):
-                mass += hazards[g]
-            prev_f = f
-            step_c[idx] = _step_switch_cost(mass, floor, ka)
-        z_buf = np.empty(n_cov, np.uint8)
-        g_fwd, sw_fwd, data_tie = _viterbi_data_pass_1d(
+        _viterbi_data_strip_row(
+            np.int64(ti),
             E_r,
             E_slot,
             E_lat,
@@ -1329,45 +1759,26 @@ def _viterbi_data_strip_kernel(
             site_lat_count,
             N_f,
             alternative,
-            ti,
-            r,
+            hazards,
+            tested,
+            t0,
             exclude,
-            cov,
-            n_cov,
-            step_c,
-            False,
-            True,
-            z_buf,
+            floor,
+            length,
+            ka,
+            out_g,
+            out_sw,
         )
-        if data_tie and n_cov >= 2:
-            g_rev, sw_rev, _ = _viterbi_data_pass_1d(
-                E_r,
-                E_slot,
-                E_lat,
-                site_lat_start,
-                site_lat_count,
-                N_f,
-                alternative,
-                ti,
-                r,
-                exclude,
-                cov,
-                n_cov,
-                step_c,
-                True,
-                False,
-                z_buf,
-            )
-            g_fwd = 0.5 * (g_fwd + g_rev)
-            sw_fwd = 0.5 * (sw_fwd + sw_rev)
-        out_g[t0 + ti] = g_fwd
-        out_sw[t0 + ti] = sw_fwd
 
 
 # ---------------------------------------------------------------- Kernel 3: uncapped 1-D z_seq DP + min selector
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(
+    overloads="f64[2], f64[3], f64[2], i64[1], i32[1], i32[2], i16[2]*2, i64*2, b, i32[1], f64[1]*2, b*2, u8[1]",
+    cache=True,
+    nogil=True,
+)
 def _viterbi_seq_pass_1d(
     E_r,
     E_slot,
@@ -1685,6 +2096,110 @@ def _viterbi_seq_pass_1d(
 
 @kernel(
     overloads=(
+        "i64, f64[2], f64[3], f64[2], i64[1], i32[1], i32[2], i16[2]*2, i32[1], f64[1]*2,"
+        " i64[1], i64, b, f64, i64*3, f64[1]*2"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _viterbi_seq_strip_row(
+    ti,
+    E_r,
+    E_slot,
+    E_lat,
+    site_lat_start,
+    site_lat_count,
+    N_f,
+    coded,
+    alternative,
+    kept_idx,
+    seq_step_c,
+    hazards,
+    tested,
+    t0,
+    exclude,
+    floor,
+    length,
+    n_seq,
+    ka,
+    out_g,
+    out_sw,
+):
+    """Run one tested row's 1-D ``z_seq`` Viterbi pass and min selector (outlined from _viterbi_seq_strip_kernel)."""
+    r = tested[t0 + ti]
+    n_cov = 0
+    for f in range(length):
+        if N_f[ti, f] > 0:
+            n_cov += 1
+    if n_cov == 0:
+        return
+    cov_step_c = np.zeros(n_cov, np.float64)
+    c_pos = 0
+    prev_f = -1
+    for idx in range(n_seq):
+        f = int(kept_idx[idx])
+        if N_f[ti, f] > 0:
+            if c_pos > 0:
+                mass = 0.0
+                for g in range(prev_f + 1, f + 1):
+                    mass += hazards[g]
+                cov_step_c[c_pos] = _step_switch_cost(mass, floor, ka)
+            prev_f = f
+            c_pos += 1
+    z_buf = np.empty(n_seq, np.uint8)
+    g_seq, sw_seq, seq_tie = _viterbi_seq_pass_1d(
+        E_r,
+        E_slot,
+        E_lat,
+        site_lat_start,
+        site_lat_count,
+        N_f,
+        coded,
+        alternative,
+        ti,
+        r,
+        exclude,
+        kept_idx,
+        seq_step_c,
+        cov_step_c,
+        np.bool_(False),
+        np.bool_(True),
+        z_buf,
+    )
+    if seq_tie and n_seq >= 2:
+        g_rev, sw_rev, _ = _viterbi_seq_pass_1d(
+            E_r,
+            E_slot,
+            E_lat,
+            site_lat_start,
+            site_lat_count,
+            N_f,
+            coded,
+            alternative,
+            ti,
+            r,
+            exclude,
+            kept_idx,
+            seq_step_c,
+            cov_step_c,
+            np.bool_(True),
+            np.bool_(False),
+            z_buf,
+        )
+        g_seq = 0.5 * (g_seq + g_rev)
+        sw_seq = 0.5 * (sw_seq + sw_rev)
+
+    g_data = out_g[t0 + ti]
+    sw_data = out_sw[t0 + ti]
+    scale_cmp = abs(g_data) if abs(g_data) >= abs(g_seq) else abs(g_seq)
+    tol_cmp = _SEQ_TIE_TOL * (1.0 + scale_cmp) if np.isfinite(scale_cmp) else 0.0
+    if g_seq < g_data - tol_cmp or (abs(g_seq - g_data) <= tol_cmp and sw_seq < sw_data):
+        out_g[t0 + ti] = g_seq
+        out_sw[t0 + ti] = sw_seq
+
+
+@kernel(
+    overloads=(
         "f64[2], f64[3], f64[2], i64[1], i32[1], i32[2], i16[2], i16[2], i32[1], f64[1], f64[1], i64[1], i64, b, "
         "f64, f64[1], f64[1]"
     ),
@@ -1717,28 +2232,8 @@ def _viterbi_seq_strip_kernel(
     alternatives = alternative.shape[0]
     ka = alternatives - 1 if exclude else alternatives
     for ti in numba.prange(ts):
-        r = tested[t0 + ti]
-        n_cov = 0
-        for f in range(length):
-            if N_f[ti, f] > 0:
-                n_cov += 1
-        if n_cov == 0:
-            continue
-        cov_step_c = np.zeros(n_cov, np.float64)
-        c_pos = 0
-        prev_f = -1
-        for idx in range(n_seq):
-            f = int(kept_idx[idx])
-            if N_f[ti, f] > 0:
-                if c_pos > 0:
-                    mass = 0.0
-                    for g in range(prev_f + 1, f + 1):
-                        mass += hazards[g]
-                    cov_step_c[c_pos] = _step_switch_cost(mass, floor, ka)
-                prev_f = f
-                c_pos += 1
-        z_buf = np.empty(n_seq, np.uint8)
-        g_seq, sw_seq, seq_tie = _viterbi_seq_pass_1d(
+        _viterbi_seq_strip_row(
+            np.int64(ti),
             E_r,
             E_slot,
             E_lat,
@@ -1747,52 +2242,25 @@ def _viterbi_seq_strip_kernel(
             N_f,
             coded,
             alternative,
-            ti,
-            r,
-            exclude,
             kept_idx,
             seq_step_c,
-            cov_step_c,
-            False,
-            True,
-            z_buf,
+            hazards,
+            tested,
+            t0,
+            exclude,
+            floor,
+            length,
+            n_seq,
+            ka,
+            out_g,
+            out_sw,
         )
-        if seq_tie and n_seq >= 2:
-            g_rev, sw_rev, _ = _viterbi_seq_pass_1d(
-                E_r,
-                E_slot,
-                E_lat,
-                site_lat_start,
-                site_lat_count,
-                N_f,
-                coded,
-                alternative,
-                ti,
-                r,
-                exclude,
-                kept_idx,
-                seq_step_c,
-                cov_step_c,
-                True,
-                False,
-                z_buf,
-            )
-            g_seq = 0.5 * (g_seq + g_rev)
-            sw_seq = 0.5 * (sw_seq + sw_rev)
-
-        g_data = out_g[t0 + ti]
-        sw_data = out_sw[t0 + ti]
-        scale_cmp = abs(g_data) if abs(g_data) >= abs(g_seq) else abs(g_seq)
-        tol_cmp = _SEQ_TIE_TOL * (1.0 + scale_cmp) if np.isfinite(scale_cmp) else 0.0
-        if g_seq < g_data - tol_cmp or (abs(g_seq - g_data) <= tol_cmp and sw_seq < sw_data):
-            out_g[t0 + ti] = g_seq
-            out_sw[t0 + ti] = sw_seq
 
 
 # ---------------------------------------------------------------- Kernel 4: exact lossless O(K L + S |D|) z_seq pre-screen
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads="i16[2], i64, i16[2], b, i32[1], f64[1], b*2, u8[1]", cache=True, nogil=True)
 def _z_pure_pass_1d(coded, r, alternative, exclude, kept_idx, seq_step_c, reverse, check_ties, z_buf):
     """Checkpointed uncapped pure-sequence copying mosaic ``z_pure`` over all ``kept`` sites (optimal-path ties)."""
     n_seq = kept_idx.shape[0]
@@ -1968,7 +2436,7 @@ def _z_pure_pass_1d(coded, r, alternative, exclude, kept_idx, seq_step_c, revers
     return has_tie
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads="f32[3]:ro, i64[1], b[1], i32[1], i16[2], i64, i16[2], u8[1], f64", cache=True, nogil=True)
 def _prescreen_upper_bound(evidence, columns, partial, kept_idx, coded, r, alternative, z_buf, limit):
     """Exact non-Group-A upper bound ``U_seq(z_buf)`` over mismatch sites ``D`` with early exit above ``limit``."""
     samples = evidence.shape[0]
@@ -2085,8 +2553,8 @@ def _prescreen_upper_bound(evidence, columns, partial, kept_idx, coded, r, alter
     return total_u
 
 
-@kernel(overloads="f32[3]:?, i64[1], b[1], i32[1], f64[1], i16[2], i64, i16[2], b, f64", cache=True, nogil=True)
-def _z_seq_prescreen_kernel(
+@kernel(overloads="f32[3]:ro, i64[1], b[1], i32[1], f64[1], i16[2], i64, i16[2], b, f64", cache=True, nogil=True)
+def _z_seq_prescreen_impl(
     evidence, columns, partial, kept_idx, seq_step_c, coded, r, alternative, exclude, margin_thr
 ):
     """Exact lossless O(K L + S |D|) ``z_seq`` pre-screen certificate for ``FounderGate.admits`` / ``bound_skips``.
@@ -2094,26 +2562,45 @@ def _z_seq_prescreen_kernel(
     Returns ``(pruned, u_bound)``. Whenever ``pruned`` is True, ``G_free <= u_bound <= margin_thr < threshold`` is
     mathematically guaranteed (including symmetric averaging when ``z_pure`` hits an optimal-path tie).
     """
+    if coded.shape[0] > MAX_ROWS or alternative.shape[0] > MAX_ROWS:
+        raise ValueError("founder gate rows exceed MAX_ROWS")
     n_seq = kept_idx.shape[0]
     if n_seq == 0:
         return (0.0 <= margin_thr), 0.0
-    if margin_thr < 0.0:
+    if not (margin_thr >= 0.0):
         return False, np.inf
     z_buf = np.empty(n_seq, np.uint8)
-    pure_tie = _z_pure_pass_1d(coded, r, alternative, exclude, kept_idx, seq_step_c, False, True, z_buf)
+    pure_tie = _z_pure_pass_1d(
+        coded, r, alternative, exclude, kept_idx, seq_step_c, np.bool_(False), np.bool_(True), z_buf
+    )
     if not pure_tie:
         u_fwd = _prescreen_upper_bound(evidence, columns, partial, kept_idx, coded, r, alternative, z_buf, margin_thr)
         return (u_fwd <= margin_thr), u_fwd
     limit_fwd = 2.0 * margin_thr
     u_fwd = _prescreen_upper_bound(evidence, columns, partial, kept_idx, coded, r, alternative, z_buf, limit_fwd)
-    if u_fwd > limit_fwd:
+    if not (u_fwd <= limit_fwd):
         return False, 0.5 * u_fwd
-    _z_pure_pass_1d(coded, r, alternative, exclude, kept_idx, seq_step_c, True, False, z_buf)
+    _z_pure_pass_1d(coded, r, alternative, exclude, kept_idx, seq_step_c, np.bool_(True), np.bool_(False), z_buf)
+    rem = limit_fwd - u_fwd
     u_rev = _prescreen_upper_bound(
-        evidence, columns, partial, kept_idx, coded, r, alternative, z_buf, limit_fwd - u_fwd
+        evidence, columns, partial, kept_idx, coded, r, alternative, z_buf, rem
     )
+    if not (u_rev <= rem):
+        return False, 0.5 * (u_fwd + u_rev)
     u_avg = 0.5 * (u_fwd + u_rev)
     return (u_avg <= margin_thr), u_avg
+
+
+def _z_seq_prescreen_kernel(
+    evidence, columns, partial, kept_idx, seq_step_c, coded, r, alternative, exclude, margin_thr
+):
+    """Run ``_z_seq_prescreen_impl`` with a zero-copy read-only view on ``evidence``."""
+    return _z_seq_prescreen_impl(
+        ro_view(evidence), columns, partial, kept_idx, seq_step_c, coded, r, alternative, exclude, margin_thr
+    )
+
+
+_bind_wrapper(_z_seq_prescreen_kernel, _z_seq_prescreen_impl)
 
 
 # ---------------------------------------------------------------- Python drivers & 4-way canonicalization
@@ -2161,6 +2648,88 @@ def _writable_contiguous(arr, dtype) -> np.ndarray:
     return out if out.flags.writeable else out.copy()
 
 
+def _check_max_rows(n_rows: int, label: str = "rows") -> None:
+    if n_rows > MAX_ROWS:
+        raise ValueError(f"the founder gate's traceback holds at most {MAX_ROWS} rows (got {n_rows} {label})")
+
+
+def _tuple_key_bytes(key: Any) -> int:
+    if not isinstance(key, tuple):
+        return 0
+    total = 0
+    for part in key:
+        if isinstance(part, bytes):
+            total += len(part)
+    return total
+
+
+def _panel_ev_size(key: Any, value: tuple[np.ndarray, np.ndarray]) -> int:
+    return _tuple_key_bytes(key) + int(value[0].nbytes) + int(value[1].nbytes)
+
+
+def _panel_pre_size(key: Any, value: tuple[float, dict[int, float]]) -> int:
+    return _tuple_key_bytes(key) + 16 * len(value[1]) + 64
+
+
+def _row_entry_size(key: Any, _value: Any) -> int:
+    return _tuple_key_bytes(key) + 64
+
+
+class _BoundedLRU(OrderedDict):
+    """OrderedDict with LRU eviction bounded by entry count and approximate key/payload bytes."""
+
+    def __init__(self, max_entries: int, max_bytes: int, size_fn: Callable[[Any, Any], int]):
+        super().__init__()
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(0, int(max_bytes))
+        self._size_fn = size_fn
+        self._sizes: dict[Any, int] = {}
+        self.nbytes = 0
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if key in self:
+            self.nbytes -= self._sizes.pop(key, 0)
+            super().move_to_end(key)
+        sz = int(self._size_fn(key, value))
+        if self.max_bytes > 0 and sz > self.max_bytes:
+            if key in self:
+                super().__delitem__(key)
+            return
+        super().__setitem__(key, value)
+        self._sizes[key] = sz
+        self.nbytes += sz
+        while self and (len(self) > self.max_entries or (self.max_bytes > 0 and self.nbytes > self.max_bytes)):
+            old_k, _ = super().popitem(last=False)
+            self.nbytes -= self._sizes.pop(old_k, 0)
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self.nbytes -= self._sizes.pop(key, 0)
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        had = key in self
+        value = super().pop(key, *args)
+        if had:
+            self.nbytes -= self._sizes.pop(key, 0)
+        return value
+
+    def popitem(self, last: bool = True):
+        key, value = super().popitem(last=last)
+        self.nbytes -= self._sizes.pop(key, 0)
+        return key, value
+
+    def touch(self, key: Any) -> Any:
+        value = super().get(key)
+        if value is not None:
+            super().move_to_end(key)
+        return value
+
+    def clear(self) -> None:
+        super().clear()
+        self._sizes.clear()
+        self.nbytes = 0
+
+
 def mosaic_evidence_components(
     evidence, columns, kept, partial, hazards, coded, tested, alternative, exclude, floor, workers, *, pi_cache=None
 ):
@@ -2183,6 +2752,8 @@ def mosaic_evidence_components(
     samples = int(evidence.shape[0])
     rows, length = int(coded_arr.shape[0]), int(coded_arr.shape[1])
     alternatives = int(alt_arr.shape[0])
+    _check_max_rows(rows, "panel rows")
+    _check_max_rows(alternatives, "alternative rows")
     ka = alternatives - 1 if excl else alternatives
     tests = int(tested_arr.shape[0])
     out_g = np.zeros(tests, np.float64)
@@ -2438,12 +3009,49 @@ def mosaic_evidence(evidence, columns, kept, partial, hazards, coded, tested, al
     )[0]
 
 
-def working_bytes(sites: int, founders: int, threads: int) -> int:
+def _gate_cache_bytes(n_sites: int, k: int, samples: int | None) -> int:
+    """Upper estimate (bytes) of ``FounderGate``'s bounded LRU caches (``_step_c_cache`` + 5 result dicts).
+
+    With ``samples=None``, returns the full sample-independent LRU cap (each entry clamped by its worst-case
+    raw-int64 key/payload size at ``blocks <= n_sites`` and by the cache's byte cap). When ``samples`` is given,
+    entry counts of the 5 result dicts scale with ``min(MAX_ENTRIES, samples * k)`` (and 0 at ``samples == 0``)
+    so tiny spans avoid a flat 192 MiB floor while realistic spans still reserve the full LRU caps.
+    """
+    if samples is not None and samples == 0:
+        return 0
+    step_c_ub = min(_STEP_C_CACHE_MAX_BYTES, _STEP_C_CACHE_MAX_ENTRIES * 8 * n_sites)
+    # Keys hold up to (rows.tobytes(), alternative.tobytes()) where each int64 array has <= k * n_sites entries.
+    key_ub = 16 * k * n_sites
+    panel_ev_entry = key_ub + 16 * k
+    panel_pre_entry = key_ub + 16 * k + 64
+    row_entry = key_ub + 64
+    if samples is None:
+        panel_n = _PANEL_CACHE_MAX_ENTRIES
+        row_n = _ROW_CACHE_MAX_ENTRIES
+    else:
+        budget_n = samples * k
+        panel_n = min(_PANEL_CACHE_MAX_ENTRIES, budget_n)
+        row_n = min(_ROW_CACHE_MAX_ENTRIES, budget_n)
+    return int(
+        step_c_ub
+        + min(_PANEL_CACHE_MAX_BYTES, panel_n * panel_ev_entry)
+        + min(_PANEL_CACHE_MAX_BYTES, panel_n * panel_pre_entry)
+        + min(_ROW_EVIDENCE_MAX_BYTES, row_n * row_entry)
+        + 2 * min(_ROW_UPPER_MAX_BYTES, row_n * row_entry)
+    )
+
+
+def working_bytes(sites: int, founders: int, threads: int, samples: int | None = None) -> int:
     """Monotonic upper bound (bytes) on one mosaic_evidence call over a span of ``sites`` sites for a panel of at most
     ``founders`` rows on ``threads`` worker threads: covers adaptive checkpointed diploid tracebacks, both 2-byte
     sample-batch buffers (``batch_path`` and ``batch_path_rev`` live simultaneously), the capped accumulation strip,
-    checkpointed 1-D mosaic DP including ``seq_step_c`` (A14-B11, 21 * n_sites + checkpoint scratch per
-    worker), and retained span inputs."""
+    checkpointed 1-D mosaic DP including ``seq_step_c`` (A14-B11, 21 * n_sites + checkpoint scratch per worker),
+    retained span inputs, retained plus in-flight RLE ``pi+_s`` buffers (each capped at ``_PI_RLE_BUDGET_BYTES``),
+    and ``FounderGate``'s hoisted ``_step_c_cache`` (<= 64 MiB) plus 5 bounded result-dict LRUs (<= 192 MiB total).
+
+    When ``samples`` is given, the two RLE budgets and 5 result-dict LRU entry estimates are scaled by ``samples``
+    so tiny spans do not reserve flat cache floors; leaving ``samples=None`` keeps the full sample-independent
+    upper bound."""
     n_sites = max(1, int(sites))
     k = max(1, int(founders))
     w = max(1, int(threads))
@@ -2470,8 +3078,20 @@ def working_bytes(sites: int, founders: int, threads: int) -> int:
     z_chk = (16 * n_chk + 2 * (chk_step + 1)) * k
     z_dp = min(w, strip_ub) * (21 * n_sites + z_chk)
     # Retained _pi_cache plus in-flight strip-0 rle_batches before LRU eviction (each capped at _PI_RLE_BUDGET_BYTES).
-    rle_ub = 2 * _PI_RLE_BUDGET_BYTES
-    return int(max(vit_bytes, z_dp) + batch_buf + accum_ub + coded + span_buf + rle_ub)
+    if samples is None:
+        s_clamped: int | None = None
+        rle_ub = 2 * _PI_RLE_BUDGET_BYTES
+    else:
+        s_clamped = max(0, int(samples))
+        if s_clamped == 0:
+            rle_ub = 0
+        else:
+            one_entry_ub = 12 * s_clamped * n_sites + 40 * s_clamped
+            cache_rle = min(_PI_RLE_BUDGET_BYTES, _PI_CACHE_MAX_ENTRIES * one_entry_ub)
+            inflight_rle = min(_PI_RLE_BUDGET_BYTES, one_entry_ub + 6 * s_clamped * n_sites)
+            rle_ub = cache_rle + inflight_rle
+    cache_ub = _gate_cache_bytes(n_sites, k, s_clamped)
+    return int(max(vit_bytes, z_dp) + batch_buf + accum_ub + coded + span_buf + rle_ub + cache_ub)
 
 
 class FounderGate:
@@ -2508,19 +3128,21 @@ class FounderGate:
                 f"leaves length ({len(self.leaves)}) must match panels length ({len(self.panels)})"
             )
         self._lock = threading.RLock()
-        self._spans: dict[int, tuple] = {}
-        self._kept_idx_cache: dict[int, np.ndarray] = {}
-        self._leaf_neg_cache: dict[int, np.ndarray] = {}
-        self._step_c_cache: dict[tuple[int, int], np.ndarray] = {}
-        self._panel_evidence: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
-        self._row_evidence: dict[tuple, tuple[float, float]] = {}
+        self._full_span_data: tuple | None = None
+        self._full_kept_idx: np.ndarray | None = None
+        self._full_leaf_neg: np.ndarray | None = None
+        self._step_c_cache = _BoundedLRU(
+            _STEP_C_CACHE_MAX_ENTRIES, _STEP_C_CACHE_MAX_BYTES, lambda _k, v: int(v.nbytes)
+        )
+        self._panel_evidence = _BoundedLRU(_PANEL_CACHE_MAX_ENTRIES, _PANEL_CACHE_MAX_BYTES, _panel_ev_size)
+        self._row_evidence = _BoundedLRU(_ROW_CACHE_MAX_ENTRIES, _ROW_EVIDENCE_MAX_BYTES, _row_entry_size)
         # Separate lossless pre-screen upper-bound caches: never pollute exact numeric caches.
         # _panel_prescreen stores complete all-row scans: panel_key -> (checked_margin_thr, {fi: u_bound}).
         # _pruned_upper mirrors entries from complete scans; _row_pruned_upper isolates single-row admits()
         # hits so opportunistic partial hits never leak into bound_skips or cached_self_evidence.
-        self._pruned_upper: dict[tuple, float] = {}
-        self._row_pruned_upper: dict[tuple, float] = {}
-        self._panel_prescreen: dict[tuple, tuple[float, dict[int, float]]] = {}
+        self._pruned_upper = _BoundedLRU(_ROW_CACHE_MAX_ENTRIES, _ROW_UPPER_MAX_BYTES, _row_entry_size)
+        self._row_pruned_upper = _BoundedLRU(_ROW_CACHE_MAX_ENTRIES, _ROW_UPPER_MAX_BYTES, _row_entry_size)
+        self._panel_prescreen = _BoundedLRU(_PANEL_CACHE_MAX_ENTRIES, _PANEL_CACHE_MAX_BYTES, _panel_pre_size)
         # Bounded LRU cache of RLE-encoded canonical pi+_s paths per X+ panel (reused across strips & alternatives).
         self._pi_cache: OrderedDict[tuple, dict] = OrderedDict()
         self._pi_cache_bytes: int = 0
@@ -2531,26 +3153,36 @@ class FounderGate:
         return threshold - _PRESCREEN_REL_MARGIN * (1.0 + abs(threshold))
 
     def _hoisted_seq_step_c(self, blocks: int, ka_eff: int) -> tuple[np.ndarray, np.ndarray]:
+        total_blocks = len(self.panels)
+        b = int(blocks)
+        if b < 0 or b > total_blocks:
+            raise ValueError(f"blocks ({b}) out of range [0, {total_blocks}]")
+        ka_key = int(ka_eff)
         with self._lock:
-            kept_idx = self._kept_idx_cache.get(blocks)
-            if kept_idx is None:
-                _, kept, _, _, _, _ = self.span(blocks)
-                kept_idx = np.ascontiguousarray(np.flatnonzero(kept), dtype=np.int32)
-                self._kept_idx_cache[blocks] = kept_idx
-            key = (blocks, ka_eff)
-            step_c = self._step_c_cache.get(key)
-            if step_c is None:
-                _, _, _, hazards, _, _ = self.span(blocks)
-                step_c = _precompute_step_c_kernel(kept_idx, hazards, float(self.map_probability_floor), int(ka_eff))
-                self._step_c_cache[key] = step_c
-            return kept_idx, step_c
+            _, _, _, full_hazards, full_offsets, _ = self._ensure_full_span()
+            full_kept_idx = self._full_kept_idx
+            assert full_kept_idx is not None
+            full_step_c = self._step_c_cache.touch(ka_key)
+            if full_step_c is None:
+                full_step_c = _precompute_step_c_kernel(
+                    full_kept_idx, full_hazards, float(self.map_probability_floor), ka_key
+                )
+                self._step_c_cache[ka_key] = full_step_c
+            if b == total_blocks:
+                return full_kept_idx, full_step_c
+            n_sites = int(full_offsets[b])
+            k_end = int(np.searchsorted(full_kept_idx, n_sites, side="left"))
+            return full_kept_idx[:k_end], full_step_c[:k_end]
 
     def _prescreen_row(
         self, rows_arr: np.ndarray, founder: int, alt_arr: np.ndarray | None, threshold: float
     ) -> tuple[bool, float]:
         """Exact lossless O(K L + S |D|) pre-screen for one candidate row against ``alt_arr`` (or other rows)."""
+        _check_max_rows(int(rows_arr.shape[0]), "panel rows")
+        if alt_arr is not None:
+            _check_max_rows(int(alt_arr.shape[0]), "alternative rows")
         margin_thr = self._prescreen_margin(threshold)
-        if margin_thr < 0.0:
+        if not (margin_thr >= 0.0):
             return False, math.inf
         excl = alt_arr is None
         ka_eff = int(rows_arr.shape[0]) - 1 if excl else int(alt_arr.shape[0])
@@ -2592,6 +3224,7 @@ class FounderGate:
         thr = float(threshold)
         margin_thr = self._prescreen_margin(thr)
         rows_arr = np.ascontiguousarray(np.asarray(rows, dtype=np.int64))
+        _check_max_rows(int(rows_arr.shape[0]), "panel rows")
         fi = int(founder)
         r_bytes = rows_arr.tobytes()
         is_self = alternative is None or len(alternative) == 0
@@ -2600,14 +3233,14 @@ class FounderGate:
             panel_key = (rows_arr.shape, r_bytes)
             row_key = (rows_arr.shape, r_bytes, fi, None)
             with self._lock:
-                panel_found = self._panel_evidence.get(panel_key)
+                panel_found = self._panel_evidence.touch(panel_key)
                 if panel_found is not None:
                     return float(panel_found[0][fi]) > thr
-                row_found = self._row_evidence.get(row_key)
+                row_found = self._row_evidence.touch(row_key)
                 if row_found is not None:
                     return float(row_found[0]) > thr
                 for u_cache in (self._row_pruned_upper, self._pruned_upper):
-                    cached_u = u_cache.get(row_key)
+                    cached_u = u_cache.touch(row_key)
                     if cached_u is not None and cached_u <= margin_thr:
                         return False
             pruned, u_bound = self._prescreen_row(rows_arr, fi, None, thr)
@@ -2623,13 +3256,14 @@ class FounderGate:
             return self.carrier_evidence(rows_arr, fi, None) > thr
 
         alt_arr = np.ascontiguousarray(np.asarray(alternative, dtype=np.int64))
+        _check_max_rows(int(alt_arr.shape[0]), "alternative rows")
         key = (rows_arr.shape, r_bytes, fi, alt_arr.shape, alt_arr.tobytes())
         with self._lock:
-            row_found = self._row_evidence.get(key)
+            row_found = self._row_evidence.touch(key)
             if row_found is not None:
                 return float(row_found[0]) > thr
             for u_cache in (self._row_pruned_upper, self._pruned_upper):
-                cached_u = u_cache.get(key)
+                cached_u = u_cache.touch(key)
                 if cached_u is not None and cached_u <= margin_thr:
                     return False
         pruned, u_bound = self._prescreen_row(rows_arr, fi, alt_arr, thr)
@@ -2644,13 +3278,14 @@ class FounderGate:
     def _prescreen_panel(self, rows_arr: np.ndarray, margin_thr: float) -> dict[int, float]:
         """Complete, 4-way canonical, order-independent lossless z_seq prescreen of every row in ``rows_arr``."""
         k1 = int(rows_arr.shape[0])
-        if k1 < 2 or margin_thr < 0.0:
+        _check_max_rows(k1, "panel rows")
+        if k1 < 2 or not (margin_thr >= 0.0):
             return {}
         r_bytes = rows_arr.tobytes()
         panel_key = (rows_arr.shape, r_bytes)
         blocks = int(rows_arr.shape[1])
         with self._lock:
-            cached = self._panel_prescreen.get(panel_key)
+            cached = self._panel_prescreen.touch(panel_key)
             if cached is not None and cached[0] >= margin_thr:
                 return {fi: u for fi, u in sorted(cached[1].items()) if u <= margin_thr}
             prev_map = {} if cached is None else cached[1]
@@ -2684,7 +3319,8 @@ class FounderGate:
                     if prev_u is None or u_val < prev_u:
                         self._pruned_upper[row_key] = u_val
             ordered_map = {fi: merged[fi] for fi in sorted(merged)}
-            self._panel_prescreen[panel_key] = (float(margin_thr), ordered_map)
+            if math.isfinite(margin_thr):
+                self._panel_prescreen[panel_key] = (float(margin_thr), ordered_map)
             return dict(ordered_map)
 
     def prescreen_panel(self, rows, threshold) -> dict[int, float]:
@@ -2694,8 +3330,9 @@ class FounderGate:
         pass the round's own prescreen result explicitly instead of relying on opportunistic shared-cache hits."""
         if threshold is None:
             return {}
-        margin_thr = self._prescreen_margin(float(threshold))
         rows_arr = np.ascontiguousarray(np.asarray(rows, dtype=np.int64))
+        _check_max_rows(int(rows_arr.shape[0]), "panel rows")
+        margin_thr = self._prescreen_margin(float(threshold))
         return self._prescreen_panel(rows_arr, margin_thr)
 
     def bound_skips(self, rows, threshold) -> bool:
@@ -2708,9 +3345,10 @@ class FounderGate:
         margin_thr = self._prescreen_margin(thr)
         rows_arr = np.ascontiguousarray(np.asarray(rows, dtype=np.int64))
         k1 = int(rows_arr.shape[0])
+        _check_max_rows(k1, "panel rows")
         panel_key = (rows_arr.shape, rows_arr.tobytes())
         with self._lock:
-            panel_found = self._panel_evidence.get(panel_key)
+            panel_found = self._panel_evidence.touch(panel_key)
             if panel_found is not None:
                 return all(float(value) > thr for value in panel_found[0])
         if k1 >= 2 and margin_thr >= 0.0 and self._prescreen_panel(rows_arr, margin_thr):
@@ -2722,7 +3360,7 @@ class FounderGate:
 
         Never mixes exact ``G_free`` (from complete ``_panel_evidence``) with loose ``U_seq`` upper bounds
         (from complete ``_panel_prescreen`` scans) in the same dict, and ignores partial single-row
-        ``_row_evidence`` / ``_row_pruned_upper`` entries from concurrent ``admits()`` calls.
+        ``_row_evidence`` / ``_pruned_upper`` / ``_row_pruned_upper`` entries.
 
         When ``separate=False`` (default), returns ``(g_free, rejected)`` where ``g_free`` is a copy of the
         cached ``(K,)`` ``G_free`` vector (or ``None``), and ``rejected`` holds exact ``G_free <= threshold``
@@ -2749,16 +3387,10 @@ class FounderGate:
                             exact_rejected[fi] = val
             if margin_thr is not None:
                 prescreen_found = self._panel_prescreen.get(panel_key)
-                if prescreen_found is not None:
-                    if prescreen_found[0] >= margin_thr:
-                        for fi, u_val in prescreen_found[1].items():
-                            if u_val <= margin_thr:
-                                upper_rejected[int(fi)] = float(u_val)
-                elif panel_found is None:
-                    for fi in range(k1):
-                        cached_u = self._pruned_upper.get((rows_arr.shape, r_bytes, fi, None))
-                        if cached_u is not None and cached_u <= margin_thr:
-                            upper_rejected[fi] = float(cached_u)
+                if prescreen_found is not None and prescreen_found[0] >= margin_thr:
+                    for fi, u_val in prescreen_found[1].items():
+                        if u_val <= margin_thr:
+                            upper_rejected[int(fi)] = float(u_val)
         if separate:
             return g_arr, exact_rejected, upper_rejected
         return (g_arr, exact_rejected) if g_arr is not None else (None, upper_rejected)
@@ -2784,7 +3416,9 @@ class FounderGate:
         n_channels = 3 if n_partial > 0 else 2
         if n_partial > 0:
             with self._lock:
-                leaf_neg = self._leaf_neg_cache[blocks]
+                self._ensure_full_span()
+                assert self._full_leaf_neg is not None
+                leaf_neg = self._full_leaf_neg[:length]
             est_lat_slots = int(np.sum(np.minimum(leaf_neg[partial], alt_rows)))
         else:
             est_lat_slots = 0
@@ -2809,7 +3443,7 @@ class FounderGate:
                     continue
                 seen.add(fi)
                 key = (rows.shape, r_bytes, fi, alternative.shape, a_bytes)
-                if key not in self._row_evidence:
+                if self._row_evidence.touch(key) is None:
                     missing.append(fi)
             if not missing:
                 return
@@ -2826,10 +3460,10 @@ class FounderGate:
         panel_key = (rows.shape, r_bytes)
         row_key = (rows.shape, r_bytes, founder, None)
         with self._lock:
-            panel_found = self._panel_evidence.get(panel_key)
+            panel_found = self._panel_evidence.touch(panel_key)
             if panel_found is not None:
                 return float(panel_found[0][founder]), float(panel_found[1][founder])
-            found = self._row_evidence.get(row_key)
+            found = self._row_evidence.touch(row_key)
             if found is None:
                 g_vals, sw_vals = self._mosaic_evidence_components(
                     rows, np.asarray([founder], dtype=np.int64), rows, True
@@ -2848,7 +3482,7 @@ class FounderGate:
         alternative = np.ascontiguousarray(np.asarray(alternative, dtype=np.int64))
         key = (rows.shape, rows.tobytes(), int(founder), alternative.shape, alternative.tobytes())
         with self._lock:
-            found = self._row_evidence.get(key)
+            found = self._row_evidence.touch(key)
             if found is None:
                 g_vals, sw_vals = self._mosaic_evidence_components(
                     rows, np.asarray([int(founder)], np.int64), alternative, False
@@ -2873,7 +3507,7 @@ class FounderGate:
         rows = np.ascontiguousarray(np.asarray(rows, dtype=np.int64))
         key = (rows.shape, rows.tobytes())
         with self._lock:
-            found = self._panel_evidence.get(key)
+            found = self._panel_evidence.touch(key)
             if found is None:
                 found = self._mosaic_evidence_components(rows, np.arange(rows.shape[0], dtype=np.int64), rows, True)
                 self._panel_evidence[key] = found
@@ -2886,8 +3520,9 @@ class FounderGate:
 
     def _mosaic_evidence_components(self, rows, tested, alternative, exclude) -> tuple[np.ndarray, np.ndarray]:
         """mosaic_evidence_components of panel ``rows`` for rows ``tested`` against ``alternative``."""
-        if rows.shape[0] > MAX_ROWS:
-            raise ValueError(f"the founder gate's traceback holds at most {MAX_ROWS} rows")
+        _check_max_rows(int(rows.shape[0]), "panel rows")
+        if not exclude:
+            _check_max_rows(int(np.asarray(alternative).shape[0]), "alternative rows")
         rows_c = np.ascontiguousarray(rows, dtype=np.int64)
         pi_key = (rows_c.shape, rows_c.tobytes())
         with self._lock:
@@ -2929,30 +3564,40 @@ class FounderGate:
 
     # ---------------------------------------------------------------- span inputs
 
-    def span(self, blocks: int):
-        """The objective's arrays over the span's first ``blocks`` blocks, as founder refinement's ComponentWorkspace
-        builds them: (evidence columns int64 (L,), kept bool (L,): kept sites with a called row, partial bool (L,):
-        kept sites with an uncalled row, map hazards float64 (L,), block offsets int64 (B + 1,), coded leaves)."""
+    def _ensure_full_span(self) -> tuple:
+        """Materialize and cache the full-span objective arrays once (prefix calls slice zero-copy)."""
         with self._lock:
-            found = self._spans.get(blocks)
-            if found is None:
-                panels = self.panels[:blocks]
-                if self.columns is None:
-                    columns = np.concatenate(
-                        [np.arange(int(p.site_start), int(p.site_start) + int(p.sites), dtype=np.int64) for p in panels]
+            if self._full_span_data is None:
+                panels = self.panels
+                if panels:
+                    if self.columns is None:
+                        columns = np.concatenate(
+                            [
+                                np.arange(int(p.site_start), int(p.site_start) + int(p.sites), dtype=np.int64)
+                                for p in panels
+                            ]
+                        )
+                    else:
+                        columns = self.columns[: sum(int(p.sites) for p in panels)].copy()
+                    kept = np.concatenate(
+                        [np.asarray(p.kept, np.bool_) & np.any(np.asarray(p.inference) >= 0, axis=0) for p in panels]
                     )
+                    partial = kept & np.concatenate([np.any(np.asarray(p.inference) < 0, axis=0) for p in panels])
+                    positions = np.concatenate([np.asarray(p.positions, np.int64) for p in panels])
+                    hazards = map_hazards(positions, self.genetic_map, self.reset_rate, self.map_probability_floor)
+                    offsets = np.asarray([0, *np.cumsum([int(p.sites) for p in panels])], np.int64)
+                    leaves = [coded_leaf(p) for p in panels] if self.leaves is None else list(self.leaves)
+                    kept_c = np.ascontiguousarray(kept)
+                    leaf_neg = np.concatenate([np.sum(lf < 0, axis=0, dtype=np.int16) for lf in leaves])
                 else:
-                    columns = self.columns[: sum(int(p.sites) for p in panels)].copy()
-                kept = np.concatenate(
-                    [np.asarray(p.kept, np.bool_) & np.any(np.asarray(p.inference) >= 0, axis=0) for p in panels]
-                )
-                partial = kept & np.concatenate([np.any(np.asarray(p.inference) < 0, axis=0) for p in panels])
-                positions = np.concatenate([np.asarray(p.positions, np.int64) for p in panels])
-                hazards = map_hazards(positions, self.genetic_map, self.reset_rate, self.map_probability_floor)
-                offsets = np.asarray([0, *np.cumsum([int(p.sites) for p in panels])], np.int64)
-                leaves = [coded_leaf(p) for p in panels] if self.leaves is None else list(self.leaves[:blocks])
-                kept_c = np.ascontiguousarray(kept)
-                found = (
+                    columns = np.empty(0, dtype=np.int64)
+                    kept_c = np.empty(0, dtype=np.bool_)
+                    partial = np.empty(0, dtype=np.bool_)
+                    hazards = np.empty(0, dtype=np.float64)
+                    offsets = np.zeros(1, dtype=np.int64)
+                    leaves = []
+                    leaf_neg = np.empty(0, dtype=np.int16)
+                self._full_span_data = (
                     np.ascontiguousarray(columns, dtype=np.int64),
                     kept_c,
                     np.ascontiguousarray(partial),
@@ -2960,14 +3605,34 @@ class FounderGate:
                     offsets,
                     leaves,
                 )
-                self._spans[blocks] = found
-                self._kept_idx_cache[blocks] = np.ascontiguousarray(np.flatnonzero(kept_c), dtype=np.int32)
-                self._leaf_neg_cache[blocks] = (
-                    np.concatenate([np.sum(lf < 0, axis=0, dtype=np.int16) for lf in leaves])
-                    if leaves
-                    else np.zeros(0, dtype=np.int16)
-                )
-            return found
+                self._full_kept_idx = np.ascontiguousarray(np.flatnonzero(kept_c), dtype=np.int32)
+                self._full_leaf_neg = np.ascontiguousarray(leaf_neg, dtype=np.int16)
+            return self._full_span_data
+
+    def span(self, blocks: int):
+        """The objective's arrays over the span's first ``blocks`` blocks, as founder refinement's ComponentWorkspace
+        builds them: (evidence columns int64 (L,), kept bool (L,): kept sites with a called row, partial bool (L,):
+        kept sites with an uncalled row, map hazards float64 (L,), block offsets int64 (B + 1,), coded leaves).
+
+        Computed once for ``len(self.panels)`` and returned as zero-copy prefix slices ``[:offsets[blocks]]``."""
+        total_blocks = len(self.panels)
+        b = int(blocks)
+        if b < 0 or b > total_blocks:
+            raise ValueError(f"blocks ({b}) out of range [0, {total_blocks}]")
+        with self._lock:
+            full = self._ensure_full_span()
+            if b == total_blocks:
+                return full
+            columns, kept, partial, hazards, offsets, leaves = full
+            n_sites = int(offsets[b])
+            return (
+                columns[:n_sites],
+                kept[:n_sites],
+                partial[:n_sites],
+                hazards[:n_sites],
+                offsets[: b + 1],
+                leaves[:b],
+            )
 
     @staticmethod
     def coded(rows, offsets, leaves):

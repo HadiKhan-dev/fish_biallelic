@@ -28,7 +28,15 @@ between interacting moves.
 Ambiguous cells: two moves of one tie class that interact and exclude each other (after either move the other
 no longer reaches its minimum gain) are alternatives the data do not separate. Typically two rows painted only
 together could each carry the observed allele. Their cells are released unknown (-1, exported as missing)
-instead of being decided by row order; the round is re-scored without them.
+instead of being decided by row order; the round is re-scored without them. In the single-row flip phase, every
+multi-member tie class is checked before any flip is applied in that round, and all marked rows are released
+together. In the two-row phase, conflict checking is intentionally top-tie-class-first (C_1-first): when the
+highest-ranked tie class C_1 has two or more members, only C_1 is checked (releasing all marked rows together
+and restarting the round if any conflict exists, otherwise applying its non-interacting members); when C_1 is a
+singleton, the leading prefix of untouched singleton classes is applied in decision order, stopping before the
+first multi-member class so an unambiguous higher-gain move is not blocked by a lower-gain tie. Tables with
+-inf entries (from valid finite non-negative likelihoods; +inf and NaN are outside the contract) use an O(1)
+``(finite_sum, ninf_count)`` accumulator, keeping total per-site work ``O(N + (S + 1) K^3 log K)``.
 
 Filled cells: after the sweeps, an allele the painted panel left unknown is called when one
 allele's robust log likelihood over the row's scoring carriers (partners with a called allele, or the row
@@ -48,7 +56,7 @@ from dataclasses import dataclass
 import numpy as np
 from numba import prange
 
-from ...core.kernels import kernel, overload_table
+from ...core.kernels import kernel, overload_table, ro_view
 from .parameters import (
     CARRIER_CLASS_EDGES,
     GAIN_BIN_WIDTH,
@@ -97,20 +105,17 @@ _OVERLOADS = overload_table(
             "f64[3], i8[2], i64, b[2], f64[3]*2, i64[1]*3, f64[1]*3,"
             " b[1]*2, i64[1], lit(1)|i64, f64[1], i64, b[1], i64[1], b*2, f64[1], i64[1], f64[1], i64[1]"
         ),
+        "_refit_tile": (
+            "i64, i8[2]:ro, i16[2], i16[2], f64[2]*3, f64[3]:ro, b[2]:ro, i64[1], f64[1], i64, b, i64, i64, f64[1], b,"
+            " f64, i8[2], f64[2], b[1], i8[2], i32[2]"
+        ),
         "_refit_kernel": (
-            "i8[2]:?, i16[2], i16[2], f64[2]*3, f64[3]:ro, b[2]:ro, i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64",
-            "i8[2]:?, i16[2], i16[2], f64[2]*3, f64[3], b[2], i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64",
+            "i8[2]:ro, i16[2], i16[2], f64[2]*3, f64[3]:ro, b[2]:ro, i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64"
         ),
         "_carrier_class": "i64",
         "_passes": "f64, f64, b",
-        "_support": (
-            "f64[3], f64[3], b[2], A1, i64, i64|lit(-1), b",
-            "f64[3], f64[3], b[2], i8[1]:A, i64, lit(-1), lit(True)|lit(False)",
-        ),
-        "_start_gains": (
-            "i8[2]:?, i16[2], i16[2], f64[2], f64[2], f64[3]:ro, b[2]:ro, i64[1], f64, f64, i64",
-            "i8[2]:?, i16[2], i16[2], f64[2], f64[2], f64[3], b[2], i64[1], f64, f64, i64",
-        ),
+        "_support": "f64[3], f64[3], b[2], A1, i64, i64, b",
+        "_start_gains": "i8[2]:ro, i16[2], i16[2], f64[2], f64[2], f64[3]:ro, b[2]:ro, i64[1], f64, f64, i64",
     },
     ZI="lit(0)|i64",
     A1="i8[1]:A|i8[1]",
@@ -335,7 +340,11 @@ def _table_is_finite(table):
 
 @kernel(overloads=_OVERLOADS["_fin_ninf_add"], cache=True, inline="always", nogil=True)
 def _fin_ninf_add(fin, ninf, val):
-    """Add ``val`` to a ``(finite_sum, ninf_count)`` accumulator; ``ninf = -1`` is a sticky sentinel for ``+inf``/``NaN``."""
+    """Add ``val`` to a ``(finite_sum, ninf_count)`` accumulator; ``ninf = -1`` is a sticky sentinel for ``+inf``/``NaN``.
+
+    Precondition: input genotype likelihoods are finite and non-negative, so ``val`` lies in ``[-inf, +inf)``.
+    Synthetic ``+inf`` or ``NaN`` entries collapse into the sticky sentinel ``ninf = -1`` and yield ``NaN``.
+    """
     if ninf < 0:
         return np.nan, np.int64(-1)
     if np.isfinite(val):
@@ -347,7 +356,11 @@ def _fin_ninf_add(fin, ninf, val):
 
 @kernel(overloads=_OVERLOADS["_fin_ninf_sub"], cache=True, inline="always", nogil=True)
 def _fin_ninf_sub(fin, ninf, val):
-    """Subtract a previously added ``val`` from ``(finite_sum, ninf_count)``; ``ninf = -1`` stays sticky."""
+    """Subtract a previously added ``val`` in ``[-inf, +inf)`` from ``(finite_sum, ninf_count)``.
+
+    Precondition: same finite non-negative likelihood contract as ``_fin_ninf_add``; ``ninf = -1`` stays sticky
+    even after subtracting the ``+inf``/``NaN`` term that triggered it.
+    """
     if ninf < 0:
         return np.nan, np.int64(-1)
     if np.isfinite(val):
@@ -425,7 +438,11 @@ def _row_flip_gain_o1(row, table, alleles, cur_fin, cur_ninf, alt_fin, alt_ninf,
 def _two_row_gain_o1(a, b, kind, table, alleles, cur_fin, cur_ninf, alt_fin, alt_ninf, p1, p2):
     """Exact O(1) two-row gain (swap ``kind == 0``, pair flip ``kind == 1``) after flipping disjoint called
     partner(s) ``p1``, ``p2`` (``-1``: none). Matches sequential ``flip(a) + flip(b)`` for ``kind == 1`` (so
-    ``table[a, b, 1] == -inf`` yields ``NaN``) and cancels the shared ``{a, b}`` dosage for ``kind == 0``."""
+    ``table[a, b, 1] == -inf`` yields ``NaN``) and cancels the shared ``{a, b}`` dosage for ``kind == 0``.
+
+    Precondition: ``table`` entries lie in ``[-inf, +inf)`` (logs of finite non-negative genotype likelihoods;
+    ``+inf`` or ``NaN`` entries trigger the sticky ``ninf = -1`` sentinel and return ``NaN``).
+    """
     xa, xb = np.int64(alleles[a]), np.int64(alleles[b])
     if xa < 0 or xb < 0 or (kind == 0) != (xa != xb):
         return -np.inf
@@ -784,6 +801,439 @@ def _start_gains(calls, first, second, mass_first, mass_second, likelihoods, obs
     return histogram
 
 
+@kernel(overloads=_OVERLOADS["_refit_tile"], cache=True, nogil=True)
+def _refit_tile(
+    tile,
+    calls,
+    first,
+    second,
+    mass_first,
+    mass_second,
+    pair_mass,
+    likelihoods,
+    observed,
+    evidence_sites,
+    thresholds,
+    sweeps,
+    reverse,
+    move_supporters,
+    fill_supporters,
+    cohort_alt,
+    signed,
+    release_log_odds,
+    refit,
+    gain,
+    guard,
+    cell_class,
+    certificate,
+):
+    founders, sites = calls.shape
+    samples = first.shape[0]
+    table = np.zeros((founders, founders, 3), dtype=np.float64)
+    together = np.zeros((founders, founders), dtype=np.bool_)
+    flipped = np.zeros(founders, dtype=np.bool_)
+    swapped = np.zeros(founders, dtype=np.bool_)
+    touched = np.zeros(founders, dtype=np.bool_)
+    cand_a = np.empty(founders * founders, dtype=np.int64)
+    cand_b = np.empty(founders * founders, dtype=np.int64)
+    cand_gain = np.empty(founders * founders, dtype=np.float64)
+    cand_thr = np.empty(founders * founders, dtype=np.float64)
+    cand_post = np.empty(founders * founders, dtype=np.float64)
+    cand_sup_a = np.empty(founders * founders, dtype=np.float64)
+    cand_sup_b = np.empty(founders * founders, dtype=np.float64)
+    cand_need_a = np.empty(founders * founders, dtype=np.bool_)
+    cand_need_b = np.empty(founders * founders, dtype=np.bool_)
+    threshold = np.empty(founders, dtype=np.float64)
+    withhold = np.zeros(founders, dtype=np.bool_)
+    cand_class = np.empty(founders * founders, dtype=np.int64)
+    cand_kind = np.empty(founders * founders, dtype=np.int64)
+    cand_n = np.empty(founders * founders, dtype=np.int64)
+    row_carriers = np.zeros(founders, dtype=np.float64)
+    favour = np.zeros((founders, founders, 6), dtype=np.float64)
+    favour_high = np.zeros((founders, founders, 4), dtype=np.float64)
+    pair_count = np.zeros((founders, founders), dtype=np.float64)
+    count_high = np.zeros((founders, founders), dtype=np.float64)
+    flip_gain = np.zeros(founders, dtype=np.float64)
+    sup_up = np.empty(founders, dtype=np.float64)
+    sup_dn = np.empty(founders, dtype=np.float64)
+    cur_fin = np.empty(founders, dtype=np.float64)
+    cur_ninf = np.empty(founders, dtype=np.int64)
+    alt_fin = np.empty(founders, dtype=np.float64)
+    alt_ninf = np.empty(founders, dtype=np.int64)
+    row_uses = np.zeros(founders, dtype=np.int64)
+    for site in range(tile * SITE_TILE, min(sites, (tile + 1) * SITE_TILE)):
+        table[:] = 0.0
+        together[:] = False
+        favour[:] = 0.0
+        favour_high[:] = 0.0
+        pair_count[:] = 0.0
+        count_high[:] = 0.0
+        column = evidence_sites[site]
+        carried = False
+        for sample in range(samples):
+            a, b = first[sample, site], second[sample, site]
+            if a < 0 or b < 0 or not observed[sample, column]:
+                continue
+            # Posterior masses (science.refit.weights.carrier_masses): of each track's row and of the pair.
+            mass_a, mass_b, mass_ab = mass_first[sample, site], mass_second[sample, site], pair_mass[sample, site]
+            if mass_ab <= 0.0 and mass_a <= 0.0 and mass_b <= 0.0:
+                continue
+            if a > b:
+                a, b = b, a
+                mass_a, mass_b = mass_b, mass_a
+            l0 = math.log(likelihoods[sample, column, 0])
+            l1 = math.log(likelihoods[sample, column, 1])
+            l2 = math.log(likelihoods[sample, column, 2])
+            table[a, b, 0] += l0
+            table[a, b, 1] += l1
+            table[a, b, 2] += l2
+            # Each favouring carrier counts its mass of the row whose cell it supports (a single-row change) or
+            # of the pair (the two-step change of a pair flip, which needs both rows).
+            if a == b:
+                if l2 - l0 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 0] += mass_a
+                elif l0 - l2 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 1] += mass_a
+            else:
+                if l1 - l0 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 0] += mass_a
+                    favour_high[a, b, 0] += mass_b
+                elif l0 - l1 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 1] += mass_a
+                    favour_high[a, b, 1] += mass_b
+                if l2 - l1 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 2] += mass_a
+                    favour_high[a, b, 2] += mass_b
+                elif l1 - l2 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 3] += mass_a
+                    favour_high[a, b, 3] += mass_b
+                # Two-step changes (a pair flip of two rows painted together): 2 over 0, 0 over 2.
+                if l2 - l0 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 4] += mass_ab
+                elif l0 - l2 > REFIT_TIE_QUANTUM:
+                    favour[a, b, 5] += mass_ab
+            together[a, b] = True
+            pair_count[a, b] += mass_a
+            if a != b:
+                count_high[a, b] += mass_b
+            carried = True
+        if not carried:
+            continue
+        # With zero likelihoods at epsilon=0, the flip-gain identity can evaluate inf - inf
+        # even when a swap has finite direct gain because its shared dosage is unchanged.
+        # Homozygote dosage 1 (table[a, a, 1]) is never read and does not trigger the non-finite path.
+        finite = _table_is_finite(table)
+        # Thresholds of the called cells, fixed at the painted state (ADVICE2 12.3).
+        for row in range(founders):
+            threshold[row] = np.inf
+            if refit[row, site] >= 0:
+                index = _carrier_class(_count(_carriers(pair_count, count_high, refit[:, site], row)))
+                cell_class[row, site] = index
+                if index >= 0:
+                    threshold[row] = thresholds[index]
+        last_moved = False
+        for _ in range(sweeps):
+            moved = False
+            flipped[:] = False
+            swapped[:] = False
+            # Flip phase: rounds of non-interacting flips judged against the round's start state.
+            while True:
+                n = 0
+                for row in range(founders):
+                    if flipped[row] or refit[row, site] < 0:
+                        continue
+                    delta = _flip_gain(table, refit[:, site], row)
+                    departs = refit[row, site] == calls[row, site]
+                    need_sup = (not signed) or departs
+                    required = threshold[row] if need_sup else -threshold[row]
+                    if _passes(delta, required, signed):
+                        sup = (
+                            _support(favour, favour_high, together, refit[:, site], row, np.int64(-1), refit[row, site] == 0)
+                            if (need_sup and move_supporters > 0)
+                            else 0.0
+                        )
+                        if (not need_sup) or _count(sup) >= move_supporters:
+                            cand_a[n] = row
+                            cand_gain[n] = delta
+                            cand_thr[n] = required
+                            cand_post[n] = delta - required
+                            cand_sup_a[n] = sup
+                            cand_need_a[n] = need_sup
+                            cand_n[n] = _count(_carriers(pair_count, count_high, refit[:, site], row))
+                            n += 1
+                if n == 0:
+                    break
+                order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
+                if n > 1 and not finite:
+                    _build_row_sums(table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf)
+                if n > 1 and _flip_conflicts_fast(
+                    table, refit, site, together, favour, favour_high, cand_a, cand_gain, cand_sup_a,
+                    cand_need_a, cand_class, order, n, cand_thr, move_supporters, touched, signed, finite,
+                    cur_fin, cur_ninf, alt_fin, alt_ninf,
+                ):
+                    for row in range(founders):
+                        if touched[row]:
+                            refit[row, site] = -1
+                            gain[row, site] = 0.0
+                            moved = True
+                    continue
+                touched[:] = False
+                for t in order:
+                    row = cand_a[t]
+                    if touched[row]:
+                        continue
+                    refit[row, site] = 1 - refit[row, site]
+                    gain[row, site] = cand_gain[t]
+                    flipped[row] = True
+                    moved = True
+                    _touch(touched, together, row)
+            # Two-row moves act on co-painted rows: unequal alleles swap, equal alleles flip jointly. Both
+            # change two cells and require twice the per-cell minimum gain. Rounds follow the flip-phase
+            # rule, with pairs in (a, b) order.
+            while True:
+                n = 0
+                for row in range(founders):
+                    if refit[row, site] >= 0:
+                        row_carriers[row] = _carriers(pair_count, count_high, refit[:, site], row)
+                        if finite:
+                            flip_gain[row] = _flip_gain(table, refit[:, site], row)
+                if not finite:
+                    _build_row_sums(table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf)
+                sup_ready = False
+                for a in range(founders):
+                    if swapped[a]:
+                        continue
+                    xa = refit[a, site]
+                    if xa < 0:
+                        continue
+                    for b in range(a + 1, founders):
+                        if swapped[b] or not together[a, b]:
+                            continue
+                        xb = refit[b, site]
+                        if xb < 0:
+                            continue
+                        kind = 0 if xa != xb else 1
+                        # Both rows flip: the joint gain is their flip gains plus the pair curvature.
+                        if finite:
+                            delta = flip_gain[a] + flip_gain[b] + _pair_curvature(table, refit[:, site], a, b)
+                        else:
+                            delta = _two_row_gain_o1(
+                                a, b, kind, table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf,
+                                np.int64(-1), np.int64(-1),
+                            )
+                        depart_a = xa == calls[a, site]
+                        depart_b = xb == calls[b, site]
+                        need_a = (not signed) or depart_a
+                        need_b = (not signed) or depart_b
+                        required = (threshold[a] if need_a else -threshold[a]) + (
+                            threshold[b] if need_b else -threshold[b]
+                        )
+                        if not _passes(delta, required, signed):
+                            continue
+                        # Support per cell (ADVICE2 15.1 item 7), at the round's start state: each departing cell
+                        # needs move_supporters of its own row's carriers favouring it; a sample painted with both
+                        # rows counts for both cells in a joint flip (its dosage changes 0 <-> 2) and for neither
+                        # in a swap (its dosage does not change). A return needs no support.
+                        if (need_a or need_b) and move_supporters > 0:
+                            if not sup_ready:
+                                for row in range(founders):
+                                    if refit[row, site] >= 0:
+                                        sup_up[row] = _support(favour, favour_high, together, refit[:, site], row,
+                                                               np.int64(-1), np.bool_(True))
+                                        sup_dn[row] = _support(favour, favour_high, together, refit[:, site], row,
+                                                               np.int64(-1), np.bool_(False))
+                                sup_ready = True
+                            up_a = xa == 0
+                            up_b = xb == 0
+                            support_a = (sup_up[a] if up_a else sup_dn[a]) - favour[
+                                a, b, 2 * xb + (0 if up_a else 1)
+                            ]
+                            support_b = (sup_up[b] if up_b else sup_dn[b]) - favour_high[
+                                a, b, 2 * xa + (0 if up_b else 1)
+                            ]
+                            if kind == 1:
+                                shared = favour[a, b, 4 if up_a else 5]
+                                support_a += shared
+                                support_b += shared
+                        else:
+                            support_a = 0.0
+                            support_b = 0.0
+                        if ((not need_a) or _count(support_a) >= move_supporters) and (
+                            (not need_b) or _count(support_b) >= move_supporters
+                        ):
+                            cand_thr[n] = required
+                            cand_post[n] = delta - required
+                            cand_a[n] = a
+                            cand_b[n] = b
+                            cand_kind[n] = kind
+                            cand_gain[n] = delta
+                            cand_sup_a[n] = support_a
+                            cand_sup_b[n] = support_b
+                            cand_need_a[n] = need_a
+                            cand_need_b[n] = need_b
+                            cand_n[n] = _count(row_carriers[a]) + _count(row_carriers[b])
+                            n += 1
+                if n == 0:
+                    break
+                order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
+                # Top-tie-class-first (C_1-first): check C_1 only if multi-member; otherwise apply the leading
+                # prefix of untouched singleton classes and stop before the first multi-member class.
+                c1_end = 1
+                while c1_end < n and cand_class[order[c1_end]] == cand_class[order[0]]:
+                    c1_end += 1
+                if c1_end > 1:
+                    if _swap_conflicts_fast(
+                        table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain,
+                        cand_sup_a, cand_sup_b, cand_need_a, cand_need_b, order, c1_end, cand_thr,
+                        move_supporters, touched, row_uses, signed, finite, cur_fin, cur_ninf, alt_fin, alt_ninf,
+                    ):
+                        for row in range(founders):
+                            if touched[row]:
+                                refit[row, site] = -1
+                                gain[row, site] = 0.0
+                                moved = True
+                        continue
+                    apply_end = c1_end
+                else:
+                    apply_end = 1
+                    while apply_end < n:
+                        if apply_end + 1 < n and cand_class[order[apply_end + 1]] == cand_class[order[apply_end]]:
+                            break
+                        apply_end += 1
+                touched[:] = False
+                for p in range(apply_end):
+                    t = order[p]
+                    a, b = cand_a[t], cand_b[t]
+                    if touched[a] or touched[b]:
+                        continue
+                    _apply_two_row(refit[:, site], a, b, cand_kind[t])
+                    gain[a, site] = cand_gain[t]
+                    gain[b, site] = cand_gain[t]
+                    swapped[a] = True
+                    swapped[b] = True
+                    moved = True
+                    _touch(touched, together, a)
+                    _touch(touched, together, b)
+            last_moved = moved
+            if not moved:
+                break
+        guard[site] = last_moved
+        if signed:
+            for row in range(founders):
+                if refit[row, site] < 0:
+                    continue
+                departs = refit[row, site] == calls[row, site]
+                required = threshold[row] if departs else -threshold[row]
+                if _passes(_flip_gain(table, refit[:, site], row), required, signed):
+                    if (not departs) or _count(_support(
+                        favour, favour_high, together, refit[:, site], row, np.int64(-1), refit[row, site] == 0
+                    )) >= move_supporters:
+                        certificate[0, site] += 1
+                    else:
+                        certificate[1, site] += 1
+        # Fills: cells unknown in the painted panel, decided against the post-sweep state
+        # and applied together (module docstring).
+        n = 0
+        for row in range(founders):
+            if calls[row, site] >= 0 or refit[row, site] >= 0:
+                continue
+            ll0 = 0.0
+            ll1 = 0.0
+            up = 0.0
+            down = 0.0
+            carriers = 0.0
+            if together[row, row]:
+                ll0 += table[row, row, 0]
+                ll1 += table[row, row, 2]
+                up += favour[row, row, 0]
+                down += favour[row, row, 1]
+                carriers += pair_count[row, row]
+            for partner in range(founders):
+                other = refit[partner, site]
+                if partner == row or other < 0:
+                    continue
+                lo, hi = min(row, partner), max(row, partner)
+                if not together[lo, hi]:
+                    continue
+                ll0 += table[lo, hi, other]
+                ll1 += table[lo, hi, other + 1]
+                if row == lo:
+                    up += favour[lo, hi, 2 * other]
+                    down += favour[lo, hi, 2 * other + 1]
+                    carriers += pair_count[lo, hi]
+                else:
+                    up += favour_high[lo, hi, 2 * other]
+                    down += favour_high[lo, hi, 2 * other + 1]
+                    carriers += count_high[lo, hi]
+            index = _carrier_class(_count(carriers))
+            if index < 0:
+                continue
+            # Posterior log odds of allele 1 with the cohort's allele frequency as the prior (ADVICE2 12.2).
+            rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
+            posterior = ll1 - ll0 + math.log(rho / (1.0 - rho))
+            if posterior > REFIT_TIE_QUANTUM and posterior >= thresholds[index] and _count(up) >= fill_supporters:
+                cand_a[n] = row
+                cand_b[n] = 1
+                cand_gain[n] = ll1 - ll0
+                cand_n[n] = index
+                n += 1
+            elif (
+                -posterior > REFIT_TIE_QUANTUM
+                and -posterior >= thresholds[index]
+                and _count(down) >= fill_supporters
+            ):
+                cand_a[n] = row
+                cand_b[n] = 0
+                cand_gain[n] = ll0 - ll1
+                cand_n[n] = index
+                n += 1
+        for t in range(n):
+            refit[cand_a[t], site] = cand_b[t]
+            gain[cand_a[t], site] = cand_gain[t]
+            cell_class[cand_a[t], site] = cand_n[t]
+        if signed and n > 0:
+            for row in range(founders):
+                if refit[row, site] < 0 or calls[row, site] < 0:
+                    continue
+                departs = refit[row, site] == calls[row, site]
+                required = threshold[row] if departs else -threshold[row]
+                if _passes(_flip_gain(table, refit[:, site], row), required, signed) and (
+                    (not departs)
+                    or _count(_support(favour, favour_high, together, refit[:, site], row, np.int64(-1),
+                                       refit[row, site] == 0))
+                    >= move_supporters
+                ):
+                    certificate[2, site] += 1
+        # Release: a cell the refit decides keeps its allele only when that allele's posterior log odds against
+        # the other reach ``release_log_odds`` (the error budget of a released call). For a called cell with a
+        # class prior, the prior favours the painted call (+t if kept, -t if changed); a fill has a flat prior;
+        # the carriers' reads add minus the flip gain. Every decision is taken against the same final allele
+        # column, then the failing cells are released unknown together (masking one cell first would drop the
+        # reads of carriers whose partner it is from the next row's gain). A called cell without a class prior
+        # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call here; the caller
+        # publishes a scored one (one carrier) unknown and keeps it in the inference panel (withhold_unidentified).
+        final_alleles = refit[:, site].copy()
+        for row in range(founders):
+            allele = final_alleles[row]
+            if allele < 0:
+                withhold[row] = False
+                continue
+            if calls[row, site] < 0:
+                # A24-10: use the cohort allele prior consistently with the fill step (0.0 when cohort_alt == 0.5).
+                rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
+                log_prior = math.log(rho / (1.0 - rho))
+                prior = log_prior if allele == 1 else -log_prior
+            elif np.isfinite(threshold[row]):
+                prior = threshold[row] if allele == calls[row, site] else -threshold[row]
+            else:
+                withhold[row] = False
+                continue
+            # Undefined odds (both alleles at zero likelihood, reachable only with a zero-rate channel) withhold.
+            withhold[row] = not (prior - _flip_gain(table, final_alleles, row) >= release_log_odds)
+        for row in range(founders):
+            if withhold[row]:
+                refit[row, site] = -1
+
 @kernel(overloads=_OVERLOADS["_refit_kernel"], cache=True, parallel=True, nogil=True)
 def _refit_kernel(
     calls,
@@ -848,7 +1298,6 @@ def _refit_kernel(
     site. SITE_TILE-site tiles in parallel.
     """
     founders, sites = calls.shape
-    samples = first.shape[0]
     refit = calls.copy()
     gain = np.zeros((founders, sites), dtype=np.float64)
     guard = np.zeros(sites, dtype=np.bool_)
@@ -859,410 +1308,12 @@ def _refit_kernel(
     certificate = np.zeros((3, sites), dtype=np.int32)
     tiles = (sites + SITE_TILE - 1) // SITE_TILE
     for tile in prange(tiles):
-        table = np.zeros((founders, founders, 3), dtype=np.float64)
-        together = np.zeros((founders, founders), dtype=np.bool_)
-        flipped = np.zeros(founders, dtype=np.bool_)
-        swapped = np.zeros(founders, dtype=np.bool_)
-        touched = np.zeros(founders, dtype=np.bool_)
-        cand_a = np.empty(founders * founders, dtype=np.int64)
-        cand_b = np.empty(founders * founders, dtype=np.int64)
-        cand_gain = np.empty(founders * founders, dtype=np.float64)
-        cand_thr = np.empty(founders * founders, dtype=np.float64)
-        cand_post = np.empty(founders * founders, dtype=np.float64)
-        cand_sup_a = np.empty(founders * founders, dtype=np.float64)
-        cand_sup_b = np.empty(founders * founders, dtype=np.float64)
-        cand_need_a = np.empty(founders * founders, dtype=np.bool_)
-        cand_need_b = np.empty(founders * founders, dtype=np.bool_)
-        threshold = np.empty(founders, dtype=np.float64)
-        withhold = np.zeros(founders, dtype=np.bool_)
-        cand_class = np.empty(founders * founders, dtype=np.int64)
-        cand_kind = np.empty(founders * founders, dtype=np.int64)
-        cand_n = np.empty(founders * founders, dtype=np.int64)
-        row_carriers = np.zeros(founders, dtype=np.float64)
-        favour = np.zeros((founders, founders, 6), dtype=np.float64)
-        favour_high = np.zeros((founders, founders, 4), dtype=np.float64)
-        pair_count = np.zeros((founders, founders), dtype=np.float64)
-        count_high = np.zeros((founders, founders), dtype=np.float64)
-        flip_gain = np.zeros(founders, dtype=np.float64)
-        sup_up = np.empty(founders, dtype=np.float64)
-        sup_dn = np.empty(founders, dtype=np.float64)
-        cur_fin = np.empty(founders, dtype=np.float64)
-        cur_ninf = np.empty(founders, dtype=np.int64)
-        alt_fin = np.empty(founders, dtype=np.float64)
-        alt_ninf = np.empty(founders, dtype=np.int64)
-        row_uses = np.zeros(founders, dtype=np.int64)
-        for site in range(tile * SITE_TILE, min(sites, (tile + 1) * SITE_TILE)):
-            table[:] = 0.0
-            together[:] = False
-            favour[:] = 0.0
-            favour_high[:] = 0.0
-            pair_count[:] = 0.0
-            count_high[:] = 0.0
-            column = evidence_sites[site]
-            carried = False
-            for sample in range(samples):
-                a, b = first[sample, site], second[sample, site]
-                if a < 0 or b < 0 or not observed[sample, column]:
-                    continue
-                # Posterior masses (science.refit.weights.carrier_masses): of each track's row and of the pair.
-                mass_a, mass_b, mass_ab = mass_first[sample, site], mass_second[sample, site], pair_mass[sample, site]
-                if mass_ab <= 0.0 and mass_a <= 0.0 and mass_b <= 0.0:
-                    continue
-                if a > b:
-                    a, b = b, a
-                    mass_a, mass_b = mass_b, mass_a
-                l0 = math.log(likelihoods[sample, column, 0])
-                l1 = math.log(likelihoods[sample, column, 1])
-                l2 = math.log(likelihoods[sample, column, 2])
-                table[a, b, 0] += l0
-                table[a, b, 1] += l1
-                table[a, b, 2] += l2
-                # Each favouring carrier counts its mass of the row whose cell it supports (a single-row change) or
-                # of the pair (the two-step change of a pair flip, which needs both rows).
-                if a == b:
-                    if l2 - l0 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 0] += mass_a
-                    elif l0 - l2 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 1] += mass_a
-                else:
-                    if l1 - l0 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 0] += mass_a
-                        favour_high[a, b, 0] += mass_b
-                    elif l0 - l1 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 1] += mass_a
-                        favour_high[a, b, 1] += mass_b
-                    if l2 - l1 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 2] += mass_a
-                        favour_high[a, b, 2] += mass_b
-                    elif l1 - l2 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 3] += mass_a
-                        favour_high[a, b, 3] += mass_b
-                    # Two-step changes (a pair flip of two rows painted together): 2 over 0, 0 over 2.
-                    if l2 - l0 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 4] += mass_ab
-                    elif l0 - l2 > REFIT_TIE_QUANTUM:
-                        favour[a, b, 5] += mass_ab
-                together[a, b] = True
-                pair_count[a, b] += mass_a
-                if a != b:
-                    count_high[a, b] += mass_b
-                carried = True
-            if not carried:
-                continue
-            # With zero likelihoods at epsilon=0, the flip-gain identity can evaluate inf - inf
-            # even when a swap has finite direct gain because its shared dosage is unchanged.
-            # Homozygote dosage 1 (table[a, a, 1]) is never read and does not trigger the non-finite path.
-            finite = _table_is_finite(table)
-            # Thresholds of the called cells, fixed at the painted state (ADVICE2 12.3).
-            for row in range(founders):
-                threshold[row] = np.inf
-                if refit[row, site] >= 0:
-                    index = _carrier_class(_count(_carriers(pair_count, count_high, refit[:, site], row)))
-                    cell_class[row, site] = index
-                    if index >= 0:
-                        threshold[row] = thresholds[index]
-            last_moved = False
-            for _ in range(sweeps):
-                moved = False
-                flipped[:] = False
-                swapped[:] = False
-                # Flip phase: rounds of non-interacting flips judged against the round's start state.
-                while True:
-                    n = 0
-                    for row in range(founders):
-                        if flipped[row] or refit[row, site] < 0:
-                            continue
-                        delta = _flip_gain(table, refit[:, site], row)
-                        departs = refit[row, site] == calls[row, site]
-                        need_sup = (not signed) or departs
-                        required = threshold[row] if need_sup else -threshold[row]
-                        if _passes(delta, required, signed):
-                            sup = (
-                                _support(favour, favour_high, together, refit[:, site], row, -1, refit[row, site] == 0)
-                                if (need_sup and move_supporters > 0)
-                                else 0.0
-                            )
-                            if (not need_sup) or _count(sup) >= move_supporters:
-                                cand_a[n] = row
-                                cand_gain[n] = delta
-                                cand_thr[n] = required
-                                cand_post[n] = delta - required
-                                cand_sup_a[n] = sup
-                                cand_need_a[n] = need_sup
-                                cand_n[n] = _count(_carriers(pair_count, count_high, refit[:, site], row))
-                                n += 1
-                    if n == 0:
-                        break
-                    order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
-                    if n > 1 and not finite:
-                        _build_row_sums(table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf)
-                    if n > 1 and _flip_conflicts_fast(
-                        table, refit, site, together, favour, favour_high, cand_a, cand_gain, cand_sup_a,
-                        cand_need_a, cand_class, order, n, cand_thr, move_supporters, touched, signed, finite,
-                        cur_fin, cur_ninf, alt_fin, alt_ninf,
-                    ):
-                        for row in range(founders):
-                            if touched[row]:
-                                refit[row, site] = -1
-                                gain[row, site] = 0.0
-                                moved = True
-                        continue
-                    touched[:] = False
-                    for t in order:
-                        row = cand_a[t]
-                        if touched[row]:
-                            continue
-                        refit[row, site] = 1 - refit[row, site]
-                        gain[row, site] = cand_gain[t]
-                        flipped[row] = True
-                        moved = True
-                        _touch(touched, together, row)
-                # Two-row moves act on co-painted rows: unequal alleles swap, equal alleles flip jointly. Both
-                # change two cells and require twice the per-cell minimum gain. Rounds follow the flip-phase
-                # rule, with pairs in (a, b) order.
-                while True:
-                    n = 0
-                    for row in range(founders):
-                        if refit[row, site] >= 0:
-                            row_carriers[row] = _carriers(pair_count, count_high, refit[:, site], row)
-                            if finite:
-                                flip_gain[row] = _flip_gain(table, refit[:, site], row)
-                    if not finite:
-                        _build_row_sums(table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf)
-                    sup_ready = False
-                    for a in range(founders):
-                        if swapped[a]:
-                            continue
-                        xa = refit[a, site]
-                        if xa < 0:
-                            continue
-                        for b in range(a + 1, founders):
-                            if swapped[b] or not together[a, b]:
-                                continue
-                            xb = refit[b, site]
-                            if xb < 0:
-                                continue
-                            kind = 0 if xa != xb else 1
-                            # Both rows flip: the joint gain is their flip gains plus the pair curvature.
-                            if finite:
-                                delta = flip_gain[a] + flip_gain[b] + _pair_curvature(table, refit[:, site], a, b)
-                            else:
-                                delta = _two_row_gain_o1(
-                                    a, b, kind, table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf,
-                                    np.int64(-1), np.int64(-1),
-                                )
-                            depart_a = xa == calls[a, site]
-                            depart_b = xb == calls[b, site]
-                            need_a = (not signed) or depart_a
-                            need_b = (not signed) or depart_b
-                            required = (threshold[a] if need_a else -threshold[a]) + (
-                                threshold[b] if need_b else -threshold[b]
-                            )
-                            if not _passes(delta, required, signed):
-                                continue
-                            # Support per cell (ADVICE2 15.1 item 7), at the round's start state: each departing cell
-                            # needs move_supporters of its own row's carriers favouring it; a sample painted with both
-                            # rows counts for both cells in a joint flip (its dosage changes 0 <-> 2) and for neither
-                            # in a swap (its dosage does not change). A return needs no support.
-                            if (need_a or need_b) and move_supporters > 0:
-                                if not sup_ready:
-                                    for row in range(founders):
-                                        if refit[row, site] >= 0:
-                                            sup_up[row] = _support(favour, favour_high, together, refit[:, site], row,
-                                                                   -1, True)
-                                            sup_dn[row] = _support(favour, favour_high, together, refit[:, site], row,
-                                                                   -1, False)
-                                    sup_ready = True
-                                up_a = xa == 0
-                                up_b = xb == 0
-                                support_a = (sup_up[a] if up_a else sup_dn[a]) - favour[
-                                    a, b, 2 * xb + (0 if up_a else 1)
-                                ]
-                                support_b = (sup_up[b] if up_b else sup_dn[b]) - favour_high[
-                                    a, b, 2 * xa + (0 if up_b else 1)
-                                ]
-                                if kind == 1:
-                                    shared = favour[a, b, 4 if up_a else 5]
-                                    support_a += shared
-                                    support_b += shared
-                            else:
-                                support_a = 0.0
-                                support_b = 0.0
-                            if ((not need_a) or _count(support_a) >= move_supporters) and (
-                                (not need_b) or _count(support_b) >= move_supporters
-                            ):
-                                cand_thr[n] = required
-                                cand_post[n] = delta - required
-                                cand_a[n] = a
-                                cand_b[n] = b
-                                cand_kind[n] = kind
-                                cand_gain[n] = delta
-                                cand_sup_a[n] = support_a
-                                cand_sup_b[n] = support_b
-                                cand_need_a[n] = need_a
-                                cand_need_b[n] = need_b
-                                cand_n[n] = _count(row_carriers[a]) + _count(row_carriers[b])
-                                n += 1
-                    if n == 0:
-                        break
-                    order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
-                    # Top-tie-class-first (C_1-first): check C_1 only if multi-member; otherwise apply the leading
-                    # prefix of untouched singleton classes and stop before the first multi-member class.
-                    c1_end = 1
-                    while c1_end < n and cand_class[order[c1_end]] == cand_class[order[0]]:
-                        c1_end += 1
-                    if c1_end > 1:
-                        if _swap_conflicts_fast(
-                            table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain,
-                            cand_sup_a, cand_sup_b, cand_need_a, cand_need_b, order, c1_end, cand_thr,
-                            move_supporters, touched, row_uses, signed, finite, cur_fin, cur_ninf, alt_fin, alt_ninf,
-                        ):
-                            for row in range(founders):
-                                if touched[row]:
-                                    refit[row, site] = -1
-                                    gain[row, site] = 0.0
-                                    moved = True
-                            continue
-                        apply_end = c1_end
-                    else:
-                        apply_end = 1
-                        while apply_end < n:
-                            if apply_end + 1 < n and cand_class[order[apply_end + 1]] == cand_class[order[apply_end]]:
-                                break
-                            apply_end += 1
-                    touched[:] = False
-                    for p in range(apply_end):
-                        t = order[p]
-                        a, b = cand_a[t], cand_b[t]
-                        if touched[a] or touched[b]:
-                            continue
-                        _apply_two_row(refit[:, site], a, b, cand_kind[t])
-                        gain[a, site] = cand_gain[t]
-                        gain[b, site] = cand_gain[t]
-                        swapped[a] = True
-                        swapped[b] = True
-                        moved = True
-                        _touch(touched, together, a)
-                        _touch(touched, together, b)
-                last_moved = moved
-                if not moved:
-                    break
-            guard[site] = last_moved
-            if signed:
-                for row in range(founders):
-                    if refit[row, site] < 0:
-                        continue
-                    departs = refit[row, site] == calls[row, site]
-                    required = threshold[row] if departs else -threshold[row]
-                    if _passes(_flip_gain(table, refit[:, site], row), required, signed):
-                        if (not departs) or _count(_support(
-                            favour, favour_high, together, refit[:, site], row, -1, refit[row, site] == 0
-                        )) >= move_supporters:
-                            certificate[0, site] += 1
-                        else:
-                            certificate[1, site] += 1
-            # Fills: cells unknown in the painted panel, decided against the post-sweep state
-            # and applied together (module docstring).
-            n = 0
-            for row in range(founders):
-                if calls[row, site] >= 0 or refit[row, site] >= 0:
-                    continue
-                ll0 = 0.0
-                ll1 = 0.0
-                up = 0.0
-                down = 0.0
-                carriers = 0.0
-                if together[row, row]:
-                    ll0 += table[row, row, 0]
-                    ll1 += table[row, row, 2]
-                    up += favour[row, row, 0]
-                    down += favour[row, row, 1]
-                    carriers += pair_count[row, row]
-                for partner in range(founders):
-                    other = refit[partner, site]
-                    if partner == row or other < 0:
-                        continue
-                    lo, hi = min(row, partner), max(row, partner)
-                    if not together[lo, hi]:
-                        continue
-                    ll0 += table[lo, hi, other]
-                    ll1 += table[lo, hi, other + 1]
-                    if row == lo:
-                        up += favour[lo, hi, 2 * other]
-                        down += favour[lo, hi, 2 * other + 1]
-                        carriers += pair_count[lo, hi]
-                    else:
-                        up += favour_high[lo, hi, 2 * other]
-                        down += favour_high[lo, hi, 2 * other + 1]
-                        carriers += count_high[lo, hi]
-                index = _carrier_class(_count(carriers))
-                if index < 0:
-                    continue
-                # Posterior log odds of allele 1 with the cohort's allele frequency as the prior (ADVICE2 12.2).
-                rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
-                posterior = ll1 - ll0 + math.log(rho / (1.0 - rho))
-                if posterior > REFIT_TIE_QUANTUM and posterior >= thresholds[index] and _count(up) >= fill_supporters:
-                    cand_a[n] = row
-                    cand_b[n] = 1
-                    cand_gain[n] = ll1 - ll0
-                    cand_n[n] = index
-                    n += 1
-                elif (
-                    -posterior > REFIT_TIE_QUANTUM
-                    and -posterior >= thresholds[index]
-                    and _count(down) >= fill_supporters
-                ):
-                    cand_a[n] = row
-                    cand_b[n] = 0
-                    cand_gain[n] = ll0 - ll1
-                    cand_n[n] = index
-                    n += 1
-            for t in range(n):
-                refit[cand_a[t], site] = cand_b[t]
-                gain[cand_a[t], site] = cand_gain[t]
-                cell_class[cand_a[t], site] = cand_n[t]
-            if signed and n > 0:
-                for row in range(founders):
-                    if refit[row, site] < 0 or calls[row, site] < 0:
-                        continue
-                    departs = refit[row, site] == calls[row, site]
-                    required = threshold[row] if departs else -threshold[row]
-                    if _passes(_flip_gain(table, refit[:, site], row), required, signed) and (
-                        (not departs)
-                        or _count(_support(favour, favour_high, together, refit[:, site], row, -1,
-                                           refit[row, site] == 0))
-                        >= move_supporters
-                    ):
-                        certificate[2, site] += 1
-            # Release: a cell the refit decides keeps its allele only when that allele's posterior log odds against
-            # the other reach ``release_log_odds`` (the error budget of a released call). For a called cell with a
-            # class prior, the prior favours the painted call (+t if kept, -t if changed); a fill has a flat prior;
-            # the carriers' reads add minus the flip gain. Every decision is taken against the same final allele
-            # column, then the failing cells are released unknown together (masking one cell first would drop the
-            # reads of carriers whose partner it is from the next row's gain). A called cell without a class prior
-            # (one carrier, or no carrier) is not the refit's to decide and keeps its upstream call here; the caller
-            # publishes a scored one (one carrier) unknown and keeps it in the inference panel (withhold_unidentified).
-            final_alleles = refit[:, site].copy()
-            for row in range(founders):
-                allele = final_alleles[row]
-                if allele < 0:
-                    withhold[row] = False
-                    continue
-                if calls[row, site] < 0:
-                    # A24-10: use the cohort allele prior consistently with the fill step (0.0 when cohort_alt == 0.5).
-                    rho = min(max(cohort_alt[column], 1e-12), 1.0 - 1e-12)
-                    log_prior = math.log(rho / (1.0 - rho))
-                    prior = log_prior if allele == 1 else -log_prior
-                elif np.isfinite(threshold[row]):
-                    prior = threshold[row] if allele == calls[row, site] else -threshold[row]
-                else:
-                    withhold[row] = False
-                    continue
-                # Undefined odds (both alleles at zero likelihood, reachable only with a zero-rate channel) withhold.
-                withhold[row] = not (prior - _flip_gain(table, final_alleles, row) >= release_log_odds)
-            for row in range(founders):
-                if withhold[row]:
-                    refit[row, site] = -1
+        _refit_tile(
+            np.int64(tile), calls, first, second, mass_first, mass_second, pair_mass,
+            likelihoods, observed, evidence_sites, thresholds, sweeps, reverse,
+            move_supporters, fill_supporters, cohort_alt, signed, release_log_odds,
+            refit, gain, guard, cell_class, certificate,
+        )
     return refit, gain, guard, cell_class, certificate
 
 
@@ -1294,6 +1345,14 @@ def _masses(first: np.ndarray, masses: np.ndarray | None) -> np.ndarray:
     return np.array(masses, dtype=np.float64, order="C")
 
 
+def _match_lik_obs(likelihoods: np.ndarray, observed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return zero-copy read-only C-contiguous views of ``likelihoods`` and ``observed`` for single ``:ro`` overloads."""
+    return (
+        ro_view(np.ascontiguousarray(likelihoods, dtype=np.float64)),
+        ro_view(np.ascontiguousarray(observed, dtype=np.bool_)),
+    )
+
+
 def start_gain_histogram(
     calls: np.ndarray,
     first: np.ndarray,
@@ -1307,18 +1366,19 @@ def start_gain_histogram(
     """int64 [classes, bins]: the painted panel's start-state single-flip gains by carrier class (_start_gains),
     bins of GAIN_BIN_WIDTH nats over [-GAIN_LIMIT, GAIN_LIMIT], the classes of the expected carrier counts;
     arguments as refit_alleles."""
-    first = np.ascontiguousarray(first, dtype=np.int16)
+    first = np.require(first, dtype=np.int16, requirements=("C", "W"))
     bins = int(round(2.0 * GAIN_LIMIT / GAIN_BIN_WIDTH))
     mass_first, mass_second = _masses(first, mass_first), _masses(first, mass_second)
+    lik, obs = _match_lik_obs(likelihoods, observed)
     histogram = _start_gains(
-        np.ascontiguousarray(calls, dtype=np.int8),
-        np.ascontiguousarray(first, dtype=np.int16),
-        np.ascontiguousarray(second, dtype=np.int16),
+        ro_view(np.ascontiguousarray(calls, dtype=np.int8)),
+        first,
+        np.require(second, dtype=np.int16, requirements=("C", "W")),
         mass_first,
         mass_second,
-        likelihoods,
-        np.ascontiguousarray(observed, dtype=np.bool_),
-        np.ascontiguousarray(evidence_sites, dtype=np.int64),
+        lik,
+        obs,
+        np.require(evidence_sites, dtype=np.int64, requirements=("C", "W")),
         -GAIN_LIMIT,
         GAIN_BIN_WIDTH,
         bins,
@@ -1450,7 +1510,7 @@ def refit_alleles(
 
     ``first``/``second`` int16[N, L]: founder rows of the two painted tracks at
     each panel site (-1 unknown); ``likelihoods`` float64[N, L_e, 3] the
-    mixed likelihoods (science.shared.observation) and ``observed`` bool[N, L_e] on the evidence site axis;
+    finite non-negative mixed likelihoods (science.shared.observation; logs lie in ``[-inf, +inf)``) and ``observed`` bool[N, L_e] on the evidence site axis;
     ``evidence_sites`` int64[L] maps panel sites to it; ``thresholds`` float64 [7] per carrier class
     (class_priors); ``release_log_odds``: a carried called cell is released only when its allele's posterior log odds
     against the other reach it (the error budget of a released call; -inf releases every cell); ``cohort_alt`` float64 [L_e] the cohort alternative-allele frequency (the fills' prior);
@@ -1465,23 +1525,24 @@ def refit_alleles(
     last gain), the sweep-guard sites, the carrier class of every cell and the residual certificate int32 [3, L]
     (_refit_kernel).
     """
-    first = np.ascontiguousarray(first, dtype=np.int16)
+    first = np.require(first, dtype=np.int16, requirements=("C", "W"))
+    lik, obs = _match_lik_obs(likelihoods, observed)
     return _refit_kernel(
-        np.ascontiguousarray(calls, dtype=np.int8),
+        ro_view(np.ascontiguousarray(calls, dtype=np.int8)),
         first,
-        np.ascontiguousarray(second, dtype=np.int16),
+        np.require(second, dtype=np.int16, requirements=("C", "W")),
         _masses(first, mass_first),
         _masses(first, mass_second),
         _masses(first, pair_mass),
-        likelihoods,
-        np.ascontiguousarray(observed, dtype=np.bool_),
-        np.ascontiguousarray(evidence_sites, dtype=np.int64),
-        np.ascontiguousarray(thresholds, dtype=np.float64),
+        lik,
+        obs,
+        np.require(evidence_sites, dtype=np.int64, requirements=("C", "W")),
+        np.require(thresholds, dtype=np.float64, requirements=("C", "W")),
         int(coordinate_sweeps),
         bool(reverse),
         int(min_supporters),
         int(min_supporters if fill_supporters is None else fill_supporters),
-        np.ascontiguousarray(cohort_alt, dtype=np.float64),
+        np.require(cohort_alt, dtype=np.float64, requirements=("C", "W")),
         bool(signed),
         float(release_log_odds),
     )

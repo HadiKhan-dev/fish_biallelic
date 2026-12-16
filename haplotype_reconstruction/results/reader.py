@@ -9,8 +9,11 @@ I/O here. Each stage owns its product decoder and expected derivation.
 from __future__ import annotations
 
 import importlib
+import os
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +25,13 @@ from ..core.ties import TieCount, TieCounts
 from ..stages.analysis.records import DEFINITION
 from ..stages.analysis.records import location as analysis_location
 from ..stages.catalog import STAGES
-from ..stages.inputs.protocol import ProductInputs, ProductReader
+from ..stages.inputs.protocol import (
+    ProductInputs,
+    ProductReader,
+    _location_cache_key,
+    _record_token_key,
+    analysis_contigs,
+)
 from ..store.container import CheckpointMismatch
 from ..store.namespace import StoreLocation
 from ..store.protocol import _check as _check_envelope
@@ -161,6 +170,77 @@ def _raw_tie_counts(payload: Any) -> TieCounts:
     )
 
 
+_RESTORED_RESULTS_CACHE_MAX = 32
+_RESTORED_RESULTS_CACHE: OrderedDict[tuple[Any, ...], Results] = OrderedDict()
+_RESTORED_RESULTS_LOCK = threading.Lock()
+
+
+def _restore_results(root: Path, location: Any, nthreads: Any) -> Results:
+    """Reopen a pickled Results reader without transferring ``_manifest``, caching live readers per process."""
+    cache_key: tuple[Any, ...] | None = None
+    store: CheckpointStore | None = None
+    token_key = None
+    try:
+        hash(nthreads)
+        store = CheckpointStore(location, nthreads=nthreads)
+        token_key = _record_token_key(store.run, "manifest/run")
+        if token_key is not None:
+            cache_key = (
+                os.path.realpath(os.fspath(root)),
+                _location_cache_key(store.location),
+                nthreads,
+                token_key,
+            )
+    except (OSError, TypeError):
+        cache_key = None
+    if cache_key is not None:
+        with _RESTORED_RESULTS_LOCK:
+            hit = _RESTORED_RESULTS_CACHE.get(cache_key)
+            if hit is not None:
+                _RESTORED_RESULTS_CACHE.move_to_end(cache_key)
+                return hit
+    exclude = None if isinstance(location, StoreLocation) else ()
+    reader = Results(root, checkpoints=location, nthreads=nthreads, exclude_contigs=exclude)
+    if cache_key is not None and store is not None and _record_token_key(store.run, "manifest/run") == token_key:
+        with _RESTORED_RESULTS_LOCK:
+            _RESTORED_RESULTS_CACHE[cache_key] = reader
+            _RESTORED_RESULTS_CACHE.move_to_end(cache_key)
+            if len(_RESTORED_RESULTS_CACHE) > _RESTORED_RESULTS_CACHE_MAX:
+                _RESTORED_RESULTS_CACHE.popitem(last=False)
+    return reader
+
+
+def _simulation_manifest_key(run_file: Any, key: str) -> tuple[Any, ...] | None:
+    """Return a lightweight invalidation token for ``simulation/manifest``, or None for unindexed fakes."""
+    info_fn = getattr(run_file, "info", None)
+    if not callable(info_fn):
+        return None
+    try:
+        info = info_fn(key)
+    except (OSError, AttributeError, TypeError):
+        return None
+    if info is None:
+        return None
+    info_identity = getattr(info, "identity", None)
+    if not isinstance(info_identity, str) or not info_identity:
+        return None
+    path = getattr(run_file, "path", None)
+    path_key: Any = None
+    if path is not None:
+        path_str = os.fspath(path)
+        try:
+            st = os.stat(path_str)
+            path_key = (str(path_str), st.st_dev, st.st_ino)
+        except OSError:
+            path_key = str(path_str)
+    return (
+        path_key,
+        info_identity,
+        getattr(info, "offset", None),
+        getattr(info, "stored_bytes", None),
+    )
+
+
 class Results(ProductInputs):
     """Lazy, read-only access to an initialized run, including unfinished contigs.
 
@@ -191,23 +271,41 @@ class Results(ProductInputs):
             if not self.checkpoints.is_dir():
                 raise SettingsError(f"{self.root}: run has not been initialized; use haplotypes init")
             location = self.checkpoints
-            store = CheckpointStore(location, nthreads=nthreads)
-            manifest = store.manifest("run")
-            if manifest is not None:
-                if exclude_contigs is None:
-                    active = active_exclusions(self.root)
-                    exclude_contigs = () if active is None else active
-                selection = AnalysisContigs(tuple(manifest["contigs"]), tuple(exclude_contigs))
-                if selection.excluded:
-                    definition = store.control(DEFINITION + selection.namespace)
-                    if definition is None:
-                        raise SettingsError("this included-contig set has not been run")
-                    location = analysis_location(location, selection)
+            if exclude_contigs is None or bool(exclude_contigs):
+                store = CheckpointStore(location, nthreads=nthreads)
+                manifest = store.manifest("run")
+                if manifest is not None:
+                    if exclude_contigs is None:
+                        active = active_exclusions(self.root)
+                        exclude_contigs = () if active is None else active
+                    selection = AnalysisContigs(tuple(manifest["contigs"]), tuple(exclude_contigs))
+                    if selection.excluded:
+                        definition = store.control(DEFINITION + selection.namespace)
+                        if definition is None:
+                            raise SettingsError("this included-contig set has not been run")
+                        location = analysis_location(location, selection)
+        self._nthreads = nthreads
+        self._analysis_cache: tuple[Any, AnalysisContigs] | None = None
+        self._input_sample_ids_cache: tuple[Any, tuple[str, ...] | None] | None = None
+        self._simulation_manifest_cache: tuple[tuple[Any, ...], Any, Any] | None = None
+        self._simulation_source_digest_cache: tuple[int, Any, str] | None = None
         super().__init__(location, nthreads=nthreads)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        if type(self) is not Results or not isinstance(getattr(self, "_store", None), CheckpointStore):
+            return super().__reduce__()
+        return (_restore_results, (self.root, self.checkpoint_location, getattr(self, "_nthreads", 1)))
 
     @property
     def analysis(self) -> AnalysisContigs:
-        return AnalysisContigs.from_manifest(self._manifest)
+        manifest = self._manifest
+        cached = getattr(self, "_analysis_cache", None)
+        if cached is not None and cached[0] is manifest:
+            return cached[1]
+        value = analysis_contigs(manifest)
+        if getattr(manifest, "_is_frozen_manifest", False):
+            self._analysis_cache = (manifest, value)
+        return value
 
     @property
     def contigs(self) -> tuple[str, ...]:
@@ -222,7 +320,14 @@ class Results(ProductInputs):
     @property
     def input_sample_ids(self) -> tuple[str, ...] | None:
         """Original source columns, for rendering only; scientific records keep canonical order."""
-        return recorded_input_order(self._manifest)
+        manifest = self._manifest
+        cached = getattr(self, "_input_sample_ids_cache", None)
+        if cached is not None and cached[0] is manifest:
+            return cached[1]
+        value = recorded_input_order(manifest)
+        if getattr(manifest, "_is_frozen_manifest", False):
+            self._input_sample_ids_cache = (manifest, value)
+        return value
 
     def _has(self, contig: str | None, prefix: str) -> bool:
         file = self._file(contig)
@@ -412,17 +517,51 @@ class Results(ProductInputs):
             return None
         from ..stages.inputs import simulation_records as simulation
 
+        manifest = self._manifest
+        frozen = bool(getattr(manifest, "_is_frozen_manifest", False))
+        run_file = getattr(self._store, "run", None)
+        cache_key = None if run_file is None or not frozen else _simulation_manifest_key(run_file, simulation.MANIFEST)
+        if cache_key is not None:
+            cached = getattr(self, "_simulation_manifest_cache", None)
+            if cached is not None and cached[0] == cache_key and cached[2] is manifest:
+                return cached[1]
         saved = simulation.load_manifest(self._store)
         if saved is None:
             return None
-        source = self._manifest["source"]
+        source = manifest["source"]
         if (
             saved.identity != source["input_identity"]
-            or saved.seed != self._manifest["realised_seeds"]["simulation"]
-            or tuple(saved.contigs) != tuple(self._manifest["contigs"])
+            or saved.seed != manifest["realised_seeds"]["simulation"]
+            or tuple(saved.contigs) != tuple(manifest["contigs"])
         ):
             raise CheckpointMismatch("simulation manifest differs from the initialized source; use a new output root")
+        if cache_key is not None and _simulation_manifest_key(run_file, simulation.MANIFEST) == cache_key:
+            from ..contracts.payload import _freeze_immutable
+
+            updates: dict[str, Any] = {}
+            frozen_identity = _freeze_immutable(saved.identity)
+            if frozen_identity is not saved.identity:
+                updates["identity"] = frozen_identity
+            if hasattr(saved, "stocks"):
+                frozen_stocks = _freeze_immutable(saved.stocks)
+                if frozen_stocks is not saved.stocks:
+                    updates["stocks"] = frozen_stocks
+            if not updates:
+                self._simulation_manifest_cache = (cache_key, saved, manifest)
+            elif is_dataclass(saved) and not isinstance(saved, type):
+                saved = replace(saved, **updates)
+                self._simulation_manifest_cache = (cache_key, saved, manifest)
         return saved
+
+    def _simulation_source_digest(self, saved: Any) -> str:
+        cached = getattr(self, "_simulation_source_digest_cache", None)
+        if cached is not None and cached[0] == id(saved) and cached[1] is saved:
+            return cached[2]
+        digest = json_digest(saved.identity)
+        cached_manifest = getattr(self, "_simulation_manifest_cache", None)
+        if cached_manifest is not None and cached_manifest[1] is saved:
+            self._simulation_source_digest_cache = (id(saved), saved, digest)
+        return digest
 
     def simulation_truth(self, contig: str) -> ContigTruth:
         """Decode only the requested truth contig under its initialized source identity."""
@@ -432,7 +571,16 @@ class Results(ProductInputs):
             raise InputError(f"{self.root}: no simulation manifest")
         from ..stages.inputs import simulation_records as simulation
 
-        identity = json_digest(dict(source=saved.identity, contig=contig))
+        identity = json_digest(dict(source_digest=self._simulation_source_digest(saved), contig=contig))
+        try:
+            read_items(file, simulation.TRUTH, identity, ())
+        except CheckpointMismatch as primary_error:
+            legacy = json_digest(dict(source=saved.identity, contig=contig))
+            try:
+                read_items(file, simulation.TRUTH, legacy, ())
+                return simulation.load_truth(file, legacy)
+            except CheckpointMismatch:
+                raise primary_error from None
         return simulation.load_truth(file, identity)
 
     def painting_report(self, contig: str) -> Any | None:
@@ -684,8 +832,12 @@ class Results(ProductInputs):
             if saved is None:
                 raise InputError(f"{contig}: simulation truth is unavailable")
             key = simulation.TRUTH
-            identity = json_digest(dict(source=saved.identity, contig=contig))
-            record = read_items(file, key, identity, ())
+            identity = json_digest(dict(source_digest=self._simulation_source_digest(saved), contig=contig))
+            try:
+                record = read_items(file, key, identity, ())
+            except CheckpointMismatch:
+                legacy = json_digest(dict(source=saved.identity, contig=contig))
+                record = read_items(file, key, legacy, ())
             return 0 if record is None else record.info.decoded_bytes
         if product in FOUNDER_STAGES:
             name = next(name for name, spec in STAGES.items() if product in spec.panels)

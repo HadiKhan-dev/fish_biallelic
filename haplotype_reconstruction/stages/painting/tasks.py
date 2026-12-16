@@ -7,8 +7,9 @@ partial model, continuity and sample-block publications resume within the stage.
 
 from __future__ import annotations
 
+import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +18,7 @@ from ...contracts.genetic_map import ChromosomeGeneticMap
 from ...contracts.painting import Painting
 from ...contracts.panels import materialise_released
 from ...contracts.payload import to_payload
-from ...core.errors import InvariantError
+from ...core.errors import InvariantError, SettingsError
 from ...core.ties import TieCensus, TieSettings
 from ...science.painting.diagnostics import ModelTrajectory, PaintingDiagnostics, summarise
 from ...science.painting.fidelity import ChainModel
@@ -25,8 +26,17 @@ from ...science.painting.parameters import EMISSION_CACHE_MAX_BYTES, PaintingPar
 from ...store.container import CheckpointFile
 from ...store.protocol import mark_complete, publish
 from ..context import StageRun
-from ..framework import RecordKey, ResourceRequest, Task, claim_or_load, contig_cores, record_keys
+from ..framework import (
+    RecordKey,
+    ResourceRequest,
+    Task,
+    claim_or_load,
+    has_matching_record,
+    read_matching_header,
+    record_keys,
+)
 from ..inputs.products import required_product, task_inputs
+from ..record_support import stamp_scope
 from . import records
 from .compute import paint_chromosome
 from .evidence_windows import (
@@ -44,15 +54,36 @@ if TYPE_CHECKING:
 
 _DEFAULT_TIES = TieSettings()
 _OUTPUTS = (records.PAINTING, records.SUMMARY, records.IDENTITY)
+_CALIBRATION_SCALAR_FIELDS = (
+    "robustness_epsilon",
+    "allele_misread",
+    "path_correlation",
+    "confidence_correlation",
+)
 
 __all__ = [
     "WindowEvidence",
     "windowed_emissions",
     "read_evidence",
+    "load_calibration_scalars",
     "build_emission_builder",
     "run_contig",
     "task",
 ]
+
+
+def load_calibration_scalars(reader: Any, store: Any, *, read_classes: int) -> tuple[Any, Mapping[str, Any]]:
+    """Read only the scalar calibration fields painting needs (without decoding sample_rates/divisor_contigs)."""
+    from . import calibration_records
+
+    request = reader.request(calibration_records, "calibration", None)
+    if request is None:
+        raise SettingsError("None: required publication is missing")
+    fields = _CALIBRATION_SCALAR_FIELDS + (("read_detection",) if read_classes > 1 else ())
+    payload = read_matching_header(store.run, request.key, request.identity, fields, schemas=request.schema)
+    if payload is None:
+        raise SettingsError("None: required publication is missing")
+    return request, payload
 
 
 def build_emission_builder(
@@ -203,25 +234,34 @@ def run(
     from ..assembly import records as assembly_records
     from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
-    from ..relatedness.working_map import working_maps
+    from ..relatedness.working_map import working_map
     from . import calibration_records
     from .read_state import effective_painting
 
     reader, store = task_inputs(root)
-    assembly = required_product(reader, assembly_records, "assembly", contig)
-    evidence_id = evidence_records.expected(store, reader.manifest, product="evidence", contig=contig).identity
-    file = store.contig(contig)
-    payload = bound_payload_identity(file)
-    calibration = required_product(reader, calibration_records, "calibration", None)
-    expected = records.expected(store, reader.manifest, product="painting", contig=contig).identity
-    # The painting carries the calibrated route so its consumers take the same route.
-    parameters = effective_painting(resolved.parameters.painting, calibration)
-    read_setup = calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
+    with stamp_scope():
+        assembly = required_product(reader, assembly_records, "assembly", contig)
+        evidence_id = evidence_records.expected(store, reader.manifest, product="evidence", contig=contig).identity
+        file = store.contig(contig)
+        payload = bound_payload_identity(file)
+        cal_request, calibration = load_calibration_scalars(
+            reader, store, read_classes=resolved.parameters.painting.read_classes
+        )
+        expected = records.expected(
+            store, reader.manifest, product="painting", contig=contig, calibration_identity=cal_request.identity
+        ).identity
+        # The painting carries the calibrated route so its consumers take the same route.
+        parameters = effective_painting(resolved.parameters.painting, calibration)
+        read_setup = (
+            calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
+        )
+        genetic_map = working_map(store, reader.manifest, maps, contig)
+        copy_mass = discovery_records.copy_mass(store, reader.manifest, contig).mass
     run_contig(
         file,
         expected,
         (assembly.prepared, assembly.components),
-        working_maps(store, reader.manifest, maps).for_contig(contig),
+        genetic_map,
         parameters,
         evidence_identity=evidence_id,
         payload_identity=payload,
@@ -235,20 +275,44 @@ def run(
         census=ties.census is not None,
         read_setup=read_setup,
         reference_law=lambda evidence: calibration_records.reference_law(store, reader.manifest, contig, evidence),
-        copy_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
+        copy_mass=copy_mass,
         fixed_error=resolved.parameters.evidence.read_model.fixed_error,
     )
     return {RecordKey(contig, key): expected for key in _OUTPUTS}
 
 
+# Paired read_evidence opens GL_WINDOWS (6 arrays) + observed_dense = up to 7 distinct ArrayReader groups.
+_EVIDENCE_WINDOW_GROUPS = 7
+
+
+def evidence_cache_working_set_bytes(context: StageRun, contig: str, *, existing: bool) -> int:
+    """Estimate resident ArrayReader cache bytes held by painting/repaint from O(1) metadata (ADV47-10-01)."""
+    if existing:
+        return 0
+    from ...store import slices as store_slices
+    from ...store.store import CheckpointStore
+
+    ceiling = min(_EVIDENCE_WINDOW_GROUPS, int(store_slices._MAX_CACHE_GROUPS)) * int(store_slices.CACHE_BYTES)
+    root = getattr(context, "root", None)
+    if root is not None and os.path.isdir(root):
+        info = CheckpointStore(root).contig(contig).info("evidence")
+        if info is not None and int(info.decoded_bytes) > 0:
+            return min(ceiling, int(info.decoded_bytes))
+    return ceiling
+
+
 def task(key: Any, context: StageRun) -> Task:
     """Declare painting's production window-capable contig action."""
-    max_cores = contig_cores(
+    existing = has_matching_record(
         context, key.scope, records.PAINTING, _OUTPUTS,
         lambda store, manifest: records.expected(store, manifest, product="painting", contig=key.scope),
     )
+    max_cores = 1 if existing else max(1, int(context.cores))
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
         kwargs={"cores": max_cores}, outputs=record_keys(key.scope, _OUTPUTS),
-        resources=ResourceRequest(1, max_cores), thread_argument="team",
+        resources=ResourceRequest(
+            1, max_cores, working_set_bytes=evidence_cache_working_set_bytes(context, key.scope, existing=existing)
+        ),
+        thread_argument="team",
     )

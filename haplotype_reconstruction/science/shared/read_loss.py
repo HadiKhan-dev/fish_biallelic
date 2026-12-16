@@ -128,6 +128,10 @@ def _matched_intensity(depth, rows, positions, short, block_bp, map_work):
     return info
 
 
+# Scratch budget for in-flight per-row (squared, exposure) tuples + row buffers in _anchored_shape (AUDIT-03:173).
+_SHAPE_SCRATCH_BYTES = 256 << 20
+
+
 def _shape_row(row, *, depth, site_bin, gap_index, bins, unique):
     values = np.asarray(depth[row], dtype=np.float64)
     squared = np.bincount(site_bin, weights=np.diff(values) ** 2, minlength=bins)
@@ -143,9 +147,15 @@ def _anchored_shape(depth, rows, gaps, edges, grid, loss, map_work):
     at = bin_index[gap_index]
     squares, exposure = np.zeros(bins), np.zeros(len(unique))
     work = partial(_shape_row, depth=depth, site_bin=at, gap_index=gap_index, bins=bins, unique=len(unique))
-    for num, den in map_work(work, rows):
-        squares += num
-        exposure += den
+    row_list = list(rows)
+    # Stream in bounded waves so eager map_work (e.g. threaded_each) never holds all N tuples at once,
+    # while preserving exact left-to-right accumulation order over ``rows``.
+    per_row_bytes = max(1, (bins + len(unique) + 3 * len(gaps) + 1) * 8)
+    batch = max(1, _SHAPE_SCRATCH_BYTES // per_row_bytes)
+    for start in range(0, len(row_list), batch):
+        for num, den in map_work(work, row_list[start : start + batch]):
+            squares += num
+            exposure += den
     den = np.bincount(bin_index, weights=exposure, minlength=bins)
     active_bins = den > 0
     if active_bins.sum() < 2:

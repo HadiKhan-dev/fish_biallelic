@@ -361,7 +361,7 @@ def test_p1_04_bound_skips_order_mirror_invariance_and_separated_cache(monkeypat
     raw = rows_fwd.tobytes()
     gate_mix = fg_mod.FounderGate([panel], MAP, ev, leaves=[leaf])
     gate_mix._row_evidence[(rows_fwd.shape, raw, 0, None)] = (10.0, 0.0)
-    gate_mix._pruned_upper[(rows_fwd.shape, raw, 4, None)] = 20.0
+    gate_mix._panel_prescreen[(rows_fwd.shape, raw)] = (gate_mix._prescreen_margin(thr), {4: 20.0})
     g_m, rej_m = gate_mix.cached_self_evidence(rows_fwd, thr)
     assert g_m is None and set(rej_m.keys()) == {4}
     g_s, exact_s, upper_s = gate_mix.cached_self_evidence(rows_fwd, thr, separate=True)

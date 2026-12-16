@@ -58,6 +58,8 @@ with and without the strongest sample. See docs/methods/founder_refinement.md#si
 from __future__ import annotations
 
 import hashlib
+import heapq
+import inspect
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -90,7 +92,7 @@ from .refinement.gains import exchange_pairs, pair_index
 from .refinement.objective import pair_code7, pair_dosages, row_max, transition, unordered_pairs
 from .refinement.parameters import ACCEPTANCE_GAIN_FLOOR, DEFAULT_RESET_RATE
 from .refinement.reductions import panel_objective
-from .refinement.window import gap_cost, informative_at
+from .refinement.window import _LOCAL_PROBE, _hazard_sum_direct, gap_cost, informative_at
 from .site_viterbi import (
     CHECKPOINT_MIN_STEP,
     collect_active_sites,
@@ -188,6 +190,116 @@ def _score_active_path(path, active, step_cost, count, haps, evidence, s, first,
     return total
 
 
+@kernel(
+    overloads="i64, i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, f64[1], f64*2, i64[1], b[1], i64, i64[1]*2, i64, i16[2]",
+    cache=True,
+    nogil=True,
+)
+def _paint_viterbi_sample(
+    s,
+    haps,
+    evidence,
+    kept,
+    hazards,
+    adj_step_cost,
+    one_minus_inv_k,
+    log_k,
+    empty_cols,
+    empty_partial,
+    pairs,
+    first,
+    second,
+    sites,
+    states,
+):
+    """Fill one sample's mirror-symmetric maximum-path state row (outlined from _paint_viterbi)."""
+    active = np.empty(sites, np.int32)
+    step_cost = np.empty(sites, np.float64)
+    count = collect_active_sites(
+        evidence, s, empty_cols, False, kept, hazards, adj_step_cost, 0.0, one_minus_inv_k, log_k, active, step_cost
+    )
+    if count == 0:
+        return
+    step = int(math.sqrt(float(count)))
+    if step < CHECKPOINT_MIN_STEP:
+        step = CHECKPOINT_MIN_STEP
+    direct = count <= step
+    n_ckpt = 1 if direct else (count - 1) // step + 1
+    seg_len = count if direct else step + 1
+    ckpt = np.empty((n_ckpt, pairs), np.float64)
+    seg_back = np.empty((seg_len, pairs), np.int16)
+    path_fwd = np.empty(count, np.int16)
+    fwd_end_max, had_tie = decode_sample_active(
+        haps, evidence, s, empty_cols, np.bool_(False), empty_partial, np.bool_(False),
+        active, step_cost, np.int64(count), np.int64(step), np.bool_(False), np.bool_(True), np.bool_(True), ckpt, seg_back, path_fwd,
+    )
+
+    # Only when a tie occurred on a multi-site sample: run checkpointed reversed Viterbi and pick symmetrically.
+    if had_tie and count >= 2:
+        path_bwd = np.empty(count, np.int16)
+        end_max, _ = decode_sample_active(
+            haps, evidence, s, empty_cols, np.bool_(False), empty_partial, np.bool_(False),
+            active, step_cost, np.int64(count), np.int64(step), np.bool_(True), np.bool_(False), np.bool_(True), ckpt, seg_back, path_bwd,
+        )
+        chosen = path_fwd
+        if (
+            _lex_cmp_path(path_fwd, False, path_bwd, False) != 0
+            and _lex_cmp_path(path_fwd, False, path_bwd, True) == 0
+        ):
+            # Exact mirror-image ties share identical (min(p, p[::-1]), max(p, p[::-1])) keys. Splice at
+            # the midpoint into palindromic q1, q2, verify optimality, and pick min(q1, q2).
+            mid = count // 2
+            q1 = np.empty(count, np.int16)
+            q2 = np.empty(count, np.int16)
+            for idx in range(mid):
+                q1[idx] = path_fwd[idx]
+                q2[idx] = path_bwd[idx]
+            for idx in range(mid, count):
+                q1[idx] = path_bwd[idx]
+                q2[idx] = path_fwd[idx]
+            e = np.empty(7, np.float64)
+            s_q1 = _score_active_path(q1, active, step_cost, count, haps, evidence, s, first, second, e)
+            s_q2 = _score_active_path(q2, active, step_cost, count, haps, evidence, s, first, second, e)
+            s_opt = fwd_end_max if fwd_end_max >= end_max else end_max
+            tol_q = _PAINT_TIE_TOL * (1.0 + abs(s_opt)) if np.isfinite(s_opt) else 0.0
+            q1_ok = s_q1 >= s_opt - tol_q
+            q2_ok = s_q2 >= s_opt - tol_q
+            if q1_ok and q2_ok:
+                chosen = q2 if _lex_cmp_path(q2, False, q1, False) < 0 else q1
+            elif q1_ok:
+                chosen = q1
+            elif q2_ok:
+                chosen = q2
+            elif _prefer_second_path(path_fwd, path_bwd):
+                chosen = path_bwd
+        elif _prefer_second_path(path_fwd, path_bwd):
+            chosen = path_bwd
+        path_fwd = chosen
+
+    # Fill states symmetrically across leading, interior uninformative, and trailing gaps.
+    first_f = active[0]
+    last_f = active[count - 1]
+    for f in range(first_f + 1):
+        states[s, f] = path_fwd[0]
+    for idx in range(count - 1):
+        f1 = active[idx]
+        f2 = active[idx + 1]
+        st1 = path_fwd[idx]
+        st2 = path_fwd[idx + 1]
+        states[s, f1] = st1
+        for f in range(f1 + 1, f2):
+            dl = f - f1
+            dr = f2 - f
+            if dl < dr:
+                states[s, f] = st1
+            elif dr < dl:
+                states[s, f] = st2
+            else:
+                states[s, f] = st1 if st1 <= st2 else st2
+    for f in range(last_f, sites):
+        states[s, f] = path_fwd[count - 1]
+
+
 @kernel(overloads="i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro", parallel=True, nogil=True, cache=True)
 def _paint_viterbi(haps, evidence, kept, hazards):
     """int16 (S, L): maximum-path unordered founder-pair states under the refinement objective with exact
@@ -209,92 +321,24 @@ def _paint_viterbi(haps, evidence, kept, hazards):
     empty_cols = np.empty(0, np.int64)
     empty_partial = np.empty(0, np.bool_)
     for s in prange(samples):
-        active = np.empty(sites, np.int32)
-        step_cost = np.empty(sites, np.float64)
-        count = collect_active_sites(
-            evidence, s, empty_cols, False, kept, hazards, adj_step_cost, 0.0, one_minus_inv_k, log_k, active, step_cost
+        _paint_viterbi_sample(
+            np.int64(s), haps, evidence, kept, hazards, adj_step_cost, one_minus_inv_k, log_k,
+            empty_cols, empty_partial, pairs, first, second, sites, states,
         )
-        if count == 0:
-            continue
-        step = int(math.sqrt(float(count)))
-        if step < CHECKPOINT_MIN_STEP:
-            step = CHECKPOINT_MIN_STEP
-        direct = count <= step
-        n_ckpt = 1 if direct else (count - 1) // step + 1
-        seg_len = count if direct else step + 1
-        ckpt = np.empty((n_ckpt, pairs), np.float64)
-        seg_back = np.empty((seg_len, pairs), np.int16)
-        path_fwd = np.empty(count, np.int16)
-        fwd_end_max, had_tie = decode_sample_active(
-            haps, evidence, s, empty_cols, False, empty_partial, False,
-            active, step_cost, count, step, False, True, True, ckpt, seg_back, path_fwd,
-        )
-
-        # Only when a tie occurred on a multi-site sample: run checkpointed reversed Viterbi and pick symmetrically.
-        if had_tie and count >= 2:
-            path_bwd = np.empty(count, np.int16)
-            end_max, _ = decode_sample_active(
-                haps, evidence, s, empty_cols, False, empty_partial, False,
-                active, step_cost, count, step, True, False, True, ckpt, seg_back, path_bwd,
-            )
-            chosen = path_fwd
-            if (
-                _lex_cmp_path(path_fwd, False, path_bwd, False) != 0
-                and _lex_cmp_path(path_fwd, False, path_bwd, True) == 0
-            ):
-                # Exact mirror-image ties share identical (min(p, p[::-1]), max(p, p[::-1])) keys. Splice at
-                # the midpoint into palindromic q1, q2, verify optimality, and pick min(q1, q2).
-                mid = count // 2
-                q1 = np.empty(count, np.int16)
-                q2 = np.empty(count, np.int16)
-                for idx in range(mid):
-                    q1[idx] = path_fwd[idx]
-                    q2[idx] = path_bwd[idx]
-                for idx in range(mid, count):
-                    q1[idx] = path_bwd[idx]
-                    q2[idx] = path_fwd[idx]
-                e = np.empty(7, np.float64)
-                s_q1 = _score_active_path(q1, active, step_cost, count, haps, evidence, s, first, second, e)
-                s_q2 = _score_active_path(q2, active, step_cost, count, haps, evidence, s, first, second, e)
-                s_opt = fwd_end_max if fwd_end_max >= end_max else end_max
-                tol_q = _PAINT_TIE_TOL * (1.0 + abs(s_opt)) if np.isfinite(s_opt) else 0.0
-                q1_ok = s_q1 >= s_opt - tol_q
-                q2_ok = s_q2 >= s_opt - tol_q
-                if q1_ok and q2_ok:
-                    chosen = q2 if _lex_cmp_path(q2, False, q1, False) < 0 else q1
-                elif q1_ok:
-                    chosen = q1
-                elif q2_ok:
-                    chosen = q2
-                elif _prefer_second_path(path_fwd, path_bwd):
-                    chosen = path_bwd
-            elif _prefer_second_path(path_fwd, path_bwd):
-                chosen = path_bwd
-            path_fwd = chosen
-
-        # Fill states symmetrically across leading, interior uninformative, and trailing gaps.
-        first_f = active[0]
-        last_f = active[count - 1]
-        for f in range(first_f + 1):
-            states[s, f] = path_fwd[0]
-        for idx in range(count - 1):
-            f1 = active[idx]
-            f2 = active[idx + 1]
-            st1 = path_fwd[idx]
-            st2 = path_fwd[idx + 1]
-            states[s, f1] = st1
-            for f in range(f1 + 1, f2):
-                dl = f - f1
-                dr = f2 - f
-                if dl < dr:
-                    states[s, f] = st1
-                elif dr < dl:
-                    states[s, f] = st2
-                else:
-                    states[s, f] = st1 if st1 <= st2 else st2
-        for f in range(last_f, sites):
-            states[s, f] = path_fwd[count - 1]
     return states
+
+
+@kernel(overloads="i16[2], i16[1]:ro", parallel=True, nogil=True, cache=True)
+def _remap_states_inplace(states, state_map):
+    """Map non-negative int16 pair states through ``state_map`` in place, preserving -1 for uninformative cells."""
+    samples, sites = states.shape
+    for s in prange(samples):
+        for j in range(sites):
+            v = states[s, j]
+            if v >= 0:
+                states[s, j] = state_map[v]
+            else:
+                states[s, j] = np.int16(-1)
 
 
 def paint(haps, evidence, kept, hazards):
@@ -320,8 +364,9 @@ def paint(haps, evidence, kept, hazards):
     ob = order[second_c]
     lo = np.minimum(oa, ob)
     hi = np.maximum(oa, ob)
-    state_map = (lo * founders - lo * (lo - 1) // 2 + (hi - lo)).astype(np.int16)
-    return np.where(canon_states >= 0, state_map[np.maximum(canon_states, 0)], np.int16(-1)).astype(np.int16)
+    state_map = frozen((lo * founders - lo * (lo - 1) // 2 + (hi - lo)).astype(np.int16), np.int16)
+    _remap_states_inplace(canon_states, state_map)
+    return canon_states
 
 
 paint.kernel_declaration = _paint_viterbi.kernel_declaration  # type: ignore[attr-defined]
@@ -392,7 +437,10 @@ def _price_cut(forward, backward, index, pa, pb, trials, gains):
 
 _PRIVATE_UNCALLED = np.int16(-32768)  # strictly below -2 - (LEAF_ROW_CAPACITY - 1) = -32767
 _BWD_CKPT_ONE_LEVEL_BYTES = 128 << 20
+_REFINE_ACC_BUDGET_BYTES = 256 << 20
 _EXCHANGE_DELTA_BATCH_BYTES = 64 << 20
+_EXCHANGE_MAX_VERIFY_REJECTIONS = 32
+_EXCHANGE_FALLBACK_MAX_CANDIDATES = 4096
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
@@ -432,104 +480,244 @@ def _prev_info_site(evidence, kept, sample, site, floor_site):
     return p
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[1]:ro, i64, i64, f64", cache=True, nogil=True)
 def _gap_hazard_cost(hazards, left, right, founders_f):
-    """Exact forward-summed gap switch cost (float32-rounded, promoted to float64) across ``(left, right]``."""
-    mass = 0.0
-    for t in range(left + 1, right + 1):
-        mass += hazards[t]
-    return np.float64(gap_cost(mass, founders_f))
+    """Canonical gap switch cost (float32-rounded, promoted to float64) across ``(left, right]``.
+
+    Delegates to ``refinement.window._hazard_sum_direct`` (left-to-right for gaps ``<= _LOCAL_PROBE``,
+    dyadic ``_HAZ_LEAF`` tree above) so ``float32`` rounding matches ``_ExchangeScorer`` bitwise.
+    Kept out-of-line so ``parallel=True`` callers do not duplicate ``_hazard_sum_direct``'s IR.
+    """
+    return np.float64(gap_cost(_hazard_sum_direct(hazards, left + 1, right + 1), founders_f))
 
 
 @kernel(
-    overloads="i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1], f64[2], i64[1], b, i64[1]*2, f64[3], i64[2], i64*2",
+    overloads=(
+        "i64, i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1], f64[2], i64[1]*2, b,"
+        " i64[1]*2, f64[3], i64[2]*2, i64*3, f64, i64*2"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _bwd_checkpoints_sample(
+    s, haps_t, evidence, kept, hazards, targets, start_rows, start_sites, start_prev, use_start,
+    first_info, last_info, out_rows, out_sites, out_prev, s0, sites, founders, founders_f, states, n_targets,
+):
+    """Record one sample's backward DP checkpoints (outlined from _bwd_checkpoints_batch)."""
+    sample = s0 + s
+    row = np.zeros(states, np.float64)
+    has_cached_p = False
+    cached_p = np.int64(-1)
+    if not use_start:
+        last_f = sites - 1
+        while last_f >= 0 and not informative_at(evidence, kept, sample, last_f):
+            last_f -= 1
+        last_info[sample] = last_f
+        if last_f < 0:
+            first_info[sample] = sites
+            for k in range(n_targets):
+                out_sites[k, sample] = -2
+                out_prev[k, sample] = -1
+            return
+        first_f = 0
+        while first_f < last_f and not informative_at(evidence, kept, sample, first_f):
+            first_f += 1
+        first_info[sample] = first_f
+        if first_f == last_f:
+            for k in range(n_targets):
+                out_sites[k, sample] = -2
+                out_prev[k, sample] = -1
+            return
+        f = last_f
+    else:
+        first_f = first_info[sample]
+        last_f = last_info[sample]
+        sf = start_sites[sample]
+        if last_f <= first_f or sf == -2:
+            for k in range(n_targets):
+                out_sites[k, sample] = -2
+                out_prev[k, sample] = -1
+            return
+        if sf == -1:
+            f = last_f
+        else:
+            f = sf
+            for q in range(states):
+                row[q] = start_rows[sample, q]
+            sp = start_prev[sample]
+            if sp >= first_f:
+                cached_p = sp
+                has_cached_p = True
+
+    maxima = np.empty(founders, np.float64)
+    terms = np.empty(7, np.float64)
+    hf = np.empty(founders, np.int16)
+    k = n_targets - 1
+    while k >= 0 and targets[k] > f:
+        out_sites[k, sample] = -1
+        out_prev[k, sample] = -1
+        k -= 1
+    while k >= 0 and targets[k] > first_f:
+        if has_cached_p:
+            p = cached_p
+            has_cached_p = False
+        else:
+            p = _prev_info_site(evidence, kept, sample, f, first_f)
+        while k >= 0 and targets[k] > first_f and targets[k] > p:
+            out_sites[k, sample] = f
+            out_prev[k, sample] = p
+            for q in range(states):
+                out_rows[k, sample, q] = row[q]
+            k -= 1
+        if k < 0 or targets[k] <= first_f or p < first_f:
+            break
+        _site_terms(evidence[sample, f], terms)
+        _emit_haps_row_mod(row, haps_t, f, terms, hf, founders, -1, np.int16(0))
+        transition(row, _gap_hazard_cost(hazards, p, f, founders_f), maxima)
+        f = p
+    while k >= 0:
+        out_sites[k, sample] = -2
+        out_prev[k, sample] = -1
+        k -= 1
+
+
+@kernel(
+    overloads=(
+        "i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1], f64[2], i64[1]*2, b, "
+        "i64[1]*2, f64[3], i64[2]*2, i64*2"
+    ),
     parallel=True, nogil=True, cache=True,
 )
 def _bwd_checkpoints_batch(
-    haps_t, evidence, kept, hazards, targets, start_rows, start_sites, use_start,
-    first_info, last_info, out_rows, out_sites, s0, s1,
+    haps_t, evidence, kept, hazards, targets, start_rows, start_sites, start_prev, use_start,
+    first_info, last_info, out_rows, out_sites, out_prev, s0, s1,
 ):
     """Record backward DP vectors immediately BEFORE emitting the smallest informative site ``>= targets[k]``.
 
     Sentinel values in ``out_sites[k, sample]``: ``-1`` when ``targets[k] > last_info`` (start fresh at
     ``last_info`` with zeros), ``-2`` when ``targets[k] <= first_info`` (or sample has fewer than 2 active sites).
+    ``out_prev[k, sample]`` stores the cached previous informative site ``p < out_sites[k, sample]`` (``-1`` when
+    ``out_sites[k, sample] < 0``) so downstream sub-blocks and chunks skip rescanning uninformative gaps.
     """
     sites, founders = haps_t.shape
     founders_f = float(founders)
     states = founders * (founders + 1) // 2
     n_targets = len(targets)
     for s in prange(s1 - s0):
-        sample = s0 + np.int64(s)
-        row = np.zeros(states, np.float64)
-        if not use_start:
-            last_f = sites - 1
-            while last_f >= 0 and not informative_at(evidence, kept, sample, last_f):
-                last_f -= 1
-            last_info[sample] = last_f
-            if last_f < 0:
-                first_info[sample] = sites
-                for k in range(n_targets):
-                    out_sites[k, sample] = -2
-                continue
-            first_f = 0
-            while first_f < last_f and not informative_at(evidence, kept, sample, first_f):
-                first_f += 1
-            first_info[sample] = first_f
-            if first_f == last_f:
-                for k in range(n_targets):
-                    out_sites[k, sample] = -2
-                continue
-            f = last_f
-        else:
-            first_f = first_info[sample]
-            last_f = last_info[sample]
-            sf = start_sites[sample]
-            if last_f <= first_f or sf == -2:
-                for k in range(n_targets):
-                    out_sites[k, sample] = -2
-                continue
-            if sf == -1:
-                f = last_f
-            else:
-                f = sf
-                for q in range(states):
-                    row[q] = start_rows[sample, q]
+        _bwd_checkpoints_sample(
+            np.int64(s), haps_t, evidence, kept, hazards, targets, start_rows, start_sites, start_prev,
+            np.bool_(use_start), first_info, last_info, out_rows, out_sites, out_prev,
+            s0, sites, founders, founders_f, states, n_targets,
+        )
 
-        maxima = np.empty(founders, np.float64)
-        terms = np.empty(7, np.float64)
-        hf = np.empty(founders, np.int16)
-        k = n_targets - 1
-        while k >= 0 and targets[k] > f:
-            out_sites[k, sample] = -1
-            k -= 1
-        while k >= 0 and targets[k] > first_f:
+
+@kernel(
+    overloads=(
+        "i64, i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1]*3, i64[2], i64[1]*2,"
+        " f64[1], i64[1]*2, f64[2], i64[1]*2, f64[2], i64[1], i8[1], i64*2, f64, i64, f64[2]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _price_sample_iter(
+    s, haps_t, evidence, kept, hazards, cuts, offsets, trials, index, pa, pb,
+    sample_base, first_info, last_info, bwd_rows, bwd_sites, bwd_prev,
+    fwd_rows, fwd_site, fwd_flags, s0, founders, founders_f, states, per_sample,
+):
+    """Price one sample's cuts in the chunk (outlined from _price_sample_batch)."""
+    sample = s0 + s
+    first_f = first_info[sample]
+    last_f = last_info[sample]
+    if last_f <= first_f:
+        return
+    lo = np.searchsorted(cuts, first_f, side="right")
+    hi = np.searchsorted(cuts, last_f, side="right")
+    if lo >= hi:
+        return
+
+    backward = np.empty((hi - lo, states), np.float64)
+    row = np.zeros(states, np.float64)
+    sf = bwd_sites[sample]
+    has_cached_p = False
+    cached_p = np.int64(-1)
+    if sf == -1:
+        f = last_f
+    else:
+        f = sf
+        for q in range(states):
+            row[q] = bwd_rows[sample, q]
+        sp = bwd_prev[sample]
+        if sp >= first_f:
+            cached_p = sp
+            has_cached_p = True
+    maxima = np.empty(founders, np.float64)
+    terms = np.empty(7, np.float64)
+    hf = np.empty(founders, np.int16)
+    cut = hi - 1
+    while cut >= lo:
+        _site_terms(evidence[sample, f], terms)
+        _emit_haps_row_mod(row, haps_t, f, terms, hf, founders, -1, np.int16(0))
+        if has_cached_p:
+            p = cached_p
+            has_cached_p = False
+        else:
             p = _prev_info_site(evidence, kept, sample, f, first_f)
-            while k >= 0 and targets[k] > first_f and targets[k] > p:
-                out_sites[k, sample] = f
-                for q in range(states):
-                    out_rows[k, sample, q] = row[q]
-                k -= 1
-            if k < 0 or targets[k] <= first_f or p < first_f:
-                break
-            _site_terms(evidence[sample, f], terms)
-            _emit_haps_row_mod(row, haps_t, f, terms, hf, founders, -1, np.int16(0))
-            transition(row, _gap_hazard_cost(hazards, p, f, founders_f), maxima)
-            f = p
-        while k >= 0:
-            out_sites[k, sample] = -2
-            k -= 1
+        while cut >= lo and cuts[cut] > p:
+            for q in range(states):
+                backward[cut - lo, q] = row[q]
+            cut -= 1
+        if cut < lo:
+            break
+        transition(row, _gap_hazard_cost(hazards, p, f, founders_f), maxima)
+        f = p
+
+    flags = int(fwd_flags[sample])
+    seen = (flags & 1) != 0
+    base_set = (flags & 2) != 0
+    fs = fwd_site[sample]
+    if not seen:
+        fs = first_f
+        seen = True
+    f_row = fwd_rows[sample]
+    joint = np.empty(states, np.float64)
+    top = np.empty((founders, 3), np.int64)
+    for cut in range(lo, hi):
+        cut_site = cuts[cut]
+        while fs < cut_site:
+            _site_terms(evidence[sample, fs], terms)
+            _emit_haps_row_mod(f_row, haps_t, fs, terms, hf, founders, -1, np.int16(0))
+            nxt = fs + 1
+            mass = hazards[nxt]
+            while not informative_at(evidence, kept, sample, nxt):
+                nxt += 1
+                mass += hazards[nxt]
+            if nxt - fs > _LOCAL_PROBE:
+                transition(f_row, _gap_hazard_cost(hazards, fs, nxt, founders_f), maxima)
+            else:
+                transition(f_row, np.float64(gap_cost(mass, founders_f)), maxima)
+            fs = nxt
+        left, right = offsets[cut], offsets[cut + 1]
+        base_val = _price_cut_inplace(
+            f_row, backward[cut - lo], index, pa, pb, trials[left:right],
+            per_sample[s, left:right], joint, top,
+        )
+        if not base_set and np.isfinite(base_val):
+            sample_base[sample] = base_val
+            base_set = True
+    fwd_site[sample] = fs
+    fwd_flags[sample] = np.int8((1 if seen else 0) | (2 if base_set else 0))
 
 
 @kernel(
     overloads=(
         "i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1]*3, i64[2], i64[1]*2, "
-        "f64[1]*3, i64[1]*2, f64[2], i64[1], f64[2], i64[1], i8[1], i64*2"
+        "f64[1]*3, i64[1]*2, f64[2], i64[1]*2, f64[2], i64[1], i8[1], i64*2"
     ),
     parallel=True, nogil=True, cache=True,
 )
 def _price_sample_batch(
     haps_t, evidence, kept, hazards, cuts, offsets, trials, index, pa, pb,
-    total, strongest, sample_base, first_info, last_info, bwd_rows, bwd_sites,
+    total, strongest, sample_base, first_info, last_info, bwd_rows, bwd_sites, bwd_prev,
     fwd_rows, fwd_site, fwd_flags, s0, s1,
 ):
     """Price one chunk of cuts using a precomputed right-boundary backward checkpoint and carried forward state."""
@@ -540,74 +728,11 @@ def _price_sample_batch(
     n_batch = s1 - s0
     per_sample = np.zeros((n_batch, n_trials), np.float64)
     for s in prange(n_batch):
-        sample = s0 + np.int64(s)
-        first_f = first_info[sample]
-        last_f = last_info[sample]
-        if last_f <= first_f:
-            continue
-        lo = np.searchsorted(cuts, first_f, side="right")
-        hi = np.searchsorted(cuts, last_f, side="right")
-        if lo >= hi:
-            continue
-
-        backward = np.empty((hi - lo, states), np.float64)
-        row = np.zeros(states, np.float64)
-        sf = bwd_sites[sample]
-        if sf == -1:
-            f = last_f
-        else:
-            f = sf
-            for q in range(states):
-                row[q] = bwd_rows[sample, q]
-        maxima = np.empty(founders, np.float64)
-        terms = np.empty(7, np.float64)
-        hf = np.empty(founders, np.int16)
-        cut = hi - 1
-        while cut >= lo:
-            _site_terms(evidence[sample, f], terms)
-            _emit_haps_row_mod(row, haps_t, f, terms, hf, founders, -1, np.int16(0))
-            p = _prev_info_site(evidence, kept, sample, f, first_f)
-            while cut >= lo and cuts[cut] > p:
-                for q in range(states):
-                    backward[cut - lo, q] = row[q]
-                cut -= 1
-            if cut < lo:
-                break
-            transition(row, _gap_hazard_cost(hazards, p, f, founders_f), maxima)
-            f = p
-
-        flags = int(fwd_flags[sample])
-        seen = (flags & 1) != 0
-        base_set = (flags & 2) != 0
-        fs = fwd_site[sample]
-        if not seen:
-            fs = first_f
-            seen = True
-        f_row = fwd_rows[sample]
-        joint = np.empty(states, np.float64)
-        top = np.empty((founders, 3), np.int64)
-        for cut in range(lo, hi):
-            cut_site = cuts[cut]
-            while fs < cut_site:
-                _site_terms(evidence[sample, fs], terms)
-                _emit_haps_row_mod(f_row, haps_t, fs, terms, hf, founders, -1, np.int16(0))
-                nxt = fs + 1
-                mass = hazards[nxt]
-                while not informative_at(evidence, kept, sample, nxt):
-                    nxt += 1
-                    mass += hazards[nxt]
-                transition(f_row, np.float64(gap_cost(mass, founders_f)), maxima)
-                fs = nxt
-            left, right = offsets[cut], offsets[cut + 1]
-            base_val = _price_cut_inplace(
-                f_row, backward[cut - lo], index, pa, pb, trials[left:right],
-                per_sample[s, left:right], joint, top,
-            )
-            if not base_set and np.isfinite(base_val):
-                sample_base[sample] = base_val
-                base_set = True
-        fwd_site[sample] = fs
-        fwd_flags[sample] = np.int8((1 if seen else 0) | (2 if base_set else 0))
+        _price_sample_iter(
+            np.int64(s), haps_t, evidence, kept, hazards, cuts, offsets, trials, index, pa, pb,
+            sample_base, first_info, last_info, bwd_rows, bwd_sites, bwd_prev,
+            fwd_rows, fwd_site, fwd_flags, s0, founders, founders_f, states, per_sample,
+        )
 
     # Each cell is independent. Accumulate batches and samples within each batch in sample order.
     for trial in prange(n_trials):
@@ -764,8 +889,30 @@ def _haps_from_dosages(dosages: np.ndarray, founders: int) -> np.ndarray:
     return out
 
 
+def _stream_sample_batch(n_chunks: int, states: int, samples: int) -> int:
+    """Max samples per ``_StreamedPricer`` pass keeping 1- or 2-level checkpoints and ``fwd_rows`` within
+    ``_BWD_CKPT_ONE_LEVEL_BYTES`` (at least 1 sample)."""
+    if samples <= 1 or n_chunks <= 0 or states <= 0:
+        return max(1, samples)
+    per_s_vec = 8 * states
+    if (n_chunks * (per_s_vec + 16) + per_s_vec) * samples <= _BWD_CKPT_ONE_LEVEL_BYTES:
+        return samples
+    if n_chunks <= 4:
+        slots = n_chunks
+    else:
+        top_stride = max(2, math.isqrt(n_chunks))
+        n_top = (n_chunks + top_stride - 1) // top_stride
+        slots = n_top + top_stride
+    per_sample = max(1, slots * (per_s_vec + 16) + per_s_vec)
+    return min(samples, max(1, _BWD_CKPT_ONE_LEVEL_BYTES // per_sample))
+
+
 class _StreamedPricer:
-    """Exact 1-backward-checkpointed + 1-forward cut pricer across ascending cut chunks (O(S L K^2) DP total)."""
+    """Exact 1-backward-checkpointed + 1-forward cut pricer across ascending cut chunks (O(S L K^2) DP total).
+
+    Callers with large ``S`` slice samples via :func:`_stream_sample_batch` so 1- or 2-level backward
+    checkpoints plus ``fwd_rows`` stay bounded by ``_BWD_CKPT_ONE_LEVEL_BYTES``.
+    """
 
     def __init__(self, haps_t, evidence, kept, hazards, chunk_targets, sample_base=None):
         self.haps_t = frozen(haps_t, np.int16)
@@ -789,12 +936,15 @@ class _StreamedPricer:
         self._top_stride = 1
         self._top_rows = np.empty((0, self.samples, self.states), np.float64)
         self._top_sites = np.empty((0, self.samples), np.int64)
+        self._top_prev = np.empty((0, self.samples), np.int64)
         self._sub_rows = self._top_rows
         self._sub_sites = self._top_sites
+        self._sub_prev = self._top_prev
         if not self.samples or not self.n_chunks or not self.states:
             return
-        vec_bytes = max(1, 8 * self.samples * self.states)
-        if self.n_chunks <= 4 or self.n_chunks * vec_bytes <= _BWD_CKPT_ONE_LEVEL_BYTES:
+        per_s_vec = 8 * self.states
+        one_level_bytes = (self.n_chunks * (per_s_vec + 16) + per_s_vec) * self.samples
+        if self.n_chunks <= 4 or one_level_bytes <= _BWD_CKPT_ONE_LEVEL_BYTES:
             top_targets = self.targets
         else:
             self._top_stride = max(2, math.isqrt(self.n_chunks))
@@ -805,18 +955,20 @@ class _StreamedPricer:
             )
             self._sub_rows = np.empty((self._top_stride, self.samples, self.states), np.float64)
             self._sub_sites = np.empty((self._top_stride, self.samples), np.int64)
+            self._sub_prev = np.empty((self._top_stride, self.samples), np.int64)
         self._top_rows = np.empty((len(top_targets), self.samples, self.states), np.float64)
         self._top_sites = np.empty((len(top_targets), self.samples), np.int64)
+        self._top_prev = np.empty((len(top_targets), self.samples), np.int64)
         empty_r = np.empty((0, 0), np.float64)
         empty_s = np.empty(0, np.int64)
         _bwd_checkpoints_batch(
-            self.haps_t, self.evidence, self.kept, self.hazards, top_targets, empty_r, empty_s, False,
-            self.first_info, self.last_info, self._top_rows, self._top_sites, 0, self.samples,
+            self.haps_t, self.evidence, self.kept, self.hazards, top_targets, empty_r, empty_s, empty_s, False,
+            self.first_info, self.last_info, self._top_rows, self._top_sites, self._top_prev, 0, self.samples,
         )
 
     def _bwd_for(self, chunk_idx: int):
         if self._top_stride == 1:
-            return self._top_rows[chunk_idx], self._top_sites[chunk_idx]
+            return self._top_rows[chunk_idx], self._top_sites[chunk_idx], self._top_prev[chunk_idx]
         top_idx = chunk_idx // self._top_stride
         if top_idx != self._cur_top:
             c0 = top_idx * self._top_stride
@@ -825,12 +977,13 @@ class _StreamedPricer:
             _bwd_checkpoints_batch(
                 self.haps_t, self.evidence, self.kept, self.hazards,
                 np.ascontiguousarray(self.targets[c0:c1], np.int64),
-                self._top_rows[top_idx], self._top_sites[top_idx], True,
-                self.first_info, self.last_info, self._sub_rows[:m], self._sub_sites[:m], 0, self.samples,
+                self._top_rows[top_idx], self._top_sites[top_idx], self._top_prev[top_idx], True,
+                self.first_info, self.last_info,
+                self._sub_rows[:m], self._sub_sites[:m], self._sub_prev[:m], 0, self.samples,
             )
             self._cur_top = top_idx
         local = chunk_idx - top_idx * self._top_stride
-        return self._sub_rows[local], self._sub_sites[local]
+        return self._sub_rows[local], self._sub_sites[local], self._sub_prev[local]
 
     def price_chunk(self, chunk_idx: int, cuts: np.ndarray, offsets: np.ndarray, trials: np.ndarray):
         total = np.zeros(len(trials), np.float64)
@@ -840,13 +993,13 @@ class _StreamedPricer:
         cuts_c = np.ascontiguousarray(cuts, np.int64)
         offsets_c = np.ascontiguousarray(offsets, np.int64)
         trials_c = np.ascontiguousarray(trials, np.int64)
-        bwd_rows, bwd_sites = self._bwd_for(chunk_idx)
+        bwd_rows, bwd_sites, bwd_prev = self._bwd_for(chunk_idx)
         batch = min(self.samples, max(1, _SITE_GAIN_BATCH_BYTES // max(1, 8 * len(trials_c))))
         for start in range(0, self.samples, batch):
             _price_sample_batch(
                 self.haps_t, self.evidence, self.kept, self.hazards, cuts_c, offsets_c, trials_c,
                 self.index, self.pa, self.pb, total, strongest, self.sample_base,
-                self.first_info, self.last_info, bwd_rows, bwd_sites,
+                self.first_info, self.last_info, bwd_rows, bwd_sites, bwd_prev,
                 self.fwd_rows, self.fwd_site, self.fwd_flags, start, min(start + batch, self.samples),
             )
         return total, strongest
@@ -855,12 +1008,26 @@ class _StreamedPricer:
 def _price_requests(dosages, founders, evidence, kept, hazards, cuts, offsets, trials, *, sample_base=None):
     """Score a bounded chunk of requests in cut order, with lexicographic pair indices per cut."""
     total = np.zeros(len(trials), np.float64)
-    if not len(trials) or not len(evidence):
+    samples = len(evidence)
+    if not len(trials) or not samples:
         return total, total.copy()
+    k = int(founders)
     cuts_c = np.ascontiguousarray(cuts, np.int64)
-    haps_t = _haps_from_dosages(np.asarray(dosages, np.int8), int(founders))
-    pricer = _StreamedPricer(haps_t, evidence, kept, hazards, np.array([cuts_c[-1]], np.int64), sample_base=sample_base)
-    return pricer.price_chunk(0, cuts_c, offsets, trials)
+    haps_t = _haps_from_dosages(np.asarray(dosages, np.int8), k)
+    targets = np.array([cuts_c[-1]], np.int64)
+    s_batch = _stream_sample_batch(1, k * (k + 1) // 2, samples)
+    if s_batch >= samples:
+        pricer = _StreamedPricer(haps_t, evidence, kept, hazards, targets, sample_base=sample_base)
+        return pricer.price_chunk(0, cuts_c, offsets, trials)
+    strongest = np.full(len(trials), -np.inf, np.float64)
+    for s0 in range(0, samples, s_batch):
+        s1 = min(s0 + s_batch, samples)
+        sb = None if sample_base is None else sample_base[s0:s1]
+        pricer = _StreamedPricer(haps_t, evidence[s0:s1], kept, hazards, targets, sample_base=sb)
+        t_part, top_part = pricer.price_chunk(0, cuts_c, offsets, trials)
+        total += t_part
+        np.maximum(strongest, top_part, out=strongest)
+    return total, strongest
 
 
 _default_price_requests = _price_requests
@@ -869,29 +1036,41 @@ _default_price_requests = _price_requests
 def _price_all_pairs(haps, evidence, kept, hazards, physical, pairs, sample_base):
     """Price all ``pairs`` unordered distinct pairs at every ascending physical cut via 1-bwd-ckpt + 1-fwd pass."""
     n_cuts = len(physical)
+    samples = len(evidence)
     out_total = np.zeros((n_cuts, pairs), np.float64)
     out_top = np.zeros_like(out_total)
-    if not n_cuts or not pairs or not len(evidence):
+    if not n_cuts or not pairs or not samples:
         return out_total, out_top
     founders = len(haps)
-    chunk = _stream_chunk_cuts(founders, len(evidence))
+    chunk = _stream_chunk_cuts(founders, samples)
     targets = np.asarray(
         [physical[min(lo + chunk, n_cuts) - 1] for lo in range(0, n_cuts, chunk)], dtype=np.int64
     )
     haps_t = np.ascontiguousarray(np.asarray(haps, np.int16).T)
-    pricer = _StreamedPricer(haps_t, evidence, kept, hazards, targets, sample_base=sample_base)
     pair_numbers = np.arange(pairs, dtype=np.int64)
-    for c_idx, lo in enumerate(range(0, n_cuts, chunk)):
-        hi = min(lo + chunk, n_cuts)
-        span = hi - lo
-        total, strongest = pricer.price_chunk(
-            c_idx,
-            physical[lo:hi],
-            np.arange(span + 1, dtype=np.int64) * pairs,
-            np.tile(pair_numbers, span),
-        )
-        out_total[lo:hi] = total.reshape(span, pairs)
-        out_top[lo:hi] = strongest.reshape(span, pairs)
+    s_batch = _stream_sample_batch(len(targets), founders * (founders + 1) // 2, samples)
+    if s_batch < samples:
+        out_top.fill(-np.inf)
+    for s0 in range(0, samples, s_batch):
+        s1 = min(s0 + s_batch, samples)
+        sb = None if sample_base is None else sample_base[s0:s1]
+        ev_slice = evidence if s_batch >= samples else evidence[s0:s1]
+        pricer = _StreamedPricer(haps_t, ev_slice, kept, hazards, targets, sample_base=sb)
+        for c_idx, lo in enumerate(range(0, n_cuts, chunk)):
+            hi = min(lo + chunk, n_cuts)
+            span = hi - lo
+            total, strongest = pricer.price_chunk(
+                c_idx,
+                physical[lo:hi],
+                np.arange(span + 1, dtype=np.int64) * pairs,
+                np.tile(pair_numbers, span),
+            )
+            if s_batch >= samples:
+                out_total[lo:hi] = total.reshape(span, pairs)
+                out_top[lo:hi] = strongest.reshape(span, pairs)
+            else:
+                out_total[lo:hi] += total.reshape(span, pairs)
+                np.maximum(out_top[lo:hi], strongest.reshape(span, pairs), out=out_top[lo:hi])
     return out_total, out_top
 
 
@@ -1092,6 +1271,8 @@ def _candidates_impl(
 ) -> list[dict[str, Any]]:
     """Shared candidate generator; when ``max_ext_mult`` is set, bounds extension probes symmetrically to O(K S L)."""
     founders, sites = partner.shape
+    if founders == 0 or sites == 0:
+        return []
     first, second = pair_tables(founders)
     states_ro = frozen(states, np.int16)
     found = []
@@ -1151,9 +1332,11 @@ def candidates(states: np.ndarray, partner: np.ndarray) -> list[dict[str, Any]]:
     {u, v} (samples outside the carriers are not read); it is offered, with the same carriers, when it is longer
     than the strict run. One candidate per distinct anchor w: a founder (not u, not v) that a sample using v at an
     end of the run pairs with v at the neighbouring site outside it; an extended run also keeps its strict run's
-    anchors. A candidate equal to an earlier one on (v, u, w, start, stop) is dropped. Painted states only, no
-    allele. Order: v, start, stop, w ascending."""
-    return _candidates_impl(states, partner, max_ext_mult=None)
+    anchors. A candidate equal to an earlier one on (v, u, w, start, stop) is dropped. Outward extension probes
+    are symmetrically capped by ``EXCHANGE_MAX_SITES_PER_FOUNDER`` (matching ``exchange_pass``) so direct calls
+    remain ``O(K S L)`` even with many strict runs. Painted states only, no allele. Order: v, start, stop, w
+    ascending."""
+    return _candidates_impl(states, partner, max_ext_mult=int(_EXCHANGE_MAX_SITES_PER_FOUNDER))
 
 
 _default_candidates = candidates
@@ -1601,11 +1784,24 @@ def _exchange_allele_code(haps_t, site, v, u, w):
     return _PRIVATE_UNCALLED
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(
+    overloads=(
+        "i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64*3, f64[2], i64[1]*3, f64[2], f64[1]*3, i16[1]"
+    ),
+    cache=True,
+    nogil=True,
+)
 def _fill_sample_bwd_ckpts(
-    haps_t, evidence, kept, hazards, sample, step, n_ck, ckpt_rows, ckpt_site, row, maxima, terms, hf
+    haps_t, evidence, kept, hazards, sample, step, n_ck,
+    ckpt_rows, ckpt_site, ckpt_prev, ckpt_gap_id, gap_rows,
+    row, maxima, terms, hf,
 ):
-    """Fill stride-``step`` backward DP checkpoints and exact base score for one sample."""
+    """Fill stride-``step`` backward DP checkpoints, cached gap rows, and exact base score for one sample.
+
+    For every informative gap ``(p, f]`` with ``f - p > step`` referenced by at least one checkpoint (or by
+    ``last_f``, recorded in unused slot ``0``), stores the emitted-and-transitioned backward vector in
+    ``gap_rows[gid]`` so short- and long-job boundary scans skip rescanning long uninformative gaps bitwise.
+    """
     sites, founders = haps_t.shape
     founders_f = float(founders)
     states = founders * (founders + 1) // 2
@@ -1617,18 +1813,34 @@ def _fill_sample_bwd_ckpts(
     first_f = 0
     while first_f < last_f and not informative_at(evidence, kept, sample, first_f):
         first_f += 1
+    ckpt_site[0] = -2
+    ckpt_prev[0] = -1
+    ckpt_gap_id[0] = -1
     for q in range(states):
         row[q] = 0.0
     ck = n_ck - 1
     while ck >= 1 and ck * step > last_f:
         ckpt_site[ck] = -1
+        ckpt_prev[ck] = -1
+        ckpt_gap_id[ck] = -1
         ck -= 1
     f = last_f
+    n_gaps = np.int64(0)
     base_raw = 0.0
     while True:
         p = _prev_info_site(evidence, kept, sample, f, first_f) if f > first_f else first_f - 1
+        is_last = f == last_f
+        gid = np.int64(-1)
+        if p >= first_f and (f - p > step) and (is_last or (ck >= 1 and ck * step > p)):
+            gid = n_gaps
+            n_gaps += 1
+        if is_last:
+            ckpt_prev[0] = p
+            ckpt_gap_id[0] = gid
         while ck >= 1 and ck * step > p:
             ckpt_site[ck] = f
+            ckpt_prev[ck] = p
+            ckpt_gap_id[ck] = gid
             for q in range(states):
                 ckpt_rows[ck, q] = row[q]
             ck -= 1
@@ -1638,20 +1850,26 @@ def _fill_sample_bwd_ckpts(
             base_raw = row_max(row)
             break
         transition(row, _gap_hazard_cost(hazards, p, f, founders_f), maxima)
+        if gid >= 0:
+            for q in range(states):
+                gap_rows[gid, q] = row[q]
         f = p
-    while ck >= 0:
+    while ck >= 1:
         ckpt_site[ck] = -2
+        ckpt_prev[ck] = -1
+        ckpt_gap_id[ck] = -1
         ck -= 1
     return np.int64(first_f), np.int64(last_f), base_raw
 
 
 @kernel(
-    overloads="i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64*4, i64[1]*2, f64[1], f64[3], i64[2]",
+    overloads="i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64*4, i64[1]*2, f64[1], f64[3], i64[2]*3, f64[3]",
     parallel=True, nogil=True, cache=True,
 )
 def _bwd_exchange_checkpoints(
     haps_t, evidence, kept, hazards, step, n_ck, s0, s1,
     first_info, last_info, base_raw_arr, ckpt_rows_all, ckpt_site_all,
+    ckpt_prev_all, ckpt_gap_id_all, gap_rows_all,
 ):
     """Precompute stride-``step`` backward checkpoints once per sample batch for multi-chunk exchange scoring."""
     founders = haps_t.shape[1]
@@ -1664,7 +1882,8 @@ def _bwd_exchange_checkpoints(
         hf = np.empty(founders, np.int16)
         first_f, last_f, base_raw = _fill_sample_bwd_ckpts(
             haps_t, evidence, kept, hazards, sample, step, n_ck,
-            ckpt_rows_all[s], ckpt_site_all[s], row, maxima, terms, hf,
+            ckpt_rows_all[s], ckpt_site_all[s], ckpt_prev_all[s], ckpt_gap_id_all[s], gap_rows_all[s],
+            row, maxima, terms, hf,
         )
         first_info[s] = first_f
         last_info[s] = last_f
@@ -1673,8 +1892,252 @@ def _bwd_exchange_checkpoints(
 
 @kernel(
     overloads=(
+        "i64, i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1]*11, b[1], i64*3, b,"
+        " i64[1]*2, f64[1], f64[3], i64[2]*3, f64[3], f64[2], i64[1], f64[3], i64[1]*3, i64, f64, i64*3, f64[2]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _score_exchange_job_iter(
+    s, haps_t, evidence, kept, hazards,
+    job_v, job_u, job_w, job_start, job_stop, job_stop_slot,
+    bin_id, bin_job_off, bin_stops, bin_stop_lo, bin_stop_hi, bin_is_split,
+    step, n_ck, s0, reuse_state,
+    first_info, last_info, base_raw_arr, ckpt_rows_all, ckpt_site_all,
+    ckpt_prev_all, ckpt_gap_id_all, gap_rows_all,
+    fwd_rows_all, fwd_site_all, carry_bwd, carry_bin, carry_lo, carry_hi,
+    founders, founders_f, states, n_bins, win_cap, deltas,
+):
+    """Score all deduplicated exchange jobs for one sample (outlined from _score_exchange_jobs_batch)."""
+    sample = s0 + s
+    row = np.empty(states, np.float64)
+    maxima = np.empty(founders, np.float64)
+    terms = np.empty(7, np.float64)
+    hf = np.empty(founders, np.int16)
+    if reuse_state:
+        first_f = first_info[s]
+        last_f = last_info[s]
+        if last_f < 0:
+            return
+        fs = fwd_site_all[s]
+        if fs < 0:
+            return
+        base_raw = base_raw_arr[s]
+        ckpt_rows = ckpt_rows_all[s]
+        ckpt_site = ckpt_site_all[s]
+        ckpt_prev = ckpt_prev_all[s]
+        ckpt_gap_id = ckpt_gap_id_all[s]
+        gap_rows = gap_rows_all[s]
+        fwd_row = fwd_rows_all[s]
+    else:
+        ckpt_rows = np.empty((n_ck, states), np.float64)
+        ckpt_site = np.empty(n_ck, np.int64)
+        ckpt_prev = np.empty(n_ck, np.int64)
+        ckpt_gap_id = np.empty(n_ck, np.int64)
+        gap_rows = np.empty((n_ck, states), np.float64)
+        first_f, last_f, base_raw = _fill_sample_bwd_ckpts(
+            haps_t, evidence, kept, hazards, sample, step, n_ck,
+            ckpt_rows, ckpt_site, ckpt_prev, ckpt_gap_id, gap_rows,
+            row, maxima, terms, hf,
+        )
+        if last_f < 0:
+            return
+        fwd_row = np.zeros(states, np.float64)
+        fs = first_f
+
+    bwd_win = np.empty((win_cap, states), np.float64)
+    tmp = np.empty(states, np.float64)
+    done = False
+    for bi in range(n_bins):
+        if done:
+            break
+        b = bin_id[bi]
+        if b * step > last_f:
+            done = True
+            break
+        s_lo = bin_stop_lo[bi]
+        s_hi = bin_stop_hi[bi]
+        is_split = bool(bin_is_split[bi])
+        lo_s = s_lo
+        hi_s = s_lo
+        active_bwd = bwd_win
+        if s_hi > s_lo and fs < bin_stops[s_hi - 1]:
+            if is_split:
+                active_bwd = carry_bwd[s]
+            if is_split and carry_bin[s] == b:
+                lo_s = s_lo + carry_lo[s]
+                hi_s = s_lo + carry_hi[s]
+            else:
+                sub_stops = bin_stops[s_lo:s_hi]
+                lo_s = s_lo + np.searchsorted(sub_stops, first_f, side="right")
+                hi_s = s_lo + np.searchsorted(sub_stops, last_f, side="right")
+                if lo_s < hi_s:
+                    b_end = b + 2
+                    if b_end >= n_ck or ckpt_site[b_end] == -1:
+                        bf = last_f
+                        cached_bp = ckpt_prev[0]
+                        cached_gid = ckpt_gap_id[0]
+                        if cached_gid < 0:
+                            for q in range(states):
+                                row[q] = 0.0
+                    else:
+                        bf = ckpt_site[b_end]
+                        cached_bp = ckpt_prev[b_end]
+                        cached_gid = ckpt_gap_id[b_end]
+                        if cached_gid < 0:
+                            for q in range(states):
+                                row[q] = ckpt_rows[b_end, q]
+                    has_ckpt_p = cached_bp >= first_f
+                    u = hi_s - 1
+                    while u >= lo_s:
+                        if has_ckpt_p and cached_gid >= 0:
+                            bp = cached_bp
+                            gid_use = cached_gid
+                            has_ckpt_p = False
+                            cached_gid = np.int64(-1)
+                            for q in range(states):
+                                row[q] = gap_rows[gid_use, q]
+                        else:
+                            _site_terms(evidence[sample, bf], terms)
+                            _emit_haps_row_mod(row, haps_t, bf, terms, hf, founders, -1, np.int16(0))
+                            if has_ckpt_p:
+                                bp = cached_bp
+                                has_ckpt_p = False
+                            else:
+                                bp = _prev_info_site(evidence, kept, sample, bf, first_f)
+                            transition(row, _gap_hazard_cost(hazards, bp, bf, founders_f), maxima)
+                        while u >= lo_s and bin_stops[u] > bp:
+                            dst = u - lo_s
+                            for q in range(states):
+                                active_bwd[dst, q] = row[q]
+                            u -= 1
+                        bf = bp
+                if is_split:
+                    carry_bin[s] = b
+                    carry_lo[s] = lo_s - s_lo
+                    carry_hi[s] = hi_s - s_lo
+
+        j_lo = bin_job_off[bi]
+        j_hi = bin_job_off[bi + 1]
+        for j in range(j_lo, j_hi):
+            start = job_start[j]
+            if start > last_f:
+                done = True
+                break
+            while fs < start:
+                _site_terms(evidence[sample, fs], terms)
+                _emit_haps_row_mod(fwd_row, haps_t, fs, terms, hf, founders, -1, np.int16(0))
+                nxt = fs + 1
+                mass = hazards[nxt]
+                while not informative_at(evidence, kept, sample, nxt):
+                    nxt += 1
+                    mass += hazards[nxt]
+                if nxt - fs > _LOCAL_PROBE:
+                    transition(fwd_row, _gap_hazard_cost(hazards, fs, nxt, founders_f), maxima)
+                else:
+                    transition(fwd_row, np.float64(gap_cost(mass, founders_f)), maxima)
+                fs = nxt
+            stop = job_stop[j]
+            if fs >= stop:
+                continue
+            v = job_v[j]
+            u_f = job_u[j]
+            w_f = job_w[j]
+            has_diff = False
+            for site in range(fs, stop):
+                if site == fs or informative_at(evidence, kept, sample, site):
+                    if _exchange_allele_code(haps_t, site, v, u_f, w_f) != haps_t[site, v]:
+                        has_diff = True
+                        break
+            if not has_diff:
+                continue
+
+            for q in range(states):
+                tmp[q] = fwd_row[q]
+            _site_terms(evidence[sample, fs], terms)
+            _emit_haps_row_mod(
+                tmp, haps_t, fs, terms, hf, founders, v,
+                _exchange_allele_code(haps_t, fs, v, u_f, w_f),
+            )
+            mass = 0.0
+            prev_site = fs
+            for site in range(fs + 1, stop):
+                mass += hazards[site]
+                if informative_at(evidence, kept, sample, site):
+                    if site - prev_site > _LOCAL_PROBE:
+                        transition(tmp, _gap_hazard_cost(hazards, prev_site, site, founders_f), maxima)
+                    else:
+                        transition(tmp, np.float64(gap_cost(mass, founders_f)), maxima)
+                    _site_terms(evidence[sample, site], terms)
+                    _emit_haps_row_mod(
+                        tmp, haps_t, site, terms, hf, founders, v,
+                        _exchange_allele_code(haps_t, site, v, u_f, w_f),
+                    )
+                    prev_site = site
+                    mass = 0.0
+
+            if stop > last_f:
+                score = row_max(tmp)
+            else:
+                slot = job_stop_slot[j]
+                if slot >= 0:
+                    w_idx = (s_lo + slot) - lo_s
+                    score = tmp[0] + active_bwd[w_idx, 0]
+                    for q in range(1, states):
+                        val = tmp[q] + active_bwd[w_idx, q]
+                        if val > score:
+                            score = val
+                else:
+                    b_end = (stop // step) + 1
+                    if b_end >= n_ck or ckpt_site[b_end] == -1:
+                        bf = last_f
+                        cached_bp = ckpt_prev[0]
+                        cached_gid = ckpt_gap_id[0]
+                        if cached_gid < 0:
+                            for q in range(states):
+                                row[q] = 0.0
+                    else:
+                        bf = ckpt_site[b_end]
+                        cached_bp = ckpt_prev[b_end]
+                        cached_gid = ckpt_gap_id[b_end]
+                        if cached_gid < 0:
+                            for q in range(states):
+                                row[q] = ckpt_rows[b_end, q]
+                    has_ckpt_p = cached_bp >= first_f
+                    while True:
+                        if has_ckpt_p and cached_gid >= 0:
+                            bp = cached_bp
+                            gid_use = cached_gid
+                            has_ckpt_p = False
+                            cached_gid = np.int64(-1)
+                            for q in range(states):
+                                row[q] = gap_rows[gid_use, q]
+                        else:
+                            _site_terms(evidence[sample, bf], terms)
+                            _emit_haps_row_mod(row, haps_t, bf, terms, hf, founders, -1, np.int16(0))
+                            if has_ckpt_p:
+                                bp = cached_bp
+                                has_ckpt_p = False
+                            else:
+                                bp = _prev_info_site(evidence, kept, sample, bf, first_f)
+                            transition(row, _gap_hazard_cost(hazards, bp, bf, founders_f), maxima)
+                        if stop > bp:
+                            break
+                        bf = bp
+                    score = tmp[0] + row[0]
+                    for q in range(1, states):
+                        val = tmp[q] + row[q]
+                        if val > score:
+                            score = val
+            deltas[s, j] = score - base_raw
+    if reuse_state:
+        fwd_site_all[s] = -1 if done else fs
+
+
+@kernel(
+    overloads=(
         "i16[2]:ro, f32[3]:ro, b[1]:ro, f64[1]:ro, i64[1]*6, i64[1]*5, b[1], "
-        "i64*5, b, i64[1]*2, f64[1], f64[3], i64[2], f64[2], i64[1], f64[3], i64[1]*3, f64[2]"
+        "i64*5, b, i64[1]*2, f64[1], f64[3], i64[2]*3, f64[3], f64[2], i64[1], f64[3], i64[1]*3, f64[2]"
     ),
     parallel=True, nogil=True, cache=True,
 )
@@ -1684,6 +2147,7 @@ def _score_exchange_jobs_batch(
     bin_id, bin_job_off, bin_stops, bin_stop_lo, bin_stop_hi, bin_is_split,
     step, n_ck, max_short, s0, s1, reuse_state,
     first_info, last_info, base_raw_arr, ckpt_rows_all, ckpt_site_all,
+    ckpt_prev_all, ckpt_gap_id_all, gap_rows_all,
     fwd_rows_all, fwd_site_all, carry_bwd, carry_bin, carry_lo, carry_hi, deltas,
 ):
     """Exact per-sample delta scores for deduplicated exchange runs in ``O(S (L + sum l_j) K^2)`` time.
@@ -1700,176 +2164,16 @@ def _score_exchange_jobs_batch(
     n_bins = len(bin_id)
     win_cap = max_short if max_short > 0 else 1
     for s in prange(s1 - s0):
-        sample = s0 + np.int64(s)
-        row = np.empty(states, np.float64)
-        maxima = np.empty(founders, np.float64)
-        terms = np.empty(7, np.float64)
-        hf = np.empty(founders, np.int16)
-        if reuse_state:
-            first_f = first_info[s]
-            last_f = last_info[s]
-            if last_f < 0:
-                continue
-            fs = fwd_site_all[s]
-            if fs < 0:
-                continue
-            base_raw = base_raw_arr[s]
-            ckpt_rows = ckpt_rows_all[s]
-            ckpt_site = ckpt_site_all[s]
-            fwd_row = fwd_rows_all[s]
-        else:
-            ckpt_rows = np.empty((n_ck, states), np.float64)
-            ckpt_site = np.empty(n_ck, np.int64)
-            first_f, last_f, base_raw = _fill_sample_bwd_ckpts(
-                haps_t, evidence, kept, hazards, sample, step, n_ck,
-                ckpt_rows, ckpt_site, row, maxima, terms, hf,
-            )
-            if last_f < 0:
-                continue
-            fwd_row = np.zeros(states, np.float64)
-            fs = first_f
-
-        bwd_win = np.empty((win_cap, states), np.float64)
-        tmp = np.empty(states, np.float64)
-        done = False
-        for bi in range(n_bins):
-            if done:
-                break
-            b = bin_id[bi]
-            if b * step > last_f:
-                done = True
-                break
-            s_lo = bin_stop_lo[bi]
-            s_hi = bin_stop_hi[bi]
-            is_split = bool(bin_is_split[bi])
-            lo_s = s_lo
-            hi_s = s_lo
-            active_bwd = bwd_win
-            if s_hi > s_lo:
-                if is_split:
-                    active_bwd = carry_bwd[s]
-                if is_split and carry_bin[s] == b:
-                    lo_s = s_lo + carry_lo[s]
-                    hi_s = s_lo + carry_hi[s]
-                else:
-                    sub_stops = bin_stops[s_lo:s_hi]
-                    lo_s = s_lo + np.searchsorted(sub_stops, first_f, side="right")
-                    hi_s = s_lo + np.searchsorted(sub_stops, last_f, side="right")
-                    if lo_s < hi_s:
-                        b_end = b + 2
-                        if b_end >= n_ck or ckpt_site[b_end] == -1:
-                            bf = last_f
-                            for q in range(states):
-                                row[q] = 0.0
-                        else:
-                            bf = ckpt_site[b_end]
-                            for q in range(states):
-                                row[q] = ckpt_rows[b_end, q]
-                        u = hi_s - 1
-                        while u >= lo_s:
-                            _site_terms(evidence[sample, bf], terms)
-                            _emit_haps_row_mod(row, haps_t, bf, terms, hf, founders, -1, np.int16(0))
-                            bp = _prev_info_site(evidence, kept, sample, bf, first_f)
-                            transition(row, _gap_hazard_cost(hazards, bp, bf, founders_f), maxima)
-                            while u >= lo_s and bin_stops[u] > bp:
-                                dst = u - lo_s
-                                for q in range(states):
-                                    active_bwd[dst, q] = row[q]
-                                u -= 1
-                            bf = bp
-                    if is_split:
-                        carry_bin[s] = b
-                        carry_lo[s] = lo_s - s_lo
-                        carry_hi[s] = hi_s - s_lo
-
-            j_lo = bin_job_off[bi]
-            j_hi = bin_job_off[bi + 1]
-            for j in range(j_lo, j_hi):
-                start = job_start[j]
-                if start > last_f:
-                    done = True
-                    break
-                while fs < start:
-                    _site_terms(evidence[sample, fs], terms)
-                    _emit_haps_row_mod(fwd_row, haps_t, fs, terms, hf, founders, -1, np.int16(0))
-                    nxt = fs + 1
-                    mass = hazards[nxt]
-                    while not informative_at(evidence, kept, sample, nxt):
-                        nxt += 1
-                        mass += hazards[nxt]
-                    transition(fwd_row, np.float64(gap_cost(mass, founders_f)), maxima)
-                    fs = nxt
-                stop = job_stop[j]
-                if fs >= stop:
-                    continue
-                v = job_v[j]
-                u_f = job_u[j]
-                w_f = job_w[j]
-                has_diff = False
-                for site in range(fs, stop):
-                    if site == fs or informative_at(evidence, kept, sample, site):
-                        if _exchange_allele_code(haps_t, site, v, u_f, w_f) != haps_t[site, v]:
-                            has_diff = True
-                            break
-                if not has_diff:
-                    continue
-
-                for q in range(states):
-                    tmp[q] = fwd_row[q]
-                _site_terms(evidence[sample, fs], terms)
-                _emit_haps_row_mod(
-                    tmp, haps_t, fs, terms, hf, founders, v,
-                    _exchange_allele_code(haps_t, fs, v, u_f, w_f),
-                )
-                mass = 0.0
-                for site in range(fs + 1, stop):
-                    mass += hazards[site]
-                    if informative_at(evidence, kept, sample, site):
-                        transition(tmp, np.float64(gap_cost(mass, founders_f)), maxima)
-                        _site_terms(evidence[sample, site], terms)
-                        _emit_haps_row_mod(
-                            tmp, haps_t, site, terms, hf, founders, v,
-                            _exchange_allele_code(haps_t, site, v, u_f, w_f),
-                        )
-                        mass = 0.0
-
-                if stop > last_f:
-                    score = row_max(tmp)
-                else:
-                    slot = job_stop_slot[j]
-                    if slot >= 0:
-                        w_idx = (s_lo + slot) - lo_s
-                        score = tmp[0] + active_bwd[w_idx, 0]
-                        for q in range(1, states):
-                            val = tmp[q] + active_bwd[w_idx, q]
-                            if val > score:
-                                score = val
-                    else:
-                        b_end = (stop // step) + 1
-                        if b_end >= n_ck or ckpt_site[b_end] == -1:
-                            bf = last_f
-                            for q in range(states):
-                                row[q] = 0.0
-                        else:
-                            bf = ckpt_site[b_end]
-                            for q in range(states):
-                                row[q] = ckpt_rows[b_end, q]
-                        while True:
-                            _site_terms(evidence[sample, bf], terms)
-                            _emit_haps_row_mod(row, haps_t, bf, terms, hf, founders, -1, np.int16(0))
-                            bp = _prev_info_site(evidence, kept, sample, bf, first_f)
-                            transition(row, _gap_hazard_cost(hazards, bp, bf, founders_f), maxima)
-                            if stop > bp:
-                                break
-                            bf = bp
-                        score = tmp[0] + row[0]
-                        for q in range(1, states):
-                            val = tmp[q] + row[q]
-                            if val > score:
-                                score = val
-                deltas[s, j] = score - base_raw
-        if reuse_state:
-            fwd_site_all[s] = -1 if done else fs
+        _score_exchange_job_iter(
+            np.int64(s), haps_t, evidence, kept, hazards,
+            job_v, job_u, job_w, job_start, job_stop, job_stop_slot,
+            bin_id, bin_job_off, bin_stops, bin_stop_lo, bin_stop_hi, bin_is_split,
+            step, n_ck, s0, np.bool_(reuse_state),
+            first_info, last_info, base_raw_arr, ckpt_rows_all, ckpt_site_all,
+            ckpt_prev_all, ckpt_gap_id_all, gap_rows_all,
+            fwd_rows_all, fwd_site_all, carry_bwd, carry_bin, carry_lo, carry_hi,
+            founders, founders_f, states, n_bins, win_cap, deltas,
+        )
 
 
 def _score_exchange_exact_local(
@@ -2005,7 +2309,7 @@ def _score_exchange_exact_local(
     multi_chunk = len(chunks) > 1
     s_batch = min(samples, max(1, _EXCHANGE_DELTA_BATCH_BYTES // max(1, 8 * max_chunk_jobs)))
     if multi_chunk:
-        per_s_ckpt = max(1, 8 * (n_ck + 1 + max_split_short) * states)
+        per_s_ckpt = max(1, 8 * (2 * n_ck + 1 + max_split_short) * states + 24 * n_ck)
         s_batch = min(s_batch, max(1, _BWD_CKPT_ONE_LEVEL_BYTES // per_s_ckpt))
 
     deltas_flat = np.empty(s_batch * max_chunk_jobs, np.float64)
@@ -2021,6 +2325,9 @@ def _score_exchange_exact_local(
         base_raw_arr = np.empty(s_batch, np.float64)
         ckpt_rows_all = np.empty((s_batch, n_ck, states), np.float64)
         ckpt_site_all = np.empty((s_batch, n_ck), np.int64)
+        ckpt_prev_all = np.empty((s_batch, n_ck), np.int64)
+        ckpt_gap_id_all = np.empty((s_batch, n_ck), np.int64)
+        gap_rows_all = np.empty((s_batch, n_ck, states), np.float64)
         fwd_rows_all = np.empty((s_batch, states), np.float64)
         fwd_site_all = np.empty(s_batch, np.int64)
         carry_bwd = (
@@ -2039,9 +2346,9 @@ def _score_exchange_exact_local(
         empty3_f = np.empty((0, 0, 0), np.float64)
         first_info = last_info = fwd_site_all = carry_bin = carry_lo = carry_hi = empty1_i
         base_raw_arr = empty1_f
-        ckpt_site_all = empty2_i
+        ckpt_site_all = ckpt_prev_all = ckpt_gap_id_all = empty2_i
         fwd_rows_all = empty2_f
-        ckpt_rows_all = carry_bwd = empty3_f
+        ckpt_rows_all = gap_rows_all = carry_bwd = empty3_f
 
     for s0 in range(0, samples, s_batch):
         s1 = min(s0 + s_batch, samples)
@@ -2052,6 +2359,9 @@ def _score_exchange_exact_local(
             br = base_raw_arr[:n_s]
             ckr = ckpt_rows_all[:n_s]
             cks = ckpt_site_all[:n_s]
+            ckp = ckpt_prev_all[:n_s]
+            ckg = ckpt_gap_id_all[:n_s]
+            gwr = gap_rows_all[:n_s]
             fwr = fwd_rows_all[:n_s]
             fws = fwd_site_all[:n_s]
             cbw = carry_bwd[:n_s] if max_split_short > 0 else carry_bwd
@@ -2059,7 +2369,7 @@ def _score_exchange_exact_local(
             clo = carry_lo[:n_s]
             chi = carry_hi[:n_s]
             _bwd_exchange_checkpoints(
-                haps_t, evidence, kept, hazards, step, n_ck, s0, s1, fi, li, br, ckr, cks,
+                haps_t, evidence, kept, hazards, step, n_ck, s0, s1, fi, li, br, ckr, cks, ckp, ckg, gwr,
             )
             fwr.fill(0.0)
             np.copyto(fws, fi, where=li >= 0)
@@ -2071,6 +2381,9 @@ def _score_exchange_exact_local(
             br = base_raw_arr
             ckr = ckpt_rows_all
             cks = ckpt_site_all
+            ckp = ckpt_prev_all
+            ckg = ckpt_gap_id_all
+            gwr = gap_rows_all
             fwr = fwd_rows_all
             fws = fwd_site_all
             cbw = carry_bwd
@@ -2087,7 +2400,7 @@ def _score_exchange_exact_local(
                 job_v[c0:c1], job_u[c0:c1], job_w[c0:c1], job_start[c0:c1], job_stop[c0:c1], job_stop_slot[c0:c1],
                 c_bin_id, c_job_off, bin_stops_arr, c_stop_lo, c_stop_hi, c_is_split,
                 step, n_ck, c_max_short, s0, s1, multi_chunk,
-                fi, li, br, ckr, cks, fwr, fws, cbw, cbin, clo, chi, sub,
+                fi, li, br, ckr, cks, ckp, ckg, gwr, fwr, fws, cbw, cbin, clo, chi, sub,
             )
             j_gain[c0:c1] += sub.sum(axis=0)
             np.maximum(j_max[c0:c1], sub.max(axis=0), out=j_max[c0:c1])
@@ -2129,6 +2442,21 @@ def _score_exchange_exact_local(
     return passing_out
 
 
+def _accepts_changed_blocks(fn: Any) -> bool:
+    """True when ``fn`` accepts a ``changed_blocks`` keyword argument (or ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("changed_blocks")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def exchange_pass(
     rows: np.ndarray,
     panels: Sequence[PreparedPanel],
@@ -2167,6 +2495,9 @@ def exchange_pass(
     positions = np.concatenate([np.asarray(panel.positions) for panel in panels])
     evidence, kept, hazards = frozen(evidence, np.float32), frozen(kept, np.bool_), frozen(hazards, np.float64)
     floor = float(ACCEPTANCE_GAIN_FLOOR)
+    build_accepts_changed = _accepts_changed_blocks(build)
+    commit = getattr(build, "commit", None)
+    commit_accepts_changed = commit is not None and _accepts_changed_blocks(commit)
     committed: float | None = None
     cached_base: np.ndarray | None = None
     round_cap = _exchange_round_cap(founders) if max_rounds is None else max(0, int(max_rounds))
@@ -2251,6 +2582,13 @@ def exchange_pass(
                     x_rel = np.where(kept[left:right], exchange_row(vr, ur, wr), vr).astype(np.int8)
                     passing_trials.append((gain, cand, _entries(cand, x_keep, x_rel, rows, offsets), []))
         else:
+            # Test-stub-only fallback when `build` does not return the stage's `_ExchangeScorer`.
+            # Guard candidate count because each candidate runs full-component `engine.per_sample`.
+            if len(non_copy) > _EXCHANGE_FALLBACK_MAX_CANDIDATES:
+                raise InvariantError(
+                    f"non-exact exchange_pass fallback is for test stubs and supports at most "
+                    f"{_EXCHANGE_FALLBACK_MAX_CANDIDATES} candidates (got {len(non_copy)})"
+                )
             cached_base = None
             calls = released_alleles(panels, rows)
             trials = []
@@ -2276,7 +2614,11 @@ def exchange_pass(
                     trial_panels[block], trial_latent[block] = _append_exchange_rows(
                         panels[block], latent[block], items
                     )
-                engine = build(trial_panels, trial_latent)
+                engine = (
+                    build(trial_panels, trial_latent, changed_blocks=tuple(pending_by_block))
+                    if build_accepts_changed
+                    else build(trial_panels, trial_latent)
+                )
                 base = np.asarray(engine.per_sample(rows, team), np.float64)
                 current = float(base.sum())
                 if record["F"] is None:
@@ -2304,54 +2646,140 @@ def exchange_pass(
                         passing_trials.append((gain, cand, entries, changes))
         if not passing_trials:
             break
-        remaining = list(passing_trials)
-        commit = getattr(build, "commit", None)
-        tie_ctx: tuple[np.ndarray, list[bytes], np.ndarray, int, int] | None = None
+        # Compute tie classes once outside verification; bucket tied classes by mirror- and row-order-invariant
+        # scalar span keys before hashing full-length rows, and memoize both keys by candidate index (ACT-16).
+        gains = [float(item[0]) for item in passing_trials]
+        f_scale = max(
+            max(abs(float(item[1]["F_before"])), abs(float(item[1]["F_after"])))
+            for item in passing_trials
+        )
+        tie_q = ties.quantum("refine_F", f_scale)
+        cls_res = ties.tie_classes(gains, tie_q, descending=True)
+        scalar_ctx: tuple[np.ndarray, int, int] | None = None
+        digest_ctx: tuple[np.ndarray, list[bytes]] | None = None
+        scalar_cache: dict[int, tuple[int, int, int]] = {}
+        digest_cache: dict[int, bytes] = {}
+
+        def _scalar_tie_key(idx: int) -> tuple[int, int, int]:
+            nonlocal scalar_ctx
+            hit = scalar_cache.get(idx)
+            if hit is not None:
+                return hit
+            if scalar_ctx is None:
+                kept_arr = np.asarray(kept, dtype=np.bool_)
+                kept_prefix = np.concatenate([[0], np.cumsum(kept_arr, dtype=np.int64)])
+                scalar_ctx = (kept_prefix, int(kept_prefix[-1]), haps.shape[1])
+            kept_prefix, n_kept, total_sites = scalar_ctx
+            cand = passing_trials[idx][1]
+            left, right = int(cand["start"]), int(cand["stop"])
+            hit = (
+                abs((int(kept_prefix[left]) + int(kept_prefix[right])) - n_kept),
+                abs((left + right) - total_sites),
+                right - left,
+            )
+            scalar_cache[idx] = hit
+            return hit
+
+        def _digest_tie_key(idx: int) -> bytes:
+            nonlocal digest_ctx
+            hit = digest_cache.get(idx)
+            if hit is not None:
+                return hit
+            if digest_ctx is None:
+                kept_arr = np.asarray(kept, dtype=np.bool_)
+                haps_kept = np.ascontiguousarray(haps_called[:, kept_arr])
+                base_digests = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
+                digest_ctx = (kept_arr, base_digests)
+            kept_arr, base_digests = digest_ctx
+            _, cand, ent, _ = passing_trials[idx]
+            v_idx = int(cand["v"])
+            row_v = haps_called[v_idx].copy()
+            left, right = int(cand["start"]), int(cand["stop"])
+            row_v[left:right] = np.concatenate([np.asarray(e[4], dtype=np.int8) for e in ent])
+            digests = list(base_digests)
+            digests[v_idx] = _row_mirror_digest(row_v[kept_arr])
+            hit = _panel_mirror_digest(digests)
+            digest_cache[idx] = hit
+            return hit
+
+        def _iter_decision_order():
+            order = cls_res.order.tolist()
+            cls_of = cls_res.classes.tolist()
+            n_ord = len(order)
+            pos = 0
+            while pos < n_ord:
+                c_id = cls_of[order[pos]]
+                end = pos + 1
+                while end < n_ord and cls_of[order[end]] == c_id:
+                    end += 1
+                members = order[pos:end]
+                pos = end
+                if float(cls_res.spans[c_id]) > ties.WIDE_CLASS_QUANTA * tie_q:
+                    m_len = len(members)
+                    alive = [True] * m_len
+                    head = 0
+                    tail = 0
+                    heap: list[tuple[tuple[int, int, int], int]] = []
+                    while head < m_len:
+                        top_g = gains[members[head]]
+                        if top_g <= floor:
+                            return
+                        while tail < m_len and gains[members[tail]] >= top_g - tie_q:
+                            heapq.heappush(heap, (_scalar_tie_key(members[tail]), tail))
+                            tail += 1
+                        while heap and not alive[heap[0][1]]:
+                            heapq.heappop(heap)
+                        if not heap:
+                            break
+                        best_skey = heap[0][0]
+                        tied_pos: list[int] = []
+                        while heap and heap[0][0] == best_skey:
+                            _, p_idx = heapq.heappop(heap)
+                            if alive[p_idx]:
+                                tied_pos.append(p_idx)
+                        if len(tied_pos) == 1:
+                            win_pos = tied_pos[0]
+                        else:
+                            win_pos = min(tied_pos, key=lambda p_idx: _digest_tie_key(members[p_idx]))
+                            for p_idx in tied_pos:
+                                if p_idx != win_pos:
+                                    heapq.heappush(heap, (best_skey, p_idx))
+                        alive[win_pos] = False
+                        while head < m_len and not alive[head]:
+                            head += 1
+                        yield members[win_pos]
+                else:
+                    if max(gains[i] for i in members) <= floor:
+                        return
+                    if len(members) == 1:
+                        yield members[0]
+                    else:
+                        buckets: dict[tuple[int, int, int], list[int]] = {}
+                        for idx in members:
+                            buckets.setdefault(_scalar_tie_key(idx), []).append(idx)
+                        for skey in sorted(buckets):
+                            idxs = buckets[skey]
+                            if len(idxs) > 1:
+                                idxs.sort(key=_digest_tie_key)
+                            yield from idxs
+
         accepted_winner = False
+        rejections = 0
         candidate: dict[str, Any] = {}
         entries: list[tuple] = []
         changes: list[list[Any]] = []
-        while remaining:
-            gains = [float(item[0]) for item in remaining]
-            f_scale = max(
-                max(abs(float(item[1]["F_before"])), abs(float(item[1]["F_after"])))
-                for item in remaining
-            )
-            tie_q = ties.quantum("refine_F", f_scale)
-            cls_res = ties.tie_classes(gains, tie_q, descending=True)
-            win_cls = int(cls_res.classes[cls_res.winner])
-            if float(cls_res.spans[win_cls]) > ties.WIDE_CLASS_QUANTA * tie_q:
-                top_gain = max(gains)
-                top_class = [(idx, item) for idx, item in enumerate(remaining) if item[0] >= top_gain - tie_q]
-            else:
-                top_class = [(int(i), remaining[int(i)]) for i in cls_res.members(win_cls)]
-            if len(top_class) == 1:
-                win_idx, (_, candidate, entries, changes) = top_class[0]
-            else:
-                if tie_ctx is None:
-                    kept_arr = np.asarray(kept, dtype=np.bool_)
-                    haps_kept = np.ascontiguousarray(haps_called[:, kept_arr])
-                    base_digests = [_row_mirror_digest(haps_kept[k]) for k in range(founders)]
-                    kept_prefix = np.concatenate([[0], np.cumsum(kept_arr, dtype=np.int64)])
-                    tie_ctx = (kept_arr, base_digests, kept_prefix, int(kept_prefix[-1]), haps.shape[1])
-                kept_arr, base_digests, kept_prefix, n_kept, total_sites = tie_ctx
-
-                def _exchange_tie_key(pair):
-                    _, (_, cand, ent, _) = pair
-                    v_idx = int(cand["v"])
-                    row_v = haps_called[v_idx].copy()
-                    left, right = int(cand["start"]), int(cand["stop"])
-                    row_v[left:right] = np.concatenate([np.asarray(e[4], dtype=np.int8) for e in ent])
-                    digests = list(base_digests)
-                    digests[v_idx] = _row_mirror_digest(row_v[kept_arr])
-                    kept_center_dist = abs((int(kept_prefix[left]) + int(kept_prefix[right])) - n_kept)
-                    site_center_dist = abs((left + right) - total_sites)
-                    return (_panel_mirror_digest(digests), kept_center_dist, site_center_dist, right - left)
-
-                win_idx, (_, candidate, entries, changes) = min(top_class, key=_exchange_tie_key)
+        for win_idx in _iter_decision_order():
+            if gains[win_idx] <= floor:
+                record["passing"] -= 1
+                continue
+            if exact_local and rejections >= _EXCHANGE_MAX_VERIFY_REJECTIONS:
+                record["verify_recheck_cap_reached"] = True
+                break
+            _, candidate, entries, changes = passing_trials[win_idx]
             trial_panels, trial_latent = list(panels), list(latent)
             trial_rows = rows.copy()
             trial_entries: list[tuple] = []
+            changed_blocks = tuple(dict.fromkeys(int(e[0]) for e in entries))
             for block, source, start, stop, alleles, released in entries:
                 panel = trial_panels[block]
                 trial_latent[block] = extended_identity(trial_latent[block], panel.rows, panel.sites, source, start, stop)
@@ -2361,7 +2789,12 @@ def exchange_pass(
                     (block, source, start, stop, -1, np.asarray(alleles, np.int8), np.asarray(released, np.int8))
                 )
             if exact_local and base is not None:
-                next_base = np.asarray(build(trial_panels, trial_latent).per_sample(trial_rows, team), np.float64)
+                verify_engine = (
+                    build(trial_panels, trial_latent, changed_blocks=changed_blocks)
+                    if build_accepts_changed
+                    else build(trial_panels, trial_latent)
+                )
+                next_base = np.asarray(verify_engine.per_sample(trial_rows, team), np.float64)
                 win_delta = next_base - base
                 win_gain = float(win_delta.sum())
                 win_without_top = float(win_gain - win_delta.max())
@@ -2369,7 +2802,8 @@ def exchange_pass(
                     win_delta, candidate["carriers"], founders, haps.shape[1]
                 )
                 if win_gain <= floor or win_without_top <= floor or win_backed - win_desc <= floor or win_res <= floor:
-                    remaining.pop(win_idx)
+                    record["passing"] -= 1
+                    rejections += 1
                     continue
                 candidate.update(
                     gain=win_gain, gain_without_top=win_without_top,
@@ -2381,7 +2815,10 @@ def exchange_pass(
             panels, latent, rows = trial_panels, trial_latent, trial_rows
             entries_out.extend(trial_entries)
             if commit is not None:
-                commit(panels, latent)
+                if commit_accepts_changed:
+                    commit(panels, latent, changed_blocks=changed_blocks)
+                else:
+                    commit(panels, latent)
             accepted_winner = True
             break
         if not accepted_winner:
@@ -2419,6 +2856,7 @@ def _refine_site_groups(
     founders = len(haps)
     pairs = founders * (founders - 1) // 2
     floor = float(ACCEPTANCE_GAIN_FLOOR)
+    # Production always uses _StreamedPricer; `_price_requests` override is a test-stub-only hook.
     use_streamed = _price_requests is _default_price_requests
     chunk = _stream_chunk_cuts(founders, len(evidence)) if use_streamed else _pricing_chunk_cuts(founders, len(evidence))
     group_cands: list[list[tuple[int, float, float]]] = [[] for _ in range(len(centres))]
@@ -2445,18 +2883,23 @@ def _refine_site_groups(
             if active_set:
                 yield lo, hi, active_set
 
+    samples = len(evidence)
     if use_streamed:
         targets = [int(objective[hi - 1]) for _, hi, _ in _iter_active_chunks()]
         if not targets:
             return []
-        haps_t = np.ascontiguousarray(np.asarray(haps, np.int16).T)
-        pricer = _StreamedPricer(haps_t, evidence, kept, hazards, np.asarray(targets, np.int64))
+        targets_arr = np.asarray(targets, np.int64)
+        haps_t: np.ndarray | None = np.ascontiguousarray(np.asarray(haps, np.int16).T)
+        s_batch = _stream_sample_batch(len(targets_arr), founders * (founders + 1) // 2, samples) if samples else 1
+        batch_ranges = [(s0, min(s0 + s_batch, samples)) for s0 in range(0, samples, s_batch)] if samples else [(0, 0)]
         dosages = None
     else:
-        pricer = None
+        targets_arr = np.empty(0, np.int64)
+        haps_t = None
+        batch_ranges = [(0, samples)]
         dosages = _pricing_dosages(haps)
 
-    for c_idx, (lo, hi, active) in enumerate(_iter_active_chunks()):
+    def _build_chunk_request(lo: int, hi: int, active: list[int]):
         requested = np.zeros((hi - lo, pairs), dtype=bool)
         group_cuts = []
         for g in active:
@@ -2470,28 +2913,102 @@ def _refine_site_groups(
                 p = int(pair_numbers[g])
                 requested[rel_idx, p] = True
                 group_cuts.append((g, rel_idx, p))
-        counts = np.count_nonzero(requested, axis=1)
-        cuts = objective[lo:hi][counts > 0]
-        if not len(cuts):
-            continue
-        offsets = np.r_[0, np.cumsum(counts[counts > 0], dtype=np.int64)]
-        req_trials = np.flatnonzero(requested) % pairs
-        if pricer is not None:
-            total, strongest = pricer.price_chunk(c_idx, cuts, offsets, req_trials)
-        else:
-            total, strongest = _price_requests(
-                dosages, founders, evidence, kept, hazards, cuts, offsets, req_trials,
-            )
-        deletion = total - strongest
-        gain_grid = np.full(requested.shape, -np.inf)
-        gain_grid[requested] = np.where((total > floor) & (deletion > floor), total, -np.inf)
-        deletion_grid = np.empty(requested.shape)
-        deletion_grid[requested] = deletion
-        for g, rel_idx, p in group_cuts:
-            gains = gain_grid[rel_idx, p]
-            for pos in np.flatnonzero(gains > floor).tolist():
-                r_i = int(rel_idx[pos])
-                group_cands[g].append((r_i + lo, float(gains[pos]), float(deletion_grid[r_i, p])))
+        return requested, group_cuts
+
+    multi_s = len(batch_ranges) > 1
+    super_chunks: list[tuple[int, int | None]]
+    if multi_s:
+        max_acc_trials = max(1, int(_REFINE_ACC_BUDGET_BYTES) // 16)
+        super_chunks = []
+        sc_lo = 0
+        sc_hi_last = 0
+        sc_trials = 0
+        for c_idx, (lo, hi, active) in enumerate(_iter_active_chunks()):
+            requested, _ = _build_chunk_request(lo, hi, active)
+            n_trials = int(np.count_nonzero(requested))
+            del requested
+            if n_trials == 0:
+                continue
+            if sc_trials > 0 and sc_trials + n_trials > max_acc_trials:
+                super_chunks.append((sc_lo, sc_hi_last))
+                sc_lo = c_idx
+                sc_hi_last = c_idx + 1
+                sc_trials = n_trials
+            else:
+                if sc_trials == 0:
+                    sc_lo = c_idx
+                sc_hi_last = c_idx + 1
+                sc_trials += n_trials
+        if sc_trials > 0:
+            super_chunks.append((sc_lo, sc_hi_last))
+        if not super_chunks:
+            return []
+    elif use_streamed:
+        super_chunks = [(0, len(targets_arr))]
+    else:
+        super_chunks = [(0, None)]
+
+    for sc_lo, sc_hi in super_chunks:
+        sc_len = 0 if sc_hi is None else (sc_hi - sc_lo)
+        sc_targets = np.ascontiguousarray(targets_arr[sc_lo:sc_hi], np.int64) if use_streamed else targets_arr
+        acc_totals: list[np.ndarray | None] = [None] * sc_len if multi_s else []
+        acc_tops: list[np.ndarray | None] = [None] * sc_len if multi_s else []
+        for b_i, (s0, s1) in enumerate(batch_ranges):
+            is_last = b_i == len(batch_ranges) - 1
+            if use_streamed:
+                ev_slice = evidence[s0:s1] if multi_s else evidence
+                pricer = _StreamedPricer(haps_t, ev_slice, kept, hazards, sc_targets)
+            else:
+                pricer = None
+            for c_idx, (lo, hi, active) in enumerate(_iter_active_chunks()):
+                if c_idx < sc_lo:
+                    continue
+                if sc_hi is not None and c_idx >= sc_hi:
+                    break
+                local_idx = c_idx - sc_lo
+                requested, group_cuts = _build_chunk_request(lo, hi, active)
+                counts = np.count_nonzero(requested, axis=1)
+                cuts = objective[lo:hi][counts > 0]
+                if not len(cuts):
+                    continue
+                offsets = np.r_[0, np.cumsum(counts[counts > 0], dtype=np.int64)]
+                req_trials = np.flatnonzero(requested) % pairs
+                if pricer is not None:
+                    total, strongest = pricer.price_chunk(local_idx, cuts, offsets, req_trials)
+                else:
+                    # Test-stub-only monkeypatch fallback (production always executes `pricer.price_chunk`).
+                    total, strongest = _price_requests(
+                        dosages, founders, evidence, kept, hazards, cuts, offsets, req_trials,
+                    )
+                if multi_s:
+                    prev_t = acc_totals[local_idx]
+                    if prev_t is None:
+                        acc_totals[local_idx] = total
+                        acc_tops[local_idx] = strongest
+                    else:
+                        prev_t += total
+                        prev_top = acc_tops[local_idx]
+                        assert prev_top is not None
+                        np.maximum(prev_top, strongest, out=prev_top)
+                    if not is_last:
+                        continue
+                    total = acc_totals[local_idx]
+                    strongest = acc_tops[local_idx]
+                    assert total is not None and strongest is not None
+                    acc_totals[local_idx] = None
+                    acc_tops[local_idx] = None
+                deletion = total - strongest
+                gain_grid = np.full(requested.shape, -np.inf)
+                gain_grid[requested] = np.where((total > floor) & (deletion > floor), total, -np.inf)
+                deletion_grid = np.empty(requested.shape)
+                deletion_grid[requested] = deletion
+                for g, rel_idx, p in group_cuts:
+                    gains = gain_grid[rel_idx, p]
+                    for pos in np.flatnonzero(gains > floor).tolist():
+                        r_i = int(rel_idx[pos])
+                        group_cands[g].append((r_i + lo, float(gains[pos]), float(deletion_grid[r_i, p])))
+            del pricer
+        del acc_totals, acc_tops
 
     pa, pb = exchange_pairs(founders)
     m_sites = len(objective)
@@ -2738,6 +3255,9 @@ def site_exchange_pass(
             if bool(eligible_arr[int(offsets[blk])]):
                 effective_eligible[obj_site] = True
     floor = float(ACCEPTANCE_GAIN_FLOOR)
+    build_accepts_changed = _accepts_changed_blocks(build)
+    commit = getattr(build, "commit", None)
+    commit_accepts_changed = commit is not None and _accepts_changed_blocks(commit)
     round_cap = _exchange_round_cap(founders) if max_rounds is None else max(0, int(max_rounds))
     for _ in range(round_cap):
         haps = coded_alleles(panels, rows, latent)
@@ -2785,7 +3305,11 @@ def site_exchange_pass(
             if current < committed - floor:
                 raise InvariantError("a site exchange commitment lowered the exact objective")
 
-        is_exact_scorer = _is_exact_site_engine(engine)
+        # Gate early-exit pruning on both the exact scorer and the unpatched pricer (F-5). Gap hazards use
+        # `window._hazard_sum_direct` above `_LOCAL_PROBE` so `float32` switch costs match `_ExchangeScorer` bitwise.
+        # Note: pruning stops before scoring dominated tail trials `ti + 1..`, so any disagreement on skipped trials
+        # is not appended to `pricing_disagreements`.
+        is_exact_scorer = _is_exact_site_engine(engine) and _price_requests is _default_price_requests
         n_trials = len(trials)
         suffix_max_priced: list[float] = []
         if is_exact_scorer and n_trials > 1:
@@ -2802,7 +3326,15 @@ def site_exchange_pass(
         for ti, (a, b, site, block, local, priced_gain, priced_without_top) in enumerate(trials):
             trial = _site_trial(rows, panels, latent, a, b, block, local)
             trial_rows, trial_panels, trial_latent, entries = trial
-            scorer = build(trial_panels, trial_latent) if entries else engine
+            scorer = (
+                (
+                    build(trial_panels, trial_latent, changed_blocks=(block,))
+                    if build_accepts_changed
+                    else build(trial_panels, trial_latent)
+                )
+                if entries
+                else engine
+            )
             scores = np.asarray(scorer.per_sample(trial_rows, team), np.float64)
             delta = scores - base
             gain = float(delta.sum())
@@ -2887,9 +3419,10 @@ def site_exchange_pass(
                 return (1 if has_entries else 0, _panel_mirror_digest(digests), abs(2 * obj_cut - m_sites))
 
             _, _, _, _, _, (rows, panels, latent, entries), accepted = min(top_class, key=_site_tie_key)
-        if entries:
-            commit = getattr(build, "commit", None)
-            if commit is not None:
+        if entries and commit is not None:
+            if commit_accepts_changed:
+                commit(panels, latent, changed_blocks=tuple(dict.fromkeys(int(e[0]) for e in entries)))
+            else:
                 commit(panels, latent)
         entries_out.extend(entries)
         report["accepted"].append(accepted)

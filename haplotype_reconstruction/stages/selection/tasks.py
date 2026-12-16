@@ -578,6 +578,66 @@ def _trim_refit_finished(result: RefitFinished) -> RefitFinished:
     return (index, trimmed, changes, fills, sites, founders, report)
 
 
+def _shares_likelihood_memory(gl: np.ndarray, likelihoods: Any) -> bool:
+    """True when ``gl`` may alias ``likelihoods`` or a backing array inside a ``LikelihoodView`` wrapper."""
+    seen: set[int] = set()
+    cur: Any = likelihoods
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, np.ndarray):
+            return bool(np.shares_memory(gl, cur))
+        override_gl = getattr(cur, "override_gl", None)
+        if isinstance(override_gl, np.ndarray) and np.shares_memory(gl, override_gl):
+            return True
+        if isinstance(cur, CodedLikelihoods) or type(cur).__name__ in ("LikelihoodWindows", "LikelihoodSlice"):
+            return False
+        if hasattr(cur, "source"):
+            cur = cur.source
+            continue
+        if hasattr(cur, "base"):
+            cur = cur.base
+            continue
+        return True
+    return False
+
+
+_REFIT_MIX_CHUNK_BYTES = 64 << 20
+
+
+def _mix_refit_gl_in_place(
+    gl: np.ndarray,
+    law: np.ndarray,
+    outlier_rate: float,
+    allele_misread: float,
+    *,
+    reverse_alleles: bool,
+    chunk_bytes: int = _REFIT_MIX_CHUNK_BYTES,
+) -> None:
+    """Compute background, optionally swap REF/ALT homozygotes, and mix ``gl`` in place in bounded chunks."""
+    if not 0.0 <= float(outlier_rate) < 1.0:
+        raise ValueError(f"an outlier rate is in [0, 1): {outlier_rate}")
+    n_samples, n_sites, _ = gl.shape
+    if n_samples == 0 or n_sites == 0:
+        return
+    budget = max(32, int(chunk_bytes))
+    row_bytes = n_sites * 32  # bg float64 (8 B) + mixed float64[3] (24 B)
+    row_step = max(1, min(n_samples, budget // row_bytes))
+    site_step = n_sites if row_bytes <= budget else max(1, budget // (32 * row_step))
+    for r0 in range(0, n_samples, row_step):
+        r1 = min(n_samples, r0 + row_step)
+        for c0 in range(0, n_sites, site_step):
+            c1 = min(n_sites, c0 + site_step)
+            gl_sub = gl[r0:r1, c0:c1]
+            bg_sub = background_likelihoods(gl_sub, law[r0:r1, c0:c1])
+            if reverse_alleles:
+                for s_idx in range(r1 - r0):
+                    tmp = gl_sub[s_idx, :, 0].copy()
+                    gl_sub[s_idx, :, 0] = gl_sub[s_idx, :, 2]
+                    gl_sub[s_idx, :, 2] = tmp
+            gl[r0:r1, c0:c1] = mix_likelihoods(gl_sub, bg_sub, outlier_rate, allele_misread)
+            del bg_sub
+
+
 def _run_refit(
     task: ContextRefitTask,
     likelihoods: np.ndarray | CodedLikelihoods,
@@ -609,24 +669,20 @@ def _run_refit(
             save=scope.save_refit,
         )
     # The component's mixed likelihoods (the run's outlier rate against the cohort law, science.shared.observation).
+    # Mix in place in bounded chunks so gl, background, and new_gl (float64[N, L_c, 3]) are never all live at once.
     gl = gather_likelihoods(likelihoods, task.columns)
+    if (
+        gl.dtype != np.float64
+        or not gl.flags.c_contiguous
+        or not gl.flags.writeable
+        or not gl.flags.owndata
+        or _shares_likelihood_memory(gl, likelihoods)
+    ):
+        gl = np.array(gl, dtype=np.float64, copy=True, order="C")
     law = np.asarray(cohort[:, task.columns], dtype=np.float64)
-    background = background_likelihoods(gl, law)
+    _mix_refit_gl_in_place(gl, law, outlier_rate, allele_misread, reverse_alleles=bool(task.search_alleles_reversed))
     if task.search_alleles_reversed:
-        # Swap REF/ALT homozygotes in place before mixing to avoid a 24 N L_c non-contiguous copy (R-04).
-        if (
-            not gl.flags.writeable
-            or not gl.flags.owndata
-            or (isinstance(likelihoods, np.ndarray) and np.shares_memory(gl, likelihoods))
-        ):
-            gl = np.array(gl, copy=True)
-        for s_idx in range(gl.shape[0]):
-            tmp = gl[s_idx, :, 0].copy()
-            gl[s_idx, :, 0] = gl[s_idx, :, 2]
-            gl[s_idx, :, 2] = tmp
         law = law[..., ::-1]  # the homozygote shares (q0, q2) in the reversed coding
-    gl = mix_likelihoods(gl, background, outlier_rate, allele_misread)
-    del background
     seen = np.ascontiguousarray(observed[:, task.columns])
     with thread_team(default=threads):
         output = refit_component(
@@ -821,12 +877,17 @@ def context_expansion(
     When many small components exist (typical in l1), small components are grouped into
     batched refit tasks publishing via one ``publish_many`` to avoid publish lock storms.
     """
-    observed = (
-        np.array(evidence.observed, copy=True)
-        if isinstance(evidence.observed, np.ndarray)
-        else dense_observed(evidence.observed)
-    )
-    for panel in panels:
+    masked_panels = [panel for panel in panels if not bool(np.all(panel.kept))]
+    if isinstance(evidence.observed, np.ndarray):
+        # Reuse an immutable ndarray directly when every panel keeps all sites (refit_tasks/_run_refit never mutate it).
+        observed = (
+            evidence.observed
+            if (not masked_panels and not evidence.observed.flags.writeable)
+            else np.array(evidence.observed, copy=True)
+        )
+    else:
+        observed = dense_observed(evidence.observed)
+    for panel in masked_panels:
         observed[:, panel.site_start : panel.site_start + panel.sites] &= panel.kept
     specs, skipped = refit_tasks(
         panels,

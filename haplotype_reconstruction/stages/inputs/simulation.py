@@ -181,12 +181,18 @@ def _check_completed_contig(task: tuple[CheckpointStore, str, str]) -> None:
     check_reads(store.contig(contig), identity)
 
 
+def _file_sha256(path: Path) -> str:
+    """Stream a file's SHA-256 hex digest without materialising the whole file in RAM."""
+    with Path(path).open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def _generate_contig(
     root: str,
     config: SimulationConfig,
     seed: int,
     index: int,
-    maps: Sequence[ChromosomeGeneticMap],
+    maps: ChromosomeGeneticMap | Sequence[ChromosomeGeneticMap],
     rows: tuple[PedigreeRow, ...] | None,
     records: tuple[StockRecord, ...],
     order: tuple[str, ...],
@@ -202,7 +208,8 @@ def _generate_contig(
     if is_complete(CheckpointStore(root).contig(contig), {READS: identity}):
         return None
     template = _read_template(config, contig) if config.source.kind == "file" else None
-    return prepare_contig(config, seed, index, maps, rows, records, order, template)
+    contig_maps: Any = {index: maps} if isinstance(maps, ChromosomeGeneticMap) else maps
+    return prepare_contig(config, seed, index, contig_maps, rows, records, order, template)
 
 
 def _generated_reads(
@@ -494,25 +501,23 @@ def canonical_simulation_binding(
             if "source_metadata" in frozen_upstream:
                 upstream["source_metadata"] = frozen_upstream["source_metadata"]
         else:
-            digests = {
-                c: hashlib.sha256((templates / f"{c}.npz").read_bytes()).hexdigest() for c in sim.contigs
-            }
+            digests = {c: _file_sha256(templates / f"{c}.npz") for c in sim.contigs}
             upstream["templates"] = json_digest(digests)
             metadata = templates / "haplotypes.tsv"
             if metadata.exists():
-                upstream["source_metadata"] = hashlib.sha256(metadata.read_bytes()).hexdigest()
+                upstream["source_metadata"] = _file_sha256(metadata)
     if sim.sites is not None and sim.sites.positions is not None:
         config["sites"].pop("positions", None)
         if frozen_upstream is not None and not Path(sim.sites.positions).is_file() and "positions" in frozen_upstream:
             upstream["positions"] = frozen_upstream["positions"]
         else:
-            upstream["positions"] = hashlib.sha256(sim.sites.positions.read_bytes()).hexdigest()
+            upstream["positions"] = _file_sha256(sim.sites.positions)
     if sim.design.pedigree is not None:
         config.pop("cohorts", None)
         if frozen_upstream is not None and not Path(sim.design.pedigree).is_file() and "pedigree" in frozen_upstream:
             upstream["pedigree"] = frozen_upstream["pedigree"]
         else:
-            upstream["pedigree"] = hashlib.sha256(sim.design.pedigree.read_bytes()).hexdigest()
+            upstream["pedigree"] = _file_sha256(sim.design.pedigree)
     return config, upstream
 
 
@@ -523,11 +528,19 @@ class SimulationSource:
 
     def __init__(self, config: SimulationConfig) -> None:
         self.config = config
+        self._contig_set = frozenset(config.contigs)
         self._preflight = _preflight(config)
         self._store: CheckpointStore | None = None
         self._manifest: SimulationManifest | None = None
         self._seed: int | None = config.seed
         self._identity: dict[str, Any] | None = None
+        self._identity_suffix: str | None = None
+        self._payload_identities: dict[str, str] = {}
+
+    def _clear_identity_cache(self) -> None:
+        self._identity = None
+        self._identity_suffix = None
+        self._payload_identities = {}
 
     def contigs(self) -> tuple[str, ...]:
         """Return the configured axis, whose order determines the random streams."""
@@ -550,9 +563,19 @@ class SimulationSource:
 
     def payload_identity(self, contig: str) -> str:
         """Bind a contig's observation payload to design, realised seed and closure."""
-        if contig not in self.config.contigs:
+        if contig not in self._contig_set:
             raise InputError(f"contig not in the simulation: {contig}")
-        return json_digest(dict(source=self.identity(), contig=contig))
+        cached = self._payload_identities.get(contig)
+        if cached is not None:
+            return cached
+        source_digest = self._identity_suffix
+        if source_digest is None:
+            source_digest = json_digest(self.identity())
+            self._identity_suffix = source_digest
+        # Hash the fixed-size source digest per contig so total SHA-256 work across C contigs is O(C).
+        digest = json_digest(dict(source_digest=source_digest, contig=contig))
+        self._payload_identities[contig] = digest
+        return digest
 
     def is_materialised(self, store: CheckpointStore) -> bool:
         """Return whether every configured contig has a completed simulation matching this configuration."""
@@ -561,18 +584,18 @@ class SimulationSource:
             return False
         if self.config.seed is not None and self.config.seed != manifest.seed:
             return False
-        saved_seed, saved_identity = self._seed, self._identity
+        saved = (self._seed, self._identity, self._identity_suffix, self._payload_identities)
         try:
             if self._seed != manifest.seed:
                 self._seed = manifest.seed
-                self._identity = None
+                self._clear_identity_cache()
             if manifest.identity != self.identity():
                 return False
             return all(is_complete(store.contig(c), {READS: self.payload_identity(c)}) for c in self.contigs())
         except CheckpointMismatch:
             return False
         finally:
-            self._seed, self._identity = saved_seed, saved_identity
+            self._seed, self._identity, self._identity_suffix, self._payload_identities = saved
 
     def sample_ids(self) -> tuple[str, ...]:
         """Return the observed pedigree order; explicit tables permit this before init."""
@@ -636,20 +659,22 @@ class SimulationSource:
             if windows is None:
                 raise InputError(f"{contig}: no simulated reads")
             counts_win = windows["counts"]
-            # Gather contiguous row runs at only the requested site columns (zero full-contig/full-row copies).
-            sorted_rows = np.sort(rows)
-            # Preserve multiplicity if caller passed duplicate sample names, though production passes unique names.
-            unique_rows, row_mult = np.unique(sorted_rows, return_counts=True)
+            # Coalesce contiguous ascending row runs (preserving duplicate multiplicity) in bounded <=128 MiB slabs.
+            unique_rows, row_mult = np.unique(rows, return_counts=True)
+            row_step = max(1, (128 << 20) // max(1, len(unique_sites) * 8))
             breaks = np.r_[0, np.flatnonzero(np.diff(unique_rows) != 1) + 1, len(unique_rows)]
             for left, right in zip(breaks[:-1], breaks[1:], strict=True):
-                first = int(unique_rows[left])
-                stop = first + (right - left)
-                block = counts_win.gather(slice(first, stop), unique_sites)
-                mult = row_mult[left:right]
-                if np.all(mult == 1):
-                    totals += block.sum(axis=0, dtype=np.int64)
-                else:
-                    totals += (block.astype(np.int64) * mult[:, None, None]).sum(axis=0, dtype=np.int64)
+                for sub_l in range(int(left), int(right), row_step):
+                    sub_r = min(int(right), sub_l + row_step)
+                    first = int(unique_rows[sub_l])
+                    stop = first + (sub_r - sub_l)
+                    block = counts_win.gather(slice(first, stop), unique_sites)
+                    mult = row_mult[sub_l:sub_r]
+                    if np.all(mult == 1):
+                        totals += block.sum(axis=0, dtype=np.int64)
+                    else:
+                        totals += (block.astype(np.int64) * mult[:, None, None]).sum(axis=0, dtype=np.int64)
+                    del block
         if inverse is not None:
             totals = totals[inverse]
         return totals[:, 0], totals[:, 1], np.ones(len(sites), dtype=np.int8)
@@ -681,7 +706,7 @@ class SimulationSource:
                     f"{store.root}: recorded simulation was made for another seed ({manifest.seed}); use a new output root"
                 )
             if self._seed != manifest.seed:
-                self._identity = None
+                self._clear_identity_cache()
             self._seed = manifest.seed
             if manifest.identity != self.identity():
                 raise SettingsError(
@@ -701,7 +726,7 @@ class SimulationSource:
                     f"({partial_contigs}); use a new output root"
                 )
             self._seed = realise_seed(self.config.seed)
-            self._identity = None
+            self._clear_identity_cache()
             manifest = SimulationManifest(IN_PROGRESS, self.config.seed, self._seed, self.contigs(), self.identity(),
                                           allele_misread=self.config.reads.allele_misread,
                                           injected_outlier_rate=self.config.reads.injected_outlier_rate)
@@ -727,7 +752,7 @@ class SimulationSource:
                     generation,
                     _generate_contig,
                     args=(
-                        str(store.root), self.config, self._seed, index, maps, rows, records, order, identities[contig]
+                        str(store.root), self.config, self._seed, index, maps[index], rows, records, order, identities[contig]
                     ),
                     resources=ResourceRequest(working_set_bytes=preparation_memory),
                 ),

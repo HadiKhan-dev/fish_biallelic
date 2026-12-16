@@ -65,8 +65,8 @@ class Windows:
     share its window and refill it only where they move.
 
     Every window tuple has one argument type, whichever route built the component (stage or replay): the
-    evidence frozen (C-contiguous, read-only, shared), the masks and hazards the windows' own C-contiguous writable
-    copies, then the windows' scratch. This is the type the refinement kernels declare and the warm-up compiles.
+    evidence, masks and hazards frozen (C-contiguous, read-only, shared), then the windows' scratch. This is
+    the single type (``TUP5``) the refinement kernels declare and the warm-up compiles.
     """
 
     def __init__(
@@ -80,15 +80,17 @@ class Windows:
         capacity: int,
     ) -> None:
         self.evidence = frozen(evidence, np.float32)
-        self.kept = np.array(kept, np.bool_, order="C")
-        self.partial = np.array(partial, np.bool_, order="C")
-        self.hazards = np.array(hazards, np.float64, order="C")
+        self.kept = frozen(kept, np.bool_)
+        self.partial = frozen(partial, np.bool_)
+        self.hazards = frozen(hazards, np.float64)
         self.samples, self.sites = int(evidence.shape[0]), int(evidence.shape[1])
         self.resident = bool(resident)
         self.capacity = self.sites if self.resident else (min(self.sites, max(1, int(capacity))) if self.sites else 0)
         # partial sites a window can meet: the most in any capacity-long stretch
         cum = np.concatenate(([0], np.cumsum(self.partial, dtype=np.int64)))
+        self._partial_count = int(cum[-1]) if self.sites else 0
         self.partial_capacity = int(np.max(cum[self.capacity :] - cum[: -self.capacity])) if self.sites else 0
+        self._partial_caps: dict[int, int] = {self.capacity: self.partial_capacity}
         self._lock = threading.Lock()
         self._logs_lock = threading.Lock()
         self._cost_locks: dict[tuple[int, bool], threading.Lock] = {}
@@ -165,13 +167,18 @@ class Windows:
         """Empty buffers of a streaming window of K = founders (nothing held)."""
         rows = self.samples
         size = self.capacity if capacity is None else min(self.capacity, max(1, int(capacity)))
-        if size == self.capacity:
-            partial_cap = self.partial_capacity
-        elif self.sites:
-            cum = np.concatenate(([0], np.cumsum(self.partial, dtype=np.int64)))
-            partial_cap = int(np.max(cum[size:] - cum[:-size]))
-        else:
+        if not self.sites:
             partial_cap = 0
+        else:
+            with self._lock:
+                cached_cap = self._partial_caps.get(size)
+                if cached_cap is not None:
+                    partial_cap = cached_cap
+                else:
+                    cum = np.concatenate(([0], np.cumsum(self.partial, dtype=np.int64)))
+                    partial_cap = int(np.max(cum[size:] - cum[:-size]))
+                    if len(self._partial_caps) < 64:
+                        self._partial_caps[size] = partial_cap
         logs = np.empty((rows, size, 3))
         plogs = np.empty((rows, max(1, partial_cap), 4))
         pmap = np.full(size, -1, np.int64)
@@ -211,7 +218,8 @@ class Windows:
         site) (one slice for a resident component): for kernels that revisit the whole component per sample."""
         if self.resident:
             return [(s0, s1)]
-        size = max(1, WINDOW_BYTES // max(1, WINDOW_SITE_BYTES * self.sites))
+        per_sample = WINDOW_SITE_BYTES * self.sites + PARTIAL_SITE_BYTES * self._partial_count
+        size = max(1, WINDOW_BYTES // max(1, per_sample))
         return [(a, min(s1, a + size)) for a in range(s0, s1, size)]
 
     def samples_view(self, founders: int, s0: int, s1: int, reverse: bool = False) -> WindowView:

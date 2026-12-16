@@ -119,8 +119,10 @@ class Recombination:
     in_reversed_segment bool [n]; callable_spans float64 [m, 3] (the followed
     stretches between released chain bins, as (left bp, right bp, component)); marker_counts int64 [E, 3] (released
     chain bins, bins of followed stretches, of them without a released homologue); expected_crossovers / exposure
-    float64 [E, B] per map bin (working expected crossovers: Haldane interpolations conditional on the called
-    endpoint states of the released chain bins, not posterior means; followed meiosis-bp).
+    float64 [E, B] per map bin (or [E, 1] per-edge sums when 16 * E * B exceeds the 256 MiB matrix budget in
+    ``science.recombination.follow``; ``map`` and ``summary`` always retain exact full-bin totals; working expected
+    crossovers: Haldane interpolations conditional on the called endpoint states of the released chain bins, not
+    posterior means; followed meiosis-bp).
     """
 
     schema: int = schema_field(2)

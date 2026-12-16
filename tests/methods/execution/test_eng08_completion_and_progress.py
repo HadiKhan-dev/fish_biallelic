@@ -131,7 +131,10 @@ def test_short_units_write_nothing_and_due_units_snapshot(store):
     assert os.path.exists(unit.state_path)
     clock.now = 400.0  # the interval restarts at each snapshot
     assert unit.boundary("round", lambda: {"round": 3}) is False
-    assert os.path.dirname(unit.state_path) == progress_directory(store.contig("c1").path)
+    shard_dir = os.path.dirname(unit.state_path)
+    assert os.path.dirname(shard_dir) == progress_directory(store.contig("c1").path)
+    assert len(os.path.basename(shard_dir)) == 2
+    assert os.path.basename(unit.state_path).startswith(os.path.basename(shard_dir))
     assert os.path.basename(progress_directory(store.contig("c1").path)).startswith(".")
 
 

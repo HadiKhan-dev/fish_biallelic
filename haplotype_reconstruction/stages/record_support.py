@@ -7,10 +7,13 @@ modules into record boundaries.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -32,13 +35,22 @@ __all__ = [
     "dict_reader",
     "stage_derivation",
     "manifest_policy_and_ties",
+    "has_contig",
     "validated_contig",
     "require_header",
     "record_progress",
     "result_reader_if_present",
     "path_inode",
+    "path_dev_ino",
     "path_stamp",
+    "analysis_contigs",
     "included_contigs",
+    "included_contig_set",
+    "stamp_contigs",
+    "contigs_stamp",
+    "stamp_scope",
+    "scoped_callable",
+    "scoped_map",
     "store_binding",
     "DerivationCache",
     "TieSource",
@@ -155,16 +167,23 @@ def manifest_policy_and_ties(manifest: Mapping[str, Any]) -> tuple[NumericalPoli
     )
 
 
-def validated_contig(manifest: Mapping[str, Any], contig: str | None, stage: str) -> str:
-    """Enforce consistent InputError for missing or unbound contigs across stage readers."""
+def has_contig(manifest: Mapping[str, Any], contig: str | None) -> bool:
+    """True when ``contig`` is bound in ``manifest['contigs']``, using ``_contig_set`` in O(1) when available."""
     if contig is None:
-        raise InputError(f"{stage} reader requires a bound contig")
+        return False
     contig_set = getattr(manifest, "_contig_set", None)
     if contig_set is not None:
-        if contig not in contig_set:
-            raise InputError(f"{stage} reader requires a bound contig")
-        return contig
-    if contig not in manifest.get("contigs", ()):
+        return contig in contig_set
+    if getattr(manifest, "_is_frozen_manifest", False):
+        built = frozenset(manifest.get("contigs", ()))
+        object.__setattr__(manifest, "_contig_set", built)
+        return contig in built
+    return contig in manifest.get("contigs", ())
+
+
+def validated_contig(manifest: Mapping[str, Any], contig: str | None, stage: str) -> str:
+    """Enforce consistent InputError for missing or unbound contigs across stage readers."""
+    if contig is None or not has_contig(manifest, contig):
         raise InputError(f"{stage} reader requires a bound contig")
     return contig
 
@@ -235,6 +254,15 @@ def path_inode(path: os.PathLike[str] | str) -> int:
         return -1
 
 
+def path_dev_ino(path: os.PathLike[str] | str) -> tuple[int, int] | None:
+    """(st_dev, st_ino) of ``path`` or None when absent (immune to append-only size/mtime churn)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def path_stamp(path: os.PathLike[str] | str) -> tuple[int, int, int, int] | None:
     """(st_dev, st_ino, st_size, st_mtime_ns) of ``path`` or None when absent.
 
@@ -248,13 +276,247 @@ def path_stamp(path: os.PathLike[str] | str) -> tuple[int, int, int, int] | None
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def analysis_contigs(manifest: Mapping[str, Any]):
+    """Cached ``AnalysisContigs`` view on deeply immutable frozen manifests."""
+    from ..contracts.contigs import AnalysisContigs
+
+    if getattr(manifest, "_is_frozen_manifest", False):
+        cached = getattr(manifest, "_analysis_contigs", None)
+        if cached is not None:
+            return cached
+        parsed = AnalysisContigs.from_manifest(manifest)
+        object.__setattr__(manifest, "_analysis_contigs", parsed)
+        return parsed
+    return AnalysisContigs.from_manifest(manifest)
+
+
 def included_contigs(manifest: Mapping[str, Any]) -> tuple[str, ...]:
     """Analysed contigs from ``manifest``, or () when ``manifest`` carries no contig axis."""
     if "contigs" not in manifest:
         return ()
-    from ..contracts.contigs import AnalysisContigs
+    return tuple(analysis_contigs(manifest).included)
 
-    return AnalysisContigs.from_manifest(manifest).included
+
+def included_contig_set(manifest: Mapping[str, Any]) -> frozenset[str]:
+    """Frozenset of analysed contigs from ``manifest``, cached in O(1) on frozen manifests."""
+    if "contigs" not in manifest:
+        return frozenset()
+    if getattr(manifest, "_is_frozen_manifest", False):
+        cached = getattr(manifest, "_included_contig_set", None)
+        if cached is not None:
+            return cached
+        built = frozenset(included_contigs(manifest))
+        object.__setattr__(manifest, "_included_contig_set", built)
+        return built
+    return frozenset(included_contigs(manifest))
+
+
+def stamp_contigs(manifest: Mapping[str, Any], *, include_excluded: bool = False) -> tuple[str, ...]:
+    """Contigs whose containers bind a derivation (all manifest contigs when ``include_excluded``)."""
+    if "contigs" not in manifest:
+        return ()
+    if include_excluded:
+        raw = manifest["contigs"]
+        return raw if isinstance(raw, tuple) else tuple(raw)
+    return included_contigs(manifest)
+
+
+class _StampScope:
+    """Thread-safe memo of container stamps and realpaths across one read batch (prevents O(C^2) stat storms)."""
+
+    __slots__ = ("lock", "realpaths", "stamps", "digests")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.realpaths: dict[str, str] = {}
+        self.stamps: dict[tuple[Any, ...], Any] = {}
+        # Hold a strong reference to the tuple alongside its digest so id(contigs) cannot be recycled in-scope.
+        self.digests: dict[tuple[Any, ...], tuple[tuple[str, ...], bytes]] = {}
+
+
+_STAMP_SCOPE: ContextVar[_StampScope | None] = ContextVar("haplotype_reconstruction_stamp_scope", default=None)
+_MISSING = object()
+
+
+@contextmanager
+def stamp_scope() -> Iterator[None]:
+    """Reuse per-file stat/key stamps and contig-set digests within a single logical batch (re-entrant)."""
+    if _STAMP_SCOPE.get() is not None:
+        yield
+        return
+    token = _STAMP_SCOPE.set(_StampScope())
+    try:
+        yield
+    finally:
+        _STAMP_SCOPE.reset(token)
+
+
+def scoped_callable[T](fn: Callable[..., T]) -> Callable[..., T]:
+    """Propagate the active ``stamp_scope()`` into a worker callable executed on another thread."""
+    scope = _STAMP_SCOPE.get()
+    if scope is None:
+        return fn
+
+    def _wrapped(*args: Any, **kwargs: Any) -> T:
+        token = _STAMP_SCOPE.set(scope)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _STAMP_SCOPE.reset(token)
+
+    return _wrapped
+
+
+def scoped_map[T](fn: Callable[[Any], T], items: Iterable[Any]) -> list[T]:
+    """``core.concurrency.threaded_each`` while propagating the active ``stamp_scope()`` to worker threads."""
+    from ..core.concurrency import threaded_each
+
+    return threaded_each(scoped_callable(fn), items)
+
+
+def _cached_realpath(raw: str, scope: _StampScope | None) -> str:
+    if scope is None:
+        return os.path.realpath(raw)
+    with scope.lock:
+        found = scope.realpaths.get(raw)
+    if found is not None:
+        return found
+    resolved = os.path.realpath(raw)
+    with scope.lock:
+        scope.realpaths[raw] = resolved
+    return resolved
+
+
+def _info_token(info: Any) -> str | None:
+    if info is None:
+        return None
+    ident = getattr(info, "identity", None)
+    if ident is not None:
+        return str(ident)
+    return str(info.seq)
+
+
+def _file_stamp_uncached(file: Any, *, immutable: bool, keys: tuple[str, ...]) -> tuple[Any, ...] | None:
+    path = getattr(file, "path", None)
+    if path is None:
+        return None
+    if keys:
+        dev_ino = path_dev_ino(path)
+        if dev_ino is None:
+            return None
+        lookup_many = getattr(file, "_lookup_many", None)
+        try:
+            if callable(lookup_many):
+                infos = lookup_many(keys)
+                tokens = tuple(_info_token(infos.get(k)) for k in keys)
+                return (*dev_ino, *tokens)
+            info_fn = getattr(file, "info", None)
+            if callable(info_fn):
+                tokens = tuple(_info_token(info_fn(k)) for k in keys)
+                return (*dev_ino, *tokens)
+        except (OSError, AttributeError, TypeError, ValueError):
+            return path_stamp(path)
+        return path_stamp(path)
+    return path_dev_ino(path) if immutable else path_stamp(path)
+
+
+def _file_stamp(
+    file: Any,
+    *,
+    immutable: bool,
+    keys: tuple[str, ...],
+    scope: _StampScope | None,
+    loc_key: Any = None,
+) -> tuple[Any, ...] | None:
+    if scope is None:
+        return _file_stamp_uncached(file, immutable=immutable, keys=keys)
+    path = getattr(file, "path", None)
+    if path is None:
+        return None
+    cache_key = (str(path), loc_key, immutable, keys)
+    with scope.lock:
+        found = scope.stamps.get(cache_key, _MISSING)
+    if found is not _MISSING:
+        return found
+    stamp = _file_stamp_uncached(file, immutable=immutable, keys=keys)
+    with scope.lock:
+        scope.stamps[cache_key] = stamp
+    return stamp
+
+
+def _location_key(store: CheckpointStore, scope: _StampScope | None) -> tuple[Any, ...] | None:
+    location = getattr(store, "location", None)
+    if location is None:
+        return None
+    return (
+        _cached_realpath(str(location.root), scope),
+        location.namespace,
+        tuple(location.keys),
+        tuple(location.prefixes),
+        json_digest(jsonable(dict(location.manifest_fields))),
+    )
+
+
+def _update_stamp_hash(hasher: Any, name: str, stamp: tuple[Any, ...] | None) -> None:
+    raw_name = name.encode("utf-8", "surrogateescape")
+    hasher.update(len(raw_name).to_bytes(4, "little"))
+    hasher.update(raw_name)
+    if stamp is None:
+        hasher.update(b"0")
+        return
+    hasher.update(b"1")
+    hasher.update(len(stamp).to_bytes(4, "little"))
+    for item in stamp:
+        if item is None:
+            hasher.update(b"N")
+        elif isinstance(item, int):
+            raw = str(item).encode("ascii")
+            hasher.update(b"I")
+            hasher.update(len(raw).to_bytes(4, "little"))
+            hasher.update(raw)
+        else:
+            raw = str(item).encode("utf-8", "surrogateescape")
+            hasher.update(b"S")
+            hasher.update(len(raw).to_bytes(4, "little"))
+            hasher.update(raw)
+
+
+def contigs_stamp(
+    store: CheckpointStore,
+    contigs: Sequence[str],
+    *,
+    immutable: bool = False,
+    contig_keys: Sequence[str] = (),
+) -> bytes:
+    """Fixed 32-byte BLAKE2b digest of per-contig container stamps (``b''`` when ``contigs`` is empty)."""
+    if not contigs:
+        return b""
+    keys = tuple(contig_keys)
+    scope = _STAMP_SCOPE.get()
+    loc_key = _location_key(store, scope) if scope is not None else None
+    digest_key: tuple[Any, ...] | None = None
+    if scope is not None and isinstance(contigs, tuple):
+        root_real = _cached_realpath(str(store.root), scope)
+        digest_key = (root_real, loc_key, id(contigs), immutable, keys)
+        with scope.lock:
+            hit = scope.digests.get(digest_key)
+        if hit is not None:
+            return hit[1]
+    hasher = hashlib.blake2b(digest_size=32)
+    hasher.update(len(contigs).to_bytes(8, "little"))
+    for name in contigs:
+        try:
+            file = store.contig(name)
+            stamp = _file_stamp(file, immutable=immutable, keys=keys, scope=scope, loc_key=loc_key)
+        except ValueError:
+            stamp = None
+        _update_stamp_hash(hasher, name, stamp)
+    digest = hasher.digest()
+    if digest_key is not None and scope is not None:
+        assert isinstance(contigs, tuple)
+        with scope.lock:
+            scope.digests[digest_key] = (contigs, digest)
+    return digest
 
 
 def store_binding(
@@ -262,42 +524,47 @@ def store_binding(
     contig: str | None = None,
     *,
     contigs: Sequence[str] = (),
+    immutable: bool = False,
+    run_keys: Sequence[str] = (),
+    contig_keys: Sequence[str] = (),
+    include_run: bool = True,
 ) -> tuple[Any, ...]:
-    """Immutable per-process cache key: root/run realpaths, location, stat stamps and pin_generation."""
-    location = getattr(store, "location", None)
-    loc_key = (
-        None
-        if location is None
-        else (
-            os.path.realpath(str(location.root)),
-            location.namespace,
-            tuple(location.keys),
-            tuple(location.prefixes),
-            json_digest(jsonable(dict(location.manifest_fields))),
-        )
-    )
-    run_path = os.path.realpath(str(store.run.path))
-    run_stamp = path_stamp(store.run.path)
-    contig_stamp: tuple[int, int, int, int] | None = None
+    """Immutable per-process cache key: root/run realpaths, location, stat/key stamps and pin_generation.
+
+    Pass ``run_keys`` / ``contig_keys`` to bind ``(st_dev, st_ino, *RecordInfo.identity)`` for the exact
+    upstream records consumed (immune to unrelated append-only writes while still invalidating on in-place
+    rewrites or container replacement). Pass ``immutable=True`` (without keys) to bind ``(st_dev, st_ino)``
+    alone. ``contigs`` is folded into a fixed 32-byte BLAKE2b digest so cache keys stay O(1) in C.
+    """
+    scope = _STAMP_SCOPE.get()
+    root_real = _cached_realpath(str(store.root), scope)
+    loc_key = _location_key(store, scope)
+    r_keys = tuple(run_keys)
+    c_keys = tuple(contig_keys)
+    run_path: str | None = None
+    run_stamp: tuple[Any, ...] | None = None
+    if include_run:
+        run_file = store.run
+        run_raw = getattr(run_file, "path", None)
+        if run_raw is not None:
+            run_path = _cached_realpath(str(run_raw), scope)
+            run_stamp = _file_stamp(run_file, immutable=immutable, keys=r_keys, scope=scope, loc_key=loc_key)
+    contig_stamp: tuple[Any, ...] | None = None
     if contig is not None:
         try:
-            contig_stamp = path_stamp(store.contig(contig).path)
+            contig_stamp = _file_stamp(
+                store.contig(contig), immutable=immutable, keys=c_keys, scope=scope, loc_key=loc_key
+            )
         except ValueError:
             contig_stamp = None
-    contig_stamps: list[tuple[str, tuple[int, int, int, int] | None]] = []
-    for name in contigs:
-        try:
-            stamp = path_stamp(store.contig(name).path)
-        except ValueError:
-            stamp = None
-        contig_stamps.append((name, stamp))
+    contig_digest = contigs_stamp(store, contigs, immutable=immutable, contig_keys=c_keys)
     return (
-        os.path.realpath(str(store.root)),
+        root_real,
         loc_key,
         run_path,
         run_stamp,
         contig_stamp,
-        tuple(contig_stamps),
+        contig_digest,
         pin_generation(),
     )
 
@@ -308,7 +575,8 @@ class DerivationCache[T]:
     By default active only when ``store.identity._SOURCES_FIXED`` is True so editable readers always
     re-derive; pass ``require_fixed=False`` for pure-header caches keyed on store stat stamps and
     manifest digests. Hashes the manifest canonically (never aliasing caller's mutable dict) and uses
-    per-key compute locks so concurrent contig derivations never serialize on one global lock.
+    reference-counted per-key compute locks so concurrent contig derivations never serialize on one
+    global lock and finished/failed/None/evicted keys leave zero entries in ``_locks``.
     """
 
     def __init__(self, *, require_fixed: bool = True, maxsize: int = 4096) -> None:
@@ -316,7 +584,8 @@ class DerivationCache[T]:
         self._maxsize = max(1, int(maxsize))
         self._guard = threading.Lock()
         self._values: OrderedDict[tuple[Any, ...], T] = OrderedDict()
-        self._locks: dict[tuple[Any, ...], threading.Lock] = {}
+        # key -> [lock, active_waiters]; entry is removed as soon as the last waiter exits.
+        self._locks: dict[tuple[Any, ...], list[Any]] = {}
         self._generation = 0
 
     def clear(self) -> None:
@@ -335,40 +604,67 @@ class DerivationCache[T]:
         contig: str | None = None,
         contigs: Sequence[str] = (),
         extra: tuple[Any, ...] = (),
+        immutable: bool = False,
+        run_keys: Sequence[str] = (),
+        contig_keys: Sequence[str] = (),
+        include_run: bool = True,
     ) -> T | None:
         if self._require_fixed and not source_identity._SOURCES_FIXED:
             return compute()
         with self._guard:
             gen = self._generation
         key = (
-            store_binding(store, contig, contigs=contigs),
+            store_binding(
+                store,
+                contig,
+                contigs=contigs,
+                immutable=immutable,
+                run_keys=run_keys,
+                contig_keys=contig_keys,
+                include_run=include_run,
+            ),
             manifest_digest(manifest),
             *scope,
             *extra,
         )
+        stale = False
+        entry: list[Any] | None = None
         with self._guard:
             if self._generation != gen:
-                return compute()
-            if key in self._values:
+                stale = True
+            elif key in self._values:
                 self._values.move_to_end(key)
                 return self._values[key]
-            lock = self._locks.setdefault(key, threading.Lock())
-        with lock:
-            with self._guard:
-                if self._generation != gen:
-                    return compute()
-                if key in self._values:
-                    self._values.move_to_end(key)
-                    return self._values[key]
-            value = compute()
-            if value is not None:
+            else:
+                entry = self._locks.get(key)
+                if entry is None:
+                    entry = [threading.Lock(), 0]
+                    self._locks[key] = entry
+                entry[1] += 1
+        if stale:
+            return compute()
+        assert entry is not None
+        try:
+            with entry[0]:
                 with self._guard:
-                    if self._generation == gen:
-                        self._values[key] = value
+                    if self._generation != gen:
+                        stale = True
+                    elif key in self._values:
                         self._values.move_to_end(key)
-                        while len(self._values) > self._maxsize:
-                            old_key, _ = self._values.popitem(last=False)
-                            old_lock = self._locks.get(old_key)
-                            if old_lock is not None and not old_lock.locked():
-                                self._locks.pop(old_key, None)
-            return value
+                        return self._values[key]
+                if not stale:
+                    value = compute()
+                    if value is not None:
+                        with self._guard:
+                            if self._generation == gen:
+                                self._values[key] = value
+                                self._values.move_to_end(key)
+                                while len(self._values) > self._maxsize:
+                                    self._values.popitem(last=False)
+                    return value
+        finally:
+            with self._guard:
+                entry[1] -= 1
+                if entry[1] == 0 and self._locks.get(key) is entry:
+                    del self._locks[key]
+        return compute()

@@ -25,13 +25,21 @@ from ...science.evidence.read_sharing import read_sharing
 from ...science.painting.parameters import PaintingParameters
 from ...science.painting.read_inputs import ReadEmissionBuilder, split_minor
 from ...science.shared import reads
+from ...store import identity as source_identity
 from ...store.container import CheckpointFile
-from ...store.protocol import read_items
+from ...store.identity import code_dependency_identity
+from ...store.protocol import claim, publish, read_items, resume
 from ...store.store import CONTIG_DIRECTORY, RUN_FILE
 from ..evidence import records as evidence_records
-from ..record_support import DerivationCache
+from ..record_support import DerivationCache, included_contigs, scoped_map, stamp_scope
 
 _DETECTION_CACHE: DerivationCache[dict] = DerivationCache(require_fixed=False, maxsize=128)
+_DETECTION_PREFIX = "painting/read_detection/"
+_CONTIG_KEYS = ("input/payload", "evidence/read_sharing")
+_DETECTION_CODE_ROOTS = (
+    "haplotype_reconstruction.science.shared.reads",
+    "haplotype_reconstruction.stages.painting.read_state",
+)
 
 __all__ = ["stage_builder", "contig_read_libraries", "detection_margins", "read_state_route", "run_detection",
            "with_detection", "effective_painting", "READ_STATE_ON", "READ_STATE_ONE_CLASS"]
@@ -46,21 +54,73 @@ def run_detection(store, manifest, settings) -> dict:
     M, z = z*) from every analysed contig's read-sharing record: M counts each contig's all-sample fit and its
     candidate library splits' tests over the contig's structural bins (reads.structural_bins, reads.candidate_splits,
     reads.family_tests; z* by reads.family_z); recorded by the calibration and carried on the paintings' parameters
-    (with_detection)."""
-    from ...contracts.contigs import AnalysisContigs
+    (with_detection). Published once to ``store.run`` when every analysed contig has a read-sharing record so
+    per-contig tasks and separate processes do not re-scan all C contigs (ACT-45)."""
+    included = included_contigs(manifest)
+    settings_digest = json_digest(jsonable(to_payload(settings)))
+    code_digest: str | None = None
 
-    included = AnalysisContigs.from_manifest(manifest).included
+    def _code_digest() -> str:
+        nonlocal code_digest
+        if code_digest is None:
+            code_digest = code_dependency_identity(_DETECTION_CODE_ROOTS).digest
+        return code_digest
 
     def _compute() -> dict:
-        bins, samples = [], 0
-        for contig in included:
-            ev = evidence_records.expected(store, manifest, product="evidence", contig=contig)
-            sharing = evidence_records.load_read_sharing(store.contig(contig), ev.identity)
-            bins.append(0 if sharing is None else reads.structural_bins(sharing))
-            samples = max(samples, 0 if sharing is None else int(sharing.samples))
-        tests = reads.family_tests(bins, reads.candidate_splits(samples, settings))
-        alpha = float(settings.sharing_detection_alpha)
-        return dict(alpha=alpha, tests=tests, z=reads.family_z(alpha, tests))
+        with stamp_scope():
+            ev_ids = tuple(
+                evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
+                for contig in included
+            )
+            det_id = json_digest(
+                dict(schema=1, included=included, settings=settings_digest, evidence=ev_ids, code=_code_digest())
+            )
+            key = _DETECTION_PREFIX + det_id
+            run_file = getattr(store, "run", None)
+            can_persist = isinstance(run_file, CheckpointFile) and len(included) > 0
+
+            def _decode(payload) -> dict:
+                return dict(alpha=float(payload["alpha"]), tests=int(payload["tests"]), z=float(payload["z"]))
+
+            if can_persist:
+                try:
+                    saved = resume(run_file, key, det_id)
+                    if saved is not None:
+                        return _decode(saved.payload)
+                except (OSError, PermissionError):
+                    can_persist = False
+
+            def _scan() -> tuple[dict, bool]:
+                def _one(item: tuple[str, str]) -> tuple[int, int, bool]:
+                    contig, ev_id = item
+                    sharing = evidence_records.load_read_sharing(store.contig(contig), ev_id)
+                    if sharing is None:
+                        return 0, 0, False
+                    return reads.structural_bins(sharing), int(sharing.samples), True
+
+                rows = scoped_map(_one, zip(included, ev_ids, strict=True))
+                bins = [row[0] for row in rows]
+                samples = max((row[1] for row in rows), default=0)
+                all_present = all(row[2] for row in rows)
+                tests = reads.family_tests(bins, reads.candidate_splits(samples, settings))
+                alpha = float(settings.sharing_detection_alpha)
+                return dict(alpha=alpha, tests=tests, z=reads.family_z(alpha, tests)), all_present
+
+            if can_persist:
+                try:
+                    with claim(run_file, key, det_id, blocking=True) as needed:
+                        if not needed:
+                            saved = resume(run_file, key, det_id)
+                            if saved is not None:
+                                return _decode(saved.payload)
+                        result, all_present = _scan()
+                        if all_present:
+                            publish(run_file, key, det_id, dict(schema=1, **result))
+                        return result
+                except (OSError, PermissionError):
+                    pass
+            result, _ = _scan()
+            return result
 
     if hasattr(store, "root") and hasattr(store, "run") and hasattr(store.run, "path"):
         found = _DETECTION_CACHE.get_or_compute(
@@ -69,7 +129,9 @@ def run_detection(store, manifest, settings) -> dict:
             ("run_detection",),
             _compute,
             contigs=included,
-            extra=(json_digest(jsonable(to_payload(settings))),),
+            contig_keys=_CONTIG_KEYS,
+            include_run=False,
+            extra=(settings_digest, None if source_identity._SOURCES_FIXED else _code_digest()),
         )
         assert found is not None
         return dict(found)
@@ -109,8 +171,19 @@ def _library_laws(file: CheckpointFile, evidence_identity: str, settings):
     whole = reads.bin_summary(sharing) if sharing is not None else dict(max_z=float("nan"), bin_bp=None, usable=0)
     strengths = [whole if s is None else s for s in strengths]
     if sharing is not None:
+        lib_arr = np.asarray(library, dtype=np.intp)
+        if len(laws) > 1 and len(lib_arr):
+            order = np.argsort(lib_arr, kind="stable")
+            counts_by_lib = np.bincount(lib_arr, minlength=len(laws))
+            ends = np.cumsum(counts_by_lib)
+            starts = np.empty_like(ends)
+            starts[0] = 0
+            starts[1:] = ends[:-1]
+            member_groups = [order[starts[i] : ends[i]] for i in range(len(laws))]
+        else:
+            member_groups = [np.flatnonzero(lib_arr == i) for i in range(len(laws))]
         for index, law in enumerate(laws):
-            members = np.flatnonzero(library == index)
+            members = member_groups[index]
             selected, check = check_zero_loss(law, depth, members, positions,
                                               sharing.edges, settings, z, map_work=threaded_each)
             if selected.carry_bp is not None and check is not None and check.get("status") == "corrected":
@@ -140,7 +213,9 @@ def contig_read_libraries(file: CheckpointFile, evidence_identity: str, paramete
     _, _, _, _, survival, library, survivals, splits, laws, strengths = _library_laws(
         file, evidence_identity, parameters.read_state,
     )
-    libraries = [dict(library=k, samples=int((library == k).sum()), status=law.status,
+    lib_arr = np.asarray(library, dtype=np.intp)
+    lib_counts = np.bincount(lib_arr, minlength=len(laws)) if len(lib_arr) else np.zeros(len(laws), dtype=np.int64)
+    libraries = [dict(library=k, samples=int(lib_counts[k]), status=law.status,
                       max_z=float(strengths[k]["max_z"]),
                       bin_bp=None if strengths[k]["bin_bp"] is None else list(strengths[k]["bin_bp"]),
                       usable=int(strengths[k]["usable"]), applied_loss=strengths[k].get("applied_loss"),
@@ -302,10 +377,12 @@ def stage_builder(
         fit = model.candidates[model.selected]
         error_rate, heterozygote = fit.error_and_heterozygote()
         het_inverse = float(fit.heterozygote_inverse_concentration)
-    loss = np.full(depth.shape[0], survival.loss)
-    if len(survivals) > 1:
-        for k, law in enumerate(survivals):
-            loss[library == k] = law.loss
+    lib_arr = np.asarray(library, dtype=np.intp)
+    if len(survivals) > 1 and len(lib_arr):
+        losses = np.array([law.loss for law in laws], dtype=np.float64)
+        loss = losses[lib_arr]
+    else:
+        loss = np.full(depth.shape[0], survival.loss)
     # A23-B6: guard 0-site contigs and None detection_z formatting; free depth right after deep_rows.
     if depth.shape[1] == 0:
         covering = np.zeros(depth.shape[0], dtype=np.float64)
@@ -314,11 +391,14 @@ def stage_builder(
     deep = reads.deep_rows(depth, minor, settings.deep_tail)
     del depth
     z_text = f"{settings.detection_z:.3f}" if settings.detection_z is not None else "none"
+    lib_counts = (
+        np.bincount(lib_arr, minlength=len(survivals)) if len(lib_arr) else np.zeros(len(survivals), dtype=np.int64)
+    )
     record_diagnostic(
         f"{info['contig']}: painting read state, {parameters.read_classes} classes; libraries "
-        f"{[int((library == k).sum()) for k in range(len(survivals))]} (candidate splits {splits}); "
+        f"{[int(lib_counts[k]) for k in range(len(survivals))]} (candidate splits {splits}); "
         f"{int(deep.sum())} of {len(deep)} samples deep at every site; "
-        f"{int(sum((library == k).sum() for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "
+        f"{int(sum(int(lib_counts[k]) for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "
         f"libraries without read sharing (survival zero, same chain; detection z* {z_text}); "
         f"covering depth per homologue median "
         f"{float(np.median(covering)) if len(covering) else 0.0:.2f}; "

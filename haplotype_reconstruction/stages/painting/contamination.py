@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ...contracts.contigs import AnalysisContigs
 from ...contracts.evidence import ContigEvidence
 from ...contracts.likelihoods import LikelihoodView, _columns, gather_likelihoods
 from ...core.concurrency import threaded_each
@@ -39,7 +38,8 @@ from ...science.painting.parameters import (
     CONTAMINATION_Z_FLOOR,
 )
 from ...store.store import CheckpointStore
-from ..framework import RecordKey, ResourceRequest, Task, claim_and_publish, require_record
+from ..framework import RecordKey, ResourceRequest, Task, claim_and_publish, read_matching_header, require_record
+from ..record_support import included_contigs, scoped_map, stamp_scope
 from .contamination_records import CELLS, CONTAMINATION, SCHEMA, decision, expected
 
 if TYPE_CHECKING:
@@ -339,6 +339,16 @@ def _read_model(decisions, n_samples: int) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(error, dtype=np.float64), np.asarray(heterozygote, dtype=np.float64)
 
 
+def _gather_counts_block(source: Any, r0: int, r1: int, c0: int, c1: int, n_pos: int) -> np.ndarray:
+    """Read ``counts[r0:r1, c0:c1]`` from a ``PairWindows``/``WindowArray``/``ndarray`` without loading the contig."""
+    if r1 <= r0 or c1 <= c0:
+        return np.empty((max(0, r1 - r0), max(0, c1 - c0), 2), dtype=np.int32)
+    cols = slice(None) if (c0 == 0 and c1 == n_pos) else slice(c0, c1)
+    if hasattr(source, "gather"):
+        return np.asarray(source.gather(slice(r0, r1), cols))
+    return np.asarray(source[r0:r1, cols])
+
+
 def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     """Publish the contig's contamination cells."""
     del resolved
@@ -357,59 +367,164 @@ def cells_run(root: str, contig: str, resolved: ResolvedConfiguration, *, team: 
             contig,
         )
         evidence_request = evidence_records.expected(store, reader.manifest, product="evidence", contig=contig)
-        # counts and positions only (the likelihoods are not read here); rows follow the manifest's sample axis
-        arrays = evidence_records.load_arrays(file, ("counts", "positions"), expected_identity=evidence_request.identity)
         decisions = reader.read(reader.request(evidence_records, "summary", contig), contig)
         if decisions is None:
             raise InvariantError(f"{contig}: contamination cells require the evidence summary")
-        counts = np.asarray(arrays["counts"])
-        # A36-12: keep alt/depth in int32 (halves RAM vs int64) and free arrays + painting immediately.
-        alt = counts[:, :, 1].astype(np.int32)
-        depth = counts.sum(axis=2, dtype=np.int32)
-        positions = np.asarray(arrays["positions"])
-        del counts, arrays
-        laws = science.painted_genotype_laws(painting, positions, search_alleles_reversed=False)
-        del painting, positions
+        positions = np.asarray(
+            evidence_records.load_arrays(file, ("positions",), expected_identity=evidence_request.identity)["positions"]
+        )
         sample_ids = tuple(str(x) for x in reader.manifest["sample_ids"])
-        if len(sample_ids) != alt.shape[0]:
-            raise InvariantError(f"{contig}: evidence rows differ from the manifest's sample axis")
-        fraction_sum, observed_count = science.cohort_sums(alt, depth)
-        n = alt.shape[0]
-
-        def population(i: int):
-            q = science.leave_one_out_frequency(alt[i], depth[i], fraction_sum, observed_count)
-            return science.population_cells(alt[i], depth[i], laws[i], q)
-
-        cells = threaded_each(population, range(n))
-        # Pool donor-law sufficient statistics across all partners in O(N L) via linearity against law_sums;
-        # per-partner [F_flag, N, 3, 3] rows are computed in run() only for libraries flagged run-wide.
-        width = max(1, min(_DONOR_BLOCK, -(-n // max(1, int(team)))))
-        blocks = [(start, min(n, start + width)) for start in range(0, n, width)]
-        components = science.law_components(laws)
-        law_sums = science.law_component_sums(components)
-        painted_mass = laws.sum(axis=(1, 2), dtype=np.float64)
-        laws = None
-        pooled_donor_alt = np.empty((n, 3, 3), dtype=np.float64)
-        pooled_donor_ref = np.empty((n, 3, 3), dtype=np.float64)
-
-        def pooled_block(bounds):
-            lo, hi = bounds
-            pooled_donor_alt[lo:hi], pooled_donor_ref[lo:hi] = science.pooled_donor_cell_rows(
-                alt, depth, components, law_sums, lo, hi,
+        # Stream counts and painted genotype laws in bounded sample-major tiles (<= _CONTAM_CHUNK_BYTES) and never
+        # materialize full-contig counts, float32[N, L, 3] laws, or 3 x float64[N, L] law_components concurrently.
+        with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_request.identity) as arrays:
+            source = arrays["counts"]
+            n, n_pos = int(source.shape[0]), int(source.shape[1])
+            if len(sample_ids) != n:
+                raise InvariantError(f"{contig}: evidence rows differ from the manifest's sample axis")
+            law_index = (
+                science.PaintedLawIndex(painting, positions, search_alleles_reversed=False) if (n and n_pos) else None
             )
+            del painting, positions
+            fraction_sum = np.zeros(n_pos, dtype=np.float64)
+            observed_count = np.zeros(n_pos, dtype=np.int64)
+            law_sums = np.zeros((n_pos, 3), dtype=np.float64)
+            painted_mass = np.zeros(n, dtype=np.float64)
+            pop_alt = np.zeros((n, 3, science.Q_BINS), dtype=np.float64)
+            pop_ref = np.zeros((n, 3, science.Q_BINS), dtype=np.float64)
+            pooled_donor_alt = np.zeros((n, 3, 3), dtype=np.float64)
+            pooled_donor_ref = np.zeros((n, 3, 3), dtype=np.float64)
+            soft_counts = np.zeros(n, dtype=np.int64)
+            soft_bins_all: list[np.ndarray] = []
+            soft_alt_all: list[np.ndarray] = []
+            soft_depth_all: list[np.ndarray] = []
+            soft_law_all: list[np.ndarray] = []
+            if law_index is not None:
+                budget = max(1, int(science._CONTAM_CHUNK_BYTES))
+                half = max(1, budget // 2)
+                n_workers = max(1, int(team))
+                worker_rows = max(1, min(n_workers, n))
+                # Half budget for resident tile (alt/depth 8 + laws 12 + transient counts 8 = 28 B/cell),
+                # half budget for concurrent per-worker population_cells/pooled scratch (<= 80 B/cell/worker).
+                site_step = min(n_pos, max(1, half // max(1, 80 * worker_rows)))
+                sample_step = max(1, min(n, half // max(1, 28 * site_step)))
 
-        threaded_each(pooled_block, blocks)
+                def _read_alt_depth(r0: int, r1: int, c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
+                    counts_blk = _gather_counts_block(source, r0, r1, c0, c1, n_pos)
+                    alt_b = counts_blk[:, :, 1].astype(np.int32)
+                    depth_b = counts_blk[:, :, :2].sum(axis=2, dtype=np.int32)
+                    del counts_blk
+                    return alt_b, depth_b
+
+                def _accumulate_block(
+                    r0: int, r1: int, c0: int, c1: int, alt_b: np.ndarray, depth_b: np.ndarray, laws_b: np.ndarray,
+                    soft_block: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]],
+                ) -> None:
+                    fs_sub = fraction_sum[c0:c1]
+                    oc_sub = observed_count[c0:c1]
+                    ls_sub = law_sums[c0:c1]
+                    n_blk = r1 - r0
+
+                    def _pop_row(loc: int):
+                        q = science.leave_one_out_frequency(alt_b[loc], depth_b[loc], fs_sub, oc_sub)
+                        return science.population_cells(alt_b[loc], depth_b[loc], laws_b[loc], q)
+
+                    block_cells = threaded_each(_pop_row, range(n_blk))
+                    for loc, (pa, pr, soft_item) in enumerate(block_cells):
+                        pop_alt[r0 + loc] += pa
+                        pop_ref[r0 + loc] += pr
+                        if len(soft_item.bins):
+                            soft_counts[r0 + loc] += len(soft_item.bins)
+                            soft_block[loc].append((
+                                soft_item.bins.astype(np.int16, copy=False),
+                                soft_item.alt.astype(np.int32, copy=False),
+                                soft_item.depth.astype(np.int32, copy=False),
+                                soft_item.law.astype(np.float32, copy=False),
+                            ))
+                    del block_cells
+                    # Pool donor-law sufficient statistics across all partners in O(N L) via linearity against law_sums;
+                    # per-partner [F_flag, N, 3, 3] rows are computed in run() only for libraries flagged run-wide.
+                    width = max(1, min(_DONOR_BLOCK, -(-n_blk // n_workers)))
+                    blocks = [(lo, min(n_blk, lo + width)) for lo in range(0, n_blk, width)]
+
+                    def _pooled_sub(bounds):
+                        lo, hi = bounds
+                        return lo, hi, *science.pooled_donor_cell_rows(
+                            alt_b, depth_b, laws_b, ls_sub, lo, hi, chunk_bytes=budget,
+                        )
+
+                    for lo, hi, p_alt, p_ref in threaded_each(_pooled_sub, blocks):
+                        pooled_donor_alt[r0 + lo : r0 + hi] += p_alt
+                        pooled_donor_ref[r0 + lo : r0 + hi] += p_ref
+
+                def _flush_soft(
+                    soft_block: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]
+                ) -> None:
+                    for entries in soft_block:
+                        for sb, sa, sd, sl in entries:
+                            soft_bins_all.append(sb)
+                            soft_alt_all.append(sa)
+                            soft_depth_all.append(sd)
+                            soft_law_all.append(sl)
+
+                if sample_step == n and site_step == n_pos:
+                    alt_b, depth_b = _read_alt_depth(0, n, 0, n_pos)
+                    fraction_sum[:], observed_count[:] = science.cohort_sums(alt_b, depth_b)
+                    laws_b = law_index.slice(slice(0, n), 0, n_pos)
+                    law_sums[:] = science.law_component_sums(laws_b)
+                    painted_mass[:] = laws_b.sum(axis=(1, 2), dtype=np.float64)
+                    soft_block: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = [
+                        [] for _ in range(n)
+                    ]
+                    _accumulate_block(0, n, 0, n_pos, alt_b, depth_b, laws_b, soft_block)
+                    _flush_soft(soft_block)
+                    del alt_b, depth_b, laws_b
+                else:
+                    # Pass 1: accumulate per-site cohort/law sums and per-sample painted mass in sample-major order.
+                    for r0 in range(0, n, sample_step):
+                        r1 = min(n, r0 + sample_step)
+                        row_slice = slice(r0, r1)
+                        for c0 in range(0, n_pos, site_step):
+                            c1 = min(n_pos, c0 + site_step)
+                            alt_b, depth_b = _read_alt_depth(r0, r1, c0, c1)
+                            fs, oc = science.cohort_sums(alt_b, depth_b)
+                            fraction_sum[c0:c1] += fs
+                            observed_count[c0:c1] += oc
+                            del alt_b, depth_b, fs, oc
+                            laws_b = law_index.slice(row_slice, c0, c1)
+                            law_sums[c0:c1] += science.law_component_sums(laws_b)
+                            painted_mass[r0:r1] += laws_b.sum(axis=(1, 2), dtype=np.float64)
+                            del laws_b
+                    # Pass 2: accumulate population cells, soft sites (sample-major, site-ascending), and pooled donors.
+                    for r0 in range(0, n, sample_step):
+                        r1 = min(n, r0 + sample_step)
+                        row_slice = slice(r0, r1)
+                        soft_block = [[] for _ in range(r1 - r0)]
+                        for c0 in range(0, n_pos, site_step):
+                            c1 = min(n_pos, c0 + site_step)
+                            alt_b, depth_b = _read_alt_depth(r0, r1, c0, c1)
+                            laws_b = law_index.slice(row_slice, c0, c1)
+                            _accumulate_block(r0, r1, c0, c1, alt_b, depth_b, laws_b, soft_block)
+                            del alt_b, depth_b, laws_b
+                        _flush_soft(soft_block)
+                del law_index
         _, heterozygote = _read_model(decisions, n)
-        soft = [c[2] for c in cells]
+        soft_bins = np.concatenate(soft_bins_all) if soft_bins_all else np.zeros(0, dtype=np.int16)
+        soft_bins_all.clear()
+        soft_alt = np.concatenate(soft_alt_all) if soft_alt_all else np.zeros(0, dtype=np.int32)
+        soft_alt_all.clear()
+        soft_depth = np.concatenate(soft_depth_all) if soft_depth_all else np.zeros(0, dtype=np.int32)
+        soft_depth_all.clear()
+        soft_law = np.concatenate(soft_law_all, axis=0) if soft_law_all else np.zeros((0, 3), dtype=np.float32)
+        soft_law_all.clear()
         return dict(
             schema=SCHEMA, sample_ids=list(sample_ids),
-            population_alt=np.stack([c[0] for c in cells]), population_ref=np.stack([c[1] for c in cells]),
+            population_alt=pop_alt, population_ref=pop_ref,
             # the sites split between dosages, library by library in sample order (science.SoftSites)
-            soft_sites=np.asarray([len(s.bins) for s in soft], dtype=np.int64),
-            soft_bins=np.concatenate([s.bins for s in soft]).astype(np.int16),
-            soft_alt=np.concatenate([s.alt for s in soft]).astype(np.int32),
-            soft_depth=np.concatenate([s.depth for s in soft]).astype(np.int32),
-            soft_law=np.concatenate([s.law for s in soft]).astype(np.float32),
+            soft_sites=soft_counts,
+            soft_bins=soft_bins,
+            soft_alt=soft_alt,
+            soft_depth=soft_depth,
+            soft_law=soft_law,
             pooled_donor_alt=pooled_donor_alt, pooled_donor_ref=pooled_donor_ref, heterozygote=heterozygote,
             painted_sites=painted_mass, fraction_sum=fraction_sum,
             observed_count=observed_count.astype(np.int32),
@@ -422,7 +537,16 @@ def _soft_sites(payload) -> list:
     """A contig's soft sites (cells payload), one science.SoftSites per library in sample order."""
     counts = np.asarray(payload["soft_sites"], dtype=np.int64)
     stops = np.cumsum(counts)
-    bins = np.asarray(payload["soft_bins"], dtype=np.int64)
+    # Keep bins compact as int16 (SoftSites._reads widens per library lazily when fitting, AUDIT-09a).
+    raw_bins = np.asarray(payload["soft_bins"])
+    if raw_bins.dtype == np.int16:
+        bins = raw_bins
+    elif raw_bins.size == 0 or (
+        raw_bins.dtype.kind in "iu" and int(raw_bins.min()) >= -32768 and int(raw_bins.max()) <= 32767
+    ):
+        bins = raw_bins.astype(np.int16)
+    else:
+        bins = raw_bins.astype(np.int64, copy=False)
     # counts and laws as stored (int32, float32): SoftSites widens them per library where it computes
     alt = np.asarray(payload["soft_alt"])
     depth = np.asarray(payload["soft_depth"])
@@ -450,132 +574,170 @@ def run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     request = expected(store, manifest, product="contamination")
 
     def _build() -> dict[str, Any]:
-        contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
+        with stamp_scope():
+            contigs = included_contigs(manifest)
 
-        def _load_cells(contig: str) -> dict[str, Any]:
-            part = expected(store, manifest, product="cells", contig=contig)
-            return require_record(
-                store.contig(contig), CELLS, part.identity,
-                error=f"the contamination decision requires every analysed contig's cells ({contig})",
-            )
+            def _load_cells(contig: str) -> dict[str, Any]:
+                part = expected(store, manifest, product="cells", contig=contig)
+                return require_record(
+                    store.contig(contig), CELLS, part.identity,
+                    error=f"the contamination decision requires every analysed contig's cells ({contig})",
+                )
 
-        totals: dict[str, Any] = {}
-        pooled_alt: np.ndarray | None = None
-        pooled_ref: np.ndarray | None = None
-        has_dense_donor = True
-        heterozygotes, sites, soft_parts = [], [], []
-        # A23-P6: load contig CELLS in bounded parallel batches instead of serial I/O while holding the team.
-        io_batch = max(1, min(4, int(team)))
-        for batch in batched(contigs, io_batch, strict=False):
-            payloads = [_load_cells(batch[0])] if len(batch) == 1 else threaded_each(_load_cells, batch)
-            for payload in payloads:
-                for name in ("population_alt", "population_ref"):
-                    value = np.array(payload[name], dtype=np.float64, copy=True) if name not in totals else np.asarray(payload[name], dtype=np.float64)
-                    if name not in totals:
-                        totals[name] = value
-                    else:
-                        totals[name] += value
-                if "pooled_donor_alt" in payload:
-                    has_dense_donor = False
-                    pa = np.asarray(payload["pooled_donor_alt"], dtype=np.float64)
-                    pr = np.asarray(payload["pooled_donor_ref"], dtype=np.float64)
-                    if pooled_alt is None:
-                        pooled_alt = pa.copy()
-                        pooled_ref = pr.copy()
-                    else:
-                        assert pooled_ref is not None
-                        pooled_alt += pa
-                        pooled_ref += pr
-                else:
-                    for name in ("donor_alt", "donor_ref"):
-                        value = np.asarray(payload[name], dtype=np.float64)
+            totals: dict[str, Any] = {}
+            pooled_alt: np.ndarray | None = None
+            pooled_ref: np.ndarray | None = None
+            pooled_contigs: list[str] = []
+            heterozygotes, sites = [], []
+            soft_by_sample: list[list] | None = None
+            # A23-P6: load contig CELLS in bounded parallel batches instead of serial I/O while holding the team.
+            io_batch = max(1, min(4, int(team)))
+            for batch in batched(contigs, io_batch, strict=False):
+                payloads = [_load_cells(batch[0])] if len(batch) == 1 else scoped_map(_load_cells, batch)
+                for contig, payload in zip(batch, payloads, strict=True):
+                    for name in ("population_alt", "population_ref"):
+                        value = (
+                            np.array(payload[name], dtype=np.float64, copy=True)
+                            if name not in totals
+                            else np.asarray(payload[name], dtype=np.float64)
+                        )
                         if name not in totals:
-                            totals[name] = value.copy()
+                            totals[name] = value
                         else:
                             totals[name] += value
-                heterozygotes.append(np.asarray(payload["heterozygote"], dtype=np.float64))
-                sites.append(np.asarray(payload["painted_sites"], dtype=np.float64))
-                soft_parts.append(_soft_sites(payload))
-                sample_ids = tuple(payload["sample_ids"])
-            del payloads
-        weights = np.maximum(np.stack(sites), 1.0)
-        heterozygote = (np.stack(heterozygotes) * weights).sum(axis=0) / weights.sum(axis=0)
-        n = len(heterozygote)
-        soft = [science.SoftSites.concatenate([part[i] for part in soft_parts]) for i in range(n)]
-        del soft_parts
-        # the zero-alpha reference only where the flag's zero-median fallback can read it
-        support_from = science.support_floor(CONTAMINATION_ALPHA_FLOOR, CONTAMINATION_Z_FLOOR)
+                    if "pooled_donor_alt" in payload:
+                        pooled_contigs.append(contig)
+                        pa = np.asarray(payload["pooled_donor_alt"], dtype=np.float64)
+                        pr = np.asarray(payload["pooled_donor_ref"], dtype=np.float64)
+                        if pooled_alt is None:
+                            pooled_alt = pa.copy()
+                            pooled_ref = pr.copy()
+                        else:
+                            assert pooled_ref is not None
+                            pooled_alt += pa
+                            pooled_ref += pr
+                    else:
+                        for name in ("donor_alt", "donor_ref"):
+                            value = np.asarray(payload[name], dtype=np.float64)
+                            if name not in totals:
+                                totals[name] = value.copy()
+                            else:
+                                totals[name] += value
+                    heterozygotes.append(np.asarray(payload["heterozygote"], dtype=np.float64))
+                    sites.append(np.asarray(payload["painted_sites"], dtype=np.float64))
+                    contig_soft = _soft_sites(payload)
+                    if soft_by_sample is None:
+                        soft_by_sample = [[] for _ in range(len(contig_soft))]
+                    for i, item in enumerate(contig_soft):
+                        if len(item.bins):
+                            soft_by_sample[i].append(item)
+                    del contig_soft
+                    sample_ids = tuple(payload["sample_ids"])
+                del payloads
+            weights = np.maximum(np.stack(sites), 1.0)
+            heterozygote = (np.stack(heterozygotes) * weights).sum(axis=0) / weights.sum(axis=0)
+            n = len(heterozygote)
+            if soft_by_sample is None:
+                soft_by_sample = [[] for _ in range(n)]
+            # the zero-alpha reference only where the flag's zero-median fallback can read it
+            support_from = science.support_floor(CONTAMINATION_ALPHA_FLOOR, CONTAMINATION_Z_FLOOR)
 
-        def _fit_library(i: int):
-            fit = science.fit_population(
-                totals["population_alt"][i], totals["population_ref"][i],
-                float(heterozygote[i]), soft[i], support_from=support_from,
+            def _fit_library(i: int):
+                # Concatenate and release one library at a time so whole-genome soft sites never double up (AUDIT-09a).
+                assert soft_by_sample is not None
+                sample_soft = science.SoftSites.concatenate(soft_by_sample[i])
+                soft_by_sample[i].clear()
+                return science.fit_population(
+                    totals["population_alt"][i], totals["population_ref"][i],
+                    float(heterozygote[i]), sample_soft, support_from=support_from,
+                )
+
+            population = threaded_each(_fit_library, range(n))
+            soft_by_sample = None
+            _, _, flags = science.population_flags(
+                population, alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
             )
-            # A36-12: release per-library SoftSites & cached_property arrays immediately after fitting.
-            soft[i] = None
-            return fit
+            flagged = np.flatnonzero(flags)
+            errors = np.array([fit.error for fit in population])
 
-        population = threaded_each(_fit_library, range(n))
-        soft = None
-        _, _, flags = science.population_flags(
-            population, alpha_floor=CONTAMINATION_ALPHA_FLOOR, z_floor=CONTAMINATION_Z_FLOOR,
-        )
-        flagged = np.flatnonzero(flags)
-        errors = np.array([fit.error for fit in population])
+            flagged_alt: np.ndarray | None = None
+            flagged_ref: np.ndarray | None = None
+            if len(flagged) and pooled_contigs:
+                from ..evidence import records as evidence_records
+                from . import records as painting_records
 
-        flagged_alt: np.ndarray | None = None
-        flagged_ref: np.ndarray | None = None
-        if len(flagged) and not has_dense_donor:
-            from ..evidence import records as evidence_records
-            from . import records as painting_records
-
-            n_flag = len(flagged)
-            flagged_alt = np.zeros((n_flag, n, 3, 3), dtype=np.float64)
-            flagged_ref = np.zeros((n_flag, n, 3, 3), dtype=np.float64)
-            flag_list = flagged.tolist()
-            f_width = max(1, min(_DONOR_BLOCK, -(-n_flag // max(1, int(team)))))
-            f_blocks = [(start, min(n_flag, start + f_width)) for start in range(0, n_flag, f_width)]
-            for contig in contigs:
-                painting = reader.require(
-                    reader.request(painting_records, "painting", contig, panels=False, emissions=False, genotypes=False),
-                    contig,
-                )
-                file = store.contig(contig)
-                ev_req = evidence_records.expected(store, manifest, product="evidence", contig=contig)
-                positions = np.asarray(
-                    evidence_records.load_arrays(file, ("positions",), expected_identity=ev_req.identity)["positions"]
-                )
-                n_pos = len(positions)
-                flag_alt_c = np.empty((n_flag, n_pos), dtype=np.int32)
-                flag_depth_c = np.empty((n_flag, n_pos), dtype=np.int32)
-                if n_pos:
-                    columns = np.arange(n_pos, dtype=np.int64)
+                n_flag = len(flagged)
+                if "donor_alt" in totals:
+                    # Mixed dense/pooled CELLS (T2-11): seed flagged rows from dense contigs and fold their
+                    # totals into pooled_* once without re-reading dense contigs or double-counting later.
+                    dense_alt = totals.pop("donor_alt")
+                    dense_ref = totals.pop("donor_ref")
+                    flagged_alt = np.array(dense_alt[flagged], dtype=np.float64, copy=True)
+                    flagged_ref = np.array(dense_ref[flagged], dtype=np.float64, copy=True)
+                    assert pooled_alt is not None and pooled_ref is not None
+                    pooled_alt = pooled_alt + dense_alt.sum(axis=1)
+                    pooled_ref = pooled_ref + dense_ref.sum(axis=1)
+                    del dense_alt, dense_ref
+                else:
+                    flagged_alt = np.zeros((n_flag, n, 3, 3), dtype=np.float64)
+                    flagged_ref = np.zeros((n_flag, n, 3, 3), dtype=np.float64)
+                flag_list = flagged.tolist()
+                n_workers = max(1, int(team))
+                for contig in pooled_contigs:
+                    painting = reader.require(
+                        reader.request(painting_records, "painting", contig, panels=False, emissions=False, genotypes=False),
+                        contig,
+                    )
+                    file = store.contig(contig)
+                    ev_req = evidence_records.expected(store, manifest, product="evidence", contig=contig)
+                    positions = np.asarray(
+                        evidence_records.load_arrays(file, ("positions",), expected_identity=ev_req.identity)["positions"]
+                    )
+                    n_pos = len(positions)
+                    if not n_pos:
+                        del painting, positions
+                        continue
+                    law_index = science.PaintedLawIndex(painting, positions, search_alleles_reversed=False)
+                    del painting, positions
+                    budget = max(1, int(science._CONTAM_CHUNK_BYTES))
+                    half = max(1, budget // 2)
+                    target_f = min(n_flag, _DONOR_BLOCK)
+                    # Flagged side: alt/depth (8) + laws (12) + f_alt/f_ref/mask/w_alt/w_ref (40) <= 64 B/cell.
+                    # Donor side: donor_laws (12) + single widened donor_h (8) <= 24 B/cell.
+                    site_step = min(
+                        n_pos,
+                        max(1, half // max(1, 64 * target_f)),
+                        max(1, half // max(1, 24 * min(n, n_workers))),
+                    )
+                    f_step = max(1, min(n_flag, half // max(1, 64 * site_step)))
+                    d_step = max(1, min(n, half // max(1, 24 * site_step)))
+                    assert flagged_alt is not None and flagged_ref is not None
                     with evidence_records.open_arrays(file, ("counts",), expected_identity=ev_req.identity) as arrays:
                         source = arrays["counts"]
-                        for pos_f, i_f in enumerate(flag_list):
-                            row = (
-                                np.asarray(source.gather(slice(i_f, i_f + 1), columns)[0])
-                                if hasattr(source, "gather")
-                                else np.asarray(source[i_f])
-                            )
-                            flag_alt_c[pos_f] = row[:, 1]
-                            flag_depth_c[pos_f] = row[:, :2].sum(axis=1, dtype=np.int32)
-                laws = science.painted_genotype_laws(painting, positions, search_alleles_reversed=False)
-                del painting, positions
-                components = science.law_components(laws)
-                del laws
-
-                def _flagged_block(bounds, flag_alt_c=flag_alt_c, flag_depth_c=flag_depth_c, components=components):
-                    lo, hi = bounds
-                    c_alt, c_ref = science.donor_cell_rows_for(
-                        flag_alt_c[lo:hi], flag_depth_c[lo:hi], components, flagged[lo:hi],
-                    )
-                    assert flagged_alt is not None and flagged_ref is not None
-                    flagged_alt[lo:hi] += c_alt
-                    flagged_ref[lo:hi] += c_ref
-
-                threaded_each(_flagged_block, f_blocks)
-                del components, flag_alt_c, flag_depth_c
+                        for c0 in range(0, n_pos, site_step):
+                            c1 = min(n_pos, c0 + site_step)
+                            width_c = c1 - c0
+                            for f0 in range(0, n_flag, f_step):
+                                f1 = min(n_flag, f0 + f_step)
+                                flag_alt_ch = np.empty((f1 - f0, width_c), dtype=np.int32)
+                                flag_depth_ch = np.empty((f1 - f0, width_c), dtype=np.int32)
+                                for pos_f, i_f in enumerate(flag_list[f0:f1]):
+                                    row = _gather_counts_block(source, i_f, i_f + 1, c0, c1, n_pos)[0]
+                                    flag_alt_ch[pos_f] = row[:, 1]
+                                    flag_depth_ch[pos_f] = row[:, :2].sum(axis=1, dtype=np.int32)
+                                flag_laws_ch = law_index.slice(flagged[f0:f1], c0, c1)
+                                for d0 in range(0, n, d_step):
+                                    d1 = min(n, d0 + d_step)
+                                    donor_laws_ch = law_index.slice(slice(d0, d1), c0, c1)
+                                    c_alt, c_ref = science.donor_cell_block(
+                                        flag_alt_ch, flag_depth_ch, flag_laws_ch, donor_laws_ch,
+                                        chunk_bytes=budget, map_work=threaded_each, donor_block=_DONOR_BLOCK,
+                                    )
+                                    flagged_alt[f0:f1, d0:d1] += c_alt
+                                    flagged_ref[f0:f1, d0:d1] += c_ref
+                                    del donor_laws_ch, c_alt, c_ref
+                                del flag_alt_ch, flag_depth_ch, flag_laws_ch
+                    del law_index
 
         def scan(item: tuple[int, int]):
             pos_f, i = item
@@ -649,53 +811,77 @@ def corrected_evidence_with_rows(
     from ...science.shared.cohort import gather_laws, painting_cohort
     from ...science.shared.observation import background_likelihoods
 
-    _, product = decision(store, manifest)
-    flagged = np.flatnonzero(np.asarray(product["flagged"], dtype=bool))
-    if flagged.size == 0:
-        return evidence, ()
-    if tuple(product["sample_ids"]) != tuple(evidence.sample_ids):
-        raise InvariantError("contamination decision and evidence sample axes differ")
-    if evidence_identity is None:
-        evidence_identity = evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
-    file = store.contig(contig)
-    cells_payload = require_record(
-        file, CELLS, expected(store, manifest, product="cells", contig=contig).identity,
-        error=f"{contig}: contamination correction requires the contig's cells",
-    )
-    fraction_sum = np.asarray(cells_payload["fraction_sum"], dtype=np.float64)
-    observed_count = np.asarray(cells_payload["observed_count"], dtype=np.int64)
-    donor = np.asarray(product["donor"], dtype=np.int64)
-    donors = sorted({int(donor[i]) for i in flagged if donor[i] >= 0})
-    donor_idx = {j: pos for pos, j in enumerate(donors)}
-    painted = None
-    if donors:
-        fine = painting_records.expected(store, manifest, product="painting", contig=contig)
-        painting = painting_records.load(file, fine.identity, emissions=False)
-        if painting is None:
-            raise InvariantError(f"{contig}: the donor law requires the contig's painting")
-        cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
-        painted = science.painted_genotype_laws(
-            painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=False,
+    with stamp_scope():
+        _, product = decision(store, manifest)
+        flagged = np.flatnonzero(np.asarray(product["flagged"], dtype=bool))
+        if flagged.size == 0:
+            return evidence, ()
+        if tuple(product["sample_ids"]) != tuple(evidence.sample_ids):
+            raise InvariantError("contamination decision and evidence sample axes differ")
+        if evidence_identity is None:
+            evidence_identity = evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
+        file = store.contig(contig)
+        cells_payload = read_matching_header(
+            file, CELLS, expected(store, manifest, product="cells", contig=contig).identity,
+            ("fraction_sum", "observed_count"), schemas=SCHEMA,
         )
+        if cells_payload is None:
+            raise InvariantError(f"{contig}: contamination correction requires the contig's cells")
+        fraction_sum = np.asarray(cells_payload["fraction_sum"], dtype=np.float64)
+        observed_count = np.asarray(cells_payload["observed_count"], dtype=np.int64)
+        donor = np.asarray(product["donor"], dtype=np.int64)
+        donor_counts: dict[int, int] = {}
+        for i in flagged:
+            if donor[i] >= 0:
+                j = int(donor[i])
+                donor_counts[j] = donor_counts.get(j, 0) + 1
+        donors = sorted(donor_counts)
+        donor_idx = {j: pos for pos, j in enumerate(donors)}
+        painted = None
+        if donors:
+            fine = painting_records.expected(store, manifest, product="painting", contig=contig)
+            painting = painting_records.load(file, fine.identity, emissions=False)
+            if painting is None:
+                raise InvariantError(f"{contig}: the donor law requires the contig's painting")
+            cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
+            painted = science.painted_genotype_laws(
+                painting, np.asarray(evidence.positions), rows=donors, search_alleles_reversed=False,
+            )
     corrected_rows = np.empty((len(flagged), evidence.likelihoods.shape[1], 3), dtype=np.float64)
+    donor_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     # Only flagged samples use counts. Donor fallbacks use the original evidence, independently of correction order.
+    # Group by donor so donor_cache holds at most one donor at a time while writing corrected_rows[pos] in order.
     with evidence_records.open_arrays(file, ("counts",), expected_identity=evidence_identity) as arrays:
         source = arrays["counts"]
         columns = np.arange(source.shape[1], dtype=np.int64)
-        for pos, i in enumerate(flagged):
+        for pos in sorted(range(len(flagged)), key=lambda p: (int(donor[flagged[p]]), p)):
+            i = flagged[pos]
             counts = source.gather(slice(i, i + 1), columns)[0]
             alt = counts[:, 1].astype(np.int64)
             depth = counts.sum(axis=1, dtype=np.int64)
             q = science.leave_one_out_frequency(alt, depth, fraction_sum, observed_count)
             if donor[i] >= 0:
                 j = int(donor[i])
-                donor_row = slice(j, j + 1)
-                donor_gl = gather_likelihoods(evidence.likelihoods, slice(None), donor_row)
-                background = background_likelihoods(donor_gl, gather_laws(cohort, columns, donor_row))[0]
+                remaining = donor_counts[j]
+                cached = donor_cache.get(j)
+                if cached is None:
+                    donor_row = slice(j, j + 1)
+                    donor_gl = gather_likelihoods(evidence.likelihoods, slice(None), donor_row)
+                    donor_gl_row = donor_gl[0]
+                    background = background_likelihoods(donor_gl, gather_laws(cohort, columns, donor_row))[0]
+                    if remaining > 1:
+                        donor_cache[j] = (donor_gl_row, background)
+                else:
+                    donor_gl_row, background = cached
+                remaining -= 1
+                donor_counts[j] = remaining
+                if remaining == 0:
+                    donor_cache.pop(j, None)
                 q = science.donor_frequency(
-                    painted[donor_idx[j]], float(product["error"][j]), donor_gl[0], q,
+                    painted[donor_idx[j]], float(product["error"][j]), donor_gl_row, q,
                     background, epsilon=painting.robustness_epsilon, allele_misread=painting.allele_misread,
                 )
+                del donor_gl_row, background
                 alpha, error = float(product["donor_alpha"][i]), float(product["donor_error"][i])
             else:
                 alpha, error = float(product["alpha"][i]), float(product["error"][i])

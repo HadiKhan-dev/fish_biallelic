@@ -318,6 +318,9 @@ def main(argv):
             f"[{stats['cache_dir']}]",
             flush=True,
         )
+        if stats.get("compiled", 0) > 0 and stats.get("slowest"):
+            top = ", ".join(f"{sec:.1f}s {name}" for sec, name in stats["slowest"][:5])
+            print(f"[suite] slowest compiles: {top}", flush=True)
     else:
         cache_dir = kernel_cache.cache_dir_for_host()
 

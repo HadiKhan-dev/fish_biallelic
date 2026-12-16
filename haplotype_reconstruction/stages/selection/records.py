@@ -34,8 +34,12 @@ from ...science.selection.run import round_names
 from ...store.container import CheckpointFile
 from ...store.protocol import NumericalPolicy, is_complete, publish, read_items, resume
 from ...store.store import CheckpointStore
+from ..inputs.protocol import _record_token_key, cached_bound_payload_identity
 from ..record_support import (
+    DerivationCache,
     TieSource,
+    contigs_stamp,
+    included_contigs,
     manifest_policy_and_ties,
     require_header,
     stage_derivation,
@@ -414,6 +418,11 @@ class Reader:
         return tuple(sources)
 
 
+_EXPECTED_CACHE: DerivationCache[tuple[tuple[str, ...], tuple[tuple[str, str, str], ...]]] = DerivationCache(
+    require_fixed=True, maxsize=2048
+)
+
+
 def expected(
     store: CheckpointStore,
     manifest: Mapping[str, Any],
@@ -433,6 +442,8 @@ def expected(
     from ...science.assembly.parameters import AssemblyParameters
     from ...science.discovery.parameters import DiscoveryParameters
     from ...science.selection.parameters import SelectionParameters
+    from ..assembly import records as assembly_records
+    from ..assembly.records import COMPLETION, RecordCapability
     from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import map_identity
@@ -446,64 +457,137 @@ def expected(
     if name not in rounds:
         raise InputError(f"unsupported selection round {name!r}")
     file = store.contig(contig)
-    if upstream is None:
-        evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
-        discovery = discovery_records.result_reader(store, manifest, product="discovery", contig=contig)
-        if evidence is None or discovery is None:
-            raise InvariantError("selection requires published evidence and discovery")
-        for request in (evidence, discovery):
-            require_header(file, request.key, request.identity, schemas=request.schema, context="selection")
-        upstream = dict(evidence=evidence.identity, discovery=discovery.identity)
-    discovery_parameters = from_payload(DiscoveryParameters, manifest["parameters"]["discovery"])
-    assembly_parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
-    policy, ties = manifest_policy_and_ties(manifest)
-    genetic_map = map_identity(store, manifest, contig)
-    from ...store.protocol import bound_payload_identity
-    from ..assembly import records as assembly_records
-    from ..assembly.records import COMPLETION
-
-    identities, scopes, context_by_round = dict(upstream), [], {}
-    payload_id = bound_payload_identity(file)
     final_round = rounds[-1]
-    for index, round_name in enumerate(rounds):
-        round_upstream = dict(identities)
-        if round_name != "initial":
-            context_scope = assembly_records.expected(
-                store,
-                manifest,
-                contig=contig,
-                round_name=round_name,
-                upstream=dict(
+    assembly_parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
+    need_read_memory = int(assembly_parameters.read_classes) > 1 and len(rounds) > 1
+
+    def _compute(
+        genetic_map: str | None = None, read_memory_id: str | None = None, *, resolve_rm: bool = False
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, str, str], ...]]:
+        bound_upstream = upstream
+        if bound_upstream is None:
+            evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+            discovery = discovery_records.result_reader(store, manifest, product="discovery", contig=contig)
+            if evidence is None or discovery is None:
+                raise InvariantError("selection requires published evidence and discovery")
+            for request in (evidence, discovery):
+                require_header(file, request.key, request.identity, schemas=request.schema, context="selection")
+            bound_upstream = dict(evidence=evidence.identity, discovery=discovery.identity)
+        discovery_parameters = from_payload(DiscoveryParameters, manifest["parameters"]["discovery"])
+        policy, ties = manifest_policy_and_ties(manifest)
+        wmap = map_identity(store, manifest, contig) if genetic_map is None else genetic_map
+        identities, round_ids, scopes, context_entries = dict(bound_upstream), [], [], []
+        payload_id = cached_bound_payload_identity(file)
+        rm_id = read_memory_id
+        if resolve_rm and need_read_memory and rm_id is None:
+            from ..assembly.read_memory import source_identity as read_memory_source_identity
+
+            rm_id = read_memory_source_identity(store, manifest)
+        for index, round_name in enumerate(rounds):
+            round_upstream = dict(identities)
+            if round_name != "initial":
+                ctx_upstream = dict(
                     panels=scopes[-1].derivation("selected"),
                     evidence=identities["evidence"],
                     payload=payload_id,
-                    map=genetic_map,
-                ),
-                levels=parameters.context_levels[index - 1],
+                    map=wmap,
+                )
+                if rm_id is not None:
+                    ctx_upstream["read_memory"] = rm_id
+                context_scope = assembly_records.expected(
+                    store,
+                    manifest,
+                    contig=contig,
+                    round_name=round_name,
+                    upstream=ctx_upstream,
+                    levels=parameters.context_levels[index - 1],
+                    parameters=assembly_parameters,
+                )
+                context_entries.append((round_name, context_scope.prefix, context_scope.identity))
+                round_upstream["context_assembly"] = context_scope.identity
+            expected_id = round_identity(
+                round_name,
+                parameters,
+                discovery_parameters,
+                wmap,
+                round_upstream,
+                assembly_parameters if round_name != "initial" else None,
+                reverse=ties.reverse,
+                tie_keep=ties.keep,
+                numerical_policy=policy,
             )
-            context_by_round[round_name] = context_scope
-            round_upstream["context_assembly"] = context_scope.identity
-        expected = round_identity(
-            round_name,
-            parameters,
-            discovery_parameters,
-            genetic_map,
-            round_upstream,
-            assembly_parameters if round_name != "initial" else None,
-            reverse=ties.reverse,
-            tie_keep=ties.keep,
-            numerical_policy=policy,
+            round_ids.append(expected_id)
+            scopes.append(SelectionRecords(file, contig, round_name, expected_id, final_round=final_round))
+            identities = dict(identities, previous_round=expected_id)
+        return tuple(round_ids), tuple(context_entries)
+
+    def _build_reader(
+        round_ids: tuple[str, ...], context_entries: tuple[tuple[str, str, str], ...]
+    ) -> Reader:
+        scopes = tuple(
+            SelectionRecords(file, contig, rname, rid, final_round=final_round)
+            for rname, rid in zip(rounds, round_ids, strict=True)
         )
-        scopes.append(SelectionRecords(file, contig, round_name, expected, final_round=final_round))
-        identities = dict(identities, previous_round=expected)
-    context_scopes = []
-    if product in ("tie_sources", "join_searches"):
-        for round_name in rounds[1:]:
-            prefix = context_assembly_prefix(round_name)
-            if not file.has(prefix + "/" + COMPLETION):
-                continue
-            context_scopes.append(context_by_round[round_name])
-    return Reader(tuple(scopes), rounds.index(name), product, context_scopes=tuple(context_scopes))
+        context_scopes: list[RecordCapability] = []
+        if product in ("tie_sources", "join_searches"):
+            for rname, prefix, cid in context_entries:
+                if file.has(context_assembly_prefix(rname) + "/" + COMPLETION):
+                    context_scopes.append(RecordCapability(file, prefix, cid))
+        return Reader(scopes, rounds.index(name), product, context_scopes=tuple(context_scopes))
+
+    if hasattr(store, "root") and hasattr(store, "run") and hasattr(store.run, "path"):
+        from ...store import identity as source_identity_mod
+
+        if source_identity_mod._SOURCES_FIXED:
+            if upstream is None:
+                ev_tok = _record_token_key(file, evidence_records.EVIDENCE)
+                plan_tok = _record_token_key(file, discovery_records.PLAN)
+                payload_tok = _record_token_key(file, "input/payload")
+                if ev_tok is not None and plan_tok is not None and payload_tok is not None:
+                    wmap = map_identity(store, manifest, contig)
+                    rm_id = None
+                    if need_read_memory:
+                        from ..assembly.read_memory import source_identity as read_memory_source_identity
+
+                        rm_id = read_memory_source_identity(store, manifest)
+                    obs_stamp = (
+                        contigs_stamp(store, included_contigs(manifest), contig_keys=("input/payload",))
+                        if rm_id is None
+                        else None
+                    )
+                    cached = _EXPECTED_CACHE.get_or_compute(
+                        store,
+                        manifest,
+                        ("selection_expected", contig, rounds),
+                        lambda: _compute(wmap, rm_id),
+                        contig=contig,
+                        extra=(wmap, rm_id, ev_tok, plan_tok, payload_tok, obs_stamp),
+                    )
+                    assert cached is not None
+                    return _build_reader(cached[0], cached[1])
+            else:
+                payload_tok = _record_token_key(file, "input/payload")
+                if payload_tok is not None:
+                    wmap = map_identity(store, manifest, contig)
+                    rm_id = None
+                    if need_read_memory:
+                        from ..assembly.read_memory import source_identity as read_memory_source_identity
+
+                        rm_id = read_memory_source_identity(store, manifest)
+                    upstream_key = tuple(sorted((str(k), str(v)) for k, v in upstream.items()))
+                    cached = _EXPECTED_CACHE.get_or_compute(
+                        store,
+                        manifest,
+                        ("selection_expected_up", contig, rounds),
+                        lambda: _compute(wmap, rm_id),
+                        contig=contig,
+                        extra=(wmap, rm_id, payload_tok, upstream_key),
+                    )
+                    assert cached is not None
+                    return _build_reader(cached[0], cached[1])
+
+    computed = _compute(resolve_rm=True)
+    return _build_reader(computed[0], computed[1])
 
 
 def result_reader(store, manifest, *, product, contig=None, stage=None, upstream=None):

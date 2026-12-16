@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import cmp_to_key
 
 import numba
 import numpy as np
@@ -42,6 +43,8 @@ from ...core.concurrency import ThreadSource, thread_count
 from ...core.kernels import bounded_team, kernel
 from ..shared.material import partition_coordinates
 from ..shared.observation import refined_maximum
+from . import parameters as _rel_params
+from .ancestry import DenseAncestryChild, _ro_array
 from .class_kernels import class_family_table
 from .parameters import RateParameters
 
@@ -567,8 +570,329 @@ class RateFit:
         return sum(1 for value in self.status.values() if value == "used")
 
 
+@kernel(
+    overloads=(
+        "f64[2]:ro*4, f32[2]:ro, f32[2]:ro, b[1]:ro*2, i64*3, f64[1]:ro, i64[1]:ro, f64*2, b, f64[2], f64[1], i64[1]",
+        "f64[2]:ro*4, f64[2]:ro, f64[2]:ro, b[1]:ro*2, i64*3, f64[1]:ro, i64[1]:ro, f64*2, b, f64[2], f64[1], i64[1]",
+    ),
+    cache=True,
+    nogil=True,
+)
+def _site_emissions_window(
+    base, base_kids, Ci, Cj, gi, gj, oi, oj, c_off, g_off, o_off, pos, unit, tau, tau_kids, xor, em, x, u
+):
+    """Offset-indexed ``_site_emissions`` reading C-contiguous genome arrays without copying a contig slice."""
+    n = 0
+    logm = 0.0
+    M = pos.shape[0]
+    w = np.empty(9)
+    wk = np.empty(9)
+    e = np.empty(4)
+    for site in range(M):
+        if not (oi[o_off + site] and oj[o_off + site]):
+            continue
+        cs = c_off + site
+        mx = -1e308
+        km = 0
+        for k in range(9):
+            w[k] = base[site, k] - Ci[cs, k] - Cj[cs, k]
+            if w[k] > mx:
+                mx = w[k]
+                km = k
+        tot = 0.0
+        for k in range(9):
+            w[k] = np.exp(w[k] - mx)
+            tot += w[k]
+        for k in range(9):
+            w[k] /= tot
+        if xor:
+            if w[4] < tau:
+                continue
+        else:
+            if w[km] < tau:
+                continue
+            gu0 = km // 3
+            gv0 = km % 3
+            if gu0 != 1 and gv0 != 1:
+                continue
+            if tau_kids > 0.0:
+                mk = -1e308
+                for k in range(9):
+                    wk[k] = base_kids[site, k] - Ci[cs, k] - Cj[cs, k]
+                    if wk[k] > mk:
+                        mk = wk[k]
+                tk = 0.0
+                for k in range(9):
+                    wk[k] = np.exp(wk[k] - mk)
+                    tk += wk[k]
+                support = wk[km] if gu0 == gv0 else wk[km] + wk[3 * gv0 + gu0]
+                if support / tk < tau_kids:
+                    continue
+        gs = g_off + site
+        gi0 = np.float64(gi[gs, 0])
+        gi1 = np.float64(gi[gs, 1])
+        gi2 = np.float64(gi[gs, 2])
+        gj0 = np.float64(gj[gs, 0])
+        gj1 = np.float64(gj[gs, 1])
+        gj2 = np.float64(gj[gs, 2])
+        for s in range(4):
+            e[s] = 0.0
+        for gu in range(3):
+            for gv in range(3):
+                weight = w[3 * gu + gv]
+                if weight < 1e-300:
+                    continue
+                for iu in range(2):
+                    for iv in range(2):
+                        acc = 0.0
+                        for su in range(2):
+                            au_i = 0 if gu == 0 else (1 if gu == 2 else su)
+                            sj = su if iu == 1 else 1 - su
+                            au_j = 0 if gu == 0 else (1 if gu == 2 else sj)
+                            for sv in range(2):
+                                av_i = 0 if gv == 0 else (1 if gv == 2 else sv)
+                                tj = sv if iv == 1 else 1 - sv
+                                av_j = 0 if gv == 0 else (1 if gv == 2 else tj)
+                                di = au_i + av_i
+                                dj = au_j + av_j
+                                vi = gi0 if di == 0 else (gi1 if di == 1 else gi2)
+                                vj = gj0 if dj == 0 else (gj1 if dj == 1 else gj2)
+                                acc += 0.25 * vi * vj
+                        e[2 * iu + iv] += weight * acc
+        if xor:
+            e0, e1, e2 = e[0], 0.5 * (e[1] + e[2]), e[3]
+            m = max(e0, max(e1, e2))
+            if m <= 0:
+                continue
+            em[n, 0] = e0 / m
+            em[n, 1] = e1 / m
+            em[n, 2] = e2 / m
+        else:
+            m = max(max(e[0], e[1]), max(e[2], e[3]))
+            if m <= 0:
+                continue
+            for s in range(4):
+                em[n, s] = e[s] / m
+        x[n] = pos[site]
+        u[n] = unit[site]
+        logm += np.log(m)
+        n += 1
+    return n, logm
+
+
+@kernel(
+    overloads=(
+        "b, f64[2]:ro*2, f64[3]:ro, f32[3]:ro, b[2]:ro, i64*3, f64[1]:ro, i64[1]:ro, i64[2]:ro, f64[1]:ro*4, "
+        "f64*2, f64[5], f64[1]",
+        "b, f64[2]:ro*2, f64[3]:ro, f64[3]:ro, b[2]:ro, i64*3, f64[1]:ro, i64[1]:ro, i64[2]:ro, f64[1]:ro*4, "
+        "f64*2, f64[5], f64[1]",
+    ),
+    parallel=True,
+    cache=True,
+    nogil=True,
+)
+def _pair_tables_window(
+    xor, base, base_kids, C, g, obs, c_off, g_off, o_off, pos, unit, pairs, rates, rhos, ells, epss,
+    tau, tau_kids, ll, nsites,
+):
+    """Zero-copy, unit-windowed ``pair_tables``: reads genome-wide ``C, g, obs`` at offsets and records only
+    sites with ``0 <= unit[s] < ll.shape[4]`` while running the exact full-contig forward/reverse chain."""
+    P = pairs.shape[0]
+    M = pos.shape[0]
+    R = rates.shape[0]
+    A = rhos.shape[0]
+    E = epss.shape[0]
+    K = 3 if xor else 4
+    pi = np.empty(K)
+    if xor:
+        pi[0] = 0.25
+        pi[1] = 0.5
+        pi[2] = 0.25
+    else:
+        for st in range(4):
+            pi[st] = 0.25
+    span = ll.shape[4]
+    for t in numba.prange(P):
+        i = pairs[t, 0]
+        j = pairs[t, 1]
+        x = np.empty(M)
+        em = np.empty((M, 4))
+        u = np.empty(M, np.int64)
+        n, _lm = _site_emissions_window(
+            base, base_kids, C[i], C[j], g[i], g[j], obs[i], obs[j], c_off, g_off, o_off,
+            pos, unit, tau, tau_kids, xor, em, x, u,
+        )
+        nsites[t] = n
+        if n == 0:
+            continue
+        dists = np.empty(n)
+        dists[0] = 0.0
+        for s in range(1, n):
+            d = x[s] - x[s - 1]
+            dists[s] = d if d > 0.0 else 0.0
+        pin_arr = np.empty(A)
+        p01_arr = np.empty((A, n))
+        p11_arr = np.empty((A, n))
+        for q in range(A):
+            rho = rhos[q]
+            if rho == 0.0 or ells[q] <= 0.0:
+                pin_arr[q] = 0.0
+            else:
+                k_rate = rho + 1.0 / ells[q]
+                pin = rho / k_rate
+                pin_arr[q] = pin
+                for s in range(1, n):
+                    qv = math.exp(-k_rate * dists[s])
+                    p01_arr[q, s] = pin * (1.0 - qv)
+                    p11_arr[q, s] = pin + (1.0 - pin) * qv
+        e_base = np.empty((n, K))
+        bar_arr = np.empty(n)
+        for s in range(n):
+            if xor:
+                e0 = em[s, 0]
+                e1 = em[s, 1]
+                e2 = em[s, 2]
+                e_base[s, 0] = e0
+                e_base[s, 1] = e1
+                e_base[s, 2] = e2
+                bar_arr[s] = 0.25 * e0 + 0.5 * e1 + 0.25 * e2
+            else:
+                bv = 0.0
+                for st in range(4):
+                    e_base[s, st] = em[s, st]
+                    bv += em[s, st] * 0.25
+                bar_arr[s] = bv
+        f_arr = np.empty(n)
+        a = np.empty((K, 2))
+        b = np.empty((K, 2))
+        e_cur = np.empty(K)
+        fwd_u = np.empty(span)
+        bwd_u = np.empty(span)
+        for r in range(R):
+            mult = -4.0 * rates[r]
+            for s in range(1, n):
+                f_arr[s] = 0.5 * (1.0 - math.exp(mult * dists[s]))
+            for z in range(E):
+                eps = epss[z]
+                one_m_eps = 1.0 - eps
+                for q in range(A):
+                    pin = pin_arr[q]
+                    zero_rho = pin == 0.0
+                    out_row = ll[t, z, q, r]
+                    for k_u in range(span):
+                        fwd_u[k_u] = 0.0
+                        bwd_u[k_u] = 0.0
+                    failed = False
+                    for direction in range(2):
+                        if failed:
+                            break
+                        for step_idx in range(n):
+                            s = step_idx if direction == 0 else (n - 1 - step_idx)
+                            bar = bar_arr[s]
+                            if eps > 0.0:
+                                for st in range(K):
+                                    e_cur[st] = one_m_eps * e_base[s, st] + eps * bar
+                            else:
+                                for st in range(K):
+                                    e_cur[st] = e_base[s, st]
+                            if step_idx == 0:
+                                tot = 0.0
+                                if zero_rho:
+                                    for st in range(K):
+                                        a[st, 0] = pi[st] * e_cur[st]
+                                        tot += a[st, 0]
+                                else:
+                                    for st in range(K):
+                                        a[st, 0] = pi[st] * (1.0 - pin) * e_cur[st]
+                                        a[st, 1] = pi[st] * pin * bar
+                                        tot += a[st, 0] + a[st, 1]
+                            else:
+                                gap = s if direction == 0 else (s + 1)
+                                fv = f_arr[gap]
+                                gv = 1.0 - fv
+                                if zero_rho:
+                                    if xor:
+                                        gg = gv * gv
+                                        ff = fv * fv
+                                        fg = fv * gv
+                                        b0 = gg * a[0, 0] + fg * a[1, 0] + ff * a[2, 0]
+                                        b1 = 2.0 * fg * (a[0, 0] + a[2, 0]) + (ff + gg) * a[1, 0]
+                                        b2 = ff * a[0, 0] + fg * a[1, 0] + gg * a[2, 0]
+                                        a[0, 0] = b0 * e_cur[0]
+                                        a[1, 0] = b1 * e_cur[1]
+                                        a[2, 0] = b2 * e_cur[2]
+                                        tot = a[0, 0] + a[1, 0] + a[2, 0]
+                                    else:
+                                        t0 = gv * a[0, 0] + fv * a[2, 0]
+                                        t1 = gv * a[1, 0] + fv * a[3, 0]
+                                        t2 = fv * a[0, 0] + gv * a[2, 0]
+                                        t3 = fv * a[1, 0] + gv * a[3, 0]
+                                        a[0, 0] = (gv * t0 + fv * t1) * e_cur[0]
+                                        a[1, 0] = (fv * t0 + gv * t1) * e_cur[1]
+                                        a[2, 0] = (gv * t2 + fv * t3) * e_cur[2]
+                                        a[3, 0] = (fv * t2 + gv * t3) * e_cur[3]
+                                        tot = a[0, 0] + a[1, 0] + a[2, 0] + a[3, 0]
+                                else:
+                                    if xor:
+                                        gg = gv * gv
+                                        ff = fv * fv
+                                        fg = fv * gv
+                                        for nu in range(2):
+                                            b[0, nu] = gg * a[0, nu] + fg * a[1, nu] + ff * a[2, nu]
+                                            b[1, nu] = 2.0 * fg * (a[0, nu] + a[2, nu]) + (ff + gg) * a[1, nu]
+                                            b[2, nu] = ff * a[0, nu] + fg * a[1, nu] + gg * a[2, nu]
+                                    else:
+                                        for nu in range(2):
+                                            t0 = gv * a[0, nu] + fv * a[2, nu]
+                                            t1 = gv * a[1, nu] + fv * a[3, nu]
+                                            t2 = fv * a[0, nu] + gv * a[2, nu]
+                                            t3 = fv * a[1, nu] + gv * a[3, nu]
+                                            b[0, nu] = gv * t0 + fv * t1
+                                            b[1, nu] = fv * t0 + gv * t1
+                                            b[2, nu] = gv * t2 + fv * t3
+                                            b[3, nu] = fv * t2 + gv * t3
+                                    p01 = p01_arr[q, gap]
+                                    p11 = p11_arr[q, gap]
+                                    tot = 0.0
+                                    for st in range(K):
+                                        n0 = b[st, 0] * (1.0 - p01) + b[st, 1] * (1.0 - p11)
+                                        n1 = b[st, 0] * p01 + b[st, 1] * p11
+                                        a[st, 0] = n0 * e_cur[st]
+                                        a[st, 1] = n1 * bar
+                                        tot += a[st, 0] + a[st, 1]
+                            if tot <= 0.0:
+                                failed = True
+                                break
+                            uk = u[s]
+                            if 0 <= uk < span:
+                                step = math.log(tot)
+                                if direction == 0:
+                                    fwd_u[uk] += step
+                                else:
+                                    bwd_u[uk] += step
+                            if zero_rho:
+                                for st in range(K):
+                                    a[st, 0] /= tot
+                            else:
+                                for st in range(K):
+                                    a[st, 0] /= tot
+                                    a[st, 1] /= tot
+                    if failed:
+                        for idx_all in range(n):
+                            uk = u[idx_all]
+                            if 0 <= uk < span:
+                                out_row[uk] = -np.inf
+                    else:
+                        for k_u in range(span):
+                            out_row[k_u] += 0.5 * (fwd_u[k_u] + bwd_u[k_u])
+
+
 # Pairs per kernel call (execution grain only: bounds the [pairs, E, A, R, units] workspace).
 _PAIR_CHUNK = 256
+# Scratch ceilings (bytes; execution grain only) bounding unit_tables and per-kernel pair workspace (AUDIT-05:159).
+_UNIT_TABLE_BUDGET_BYTES = 128 << 20
+_PAIR_WORKSPACE_BYTES = 64 << 20
+_MEMBER_SUM_BYTES = 32 << 20
 
 
 def _tabulate_plans(
@@ -580,67 +904,149 @@ def _tabulate_plans(
     parameters: RateParameters,
     threads: ThreadSource,
     contig_mask: np.ndarray | None = None,
-) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
-    """Tabulate per-contig [C, E, A, R], per-unit [U, E, A, R], and per-pair site counts for ``plans``."""
-    rates = rate_grid(parameters) * _PER_BP
-    rhos = np.asarray([start / 1e6 for start, _ in parameters.artefacts], dtype=np.float64)
-    ells = np.asarray([length * 1e3 for _, length in parameters.artefacts], dtype=np.float64)
-    epss = np.asarray(parameters.error_rates, dtype=np.float64)
+    *,
+    include_units: bool = True,
+    unit_window: tuple[int, int] | None = None,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray | None], dict[int, np.ndarray]]:
+    """Tabulate per-contig [C, E, A, R], per-unit [U_w, E, A, R], and per-pair site counts for ``plans``.
+
+    When ``include_units`` is False, skips per-unit buffers (returns None entries in ``unit_tables``) and records
+    only exact per-contig totals. When ``unit_window = (w_lo, w_hi)`` is given, tabulates only units in
+    ``[w_lo, w_hi)``, skipping contigs disjoint from the window and leaving ``tables``/``sites`` empty.
+    """
+    rates = _ro_array(rate_grid(parameters) * _PER_BP, np.float64)
+    rhos = _ro_array(np.asarray([start / 1e6 for start, _ in parameters.artefacts], dtype=np.float64))
+    ells = _ro_array(np.asarray([length * 1e3 for _, length in parameters.artefacts], dtype=np.float64))
+    epss = _ro_array(np.asarray(parameters.error_rates, dtype=np.float64))
     bounds = np.concatenate(([0], np.cumsum(np.asarray(terms.chromosome_sites, dtype=np.int64))))
     contigs = len(bounds) - 1
     classed = getattr(terms, "class_prior", None) is not None
-    shape = (contigs, len(epss), len(rhos), len(rates))
-    tables = {f: np.zeros(shape) for f, *_ in plans}
-    unit_tables = {f: np.zeros((max(1, n_units),) + shape[1:]) for f, *_ in plans}
-    sites = {f: np.zeros(len(pairs)) for f, *_, pairs in plans}
+    grid_shape = (len(epss), len(rhos), len(rates))
+    grid_size = len(epss) * len(rhos) * len(rates)
+    shape = (contigs,) + grid_shape
+    need_tables = unit_window is None
+    w_lo, w_hi = (0, max(1, n_units)) if unit_window is None else (int(unit_window[0]), int(unit_window[1]))
+    w_len = max(0, w_hi - w_lo)
+    tables = {f: np.zeros(shape) for f, *_ in plans} if need_tables else {}
+    sites = {f: np.zeros(len(pairs)) for f, *_, pairs in plans} if need_tables else {}
+    if include_units and plans and w_len > 0:
+        unit_block = np.zeros((len(plans), w_len) + grid_shape, dtype=np.float64)
+        unit_tables: dict[int, np.ndarray | None] = {f: unit_block[idx] for idx, (f, *_) in enumerate(plans)}
+    elif include_units:
+        unit_tables = {f: np.zeros((w_len,) + grid_shape, dtype=np.float64) for f, *_ in plans}
+    else:
+        unit_tables = {f: None for f, *_ in plans}
+    if not plans or (include_units and not need_tables and w_len == 0):
+        return tables, unit_tables, sites
+    # Keep zero-copy read-only views of C-contiguous genome arrays (avoids copying 72 N M_c C + 24 N M_c g per contig).
+    raw_child = np.asarray(terms.child)
+    child_full = _ro_array(raw_child) if raw_child.dtype == np.float64 and raw_child.flags.c_contiguous else None
+    raw_scaled = np.asarray(terms.scaled)
+    scaled_full = (
+        _ro_array(raw_scaled) if raw_scaled.dtype in (np.float32, np.float64) and raw_scaled.flags.c_contiguous else None
+    )
+    raw_obs = np.asarray(terms.observed)
+    obs_full = _ro_array(raw_obs) if raw_obs.dtype == np.bool_ and raw_obs.flags.c_contiguous else None
+    pair_budget = max(1, int(_PAIR_WORKSPACE_BYTES))
+    max_span = max(1, pair_budget // max(1, grid_size * 8))
+    zero_unit_buf: np.ndarray | None = None
     for c in range(contigs):
         lo, hi = int(bounds[c]), int(bounds[c + 1])
-        if hi == lo or not plans or (contig_mask is not None and not contig_mask[c]):
+        if hi == lo or (contig_mask is not None and not contig_mask[c]):
             continue
-        first_unit = int(unit_of[lo:hi].min())
-        local_unit = np.ascontiguousarray(unit_of[lo:hi] - first_unit)
-        span = int(local_unit.max()) + 1
         M = hi - lo
-        C = np.array(terms.child[:, lo:hi], dtype=np.float64)
-        prior = np.array(terms.log_prior[lo:hi], dtype=np.float64)
-        g = np.array(terms.scaled[:, lo:hi], dtype=np.float64)
-        obs = np.array(terms.observed[:, lo:hi], dtype=np.bool_)
-        pos = np.array(terms.positions[lo:hi], dtype=np.float64)
-        latent = (prior[:, :, None] + prior[:, None, :]).reshape(M, 9)
+        if include_units:
+            u_slice = unit_of[lo:hi]
+            c_first = int(u_slice.min())
+            c_last = int(u_slice.max())
+            sub_lo = max(c_first, w_lo)
+            sub_hi = min(c_last + 1, w_hi)
+            if sub_hi <= sub_lo:
+                continue
+            span = sub_hi - sub_lo
+            span_slices = [
+                (sub_lo + s_off, min(max_span, span - s_off), _ro_array(u_slice - (sub_lo + s_off), np.int64))
+                for s_off in range(0, span, max_span)
+            ]
+        else:
+            if zero_unit_buf is None or len(zero_unit_buf) < M:
+                zero_unit_buf = _ro_array(np.zeros(M, dtype=np.int64))
+            span_slices = [(0, 1, zero_unit_buf[:M])]
+        if child_full is not None:
+            C_arg, c_off = child_full, lo
+        else:
+            C_arg, c_off = _ro_array(raw_child[:, lo:hi], np.float64), 0
+        if scaled_full is not None:
+            g_arg, g_off = scaled_full, lo
+        else:
+            g_arg, g_off = _ro_array(raw_scaled[:, lo:hi], np.float64), 0
+        if obs_full is not None:
+            obs_arg, o_off = obs_full, lo
+        else:
+            obs_arg, o_off = _ro_array(raw_obs[:, lo:hi], np.bool_), 0
+        prior = np.ascontiguousarray(terms.log_prior[lo:hi], dtype=np.float64)
+        pos = _ro_array(terms.positions[lo:hi], np.float64)
+        latent = None if classed else (prior[:, :, None] + prior[:, None, :]).reshape(M, 9)
         laws = np.exp(np.asarray(terms.class_prior[:, lo:hi], dtype=np.float64)) if classed else None
         for f, rows, (u, v), model, pairs in plans:
             thread_count(threads)  # each family's pairs on the task's current share
-            member_sum = C[rows].sum(0)
+            if len(rows) == 1:
+                member_sum = np.asarray(C_arg[int(rows[0]), c_off : c_off + M], dtype=np.float64)
+            else:
+                member_sum = np.empty((M, 9), dtype=np.float64)
+                s_step = max(1, int(_MEMBER_SUM_BYTES) // max(1, len(rows) * 72))
+                for s_lo in range(0, M, s_step):
+                    s_hi = min(M, s_lo + s_step)
+                    member_sum[s_lo:s_hi] = C_arg[rows, c_off + s_lo : c_off + s_hi].sum(axis=0)
             if classed:
                 # rl21: a latent slot's law is the classes' mean law under the family's class posterior
                 slots, both = weights[f]
+                assert laws is not None
                 lu = np.exp(np.asarray(terms.log_posterior[u, lo:hi], dtype=np.float64))[None] if u >= 0 else laws
                 lv = np.exp(np.asarray(terms.log_posterior[v, lo:hi], dtype=np.float64))[None] if v >= 0 else laws
-                base = np.ascontiguousarray(_mixed_law(slots, lu, lv) + member_sum)
-                kids = base if model == "xor" else np.ascontiguousarray(_mixed_law(both, laws, laws) + member_sum)
+                base = _ro_array(_mixed_law(slots, lu, lv) + member_sum)
+                kids = base if model == "xor" else _ro_array(_mixed_law(both, laws, laws) + member_sum)
             else:
-                su = np.array(terms.log_posterior[u, lo:hi], dtype=np.float64) if u >= 0 else prior
-                sv = np.array(terms.log_posterior[v, lo:hi], dtype=np.float64) if v >= 0 else prior
-                base = np.ascontiguousarray((su[:, :, None] + sv[:, None, :]).reshape(M, 9) + member_sum)
-                kids = base if model == "xor" else np.ascontiguousarray(latent + member_sum)
-            nsites = np.zeros(len(pairs))
-            acc = np.zeros(shape[1:] + (span,))
-            for start in range(0, len(pairs), _PAIR_CHUNK):
-                chunk = np.ascontiguousarray(pairs[start:start + _PAIR_CHUNK])
-                ll = np.zeros((len(chunk),) + shape[1:] + (span,))
-                counted = np.zeros(len(chunk))
-                pair_tables(
-                    model == "xor", base, kids, C, g, obs, pos, local_unit, chunk, rates, rhos, ells, epss,
-                    float(parameters.site_posterior),
-                    0.0 if model == "xor" else float(parameters.segregation_posterior),
-                    ll, counted,
-                )
-                acc += ll.sum(0)
-                nsites[start:start + len(chunk)] = counted
-            acc /= len(rows) - 1
-            unit_tables[f][first_unit:first_unit + span] += np.moveaxis(acc, -1, 0)
-            tables[f][c] = acc.sum(-1)
-            sites[f] += nsites
+                assert latent is not None
+                su = np.asarray(terms.log_posterior[u, lo:hi], dtype=np.float64) if u >= 0 else prior
+                sv = np.asarray(terms.log_posterior[v, lo:hi], dtype=np.float64) if v >= 0 else prior
+                base = _ro_array((su[:, :, None] + sv[:, None, :]).reshape(M, 9) + member_sum)
+                kids = base if model == "xor" else _ro_array(latent + member_sum)
+            is_xor = model == "xor"
+            tau = float(parameters.site_posterior)
+            tau_kids = 0.0 if is_xor else float(parameters.segregation_posterior)
+            inv_deg = len(rows) - 1
+            contig_acc = np.zeros(grid_shape, dtype=np.float64) if (need_tables and len(span_slices) > 1) else None
+            nsites = np.zeros(len(pairs), dtype=np.float64) if need_tables else None
+            for sl_idx, (cur_u0, cur_span, local_unit) in enumerate(span_slices):
+                pair_chunk = max(1, min(_PAIR_CHUNK, pair_budget // max(1, grid_size * cur_span * 8)))
+                acc = np.zeros(grid_shape + (cur_span,), dtype=np.float64)
+                for start in range(0, len(pairs), pair_chunk):
+                    chunk = _ro_array(pairs[start : start + pair_chunk], np.int64)
+                    ll = np.zeros((len(chunk),) + grid_shape + (cur_span,), dtype=np.float64)
+                    counted = np.zeros(len(chunk), dtype=np.float64)
+                    _pair_tables_window(
+                        is_xor, base, kids, C_arg, g_arg, obs_arg, c_off, g_off, o_off, pos, local_unit,
+                        chunk, rates, rhos, ells, epss, tau, tau_kids, ll, counted,
+                    )
+                    acc += ll.sum(0)
+                    if nsites is not None and sl_idx == 0:
+                        nsites[start : start + len(chunk)] = counted
+                acc /= inv_deg
+                if include_units:
+                    ut = unit_tables[f]
+                    assert ut is not None
+                    dst_lo = cur_u0 - w_lo
+                    ut[dst_lo : dst_lo + cur_span] += np.moveaxis(acc, -1, 0)
+                if need_tables:
+                    if contig_acc is not None:
+                        contig_acc += acc.sum(-1)
+                    else:
+                        tables[f][c] = acc.sum(-1)
+            if contig_acc is not None:
+                tables[f][c] = contig_acc
+            if nsites is not None:
+                sites[f] += nsites
     return tables, unit_tables, sites
 
 
@@ -684,30 +1090,58 @@ def _prepare_family_tables(
         thread_count(threads)
         # Precompute exp(ancestry_prior) and reuse scratch buffers once outside the family loop.
         ancestry_laws = np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
-        ancestry_child = np.ascontiguousarray(terms.ancestry_child, dtype=np.float64)
-        member_buf = np.empty(ancestry_child.shape[1:], dtype=np.float64)
-        posterior_buf = np.zeros((2, ancestry_laws.shape[1], ancestry_laws.shape[2]), dtype=np.float64)
-        weights = {
-            f: _class_weights(
-                terms,
-                rows,
-                slots,
-                laws=ancestry_laws,
-                ancestry_child=ancestry_child,
-                member_buf=member_buf,
-                posterior_buf=posterior_buf,
-            )
-            for f, rows, slots, _, _ in plans
-        }
-        del ancestry_laws, member_buf, posterior_buf
+        raw_child = terms.ancestry_child
+        if getattr(raw_child, "is_lazy_ancestry", False) or getattr(
+            terms.ancestry_posterior, "is_lazy_ancestry", False
+        ):
+            classes_n, m_sites, g_len = ancestry_laws.shape
+            width = int(raw_child.shape[2])
+            step = _rate_class_site_step(m_sites, classes_n, g_len, width)
+            member_buf = np.empty((1, step, width), dtype=np.float64)
+            laws_buf = np.empty((classes_n, step, g_len), dtype=np.float64)
+            posterior_buf = np.empty((2, step, g_len), dtype=np.float64)
+            child_src = raw_child if getattr(raw_child, "is_lazy_ancestry", False) else DenseAncestryChild(raw_child)
+            weights = {
+                f: _class_weights_chunked(
+                    terms,
+                    rows,
+                    slots,
+                    ancestry_laws,
+                    child_src,
+                    member_buf=member_buf,
+                    laws_buf=laws_buf,
+                    posterior_buf=posterior_buf,
+                )
+                for f, rows, slots, _, _ in plans
+            }
+            del ancestry_laws, member_buf, laws_buf, posterior_buf
+        else:
+            ancestry_child = np.ascontiguousarray(raw_child, dtype=np.float64)
+            member_buf = np.empty(ancestry_child.shape[1:], dtype=np.float64)
+            posterior_buf = np.zeros((2, ancestry_laws.shape[1], ancestry_laws.shape[2]), dtype=np.float64)
+            weights = {
+                f: _class_weights(
+                    terms,
+                    rows,
+                    slots,
+                    laws=ancestry_laws,
+                    ancestry_child=ancestry_child,
+                    member_buf=member_buf,
+                    posterior_buf=posterior_buf,
+                )
+                for f, rows, slots, _, _ in plans
+            }
+            del ancestry_laws, ancestry_child, member_buf, posterior_buf
     else:
         weights = {}
     unit_of = np.zeros(int(bounds[-1]), np.int64)
     for k, (first, stop) in enumerate(terms.ranges):
         unit_of[first:stop] = k
     n_units = max(1, len(terms.ranges))
+    grid_size = len(parameters.error_rates) * len(parameters.artefacts) * int(parameters.rate_points)
+    fit_units = len(plans) * n_units * grid_size * 8 <= max(1, int(_UNIT_TABLE_BUDGET_BYTES))
     tables, unit_tables, sites = _tabulate_plans(
-        terms, plans, weights, unit_of, n_units, parameters, threads, contig_mask
+        terms, plans, weights, unit_of, n_units, parameters, threads, contig_mask, include_units=fit_units
     )
     for f, rows, _, model, pairs in plans:
         result[f] = _Family(f, len(rows), model, len(pairs), tables[f], float(np.median(sites[f])), unit_tables[f])
@@ -724,6 +1158,106 @@ def _family_tables(terms, family: np.ndarray, parents: np.ndarray, parameters, t
     return families
 
 
+def _rate_class_site_step(m_sites: int, classes: int, g_len: int, width: int) -> int:
+    if m_sites <= 0:
+        return 1
+    per_site = max(1, (width + 2 * g_len + classes * g_len) * 8)
+    return min(m_sites, max(1, min(16_384, int(_rel_params.ANCESTRY_CHUNK_BYTES) // per_site)))
+
+
+def _class_weights_chunked(
+    terms,
+    rows,
+    slots,
+    laws: np.ndarray,
+    child_src,
+    *,
+    member_buf: np.ndarray | None = None,
+    laws_buf: np.ndarray | None = None,
+    posterior_buf: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bounded-RAM ``_class_weights`` accumulating ``class_family_table`` across disjoint site chunks."""
+    u, v = (int(slots[0]), int(slots[1]))
+    rows_arr = np.ascontiguousarray(rows, dtype=np.int64)
+    classes, M, G = laws.shape
+    width = int(child_src.shape[2])
+    step = _rate_class_site_step(M, classes, G, width)
+    m_buf = np.empty((1, step, width), dtype=np.float64) if member_buf is None else member_buf
+    l_buf = np.empty((classes, step, G), dtype=np.float64) if laws_buf is None else laws_buf
+    need_post = u >= 0 or v >= 0
+    if need_post:
+        p_buf = np.empty((2, step, G), dtype=np.float64) if posterior_buf is None else posterior_buf
+    else:
+        p_buf = np.empty((0, 0, G), dtype=np.float64)
+    post_obj = terms.ancestry_posterior
+    post_lazy = getattr(post_obj, "is_lazy_ancestry", False)
+    u_ids = np.array([u], dtype=np.int64) if u >= 0 else None
+    v_ids = np.array([v], dtype=np.int64) if v >= 0 else None
+    uv_ids = np.array([u, v], dtype=np.int64) if (u >= 0 and v >= 0) else None
+    member_off = np.array([0, len(rows_arr)], dtype=np.int64)
+
+    table_both = np.zeros((classes, classes), dtype=np.float64)
+    chunk_both = np.empty((classes, classes), dtype=np.float64)
+    a = 0 if u >= 0 else -1
+    b = 1 if v >= 0 else -1
+    table_slot = np.zeros((classes if a < 0 else 1, classes if b < 0 else 1), dtype=np.float64) if need_post else None
+    chunk_slot = np.empty_like(table_slot) if table_slot is not None else None
+    n_threads = int(numba.get_num_threads())
+
+    def _eval(sa: int, sb: int, w: int, dst: np.ndarray) -> None:
+        n_chunks = max(1, min(w // 512 if w >= 512 else 1, 4 * n_threads))
+        if n_chunks > 1:
+            with bounded_team(n_chunks):
+                _class_family_table_parallel(m_buf[0], sa, sb, l_buf, p_buf, w, n_chunks, dst)
+        else:
+            class_family_table(m_buf[0], m_buf[0], 0.0, sa, sb, l_buf, p_buf, 0, w, dst)
+
+    for c_lo in range(0, M, step):
+        c_hi = min(M, c_lo + step)
+        w = c_hi - c_lo
+        child_src.fill_family_sums(member_off, rows_arr, c_lo, c_hi, m_buf)
+        l_buf[:, :w, :] = laws[:, c_lo:c_hi, :]
+        if need_post:
+            if post_lazy:
+                if uv_ids is not None:
+                    post_obj.fill_samples(uv_ids, c_lo, c_hi, p_buf)
+                elif u_ids is not None:
+                    post_obj.fill_samples(u_ids, c_lo, c_hi, p_buf[:1])
+                else:
+                    assert v_ids is not None
+                    post_obj.fill_samples(v_ids, c_lo, c_hi, p_buf[1:2])
+            else:
+                if u >= 0:
+                    p_buf[0, :w, :] = post_obj[u, c_lo:c_hi]
+                if v >= 0:
+                    p_buf[1, :w, :] = post_obj[v, c_lo:c_hi]
+        _eval(-1, -1, w, chunk_both)
+        table_both += chunk_both
+        if table_slot is not None and chunk_slot is not None:
+            _eval(a, b, w, chunk_slot)
+            table_slot += chunk_slot
+
+    held = None
+    class_type = sample_type = None
+    if terms.ancestry_composition is not None:
+        held_all, class_type, sample_type = terms.ancestry_composition
+        held = held_all[0][rows_arr].sum(axis=0)
+
+    def _finish(table: np.ndarray, sa: int, sb: int) -> np.ndarray:
+        if held is not None:
+            assert class_type is not None and sample_type is not None
+            tu = class_type if sa < 0 else sample_type[[u]]
+            tv = class_type if sb < 0 else sample_type[[v]]
+            table = table + held[tu[:, None], tv[None, :]]
+        out = np.exp(table - table.max())
+        return out / out.sum()
+
+    both = _finish(table_both, -1, -1)
+    if table_slot is None:
+        return both, both
+    return _finish(table_slot, a, b), both
+
+
 def _class_weights(
     terms,
     rows,
@@ -738,8 +1272,19 @@ def _class_weights(
     (child terms over parental configurations): (the weights of its slots' laws [n_u, n_v], n = 1 for a sequenced
     slot; the weights [K, K] with both slots latent). Classes are constant over the genome, so the posterior is that
     of the whole genome; it does not use which sites a pair shares."""
+    raw_child = terms.ancestry_child if ancestry_child is None else ancestry_child
+    if getattr(raw_child, "is_lazy_ancestry", False) or getattr(
+        getattr(terms, "ancestry_posterior", None), "is_lazy_ancestry", False
+    ):
+        laws_arr = (
+            np.ascontiguousarray(np.exp(np.asarray(terms.ancestry_prior, dtype=np.float64)))
+            if laws is None
+            else laws
+        )
+        child_src = raw_child if getattr(raw_child, "is_lazy_ancestry", False) else DenseAncestryChild(raw_child)
+        return _class_weights_chunked(terms, rows, slots, laws_arr, child_src)
     u, v = slots
-    child_arr = np.ascontiguousarray(terms.ancestry_child, dtype=np.float64) if ancestry_child is None else ancestry_child
+    child_arr = np.ascontiguousarray(raw_child, dtype=np.float64)
     rows_arr = np.require(rows, dtype=np.int64, requirements=("C", "W"))
     member_sum = np.empty(child_arr.shape[1:], dtype=np.float64) if member_buf is None else member_buf
     if member_sum.shape[0]:
@@ -963,23 +1508,538 @@ def _bootstrap(X: np.ndarray, rates: np.ndarray, parameters: RateParameters):
         return (float("nan"), float("nan")), "none"
     Cn = by_family.shape[1]
     reps = int(parameters.bootstrap_replicates)
+    if reps <= 0:
+        return (float("nan"), float("nan")), kind
     flat = np.ascontiguousarray(by_family.reshape(F * Cn, -1), dtype=np.float64)
-    W = np.zeros((reps, F * Cn), dtype=np.float64)
-    for rep in range(reps):
-        for f in rng.integers(0, F, F).tolist():
-            if Cn > 1:
-                np.add.at(W[rep], int(f) * Cn + rng.integers(0, Cn, Cn), 1.0)
-            else:
-                W[rep, int(f)] += 1.0
-    if np.isfinite(flat).all():
-        accs = (W @ flat).reshape((reps,) + X.shape[2:])
-    else:
-        accs = np.empty((reps,) + X.shape[2:], dtype=np.float64)
-        for rep in range(reps):
-            nz = np.flatnonzero(W[rep] > 0.0)
-            accs[rep] = (W[rep, nz] @ flat[nz]).reshape(X.shape[2:]) if len(nz) else 0.0
-    draws = np.asarray([_fit(accs[rep], rates)[0] for rep in range(reps)])
+    all_fin = bool(np.isfinite(flat).all())
+    r_step = max(1, max(1, int(_UNIT_TABLE_BUDGET_BYTES)) // max(1, F * Cn * 8))
+    draws = np.empty(reps, dtype=np.float64)
+    for r_lo in range(0, reps, r_step):
+        r_hi = min(reps, r_lo + r_step)
+        r_len = r_hi - r_lo
+        W = np.zeros((r_len, F * Cn), dtype=np.float64)
+        for rep in range(r_len):
+            for f in rng.integers(0, F, F).tolist():
+                if Cn > 1:
+                    np.add.at(W[rep], int(f) * Cn + rng.integers(0, Cn, Cn), 1.0)
+                else:
+                    W[rep, int(f)] += 1.0
+        if all_fin:
+            accs = (W @ flat).reshape((r_len,) + X.shape[2:])
+        else:
+            accs = np.empty((r_len,) + X.shape[2:], dtype=np.float64)
+            for rep in range(r_len):
+                nz = np.flatnonzero(W[rep] > 0.0)
+                accs[rep] = (W[rep, nz] @ flat[nz]).reshape(X.shape[2:]) if len(nz) else 0.0
+        for rep in range(r_len):
+            draws[r_lo + rep] = _fit(accs[rep], rates)[0]
     return (float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))), kind
+
+
+def _accum_weighted_block(
+    accs: np.ndarray,
+    nonfin: list[np.ndarray] | None,
+    w_col: np.ndarray,
+    b_mat: np.ndarray,
+) -> list[np.ndarray] | None:
+    """Accumulate ``w_col @ b_mat`` into ``accs`` [reps, G], preserving ``0 * (-inf) = 0`` via ``nonfin`` counts."""
+    fin = np.isfinite(b_mat)
+    if bool(fin.all()):
+        accs += w_col @ b_mat
+        return nonfin
+    if nonfin is None:
+        nonfin = [
+            np.zeros(accs.shape, dtype=np.bool_),  # nan
+            np.zeros(accs.shape, dtype=np.bool_),  # +inf
+            np.zeros(accs.shape, dtype=np.bool_),  # -inf
+        ]
+    b_fin = np.where(fin, b_mat, 0.0)
+    accs += w_col @ b_fin
+    bad_cols = np.flatnonzero(~np.all(fin, axis=0))
+    w_pos = (w_col > 0.0)
+    b_bad = b_mat[:, bad_cols]
+    nan_b = np.isnan(b_bad)
+    pos_b = np.isposinf(b_bad)
+    neg_b = np.isneginf(b_bad)
+    if bool(nan_b.any()):
+        nonfin[0][:, bad_cols] |= w_pos @ nan_b
+    if bool(pos_b.any()):
+        nonfin[1][:, bad_cols] |= w_pos @ pos_b
+    if bool(neg_b.any()):
+        nonfin[2][:, bad_cols] |= w_pos @ neg_b
+    return nonfin
+
+
+def _dyadic_multinomial_weights(
+    root_rem: np.ndarray,
+    n_units: int,
+    targets: np.ndarray,
+    seed: int,
+    emit,
+) -> None:
+    """Invoke ``emit(target_pos, weights_rf)`` with exact ``Multinomial(root_rem[r, f], 1 / n_units)`` counts
+    for each canonical unit in ``targets`` (indices in ``[0, n_units)``).
+
+    Splits counts along the fixed binary tree over ``[0, n_units)`` with deterministic per-node Binomial draws
+    keyed by ``(seed, lo, hi)``, keeping the exact two-level bootstrap joint distribution, permutation/mirror
+    invariance, chunk-size invariance, and ``O(log(n_units) * reps * F)`` peak RAM.
+    """
+    if len(targets) == 0 or n_units <= 0:
+        return
+    reps, n_fam = root_rem.shape
+    order = np.argsort(targets, kind="mergesort")
+    sorted_t = targets[order].tolist()
+    inv = order.tolist()
+    seed_u = int(seed) & ((1 << 64) - 1)
+    stack: list[tuple[int, int, int, int, np.ndarray]] = [(0, n_units, 0, len(sorted_t), root_rem.ravel())]
+    zero_rf: np.ndarray | None = None
+    while stack:
+        lo, hi, t_lo, t_hi, rem = stack.pop()
+        if t_lo >= t_hi:
+            continue
+        nz = np.flatnonzero(rem > 0)
+        if not len(nz):
+            if zero_rf is None:
+                zero_rf = np.zeros((reps, n_fam), dtype=np.float64)
+            for idx in range(t_lo, t_hi):
+                emit(inv[idx], zero_rf)
+            continue
+        if hi - lo == 1:
+            vals = rem.reshape(reps, n_fam).astype(np.float64, copy=False)
+            for idx in range(t_lo, t_hi):
+                emit(inv[idx], vals)
+            continue
+        mid = (lo + hi) >> 1
+        t_mid = t_lo
+        while t_mid < t_hi and sorted_t[t_mid] < mid:
+            t_mid += 1
+        left_rem = np.zeros_like(rem)
+        p_left = float(mid - lo) / float(hi - lo)
+        g = np.random.default_rng(np.random.SeedSequence([seed_u, lo, hi]))
+        left_rem[nz] = g.binomial(rem[nz], p_left)
+        if t_mid < t_hi:
+            right_rem = rem - left_rem
+            stack.append((mid, hi, t_mid, t_hi, right_rem))
+        if t_lo < t_mid:
+            stack.append((lo, mid, t_lo, t_mid, left_rem))
+
+
+def _bootstrap_streamed(
+    terms,
+    kept_plans,
+    weights: dict[int, tuple[np.ndarray, np.ndarray]],
+    unit_of: np.ndarray,
+    n_units: int,
+    X_contig: np.ndarray,
+    rates: np.ndarray,
+    parameters: RateParameters,
+    threads: ThreadSource,
+    contig_mask: np.ndarray | None,
+) -> tuple[tuple[float, float], str, int]:
+    """Bounded-RAM unit-chunked two-level bootstrap when ``F * U * E * A * R * 8`` exceeds ``_UNIT_TABLE_BUDGET_BYTES``.
+
+    Matches ``_canonical_unit_order``, ``_canonical_family_order``, and ``_bootstrap`` exactly (including the exact
+    ``bootstrap_seed`` RNG draw sequence whenever ``reps * F * Cn * 2 <= _UNIT_TABLE_BUDGET_BYTES``; above that,
+    draws the exact same two-level Multinomial via ``_dyadic_multinomial_weights``). Returns ``(interval, kind, n_occ)``.
+    """
+    F = len(kept_plans)
+    E = len(parameters.error_rates)
+    A = len(parameters.artefacts)
+    R = len(rates)
+    grid_shape = (E, A, R)
+    grid_size = E * A * R
+    budget = max(1, int(_UNIT_TABLE_BUDGET_BYTES))
+    f_step = F if F * grid_size * 8 <= budget else max(1, budget // max(1, grid_size * 8))
+    u_step = max(1, budget // max(1, f_step * grid_size * 8))
+    n_u = max(1, int(n_units))
+
+    def _tab_block(f_lo: int, f_hi: int, u_lo: int, u_hi: int) -> np.ndarray:
+        sub_plans = kept_plans[f_lo:f_hi]
+        _, ut, _ = _tabulate_plans(
+            terms, sub_plans, weights, unit_of, n_u, parameters, threads, contig_mask,
+            include_units=True, unit_window=(u_lo, u_hi),
+        )
+        # _tabulate_plans backs unit_tables with a single contiguous [f_len, u_len, E, A, R] array.
+        first_arr = ut[sub_plans[0][0]]
+        if (
+            first_arr is not None
+            and isinstance(first_arr.base, np.ndarray)
+            and first_arr.base.shape == (len(sub_plans), u_hi - u_lo) + grid_shape
+        ):
+            return first_arr.base
+        return np.stack([ut[p[0]] for p in sub_plans])
+
+    # Pass 1: identify occupied raw units and shared power-of-two quantisation scale.
+    occ_mask = np.zeros(n_u, dtype=np.bool_)
+    max_abs = 0.0
+    for u_lo in range(0, n_u, u_step):
+        u_hi = min(n_u, u_lo + u_step)
+        for f_lo in range(0, F, f_step):
+            f_hi = min(F, f_lo + f_step)
+            blk = _tab_block(f_lo, f_hi, u_lo, u_hi)
+            occ_mask[u_lo:u_hi] |= np.any(blk != 0, axis=(0, 2, 3, 4))
+            fin = np.isfinite(blk)
+            if bool(fin.any()):
+                cur = float(np.max(np.abs(blk[fin])))
+                if cur > max_abs:
+                    max_abs = cur
+            del blk, fin
+    occupied = np.flatnonzero(occ_mask)
+    Cn = len(occupied)
+    if Cn < parameters.minimum_interval_units:
+        if F >= parameters.minimum_interval_units:
+            interval, kind = _bootstrap(np.ascontiguousarray(X_contig.sum(axis=1, keepdims=True)), rates, parameters)
+            return interval, kind, Cn
+        return (float("nan"), float("nan")), "none", Cn
+
+    reps = int(parameters.bootstrap_replicates)
+    if reps <= 0:
+        return (float("nan"), float("nan")), "family_unit", Cn
+
+    # Pass 2: streaming canonical unit and family orders matching _canonical_unit_order / _canonical_family_order.
+    scale = 2.0 ** math.floor(math.log2(max_abs)) if max_abs > 0.0 else 1.0
+    occ_pos = np.full(n_u, -1, dtype=np.int64)
+    occ_pos[occupied] = np.arange(Cn, dtype=np.int64)
+    finite_u = np.zeros(Cn, dtype=np.int64)
+    nz_u = np.zeros(Cn, dtype=np.int64)
+    qsum_u = np.zeros(Cn, dtype=np.int64)
+    qrate_u = np.zeros((Cn, R), dtype=np.int64)
+    finite_f = np.zeros(F, dtype=np.int64)
+    nz_f = np.zeros(F, dtype=np.int64)
+    qsum_f = np.zeros(F, dtype=np.int64)
+    qrate_f = np.zeros((F, R), dtype=np.int64)
+    keep_qfu = F * Cn * 8 <= budget
+    q_fu = np.zeros((F, Cn), dtype=np.int64) if keep_qfu else None
+
+    for u_lo in range(0, n_u, u_step):
+        u_hi = min(n_u, u_lo + u_step)
+        local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
+        if not len(local_occ):
+            continue
+        o_idx = occ_pos[u_lo + local_occ]
+        for f_lo in range(0, F, f_step):
+            f_hi = min(F, f_lo + f_step)
+            blk = _tab_block(f_lo, f_hi, u_lo, u_hi)
+            for k_u, oi in zip(local_occ.tolist(), o_idx.tolist(), strict=True):
+                sl = blk[:, k_u]  # [f_len, E, A, R]
+                fin = np.isfinite(sl)
+                vals = np.where(fin, sl, 0.0)
+                q = np.rint((vals / scale) * 1e8).astype(np.int64)
+                fc = fin.reshape(f_hi - f_lo, -1).sum(axis=1)
+                nc = np.count_nonzero(vals.reshape(f_hi - f_lo, -1), axis=1)
+                qs = q.reshape(f_hi - f_lo, -1).sum(axis=1)
+                qr = q.sum(axis=(1, 2))  # [f_len, R]
+                finite_u[oi] += int(fc.sum())
+                nz_u[oi] += int(nc.sum())
+                qsum_u[oi] += int(qs.sum())
+                qrate_u[oi] += qr.sum(axis=0)
+                finite_f[f_lo:f_hi] += fc
+                nz_f[f_lo:f_hi] += nc
+                qsum_f[f_lo:f_hi] += qs
+                qrate_f[f_lo:f_hi] += qr
+                if q_fu is not None:
+                    q_fu[f_lo:f_hi, oi] = qs
+            del blk
+
+    def _unit_col_q(raw_u: int) -> np.ndarray:
+        col = np.empty(F, dtype=np.int64)
+        for f_lo in range(0, F, f_step):
+            f_hi = min(F, f_lo + f_step)
+            blk = _tab_block(f_lo, f_hi, raw_u, raw_u + 1)[:, 0]
+            vals = np.where(np.isfinite(blk), blk, 0.0)
+            col[f_lo:f_hi] = np.rint((vals / scale) * 1e8).astype(np.int64).reshape(f_hi - f_lo, -1).sum(axis=1)
+        return col
+
+    def _load_unit_cols(raw_u: int, c_lo: int, c_hi: int, *, want_q: bool, want_fin: bool):
+        w_c = c_hi - c_lo
+        q_out = np.empty((F, w_c), dtype=">u8") if want_q else None
+        fin_out = np.empty((F, w_c), dtype=np.uint8) if want_fin else None
+        sign = np.uint64(1 << 63)
+        for f_lo in range(0, F, f_step):
+            f_hi = min(F, f_lo + f_step)
+            blk = _tab_block(f_lo, f_hi, raw_u, raw_u + 1)[:, 0].reshape(f_hi - f_lo, grid_size)[:, c_lo:c_hi]
+            fin = np.isfinite(blk)
+            if fin_out is not None:
+                fin_out[f_lo:f_hi] = fin
+            if q_out is not None:
+                q = np.rint((np.where(fin, blk, 0.0) / scale) * 1e8).astype(np.int64)
+                q_out[f_lo:f_hi] = q.view(np.uint64) ^ sign
+            del blk, fin
+        return q_out, fin_out
+
+    def _refine_unit_rank(rank: np.ndarray, bytes_u: np.ndarray) -> tuple[np.ndarray, int]:
+        r_b = rank.astype(">u8").view(np.uint8).reshape(F, 8)
+        b_u = np.ascontiguousarray(bytes_u).view(np.uint8).reshape(F, -1)
+        k_u = np.concatenate((r_b, b_u), axis=1)
+        v_u = k_u.view(np.dtype((np.void, k_u.shape[1])))[:, 0]
+        order = np.argsort(v_u, kind="mergesort")
+        s_u = v_u[order]
+        cls = np.empty(F, dtype=np.int64)
+        cls[0] = 0
+        if F > 1:
+            cls[1:] = np.cumsum(s_u[1:] != s_u[:-1], dtype=np.int64)
+        out_rank = np.empty(F, dtype=np.int64)
+        out_rank[order] = cls
+        return out_rank, int(cls[-1]) + 1
+
+    def _unit_row_order(raw_u: int) -> np.ndarray:
+        """Exact sorted row permutation of ``[(q[f, raw_u], fin[f, raw_u]) for f in range(F)]`` in bounded RAM."""
+        if F <= 1:
+            return np.arange(F, dtype=np.int64)
+        rank = np.zeros(F, dtype=np.int64)
+        c_step_q = max(1, min(grid_size, budget // max(1, 2 * F * 16)))
+        for c_lo in range(0, grid_size, c_step_q):
+            c_hi = min(grid_size, c_lo + c_step_q)
+            q_u, _ = _load_unit_cols(raw_u, c_lo, c_hi, want_q=True, want_fin=False)
+            assert q_u is not None
+            rank, n_cls = _refine_unit_rank(rank, q_u)
+            del q_u
+            if n_cls == F:
+                return np.argsort(rank, kind="mergesort")
+        c_step_f = max(1, min(grid_size, budget // max(1, 2 * F * 2)))
+        for c_lo in range(0, grid_size, c_step_f):
+            c_hi = min(grid_size, c_lo + c_step_f)
+            _, f_u = _load_unit_cols(raw_u, c_lo, c_hi, want_q=False, want_fin=True)
+            assert f_u is not None
+            rank, n_cls = _refine_unit_rank(rank, f_u)
+            del f_u
+            if n_cls == F:
+                return np.argsort(rank, kind="mergesort")
+        return np.argsort(rank, kind="mergesort")
+
+    def _cmp_tied_units(ua: int, ub: int) -> int:
+        if ua == ub:
+            return 0
+        if F > 0 and grid_size > 0:
+            raw_a, raw_b = int(occupied[ua]), int(occupied[ub])
+            if 4 * F * (grid_size * 9 + 16) <= budget:
+                qa, fa = _load_unit_cols(raw_a, 0, grid_size, want_q=True, want_fin=True)
+                qb, fb = _load_unit_cols(raw_b, 0, grid_size, want_q=True, want_fin=True)
+                assert qa is not None and qb is not None and fa is not None and fb is not None
+                ka = np.concatenate((qa.view(np.uint8).reshape(F, grid_size * 8), fa), axis=1)
+                kb = np.concatenate((qb.view(np.uint8).reshape(F, grid_size * 8), fb), axis=1)
+                del qa, qb, fa, fb
+                va = ka.view(np.dtype((np.void, ka.shape[1])))[:, 0]
+                vb = kb.view(np.dtype((np.void, kb.shape[1])))[:, 0]
+                sa = va[np.argsort(va, kind="mergesort")]
+                sb = vb[np.argsort(vb, kind="mergesort")]
+                diff = np.flatnonzero(sa != sb)
+                if len(diff):
+                    d0 = int(diff[0])
+                    return -1 if sa[d0].tobytes() < sb[d0].tobytes() else 1
+            else:
+                # Stream row-by-row in each unit's exact sorted row order (row-major tuple comparison).
+                order_a = _unit_row_order(raw_a)
+                order_b = _unit_row_order(raw_b)
+                for fa_i, fb_i in zip(order_a.tolist(), order_b.tolist(), strict=True):
+                    ba = _tab_block(fa_i, fa_i + 1, raw_a, raw_a + 1)[0, 0]
+                    bb = _tab_block(fb_i, fb_i + 1, raw_b, raw_b + 1)[0, 0]
+                    fa_fin = np.isfinite(ba).ravel()
+                    fb_fin = np.isfinite(bb).ravel()
+                    qa = np.rint((np.where(fa_fin, ba.ravel(), 0.0) / scale) * 1e8).astype(np.int64)
+                    qb = np.rint((np.where(fb_fin, bb.ravel(), 0.0) / scale) * 1e8).astype(np.int64)
+                    diff = np.flatnonzero(qa != qb)
+                    if len(diff):
+                        d0 = int(diff[0])
+                        return -1 if qa[d0] < qb[d0] else 1
+                    diff_f = np.flatnonzero(fa_fin != fb_fin)
+                    if len(diff_f):
+                        d0 = int(diff_f[0])
+                        return -1 if int(fa_fin[d0]) < int(fb_fin[d0]) else 1
+        return -1 if ua < ub else 1
+
+    if Cn <= 1:
+        unit_order = np.arange(Cn, dtype=np.int64)
+    else:
+        u_groups: dict[tuple, list[int]] = {}
+        for u in range(Cn):
+            k4 = (int(finite_u[u]), int(nz_u[u]), int(qsum_u[u]), tuple(int(v) for v in qrate_u[u].tolist()))
+            u_groups.setdefault(k4, []).append(u)
+        u_sorted: list[int] = []
+        for k4 in sorted(u_groups):
+            grp = u_groups[k4]
+            if len(grp) == 1:
+                u_sorted.append(grp[0])
+                continue
+            sub: dict[tuple, list[int]] = {}
+            for u in grp:
+                col = q_fu[:, u] if q_fu is not None else _unit_col_q(int(occupied[u]))
+                sub.setdefault(tuple(sorted(int(v) for v in col.tolist())), []).append(u)
+            for k5 in sorted(sub):
+                sgrp = sub[k5]
+                if len(sgrp) == 1:
+                    u_sorted.append(sgrp[0])
+                else:
+                    u_sorted.extend(sorted(sgrp, key=cmp_to_key(_cmp_tied_units)))
+        unit_order = np.asarray(u_sorted, dtype=np.int64)
+
+    ordered_raw_u = occupied[unit_order]
+
+    def _fam_row_q_ordered(f_idx: int, q_mat: np.ndarray | None) -> tuple[int, ...]:
+        if q_mat is not None:
+            return tuple(int(v) for v in q_mat[f_idx, unit_order].tolist())
+        row_occ = np.empty(Cn, dtype=np.int64)
+        for u_lo in range(0, n_u, u_step):
+            u_hi = min(n_u, u_lo + u_step)
+            local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
+            if not len(local_occ):
+                continue
+            blk = _tab_block(f_idx, f_idx + 1, u_lo, u_hi)[0]
+            for k_u in local_occ.tolist():
+                sl = blk[k_u]
+                vals = np.where(np.isfinite(sl), sl, 0.0)
+                row_occ[occ_pos[u_lo + k_u]] = int(np.rint((vals / scale) * 1e8).astype(np.int64).sum())
+        return tuple(int(v) for v in row_occ[unit_order].tolist())
+
+    def _cmp_tied_fams(fa: int, fb: int) -> int:
+        for raw_u in ordered_raw_u.tolist():
+            ba = _tab_block(fa, fa + 1, raw_u, raw_u + 1)[0, 0]
+            bb = _tab_block(fb, fb + 1, raw_u, raw_u + 1)[0, 0]
+            qa = np.rint((np.where(np.isfinite(ba), ba, 0.0) / scale) * 1e8).astype(np.int64).ravel()
+            qb = np.rint((np.where(np.isfinite(bb), bb, 0.0) / scale) * 1e8).astype(np.int64).ravel()
+            diff = np.flatnonzero(qa != qb)
+            if len(diff):
+                d0 = int(diff[0])
+                return -1 if qa[d0] < qb[d0] else 1
+        for raw_u in ordered_raw_u.tolist():
+            fa_fin = np.isfinite(_tab_block(fa, fa + 1, raw_u, raw_u + 1)[0, 0]).ravel()
+            fb_fin = np.isfinite(_tab_block(fb, fb + 1, raw_u, raw_u + 1)[0, 0]).ravel()
+            diff = np.flatnonzero(fa_fin != fb_fin)
+            if len(diff):
+                d0 = int(diff[0])
+                return -1 if int(fa_fin[d0]) < int(fb_fin[d0]) else 1
+        return -1 if fa < fb else (1 if fa > fb else 0)
+
+    if F <= 1:
+        fam_order = np.arange(F, dtype=np.int64)
+    else:
+        f_groups: dict[tuple, list[int]] = {}
+        for f in range(F):
+            k3 = (int(finite_f[f]), int(nz_f[f]), int(qsum_f[f]))
+            f_groups.setdefault(k3, []).append(f)
+        f_sorted: list[int] = []
+        for k3 in sorted(f_groups):
+            grp = f_groups[k3]
+            if len(grp) == 1:
+                f_sorted.append(grp[0])
+                continue
+            sub_f: dict[tuple, list[int]] = {}
+            for f in grp:
+                kf = (_fam_row_q_ordered(f, q_fu), tuple(int(v) for v in qrate_f[f].tolist()))
+                sub_f.setdefault(kf, []).append(f)
+            for kf in sorted(sub_f):
+                sgrp = sub_f[kf]
+                if len(sgrp) == 1:
+                    f_sorted.append(sgrp[0])
+                else:
+                    f_sorted.extend(sorted(sgrp, key=cmp_to_key(_cmp_tied_fams)))
+        fam_order = np.asarray(f_sorted, dtype=np.int64)
+    del q_fu
+
+    raw_u_to_canon = np.full(n_u, -1, dtype=np.int64)
+    raw_u_to_canon[ordered_raw_u] = np.arange(Cn, dtype=np.int64)
+    raw_f_to_canon = np.empty(F, dtype=np.int64)
+    raw_f_to_canon[fam_order] = np.arange(F, dtype=np.int64)
+
+    # Pass 3: accumulate [reps, E * A * R] bootstrap replicates in bounded unit/family chunks.
+    accs = np.zeros((reps, grid_size), dtype=np.float64)
+    nonfin: list[np.ndarray] | None = None
+    rng = np.random.default_rng(parameters.bootstrap_seed)
+    w_cells = reps * F * Cn
+    if w_cells * 2 <= budget:
+        use_i32 = w_cells * 4 <= budget
+        w_dtype = np.int32 if use_i32 else np.uint16
+        W_mat = np.zeros((reps, F * Cn), dtype=w_dtype)
+        overflow: dict[int, list[tuple[int, float]]] = {}
+        row_buf = None if use_i32 or F * Cn <= 65_535 else np.zeros(F * Cn, dtype=np.int64)
+        for rep in range(reps):
+            if row_buf is not None:
+                row_buf.fill(0)
+                for f in rng.integers(0, F, F).tolist():
+                    if Cn > 1:
+                        np.add.at(row_buf, int(f) * Cn + rng.integers(0, Cn, Cn), 1)
+                    else:
+                        row_buf[int(f)] += 1
+                over = np.flatnonzero(row_buf > 65_535)
+                if len(over):
+                    for col in over.tolist():
+                        overflow.setdefault(col, []).append((rep, float(row_buf[col] - 65_535)))
+                    W_mat[rep] = np.minimum(row_buf, 65_535).astype(np.uint16)
+                else:
+                    W_mat[rep] = row_buf.astype(np.uint16)
+            else:
+                for f in rng.integers(0, F, F).tolist():
+                    if Cn > 1:
+                        np.add.at(W_mat[rep], int(f) * Cn + rng.integers(0, Cn, Cn), 1)
+                    else:
+                        W_mat[rep, int(f)] += 1
+        f_col_step = max(1, min(f_step, (64 << 20) // max(1, reps * 8)))
+        for u_lo in range(0, n_u, u_step):
+            u_hi = min(n_u, u_lo + u_step)
+            local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
+            if not len(local_occ):
+                continue
+            for f_lo in range(0, F, f_step):
+                f_hi = min(F, f_lo + f_step)
+                blk = _tab_block(f_lo, f_hi, u_lo, u_hi)
+                for k_u in local_occ.tolist():
+                    u_c = int(raw_u_to_canon[u_lo + k_u])
+                    for c_lo in range(f_lo, f_hi, f_col_step):
+                        c_hi = min(f_hi, c_lo + f_col_step)
+                        cols = raw_f_to_canon[c_lo:c_hi] * Cn + u_c
+                        w_col = W_mat[:, cols].astype(np.float64)
+                        if overflow:
+                            for j_c, col in enumerate(cols.tolist()):
+                                entries = overflow.get(col)
+                                if entries is not None:
+                                    for r_i, extra in entries:
+                                        w_col[r_i, j_c] += extra
+                        b_mat = blk[c_lo - f_lo : c_hi - f_lo, k_u].reshape(c_hi - c_lo, grid_size)
+                        nonfin = _accum_weighted_block(accs, nonfin, w_col, b_mat)
+                del blk
+    else:
+        rem_dtype = np.int32 if F * Cn <= 2_147_483_647 else np.int64
+        m_rf = np.zeros((reps, F), dtype=rem_dtype)
+        for rep in range(reps):
+            np.add.at(m_rf[rep], rng.integers(0, F, F), 1)
+        root_rem = m_rf * rem_dtype(Cn)
+        del m_rf
+        for u_lo in range(0, n_u, u_step):
+            u_hi = min(n_u, u_lo + u_step)
+            local_occ = np.flatnonzero(occ_mask[u_lo:u_hi])
+            if not len(local_occ):
+                continue
+            targets = raw_u_to_canon[u_lo + local_occ]
+            if f_step == F:
+                blk = _tab_block(0, F, u_lo, u_hi)
+
+                def _emit_full(idx: int, w_u: np.ndarray, _blk=blk, _lo=local_occ) -> None:
+                    nonlocal nonfin
+                    k_u = int(_lo[idx])
+                    b_mat = _blk[:, k_u].reshape(F, grid_size)
+                    nonfin = _accum_weighted_block(accs, nonfin, w_u[:, raw_f_to_canon], b_mat)
+
+                _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_full)
+                del _emit_full, blk
+            else:
+
+                def _emit_split(idx: int, w_u: np.ndarray, _ulo=u_lo, _lo=local_occ) -> None:
+                    nonlocal nonfin
+                    raw_u = _ulo + int(_lo[idx])
+                    for f_lo in range(0, F, f_step):
+                        f_hi = min(F, f_lo + f_step)
+                        blk_u = _tab_block(f_lo, f_hi, raw_u, raw_u + 1)[:, 0].reshape(f_hi - f_lo, grid_size)
+                        nonfin = _accum_weighted_block(accs, nonfin, w_u[:, raw_f_to_canon[f_lo:f_hi]], blk_u)
+
+                _dyadic_multinomial_weights(root_rem, Cn, targets, parameters.bootstrap_seed, _emit_split)
+
+    if nonfin is not None:
+        nan_m, pos_m, neg_m = nonfin
+        bad_nan = nan_m | (pos_m & neg_m)
+        accs = np.where(bad_nan, np.nan, np.where(pos_m, np.inf, np.where(neg_m, -np.inf, accs)))
+    accs_3d = accs.reshape((reps,) + grid_shape)
+    draws = np.asarray([_fit(accs_3d[rep], rates)[0] for rep in range(reps)], dtype=np.float64)
+    return (float(np.percentile(draws, 2.5)), float(np.percentile(draws, 97.5))), "family_unit", Cn
 
 
 def _estimated_units(
@@ -1089,26 +2149,43 @@ def estimate_rate(
         unit_of_est, n_units_est = _estimated_units(terms, estimate, used)
     else:
         unit_of_est, n_units_est = unit_of_init, max(1, len(terms.ranges))
-    if _same_unit_partition(unit_of_init, unit_of_est, terms, used):
+    same_units = _same_unit_partition(unit_of_init, unit_of_est, terms, used)
+    grid_size = len(parameters.error_rates) * len(parameters.artefacts) * int(parameters.rate_points)
+    unit_budget = max(1, int(_UNIT_TABLE_BUDGET_BYTES))
+    if same_units and kept[0].units is not None:
         Xu = np.stack([item.units for item in kept])  # [F, U, E, A, R]
         occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
         n_occupied = len(occupied)
-        interval, kind = _bootstrap(np.ascontiguousarray(Xu[:, occupied]), rates, parameters)
-    elif n_units_est < parameters.minimum_interval_units:
+        Xu_occ = Xu if n_occupied == Xu.shape[1] else np.ascontiguousarray(Xu[:, occupied])
+        interval, kind = _bootstrap(Xu_occ, rates, parameters)
+    elif (not same_units) and n_units_est < parameters.minimum_interval_units:
         # Fewer than minimum_interval_units estimated Morgans: family_unit bootstrap cannot run; family-only
         # bootstrap (if len(kept) >= minimum_interval_units) needs only family totals already in X.
         n_occupied = n_units_est
         interval, kind = _bootstrap(np.ascontiguousarray(X.sum(axis=1, keepdims=True)), rates, parameters)
     else:
-        kept_ids = {item.family for item in kept}
-        kept_plans = [plan for plan in plans if plan[0] in kept_ids]
-        _, est_unit_tables, _ = _tabulate_plans(
-            terms, kept_plans, class_weights, unit_of_est, n_units_est, parameters, threads, contig_mask
-        )
-        Xu = np.stack([est_unit_tables[item.family] for item in kept])
-        occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
-        n_occupied = len(occupied)
-        interval, kind = _bootstrap(np.ascontiguousarray(Xu[:, occupied]), rates, parameters)
+        boot_unit_of = unit_of_init if same_units else unit_of_est
+        boot_n_units = max(1, len(terms.ranges)) if same_units else n_units_est
+        if boot_n_units < parameters.minimum_interval_units:
+            n_occupied = boot_n_units
+            interval, kind = _bootstrap(np.ascontiguousarray(X.sum(axis=1, keepdims=True)), rates, parameters)
+        else:
+            kept_ids = {item.family for item in kept}
+            kept_plans = [plan for plan in plans if plan[0] in kept_ids]
+            if len(kept_plans) * max(1, boot_n_units) * grid_size * 8 <= unit_budget:
+                _, est_unit_tables, _ = _tabulate_plans(
+                    terms, kept_plans, class_weights, boot_unit_of, boot_n_units, parameters, threads, contig_mask
+                )
+                Xu = np.stack([est_unit_tables[item.family] for item in kept])
+                occupied = np.flatnonzero(np.any(Xu != 0, axis=(0, 2, 3, 4)))
+                n_occupied = len(occupied)
+                Xu_occ = Xu if n_occupied == Xu.shape[1] else np.ascontiguousarray(Xu[:, occupied])
+                interval, kind = _bootstrap(Xu_occ, rates, parameters)
+            else:
+                interval, kind, n_occupied = _bootstrap_streamed(
+                    terms, kept_plans, class_weights, boot_unit_of, boot_n_units, X, rates, parameters, threads,
+                    contig_mask,
+                )
     weights = np.asarray([2 * item.members for item in kept], dtype=np.float64)
     sites = float(np.sum(weights * np.asarray([item.sites for item in kept])) / np.sum(weights))
     meioses = int(weights.sum())

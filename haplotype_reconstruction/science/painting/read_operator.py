@@ -7,7 +7,7 @@ import math
 import numpy as np
 from numba import prange
 
-from ...core.kernels import bounded_team, kernel, sigs
+from ...core.kernels import bounded_team, kernel, ro_view, sigs
 from ..shared.observation import misread_ordered, miss_class_ratios
 from .hmm_core import apply_bin as apply_bin
 from .parameters import FOREIGN_BACKGROUND_PRIOR
@@ -60,13 +60,20 @@ def _beta_binomial_log_prefix(mean, inverse_concentration, maximum_depth):
     return out
 
 
+# Cap the per-thread Beta-Binomial prefix table to match science.shared.yield_loss.betabinom_log_pq (O(1) RAM).
+HET_GAMMA_TABLE_DEPTH = 2048
+_HET_GAMMA_INV_TOL = 1e-12
+
+
 @kernel(overloads=sigs("f64[3], b[2], f64[1], f64, b[1], b[1], f64[2]"), cache=True, parallel=True, nogil=True)
 def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out):
     """Compute per-(sample, site) heterozygote anchoring factor gamma(s, t) = P_Bin(0.5) / P_BB(het_q[s], het_inv).
 
     Eliminates phantom heterozygous drift on clean homozygotes when read_model fits bal != 0.5 or het_inv > 0
     while class_lik normalizes against symmetric Bin(0.5). Exact 1.0 when apply_gamma[s] is False, site is
-    unseen, is_override[t] is True, depth == 0, or (het_q[s] == 0.5 and het_inv <= 0).
+    unseen, is_override[t] is True, depth == 0, or (het_q[s] == 0.5 and het_inv <= 0). Uses inline Binomial when
+    ``het_inv <= 0`` (zero table allocation), caps the prefix table at ``HET_GAMMA_TABLE_DEPTH = 2048``, and falls
+    back to ``math.lgamma`` for depths above 2048 (matching ``science.shared.yield_loss.betabinom_log_pq``).
     """
     samples, sites = seen.shape
     log_half = math.log(0.5)
@@ -81,13 +88,57 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
             for t in range(sites):
                 out[s, t] = 1.0
             continue
+        log_q = math.log(q)
+        log_1mq = math.log1p(-q)
+        if inv_c == 0.0:
+            for t in range(sites):
+                if not seen[s, t] or is_override[t]:
+                    out[s, t] = 1.0
+                    continue
+                ref_i = np.int64(counts[s, t, 0])
+                alt_i = np.int64(counts[s, t, 1])
+                dp_i = ref_i + alt_i
+                if dp_i <= 0 or ref_i < 0 or alt_i < 0:
+                    out[s, t] = 1.0
+                    continue
+                log_bb = float(alt_i) * log_q + float(ref_i) * log_1mq
+                log_g = float(dp_i) * log_half - log_bb
+                if log_g > 700.0:
+                    log_g = 700.0
+                elif log_g < -700.0:
+                    log_g = -700.0
+                out[s, t] = math.exp(log_g)
+            continue
         deepest = np.int64(0)
         for t in range(sites):
             if seen[s, t] and not is_override[t]:
-                dp_i = np.int64(counts[s, t, 0]) + np.int64(counts[s, t, 1])
-                if dp_i > deepest:
-                    deepest = dp_i
-        pref = _beta_binomial_log_prefix(q, inv_c, deepest)
+                ref_i = np.int64(counts[s, t, 0])
+                alt_i = np.int64(counts[s, t, 1])
+                if ref_i >= 0 and alt_i >= 0:
+                    dp_i = ref_i + alt_i
+                    if dp_i > deepest:
+                        deepest = dp_i
+        table_depth = deepest if deepest <= HET_GAMMA_TABLE_DEPTH else np.int64(HET_GAMMA_TABLE_DEPTH)
+        pref = _beta_binomial_log_prefix(q, inv_c, table_depth)
+        use_lgamma = deepest > table_depth and inv_c > _HET_GAMMA_INV_TOL
+        conc = 0.0
+        a = 0.0
+        b = 0.0
+        lg_a = 0.0
+        lg_b = 0.0
+        lg_c = 0.0
+        if use_lgamma:
+            conc = 1.0 / inv_c
+            a = q * conc
+            b = (1.0 - q) * conc
+            if conc > 0.0 and a > 0.0 and b > 0.0 and math.isfinite(conc):
+                lg_a = math.lgamma(a)
+                lg_b = math.lgamma(b)
+                lg_c = math.lgamma(conc)
+                if not (math.isfinite(lg_a) and math.isfinite(lg_b) and math.isfinite(lg_c)):
+                    use_lgamma = False
+            else:
+                use_lgamma = False
         for t in range(sites):
             if not seen[s, t] or is_override[t]:
                 out[s, t] = 1.0
@@ -98,7 +149,22 @@ def _het_gamma_table(counts, seen, het_q, het_inv, apply_gamma, is_override, out
             if dp_i <= 0 or ref_i < 0 or alt_i < 0 or dp_i > deepest:
                 out[s, t] = 1.0
                 continue
-            log_bb = pref[0, alt_i] + pref[1, ref_i] - pref[2, dp_i]
+            if dp_i <= table_depth:
+                log_bb = pref[0, alt_i] + pref[1, ref_i] - pref[2, dp_i]
+            elif use_lgamma:
+                log_bb = (
+                    (math.lgamma(float(alt_i) + a) - lg_a)
+                    + (math.lgamma(float(ref_i) + b) - lg_b)
+                    + (lg_c - math.lgamma(float(dp_i) + conc))
+                )
+            elif inv_c <= _HET_GAMMA_INV_TOL:
+                log_bb = float(alt_i) * log_q + float(ref_i) * log_1mq
+            elif ref_i == 0:
+                log_bb = log_q
+            elif alt_i == 0:
+                log_bb = log_1mq
+            else:
+                log_bb = -np.inf
             log_g = float(dp_i) * log_half - log_bb
             if log_g > 700.0:
                 log_g = 700.0
@@ -583,157 +649,175 @@ def carry_correction(matrix, weight, initial, rows, logs, cols, col_logs, law_en
                     u[c] = moved[c] * inv_tb
 
 
-@kernel(overloads=sigs("TAPE, f64[2], i64[2], b[2], i64[1], f32[5], f64[3]", TAPE=_TAPE),
-        cache=True, parallel=True, nogil=True)
-def _compile_bins(tape, exponent, representative, swapped, swap_perm, matrices, scales):
-    """Multiply the basis rows together, pre-composing unobserved site runs and tempering per bin."""
-    starts, stops, first, second, codes, alt, transition, _, bypass, factors = tape
-    samples, pairs, bins, width, _ = matrices.shape
+@kernel(
+    overloads=sigs(
+        "i64, i64[1]*4, i64[2], f64[2], f64[4], b[1], f64[4], f64[2], i64[2], b[2], i64[1], f32[5], f64[3]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _compile_bins_task(
+    task, starts, stops, first, second, codes, alt, transition, bypass, factors,
+    exponent, representative, swapped, swap_perm, matrices, scales,
+):
+    _, pairs, bins, width, _ = matrices.shape
     chunks = (bins + MATRIX_CHUNK_BINS - 1) // MATRIX_CHUNK_BINS
-    for task in prange(samples * chunks):
-        s, chunk = task // chunks, task % chunks
-        b_start = chunk * MATRIX_CHUNK_BINS
-        b_stop = min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)
-        max_len = 0
-        if not bypass[s]:
-            for b in range(b_start, b_stop):
-                blen = stops[b] - starts[b]
-                if blen <= _BIN_TEMPER_MAX_SITES and blen > max_len:
-                    max_len = blen
-        obs_sites = np.empty(max_len + 1, dtype=np.int64) if max_len > 0 else np.empty(0, dtype=np.int64)
-        t_comp = np.empty((max_len + 1, width, width)) if max_len > 0 else np.empty((0, 0, 0))
-        t_buf = np.empty((width, width))
-        bin_factors = (
-            np.empty((max_len, ALLELE_FACTOR_ROWS, width))
-            if (max_len > 0 and codes.size)
-            else np.empty((0, 0, 0))
-        )
-        current = np.empty((width, width))
-        moved = np.empty_like(current)
-        weighted = np.empty(width)
-        row_max = np.empty(width)
-        row_gauge = np.empty(width)
+    s, chunk = task // chunks, task % chunks
+    b_start = chunk * MATRIX_CHUNK_BINS
+    b_stop = min(bins, (chunk + 1) * MATRIX_CHUNK_BINS)
+    max_len = 0
+    if not bypass[s]:
         for b in range(b_start, b_stop):
-            b0 = starts[b]
-            b1 = stops[b]
-            blen = b1 - b0
-            w_bin = exponent[s, b]
-            use_pre = (not bypass[s]) and 0 < blen <= _BIN_TEMPER_MAX_SITES
-            n_steps = np.int64(0)
-            use_cache = False
-            if use_pre:
-                n_steps = _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf)
-                if codes.size and w_bin != 1.0:
-                    for k in range(n_steps):
-                        t = obs_sites[k]
-                        if t >= 0:
-                            for row in range(ALLELE_FACTOR_ROWS):
-                                for c in range(width):
-                                    bin_factors[k, row, c] = factors[s, t, row, c] ** w_bin
-                    use_cache = True
-            for p in range(pairs):
-                if bypass[s]:
-                    matrices[s, p, b] = 0.0
-                    matrices[s, p, b, 0, 0] = 1.0
-                    scales[s, p, b] = 0.0
-                    continue
-                r = representative[p, b] if representative.size else p
-                if r != p:
-                    if swapped[p, b]:
-                        for i in range(width):
-                            pi = swap_perm[i]
-                            for j in range(width):
-                                matrices[s, p, b, i, j] = matrices[s, r, b, pi, swap_perm[j]]
-                    else:
-                        matrices[s, p, b] = matrices[s, r, b]
-                    scales[s, p, b] = scales[s, r, b]
-                    continue
-                x, y = first[p], second[p]
-                repeated = x == y and x < len(alt) - 1
-                current[:, :] = 0.0
-                for c in range(width):
-                    current[c, c] = 1.0
-                row_gauge[:] = 0.0
-                if use_pre:
-                    for k in range(n_steps):
-                        t = obs_sites[k]
-                        has_em = t >= 0
-                        if has_em:
-                            table = p
-                            if codes.size:
-                                code = codes[t, x]
-                                table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
-                            if use_cache:
-                                for j in range(width):
-                                    weighted[j] = bin_factors[k, table, j]
-                            else:
-                                factor = factors[s, t, table]
-                                for j in range(width):
-                                    weighted[j] = factor[j] if w_bin == 1.0 else factor[j] ** w_bin
-                        row_max[:] = 0.0
+            blen = stops[b] - starts[b]
+            if blen <= _BIN_TEMPER_MAX_SITES and blen > max_len:
+                max_len = blen
+    obs_sites = np.empty(max_len + 1, dtype=np.int64) if max_len > 0 else np.empty(0, dtype=np.int64)
+    t_comp = np.empty((max_len + 1, width, width)) if max_len > 0 else np.empty((0, 0, 0))
+    t_buf = np.empty((width, width))
+    bin_factors = (
+        np.empty((max_len, ALLELE_FACTOR_ROWS, width))
+        if (max_len > 0 and codes.size)
+        else np.empty((0, 0, 0))
+    )
+    current = np.empty((width, width))
+    moved = np.empty_like(current)
+    weighted = np.empty(width)
+    row_max = np.empty(width)
+    row_gauge = np.empty(width)
+    for b in range(b_start, b_stop):
+        b0 = starts[b]
+        b1 = stops[b]
+        blen = b1 - b0
+        w_bin = exponent[s, b]
+        use_pre = (not bypass[s]) and 0 < blen <= _BIN_TEMPER_MAX_SITES
+        n_steps = np.int64(0)
+        use_cache = False
+        if use_pre:
+            n_steps = _precompose_bin_runs(transition, factors, s, b0, b1, obs_sites, t_comp, t_buf)
+            if codes.size and w_bin != 1.0:
+                for k in range(n_steps):
+                    t = obs_sites[k]
+                    if t >= 0:
+                        for row in range(ALLELE_FACTOR_ROWS):
+                            for c in range(width):
+                                bin_factors[k, row, c] = factors[s, t, row, c] ** w_bin
+                use_cache = True
+        for p in range(pairs):
+            if bypass[s]:
+                matrices[s, p, b] = 0.0
+                matrices[s, p, b, 0, 0] = 1.0
+                scales[s, p, b] = 0.0
+                continue
+            r = representative[p, b] if representative.size else p
+            if r != p:
+                if swapped[p, b]:
+                    for i in range(width):
+                        pi = swap_perm[i]
                         for j in range(width):
-                            moved[j] = 0.0
-                            for i in range(width):
-                                coefficient = t_comp[k, i, j]
-                                for r_idx in range(width):
-                                    moved[j, r_idx] += current[i, r_idx] * coefficient
-                            if has_em:
-                                wj = weighted[j]
-                                for r_idx in range(width):
-                                    value = moved[j, r_idx] * wj
-                                    moved[j, r_idx] = value
-                                    row_max[r_idx] = max(row_max[r_idx], value)
-                            else:
-                                for r_idx in range(width):
-                                    value = moved[j, r_idx]
-                                    row_max[r_idx] = max(row_max[r_idx], value)
-                        current, moved = moved, current
-                        for i in range(width):
-                            top = row_max[i]
-                            if top == 0.0:
-                                row_gauge[i] = -np.inf
-                            elif top < 1e-100 or top > 1e100 or k + 1 == n_steps:
-                                row_gauge[i] += math.log(top)
-                                for j in range(width):
-                                    current[j, i] /= top
+                            matrices[s, p, b, i, j] = matrices[s, r, b, pi, swap_perm[j]]
                 else:
-                    for t in range(b0, b1):
+                    matrices[s, p, b] = matrices[s, r, b]
+                scales[s, p, b] = scales[s, r, b]
+                continue
+            x, y = first[p], second[p]
+            repeated = x == y and x < len(alt) - 1
+            current[:, :] = 0.0
+            for c in range(width):
+                current[c, c] = 1.0
+            row_gauge[:] = 0.0
+            if use_pre:
+                for k in range(n_steps):
+                    t = obs_sites[k]
+                    has_em = t >= 0
+                    if has_em:
                         table = p
                         if codes.size:
                             code = codes[t, x]
                             table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
-                        factor = factors[s, t, table]
-                        for j in range(width):
-                            weighted[j] = factor[j] if w_bin == 1.0 else factor[j] ** w_bin
-                        row_max[:] = 0.0
-                        for j in range(width):
-                            moved[j] = 0.0
-                            for i in range(width):
-                                coefficient = transition[t, s, i, j]
-                                for r_idx in range(width):
-                                    moved[j, r_idx] += current[i, r_idx] * coefficient
+                        if use_cache:
+                            for j in range(width):
+                                weighted[j] = bin_factors[k, table, j]
+                        else:
+                            factor = factors[s, t, table]
+                            for j in range(width):
+                                weighted[j] = factor[j] if w_bin == 1.0 else factor[j] ** w_bin
+                    row_max[:] = 0.0
+                    for j in range(width):
+                        moved[j] = 0.0
+                        for i in range(width):
+                            coefficient = t_comp[k, i, j]
+                            for r_idx in range(width):
+                                moved[j, r_idx] += current[i, r_idx] * coefficient
+                        if has_em:
                             wj = weighted[j]
                             for r_idx in range(width):
                                 value = moved[j, r_idx] * wj
                                 moved[j, r_idx] = value
                                 row_max[r_idx] = max(row_max[r_idx], value)
-                        current, moved = moved, current
-                        for i in range(width):
-                            top = row_max[i]
-                            if top == 0.0:
-                                row_gauge[i] = -np.inf
-                            elif top < 1e-100 or top > 1e100 or t + 1 == b1:
-                                row_gauge[i] += math.log(top)
-                                for j in range(width):
-                                    current[j, i] /= top
-                gauge = np.max(row_gauge)
-                if not math.isfinite(gauge):
-                    gauge = 0.0
-                for i in range(width):
-                    scale = math.exp(row_gauge[i] - gauge)
+                        else:
+                            for r_idx in range(width):
+                                value = moved[j, r_idx]
+                                row_max[r_idx] = max(row_max[r_idx], value)
+                    current, moved = moved, current
+                    for i in range(width):
+                        top = row_max[i]
+                        if top == 0.0:
+                            row_gauge[i] = -np.inf
+                        elif top < 1e-100 or top > 1e100 or k + 1 == n_steps:
+                            row_gauge[i] += math.log(top)
+                            for j in range(width):
+                                current[j, i] /= top
+            else:
+                for t in range(b0, b1):
+                    table = p
+                    if codes.size:
+                        code = codes[t, x]
+                        table = ALLELE_FACTOR_ROWS - 1 if repeated and code == 2 else 4 * code + codes[t, y]
+                    factor = factors[s, t, table]
                     for j in range(width):
-                        matrices[s, p, b, i, j] = current[j, i] * scale
-                scales[s, p, b] = gauge
+                        weighted[j] = factor[j] if w_bin == 1.0 else factor[j] ** w_bin
+                    row_max[:] = 0.0
+                    for j in range(width):
+                        moved[j] = 0.0
+                        for i in range(width):
+                            coefficient = transition[t, s, i, j]
+                            for r_idx in range(width):
+                                moved[j, r_idx] += current[i, r_idx] * coefficient
+                        wj = weighted[j]
+                        for r_idx in range(width):
+                            value = moved[j, r_idx] * wj
+                            moved[j, r_idx] = value
+                            row_max[r_idx] = max(row_max[r_idx], value)
+                    current, moved = moved, current
+                    for i in range(width):
+                        top = row_max[i]
+                        if top == 0.0:
+                            row_gauge[i] = -np.inf
+                        elif top < 1e-100 or top > 1e100 or t + 1 == b1:
+                            row_gauge[i] += math.log(top)
+                            for j in range(width):
+                                current[j, i] /= top
+            gauge = np.max(row_gauge)
+            if not math.isfinite(gauge):
+                gauge = 0.0
+            for i in range(width):
+                scale = math.exp(row_gauge[i] - gauge)
+                for j in range(width):
+                    matrices[s, p, b, i, j] = current[j, i] * scale
+            scales[s, p, b] = gauge
+
+@kernel(overloads=sigs("TAPE, f64[2], i64[2], b[2], i64[1], f32[5], f64[3]", TAPE=_TAPE),
+        cache=True, parallel=True, nogil=True)
+def _compile_bins(tape, exponent, representative, swapped, swap_perm, matrices, scales):
+    """Multiply the basis rows together, pre-composing unobserved site runs and tempering per bin."""
+    starts, stops, first, second, codes, alt, transition, _, bypass, factors = tape
+    samples, _, bins, _, _ = matrices.shape
+    chunks = (bins + MATRIX_CHUNK_BINS - 1) // MATRIX_CHUNK_BINS
+    for task in prange(samples * chunks):
+        _compile_bins_task(
+            np.int64(task), starts, stops, first, second, codes, alt, transition, bypass, factors,
+            exponent, representative, swapped, swap_perm, matrices, scales,
+        )
 
 
 @kernel(overloads="f64[4], f64[3], f64[2], f64[1], f64[4], f64[3]", cache=True, parallel=True, nogil=True)
@@ -803,7 +887,7 @@ def _compact_codes(alt: np.ndarray) -> np.ndarray:
     codes = np.empty((alt.shape[1], alt.shape[0]), dtype=np.int64)
     mismatched = np.empty(alt.shape[1], dtype=np.bool_)
     with bounded_team(-(-alt.shape[1] // CODE_BLOCK_SITES)):
-        _code_sites(alt, codes, mismatched)
+        _code_sites(ro_view(alt), codes, mismatched)
     if len(alt) > 1 and mismatched.any():
         return np.empty((0, 0), dtype=np.int64)
     return codes
@@ -813,7 +897,7 @@ def _compact_codes(alt: np.ndarray) -> np.ndarray:
 CODE_BLOCK_SITES = 4096
 
 
-@kernel(overloads="f64[2]:?, i64[2], b[1]", cache=True, parallel=True, nogil=True)
+@kernel(overloads="f64[2]:ro, i64[2], b[1]", cache=True, parallel=True, nogil=True)
 def _code_sites(alt, codes, mismatched):
     """_compact_codes per site in parallel over site blocks: codes[t] the site's allele codes, mismatched[t] whether
     a fractional named allele differs from the site's first fractional named allele (NaN never equals it)."""
@@ -1115,6 +1199,160 @@ def _plan_coherent_runs(starts, stops, seen, bypass, sched_counts, run_counts):
 
 @kernel(
     overloads=sigs(
+        "i64, i64[1]*2, b[2], b[1], f64[4]*2, f64[2], f64[1], i64[1]*2, i64[2]*2,"
+        " i64[1]*2, f64[3], f64[2], b, f64[3], f64[2], f64[3]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _fill_coherent_runs_sample(
+    s, starts, stops, seen, bypass, trans_own, chain_trans, survival, foreign_depth,
+    sched_offsets, run_offsets, bin_k0, bin_k1, sched_site, sched_run,
+    run_chain, run_for, need_fown, run_fa, run_fv, run_ff,
+):
+    n_bins = len(starts)
+    W = chain_trans.shape[2]
+    C = W - 1
+    if bypass[s]:
+        for b in range(n_bins):
+            bin_k0[s, b] = 0
+            bin_k1[s, b] = 0
+        return
+    m = foreign_depth[s]
+    p0 = math.exp(-m)
+    p1 = -math.expm1(-m)
+    has_for = m > 0.0
+    do_fown = need_fown and has_for
+    k_pos = sched_offsets[s]
+    r_pos = run_offsets[s]
+
+    c_mat = np.empty((W, W), dtype=np.float64)
+    c_tmp = np.empty((W, W), dtype=np.float64)
+    fa = np.empty((C, C), dtype=np.float64)
+    fv = np.empty(C, dtype=np.float64)
+    ff = np.empty((C, C), dtype=np.float64)
+    f_tmp = np.empty((C, C), dtype=np.float64)
+    fv_tmp = np.empty(C, dtype=np.float64)
+    ff_tmp = np.empty((C, C), dtype=np.float64)
+
+    for b in range(n_bins):
+        bin_k0[s, b] = k_pos
+        b0 = starts[b]
+        b1 = stops[b]
+        t = b0
+        while t < b1:
+            if seen[s, t]:
+                # Single observed site with no preceding unobserved sites: direct path (zero run storage).
+                sched_site[k_pos] = t
+                sched_run[k_pos] = -1
+                k_pos += 1
+                t += 1
+                continue
+            # Run of >= 1 unobserved sites starting at t, ending at either the next observed site or b1 - 1.
+            run_start = t
+            while t < b1 and not seen[s, t]:
+                t += 1
+            if t < b1:
+                run_end = t + 1
+                end_site = t
+                t += 1
+            else:
+                run_end = b1
+                end_site = -1
+
+            for i in range(W):
+                for j in range(W):
+                    c_mat[i, j] = 1.0 if i == j else 0.0
+            if do_fown:
+                for i in range(C):
+                    fv[i] = 0.0
+                    for j in range(C):
+                        fa[i, j] = 0.0
+                        ff[i, j] = 1.0 if i == j else 0.0
+            alpha_surv = 1.0
+            beta_own = 0.0
+            beta_for = 0.0
+            s_oo = 1.0
+            s_of = 0.0
+            s_fo = 0.0
+            s_ff = 1.0
+
+            for u in range(run_start, run_end):
+                phi = survival[s, u]
+                q = math.exp(-m * (1.0 - phi))
+                p01 = -math.expm1(-m * (1.0 - phi))
+                leave = p0 * (p01 / p1) if has_for else 1.0 - phi
+                if has_for:
+                    p_surv = -math.expm1(-m * phi) / p1
+                    p_fresh = (1.0 - leave) - p_surv
+                    if p_fresh < 0.0:
+                        p_fresh = 0.0
+                    alpha_surv = p_surv * alpha_surv
+                    beta_own = p_surv * beta_own + p01 * s_oo + p_fresh * s_fo
+                    beta_for = p_surv * beta_for + p01 * s_of + p_fresh * s_ff
+                    ns_oo = q * s_oo + leave * s_fo
+                    ns_of = q * s_of + leave * s_ff
+                    ns_fo = p01 * s_oo + (1.0 - leave) * s_fo
+                    ns_ff = p01 * s_of + (1.0 - leave) * s_ff
+                    s_oo, s_of, s_fo, s_ff = ns_oo, ns_of, ns_fo, ns_ff
+                else:
+                    alpha_surv = 0.0
+                    beta_own = 0.0
+                    beta_for = 0.0
+
+                if do_fown:
+                    om_lv = 1.0 - leave
+                    for i in range(C):
+                        for j in range(C):
+                            acc_a = 0.0
+                            acc_f = 0.0
+                            for h in range(C):
+                                t_hj = trans_own[u, s, h, j]
+                                acc_a += (p01 * c_mat[i, h] + om_lv * fa[i, h]) * t_hj
+                                acc_f += (om_lv * ff[i, h]) * t_hj
+                            f_tmp[i, j] = acc_a
+                            ff_tmp[i, j] = acc_f
+                    for j in range(C):
+                        acc_v = 0.0
+                        for h in range(C):
+                            acc_v += (p01 * c_mat[C, h] + om_lv * fv[h]) * trans_own[u, s, h, j]
+                        fv_tmp[j] = acc_v
+                    for i in range(C):
+                        fv[i] = fv_tmp[i]
+                        for j in range(C):
+                            fa[i, j] = f_tmp[i, j]
+                            ff[i, j] = ff_tmp[i, j]
+
+                for i in range(W):
+                    for j in range(W):
+                        acc = 0.0
+                        for h in range(W):
+                            acc += c_mat[i, h] * chain_trans[u, s, h, j]
+                        c_tmp[i, j] = acc
+                for i in range(W):
+                    for j in range(W):
+                        c_mat[i, j] = c_tmp[i, j]
+
+            for i in range(W):
+                for j in range(W):
+                    run_chain[r_pos, i, j] = c_mat[i, j]
+            run_for[r_pos, 0] = alpha_surv
+            run_for[r_pos, 1] = beta_own
+            run_for[r_pos, 2] = beta_for
+            if do_fown:
+                for i in range(C):
+                    run_fv[r_pos, i] = fv[i]
+                    for j in range(C):
+                        run_fa[r_pos, i, j] = fa[i, j]
+                        run_ff[r_pos, i, j] = ff[i, j]
+            sched_site[k_pos] = end_site
+            sched_run[k_pos] = r_pos
+            k_pos += 1
+            r_pos += 1
+        bin_k1[s, b] = k_pos
+
+@kernel(
+    overloads=sigs(
         "i64[1]*2, b[2], b[1], f64[4], f64[3], f64[4], f64[2], f64[1], i64[1]*2, i64[2]*2,"
         " i64[1]*2, f64[3], f64[2], b, f64[3], f64[2], f64[3]"
     ),
@@ -1129,148 +1367,457 @@ def _fill_coherent_runs(
 ):
     """Pre-compose runs of unobserved site transitions once per (sample, bin) for _compile_coherent_bins."""
     samples = seen.shape[0]
-    n_bins = len(starts)
-    W = chain_trans.shape[2]
-    C = W - 1
     for s in prange(samples):
-        if bypass[s]:
-            for b in range(n_bins):
-                bin_k0[s, b] = 0
-                bin_k1[s, b] = 0
-            continue
-        m = foreign_depth[s]
-        p0 = math.exp(-m)
-        p1 = -math.expm1(-m)
-        has_for = m > 0.0
-        do_fown = need_fown and has_for
-        k_pos = sched_offsets[s]
-        r_pos = run_offsets[s]
+        _fill_coherent_runs_sample(
+            np.int64(s), starts, stops, seen, bypass, trans_own, chain_trans, survival, foreign_depth,
+            sched_offsets, run_offsets, bin_k0, bin_k1, sched_site, sched_run,
+            run_chain, run_for, need_fown, run_fa, run_fv, run_ff,
+        )
 
-        c_mat = np.empty((W, W), dtype=np.float64)
-        c_tmp = np.empty((W, W), dtype=np.float64)
-        fa = np.empty((C, C), dtype=np.float64)
-        fv = np.empty(C, dtype=np.float64)
-        ff = np.empty((C, C), dtype=np.float64)
-        f_tmp = np.empty((C, C), dtype=np.float64)
-        fv_tmp = np.empty(C, dtype=np.float64)
-        ff_tmp = np.empty((C, C), dtype=np.float64)
 
-        for b in range(n_bins):
-            bin_k0[s, b] = k_pos
-            b0 = starts[b]
-            b1 = stops[b]
-            t = b0
-            while t < b1:
-                if seen[s, t]:
-                    # Single observed site with no preceding unobserved sites: direct path (zero run storage).
-                    sched_site[k_pos] = t
-                    sched_run[k_pos] = -1
-                    k_pos += 1
-                    t += 1
-                    continue
-                # Run of >= 1 unobserved sites starting at t, ending at either the next observed site or b1 - 1.
-                run_start = t
-                while t < b1 and not seen[s, t]:
-                    t += 1
-                if t < b1:
-                    run_end = t + 1
-                    end_site = t
-                    t += 1
+@kernel(
+    overloads=sigs(
+        "i64, i64[1]*3, f64[2], f64[4], f64[3], f64[4]*2, f64[3]*2, f64[2], f64[3], f64[2], f64[1],"
+        " f64*2, f64[2], f64[1], b[1], f64[2]*2, f64[1], i64[2]*2, i64[1]*2, f64[3], f64[2],"
+        " f64[3], f64[2], f64[3], f32[5], f64[3], b, f64[2], f32[5], f64[3], b, i64*2, i64[1]*2"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _compile_coherent_bins_task(
+    task, stops, first, second, alt, transition_own, law_own, chain_trans,
+    kappa_own, r_ref, r_alt, loss_site, gl, cohort, miss, epsilon, allele_misread,
+    survival, foreign_depth, bypass, initial, weight, pi_d,
+    bin_k0, bin_k1, sched_site, sched_run, run_chain, run_for, run_fa, run_fv, run_ff,
+    matrices, scales, has_second, weight2, matrices2, scales2, foreign_het_shift,
+    entry_t, max_klen, shift_h2, shift_h1,
+):
+    _, pairs, n_bins, W, _ = matrices.shape
+    C = W - 1
+    D = len(pi_d)
+    named = alt.shape[0] - 1
+    s = np.int64(task // pairs)
+    p = np.int64(task % pairs)
+
+    if bypass[s]:
+        for b_idx in range(n_bins):
+            matrices[s, p, b_idx] = 0.0
+            matrices[s, p, b_idx, 0, 0] = 1.0
+            scales[s, p, b_idx] = 0.0
+            if has_second:
+                matrices2[s, p, b_idx] = 0.0
+                matrices2[s, p, b_idx, 0, 0] = 1.0
+                scales2[s, p, b_idx] = 0.0
+        return
+
+    bin_R = np.empty((max_klen, W), dtype=np.float64)
+    current = np.empty((W, W), dtype=np.float64)
+    moved_m = np.empty((W, W), dtype=np.float64)
+    weighted = np.empty(W, dtype=np.float64)
+    row_max = np.empty(W, dtype=np.float64)
+    row_gauge = np.empty(W, dtype=np.float64)
+    a_own = np.empty(C, dtype=np.float64)
+    new_own = np.empty(C, dtype=np.float64)
+    own_tr = np.empty(C, dtype=np.float64)
+    q_own = np.empty(C, dtype=np.float64)
+    new_q_own = np.empty(C, dtype=np.float64)
+    het_ref_c = np.empty(C, dtype=np.float64)
+    het_alt_c = np.empty(C, dtype=np.float64)
+    a_for = np.empty(D, dtype=np.float64)
+    law_w1 = np.empty(W, dtype=np.float64)
+    law_w2 = np.empty(W, dtype=np.float64)
+    mv_v = np.empty(W, dtype=np.float64)
+    work_v = np.empty((4, W), dtype=np.float64)
+    id_perm = np.arange(W, dtype=np.int64)
+
+    m = foreign_depth[s]
+    p0 = math.exp(-m)
+    p1 = -math.expm1(-m)
+    has_for = m > 0.0
+
+    x = first[p]
+    y = second[p]
+    same = (x == y) and (x < named)
+
+    for c in range(C):
+        a_own[c] = p0 * law_own[entry_t, s, c]
+        q_own[c] = law_own[entry_t, s, c]
+    for d in range(D):
+        a_for[d] = p1 * pi_d[d]
+    for c in range(W):
+        law_w1[c] = initial[s, c]
+        law_w2[c] = initial[s, c]
+
+    # F1: precompute component-wide tempering flags so law_w1/law_w2 propagate across w == 1.0 bins.
+    any_temper1 = False
+    for b_i in range(n_bins):
+        if weight[s, b_i] != 1.0:
+            any_temper1 = True
+            break
+    any_temper2 = False
+    if has_second:
+        for b_i in range(n_bins):
+            if weight2[s, b_i] != 1.0:
+                any_temper2 = True
+                break
+
+    for b_idx in range(n_bins):
+        b = np.int64(b_idx)
+        k0 = int(bin_k0[s, b])
+        k1 = int(bin_k1[s, b])
+        klen = k1 - k0
+        ll_untemp = 0.0
+
+        # Pass 1: untempered (C + D) coherent foreign forward sweep over bin b's compressed schedule
+        for k_off in range(klen):
+            k = k0 + k_off
+            t = int(sched_site[k])
+            r_idx_run = int(sched_run[k])
+
+            sum_own = 0.0
+            for i in range(C):
+                sum_own += a_own[i]
+            sum_for = 0.0
+            for d in range(D):
+                sum_for += a_for[d]
+
+            if r_idx_run >= 0:
+                for j in range(C):
+                    acc = sum_for * run_chain[r_idx_run, C, j]
+                    for i in range(C):
+                        acc += a_own[i] * run_chain[r_idx_run, i, j]
+                    new_own[j] = acc
+                if has_for:
+                    a_s = run_for[r_idx_run, 0]
+                    fresh_mass = run_for[r_idx_run, 1] * sum_own + run_for[r_idx_run, 2] * sum_for
+                    prior_for_tot = 0.0
+                    for d in range(D):
+                        val = a_s * a_for[d] + fresh_mass * pi_d[d]
+                        a_for[d] = val
+                        prior_for_tot += val
+                    if foreign_het_shift:
+                        if prior_for_tot > 0.0:
+                            inv_tf = 1.0 / prior_for_tot
+                            for j in range(C):
+                                acc_q = sum_for * run_fv[r_idx_run, j]
+                                for i in range(C):
+                                    acc_q += (
+                                        a_own[i] * run_fa[r_idx_run, i, j]
+                                        + (sum_for * q_own[i]) * run_ff[r_idx_run, i, j]
+                                    )
+                                new_q_own[j] = acc_q * inv_tf
+                        else:
+                            last_t = t if t >= 0 else int(stops[b]) - 1
+                            for j in range(C):
+                                new_q_own[j] = law_own[last_t, s, j]
+                        for j in range(C):
+                            q_own[j] = new_q_own[j]
                 else:
-                    run_end = b1
-                    end_site = -1
+                    prior_for_tot = 0.0
+                    for d in range(D):
+                        a_for[d] = 0.0
+                for j in range(C):
+                    a_own[j] = new_own[j]
+            else:
+                phi = survival[s, t]
+                q = math.exp(-m * (1.0 - phi))
+                p01 = -math.expm1(-m * (1.0 - phi))
+                leave = p0 * (p01 / p1) if has_for else 1.0 - phi
+                if has_for:
+                    p_surv = -math.expm1(-m * phi) / p1
+                    p_fresh = (1.0 - leave) - p_surv
+                    if p_fresh < 0.0:
+                        p_fresh = 0.0
+                else:
+                    p_surv = 0.0
+                    p_fresh = 1.0 - leave
 
-                for i in range(W):
-                    for j in range(W):
-                        c_mat[i, j] = 1.0 if i == j else 0.0
-                if do_fown:
+                for j in range(C):
+                    acc = 0.0
                     for i in range(C):
-                        fv[i] = 0.0
-                        for j in range(C):
-                            fa[i, j] = 0.0
-                            ff[i, j] = 1.0 if i == j else 0.0
-                alpha_surv = 1.0
-                beta_own = 0.0
-                beta_for = 0.0
-                s_oo = 1.0
-                s_of = 0.0
-                s_fo = 0.0
-                s_ff = 1.0
+                        acc += a_own[i] * transition_own[t, s, i, j]
+                    own_tr[j] = acc
+                    new_own[j] = q * acc + leave * sum_for * law_own[t, s, j]
 
-                for u in range(run_start, run_end):
-                    phi = survival[s, u]
-                    q = math.exp(-m * (1.0 - phi))
-                    p01 = -math.expm1(-m * (1.0 - phi))
-                    leave = p0 * (p01 / p1) if has_for else 1.0 - phi
-                    if has_for:
-                        p_surv = -math.expm1(-m * phi) / p1
-                        p_fresh = (1.0 - leave) - p_surv
-                        if p_fresh < 0.0:
-                            p_fresh = 0.0
-                        alpha_surv = p_surv * alpha_surv
-                        beta_own = p_surv * beta_own + p01 * s_oo + p_fresh * s_fo
-                        beta_for = p_surv * beta_for + p01 * s_of + p_fresh * s_ff
-                        ns_oo = q * s_oo + leave * s_fo
-                        ns_of = q * s_of + leave * s_ff
-                        ns_fo = p01 * s_oo + (1.0 - leave) * s_fo
-                        ns_ff = p01 * s_of + (1.0 - leave) * s_ff
-                        s_oo, s_of, s_fo, s_ff = ns_oo, ns_of, ns_fo, ns_ff
+                if has_for and foreign_het_shift:
+                    stay_f = (1.0 - leave) * sum_for
+                    tot_f = p01 * sum_own + stay_f
+                    if tot_f > 0.0:
+                        inv_tf = 1.0 / tot_f
+                        for j in range(C):
+                            acc_q = 0.0
+                            for i in range(C):
+                                acc_q += q_own[i] * transition_own[t, s, i, j]
+                            new_q_own[j] = (p01 * own_tr[j] + stay_f * acc_q) * inv_tf
                     else:
-                        alpha_surv = 0.0
-                        beta_own = 0.0
-                        beta_for = 0.0
-
-                    if do_fown:
-                        om_lv = 1.0 - leave
-                        for i in range(C):
-                            for j in range(C):
-                                acc_a = 0.0
-                                acc_f = 0.0
-                                for h in range(C):
-                                    t_hj = trans_own[u, s, h, j]
-                                    acc_a += (p01 * c_mat[i, h] + om_lv * fa[i, h]) * t_hj
-                                    acc_f += (om_lv * ff[i, h]) * t_hj
-                                f_tmp[i, j] = acc_a
-                                ff_tmp[i, j] = acc_f
                         for j in range(C):
-                            acc_v = 0.0
-                            for h in range(C):
-                                acc_v += (p01 * c_mat[C, h] + om_lv * fv[h]) * trans_own[u, s, h, j]
-                            fv_tmp[j] = acc_v
-                        for i in range(C):
-                            fv[i] = fv_tmp[i]
-                            for j in range(C):
-                                fa[i, j] = f_tmp[i, j]
-                                ff[i, j] = ff_tmp[i, j]
+                            new_q_own[j] = law_own[t, s, j]
+                    for j in range(C):
+                        q_own[j] = new_q_own[j]
+                for j in range(C):
+                    a_own[j] = new_own[j]
 
-                    for i in range(W):
-                        for j in range(W):
-                            acc = 0.0
-                            for h in range(W):
-                                acc += c_mat[i, h] * chain_trans[u, s, h, j]
-                            c_tmp[i, j] = acc
-                    for i in range(W):
-                        for j in range(W):
-                            c_mat[i, j] = c_tmp[i, j]
+                fresh_mass = p01 * sum_own + p_fresh * sum_for
+                prior_for_tot = 0.0
+                for d in range(D):
+                    val = p_surv * a_for[d] + fresh_mass * pi_d[d]
+                    a_for[d] = val
+                    prior_for_tot += val
 
-                for i in range(W):
+            if t < 0:
+                for c in range(W):
+                    bin_R[k_off, c] = 1.0
+                continue
+
+            g0 = gl[s, t, 0]
+            g1 = gl[s, t, 1]
+            g2 = gl[s, t, 2]
+            bg = cohort[s, t]
+            w00, w01, w10, w11 = configuration_weights(alt[x, t], alt[y, t], bool(same))
+            w00, w01, w10, w11 = misread_ordered(w00, w01, w10, w11, allele_misread)
+
+            p_pair = w00 * g0 + (w01 + w10) * g1 + w11 * g2
+            mixed = (1.0 - epsilon) * p_pair + epsilon * bg
+            if mixed <= 0.0:
+                for c in range(C):
+                    bin_R[k_off, c] = 1.0
+                bin_R[k_off, C] = 1.0 if has_for else 0.0
+                continue
+
+            for c in range(C):
+                num = (
+                    w00 * g0 * kappa_own[s, t, 0, c]
+                    + (w01 * kappa_own[s, t, 1, c] + w10 * kappa_own[s, t, 2, c]) * g1
+                    + w11 * g2 * kappa_own[s, t, 3, c]
+                )
+                rc = ((1.0 - epsilon) * num + epsilon * bg) / mixed
+                bin_R[k_off, c] = rc
+                a_own[c] *= rc
+
+            if not has_for:
+                bin_R[k_off, C] = 0.0
+            elif foreign_het_shift and prior_for_tot > 0.0:
+                inv_mix = 1.0 / mixed
+                om_e = 1.0 - epsilon
+                c_bg = (epsilon * bg) * inv_mix
+                hom_ref = om_e * (w00 * g0 * r_ref[s, t, 0] + w11 * g2 * r_ref[s, t, 3]) * inv_mix
+                hom_alt = om_e * (w00 * g0 * r_alt[s, t, 0] + w11 * g2 * r_alt[s, t, 3]) * inv_mix
+                # F2: decompose heterozygous foreign emission on allele-loss sites into unmissed shifted
+                # branch (1 - het_w) plus missed survivor homozygote branch (het_w * r_ref/r_alt[survivor]).
+                ms = miss[t]
+                het_w = 0.0
+                survivor = np.int64(0)
+                if ms != 0.0 and g1 > 0.0:
+                    if ms > 0.0:
+                        survivor = np.int64(0)
+                        het_w = min(1.0, ms * g0 / g1)
+                    else:
+                        survivor = np.int64(3)
+                        het_w = min(1.0, (-ms) * g2 / g1)
+                    het_miss_w = het_w * om_e * (w01 + w10) * g1 * inv_mix
+                    hom_ref += het_miss_w * r_ref[s, t, survivor]
+                    hom_alt += het_miss_w * r_alt[s, t, survivor]
+                ls = loss_site[s, t]
+                om_ls = 1.0 - ls
+                het_ref_bar = 0.0
+                het_alt_bar = 0.0
+                for c in range(C):
+                    s1 = shift_h1[c]
+                    s2 = shift_h2[c]
+                    if het_w != 0.0:
+                        ks_c = het_w * kappa_own[s, t, survivor, c]
+                        ks_s1 = het_w * kappa_own[s, t, survivor, s1]
+                        ks_s2 = het_w * kappa_own[s, t, survivor, s2]
+                        k1c = max(0.0, kappa_own[s, t, 1, c] - ks_c)
+                        k2c = max(0.0, kappa_own[s, t, 2, c] - ks_c)
+                        k1_0 = ls * k1c + om_ls * max(0.0, kappa_own[s, t, 1, s1] - ks_s1)
+                        k1_1 = ls * k1c + om_ls * max(0.0, kappa_own[s, t, 1, s2] - ks_s2)
+                        k2_0 = ls * k2c + om_ls * max(0.0, kappa_own[s, t, 2, s2] - ks_s2)
+                        k2_1 = ls * k2c + om_ls * max(0.0, kappa_own[s, t, 2, s1] - ks_s1)
+                    else:
+                        k1_0 = ls * kappa_own[s, t, 1, c] + om_ls * kappa_own[s, t, 1, s1]
+                        k1_1 = ls * kappa_own[s, t, 1, c] + om_ls * kappa_own[s, t, 1, s2]
+                        k2_0 = ls * kappa_own[s, t, 2, c] + om_ls * kappa_own[s, t, 2, s2]
+                        k2_1 = ls * kappa_own[s, t, 2, c] + om_ls * kappa_own[s, t, 2, s1]
+                    hr = om_e * (w01 * k1_0 + w10 * k2_0) * g1 * inv_mix
+                    ha = om_e * (w01 * k1_1 + w10 * k2_1) * g1 * inv_mix
+                    het_ref_c[c] = hr
+                    het_alt_c[c] = ha
+                    het_ref_bar += q_own[c] * hr
+                    het_alt_bar += q_own[c] * ha
+                ad_bar = 0.0
+                inv_pft = 1.0 / prior_for_tot
+                post_for_tot = 0.0
+                for d in range(D):
+                    ad = alt[d, t]
+                    ad_bar += (a_for[d] * inv_pft) * ad
+                    ad_obs = allele_misread + (1.0 - 2.0 * allele_misread) * ad
+                    rf = (
+                        (1.0 - ad) * hom_ref + ad * hom_alt
+                        + (1.0 - ad_obs) * het_ref_bar + ad_obs * het_alt_bar
+                        + c_bg
+                    )
+                    val = a_for[d] * rf
+                    a_for[d] = val
+                    post_for_tot += val
+                bin_R[k_off, C] = post_for_tot * inv_pft
+                ad_obs_bar = allele_misread + (1.0 - 2.0 * allele_misread) * ad_bar
+                hom_bar = (1.0 - ad_bar) * hom_ref + ad_bar * hom_alt
+                q_tot = 0.0
+                for c in range(C):
+                    qv = q_own[c] * (
+                        hom_bar + (1.0 - ad_obs_bar) * het_ref_c[c] + ad_obs_bar * het_alt_c[c] + c_bg
+                    )
+                    q_own[c] = qv
+                    q_tot += qv
+                if q_tot > 0.0:
+                    inv_q = 1.0 / q_tot
+                    for c in range(C):
+                        q_own[c] *= inv_q
+                else:
+                    for c in range(C):
+                        q_own[c] = law_own[t, s, c]
+            else:
+                num_ref = (
+                    w00 * g0 * r_ref[s, t, 0]
+                    + (w01 * r_ref[s, t, 1] + w10 * r_ref[s, t, 2]) * g1
+                    + w11 * g2 * r_ref[s, t, 3]
+                )
+                num_alt = (
+                    w00 * g0 * r_alt[s, t, 0]
+                    + (w01 * r_alt[s, t, 1] + w10 * r_alt[s, t, 2]) * g1
+                    + w11 * g2 * r_alt[s, t, 3]
+                )
+                R_ref = ((1.0 - epsilon) * num_ref + epsilon * bg) / mixed
+                R_alt = ((1.0 - epsilon) * num_alt + epsilon * bg) / mixed
+                if prior_for_tot > 0.0:
+                    post_for_tot = 0.0
+                    for d in range(D):
+                        ad = alt[d, t]
+                        rf = ad * R_alt + (1.0 - ad) * R_ref
+                        val = a_for[d] * rf
+                        a_for[d] = val
+                        post_for_tot += val
+                    bin_R[k_off, C] = post_for_tot / prior_for_tot
+                else:
+                    abg = alt[named, t]
+                    bin_R[k_off, C] = abg * R_alt + (1.0 - abg) * R_ref
+
+            tot = 0.0
+            for c in range(C):
+                tot += a_own[c]
+            for d in range(D):
+                tot += a_for[d]
+            if tot > 0.0:
+                ll_untemp += math.log(tot)
+                inv_t = 1.0 / tot
+                for c in range(C):
+                    a_own[c] *= inv_t
+                for d in range(D):
+                    a_for[d] *= inv_t
+            else:
+                for c in range(C):
+                    a_own[c] = p0 * law_own[t, s, c]
+                for d in range(D):
+                    a_for[d] = p1 * pi_d[d]
+
+        # Pass 2: compile W x W bin matrix at weight[s, b] (and weight2[s, b] when has_second is True)
+        n_str = 2 if has_second else 1
+        for str_i in range(n_str):
+            w_val = weight[s, b] if str_i == 0 else weight2[s, b]
+            current[:, :] = 0.0
+            for c in range(W):
+                current[c, c] = 1.0
+            row_gauge[:] = 0.0
+            for k_off in range(klen):
+                k = k0 + k_off
+                t = int(sched_site[k])
+                r_idx_run = int(sched_run[k])
+                has_em = t >= 0
+                if has_em:
                     for j in range(W):
-                        run_chain[r_pos, i, j] = c_mat[i, j]
-                run_for[r_pos, 0] = alpha_surv
-                run_for[r_pos, 1] = beta_own
-                run_for[r_pos, 2] = beta_for
-                if do_fown:
-                    for i in range(C):
-                        run_fv[r_pos, i] = fv[i]
-                        for j in range(C):
-                            run_fa[r_pos, i, j] = fa[i, j]
-                            run_ff[r_pos, i, j] = ff[i, j]
-                sched_site[k_pos] = end_site
-                sched_run[k_pos] = r_pos
-                k_pos += 1
-                r_pos += 1
-            bin_k1[s, b] = k_pos
-
+                        rv = bin_R[k_off, j]
+                        weighted[j] = rv if w_val == 1.0 else (rv ** w_val if rv > 0.0 else 0.0)
+                row_max[:] = 0.0
+                for j in range(W):
+                    for r_idx in range(W):
+                        moved_m[j, r_idx] = 0.0
+                    if r_idx_run >= 0:
+                        for i in range(W):
+                            coeff = run_chain[r_idx_run, i, j]
+                            for r_idx in range(W):
+                                moved_m[j, r_idx] += current[i, r_idx] * coeff
+                    else:
+                        for i in range(W):
+                            coeff = chain_trans[t, s, i, j]
+                            for r_idx in range(W):
+                                moved_m[j, r_idx] += current[i, r_idx] * coeff
+                    if has_em:
+                        wj = weighted[j]
+                        for r_idx in range(W):
+                            v = moved_m[j, r_idx] * wj
+                            moved_m[j, r_idx] = v
+                            if v > row_max[r_idx]:
+                                row_max[r_idx] = v
+                    else:
+                        for r_idx in range(W):
+                            v = moved_m[j, r_idx]
+                            if v > row_max[r_idx]:
+                                row_max[r_idx] = v
+                current, moved_m = moved_m, current
+                for i in range(W):
+                    top = row_max[i]
+                    if top == 0.0:
+                        row_gauge[i] = -np.inf
+                    elif top < 1e-100 or top > 1e100 or k_off + 1 == klen:
+                        row_gauge[i] += math.log(top)
+                        inv_top = 1.0 / top
+                        for j in range(W):
+                            current[j, i] *= inv_top
+            gauge = -np.inf
+            for i in range(W):
+                if row_gauge[i] > gauge:
+                    gauge = row_gauge[i]
+            if not math.isfinite(gauge):
+                gauge = 0.0
+            if str_i == 0:
+                for i in range(W):
+                    sc = math.exp(row_gauge[i] - gauge)
+                    for j in range(W):
+                        matrices[s, p, b, i, j] = current[j, i] * sc
+                if any_temper1:
+                    apply_bin(matrices, s, p, b, False, id_perm, law_w1, mv_v, work_v, False)
+                    tempered = 0.0
+                    for c in range(W):
+                        tempered += mv_v[c]
+                    if tempered > 0.0:
+                        scales[s, p, b] = w_val * ll_untemp - math.log(tempered)
+                        inv_tm = 1.0 / tempered
+                        for c in range(W):
+                            law_w1[c] = mv_v[c] * inv_tm
+                    else:
+                        scales[s, p, b] = gauge
+                else:
+                    scales[s, p, b] = gauge
+            else:
+                for i in range(W):
+                    sc = math.exp(row_gauge[i] - gauge)
+                    for j in range(W):
+                        matrices2[s, p, b, i, j] = current[j, i] * sc
+                if any_temper2:
+                    apply_bin(matrices2, s, p, b, False, id_perm, law_w2, mv_v, work_v, False)
+                    tempered = 0.0
+                    for c in range(W):
+                        tempered += mv_v[c]
+                    if tempered > 0.0:
+                        scales2[s, p, b] = w_val * ll_untemp - math.log(tempered)
+                        inv_tm = 1.0 / tempered
+                        for c in range(W):
+                            law_w2[c] = mv_v[c] * inv_tm
+                    else:
+                        scales2[s, p, b] = gauge
+                else:
+                    scales2[s, p, b] = gauge
 
 @kernel(
     overloads=sigs(
@@ -1306,8 +1853,6 @@ def _compile_coherent_bins(
         return
     C = W - 1
     minor = (C - 3) // 2
-    D = len(pi_d)
-    named = alt.shape[0] - 1
     entry_t = max(0, int(starts[0]) - 1)
 
     shift_h2 = np.arange(C, dtype=np.int64)
@@ -1327,428 +1872,14 @@ def _compile_coherent_bins(
                 max_klen = kl
 
     for task in prange(samples * pairs):
-        s = np.int64(task // pairs)
-        p = np.int64(task % pairs)
-
-        if bypass[s]:
-            for b_idx in range(n_bins):
-                matrices[s, p, b_idx] = 0.0
-                matrices[s, p, b_idx, 0, 0] = 1.0
-                scales[s, p, b_idx] = 0.0
-                if has_second:
-                    matrices2[s, p, b_idx] = 0.0
-                    matrices2[s, p, b_idx, 0, 0] = 1.0
-                    scales2[s, p, b_idx] = 0.0
-            continue
-
-        bin_R = np.empty((max_klen, W), dtype=np.float64)
-        current = np.empty((W, W), dtype=np.float64)
-        moved_m = np.empty((W, W), dtype=np.float64)
-        weighted = np.empty(W, dtype=np.float64)
-        row_max = np.empty(W, dtype=np.float64)
-        row_gauge = np.empty(W, dtype=np.float64)
-        a_own = np.empty(C, dtype=np.float64)
-        new_own = np.empty(C, dtype=np.float64)
-        own_tr = np.empty(C, dtype=np.float64)
-        q_own = np.empty(C, dtype=np.float64)
-        new_q_own = np.empty(C, dtype=np.float64)
-        het_ref_c = np.empty(C, dtype=np.float64)
-        het_alt_c = np.empty(C, dtype=np.float64)
-        a_for = np.empty(D, dtype=np.float64)
-        law_w1 = np.empty(W, dtype=np.float64)
-        law_w2 = np.empty(W, dtype=np.float64)
-        mv_v = np.empty(W, dtype=np.float64)
-        work_v = np.empty((4, W), dtype=np.float64)
-        id_perm = np.arange(W, dtype=np.int64)
-
-        m = foreign_depth[s]
-        p0 = math.exp(-m)
-        p1 = -math.expm1(-m)
-        has_for = m > 0.0
-
-        x = first[p]
-        y = second[p]
-        same = (x == y) and (x < named)
-
-        for c in range(C):
-            a_own[c] = p0 * law_own[entry_t, s, c]
-            q_own[c] = law_own[entry_t, s, c]
-        for d in range(D):
-            a_for[d] = p1 * pi_d[d]
-        for c in range(W):
-            law_w1[c] = initial[s, c]
-            law_w2[c] = initial[s, c]
-
-        # F1: precompute component-wide tempering flags so law_w1/law_w2 propagate across w == 1.0 bins.
-        any_temper1 = False
-        for b_i in range(n_bins):
-            if weight[s, b_i] != 1.0:
-                any_temper1 = True
-                break
-        any_temper2 = False
-        if has_second:
-            for b_i in range(n_bins):
-                if weight2[s, b_i] != 1.0:
-                    any_temper2 = True
-                    break
-
-        for b_idx in range(n_bins):
-            b = np.int64(b_idx)
-            k0 = int(bin_k0[s, b])
-            k1 = int(bin_k1[s, b])
-            klen = k1 - k0
-            ll_untemp = 0.0
-
-            # Pass 1: untempered (C + D) coherent foreign forward sweep over bin b's compressed schedule
-            for k_off in range(klen):
-                k = k0 + k_off
-                t = int(sched_site[k])
-                r_idx_run = int(sched_run[k])
-
-                sum_own = 0.0
-                for i in range(C):
-                    sum_own += a_own[i]
-                sum_for = 0.0
-                for d in range(D):
-                    sum_for += a_for[d]
-
-                if r_idx_run >= 0:
-                    for j in range(C):
-                        acc = sum_for * run_chain[r_idx_run, C, j]
-                        for i in range(C):
-                            acc += a_own[i] * run_chain[r_idx_run, i, j]
-                        new_own[j] = acc
-                    if has_for:
-                        a_s = run_for[r_idx_run, 0]
-                        fresh_mass = run_for[r_idx_run, 1] * sum_own + run_for[r_idx_run, 2] * sum_for
-                        prior_for_tot = 0.0
-                        for d in range(D):
-                            val = a_s * a_for[d] + fresh_mass * pi_d[d]
-                            a_for[d] = val
-                            prior_for_tot += val
-                        if foreign_het_shift:
-                            if prior_for_tot > 0.0:
-                                inv_tf = 1.0 / prior_for_tot
-                                for j in range(C):
-                                    acc_q = sum_for * run_fv[r_idx_run, j]
-                                    for i in range(C):
-                                        acc_q += (
-                                            a_own[i] * run_fa[r_idx_run, i, j]
-                                            + (sum_for * q_own[i]) * run_ff[r_idx_run, i, j]
-                                        )
-                                    new_q_own[j] = acc_q * inv_tf
-                            else:
-                                last_t = t if t >= 0 else int(stops[b]) - 1
-                                for j in range(C):
-                                    new_q_own[j] = law_own[last_t, s, j]
-                            for j in range(C):
-                                q_own[j] = new_q_own[j]
-                    else:
-                        prior_for_tot = 0.0
-                        for d in range(D):
-                            a_for[d] = 0.0
-                    for j in range(C):
-                        a_own[j] = new_own[j]
-                else:
-                    phi = survival[s, t]
-                    q = math.exp(-m * (1.0 - phi))
-                    p01 = -math.expm1(-m * (1.0 - phi))
-                    leave = p0 * (p01 / p1) if has_for else 1.0 - phi
-                    if has_for:
-                        p_surv = -math.expm1(-m * phi) / p1
-                        p_fresh = (1.0 - leave) - p_surv
-                        if p_fresh < 0.0:
-                            p_fresh = 0.0
-                    else:
-                        p_surv = 0.0
-                        p_fresh = 1.0 - leave
-
-                    for j in range(C):
-                        acc = 0.0
-                        for i in range(C):
-                            acc += a_own[i] * transition_own[t, s, i, j]
-                        own_tr[j] = acc
-                        new_own[j] = q * acc + leave * sum_for * law_own[t, s, j]
-
-                    if has_for and foreign_het_shift:
-                        stay_f = (1.0 - leave) * sum_for
-                        tot_f = p01 * sum_own + stay_f
-                        if tot_f > 0.0:
-                            inv_tf = 1.0 / tot_f
-                            for j in range(C):
-                                acc_q = 0.0
-                                for i in range(C):
-                                    acc_q += q_own[i] * transition_own[t, s, i, j]
-                                new_q_own[j] = (p01 * own_tr[j] + stay_f * acc_q) * inv_tf
-                        else:
-                            for j in range(C):
-                                new_q_own[j] = law_own[t, s, j]
-                        for j in range(C):
-                            q_own[j] = new_q_own[j]
-                    for j in range(C):
-                        a_own[j] = new_own[j]
-
-                    fresh_mass = p01 * sum_own + p_fresh * sum_for
-                    prior_for_tot = 0.0
-                    for d in range(D):
-                        val = p_surv * a_for[d] + fresh_mass * pi_d[d]
-                        a_for[d] = val
-                        prior_for_tot += val
-
-                if t < 0:
-                    for c in range(W):
-                        bin_R[k_off, c] = 1.0
-                    continue
-
-                g0 = gl[s, t, 0]
-                g1 = gl[s, t, 1]
-                g2 = gl[s, t, 2]
-                bg = cohort[s, t]
-                w00, w01, w10, w11 = configuration_weights(alt[x, t], alt[y, t], bool(same))
-                w00, w01, w10, w11 = misread_ordered(w00, w01, w10, w11, allele_misread)
-
-                p_pair = w00 * g0 + (w01 + w10) * g1 + w11 * g2
-                mixed = (1.0 - epsilon) * p_pair + epsilon * bg
-                if mixed <= 0.0:
-                    for c in range(C):
-                        bin_R[k_off, c] = 1.0
-                    bin_R[k_off, C] = 1.0 if has_for else 0.0
-                    continue
-
-                for c in range(C):
-                    num = (
-                        w00 * g0 * kappa_own[s, t, 0, c]
-                        + (w01 * kappa_own[s, t, 1, c] + w10 * kappa_own[s, t, 2, c]) * g1
-                        + w11 * g2 * kappa_own[s, t, 3, c]
-                    )
-                    rc = ((1.0 - epsilon) * num + epsilon * bg) / mixed
-                    bin_R[k_off, c] = rc
-                    a_own[c] *= rc
-
-                if not has_for:
-                    bin_R[k_off, C] = 0.0
-                elif foreign_het_shift and prior_for_tot > 0.0:
-                    inv_mix = 1.0 / mixed
-                    om_e = 1.0 - epsilon
-                    c_bg = (epsilon * bg) * inv_mix
-                    hom_ref = om_e * (w00 * g0 * r_ref[s, t, 0] + w11 * g2 * r_ref[s, t, 3]) * inv_mix
-                    hom_alt = om_e * (w00 * g0 * r_alt[s, t, 0] + w11 * g2 * r_alt[s, t, 3]) * inv_mix
-                    # F2: decompose heterozygous foreign emission on allele-loss sites into unmissed shifted
-                    # branch (1 - het_w) plus missed survivor homozygote branch (het_w * r_ref/r_alt[survivor]).
-                    ms = miss[t]
-                    het_w = 0.0
-                    survivor = np.int64(0)
-                    if ms != 0.0 and g1 > 0.0:
-                        if ms > 0.0:
-                            survivor = np.int64(0)
-                            het_w = min(1.0, ms * g0 / g1)
-                        else:
-                            survivor = np.int64(3)
-                            het_w = min(1.0, (-ms) * g2 / g1)
-                        het_miss_w = het_w * om_e * (w01 + w10) * g1 * inv_mix
-                        hom_ref += het_miss_w * r_ref[s, t, survivor]
-                        hom_alt += het_miss_w * r_alt[s, t, survivor]
-                    ls = loss_site[s, t]
-                    om_ls = 1.0 - ls
-                    het_ref_bar = 0.0
-                    het_alt_bar = 0.0
-                    for c in range(C):
-                        s1 = shift_h1[c]
-                        s2 = shift_h2[c]
-                        if het_w != 0.0:
-                            ks_c = het_w * kappa_own[s, t, survivor, c]
-                            ks_s1 = het_w * kappa_own[s, t, survivor, s1]
-                            ks_s2 = het_w * kappa_own[s, t, survivor, s2]
-                            k1c = max(0.0, kappa_own[s, t, 1, c] - ks_c)
-                            k2c = max(0.0, kappa_own[s, t, 2, c] - ks_c)
-                            k1_0 = ls * k1c + om_ls * max(0.0, kappa_own[s, t, 1, s1] - ks_s1)
-                            k1_1 = ls * k1c + om_ls * max(0.0, kappa_own[s, t, 1, s2] - ks_s2)
-                            k2_0 = ls * k2c + om_ls * max(0.0, kappa_own[s, t, 2, s2] - ks_s2)
-                            k2_1 = ls * k2c + om_ls * max(0.0, kappa_own[s, t, 2, s1] - ks_s1)
-                        else:
-                            k1_0 = ls * kappa_own[s, t, 1, c] + om_ls * kappa_own[s, t, 1, s1]
-                            k1_1 = ls * kappa_own[s, t, 1, c] + om_ls * kappa_own[s, t, 1, s2]
-                            k2_0 = ls * kappa_own[s, t, 2, c] + om_ls * kappa_own[s, t, 2, s2]
-                            k2_1 = ls * kappa_own[s, t, 2, c] + om_ls * kappa_own[s, t, 2, s1]
-                        hr = om_e * (w01 * k1_0 + w10 * k2_0) * g1 * inv_mix
-                        ha = om_e * (w01 * k1_1 + w10 * k2_1) * g1 * inv_mix
-                        het_ref_c[c] = hr
-                        het_alt_c[c] = ha
-                        het_ref_bar += q_own[c] * hr
-                        het_alt_bar += q_own[c] * ha
-                    ad_bar = 0.0
-                    inv_pft = 1.0 / prior_for_tot
-                    post_for_tot = 0.0
-                    for d in range(D):
-                        ad = alt[d, t]
-                        ad_bar += (a_for[d] * inv_pft) * ad
-                        ad_obs = allele_misread + (1.0 - 2.0 * allele_misread) * ad
-                        rf = (
-                            (1.0 - ad) * hom_ref + ad * hom_alt
-                            + (1.0 - ad_obs) * het_ref_bar + ad_obs * het_alt_bar
-                            + c_bg
-                        )
-                        val = a_for[d] * rf
-                        a_for[d] = val
-                        post_for_tot += val
-                    bin_R[k_off, C] = post_for_tot * inv_pft
-                    ad_obs_bar = allele_misread + (1.0 - 2.0 * allele_misread) * ad_bar
-                    hom_bar = (1.0 - ad_bar) * hom_ref + ad_bar * hom_alt
-                    q_tot = 0.0
-                    for c in range(C):
-                        qv = q_own[c] * (
-                            hom_bar + (1.0 - ad_obs_bar) * het_ref_c[c] + ad_obs_bar * het_alt_c[c] + c_bg
-                        )
-                        q_own[c] = qv
-                        q_tot += qv
-                    if q_tot > 0.0:
-                        inv_q = 1.0 / q_tot
-                        for c in range(C):
-                            q_own[c] *= inv_q
-                    else:
-                        for c in range(C):
-                            q_own[c] = law_own[t, s, c]
-                else:
-                    num_ref = (
-                        w00 * g0 * r_ref[s, t, 0]
-                        + (w01 * r_ref[s, t, 1] + w10 * r_ref[s, t, 2]) * g1
-                        + w11 * g2 * r_ref[s, t, 3]
-                    )
-                    num_alt = (
-                        w00 * g0 * r_alt[s, t, 0]
-                        + (w01 * r_alt[s, t, 1] + w10 * r_alt[s, t, 2]) * g1
-                        + w11 * g2 * r_alt[s, t, 3]
-                    )
-                    R_ref = ((1.0 - epsilon) * num_ref + epsilon * bg) / mixed
-                    R_alt = ((1.0 - epsilon) * num_alt + epsilon * bg) / mixed
-                    if prior_for_tot > 0.0:
-                        post_for_tot = 0.0
-                        for d in range(D):
-                            ad = alt[d, t]
-                            rf = ad * R_alt + (1.0 - ad) * R_ref
-                            val = a_for[d] * rf
-                            a_for[d] = val
-                            post_for_tot += val
-                        bin_R[k_off, C] = post_for_tot / prior_for_tot
-                    else:
-                        abg = alt[named, t]
-                        bin_R[k_off, C] = abg * R_alt + (1.0 - abg) * R_ref
-
-                tot = 0.0
-                for c in range(C):
-                    tot += a_own[c]
-                for d in range(D):
-                    tot += a_for[d]
-                if tot > 0.0:
-                    ll_untemp += math.log(tot)
-                    inv_t = 1.0 / tot
-                    for c in range(C):
-                        a_own[c] *= inv_t
-                    for d in range(D):
-                        a_for[d] *= inv_t
-                else:
-                    for c in range(C):
-                        a_own[c] = p0 * law_own[t, s, c]
-                    for d in range(D):
-                        a_for[d] = p1 * pi_d[d]
-
-            # Pass 2: compile W x W bin matrix at weight[s, b] (and weight2[s, b] when has_second is True)
-            n_str = 2 if has_second else 1
-            for str_i in range(n_str):
-                w_val = weight[s, b] if str_i == 0 else weight2[s, b]
-                current[:, :] = 0.0
-                for c in range(W):
-                    current[c, c] = 1.0
-                row_gauge[:] = 0.0
-                for k_off in range(klen):
-                    k = k0 + k_off
-                    t = int(sched_site[k])
-                    r_idx_run = int(sched_run[k])
-                    has_em = t >= 0
-                    if has_em:
-                        for j in range(W):
-                            rv = bin_R[k_off, j]
-                            weighted[j] = rv if w_val == 1.0 else (rv ** w_val if rv > 0.0 else 0.0)
-                    row_max[:] = 0.0
-                    for j in range(W):
-                        for r_idx in range(W):
-                            moved_m[j, r_idx] = 0.0
-                        if r_idx_run >= 0:
-                            for i in range(W):
-                                coeff = run_chain[r_idx_run, i, j]
-                                for r_idx in range(W):
-                                    moved_m[j, r_idx] += current[i, r_idx] * coeff
-                        else:
-                            for i in range(W):
-                                coeff = chain_trans[t, s, i, j]
-                                for r_idx in range(W):
-                                    moved_m[j, r_idx] += current[i, r_idx] * coeff
-                        if has_em:
-                            wj = weighted[j]
-                            for r_idx in range(W):
-                                v = moved_m[j, r_idx] * wj
-                                moved_m[j, r_idx] = v
-                                if v > row_max[r_idx]:
-                                    row_max[r_idx] = v
-                        else:
-                            for r_idx in range(W):
-                                v = moved_m[j, r_idx]
-                                if v > row_max[r_idx]:
-                                    row_max[r_idx] = v
-                    current, moved_m = moved_m, current
-                    for i in range(W):
-                        top = row_max[i]
-                        if top == 0.0:
-                            row_gauge[i] = -np.inf
-                        elif top < 1e-100 or top > 1e100 or k_off + 1 == klen:
-                            row_gauge[i] += math.log(top)
-                            inv_top = 1.0 / top
-                            for j in range(W):
-                                current[j, i] *= inv_top
-                gauge = -np.inf
-                for i in range(W):
-                    if row_gauge[i] > gauge:
-                        gauge = row_gauge[i]
-                if not math.isfinite(gauge):
-                    gauge = 0.0
-                if str_i == 0:
-                    for i in range(W):
-                        sc = math.exp(row_gauge[i] - gauge)
-                        for j in range(W):
-                            matrices[s, p, b, i, j] = current[j, i] * sc
-                    if any_temper1:
-                        apply_bin(matrices, s, p, b, False, id_perm, law_w1, mv_v, work_v, False)
-                        tempered = 0.0
-                        for c in range(W):
-                            tempered += mv_v[c]
-                        if tempered > 0.0:
-                            scales[s, p, b] = w_val * ll_untemp - math.log(tempered)
-                            inv_tm = 1.0 / tempered
-                            for c in range(W):
-                                law_w1[c] = mv_v[c] * inv_tm
-                        else:
-                            scales[s, p, b] = gauge
-                    else:
-                        scales[s, p, b] = gauge
-                else:
-                    for i in range(W):
-                        sc = math.exp(row_gauge[i] - gauge)
-                        for j in range(W):
-                            matrices2[s, p, b, i, j] = current[j, i] * sc
-                    if any_temper2:
-                        apply_bin(matrices2, s, p, b, False, id_perm, law_w2, mv_v, work_v, False)
-                        tempered = 0.0
-                        for c in range(W):
-                            tempered += mv_v[c]
-                        if tempered > 0.0:
-                            scales2[s, p, b] = w_val * ll_untemp - math.log(tempered)
-                            inv_tm = 1.0 / tempered
-                            for c in range(W):
-                                law_w2[c] = mv_v[c] * inv_tm
-                        else:
-                            scales2[s, p, b] = gauge
-                    else:
-                        scales2[s, p, b] = gauge
+        _compile_coherent_bins_task(
+            np.int64(task), stops, first, second, alt, transition_own, law_own, chain_trans,
+            kappa_own, r_ref, r_alt, loss_site, gl, cohort, miss, epsilon, allele_misread,
+            survival, foreign_depth, bypass, initial, weight, pi_d,
+            bin_k0, bin_k1, sched_site, sched_run, run_chain, run_for, run_fa, run_fv, run_ff,
+            matrices, scales, has_second, weight2, matrices2, scales2, foreign_het_shift,
+            np.int64(entry_t), np.int64(max_klen), shift_h2, shift_h1,
+        )
 
 
 def coherent_site_tables(

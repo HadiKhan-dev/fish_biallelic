@@ -112,13 +112,23 @@ def publish_contig(
     return product
 
 
-def _load_phase_chains(reader: ProductInputs, file: CheckpointFile, contig: str) -> PhasedSamples:
+def _load_phase_chains(
+    reader: ProductInputs, file: CheckpointFile, contig: str, *, phase_identity: str | None = None
+) -> PhasedSamples:
     """Selectively decode only the meiosis-chain and axis fields of PhasedSamples."""
     from ..phase import records as phase_records
 
-    request = reader.request(phase_records, "phase", contig)
-    payload = None if request is None else read_matching_header(
-        file, request.key, request.identity, _PHASE_RECOMBINATION_ITEMS, schemas=request.schema
+    if phase_identity is None:
+        request = reader.request(phase_records, "phase", contig)
+        key = None if request is None else request.key
+        identity = None if request is None else request.identity
+        schema = None if request is None else request.schema
+    else:
+        key = phase_records.KEY
+        identity = phase_identity
+        schema = phase_records.PhasedSamplesAdapter.schema
+    payload = None if (key is None or identity is None or schema is None) else read_matching_header(
+        file, key, identity, _PHASE_RECOMBINATION_ITEMS, schemas=schema
     )
     if payload is None:
         raise SettingsError(f"{contig}: required publication is missing")
@@ -144,13 +154,23 @@ def _load_phase_chains(reader: ProductInputs, file: CheckpointFile, contig: str)
     )
 
 
-def _load_pedigree_edges(reader: ProductInputs, store: CheckpointStore) -> ParentEdges:
+def _load_pedigree_edges(
+    reader: ProductInputs, store: CheckpointStore, *, pedigree_identity: str | None = None
+) -> ParentEdges:
     """Selectively decode only ParentEdges from the checked pedigree publication."""
     from ..pedigree import records as pedigree_records
 
-    request = reader.request(pedigree_records, "pedigree", None)
-    payload = None if request is None else read_matching_header(
-        store.run, request.key, request.identity, ("edges",), schemas=request.schema
+    if pedigree_identity is None:
+        request = reader.request(pedigree_records, "pedigree", None)
+        key = None if request is None else request.key
+        identity = None if request is None else request.identity
+        schema = None if request is None else request.schema
+    else:
+        key = pedigree_records.PRODUCT
+        identity = pedigree_identity
+        schema = pedigree_records.PedigreeAdapter.schema
+    payload = None if (key is None or identity is None or schema is None) else read_matching_header(
+        store.run, key, identity, ("edges",), schemas=schema
     )
     if payload is None or "edges" not in payload:
         raise SettingsError("None: required publication is missing")
@@ -169,7 +189,7 @@ def run(
     reader, store = task_inputs(root)
     file = store.contig(contig)
     reverse = reader.manifest["ties"]["reverse"]
-    expected = records.expected(
+    expected, bound = records.expected_with_inputs(
         store,
         reader.manifest,
         product="recombination",
@@ -186,8 +206,10 @@ def run(
 
     # Verify/publish the persistent binding before decoding upstream arrays.
     records.bind(file, expected)
-    phase = _load_phase_chains(reader, file, contig)
-    edges = _load_pedigree_edges(reader, store)
+    phase = _load_phase_chains(reader, file, contig, phase_identity=bound.get("phase_identity"))
+    edges = bound.get("edges")
+    if edges is None:
+        edges = _load_pedigree_edges(reader, store, pedigree_identity=bound.get("pedigree_identity"))
     publish_contig(
         file,
         phase,

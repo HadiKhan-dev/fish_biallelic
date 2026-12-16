@@ -108,9 +108,10 @@ SETTING_REVERSE = 12  # 1.0 under the explicitly supplied reverse policy
 SETTING_MULTIMODAL_NATS = 13
 
 # Shared DSL fragments for overload declarations.
-_FB = ("f64[2]:A, b[1]:A, f64[3]:A|f64[3], f64[2]:A", "f64[2], b[1], f64[3], f64[2]")
+_FB = ("f64[2]:A, b[1]:A, f64[3], f64[2]:A", "f64[2], b[1], f64[3], f64[2]")
 _CORE = "f64[1], f64[3], f64[4], f64[1], b[1], b[1], b"
 _GUARD = "f64[1], f64[3], f64[4], f64[1], b[1]"
+_FAC = "f64[3], f64[2]"
 
 
 def _fb(tail: str = "") -> tuple[str, ...]:
@@ -206,7 +207,7 @@ def _feedback_evidence(gl, e):
     return not np.max(e) - np.min(e) < FEEDBACK_UNIFORM_TOLERANCE
 
 
-@kernel(overloads="f64[1], f64[2]:A|f64[2], f64, f64, i8[1], i64[1], f64[1], f64[2]", cache=True, nogil=True)
+@kernel(overloads="f64[1], f64[2], f64, f64, i8[1], i64[1], f64[1], f64[2]", cache=True, nogil=True)
 def _feedback_quadratic(e, w, q0, q2, fixed, bit_index, unary, coupling):
     """One sample's quadratic over the K founder alleles with a background state."""
     k = len(unary)
@@ -225,7 +226,7 @@ def _feedback_quadratic(e, w, q0, q2, fixed, bit_index, unary, coupling):
     return constant
 
 
-@kernel(overloads="f64[2]:A|f64[2], i64, f64[1], f64[1], f64", cache=True, nogil=True)
+@kernel(overloads="f64[2], i64, f64[1], f64[1], f64", cache=True, nogil=True)
 def _carrier_support(w, k, support, carried_mass, half_band):
     """Carrier support of each founder from one sample's pair weights (in place)."""
     inside = 0
@@ -326,7 +327,6 @@ def _feedback_quadratics_and_guard(gl, observed, weights, cohort, half_band):
     return constants, unaries, couplings, use, sample_guarded, any_guarded, support, carried_mass, inside
 
 
-@kernel(overloads=_fb("f64"), cache=True, nogil=True)
 def _feedback_quadratics(gl, observed, weights, cohort, half_band):
     """Per-sample quadratics, carrier count and mass, and carrier decisions inside half_band."""
     constants, unaries, couplings, use, _, _, support, carried_mass, inside = _feedback_quadratics_and_guard(
@@ -335,19 +335,38 @@ def _feedback_quadratics(gl, observed, weights, cohort, half_band):
     return constants, unaries, couplings, use, support, carried_mass, inside
 
 
+@kernel(overloads="f64[2], f64[1], i64, f64[3]", cache=True, inline="always", nogil=True)
+def _fill_pos_pair_sample(w, e_s, k, p_s):
+    """Fill strict upper-triangular non-negative pairwise terms ``p_s[i, j, c] = (w[i, j] + w[j, i]) * e_s[c]``."""
+    e0, e1, e2 = e_s[0], e_s[1], e_s[2]
+    for i in range(k):
+        for j in range(i + 1, k):
+            mass = w[i, j] + w[j, i]
+            p_s[i, j, 0] = mass * e0
+            p_s[i, j, 1] = mass * e1
+            p_s[i, j, 2] = mass * e2
+
+
 @kernel(overloads=_fb("b[1]"), cache=True, nogil=True)
-def _feedback_positive_terms_masked(gl, observed, weights, cohort, sample_mask):
-    """Build exact non-negative (c0, u_pos, p_pos, scales) only for samples in ``sample_mask`` (A15-13)."""
+def _feedback_positive_terms_factorized(gl, observed, weights, cohort, sample_mask):
+    """Build exact non-negative ``(c0, u_pos, e_norm, scales)`` for ``sample_mask`` without materializing ``p_pos``.
+
+    Consumers reconstruct the single-sample ``(k, k, 3)`` upper triangle on demand from shared ``weights[sample]``
+    and ``e_norm[sample]`` only when a sample actually trips the cancellation guard (saves ``O(N * K^2)`` = 54 MB/thread).
+    """
     n, s, _ = weights.shape
     k = s - 1
     c0 = np.zeros(n)
     u_pos = np.zeros((n, k, 2))
-    p_pos = np.zeros((n, k, k, 3))
+    e_norm = np.zeros((n, 3))
     scales = np.zeros(n)
     e = np.empty(3)
     for sample in range(n):
         if not sample_mask[sample] or not observed[sample] or not _feedback_evidence(gl[sample], e):
             continue
+        e_norm[sample, 0] = e[0]
+        e_norm[sample, 1] = e[1]
+        e_norm[sample, 2] = e[2]
         w = weights[sample]
         hi = max(e[0], e[1], e[2])
         w_sum = 0.0
@@ -365,21 +384,31 @@ def _feedback_positive_terms_masked(gl, observed, weights, cohort, sample_mask):
             mass_bg = w[i, k] + w[k, i]
             u_pos[sample, i, 0] = mass_bg * f0 + w[i, i] * e[0]
             u_pos[sample, i, 1] = mass_bg * f1 + w[i, i] * e[2]
-            for j in range(i + 1, k):
-                mass = w[i, j] + w[j, i]
-                p_pos[sample, i, j, 0] = mass * e[0]
-                p_pos[sample, i, j, 1] = mass * e[1]
-                p_pos[sample, i, j, 2] = mass * e[2]
+    return c0, u_pos, e_norm, scales
+
+
+def _feedback_positive_terms_masked(gl, observed, weights, cohort, sample_mask):
+    """Build exact non-negative (c0, u_pos, p_pos, scales) only for samples in ``sample_mask`` (A15-13)."""
+    n, s, _ = weights.shape
+    k = s - 1
+    c0, u_pos, e_norm, scales = _feedback_positive_terms_factorized(gl, observed, weights, cohort, sample_mask)
+    p_pos = np.zeros((n, k, k, 3), dtype=np.float64)
+    if k >= 2:
+        active = np.flatnonzero(scales > 0.0)
+        if active.size:
+            iu, ju = np.triu_indices(k, 1)
+            w_act = weights[active]
+            mass = w_act[:, iu, ju] + w_act[:, ju, iu]
+            p_pos[active[:, None], iu[None, :], ju[None, :]] = mass[:, :, None] * e_norm[active, None, :]
     return c0, u_pos, p_pos, scales
 
 
-@kernel(overloads=_fb(), cache=True, nogil=True)
 def _feedback_positive_terms(gl, observed, weights, cohort):
     """Build exact non-negative (c0, u_pos, p_pos, scales) for all observed informative samples."""
     return _feedback_positive_terms_masked(gl, observed, weights, cohort, np.ones(len(observed), np.bool_))
 
 
-@kernel(overloads="f64, f64[2], f64[3], i8[1]|i64[1]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64, f64[2], f64[3], i64[1]", cache=True, inline="always", nogil=True)
 def _eval_positive(c0_s, u_s, p_s, b):
     """Exact non-negative sum Q_s(b) = c0 + sum_i U[i, b_i] + sum_{i<j} P[i, j, b_i + b_j] (zero subtraction)."""
     m = len(b)
@@ -416,7 +445,7 @@ def _collect_pos_sparse(u_s, p_s, nz_u, nz_a, nz_b):
 
 
 @kernel(
-    overloads="f64, f64[2], f64[3], i64[1], i64, i64[1], i64[1], i64, i8[1]|i64[1]",
+    overloads="f64, f64[2], f64[3], i64[1], i64, i64[1], i64[1], i64, i64[1]",
     cache=True, inline="always", nogil=True,
 )
 def _eval_positive_sparse(c0_s, u_s, p_s, nz_u, nu, nz_a, nz_b, np_cnt, b):
@@ -625,9 +654,14 @@ def _positive_quadratic_values(c0_r, u_r, p_r, result, d0, d1):
             result[width + code] = rv + d1[code]
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], f64[1]", cache=True, nogil=True)
-def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, settings):
-    """Unified damped loopy BP with exact O(N m^2) 2D prefix/suffix LSE guarded fallback (A15-13, A15-15)."""
+@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], f64[1], {_FAC}", cache=True, nogil=True)
+def _loopy_bp_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, settings, weights, e_norm):
+    """Unified damped loopy BP with exact O(N m^2) 2D prefix/suffix LSE guarded fallback (A15-13, A15-15).
+
+    Stores sparse pair indices only up to ``m`` per sample (``nz_pa/nz_pb`` are only read when ``n_sp <= m``,
+    ``int32``) and reuses single-sample ``(m, m, 3)`` ``p_tmp`` and ``log_p_pair`` scratch (avoiding
+    ``O(N * m^2)`` ``all_log_p`` and ``nz_pa/nz_pb`` per-thread buffers).
+    """
     n, m = unaries.shape
     damping = settings[SETTING_BP_DAMPING]
     tolerance = settings[SETTING_BP_TOLERANCE]
@@ -636,14 +670,16 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
     belief = np.empty(m)
     field = np.empty(m)
     max_pairs = m * (m - 1) // 2
+    use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
 
-    # Lazily populated per-sample metadata and log caches (allocated only on first actual < guard hit).
+    # Lazily populated per-sample metadata and single-sample log scratch (allocated only on first < guard hit).
     meta_ready = False
     sample_meta_ready = np.empty(0, np.bool_)
     sample_lin_ok = np.empty(0, np.bool_)
-    nz_pa = np.empty((0, 0), np.int64)
-    nz_pb = np.empty((0, 0), np.int64)
+    nz_pa = np.empty((0, 0), np.int32)
+    nz_pb = np.empty((0, 0), np.int32)
     nz_p_len = np.empty(0, np.int64)
+    p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     q_bel = np.empty(0)
     eu_lin = np.empty(0)
     pref_ul = np.empty(0)
@@ -655,11 +691,9 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
     row_suff_l = np.empty((0, 0))
 
     log_caches_ready = False
-    sample_log_ready = np.empty(0, np.bool_)
-    all_log_c0 = np.empty(0)
-    all_log_u0 = np.empty((0, 0))
-    all_log_u1 = np.empty((0, 0))
-    all_log_p = np.empty((0, 0, 0, 0))
+    log_u0 = np.empty(0)
+    log_u1 = np.empty(0)
+    log_p_pair = np.empty((0, 0, 0))
     log_p = np.empty(0)
     log_q = np.empty(0)
     log_eu = np.empty(0)
@@ -696,6 +730,7 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
             use_g = guarded and sample_guarded[sample]
             guard = POLYNOMIAL_CANCELLATION * scales[sample] if use_g else -1.0
             have_iter_pos = False
+            have_p_s = False
             use_lin_pos = False
             use_sparse = False
             n_sp = 0
@@ -707,8 +742,8 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                     if not meta_ready:
                         sample_meta_ready = np.zeros(n, np.bool_)
                         sample_lin_ok = np.zeros(n, np.bool_)
-                        nz_pa = np.empty((n, max(1, max_pairs)), np.int64)
-                        nz_pb = np.empty((n, max(1, max_pairs)), np.int64)
+                        nz_pa = np.empty((n, max(1, m)), np.int32)
+                        nz_pb = np.empty((n, max(1, m)), np.int32)
                         nz_p_len = np.zeros(n, np.int64)
                         q_bel = np.empty(m)
                         eu_lin = np.empty(m)
@@ -720,6 +755,10 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                         tri_right_l = np.empty(m + 1)
                         row_suff_l = np.empty((m, m + 1))
                         meta_ready = True
+                    if use_fac and not have_p_s:
+                        _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                        have_p_s = True
+                    p_s = p_tmp if use_fac else p_pos[sample]
                     if not sample_meta_ready[sample]:
                         min_pos = np.inf
                         c0_s = c0[sample]
@@ -734,9 +773,9 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                             if u1 > 0.0 and u1 < min_pos:
                                 min_pos = u1
                             for k in range(j + 1, m):
-                                p0 = p_pos[sample, j, k, 0]
-                                p1 = p_pos[sample, j, k, 1]
-                                p2 = p_pos[sample, j, k, 2]
+                                p0 = p_s[j, k, 0]
+                                p1 = p_s[j, k, 1]
+                                p2 = p_s[j, k, 2]
                                 if p0 > 0.0 or p1 > 0.0 or p2 > 0.0:
                                     if p0 > 0.0 and p0 < min_pos:
                                         min_pos = p0
@@ -744,8 +783,9 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                         min_pos = p1
                                     if p2 > 0.0 and p2 < min_pos:
                                         min_pos = p2
-                                    nz_pa[sample, cnt_p] = j
-                                    nz_pb[sample, cnt_p] = k
+                                    if cnt_p < m:
+                                        nz_pa[sample, cnt_p] = j
+                                        nz_pb[sample, cnt_p] = k
                                     cnt_p += 1
                         nz_p_len[sample] = cnt_p
                         sample_lin_ok[sample] = (min_pos >= 1e-50) and (scales[sample] <= 1e100)
@@ -773,14 +813,14 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 suff_ul[j] = suff_ul[j + 1] + eu_lin[j]
                             if use_sparse:
                                 for e in range(n_sp):
-                                    ja = nz_pa[sample, e]
-                                    kb = nz_pb[sample, e]
+                                    ja = np.int64(nz_pa[sample, e])
+                                    kb = np.int64(nz_pb[sample, e])
                                     pj, qj = belief[ja], q_bel[ja]
                                     pk, qk = belief[kb], q_bel[kb]
                                     ep_sp[e] = (
-                                        (qj * qk) * p_pos[sample, ja, kb, 0]
-                                        + (qj * pk + pj * qk) * p_pos[sample, ja, kb, 1]
-                                        + (pj * pk) * p_pos[sample, ja, kb, 2]
+                                        (qj * qk) * p_s[ja, kb, 0]
+                                        + (qj * pk + pj * qk) * p_s[ja, kb, 1]
+                                        + (pj * pk) * p_s[ja, kb, 2]
                                     )
                             else:
                                 for j in range(m):
@@ -788,9 +828,9 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                     for k in range(j + 1, m):
                                         pk, qk = belief[k], q_bel[k]
                                         ep_lin[j, k] = (
-                                            (qj * qk) * p_pos[sample, j, k, 0]
-                                            + (qj * pk + pj * qk) * p_pos[sample, j, k, 1]
-                                            + (pj * pk) * p_pos[sample, j, k, 2]
+                                            (qj * qk) * p_s[j, k, 0]
+                                            + (qj * pk + pj * qk) * p_s[j, k, 1]
+                                            + (pj * pk) * p_s[j, k, 2]
                                         )
                                 tri_left_l[0] = 0.0
                                 if m > 0:
@@ -813,11 +853,9 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                         else:
                             # Exact log-space O(m^2) fallback for extreme |x| > 250 or tiny terms < 1e-50.
                             if not log_caches_ready:
-                                sample_log_ready = np.zeros(n, np.bool_)
-                                all_log_c0 = np.empty(n)
-                                all_log_u0 = np.empty((n, m))
-                                all_log_u1 = np.empty((n, m))
-                                all_log_p = np.empty((n, m, m, 3))
+                                log_u0 = np.empty(m)
+                                log_u1 = np.empty(m)
+                                log_p_pair = np.empty((m, m, 3))
                                 log_p = np.empty(m)
                                 log_q = np.empty(m)
                                 log_eu = np.empty(m)
@@ -829,32 +867,21 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 tri_right = np.empty(m + 1)
                                 row_suff = np.empty((m, m + 1))
                                 log_caches_ready = True
-                            if not sample_log_ready[sample]:
-                                c0_s = c0[sample]
-                                all_log_c0[sample] = math.log(c0_s) if c0_s > 0.0 else -np.inf
-                                for j in range(m):
-                                    u0 = u_pos[sample, j, 0]
-                                    u1 = u_pos[sample, j, 1]
-                                    all_log_u0[sample, j] = math.log(u0) if u0 > 0.0 else -np.inf
-                                    all_log_u1[sample, j] = math.log(u1) if u1 > 0.0 else -np.inf
-                                    for k in range(j + 1, m):
-                                        p0 = p_pos[sample, j, k, 0]
-                                        p1 = p_pos[sample, j, k, 1]
-                                        p2 = p_pos[sample, j, k, 2]
-                                        all_log_p[sample, j, k, 0] = math.log(p0) if p0 > 0.0 else -np.inf
-                                        all_log_p[sample, j, k, 1] = math.log(p1) if p1 > 0.0 else -np.inf
-                                        all_log_p[sample, j, k, 2] = math.log(p2) if p2 > 0.0 else -np.inf
-                                sample_log_ready[sample] = True
-                            log_c0 = all_log_c0[sample]
+                            c0_s = c0[sample]
+                            log_c0 = math.log(c0_s) if c0_s > 0.0 else -np.inf
                             pref_u[0] = -np.inf
                             for j in range(m):
+                                u0 = u_pos[sample, j, 0]
+                                u1 = u_pos[sample, j, 1]
+                                lu0 = math.log(u0) if u0 > 0.0 else -np.inf
+                                lu1 = math.log(u1) if u1 > 0.0 else -np.inf
+                                log_u0[j] = lu0
+                                log_u1[j] = lu1
                                 xj = total[j] - message[sample, j]
                                 lpj = _log_sigmoid(xj)
                                 lqj = _log_sigmoid(-xj)
                                 log_p[j] = lpj
                                 log_q[j] = lqj
-                                lu0 = all_log_u0[sample, j]
-                                lu1 = all_log_u1[sample, j]
                                 eu = _lse2(lqj + lu0, lpj + lu1)
                                 log_eu[j] = eu
                                 pref_u[j + 1] = _lse2(pref_u[j], eu)
@@ -863,20 +890,32 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 suff_u[j] = _lse2(suff_u[j + 1], log_eu[j])
                             if use_sparse:
                                 for e in range(n_sp):
-                                    ja = nz_pa[sample, e]
-                                    kb = nz_pb[sample, e]
-                                    log_ep_sp[e] = _log_pair_ev(
-                                        log_p[ja], log_q[ja], log_p[kb], log_q[kb],
-                                        all_log_p[sample, ja, kb, 0], all_log_p[sample, ja, kb, 1], all_log_p[sample, ja, kb, 2],
-                                    )
+                                    ja = np.int64(nz_pa[sample, e])
+                                    kb = np.int64(nz_pb[sample, e])
+                                    p0 = p_s[ja, kb, 0]
+                                    p1 = p_s[ja, kb, 1]
+                                    p2 = p_s[ja, kb, 2]
+                                    lp0 = math.log(p0) if p0 > 0.0 else -np.inf
+                                    lp1 = math.log(p1) if p1 > 0.0 else -np.inf
+                                    lp2 = math.log(p2) if p2 > 0.0 else -np.inf
+                                    log_p_pair[ja, kb, 0] = lp0
+                                    log_p_pair[ja, kb, 1] = lp1
+                                    log_p_pair[ja, kb, 2] = lp2
+                                    log_ep_sp[e] = _log_pair_ev(log_p[ja], log_q[ja], log_p[kb], log_q[kb], lp0, lp1, lp2)
                             else:
                                 for j in range(m):
                                     lpj, lqj = log_p[j], log_q[j]
                                     for k in range(j + 1, m):
-                                        log_ep[j, k] = _log_pair_ev(
-                                            lpj, lqj, log_p[k], log_q[k],
-                                            all_log_p[sample, j, k, 0], all_log_p[sample, j, k, 1], all_log_p[sample, j, k, 2],
-                                        )
+                                        p0 = p_s[j, k, 0]
+                                        p1 = p_s[j, k, 1]
+                                        p2 = p_s[j, k, 2]
+                                        lp0 = math.log(p0) if p0 > 0.0 else -np.inf
+                                        lp1 = math.log(p1) if p1 > 0.0 else -np.inf
+                                        lp2 = math.log(p2) if p2 > 0.0 else -np.inf
+                                        log_p_pair[j, k, 0] = lp0
+                                        log_p_pair[j, k, 1] = lp1
+                                        log_p_pair[j, k, 2] = lp2
+                                        log_ep[j, k] = _log_pair_ev(lpj, lqj, log_p[k], log_q[k], lp0, lp1, lp2)
                                 tri_left[0] = -np.inf
                                 if m > 0:
                                     tri_left[1] = -np.inf
@@ -903,15 +942,15 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                             v0 = base_i + u_pos[sample, i, 0]
                             v1 = base_i + u_pos[sample, i, 1]
                             for e in range(n_sp):
-                                ja = nz_pa[sample, e]
-                                kb = nz_pb[sample, e]
+                                ja = np.int64(nz_pa[sample, e])
+                                kb = np.int64(nz_pb[sample, e])
                                 if ja != i and kb != i:
                                     v0 += ep_sp[e]
                                     v1 += ep_sp[e]
                                 else:
                                     other = kb if ja == i else ja
-                                    v0 += q_bel[other] * p_pos[sample, ja, kb, 0] + belief[other] * p_pos[sample, ja, kb, 1]
-                                    v1 += q_bel[other] * p_pos[sample, ja, kb, 1] + belief[other] * p_pos[sample, ja, kb, 2]
+                                    v0 += q_bel[other] * p_s[ja, kb, 0] + belief[other] * p_s[ja, kb, 1]
+                                    v1 += q_bel[other] * p_s[ja, kb, 1] + belief[other] * p_s[ja, kb, 2]
                         else:
                             rect_i = 0.0
                             if i + 1 < m:
@@ -924,8 +963,8 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 if j == i:
                                     continue
                                 lo, hi = (i, j) if i < j else (j, i)
-                                v0 += q_bel[j] * p_pos[sample, lo, hi, 0] + belief[j] * p_pos[sample, lo, hi, 1]
-                                v1 += q_bel[j] * p_pos[sample, lo, hi, 1] + belief[j] * p_pos[sample, lo, hi, 2]
+                                v0 += q_bel[j] * p_s[lo, hi, 0] + belief[j] * p_s[lo, hi, 1]
+                                v1 += q_bel[j] * p_s[lo, hi, 1] + belief[j] * p_s[lo, hi, 2]
                         value = math.log(max(v1, _TINY)) - math.log(max(v0, _TINY))
                     else:
                         base_i = _lse2(log_c0, _lse2(pref_u[i], suff_u[i + 1]))
@@ -937,16 +976,16 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                             base_i = _lse2(base_i, _lse2(_lse2(tri_left[i], tri_right[i + 1]), rect_i))
                         m0, s0 = (base_i, 1.0) if base_i > -np.inf else (-np.inf, 0.0)
                         m1, s1 = m0, s0
-                        lu0_i = all_log_u0[sample, i]
-                        lu1_i = all_log_u1[sample, i]
+                        lu0_i = log_u0[i]
+                        lu1_i = log_u1[i]
                         if lu0_i > -np.inf:
                             m0, s0 = _lse_acc(m0, s0, lu0_i)
                         if lu1_i > -np.inf:
                             m1, s1 = _lse_acc(m1, s1, lu1_i)
                         if use_sparse:
                             for e in range(n_sp):
-                                ja = nz_pa[sample, e]
-                                kb = nz_pb[sample, e]
+                                ja = np.int64(nz_pa[sample, e])
+                                kb = np.int64(nz_pb[sample, e])
                                 if ja != i and kb != i:
                                     tep = log_ep_sp[e]
                                     if tep > -np.inf:
@@ -955,8 +994,8 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                 else:
                                     other = kb if ja == i else ja
                                     m0, s0, m1, s1 = _accum_log_pair_msg(
-                                        all_log_p[sample, ja, kb, 0], all_log_p[sample, ja, kb, 1],
-                                        all_log_p[sample, ja, kb, 2], log_p[other], log_q[other], m0, s0, m1, s1,
+                                        log_p_pair[ja, kb, 0], log_p_pair[ja, kb, 1],
+                                        log_p_pair[ja, kb, 2], log_p[other], log_q[other], m0, s0, m1, s1,
                                     )
                         else:
                             for j in range(m):
@@ -964,8 +1003,8 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
                                     continue
                                 lo, hi = (i, j) if i < j else (j, i)
                                 m0, s0, m1, s1 = _accum_log_pair_msg(
-                                    all_log_p[sample, lo, hi, 0], all_log_p[sample, lo, hi, 1],
-                                    all_log_p[sample, lo, hi, 2], log_p[j], log_q[j], m0, s0, m1, s1,
+                                    log_p_pair[lo, hi, 0], log_p_pair[lo, hi, 1],
+                                    log_p_pair[lo, hi, 2], log_p[j], log_q[j], m0, s0, m1, s1,
                                 )
                         v0 = m0 + math.log(s0) if s0 > 0.0 else _LOG_TINY
                         v1 = m1 + math.log(s1) if s1 > 0.0 else _LOG_TINY
@@ -987,28 +1026,36 @@ def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
     return total, converged, iterations
 
 
-@kernel(overloads="f64[1], f64[2], f64[3], b[1], f64[1], f64[1]", cache=True, nogil=True)
+def _loopy_bp_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, settings):
+    """Unified damped loopy BP with dense ``p_pos`` (backwards-compatible wrapper)."""
+    return _loopy_bp_impl(
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(guarded),
+        prior, settings, np.empty((0, 0, 0)), np.empty((0, 0)),
+    )
+
+
 def _loopy_bp(constants, unaries, couplings, use, prior, settings):
     """Belief log-odds from damped flooding loopy BP (unguarded fast path)."""
-    c0, u_pos, p_pos, scales = _empty_guard()
-    return _loopy_bp_core(
-        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.empty(0, np.bool_), np.bool_(False), prior, settings,
+    return _loopy_bp_impl(
+        constants, unaries, couplings, np.empty(0), np.empty((0, 0, 0)), np.empty((0, 0, 0, 0)), np.empty(0),
+        use, np.empty(0, np.bool_), np.bool_(False), prior, settings, np.empty((0, 0, 0)), np.empty((0, 0)),
     )
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_GUARD}, f64[1], f64[1]", cache=True, nogil=True)
 def _loopy_bp_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, settings):
     """Damped loopy BP with exact O(N m^2) log-space cancellation guard."""
-    return _loopy_bp_core(
+    return _loopy_bp_impl(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.ones(len(use), np.bool_),
-        np.bool_(True), prior, settings,
+        np.bool_(True), prior, settings, np.empty((0, 0, 0)), np.empty((0, 0)),
     )
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, i8[1]|i64[1], f64[1], f64[2]", cache=True, nogil=True)
-def _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field):
+@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, i64[1], f64[1], f64[2], {_FAC}", cache=True, nogil=True)
+def _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field, weights, e_norm):
     """Unified exact local fields and optionally cancellation-guarded base[n] = Q_n(b)."""
     n, m = unaries.shape
+    use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
+    p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     for sample in range(n):
         if not use[sample]:
             continue
@@ -1025,11 +1072,24 @@ def _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, 
                     if b[j]:
                         value += couplings[sample, i, j]
         if guarded and sample_guarded[sample] and value < POLYNOMIAL_CANCELLATION * scales[sample]:
-            value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+            if use_fac:
+                _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                p_s = p_tmp
+            else:
+                p_s = p_pos[sample]
+            value = _eval_positive(c0[sample], u_pos[sample], p_s, b)
         base[sample] = value
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_GUARD}, i64[1], f64[1], f64[2]", cache=True, nogil=True)
+def _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field):
+    """Unified exact local fields with dense ``p_pos`` (backwards-compatible wrapper)."""
+    b_i64 = b if b.dtype == np.int64 else np.ascontiguousarray(b, dtype=np.int64)
+    _local_fields_impl(
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(guarded),
+        b_i64, base, field, np.empty((0, 0, 0)), np.empty((0, 0)),
+    )
+
+
 def _local_fields_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, base, field):
     _local_fields_core(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.ones(len(use), np.bool_),
@@ -1038,10 +1098,10 @@ def _local_fields_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scale
 
 
 @kernel(
-    overloads=f"f64[3], {_CORE}, f64[1], i8[1]|i64[1], f64[1], f64[2], f64[1], f64[2], f64[2]",
+    overloads=f"f64[3], {_CORE}, f64[1], i64[1], f64[1], f64[2], f64[1], f64[2], f64[2], {_FAC}",
     cache=True, nogil=True,
 )
-def _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle):
+def _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, weights, e_norm):
     """Single- and pair-flip log-posterior gains plus saddle matrix in O(N m^2) (unguarded and guarded)."""
     n, m = field.shape
     for i in range(m):
@@ -1051,6 +1111,8 @@ def _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
             pair[i, j] = sign * prior[i] + (1.0 - 2.0 * b[j]) * prior[j]
             saddle[i, j] = 0.0
     log_single = np.empty(m)
+    use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
+    p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     nz_u = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
     nz_a = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
     nz_b = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
@@ -1080,19 +1142,24 @@ def _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
                     flipped = q_single[i]
                 else:
                     if pos_mode == 0:
-                        nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_pos[sample], nz_u, nz_a, nz_b)
+                        if use_fac:
+                            _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                        p_s = p_tmp if use_fac else p_pos[sample]
+                        nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_s, nz_u, nz_a, nz_b)
                         pos_mode = 1 if nu >= 0 else 2
+                    else:
+                        p_s = p_tmp if use_fac else p_pos[sample]
                     if pos_mode == 1:
                         b[i] = 1 - b[i]
-                        flipped = _eval_positive_sparse(c0[sample], u_pos[sample], p_pos[sample], nz_u, nu, nz_a, nz_b, np_cnt, b)
+                        flipped = _eval_positive_sparse(c0[sample], u_pos[sample], p_s, nz_u, nu, nz_a, nz_b, np_cnt, b)
                         b[i] = 1 - b[i]
                     elif dense_hits + 1 < _DENSE_TABLE_HITS:
                         dense_hits += 1
                         b[i] = 1 - b[i]
-                        flipped = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+                        flipped = _eval_positive(c0[sample], u_pos[sample], p_s, b)
                         b[i] = 1 - b[i]
                     else:
-                        _build_pos_flip_tables(c0[sample], u_pos[sample], p_pos[sample], b, q_single, q_pair, m_mat, tmp, w1)
+                        _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
                         pos_mode = 3
                         flipped = q_single[i]
             else:
@@ -1112,23 +1179,28 @@ def _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
                         value = q_pair[i, j]
                     else:
                         if pos_mode == 0:
-                            nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_pos[sample], nz_u, nz_a, nz_b)
+                            if use_fac:
+                                _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                            p_s = p_tmp if use_fac else p_pos[sample]
+                            nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_s, nz_u, nz_a, nz_b)
                             pos_mode = 1 if nu >= 0 else 2
+                        else:
+                            p_s = p_tmp if use_fac else p_pos[sample]
                         if pos_mode == 1:
                             b[i] = 1 - b[i]
                             b[j] = 1 - b[j]
-                            value = _eval_positive_sparse(c0[sample], u_pos[sample], p_pos[sample], nz_u, nu, nz_a, nz_b, np_cnt, b)
+                            value = _eval_positive_sparse(c0[sample], u_pos[sample], p_s, nz_u, nu, nz_a, nz_b, np_cnt, b)
                             b[j] = 1 - b[j]
                             b[i] = 1 - b[i]
                         elif dense_hits + 1 < _DENSE_TABLE_HITS:
                             dense_hits += 1
                             b[i] = 1 - b[i]
                             b[j] = 1 - b[j]
-                            value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+                            value = _eval_positive(c0[sample], u_pos[sample], p_s, b)
                             b[j] = 1 - b[j]
                             b[i] = 1 - b[i]
                         else:
-                            _build_pos_flip_tables(c0[sample], u_pos[sample], p_pos[sample], b, q_single, q_pair, m_mat, tmp, w1)
+                            _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
                             pos_mode = 3
                             value = q_pair[i, j]
                 l11 = math.log(max(value, _TINY))
@@ -1137,10 +1209,22 @@ def _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, g
 
 
 @kernel(
-    overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i8[1]|i64[1], f64[1], f64[2], f64[1], f64[2], f64[2], f64[1]",
+    overloads=f"f64[3], {_CORE}, f64[1], i8[1]|i64[1], f64[1], f64[2], f64[1], f64[2], f64[2]",
     cache=True, nogil=True,
 )
-def _ascend_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, settings):
+def _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle):
+    """Single- and pair-flip gains with dense ``p_pos`` (backwards-compatible wrapper)."""
+    _flip_gains_impl(
+        couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b.astype(np.int64), base, field,
+        single, pair, saddle, np.empty((0, 0, 0)), np.empty((0, 0)),
+    )
+
+
+@kernel(
+    overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i64[1], f64[1], f64[2], f64[1], f64[2], f64[2], f64[1], {_FAC}",
+    cache=True, nogil=True,
+)
+def _ascend_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, settings, weights, e_norm):
     """Unified steepest single/pair-flip ascent of b in place; base, field, single, pair, saddle end at b."""
     m = len(b)
     limit = int(settings[SETTING_ASCENT_BACKSTOP])
@@ -1149,8 +1233,8 @@ def _ascend_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, s
     steps = 0
     backstop = False
     while True:
-        _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field)
-        _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle)
+        _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field, weights, e_norm)
+        _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, weights, e_norm)
         largest = -np.inf
         for i in range(m):
             if single[i] > largest:
@@ -1204,7 +1288,7 @@ def _locally_uncertain(single, pair, settings):
     return uncertain
 
 
-@kernel(overloads="f64[1], b[1], f64[1], i8[1]|i64[1]", cache=True, nogil=True)
+@kernel(overloads="f64[1], b[1], f64[1], i64[1]", cache=True, nogil=True)
 def _log_posterior(base, use, prior, b):
     """sum_n log Q_n(b) + prior . b, from base[n] = Q_n(b)."""
     value = 0.0
@@ -1217,8 +1301,8 @@ def _log_posterior(base, use, prior, b):
     return value
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i8[1]|i64[1], f64[1]", cache=True, nogil=True)
-def _ascended_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, start, settings):
+@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i64[1], f64[1], {_FAC}", cache=True, nogil=True)
+def _ascended_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, start, settings, weights, e_norm):
     n, m = unaries.shape
     b = start.copy()
     base = np.zeros(n)
@@ -1228,31 +1312,32 @@ def _ascended_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use,
     saddle = np.zeros((m, m))
     steps, backstop = _ascend_core(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
-        prior, b, base, field, single, pair, saddle, settings,
+        prior, b, base, field, single, pair, saddle, settings, weights, e_norm,
     )
     return b, base, field, single, pair, saddle, _log_posterior(base, use, prior, b), steps, backstop
 
 
-@kernel(overloads="f64[1], f64[2], f64[3], b[1], f64[1], i8[1]|i64[1], f64[1]", cache=True, nogil=True)
 def _ascended(constants, unaries, couplings, use, prior, start, settings):
-    c0, u_pos, p_pos, scales = _empty_guard()
+    start_i64 = start if start.dtype == np.int64 else np.ascontiguousarray(start, dtype=np.int64)
     b, base, field, single, pair, _, value, steps, backstop = _ascended_core(
-        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.empty(0, np.bool_), np.bool_(False), prior, start, settings,
+        constants, unaries, couplings, np.empty(0), np.empty((0, 0, 0)), np.empty((0, 0, 0, 0)), np.empty(0),
+        use, np.empty(0, np.bool_), np.bool_(False),
+        prior, start_i64, settings, np.empty((0, 0, 0)), np.empty((0, 0)),
     )
     return b, base, field, single, pair, value, steps, backstop
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_GUARD}, f64[1], i64[1], f64[1]", cache=True, nogil=True)
 def _ascended_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, start, settings):
+    start_i64 = start if start.dtype == np.int64 else np.ascontiguousarray(start, dtype=np.int64)
     b, base, field, single, pair, _, value, steps, backstop = _ascended_core(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.ones(len(use), np.bool_),
-        np.bool_(True), prior, start, settings,
+        np.bool_(True), prior, start_i64, settings, np.empty((0, 0, 0)), np.empty((0, 0)),
     )
     return b, base, field, single, pair, value, steps, backstop
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, i64[1], i64[1]", cache=True, nogil=True)
-def _core_cube_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, core):
+@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, i64[1], i64[1], {_FAC}", cache=True, nogil=True)
+def _core_cube_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, core, weights, e_norm):
     """Unified core-cube log likelihood of every core assignment (folded O(m^2 + 2^c) positive fallback when guarded)."""
     n, m = unaries.shape
     c = len(core)
@@ -1264,6 +1349,8 @@ def _core_cube_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use
     unary = np.empty(c)
     coupling = np.zeros((c, c))
     half = max(1, count >> 1)
+    use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
+    p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     u_r = np.empty((c, 2)) if guarded else np.empty((0, 0))
     p_r = np.empty((c, c, 3)) if guarded else np.empty((0, 0, 0))
     pos_vals = np.empty(count) if guarded else np.empty(0)
@@ -1298,7 +1385,12 @@ def _core_cube_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use
             val = values[code]
             if use_g and val < guard:
                 if not has_pos:
-                    c0_r = _fold_positive_core(c0[sample], u_pos[sample], p_pos[sample], b, core, inside, u_r, p_r)
+                    if use_fac:
+                        _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                        p_s = p_tmp
+                    else:
+                        p_s = p_pos[sample]
+                    c0_r = _fold_positive_core(c0[sample], u_pos[sample], p_s, b, core, inside, u_r, p_r)
                     _positive_quadratic_values(c0_r, u_r, p_r, pos_vals, d0, d1)
                     has_pos = True
                 val = pos_vals[code]
@@ -1306,7 +1398,15 @@ def _core_cube_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use
     return log_likelihood
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_GUARD}, i64[1], i64[1]", cache=True, nogil=True)
+@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, i64[1], i64[1]", cache=True, nogil=True)
+def _core_cube_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, core):
+    """Unified core-cube log likelihood with dense ``p_pos`` (backwards-compatible wrapper)."""
+    return _core_cube_impl(
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
+        b, core, np.empty((0, 0, 0)), np.empty((0, 0)),
+    )
+
+
 def _core_cube_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, b, core):
     return _core_cube_core(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.ones(len(use), np.bool_),
@@ -1370,13 +1470,10 @@ def _ball_flips(core_size, radius):
 
 
 @kernel(
-    overloads=(
-        f"f64[3], {_CORE}, f64[1], i8[1]|i64[1], i64[1], i8[2], i8[1], f64[1], f64[2], f64[1], f64[1]",
-        f"f64[3], {_CORE}, f64[1], i64[1], i64[1], i64[2], i64[1], f64[1], f64[2], f64[1], f64[1]",
-    ),
+    overloads=f"f64[3], {_CORE}, f64[1], i64[1], i64[1], i8[2], i8[1], f64[1], f64[2], f64[1], f64[1], {_FAC}",
     cache=True, nogil=True,
 )
-def _ball_weights_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, flips, sizes, base, field, log_likelihood, log_prior):
+def _ball_weights_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, flips, sizes, base, field, log_likelihood, log_prior, weights, e_norm):
     """Relative log likelihood and log prior of every ball configuration (O(m^2) zero-subtraction guarded fallback)."""
     n, m = field.shape
     count = len(sizes)
@@ -1397,6 +1494,8 @@ def _ball_weights_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
     s_field = np.empty(c, np.float64)
     s_coup = np.empty((c, c), np.float64)
     pair_val = np.empty((c, c), np.float64)
+    use_fac = p_pos.shape[0] == 0 and e_norm.shape[0] > 0
+    p_tmp = np.zeros((m, m, 3)) if (guarded and use_fac) else np.empty((0, 0, 0))
     nz_u = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
     nz_a = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
     nz_b = np.empty(_SPARSE_POS_LIMIT, np.int64) if guarded else np.empty(0, np.int64)
@@ -1469,10 +1568,15 @@ def _ball_weights_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
                         value += s_coup[ta, flips[config, d]]
             if use_g and value < guard:
                 if pos_mode == 0:
-                    nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_pos[sample], nz_u, nz_a, nz_b)
+                    if use_fac:
+                        _fill_pos_pair_sample(weights[sample], e_norm[sample], m, p_tmp)
+                    p_s = p_tmp if use_fac else p_pos[sample]
+                    nu, np_cnt = _collect_pos_sparse(u_pos[sample], p_s, nz_u, nz_a, nz_b)
                     pos_mode = 1 if nu >= 0 else 2
+                else:
+                    p_s = p_tmp if use_fac else p_pos[sample]
                 if pos_mode == 2 and sz <= 2 and dense_hits + 1 >= _DENSE_TABLE_HITS:
-                    q_base = _build_pos_flip_tables(c0[sample], u_pos[sample], p_pos[sample], b, q_single, q_pair, m_mat, tmp, w1)
+                    q_base = _build_pos_flip_tables(c0[sample], u_pos[sample], p_s, b, q_single, q_pair, m_mat, tmp, w1)
                     pos_mode = 3
                 if sz <= 2 and pos_mode == 3:
                     if sz == 0:
@@ -1488,16 +1592,16 @@ def _ball_weights_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
                         idx_f = core[flips[config, a]]
                         b[idx_f] = 1 - b[idx_f]
                     if pos_mode == 1:
-                        value = _eval_positive_sparse(c0[sample], u_pos[sample], p_pos[sample], nz_u, nu, nz_a, nz_b, np_cnt, b)
+                        value = _eval_positive_sparse(c0[sample], u_pos[sample], p_s, nz_u, nu, nz_a, nz_b, np_cnt, b)
                     else:
                         dense_hits += 1
-                        value = _eval_positive(c0[sample], u_pos[sample], p_pos[sample], b)
+                        value = _eval_positive(c0[sample], u_pos[sample], p_s, b)
                     for a in range(sz):
                         idx_f = core[flips[config, a]]
                         b[idx_f] = 1 - b[idx_f]
                 else:
                     if not has_fold:
-                        c0_r = _fold_positive_core(c0[sample], u_pos[sample], p_pos[sample], b, core, inside, u_r, p_r)
+                        c0_r = _fold_positive_core(c0[sample], u_pos[sample], p_s, b, core, inside, u_r, p_r)
                         has_fold = True
                     for a in range(sz):
                         t_f = flips[config, a]
@@ -1511,26 +1615,38 @@ def _ball_weights_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded,
 
 @kernel(
     overloads=(
-        "f64[3], b[1], f64[1], i8[1]|i64[1], i64[1], i8[2], i8[1], f64[1], f64[2], f64[1], f64[1]",
-        "f64[3], b[1], f64[1], i64[1], i64[1], i64[2], i64[1], f64[1], f64[2], f64[1], f64[1]",
+        f"f64[3], {_CORE}, f64[1], i8[1]|i64[1], i64[1], i8[2], i8[1], f64[1], f64[2], f64[1], f64[1]",
+        f"f64[3], {_CORE}, f64[1], i64[1], i64[1], i64[2], i64[1], f64[1], f64[2], f64[1], f64[1]",
     ),
     cache=True, nogil=True,
 )
-def _ball_weights(couplings, use, prior, b, core, flips, sizes, base, field, log_likelihood, log_prior):
-    c0, u_pos, p_pos, scales = _empty_guard()
-    _ball_weights_core(
-        couplings, c0, u_pos, p_pos, scales, use, np.empty(0, np.bool_), np.bool_(False),
-        prior, b, core, flips, sizes, base, field, log_likelihood, log_prior,
+def _ball_weights_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, flips, sizes, base, field, log_likelihood, log_prior):
+    """Relative ball log likelihoods with dense ``p_pos`` (backwards-compatible wrapper)."""
+    _ball_weights_impl(
+        couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior,
+        b.astype(np.int64), core, flips.astype(np.int8), sizes.astype(np.int8),
+        base, field, log_likelihood, log_prior, np.empty((0, 0, 0)), np.empty((0, 0)),
     )
 
 
-@kernel(
-    overloads=(
-        "i8[1]|i64[1], i64[1], i8[2], i8[1], f64[1]",
-        "i64[1], i64[1], i64[2], i64[1], f64[1]",
-    ),
-    cache=True, nogil=True,
-)
+def _ball_weights(couplings, use, prior, b, core, flips, sizes, base, field, log_likelihood, log_prior):
+    b_i64 = b if b.dtype == np.int64 else np.ascontiguousarray(b, dtype=np.int64)
+    flips_i8 = flips if flips.dtype == np.int8 else np.ascontiguousarray(flips, dtype=np.int8)
+    sizes_i8 = sizes if sizes.dtype == np.int8 else np.ascontiguousarray(sizes, dtype=np.int8)
+    _ball_weights_impl(
+        couplings, np.empty(0), np.empty((0, 0, 0)), np.empty((0, 0, 0, 0)), np.empty(0),
+        use, np.empty(0, np.bool_), np.bool_(False),
+        prior, b_i64, core, flips_i8, sizes_i8, base, field, log_likelihood, log_prior,
+        np.empty((0, 0, 0)), np.empty((0, 0)),
+    )
+
+
+_ball_weights.kernel_declaration = _ball_weights_impl.kernel_declaration  # type: ignore[attr-defined]
+_ball_weights.overloads = _ball_weights_impl.overloads  # type: ignore[attr-defined]
+_ball_weights.signatures = _ball_weights_impl.overloads.keys()  # type: ignore[attr-defined]
+
+
+@kernel(overloads="i64[1], i64[1], i8[2], i8[1], f64[1]", cache=True, nogil=True)
 def _ball_log_prior(b, core, flips, sizes, prior):
     """Core log prior from the centre and each sparse set of flips, O(B * radius)."""
     centre = 0.0
@@ -1559,11 +1675,11 @@ def _core_log_prior(rows, core, prior):
 
 
 @kernel(
-    overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i8[1]|i64[1], i64[1], f64[1], f64[2], f64[1]",
+    overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i64[1], i64[1], f64[1], f64[2], f64[1], {_FAC}",
     cache=True,
     nogil=True,
 )
-def _core_ball_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, base, field, settings):
+def _core_ball_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, base, field, settings, weights, e_norm):
     """Unified recentred sparse Hamming ball; b, base, and field end at its centre."""
     radius = ball_radius(len(core), settings)
     limit = int(settings[SETTING_RECENTRE_BACKSTOP])
@@ -1576,9 +1692,9 @@ def _core_ball_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use
     improvement = settings[SETTING_IMPROVEMENT]
     reverse = settings[SETTING_REVERSE] > 0.5
     while True:
-        _ball_weights_core(
+        _ball_weights_impl(
             couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
-            prior, b, core, flips, sizes, base, field, log_likelihood, log_prior,
+            prior, b, core, flips, sizes, base, field, log_likelihood, log_prior, weights, e_norm,
         )
         largest = 0.0
         for config in range(1, count):
@@ -1607,7 +1723,7 @@ def _core_ball_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use
             i = core[flips[best, a]]
             b[i] = 1 - b[i]
         recentres += 1
-        _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field)
+        _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, base, field, weights, e_norm)
     centre = 0.0
     for sample in range(len(base)):
         if use[sample]:
@@ -1618,16 +1734,16 @@ def _core_ball_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use
     return radius, flips, sizes, log_likelihood, log_prior, recentres, backstop
 
 
-@kernel(
-    overloads=f"f64[1], f64[2], f64[3], {_GUARD}, f64[1], i64[1], i64[1], f64[1], f64[2], f64[1]",
-    cache=True,
-    nogil=True,
-)
 def _core_ball_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, b, core, base, field, settings):
     return _core_ball_core(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.ones(len(use), np.bool_),
-        np.bool_(True), prior, b, core, base, field, settings,
+        np.bool_(True), prior, b, core, base, field, settings, np.empty((0, 0, 0)), np.empty((0, 0)),
     )
+
+
+_core_ball_guarded.kernel_declaration = _core_ball_core.kernel_declaration  # type: ignore[attr-defined]
+_core_ball_guarded.overloads = _core_ball_core.overloads  # type: ignore[attr-defined]
+_core_ball_guarded.signatures = _core_ball_core.overloads.keys()  # type: ignore[attr-defined]
 
 
 @kernel(overloads="f64[2], f64[3], b[1], f64[1]", cache=True, nogil=True)
@@ -1773,7 +1889,7 @@ def _build_active_core(single, pair, active_bit, settings, factorize_inactive):
 
 
 @kernel(
-    overloads="i64[1], f64[1], f64, i64[1], b[1], f64[1]:?, i64[2], f64[2], f64[1], i64*3, f64[1]",
+    overloads="i64[1], f64[1], f64, i64[1], b[1], f64[1], i64[2], f64[2], f64[1], i64*3, f64[1]",
     cache=True, nogil=True,
 )
 def _detect_multimodal(b, single, value, core, active_bit, carrier_mass, cand_b, cand_single, cand_vals, n_cands, method, radius, settings):
@@ -1816,17 +1932,17 @@ def _detect_multimodal(b, single, value, core, active_bit, carrier_mass, cand_b,
     return flagged, multimodal_bits
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], f64[1]:?, f64[1], b", cache=True, nogil=True)
+@kernel(overloads=f"f64[1], f64[2], f64[3], {_CORE}, f64[1], f64[1], f64[1], b, {_FAC}", cache=True, nogil=True)
 def _compact_core_support_full(
-    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, carrier_mass, settings, factorize_inactive
+    constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, carrier_mass, settings, factorize_inactive, weights, e_norm
 ):
     """Unified Steps A-D uncertain-core support (returning candidates and gains for symmetric multi-ball union)."""
     _, m = unaries.shape
     info: np.ndarray = np.zeros(INFO_FIELDS, np.int64)
     improvement = settings[SETTING_IMPROVEMENT]
     active_bit, n_active = _active_bits(unaries, couplings, use, prior)
-    total, converged, _ = _loopy_bp_core(
-        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, settings
+    total, converged, _ = _loopy_bp_impl(
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, settings, weights, e_norm
     )
     if not converged:
         info[INFO_BP_NONCONVERGED] = 1
@@ -1836,10 +1952,10 @@ def _compact_core_support_full(
         if total[i] > 0.0 or (reverse and total[i] == 0.0):
             start[i] = 1
     b, base, field, single, pair, saddle, value, steps, backstop = _ascended_core(
-        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, start, settings
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, start, settings, weights, e_norm
     )
     other, base_o, field_o, single_o, pair_o, saddle_o, value_o, steps_o, backstop_o = _ascended_core(
-        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, 1 - start, settings
+        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, 1 - start, settings, weights, e_norm
     )
     info[INFO_ASCENT_STEPS] = steps + steps_o
     if backstop or backstop_o:
@@ -1881,7 +1997,7 @@ def _compact_core_support_full(
                 if matches_other:
                     continue
             cand, base_c, field_c, single_c, pair_c, saddle_c, val_c, steps_c, backstop_c = _ascended_core(
-                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, cand_start, settings
+                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, cand_start, settings, weights, e_norm
             )
             info[INFO_ASCENT_STEPS] += steps_c
             if backstop_c:
@@ -1917,8 +2033,8 @@ def _compact_core_support_full(
         if c <= exact_bits:
             info[INFO_METHOD] = METHOD_CORE_CUBE
             info[INFO_RADIUS] = 0
-            log_likelihood = _core_cube_core(
-                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, core
+            log_likelihood = _core_cube_impl(
+                constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b, core, weights, e_norm
             )
             count = len(log_likelihood)
             rows = np.empty((count, c), np.int8)
@@ -1938,7 +2054,7 @@ def _compact_core_support_full(
         single_before = single.copy()
         value_before = value
         radius, flips, sizes, log_likelihood, log_prior, recentres, hit = _core_ball_core(
-            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, base, field, ball_settings
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, core, base, field, ball_settings, weights, e_norm
         )
         info[INFO_RADIUS] = radius
         total_recentres += recentres
@@ -1948,17 +2064,17 @@ def _compact_core_support_full(
         if hit:
             info[INFO_RECENTRE_BACKSTOP] = 1
             if recentres > 0:
-                _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle)
+                _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, weights, e_norm)
                 value = _log_posterior(base, use, prior, b)
             break
         if recentres == 0:
             break
         if refreshes >= _MAX_CORE_REFRESHES:
-            _flip_gains_core(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle)
+            _flip_gains_impl(couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, weights, e_norm)
             value = _log_posterior(base, use, prior, b)
             break
         steps_r, backstop_r = _ascend_core(
-            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, settings
+            constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior, b, base, field, single, pair, saddle, settings, weights, e_norm
         )
         info[INFO_ASCENT_STEPS] += steps_r
         if backstop_r:
@@ -1987,21 +2103,21 @@ def _compact_core_support_full(
     )
 
 
-@kernel(overloads="f64[1], f64[2], f64[3], b[1], f64[1], f64[1]:?, f64[1], b|omit(True)", cache=True, nogil=True)
 def _compact_core_support(constants, unaries, couplings, use, prior, carrier_mass, settings, factorize_inactive=True):
-    c0, u_pos, p_pos, scales = _empty_guard()
+    mass_cw = np.require(carrier_mass, dtype=np.float64, requirements=("C", "W"))
     res = _compact_core_support_full(
-        constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.empty(0, np.bool_), np.bool_(False),
-        prior, carrier_mass, settings, np.bool_(factorize_inactive),
+        constants, unaries, couplings, np.empty(0), np.empty((0, 0, 0)), np.empty((0, 0, 0, 0)), np.empty(0),
+        use, np.empty(0, np.bool_), np.bool_(False),
+        prior, mass_cw, settings, np.bool_(factorize_inactive), np.empty((0, 0, 0)), np.empty((0, 0)),
     )
     return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7], res[8], res[9], res[10], res[11]
 
 
-@kernel(overloads=f"f64[1], f64[2], f64[3], {_GUARD}, f64[1], f64[1]:?, f64[1], b|omit(True)", cache=True, nogil=True)
 def _compact_core_support_guarded(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, prior, carrier_mass, settings, factorize_inactive=True):
+    mass_cw = np.require(carrier_mass, dtype=np.float64, requirements=("C", "W"))
     res = _compact_core_support_full(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, np.ones(len(use), np.bool_),
-        np.bool_(True), prior, carrier_mass, settings, np.bool_(factorize_inactive),
+        np.bool_(True), prior, mass_cw, settings, np.bool_(factorize_inactive), np.empty((0, 0, 0)), np.empty((0, 0)),
     )
     return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7], res[8], res[9], res[10], res[11]
 
@@ -2037,13 +2153,7 @@ def support_marginals(b, core, rows, shell_flags, log_likelihood, log_prior):
     return q, shell, boundary, probability
 
 
-@kernel(
-    overloads=(
-        "i64[1], i64[1], i64[2], i64[1], i64, f64[1], f64[1]",
-        "i64[1], i64[1], i8[2], i8[1], i64, f64[1], f64[1]",
-    ),
-    cache=True, nogil=True,
-)
+@kernel(overloads="i64[1], i64[1], i8[2], i8[1], i64, f64[1], f64[1]", cache=True, nogil=True)
 def _ball_marginals(b, core, flips, sizes, radius, log_likelihood, log_prior):
     """Ball marginals and shell masses from flip sets, O(B * radius + m)."""
     weight = log_likelihood + log_prior
@@ -2113,14 +2223,14 @@ def _append_unique_mask(masks, n_centers, cm):
 @kernel(
     overloads=(
         f"f64[1], f64[2], f64[3], {_CORE}, f64[1], i64[1], i64[1], b[1],"
-        " i8[2], i8[1], i64, f64[1]*3, f64[2], f64, i64[2], f64[1], i64, f64[1]"
+        f" i8[2], i8[1], i64, f64[1]*3, f64[2], f64, i64[2], f64[1], i64, f64[1], {_FAC}"
     ),
     cache=True, nogil=True,
 )
 def _symmetric_ball_marginals(
     constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, prior,
     b, core, active_bit, flips, sizes, radius, log_likelihood, log_prior,
-    single, pair, value, cand_b, cand_vals, n_cands, settings,
+    single, pair, value, cand_b, cand_vals, n_cands, settings, weights, e_norm,
 ):
     """Exact 0/1-swap-symmetric marginals over the deduplicated union of radius-R balls around all qualifying
     core centres within ``multimodal_nats`` (eliminating single-ball truncation bias on tied pairs; A37-08)."""
@@ -2206,7 +2316,7 @@ def _symmetric_ball_marginals(
             if not seen:
                 for t in range(c):
                     b_cur[core[t]] = (cm >> t) & 1
-                _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b_cur, base_tmp, field_tmp)
+                _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b_cur, base_tmp, field_tmp, weights, e_norm)
                 if _log_posterior(base_tmp, use, prior, b_cur) >= value - mm_nats and n_centers < _MAX_BALL_CENTERS:
                     center_masks[n_centers] = cm
                     n_centers += 1
@@ -2236,10 +2346,10 @@ def _symmetric_ball_marginals(
         cm = center_masks[k_i]
         for t in range(c):
             b_cur[core[t]] = (cm >> t) & 1
-        _local_fields_core(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b_cur, base_tmp, field_tmp)
-        _ball_weights_core(
+        _local_fields_impl(constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded, b_cur, base_tmp, field_tmp, weights, e_norm)
+        _ball_weights_impl(
             couplings, c0, u_pos, p_pos, scales, use, sample_guarded, guarded,
-            prior, b_cur, core, flips, sizes, base_tmp, field_tmp, ll_tmp, lp_tmp,
+            prior, b_cur, core, flips, sizes, base_tmp, field_tmp, ll_tmp, lp_tmp, weights, e_norm,
         )
         centre_ll = 0.0
         for sample in range(n):
@@ -2335,21 +2445,23 @@ def site_release_marginals(gl, observed, weights, cohort, settings):
     )
     prior = np.zeros(k)
     if any_guarded:
-        c0, u_pos, p_pos, scales = _feedback_positive_terms_masked(gl, observed, weights, cohort, sample_guarded)
+        c0, u_pos, e_norm, scales = _feedback_positive_terms_factorized(gl, observed, weights, cohort, sample_guarded)
+        p_pos = np.empty((0, 0, 0, 0))
     else:
         c0, u_pos, p_pos, scales = _empty_guard()
+        e_norm = np.empty((0, 0))
     (
         b, core, rows, flips, sizes, log_likelihood, log_prior, _, _, info, active_bit, multimodal_bits,
         single, pair, value, cand_b, cand_vals, n_cands,
     ) = _compact_core_support_full(
         constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
-        prior, mass, settings, np.bool_(True),
+        prior, mass, settings, np.bool_(True), weights, e_norm,
     )
     if info[INFO_METHOD] == METHOD_CORE_BALL:
         q, shell, boundary = _symmetric_ball_marginals(
             constants, unaries, couplings, c0, u_pos, p_pos, scales, use, sample_guarded, np.bool_(any_guarded),
             prior, b, core, active_bit, flips, sizes, info[INFO_RADIUS], log_likelihood, log_prior,
-            single, pair, value, cand_b, cand_vals, n_cands, settings,
+            single, pair, value, cand_b, cand_vals, n_cands, settings, weights, e_norm,
         )
     else:
         q, shell, boundary, _ = support_marginals(b, core, rows, np.zeros(rows.shape, np.bool_), log_likelihood, log_prior)

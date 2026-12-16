@@ -24,10 +24,11 @@ and observed sites where ``H[r] != H[x]``.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import hashlib
 
 import numpy as np
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 from haplotype_reconstruction.core.parameters import require_int
 from haplotype_reconstruction.core.ties import (
     NOISE_MOTION,
@@ -56,10 +57,10 @@ __all__ = ["dropout_null_evidence", "shadow_drop_candidates", "merge_dropout_sha
 
 
 @kernel(
-    overloads="i64[2]:?, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, b[1]:?, f64[3]:?, b[2]:?, i64, i64",
+    overloads="i64[2]:ro, i64[1]:ro*2, i32[1]:ro*3, i16[1]:ro*2, b[1]:ro, f64[3]:ro, b[2]:ro, i64*2",
     cache=True, nogil=True,
 )
-def _dropout_null_evidence_binned(
+def _dropout_null_evidence_binned_kernel(
     haplotypes,
     bin_starts,
     bin_stops,
@@ -146,8 +147,41 @@ def _dropout_null_evidence_binned(
     return (het_over_hom + opp_hom) + hom_pen, n_car, n_diff_obs
 
 
-@kernel(overloads="i64, i32[1]:ro, i16[1]:ro, i16[1]:ro, b[1]:?", cache=True, nogil=True)
-def _build_carrier_seg_index(k, seg_offsets, seg_a, seg_b, active):
+def _dropout_null_evidence_binned(
+    haplotypes,
+    bin_starts,
+    bin_stops,
+    seg_offsets,
+    seg_bstart,
+    seg_bstop,
+    seg_a,
+    seg_b,
+    active,
+    log_likelihoods,
+    observed,
+    r,
+    x,
+):
+    """Exact bit-for-bit 0/1-swap-invariant dropout-null evidence S(r | x) over RLE known-partner segments."""
+    return _dropout_null_evidence_binned_kernel(
+        ro_view(haplotypes),
+        ro_view(bin_starts),
+        ro_view(bin_stops),
+        ro_view(seg_offsets),
+        ro_view(seg_bstart),
+        ro_view(seg_bstop),
+        ro_view(seg_a),
+        ro_view(seg_b),
+        ro_view(active),
+        ro_view(log_likelihoods),
+        ro_view(observed),
+        r,
+        x,
+    )
+
+
+@kernel(overloads="i64, i32[1]:ro, i16[1]:ro*2, b[1]:ro", cache=True, nogil=True)
+def _build_carrier_seg_index_kernel(k, seg_offsets, seg_a, seg_b, active):
     """Per-founder carrier counts and CSR index of active known-partner segments (seg_b < k) in (s, seg) order."""
     n = len(active)
     counts = np.zeros(k, dtype=np.int64)
@@ -195,14 +229,18 @@ def _build_carrier_seg_index(k, seg_offsets, seg_a, seg_b, active):
     return counts, offsets, car_sample, car_seg
 
 
+def _build_carrier_seg_index(k, seg_offsets, seg_a, seg_b, active):
+    """Per-founder carrier counts and CSR index of active known-partner segments (seg_b < k) in (s, seg) order."""
+    return _build_carrier_seg_index_kernel(
+        k, ro_view(seg_offsets), ro_view(seg_a), ro_view(seg_b), ro_view(active)
+    )
+
+
 @kernel(
-    overloads=(
-        "i64[2]:?, i64[1]:ro, i64[1]:ro, i32[1]:ro, i32[1]:ro, i16[1]:ro, i16[1]:ro,"
-        " f64[3]:?, b[2]:?, i64[1], i32[1], i32[1], i64, i64"
-    ),
+    overloads="i64[2]:ro, i64[1]:ro*2, i32[1]:ro*2, i16[1]:ro*2, f64[3]:ro, b[2]:ro, i64[1]:ro, i32[1]:ro*2, i64*2",
     cache=True, nogil=True,
 )
-def _dropout_null_evidence_indexed(
+def _dropout_null_evidence_indexed_kernel(
     haplotypes,
     bin_starts,
     bin_stops,
@@ -261,6 +299,41 @@ def _dropout_null_evidence_indexed(
                     elif delta < 0.0:
                         hom_pen += delta
     return (het_over_hom + opp_hom) + hom_pen, n_diff_obs
+
+
+def _dropout_null_evidence_indexed(
+    haplotypes,
+    bin_starts,
+    bin_stops,
+    seg_bstart,
+    seg_bstop,
+    seg_a,
+    seg_b,
+    log_likelihoods,
+    observed,
+    car_offsets,
+    car_sample,
+    car_seg,
+    r,
+    x,
+):
+    """Exact bit-for-bit indexed S(r | x) scanning only founder r's known-partner segments in (s, seg) order."""
+    return _dropout_null_evidence_indexed_kernel(
+        ro_view(haplotypes),
+        ro_view(bin_starts),
+        ro_view(bin_stops),
+        ro_view(seg_bstart),
+        ro_view(seg_bstop),
+        ro_view(seg_a),
+        ro_view(seg_b),
+        ro_view(log_likelihoods),
+        ro_view(observed),
+        ro_view(car_offsets),
+        ro_view(car_sample),
+        ro_view(car_seg),
+        r,
+        x,
+    )
 
 
 def _dropout_null_evidence_with_obs(
@@ -528,6 +601,11 @@ def _cap_shadow_frontier(
     return tuple(kept)
 
 
+def _score_key_digest(key: bytes) -> bytes:
+    """Compact 160-bit digest of a panel key for eviction-immune exact-score backstop accounting."""
+    return hashlib.blake2b(key, digest_size=20).digest()
+
+
 def merge_dropout_shadows(
     winners: tuple[PanelScore, ...],
     *,
@@ -548,6 +626,7 @@ def merge_dropout_shadows(
     screen_width: int = SHADOW_DROP_PRESCREEN_WIDTH,
     exact_budget: int | None = None,
     omissions: list[dict] | None = None,
+    seen_scored_keys: set[bytes] | None = None,
 ) -> tuple[tuple[PanelScore, ...], int, int, bool]:
     """Greedily eliminate dropout-null shadow rows from the selected panel set.
 
@@ -582,6 +661,8 @@ def merge_dropout_shadows(
     merged_any = False
     if clean_cache is None:
         clean_cache = {}
+    if seen_scored_keys is None:
+        seen_scored_keys = {_score_key_digest(key) for key in score_cache}
 
     def _is_shadow_free(sc: PanelScore) -> bool:
         key = sc.solution.key
@@ -698,15 +779,21 @@ def merge_dropout_shadows(
         candidates = refitted if refitted else synchronized
         cached_scores: dict[bytes, PanelScore] = {}
         novel = []
+        novel_keys: set[bytes] = set()
+        unseen_count = 0
         for sol in candidates:
-            if sol.key in cached_scores:
+            if sol.key in cached_scores or sol.key in novel_keys:
                 continue
             hit = score_cache.get(sol.key)
             if hit is not None:
                 cached_scores[sol.key] = hit
+                seen_scored_keys.add(_score_key_digest(sol.key))
             else:
                 novel.append(sol)
-        if novel and ((exact_added >= budget and exact_added > 0) or exact_added + len(novel) > 2 * budget):
+                novel_keys.add(sol.key)
+                if _score_key_digest(sol.key) not in seen_scored_keys:
+                    unseen_count += 1
+        if unseen_count and ((exact_added >= budget and exact_added > 0) or exact_added + unseen_count > 2 * budget):
             if omissions is not None:
                 is_ranked = exact_added >= budget and exact_added > 0
                 omissions.append(
@@ -715,7 +802,7 @@ def merge_dropout_shadows(
                         cause="shadow_exact_score_ranked_truncation"
                         if is_ranked
                         else "shadow_exact_score_tie_class_at_budget",
-                        count=len(novel),
+                        count=unseen_count,
                         scope="shadow-merge novel scored panels",
                         count_kind="exact",
                     )
@@ -726,7 +813,8 @@ def merge_dropout_shadows(
             for scored in score_solutions(score_workspace, novel, active):
                 cached_scores[scored.solution.key] = scored
                 score_cache[scored.solution.key] = scored
-            exact_added += len(novel)
+                seen_scored_keys.add(_score_key_digest(scored.solution.key))
+            exact_added += unseen_count
         by_key_sc: dict[bytes, PanelScore] = {sc.solution.key: sc for sc in clean}
         for sol in candidates:
             by_key_sc[sol.key] = cached_scores[sol.key]

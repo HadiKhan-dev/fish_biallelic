@@ -33,12 +33,13 @@ from __future__ import annotations
 import numpy as np
 from numba import prange
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 
 from .emissions import CENTER
 from .objective import lex_better, pair_code7, row_max, unordered_pairs
 from .overloads import overloads_for
 from .window import (
+    _LOCAL_PROBE,
     BASE,
     COST_ORIENT,
     FIRST,
@@ -47,10 +48,13 @@ from .window import (
     LENGTH,
     RESIDENT,
     SITES,
+    _hazard_sum,
+    _hazard_sum_direct,
+    _resolve_stream_bounds,
+    _ro_win,
     capacity,
     cover,
     gap_cost,
-    informative_at,
     locate,
     site_logs,
     skipped,
@@ -67,8 +71,25 @@ def _lex_take(v, k, w, l, reverse):
 
 # Initial per-sample event buffer cap in path_switch_events (2-tier allocation): typical paths have
 # 0-8 switches; capping initial buffers at 64 cuts peak RAM by 100-1000x (1.5-6.1 GiB -> ~1 MiB)
-# while rare samples with >64 events are retraced cleanly into an exact max_ev-sized buffer.
+# while rare samples with >64 events are retraced cleanly into an exact CSR buffer (sum(ev_s)).
 _EVENT_INITIAL_CAP = 64
+# Target cap on simultaneous per-thread Viterbi traceback scratch across active prange samples.
+# Combined with 2-bit route packing (4 states/byte, ~193 B/site at K=30), this bounds peak scratch
+# to <= 256 MiB (down from ~41.1 GB at T=76, width=1M, K=30) with bit-identical tracebacks.
+_TRACE_SCRATCH_BUDGET_BYTES = 256 << 20
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _trace_sample_batch(width, founders, states, budget):
+    """Maximum concurrent samples in _trace_one_sample keeping total scratch <= budget (min 1)."""
+    route_cols = (states + 3) >> 2
+    if route_cols < 1:
+        route_cols = 1
+    per_sample = width * (route_cols + 2 * founders + 16)
+    if per_sample <= 0 or budget <= 0:
+        return np.int64(1)
+    batch = budget // per_sample
+    return batch if batch >= 1 else np.int64(1)
 
 
 @kernel(overloads=(), cache=True, nogil=True)
@@ -110,13 +131,19 @@ def _trace_one_sample(
     end_state,
     total,
     counts,
-    events,
-    event_costs,
+    out_events,
+    out_costs,
     mat_block,
     suf_perm,
+    bound_site,
+    haz_tree,
+    haz_leaves,
 ):
-    """Forward lexicographic Viterbi and traceback for one sample ``s`` into ``events[i, :cap]``."""
-    route = np.zeros((width, states), np.int8)
+    """Forward lexicographic Viterbi and traceback for one sample ``s`` into ``out_events[:cap]``."""
+    route_cols = (states + 3) >> 2
+    if route_cols < 1:
+        route_cols = 1
+    route = np.zeros((width, route_cols), np.uint8)
     partner = np.empty((width, founders), np.int16)
     source = np.full(width, -1, np.int64)
     site_cost = np.zeros(width)
@@ -127,21 +154,18 @@ def _trace_one_sample(
     row = f_start[i].copy()
     cst = fcnt_start[i].copy()
     seen = False
+    last = np.int64(-1)
     mass = 0.0
     nxt = sites_total
     if use_stream_scan:
         if not reverse_win:
-            prev = lo - 1
-            while prev >= 0 and not informative_at(ev, kept, s, prev):
-                prev -= 1
-            seen = prev >= 0
-            if seen:
-                for t in range(prev + 1, lo):
+            last = bound_site
+            seen = last >= 0
+            if seen and lo - last <= _LOCAL_PROBE:
+                for t in range(last + 1, lo):
                     mass += hazards[t]
         else:
-            nxt = sites_total - lo
-            while nxt < sites_total and not informative_at(ev, kept, s, nxt):
-                nxt += 1
+            nxt = bound_site
     for b in range(a, c):
         override = focal >= 0 and p1 <= b < p2
         use_perm = b >= mat_block
@@ -149,19 +173,35 @@ def _trace_one_sample(
         leaf = leaves[b]
         base = offsets[b]
         for j in range(offsets[b], offsets[b + 1]):
-            if use_stream_scan and not reverse_win and seen:
+            if use_stream_scan and not reverse_win and seen and j - last <= _LOCAL_PROBE:
                 mass += hazards[j]
             fj, kj, rj = locate(win, s, j)
             if not site_logs(win, s, fj, kj, rj, e):
                 continue
             if use_stream_scan:
                 if not reverse_win:
-                    cj = gap_cost(mass, K_cost) if seen else np.float32(np.inf)
+                    if not seen:
+                        cj = np.float32(np.inf)
+                    elif j - last > _LOCAL_PROBE:
+                        if haz_leaves > 0:
+                            mass = _hazard_sum(hazards, haz_tree, haz_leaves, last + 1, j + 1)
+                        else:
+                            mass = _hazard_sum_direct(hazards, last + 1, j + 1)
+                        cj = gap_cost(mass, K_cost)
+                    else:
+                        cj = gap_cost(mass, K_cost)
                     seen = True
+                    last = j
                     mass = 0.0
                 else:
                     if nxt >= sites_total:
                         cj = np.float32(np.inf)
+                    elif nxt - fj > _LOCAL_PROBE:
+                        if haz_leaves > 0:
+                            rmass = _hazard_sum(hazards, haz_tree, haz_leaves, fj + 1, nxt + 1)
+                        else:
+                            rmass = _hazard_sum_direct(hazards, fj + 1, nxt + 1)
+                        cj = gap_cost(rmass, K_cost)
                     else:
                         rmass = 0.0
                         for t in range(fj + 1, nxt + 1):
@@ -210,7 +250,9 @@ def _trace_one_sample(
                         v, k, taken = both, both_c, 3
                     row[q] = v
                     cst[q] = k
-                    route[j - lo, q] = taken
+                    if taken != 0:
+                        b_idx = q >> 2
+                        route[j - lo, b_idx] = route[j - lo, b_idx] | np.uint8(taken << ((q & 3) << 1))
             for q in range(states):
                 x = first[q]
                 y = second[q]
@@ -249,7 +291,7 @@ def _trace_one_sample(
     for j in range(hi - 1, lo - 1, -1):
         if source[j - lo] < 0:
             continue
-        taken = route[j - lo, q]
+        taken = (np.int64(route[j - lo, q >> 2]) >> ((q & 3) << 1)) & 3
         if taken == 0:
             continue
         x = first[q]
@@ -262,10 +304,10 @@ def _trace_one_sample(
             before = source[j - lo]
         cost_ev = site_cost[j - lo] * (2.0 if taken == 3 else 1.0)
         if nev < cap:
-            events[i, nev, 0] = j
-            events[i, nev, 1] = before
-            events[i, nev, 2] = q
-            event_costs[i, nev] = cost_ev
+            out_events[nev, 0] = j
+            out_events[nev, 1] = before
+            out_events[nev, 2] = q
+            out_costs[nev] = cost_ev
         spent += cost_ev
         nev += 1
         q = before
@@ -276,6 +318,131 @@ def _trace_one_sample(
 
 
 @kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _trace_batch_initial_par(
+    c0,
+    c1,
+    samples,
+    haps,
+    leaves,
+    win,
+    offsets,
+    f_start,
+    fcnt_start,
+    g_end,
+    gcnt_end,
+    a,
+    c,
+    lo,
+    hi,
+    width,
+    founders,
+    states,
+    first,
+    second,
+    index,
+    focal,
+    p1,
+    p2,
+    rows,
+    reverse,
+    use_stream_scan,
+    reverse_win,
+    ev,
+    kept,
+    hazards,
+    sites_total,
+    K_cost,
+    cap,
+    start_state,
+    end_state,
+    total,
+    counts,
+    events,
+    event_costs,
+    mat_block,
+    suf_perm,
+    stream_bound,
+    haz_tree,
+    haz_leaves,
+):
+    """Run one parallel batch ``[c0, c1)`` of initial ``_trace_one_sample`` calls."""
+    for k_i in prange(c1 - c0):
+        i = np.int64(c0 + k_i)
+        b_site = stream_bound[i] if use_stream_scan else np.int64(-1)
+        _trace_one_sample(
+            i, samples[i], haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end,
+            a, c, lo, hi, width, founders, states, first, second, index, focal, p1, p2, rows,
+            reverse, use_stream_scan, reverse_win, ev, kept, hazards, sites_total, K_cost, cap,
+            start_state, end_state, total, counts, events[i], event_costs[i], mat_block, suf_perm,
+            b_site, haz_tree, haz_leaves,
+        )
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _trace_batch_overflow_par(
+    c0,
+    c1,
+    overflow,
+    ev_offsets,
+    samples,
+    haps,
+    leaves,
+    win,
+    offsets,
+    f_start,
+    fcnt_start,
+    g_end,
+    gcnt_end,
+    a,
+    c,
+    lo,
+    hi,
+    width,
+    founders,
+    states,
+    first,
+    second,
+    index,
+    focal,
+    p1,
+    p2,
+    rows,
+    reverse,
+    use_stream_scan,
+    reverse_win,
+    ev,
+    kept,
+    hazards,
+    sites_total,
+    K_cost,
+    start_state,
+    end_state,
+    total,
+    counts,
+    ev_flat,
+    cost_flat,
+    mat_block,
+    suf_perm,
+    stream_bound,
+    haz_tree,
+    haz_leaves,
+):
+    """Run one parallel batch ``[c0, c1)`` of overflow-retrace ``_trace_one_sample`` calls."""
+    for k_i in prange(c1 - c0):
+        idx = np.int64(overflow[c0 + k_i])
+        o0 = ev_offsets[idx]
+        o1 = ev_offsets[idx + 1]
+        b_site_ov = stream_bound[idx] if use_stream_scan else np.int64(-1)
+        _trace_one_sample(
+            idx, samples[idx], haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end,
+            a, c, lo, hi, width, founders, states, first, second, index, focal, p1, p2, rows,
+            reverse, use_stream_scan, reverse_win, ev, kept, hazards, sites_total, K_cost, np.int64(o1 - o0),
+            start_state, end_state, total, counts, ev_flat[o0:o1], cost_flat[o0:o1], mat_block, suf_perm,
+            b_site_ov, haz_tree, haz_leaves,
+        )
+
+
+@kernel(overloads=(), cache=True, nogil=True)
 def _path_switch_events_impl(
     haps,
     leaves,
@@ -296,22 +463,36 @@ def _path_switch_events_impl(
     mat_block,
     suf_perm,
 ):
-    """Internal path_switch_events reading logical row ``suf_perm[x]`` for blocks ``>= mat_block``."""
-    founders = len(haps)
+    """Internal path_switch_events reading logical row ``suf_perm[x]`` for blocks ``>= mat_block``.
+
+    Returns exact CSR event storage ``(start_state, end_state, total, counts, ev_offsets, ev_flat, cost_flat)``
+    of length ``sum(counts)`` (avoiding dense ``n * max_ev`` padding when one sample overflows
+    ``_EVENT_INITIAL_CAP``) and chunks parallel tracebacks so simultaneous scratch stays within
+    ``_TRACE_SCRATCH_BUDGET_BYTES``.
+    """
+    founders = np.int64(len(haps))
     first, second = unordered_pairs(founders)
-    states = len(first)
-    n = len(samples)
+    states = np.int64(len(first))
+    n = np.int64(len(samples))
     lo, hi = offsets[a], offsets[c]
-    width = max(hi - lo, 1)
-    cap = width if width < _EVENT_INITIAL_CAP else _EVENT_INITIAL_CAP
+    width = np.int64(max(hi - lo, 1))
+    cap = np.int64(width if width < _EVENT_INITIAL_CAP else _EVENT_INITIAL_CAP)
     start_state = np.empty(n, np.int64)
     end_state = np.empty(n, np.int64)
     total = np.empty(n)
     counts = np.zeros(n, np.int64)
+    if n == 0:
+        return (
+            start_state,
+            end_state,
+            total,
+            counts,
+            np.zeros(1, np.int64),
+            np.empty((0, 3), np.int64),
+            np.empty(0, np.float64),
+        )
     events = np.empty((n, cap, 3), np.int64)
     event_costs = np.empty((n, cap))
-    if n == 0:
-        return start_state, end_state, total, counts, events, event_costs
     meta = win[8]
     reverse_win = win[9]
     use_stream_scan = False
@@ -339,7 +520,7 @@ def _path_switch_events_impl(
             # Never clobber a caller's wider cached sample window with a narrow subset cover().
             wider_cached = meta[LENGTH] > 0 and (meta[LAST] - meta[FIRST]) > (s_hi - s_lo)
             if not wider_cached and hi - lo <= capacity(win) and (s_hi - s_lo) <= max(2 * n, 32):
-                cover(win, lo, hi, s_lo, s_hi, False)
+                cover(win, lo, hi, s_lo, s_hi, np.bool_(False))
             else:
                 use_stream_scan = True
     index = np.empty((founders, founders), np.int64)
@@ -351,117 +532,95 @@ def _path_switch_events_impl(
     hazards = win[3]
     sites_total = meta[SITES]
     K_cost = float(meta[FOUNDERS])
-    for i in prange(n):
-        _trace_one_sample(
-            i,
-            samples[i],
-            haps,
-            leaves,
-            win,
-            offsets,
-            f_start,
-            fcnt_start,
-            g_end,
-            gcnt_end,
-            a,
-            c,
-            lo,
-            hi,
-            width,
-            founders,
-            states,
-            first,
-            second,
-            index,
-            focal,
-            p1,
-            p2,
-            rows,
-            reverse,
-            use_stream_scan,
-            reverse_win,
-            ev,
-            kept,
-            hazards,
-            sites_total,
-            K_cost,
-            cap,
-            start_state,
-            end_state,
-            total,
-            counts,
-            events,
-            event_costs,
-            mat_block,
-            suf_perm,
+    if use_stream_scan:
+        stream_bound, haz_tree, haz_leaves = _resolve_stream_bounds(
+            ev, kept, hazards, samples, lo, sites_total, reverse_win
         )
-    max_ev = 0
+    else:
+        stream_bound = np.empty(0, np.int64)
+        haz_tree = np.empty(0, np.float64)
+        haz_leaves = np.int64(0)
+    batch = _trace_sample_batch(width, founders, states, np.int64(_TRACE_SCRATCH_BUDGET_BYTES))
+    if batch <= 1 or n <= 1:
+        for i in range(n):
+            ii = np.int64(i)
+            b_site = stream_bound[ii] if use_stream_scan else np.int64(-1)
+            _trace_one_sample(
+                ii, samples[ii], haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end,
+                a, c, lo, hi, width, founders, states, first, second, index, focal, p1, p2, rows,
+                reverse, use_stream_scan, reverse_win, ev, kept, hazards, sites_total, K_cost, cap,
+                start_state, end_state, total, counts, events[ii], event_costs[ii], mat_block, suf_perm,
+                b_site, haz_tree, haz_leaves,
+            )
+    else:
+        for c0 in range(0, n, batch):
+            c1 = c0 + batch if c0 + batch < n else n
+            _trace_batch_initial_par(
+                np.int64(c0), np.int64(c1), samples, haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end,
+                a, c, lo, hi, width, founders, states, first, second, index, focal, p1, p2, rows,
+                reverse, use_stream_scan, reverse_win, ev, kept, hazards, sites_total, K_cost, cap,
+                start_state, end_state, total, counts, events, event_costs, mat_block, suf_perm,
+                stream_bound, haz_tree, haz_leaves,
+            )
+    ev_offsets = np.empty(n + 1, np.int64)
+    ev_offsets[0] = 0
+    n_over = 0
     for i in range(n):
-        if counts[i] > max_ev:
-            max_ev = counts[i]
-    if max_ev > cap:
-        big_events = np.empty((n, max_ev, 3), np.int64)
-        big_costs = np.empty((n, max_ev))
-        overflow = np.empty(n, np.int64)
-        n_over = 0
+        c_i = counts[i]
+        ev_offsets[i + 1] = ev_offsets[i] + c_i
+        if c_i > cap:
+            n_over += 1
+    total_ev = ev_offsets[n]
+    ev_flat = np.empty((total_ev, 3), np.int64)
+    cost_flat = np.empty(total_ev, np.float64)
+    if n_over == 0:
+        for i in range(n):
+            o0 = ev_offsets[i]
+            c_i = counts[i]
+            for ev_i in range(c_i):
+                ev_flat[o0 + ev_i, 0] = events[i, ev_i, 0]
+                ev_flat[o0 + ev_i, 1] = events[i, ev_i, 1]
+                ev_flat[o0 + ev_i, 2] = events[i, ev_i, 2]
+                cost_flat[o0 + ev_i] = event_costs[i, ev_i]
+    else:
+        overflow = np.empty(n_over, np.int64)
+        pos_ov = 0
         for i in range(n):
             c_i = counts[i]
             if c_i <= cap:
+                o0 = ev_offsets[i]
                 for ev_i in range(c_i):
-                    big_events[i, ev_i, 0] = events[i, ev_i, 0]
-                    big_events[i, ev_i, 1] = events[i, ev_i, 1]
-                    big_events[i, ev_i, 2] = events[i, ev_i, 2]
-                    big_costs[i, ev_i] = event_costs[i, ev_i]
+                    ev_flat[o0 + ev_i, 0] = events[i, ev_i, 0]
+                    ev_flat[o0 + ev_i, 1] = events[i, ev_i, 1]
+                    ev_flat[o0 + ev_i, 2] = events[i, ev_i, 2]
+                    cost_flat[o0 + ev_i] = event_costs[i, ev_i]
             else:
-                overflow[n_over] = i
-                n_over += 1
-        for ov in prange(n_over):
-            idx = overflow[ov]
-            _trace_one_sample(
-                idx,
-                samples[idx],
-                haps,
-                leaves,
-                win,
-                offsets,
-                f_start,
-                fcnt_start,
-                g_end,
-                gcnt_end,
-                a,
-                c,
-                lo,
-                hi,
-                width,
-                founders,
-                states,
-                first,
-                second,
-                index,
-                focal,
-                p1,
-                p2,
-                rows,
-                reverse,
-                use_stream_scan,
-                reverse_win,
-                ev,
-                kept,
-                hazards,
-                sites_total,
-                K_cost,
-                max_ev,
-                start_state,
-                end_state,
-                total,
-                counts,
-                big_events,
-                big_costs,
-                mat_block,
-                suf_perm,
-            )
-        return start_state, end_state, total, counts, big_events, big_costs
-    return start_state, end_state, total, counts, events, event_costs
+                overflow[pos_ov] = i
+                pos_ov += 1
+        if batch <= 1 or n_over <= 1:
+            for ov in range(n_over):
+                idx = np.int64(overflow[ov])
+                o0 = ev_offsets[idx]
+                o1 = ev_offsets[idx + 1]
+                b_site_ov = stream_bound[idx] if use_stream_scan else np.int64(-1)
+                _trace_one_sample(
+                    idx, samples[idx], haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end,
+                    a, c, lo, hi, width, founders, states, first, second, index, focal, p1, p2, rows,
+                    reverse, use_stream_scan, reverse_win, ev, kept, hazards, sites_total, K_cost, np.int64(o1 - o0),
+                    start_state, end_state, total, counts, ev_flat[o0:o1], cost_flat[o0:o1], mat_block, suf_perm,
+                    b_site_ov, haz_tree, haz_leaves,
+                )
+        else:
+            for c0 in range(0, n_over, batch):
+                c1 = c0 + batch if c0 + batch < n_over else n_over
+                _trace_batch_overflow_par(
+                    np.int64(c0), np.int64(c1), overflow, ev_offsets, samples, haps, leaves, win, offsets,
+                    f_start, fcnt_start, g_end, gcnt_end, a, c, lo, hi, width, founders, states, first, second,
+                    index, focal, p1, p2, rows, reverse, use_stream_scan, reverse_win, ev, kept, hazards,
+                    sites_total, K_cost, start_state, end_state, total, counts, ev_flat, cost_flat, mat_block,
+                    suf_perm, stream_bound, haz_tree, haz_leaves,
+                )
+    return start_state, end_state, total, counts, ev_offsets, ev_flat, cost_flat
 
 
 @kernel(overloads=overloads_for(__name__, "path_switch_events"), cache=True, nogil=True)
@@ -480,8 +639,12 @@ def path_switch_events(
     boundaries a and c, its whole switch cost (prefix and suffix costs from the messages), its
     number of events inside [a, c), the events (site, state before, state after) and their costs
     (c at the site per changed homologue). The window covers [a, c) first (a longer stretch is read
-    beyond its capacity through the exact fallback)."""
-    return _path_switch_events_impl(
+    beyond its capacity through the exact fallback).
+
+    Production callers (``acceptance._uncredited_switches_impl``) call ``_path_switch_events_impl``
+    directly to consume exact CSR storage without dense ``n * max_ev`` padding; this public wrapper
+    materializes the dense 3-D compatibility view for existing callers and tests."""
+    start_state, end_state, total, counts, ev_offsets, ev_flat, cost_flat = _path_switch_events_impl(
         haps,
         leaves,
         win,
@@ -501,6 +664,41 @@ def path_switch_events(
         np.int64(len(offsets)),
         np.arange(len(haps), dtype=np.int64),
     )
+    n = len(samples)
+    width = max(offsets[c] - offsets[a], 1)
+    out_cap = width if width < _EVENT_INITIAL_CAP else _EVENT_INITIAL_CAP
+    for i in range(n):
+        if counts[i] > out_cap:
+            out_cap = counts[i]
+    dense_events = np.empty((n, out_cap, 3), np.int64)
+    dense_costs = np.empty((n, out_cap), np.float64)
+    for i in range(n):
+        o0 = ev_offsets[i]
+        c_i = counts[i]
+        for ev_i in range(c_i):
+            dense_events[i, ev_i, 0] = ev_flat[o0 + ev_i, 0]
+            dense_events[i, ev_i, 1] = ev_flat[o0 + ev_i, 1]
+            dense_events[i, ev_i, 2] = ev_flat[o0 + ev_i, 2]
+            dense_costs[i, ev_i] = cost_flat[o0 + ev_i]
+    return start_state, end_state, total, counts, dense_events, dense_costs
+
+
+_path_switch_events_kernel = path_switch_events
+
+
+def path_switch_events(
+    haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end, a, c, samples, focal, p1, p2, rows, reverse
+):
+    """Python boundary normalising ``win`` and ``offsets`` to zero-copy read-only views."""
+    return _path_switch_events_kernel(
+        haps, leaves, _ro_win(win), ro_view(offsets), f_start, fcnt_start, g_end, gcnt_end,
+        a, c, samples, focal, p1, p2, rows, reverse,
+    )
+
+
+path_switch_events.__doc__ = _path_switch_events_kernel.__doc__
+path_switch_events.kernel_declaration = _path_switch_events_kernel.kernel_declaration  # type: ignore[attr-defined]
+path_switch_events.overloads = _path_switch_events_kernel.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "transition_intervals"), cache=True, nogil=True)
@@ -513,48 +711,47 @@ def transition_intervals(haps, win, samples, from_founder, to_founder, sites, lo
     when there is none inside [lo_site, hi_site)). The sample's data cannot place the breakpoint
     elsewhere than in (lo, hi]: inside it the two paths have equal emissions."""
     n = len(samples)
-    founders_n = haps.shape[0]
-    out = np.empty((n, 2), np.int64)
-    for e in range(n):
-        s = samples[e]
-        u = from_founder[e]
-        v = to_founder[e]
-        j = sites[e]
-        lo = lo_site - 1
-        for i in range(j - 1, lo_site - 1, -1):
-            hu = haps[u, i]
-            hv = haps[v, i]
-            if hu != hv and not skipped(win, s, i):
-                if hu >= 0 or hv >= 0 or founders_n <= 2:
-                    lo = i
-                    break
-                matched = False
-                for w in range(founders_n):
-                    if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
-                        matched = True
-                        break
-                if matched:
-                    lo = i
-                    break
-        hi = hi_site
-        for i in range(j, hi_site):
-            hu = haps[u, i]
-            hv = haps[v, i]
-            if hu != hv and not skipped(win, s, i):
-                if hu >= 0 or hv >= 0 or founders_n <= 2:
-                    hi = i
-                    break
-                matched = False
-                for w in range(founders_n):
-                    if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
-                        matched = True
-                        break
-                if matched:
-                    hi = i
-                    break
-        out[e, 0] = lo
-        out[e, 1] = hi
-    return out
+    if n == 0:
+        return np.empty((0, 2), np.int64)
+    lo_i = np.int64(lo_site)
+    hi_i = np.int64(hi_site)
+    if hi_i <= lo_i:
+        out = np.empty((n, 2), np.int64)
+        for e in range(n):
+            out[e, 0] = lo_i - 1
+            out[e, 1] = hi_i
+        return out
+    ent_partner = np.full(n, -1, np.int64)
+    suf_perm = np.arange(haps.shape[0], dtype=np.int64)
+    return _compute_shared_intervals(
+        np.int64(n),
+        samples,
+        from_founder,
+        to_founder,
+        ent_partner,
+        sites,
+        haps,
+        win,
+        lo_i,
+        hi_i,
+        hi_i,
+        suf_perm,
+        np.bool_(True),
+    )
+
+
+_transition_intervals_kernel = transition_intervals
+
+
+def transition_intervals(haps, win, samples, from_founder, to_founder, sites, lo_site, hi_site):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _transition_intervals_kernel(haps, _ro_win(win), samples, from_founder, to_founder, sites, lo_site, hi_site)
+
+
+transition_intervals.__doc__ = _transition_intervals_kernel.__doc__
+transition_intervals.kernel_declaration = _transition_intervals_kernel.kernel_declaration  # type: ignore[attr-defined]
+transition_intervals.overloads = _transition_intervals_kernel.overloads  # type: ignore[attr-defined]
+transition_intervals.py_func = _transition_intervals_kernel.py_func  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "transition_list"), cache=True, nogil=True)
@@ -719,6 +916,21 @@ def canonical_sites(events, count, s, haps, leaves, win, offsets, first, second,
     )
 
 
+_canonical_sites_kernel = canonical_sites
+
+
+def canonical_sites(events, count, s, haps, leaves, win, offsets, first, second, focal, p1, p2, rows, lo_site):
+    """Python boundary normalising ``win`` and ``offsets`` to zero-copy read-only views."""
+    return _canonical_sites_kernel(
+        events, count, s, haps, leaves, _ro_win(win), ro_view(offsets), first, second, focal, p1, p2, rows, lo_site
+    )
+
+
+canonical_sites.__doc__ = _canonical_sites_kernel.__doc__
+canonical_sites.kernel_declaration = _canonical_sites_kernel.kernel_declaration  # type: ignore[attr-defined]
+canonical_sites.overloads = _canonical_sites_kernel.overloads  # type: ignore[attr-defined]
+
+
 @kernel(overloads="i64[2], i64[2], i64, i64[2], i64, f64[1]", cache=True, nogil=True)
 def removed_events_raw(old_canonical, old_raw, old_count, new_canonical, new_count, old_costs):
     """sorted(set(old_canonical) - set(new_canonical)) of two paths' switch events, keeping each
@@ -766,9 +978,258 @@ def removed_events_raw(old_canonical, old_raw, old_count, new_canonical, new_cou
     return out, out_costs
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _compute_shared_intervals_group(
+    sg,
+    s_bounds,
+    order,
+    ent_sample,
+    pair_key,
+    ent_partner,
+    ent_site,
+    haps,
+    win,
+    lo_site,
+    total_sites,
+    mat_site,
+    suf_perm,
+    two_founder_break,
+    founders_n,
+    intervals,
+):
+    """Sweep one sample group ``sg`` of sorted one-way transition entries."""
+    g0 = s_bounds[sg]
+    g1 = s_bounds[sg + 1]
+    s = ent_sample[order[g0]]
+    last_p = np.empty(founders_n + 1, np.int64)
+    first_p = np.empty(founders_n + 1, np.int64)
+    pg0 = g0
+    while pg0 < g1:
+        pk = pair_key[order[pg0]]
+        pg1 = pg0 + 1
+        while pg1 < g1 and pair_key[order[pg1]] == pk:
+            pg1 += 1
+        u = pk // founders_n
+        v = pk % founders_n
+        if u == v:
+            for t in range(pg0, pg1):
+                et = order[t]
+                intervals[et, 0] = lo_site - 1
+                intervals[et, 1] = total_sites
+            pg0 = pg1
+            continue
+        pu = suf_perm[u]
+        pv = suf_perm[v]
+        p0 = ent_partner[order[pg0]]
+        same_p = True
+        for t in range(pg0 + 1, pg1):
+            if ent_partner[order[t]] != p0:
+                same_p = False
+                break
+        if same_p:
+            pp0 = suf_perm[p0] if p0 >= 0 else np.int64(-1)
+            scan_j = np.int64(lo_site)
+            prev_lo = np.int64(lo_site - 1)
+            for t in range(pg0, pg1):
+                et = order[t]
+                j = ent_site[et]
+                if j > total_sites:
+                    j = total_sites
+                if j <= scan_j:
+                    intervals[et, 0] = prev_lo
+                    continue
+                lo = prev_lo
+                for i in range(j - 1, scan_j - 1, -1):
+                    use_p = i >= mat_site
+                    hu = haps[pu if use_p else u, i]
+                    hv = haps[pv if use_p else v, i]
+                    if hu != hv and not skipped(win, s, i):
+                        if hu >= 0 or hv >= 0 or (two_founder_break and p0 < 0 and founders_n <= 2):
+                            lo = i
+                            break
+                        if p0 >= 0:
+                            hw = haps[pp0 if use_p else p0, i]
+                            if hw == hu or hw == hv:
+                                lo = i
+                                break
+                        else:
+                            matched = False
+                            for w in range(founders_n):
+                                if w != u and w != v:
+                                    hw = haps[suf_perm[w] if use_p else w, i]
+                                    if hw == hu or hw == hv:
+                                        matched = True
+                                        break
+                            if matched:
+                                lo = i
+                                break
+                prev_lo = lo
+                scan_j = j
+                intervals[et, 0] = lo
+            scan_j = total_sites
+            prev_hi = total_sites
+            for t in range(pg1 - 1, pg0 - 1, -1):
+                et = order[t]
+                j = ent_site[et]
+                if j < lo_site:
+                    j = np.int64(lo_site)
+                if j >= scan_j:
+                    intervals[et, 1] = prev_hi
+                    continue
+                hi = prev_hi
+                for i in range(j, scan_j):
+                    use_p = i >= mat_site
+                    hu = haps[pu if use_p else u, i]
+                    hv = haps[pv if use_p else v, i]
+                    if hu != hv and not skipped(win, s, i):
+                        if hu >= 0 or hv >= 0 or (two_founder_break and p0 < 0 and founders_n <= 2):
+                            hi = i
+                            break
+                        if p0 >= 0:
+                            hw = haps[pp0 if use_p else p0, i]
+                            if hw == hu or hw == hv:
+                                hi = i
+                                break
+                        else:
+                            matched = False
+                            for w in range(founders_n):
+                                if w != u and w != v:
+                                    hw = haps[suf_perm[w] if use_p else w, i]
+                                    if hw == hu or hw == hv:
+                                        matched = True
+                                        break
+                            if matched:
+                                hi = i
+                                break
+                prev_hi = hi
+                scan_j = j
+                intervals[et, 1] = hi
+        else:
+            scan_j = np.int64(lo_site)
+            last_uncond = np.int64(lo_site - 1)
+            for q in range(founders_n + 1):
+                last_p[q] = lo_site - 1
+            for t in range(pg0, pg1):
+                et = order[t]
+                j = ent_site[et]
+                if j > total_sites:
+                    j = total_sites
+                pt = ent_partner[et]
+                if j > scan_j:
+                    is_last = t == pg1 - 1
+                    for i in range(j - 1, scan_j - 1, -1):
+                        use_p = i >= mat_site
+                        hu = haps[pu if use_p else u, i]
+                        hv = haps[pv if use_p else v, i]
+                        if hu == hv or skipped(win, s, i):
+                            continue
+                        if hu >= 0 or hv >= 0:
+                            last_uncond = i
+                            break
+                        cnt_u = 0
+                        cnt_v = 0
+                        for w in range(founders_n):
+                            hw = haps[suf_perm[w] if use_p else w, i]
+                            if hw == hu:
+                                cnt_u += 1
+                                if last_p[w + 1] < i:
+                                    last_p[w + 1] = i
+                            elif hw == hv:
+                                cnt_v += 1
+                                if last_p[w + 1] < i:
+                                    last_p[w + 1] = i
+                        if (cnt_u >= 2 or cnt_v >= 2) and last_p[0] < i:
+                            last_p[0] = i
+                        if is_last and last_p[pt + 1] >= scan_j:
+                            break
+                    scan_j = j
+                lp = last_p[pt + 1]
+                intervals[et, 0] = last_uncond if last_uncond > lp else lp
+            scan_j = total_sites
+            first_uncond = total_sites
+            for q in range(founders_n + 1):
+                first_p[q] = total_sites
+            for t in range(pg1 - 1, pg0 - 1, -1):
+                et = order[t]
+                j = ent_site[et]
+                if j < lo_site:
+                    j = np.int64(lo_site)
+                pt = ent_partner[et]
+                if j < scan_j:
+                    is_first = t == pg0
+                    for i in range(j, scan_j):
+                        use_p = i >= mat_site
+                        hu = haps[pu if use_p else u, i]
+                        hv = haps[pv if use_p else v, i]
+                        if hu == hv or skipped(win, s, i):
+                            continue
+                        if hu >= 0 or hv >= 0:
+                            first_uncond = i
+                            break
+                        cnt_u = 0
+                        cnt_v = 0
+                        for w in range(founders_n):
+                            hw = haps[suf_perm[w] if use_p else w, i]
+                            if hw == hu:
+                                cnt_u += 1
+                                if first_p[w + 1] > i:
+                                    first_p[w + 1] = i
+                            elif hw == hv:
+                                cnt_v += 1
+                                if first_p[w + 1] > i:
+                                    first_p[w + 1] = i
+                        if (cnt_u >= 2 or cnt_v >= 2) and first_p[0] > i:
+                            first_p[0] = i
+                        if is_first and first_p[pt + 1] < scan_j:
+                            break
+                    scan_j = j
+                fp = first_p[pt + 1]
+                intervals[et, 1] = first_uncond if first_uncond < fp else fp
+        pg0 = pg1
+
+
 @kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _compute_shared_intervals_par(
+    n_sg,
+    s_bounds,
+    order,
+    ent_sample,
+    pair_key,
+    ent_partner,
+    ent_site,
+    haps,
+    win,
+    lo_site,
+    total_sites,
+    mat_site,
+    suf_perm,
+    two_founder_break,
+    founders_n,
+    intervals,
+):
+    """Parallel dispatch of ``_compute_shared_intervals_group`` across sample groups."""
+    for sg in prange(n_sg):
+        _compute_shared_intervals_group(
+            np.int64(sg), s_bounds, order, ent_sample, pair_key, ent_partner, ent_site, haps, win,
+            lo_site, total_sites, mat_site, suf_perm, two_founder_break, founders_n, intervals,
+        )
+
+
+@kernel(overloads=(), cache=True, nogil=True)
 def _compute_shared_intervals(
-    n_entries, ent_sample, ent_u, ent_v, ent_partner, ent_site, haps, win, total_sites, mat_site, suf_perm
+    n_entries,
+    ent_sample,
+    ent_u,
+    ent_v,
+    ent_partner,
+    ent_site,
+    haps,
+    win,
+    lo_site,
+    total_sites,
+    mat_site,
+    suf_perm,
+    two_founder_break,
 ):
     """Exact evidence intervals ``(lo, hi]`` for all one-way transition entries.
 
@@ -779,7 +1240,7 @@ def _compute_shared_intervals(
     allele semantics). Logical founder ``x`` maps to physical row ``suf_perm[x]`` for sites
     ``>= mat_site``.
     """
-    founders_n = haps.shape[0]
+    founders_n = np.int64(haps.shape[0])
     intervals = np.empty((n_entries, 2), np.int64)
     if n_entries == 0:
         return intervals
@@ -812,195 +1273,10 @@ def _compute_shared_intervals(
             s_bounds[n_sg] = i
     n_sg += 1
     s_bounds[n_sg] = n_entries
-    for sg in prange(n_sg):
-        g0 = s_bounds[sg]
-        g1 = s_bounds[sg + 1]
-        s = ent_sample[order[g0]]
-        last_p = np.empty(founders_n + 1, np.int64)
-        first_p = np.empty(founders_n + 1, np.int64)
-        pg0 = g0
-        while pg0 < g1:
-            pk = pair_key[order[pg0]]
-            pg1 = pg0 + 1
-            while pg1 < g1 and pair_key[order[pg1]] == pk:
-                pg1 += 1
-            u = pk // founders_n
-            v = pk % founders_n
-            if u == v:
-                for t in range(pg0, pg1):
-                    et = order[t]
-                    intervals[et, 0] = -1
-                    intervals[et, 1] = total_sites
-                pg0 = pg1
-                continue
-            pu = suf_perm[u]
-            pv = suf_perm[v]
-            p0 = ent_partner[order[pg0]]
-            same_p = True
-            for t in range(pg0 + 1, pg1):
-                if ent_partner[order[t]] != p0:
-                    same_p = False
-                    break
-            if same_p:
-                pp0 = suf_perm[p0] if p0 >= 0 else np.int64(-1)
-                scan_j = np.int64(0)
-                prev_lo = np.int64(-1)
-                for t in range(pg0, pg1):
-                    et = order[t]
-                    j = ent_site[et]
-                    if j > total_sites:
-                        j = total_sites
-                    if j <= scan_j:
-                        intervals[et, 0] = prev_lo
-                        continue
-                    lo = prev_lo
-                    for i in range(j - 1, scan_j - 1, -1):
-                        use_p = i >= mat_site
-                        hu = haps[pu if use_p else u, i]
-                        hv = haps[pv if use_p else v, i]
-                        if hu != hv and not skipped(win, s, i):
-                            if hu >= 0 or hv >= 0:
-                                lo = i
-                                break
-                            if p0 >= 0:
-                                hw = haps[pp0 if use_p else p0, i]
-                                if hw == hu or hw == hv:
-                                    lo = i
-                                    break
-                            else:
-                                matched = False
-                                for w in range(founders_n):
-                                    if w != u and w != v:
-                                        hw = haps[suf_perm[w] if use_p else w, i]
-                                        if hw == hu or hw == hv:
-                                            matched = True
-                                            break
-                                if matched:
-                                    lo = i
-                                    break
-                    prev_lo = lo
-                    scan_j = j
-                    intervals[et, 0] = lo
-                scan_j = total_sites
-                prev_hi = total_sites
-                for t in range(pg1 - 1, pg0 - 1, -1):
-                    et = order[t]
-                    j = ent_site[et]
-                    if j < 0:
-                        j = np.int64(0)
-                    if j >= scan_j:
-                        intervals[et, 1] = prev_hi
-                        continue
-                    hi = prev_hi
-                    for i in range(j, scan_j):
-                        use_p = i >= mat_site
-                        hu = haps[pu if use_p else u, i]
-                        hv = haps[pv if use_p else v, i]
-                        if hu != hv and not skipped(win, s, i):
-                            if hu >= 0 or hv >= 0:
-                                hi = i
-                                break
-                            if p0 >= 0:
-                                hw = haps[pp0 if use_p else p0, i]
-                                if hw == hu or hw == hv:
-                                    hi = i
-                                    break
-                            else:
-                                matched = False
-                                for w in range(founders_n):
-                                    if w != u and w != v:
-                                        hw = haps[suf_perm[w] if use_p else w, i]
-                                        if hw == hu or hw == hv:
-                                            matched = True
-                                            break
-                                if matched:
-                                    hi = i
-                                    break
-                    prev_hi = hi
-                    scan_j = j
-                    intervals[et, 1] = hi
-            else:
-                scan_j = np.int64(0)
-                last_uncond = np.int64(-1)
-                for q in range(founders_n + 1):
-                    last_p[q] = -1
-                for t in range(pg0, pg1):
-                    et = order[t]
-                    j = ent_site[et]
-                    if j > total_sites:
-                        j = total_sites
-                    pt = ent_partner[et]
-                    if j > scan_j:
-                        is_last = t == pg1 - 1
-                        for i in range(j - 1, scan_j - 1, -1):
-                            use_p = i >= mat_site
-                            hu = haps[pu if use_p else u, i]
-                            hv = haps[pv if use_p else v, i]
-                            if hu == hv or skipped(win, s, i):
-                                continue
-                            if hu >= 0 or hv >= 0:
-                                last_uncond = i
-                                break
-                            cnt_u = 0
-                            cnt_v = 0
-                            for w in range(founders_n):
-                                hw = haps[suf_perm[w] if use_p else w, i]
-                                if hw == hu:
-                                    cnt_u += 1
-                                    if last_p[w + 1] < i:
-                                        last_p[w + 1] = i
-                                elif hw == hv:
-                                    cnt_v += 1
-                                    if last_p[w + 1] < i:
-                                        last_p[w + 1] = i
-                            if (cnt_u >= 2 or cnt_v >= 2) and last_p[0] < i:
-                                last_p[0] = i
-                            if is_last and last_p[pt + 1] >= scan_j:
-                                break
-                        scan_j = j
-                    lp = last_p[pt + 1]
-                    intervals[et, 0] = last_uncond if last_uncond > lp else lp
-                scan_j = total_sites
-                first_uncond = total_sites
-                for q in range(founders_n + 1):
-                    first_p[q] = total_sites
-                for t in range(pg1 - 1, pg0 - 1, -1):
-                    et = order[t]
-                    j = ent_site[et]
-                    if j < 0:
-                        j = np.int64(0)
-                    pt = ent_partner[et]
-                    if j < scan_j:
-                        is_first = t == pg0
-                        for i in range(j, scan_j):
-                            use_p = i >= mat_site
-                            hu = haps[pu if use_p else u, i]
-                            hv = haps[pv if use_p else v, i]
-                            if hu == hv or skipped(win, s, i):
-                                continue
-                            if hu >= 0 or hv >= 0:
-                                first_uncond = i
-                                break
-                            cnt_u = 0
-                            cnt_v = 0
-                            for w in range(founders_n):
-                                hw = haps[suf_perm[w] if use_p else w, i]
-                                if hw == hu:
-                                    cnt_u += 1
-                                    if first_p[w + 1] > i:
-                                        first_p[w + 1] = i
-                                elif hw == hv:
-                                    cnt_v += 1
-                                    if first_p[w + 1] > i:
-                                        first_p[w + 1] = i
-                            if (cnt_u >= 2 or cnt_v >= 2) and first_p[0] > i:
-                                first_p[0] = i
-                            if is_first and first_p[pt + 1] < scan_j:
-                                break
-                        scan_j = j
-                    fp = first_p[pt + 1]
-                    intervals[et, 1] = first_uncond if first_uncond < fp else fp
-            pg0 = pg1
+    _compute_shared_intervals_par(
+        np.int64(n_sg), s_bounds, order, ent_sample, pair_key, ent_partner, ent_site, haps, win,
+        lo_site, total_sites, mat_site, suf_perm, two_founder_break, founders_n, intervals,
+    )
     return intervals
 
 
@@ -1117,7 +1393,19 @@ def _shared_savings_impl(
                 ent_site[m] = rem_events[e, 0]
                 m += 1
     intervals = _compute_shared_intervals(
-        n_entries, ent_sample, ent_u, ent_v, ent_partner, ent_site, haps, win, total_sites, mat_site, suf_perm
+        np.int64(n_entries),
+        ent_sample,
+        ent_u,
+        ent_v,
+        ent_partner,
+        ent_site,
+        haps,
+        win,
+        np.int64(0),
+        total_sites,
+        mat_site,
+        suf_perm,
+        np.bool_(False),
     )
     span_lo = total_sites
     span_hi = np.int64(0)
@@ -1290,6 +1578,21 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
         np.arange(haps.shape[0], dtype=np.int64),
     )
     return total
+
+
+_shared_savings_kernel = shared_savings
+
+
+def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal, first, second, haps, win, total_sites):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _shared_savings_kernel(
+        rem_sample, rem_offsets, rem_events, rem_costs, saved, focal, first, second, haps, _ro_win(win), total_sites
+    )
+
+
+shared_savings.__doc__ = _shared_savings_kernel.__doc__
+shared_savings.kernel_declaration = _shared_savings_kernel.kernel_declaration  # type: ignore[attr-defined]
+shared_savings.overloads = _shared_savings_kernel.overloads  # type: ignore[attr-defined]
 
 
 __all__ = [

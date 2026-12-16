@@ -518,12 +518,13 @@ def _validate_structure(structure, contigs: tuple[str, ...]) -> None:
         0 < structure.inversion_span_lo <= structure.inversion_span_hi < 1,
         "structure inversion spans need 0 < inversion_span_lo <= inversion_span_hi < 1",
     )
+    contig_set = frozenset(contigs)
     by_contig: dict[str, list[tuple[str, int, int, int]]] = {}
     for variant in structure.variants:
         kind, contig, start, end, target, carriers = variant
         require(kind in VARIANT_KINDS, f"structural variant kind must be one of {', '.join(VARIANT_KINDS)}")
         require(isinstance(contig, str) and bool(contig), "structural variant contig must be a nonempty identifier")
-        require(contig in contigs, "structural variants must name simulated contigs ([input] contigs)")
+        require(contig in contig_set, "structural variants must name simulated contigs ([input] contigs)")
         require(
             _nonneg_int(start) and _nonneg_int(end) and _nonneg_int(target),
             "structural variant start, end and target must be nonnegative integer bp coordinates",

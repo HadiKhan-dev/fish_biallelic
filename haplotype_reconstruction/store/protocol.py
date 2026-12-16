@@ -10,6 +10,8 @@ Derivation identity binds contig payloads, code closure and numerical-library po
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import math
 import os
 import platform
 import tempfile
@@ -147,12 +149,80 @@ class ContigPayload:
     dropped: Mapping[str, int]
 
 
-def payload_identity(payload: ContigPayload) -> str:
+_DIGEST_CHUNK_BYTES = 16 << 20  # max transient copy when streaming masked/reordered array digests
+
+
+def _require_plain_dtype(dtype: np.dtype) -> None:
+    if dtype.hasobject or dtype.fields is not None or dtype.subdtype is not None or dtype.metadata is not None:
+        raise TypeError(f"array_digest requires a plain array dtype, not {dtype!r}")
+
+
+def _masked_columns_digest(array: Any, mask: np.ndarray) -> str:
+    """Exact ``array_digest(array[:, mask])`` without materializing a full fancy-index copy."""
+    arr = np.asarray(array)
+    if arr.ndim < 2 or mask.ndim != 1 or arr.shape[1] != mask.shape[0]:
+        return array_digest(arr[:, mask])
+    _require_plain_dtype(arr.dtype)
+    if bool(mask.all()):
+        return array_digest(arr)
+    cols = np.flatnonzero(mask)
+    out_shape = (arr.shape[0], len(cols), *arr.shape[2:])
+    digest = hashlib.sha256()
+    digest.update(arr.dtype.str.encode() + b"\0" + repr(out_shape).encode() + b"\0")
+    if arr.shape[0] == 0 or len(cols) == 0 or arr.size == 0:
+        return digest.hexdigest()
+    cell_bytes = max(1, math.prod(arr.shape[2:]) * arr.dtype.itemsize)
+    row_bytes = len(cols) * cell_bytes
+    if row_bytes <= _DIGEST_CHUNK_BYTES:
+        row_step = max(1, _DIGEST_CHUNK_BYTES // row_bytes)
+        for r0 in range(0, arr.shape[0], row_step):
+            chunk = np.ascontiguousarray(arr[r0 : r0 + row_step, cols])
+            digest.update(memoryview(chunk).cast("B"))
+    else:
+        col_step = max(1, _DIGEST_CHUNK_BYTES // cell_bytes)
+        for r in range(arr.shape[0]):
+            row = arr[r]
+            for c0 in range(0, len(cols), col_step):
+                chunk = np.ascontiguousarray(row[cols[c0 : c0 + col_step]])
+                digest.update(memoryview(chunk).cast("B"))
+    return digest.hexdigest()
+
+
+def _ordered_rows_digest(array: Any, row_order: Sequence[int] | np.ndarray | None) -> str:
+    """Exact ``array_digest(array[row_order])`` without materializing a full reordered copy."""
+    if row_order is None:
+        return array_digest(array)
+    arr = np.asarray(array)
+    order = np.asarray(row_order, dtype=np.int64)
+    if arr.ndim == 0 or order.ndim != 1 or len(order) == 0 or arr.size == 0:
+        return array_digest(arr[order])
+    _require_plain_dtype(arr.dtype)
+    out_shape = (len(order), *arr.shape[1:])
+    digest = hashlib.sha256()
+    digest.update(arr.dtype.str.encode() + b"\0" + repr(out_shape).encode() + b"\0")
+    row_bytes = max(1, math.prod(arr.shape[1:]) * arr.dtype.itemsize)
+    if row_bytes >= _DIGEST_CHUNK_BYTES:
+        for idx in order.tolist():
+            row = arr[idx]
+            if not row.flags.c_contiguous:
+                row = np.ascontiguousarray(row)
+            digest.update(memoryview(row).cast("B"))
+    else:
+        step = max(1, _DIGEST_CHUNK_BYTES // row_bytes)
+        for start in range(0, len(order), step):
+            chunk = np.ascontiguousarray(arr[order[start : start + step]])
+            digest.update(memoryview(chunk).cast("B"))
+    return digest.hexdigest()
+
+
+def payload_identity(payload: ContigPayload, *, counts_order: Sequence[int] | np.ndarray | None = None) -> str:
     """Digest consumed AD, conditional GT, alleles, positions, header length and drops.
 
     Inputs are not mutated. Raises InputError if the AD availability axis differs
     from positions or fallback GT is missing. Other array shape errors propagate.
     GT at usable AD records is ignored, including records whose AD totals are zero.
+    Optional ``counts_order`` digests ``payload.counts[counts_order]`` in bounded row
+    chunks without copying the full counts tensor.
     """
     usable = np.asarray(payload.ad_usable, dtype=bool)
     if usable.shape != payload.positions.shape:
@@ -162,7 +232,7 @@ def payload_identity(payload: ContigPayload) -> str:
     if np.any(fallback):
         if payload.gt_types is None:
             raise InputError("GT types are required where source AD is unusable")
-        gt_identity = array_digest(payload.gt_types[:, fallback])
+        gt_identity = _masked_columns_digest(payload.gt_types, fallback)
     return json_digest(
         dict(
             payload_schema=_PAYLOAD_SCHEMA,
@@ -171,7 +241,7 @@ def payload_identity(payload: ContigPayload) -> str:
             positions=array_digest(payload.positions),
             ref=payload.ref,
             alt=payload.alt,
-            counts=array_digest(payload.counts),
+            counts=_ordered_rows_digest(payload.counts, counts_order),
             ad_usable=array_digest(usable),
             fallback_gt=gt_identity,
             contig_length=payload.contig_length,
@@ -358,12 +428,15 @@ def publish_many(file: CheckpointFile, records: Sequence[tuple[str, str, Any]]) 
             continue
         unique[key] = (identity, payload)
         order.append(key)
-    with ExitStack() as stack:
+    use_batch = len(order) > 1 and hasattr(file, "_encode_batch")
+    with (file._encode_batch() if use_batch else ExitStack()) as spool_ctx:
         encoded: dict[str, Any] = {}
         for key in order:
             identity, payload = unique[key]
             envelope = dict(publication_schema=_PUBLICATION_SCHEMA, derivation=identity, payload=payload)
-            encoded[key] = stack.enter_context(file.encode(envelope))
+            encoded[key] = (
+                spool_ctx.encode(envelope) if use_batch else spool_ctx.enter_context(file.encode(envelope))
+            )
         if getattr(file, "_group_commit_enabled", False):
             committed = file._commit_published([(key, unique[key][0], encoded[key]) for key in order])
             resolved = dict(zip(order, committed, strict=True))
@@ -444,7 +517,14 @@ def read_items(
 
 
 @contextmanager
-def open_windows(file: CheckpointFile, key: str, identity: str, items: tuple[str, ...]) -> Iterator[dict | None]:
+def open_windows(
+    file: CheckpointFile,
+    key: str,
+    identity: str,
+    items: tuple[str, ...],
+    *,
+    cache_bytes: int | None = None,
+) -> Iterator[dict | None]:
     """Yield checked payload windows for this context, or None when the record is absent.
 
     Mismatch raises before array decoding. Windows retain this record's snapshot
@@ -457,7 +537,11 @@ def open_windows(file: CheckpointFile, key: str, identity: str, items: tuple[str
         return
     label = f"{file.label}:{key}"
     with file._open_arrays(
-        info, items, path=("payload",), check=lambda record: _check(record, identity, label)
+        info,
+        items,
+        path=("payload",),
+        check=lambda record: _check(record, identity, label),
+        cache_bytes=cache_bytes,
     ) as reader:
         yield reader.arrays
 

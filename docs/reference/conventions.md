@@ -24,61 +24,61 @@ The name identifies a decision. The kind selects its scale rule; a fixed width i
 | Policy name or expression | Constructor and arguments | Source |
 |---|---|---|
 | `'assembly.alleles.ascent'` | `fixed_policy('assembly.alleles.ascent', self.improvement, reverse=reverse)` | [parameters.py:83](../../haplotype_reconstruction/science/assembly/alleles/parameters.py) |
-| `'assembly.join_proposals'` | `ties.policy('assembly.join_proposals', kind='join_proxy', reverse=reverse)` | [proposals.py:284](../../haplotype_reconstruction/science/assembly/join/proposals.py) |
+| `'assembly.join_proposals'` | `ties.policy('assembly.join_proposals', kind='join_proxy', reverse=reverse)` | [proposals.py:304](../../haplotype_reconstruction/science/assembly/join/proposals.py) |
 | `name` | `ties.policy(name, kind='join_ll', reverse=settings.reverse)` | [state.py:52](../../haplotype_reconstruction/science/assembly/join/state.py) |
 | `name` | `ties.policy(name, kind='join_ll_wide', reverse=settings.reverse)` | [state.py:54](../../haplotype_reconstruction/science/assembly/join/state.py) |
 | `name` | `ties.policy(name, kind='join_proxy', reverse=settings.reverse)` | [state.py:56](../../haplotype_reconstruction/science/assembly/join/state.py) |
-| `'assembly.refine.accept'` | `policy('assembly.refine.accept', reverse=reverse)` | [acceptance.py:3465](../../haplotype_reconstruction/science/assembly/refinement/acceptance.py) |
-| `'assembly.refine_death_class'` | `ties.policy('assembly.refine_death_class', kind='refine_F', reverse=engine.reverse)` | [count.py:1421](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_death_gate'` | `ties.policy('assembly.refine_death_gate', kind='refine_F', reverse=reverse)` | [count.py:1447](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_death_screen'` | `ties.policy('assembly.refine_death_screen', kind='refine_F', reverse=rev)` | [count.py:1480](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_death_screen'` | `ties.policy('assembly.refine_death_screen', kind='refine_F', reverse=reverse)` | [count.py:1532](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_refit'` | `ties.fixed_policy('assembly.refine_refit', quantum, reverse=reverse)` | [count.py:2078](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_eligible'` | `ties.fixed_policy('assembly.refine_eligible', quantum, reverse=engine.reverse)` | [count.py:2130](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', quantum, reverse=engine.reverse)` | [count.py:2396](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', tie_rules.quantum('refine_F', scale), reverse=engine.reverse)` | [count.py:2415](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_death_screen'` | `ties.fixed_policy('assembly.refine_death_screen', f0_q, reverse=reverse)` | [count.py:1551](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_death_gate'` | `ties.policy('assembly.refine_death_gate', kind='refine_F', reverse=reverse)` | [count.py:1637](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_eligible'` | `ties.fixed_policy('assembly.refine_eligible', tie_rules.quantum('count_margin'), reverse=reverse)` | [count.py:2179](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', tie_rules.quantum('refine_F', max((abs(v) for v in values))), reverse=engine.reverse)` | [count.py:4023](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', tie_rules.quantum('refine_F', max((abs(v) for v in values))), reverse=engine.reverse)` | [count.py:4172](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
-| `'assembly.refine_converge'` | `ties.fixed_policy('assembly.refine_converge', quantum, reverse=self.reverse)` | [fit.py:2009](../../haplotype_reconstruction/science/assembly/refinement/fit.py) |
+| `'assembly.refine.accept'` | `policy('assembly.refine.accept', reverse=reverse)` | [acceptance.py:4314](../../haplotype_reconstruction/science/assembly/refinement/acceptance.py) |
+| `'assembly.refine_death_class'` | `ties.policy('assembly.refine_death_class', kind='refine_F', reverse=engine.reverse)` | [count.py:1589](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_death_gate'` | `ties.policy('assembly.refine_death_gate', kind='refine_F', reverse=reverse)` | [count.py:1616](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_death_screen'` | `ties.policy('assembly.refine_death_screen', kind='refine_F', reverse=rev)` | [count.py:1651](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_death_screen'` | `ties.policy('assembly.refine_death_screen', kind='refine_F', reverse=reverse)` | [count.py:1703](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_refit'` | `ties.fixed_policy('assembly.refine_refit', quantum, reverse=reverse)` | [count.py:2252](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_eligible'` | `ties.fixed_policy('assembly.refine_eligible', quantum, reverse=engine.reverse)` | [count.py:2304](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', quantum, reverse=engine.reverse)` | [count.py:2570](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', tie_rules.quantum('refine_F', scale), reverse=engine.reverse)` | [count.py:2589](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_death_screen'` | `ties.fixed_policy('assembly.refine_death_screen', f0_q, reverse=reverse)` | [count.py:1722](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_death_gate'` | `ties.policy('assembly.refine_death_gate', kind='refine_F', reverse=reverse)` | [count.py:1808](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_eligible'` | `ties.fixed_policy('assembly.refine_eligible', tie_rules.quantum('count_margin'), reverse=reverse)` | [count.py:2353](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', tie_rules.quantum('refine_F', max((abs(v) for v in values))), reverse=engine.reverse)` | [count.py:4314](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_terminal'` | `ties.fixed_policy('assembly.refine_terminal', tie_rules.quantum('refine_F', max((abs(v) for v in values))), reverse=engine.reverse)` | [count.py:4463](../../haplotype_reconstruction/science/assembly/refinement/count.py) |
+| `'assembly.refine_converge'` | `ties.fixed_policy('assembly.refine_converge', quantum, reverse=self.reverse)` | [fit.py:2080](../../haplotype_reconstruction/science/assembly/refinement/fit.py) |
 | `'assembly.refine.accept'` | `policy('assembly.refine.accept')` | [parameters.py:21](../../haplotype_reconstruction/science/assembly/refinement/parameters.py) |
-| `'assembly.refine.polish'` | `ties.fixed_policy('assembly.refine.polish', tie_rules.quantum('refine_F', max((abs(v) for v in values))), reverse=engine.reverse)` | [run.py:311](../../haplotype_reconstruction/science/assembly/refinement/run.py) |
-| `'discovery.panel.order'` | `fixed_policy('discovery.panel.order', quanta.nll, reverse=workspace.reverse)` | [fit.py:997](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py) |
+| `'assembly.refine.polish'` | `ties.fixed_policy('assembly.refine.polish', tie_rules.quantum('refine_F', max((abs(v) for v in values))), reverse=engine.reverse)` | [run.py:329](../../haplotype_reconstruction/science/assembly/refinement/run.py) |
+| `'discovery.panel.order'` | `fixed_policy('discovery.panel.order', quanta.nll, reverse=workspace.reverse)` | [fit.py:1018](../../haplotype_reconstruction/science/discovery/fixed_k/fit.py) |
 | `'discovery.fixed_k.a_band'` | `fixed_policy('discovery.fixed_k.a_band', self.quanta.sample, reverse=self.reverse)` | [workspace.py:692](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py) |
 | `'discovery.fixed_k.h_flip'` | `fixed_policy('discovery.fixed_k.h_flip', self.quanta.h_step, reverse=self.reverse)` | [workspace.py:693](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py) |
 | `'discovery.fixed_k.cycle'` | `fixed_policy('discovery.fixed_k.cycle', self.quanta.nll, reverse=self.reverse)` | [workspace.py:694](../../haplotype_reconstruction/science/discovery/fixed_k/workspace.py) |
 | `'discovery.k1'` | `fixed_policy('discovery.k1', sample_quantum, reverse=reverse)` | [moves.py:378](../../haplotype_reconstruction/science/discovery/moves.py) |
 | `'discovery.data_birth'` | `fixed_policy('discovery.data_birth', quantum, reverse=reverse)` | [moves.py:1182](../../haplotype_reconstruction/science/discovery/moves.py) |
-| `'discovery.replacement'` | `fixed_policy('discovery.replacement', _nll_quantum(pool, None), reverse=workspace.reverse)` | [moves.py:1671](../../haplotype_reconstruction/science/discovery/moves.py) |
+| `'discovery.replacement'` | `fixed_policy('discovery.replacement', _nll_quantum(pool, None), reverse=workspace.reverse)` | [moves.py:1823](../../haplotype_reconstruction/science/discovery/moves.py) |
 | `'discovery.start_screen'` | `fixed_policy('discovery.start_screen', workspace.quanta.nll, reverse=workspace.reverse)` | [moves.py:181](../../haplotype_reconstruction/science/discovery/moves.py) |
 | `'discovery.k1'` | `fixed_policy('discovery.k1', workspace.quanta.nll, reverse=workspace.reverse)` | [moves.py:442](../../haplotype_reconstruction/science/discovery/moves.py) |
-| `'discovery.data_birth'` | `fixed_policy('discovery.data_birth', workspace.quanta.nll, reverse=workspace.reverse)` | [moves.py:1516](../../haplotype_reconstruction/science/discovery/moves.py) |
-| `'discovery.start_screen'` | `fixed_policy('discovery.start_screen', workspace.quanta.nll, reverse=workspace.reverse)` | [moves.py:1874](../../haplotype_reconstruction/science/discovery/moves.py) |
-| `'discovery.panel.dedup'` | `fixed_policy('discovery.panel.dedup', q, reverse=reverse)` | [panel.py:634](../../haplotype_reconstruction/science/discovery/panel.py) |
-| `'discovery.panel.order'` | `fixed_policy('discovery.panel.order', q, reverse=reverse)` | [panel.py:617](../../haplotype_reconstruction/science/discovery/panel.py) |
+| `'discovery.data_birth'` | `fixed_policy('discovery.data_birth', workspace.quanta.nll, reverse=workspace.reverse)` | [moves.py:1668](../../haplotype_reconstruction/science/discovery/moves.py) |
+| `'discovery.start_screen'` | `fixed_policy('discovery.start_screen', workspace.quanta.nll, reverse=workspace.reverse)` | [moves.py:2026](../../haplotype_reconstruction/science/discovery/moves.py) |
+| `'discovery.panel.dedup'` | `fixed_policy('discovery.panel.dedup', q, reverse=reverse)` | [panel.py:720](../../haplotype_reconstruction/science/discovery/panel.py) |
+| `'discovery.panel.order'` | `fixed_policy('discovery.panel.order', q, reverse=reverse)` | [panel.py:703](../../haplotype_reconstruction/science/discovery/panel.py) |
 | `'discovery.release.cell'` | `fixed_policy('discovery.release.cell', (quanta if quanta is not None else BlockQuanta.floors()).cell, reverse=_CELL_BAND_REVERSE)` | [release.py:99](../../haplotype_reconstruction/science/discovery/release.py) |
 | `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [search.py:340](../../haplotype_reconstruction/science/discovery/search.py) |
 | `'discovery.archive'` | `fixed_policy('discovery.archive', self.quantum, reverse=self.reverse)` | [search.py:528](../../haplotype_reconstruction/science/discovery/search.py) |
 | `'discovery.archive'` | `fixed_policy('discovery.archive', self.quantum, reverse=self.reverse)` | [search.py:552](../../haplotype_reconstruction/science/discovery/search.py) |
-| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quanta.nll, reverse=self.reverse)` | [search.py:909](../../haplotype_reconstruction/science/discovery/search.py) |
-| `'discovery.start_screen'` | `fixed_policy('discovery.start_screen', workspace.quanta.nll, reverse=reverse)` | [shadows.py:579](../../haplotype_reconstruction/science/discovery/shadows.py) |
-| `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [shadows.py:492](../../haplotype_reconstruction/science/discovery/shadows.py) |
-| `'painting.relabel_rank'` | `ties.policy('painting.relabel_rank', kind='nll', reverse=convention_reverse)` | [label_continuity.py:1232](../../haplotype_reconstruction/science/painting/label_continuity.py) |
-| `'selection.bank.race'` | `fixed_policy('selection.bank.race', quantum, reverse=reverse)` | [bank.py:321](../../haplotype_reconstruction/science/selection/bank.py) |
-| `'selection.bank.admission'` | `fixed_policy('selection.bank.admission', quanta.nll, reverse=reverse)` | [bank.py:512](../../haplotype_reconstruction/science/selection/bank.py) |
-| `kind` | `fixed_policy(kind, quantum, reverse=reverse)` | [bank.py:454](../../haplotype_reconstruction/science/selection/bank.py) |
-| `'selection.bank.race'` | `fixed_policy('selection.bank.race', quanta.nll, reverse=reverse)` | [bank.py:742](../../haplotype_reconstruction/science/selection/bank.py) |
-| `'selection.fit.snap'` | `fixed_policy('selection.fit.snap', tolerance, reverse=reverse)` | [fit.py:460](../../haplotype_reconstruction/science/selection/fit.py) |
-| `'selection.start.outcome'` | `fixed_policy('selection.start.outcome', tolerance, reverse=reverse)` | [rounds.py:103](../../haplotype_reconstruction/science/selection/rounds.py) |
-| `'selection.start.set'` | `fixed_policy('selection.start.set', tolerance, reverse=reverse)` | [rounds.py:425](../../haplotype_reconstruction/science/selection/rounds.py) |
-| `'selection.search.rank'` | `fixed_policy('selection.search.rank', tolerance, reverse=reverse)` | [search.py:961](../../haplotype_reconstruction/science/selection/search.py) |
-| `'selection.search.winner'` | `fixed_policy('selection.search.winner', tolerance, reverse=reverse)` | [search.py:1436](../../haplotype_reconstruction/science/selection/search.py) |
-| `'selection.merge.consensus'` | `fixed_policy('selection.merge.consensus', CONSENSUS_TIE, reverse=reverse)` | [search.py:352](../../haplotype_reconstruction/science/selection/search.py) |
-| `'selection.search.merge_representative'` | `fixed_policy('selection.search.merge_representative', tolerance, reverse=reverse)` | [search.py:646](../../haplotype_reconstruction/science/selection/search.py) |
-| `'selection.search.winner'` | `fixed_policy('selection.search.winner', tolerance, reverse=reverse)` | [search.py:1542](../../haplotype_reconstruction/science/selection/search.py) |
-| `'selection.search.rank'` | `fixed_policy('selection.search.rank', tolerance, reverse=reverse)` | [search.py:1452](../../haplotype_reconstruction/science/selection/search.py) |
+| `'discovery.archive'` | `fixed_policy('discovery.archive', self.quanta.nll, reverse=self.reverse)` | [search.py:918](../../haplotype_reconstruction/science/discovery/search.py) |
+| `'discovery.start_screen'` | `fixed_policy('discovery.start_screen', workspace.quanta.nll, reverse=reverse)` | [shadows.py:658](../../haplotype_reconstruction/science/discovery/shadows.py) |
+| `'discovery.selection'` | `fixed_policy('discovery.selection', quantum, reverse=reverse)` | [shadows.py:565](../../haplotype_reconstruction/science/discovery/shadows.py) |
+| `'painting.relabel_rank'` | `ties.policy('painting.relabel_rank', kind='nll', reverse=convention_reverse)` | [label_continuity.py:1264](../../haplotype_reconstruction/science/painting/label_continuity.py) |
+| `'selection.bank.race'` | `fixed_policy('selection.bank.race', quantum, reverse=reverse)` | [bank.py:353](../../haplotype_reconstruction/science/selection/bank.py) |
+| `'selection.bank.admission'` | `fixed_policy('selection.bank.admission', quanta.nll, reverse=reverse)` | [bank.py:660](../../haplotype_reconstruction/science/selection/bank.py) |
+| `kind` | `fixed_policy(kind, quantum, reverse=reverse)` | [bank.py:602](../../haplotype_reconstruction/science/selection/bank.py) |
+| `'selection.bank.race'` | `fixed_policy('selection.bank.race', quanta.nll, reverse=reverse)` | [bank.py:941](../../haplotype_reconstruction/science/selection/bank.py) |
+| `'selection.fit.snap'` | `fixed_policy('selection.fit.snap', tolerance, reverse=reverse)` | [fit.py:481](../../haplotype_reconstruction/science/selection/fit.py) |
+| `'selection.start.outcome'` | `fixed_policy('selection.start.outcome', tolerance, reverse=reverse)` | [rounds.py:135](../../haplotype_reconstruction/science/selection/rounds.py) |
+| `'selection.start.set'` | `fixed_policy('selection.start.set', tolerance, reverse=reverse)` | [rounds.py:457](../../haplotype_reconstruction/science/selection/rounds.py) |
+| `'selection.search.merge_representative'` | `fixed_policy('selection.search.merge_representative', tolerance, reverse=reverse)` | [search.py:633](../../haplotype_reconstruction/science/selection/search.py) |
+| `'selection.search.rank'` | `fixed_policy('selection.search.rank', tolerance, reverse=reverse)` | [search.py:1089](../../haplotype_reconstruction/science/selection/search.py) |
+| `'selection.search.winner'` | `fixed_policy('selection.search.winner', tolerance, reverse=reverse)` | [search.py:1619](../../haplotype_reconstruction/science/selection/search.py) |
+| `'selection.merge.consensus'` | `fixed_policy('selection.merge.consensus', CONSENSUS_TIE, reverse=reverse)` | [search.py:371](../../haplotype_reconstruction/science/selection/search.py) |
+| `'selection.search.winner'` | `fixed_policy('selection.search.winner', tolerance, reverse=reverse)` | [search.py:1727](../../haplotype_reconstruction/science/selection/search.py) |
+| `'selection.search.rank'` | `fixed_policy('selection.search.rank', tolerance, reverse=reverse)` | [search.py:1635](../../haplotype_reconstruction/science/selection/search.py) |
 
 ## Random streams
 

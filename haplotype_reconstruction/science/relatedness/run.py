@@ -22,13 +22,16 @@ from ..shared.material import partition_coordinates
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from ..shared.symmetry import ceil_snap as _ceil_snap
 from ..shared.symmetry import symmetric_stride
+from . import parameters as _rel_params
 from .ancestry import (
     CONFIGURATIONS,
     PACKED_PAIR_COUNT,
+    CompositionAccumulator,
+    LazyAncestryChild,
+    LazyAncestryPosterior,
     apply_contig_into,
     apply_sources,
     class_shares,
-    composition,
     fit_sources,
     source_warnings,
 )
@@ -106,8 +109,8 @@ class ContigTerms:
     # and each sample's log configuration posterior [N, M, G]
     class_prior: np.ndarray | None = None
     ancestry_prior: np.ndarray | None = None
-    ancestry_child: np.ndarray | None = None
-    ancestry_posterior: np.ndarray | None = None
+    ancestry_child: np.ndarray | LazyAncestryChild | None = None
+    ancestry_posterior: np.ndarray | LazyAncestryPosterior | None = None
     ancestry_emission: np.ndarray | None = None  # [N, M, 3]: each ancestry state's probability of the reads
     # B3's record (ADVICE2 17.3): the evidence's read-sharing status and the reach (bp) of the curve its consumers read
     read_sharing_status: str = ""
@@ -137,8 +140,8 @@ class FamilyTerms:
     observed: np.ndarray | None = None
     class_prior: np.ndarray | None = None
     ancestry_prior: np.ndarray | None = None
-    ancestry_child: np.ndarray | None = None
-    ancestry_posterior: np.ndarray | None = None
+    ancestry_child: np.ndarray | LazyAncestryChild | None = None
+    ancestry_posterior: np.ndarray | LazyAncestryPosterior | None = None
     # rl21: (log-likelihood ratios [1 + U, N, T, T] of each sample's ancestry along the map under parents of
     # transmitted shares (a, b) against its own chain, over the genome (row 0) and each support unit; the classes'
     # share index [K]; the samples' [N]): ancestry.composition
@@ -339,18 +342,6 @@ def support_axis(
     return ranges, weights
 
 
-def _composition_from_emission(emission: np.ndarray, gaps: np.ndarray, ranges, sources, parameters):
-    """rl21: ancestry.composition over the genome and each support unit of the concatenated family-site axis."""
-    if sources is None:
-        raise InputError("terms with ancestry classes need their fitted source model")
-    spans = np.asarray([(0, emission.shape[1]), *ranges], dtype=np.int64)
-    table, class_type, sample_type, _ = composition(
-        emission, np.ascontiguousarray(sources.sample_shares), np.ascontiguousarray(gaps), spans, sources.shares,
-        sources.classes, float(parameters.source_switch_rate),
-    )
-    return table, class_type, sample_type
-
-
 def concatenate_terms(
     sample_ids: tuple[str, ...], contigs: tuple[str, ...], terms,
     parameters: FamilyParameters = _DEFAULT_FAMILY, sources=None, *, consume: bool = False,
@@ -386,22 +377,53 @@ def concatenate_terms(
     )
     observed = np.empty((n_samples, total_sites), dtype=terms[0].observed.dtype) if rated else None
 
+    lazy_child = classed and all(getattr(t.ancestry_child, "is_lazy_ancestry", False) for t in terms)
+    lazy_post = classed and all(getattr(t.ancestry_posterior, "is_lazy_ancestry", False) for t in terms)
+    ancestry_states = None
+    conf_diag = None
+    lazy_scaled = None
+    lazy_observed = None
     if classed:
         n_classes = int(terms[0].class_prior.shape[0])
         n_configs = int(terms[0].ancestry_prior.shape[2])
         child_width = int(terms[0].ancestry_child.shape[2])
         class_prior = np.empty((n_classes, total_sites, 3), dtype=terms[0].class_prior.dtype)
         ancestry_prior = np.empty((n_classes, total_sites, n_configs), dtype=terms[0].ancestry_prior.dtype)
-        ancestry_child = np.empty((n_samples, total_sites, child_width), dtype=terms[0].ancestry_child.dtype)
-        ancestry_posterior = np.empty((n_samples, total_sites, n_configs), dtype=terms[0].ancestry_posterior.dtype)
+        if lazy_child or lazy_post:
+            ancestry_states = np.empty((n_samples, total_sites, 3), dtype=np.float64)
+            if not rated:
+                ref_lazy = terms[0].ancestry_child if lazy_child else terms[0].ancestry_posterior
+                lazy_scaled = np.empty((n_samples, total_sites, 3), dtype=ref_lazy.scaled.dtype)
+                if lazy_child:
+                    lazy_observed = np.empty((n_samples, total_sites), dtype=np.bool_)
+        ancestry_child = (
+            None if lazy_child else np.empty((n_samples, total_sites, child_width), dtype=terms[0].ancestry_child.dtype)
+        )
+        if lazy_post:
+            conf_diag = np.empty((total_sites, n_configs), dtype=np.float64)
+            ancestry_posterior = None
+        else:
+            ancestry_posterior = np.empty(
+                (n_samples, total_sites, n_configs), dtype=terms[0].ancestry_posterior.dtype
+            )
     else:
         class_prior = ancestry_prior = ancestry_child = ancestry_posterior = None
 
+    comp_acc = None
     if has_emission:
-        emission = np.empty((n_samples, total_sites, 3), dtype=np.float64)
-        gaps = np.empty(total_sites, dtype=np.float64)
-    else:
-        emission = gaps = None
+        if sources is None:
+            raise InputError("terms with ancestry classes need their fitted source model")
+        comp_acc = CompositionAccumulator(
+            n_samples, [(0, total_sites), *ranges], sources.sample_shares, sources.shares,
+            sources.classes, float(parameters.source_switch_rate),
+        )
+
+    child_meta = (
+        (float(terms[0].ancestry_child.error), float(terms[0].ancestry_child.floor), bool(terms[0].ancestry_child.packed))
+        if lazy_child
+        else None
+    )
+    post_floor = float(terms[0].ancestry_posterior.floor) if lazy_post else None
 
     lo = 0
     for idx in range(len(terms)):
@@ -419,21 +441,46 @@ def concatenate_terms(
             if classed:
                 class_prior[:, lo:hi] = t.class_prior
                 ancestry_prior[:, lo:hi] = t.ancestry_prior
-                ancestry_child[:, lo:hi] = t.ancestry_child
-                ancestry_posterior[:, lo:hi] = t.ancestry_posterior
-            if has_emission:
-                emission[:, lo:hi] = t.ancestry_emission
-                gaps[lo] = np.inf
-                if m > 1:
-                    gaps[lo + 1 : hi] = np.diff(t.coordinates)
+                if lazy_child:
+                    assert ancestry_states is not None
+                    ancestry_states[:, lo:hi] = t.ancestry_child.states
+                    if not rated:
+                        assert lazy_scaled is not None and lazy_observed is not None
+                        lazy_scaled[:, lo:hi] = t.ancestry_child.scaled
+                        lazy_observed[:, lo:hi] = t.ancestry_child.observed
+                else:
+                    assert ancestry_child is not None
+                    ancestry_child[:, lo:hi] = t.ancestry_child
+                if lazy_post:
+                    assert ancestry_states is not None and conf_diag is not None
+                    if not lazy_child:
+                        ancestry_states[:, lo:hi] = t.ancestry_posterior.states
+                        if not rated:
+                            assert lazy_scaled is not None
+                            lazy_scaled[:, lo:hi] = t.ancestry_posterior.scaled
+                    conf_diag[lo:hi] = t.ancestry_posterior.conf_diag
+                else:
+                    assert ancestry_posterior is not None
+                    ancestry_posterior[:, lo:hi] = t.ancestry_posterior
+            if comp_acc is not None:
+                comp_acc.add_contig(lo, np.ascontiguousarray(t.ancestry_emission, dtype=np.float64), t.coordinates)
         lo = hi
         if consume and isinstance(terms, list):
             terms[idx] = None
 
-    ancestry_comp = None
-    if has_emission:
-        ancestry_comp = _composition_from_emission(emission, gaps, ranges, sources, parameters)
-        del emission, gaps
+    if lazy_child:
+        assert ancestry_states is not None and child_meta is not None
+        sc_ref = scaled if rated else lazy_scaled
+        ob_ref = observed if rated else lazy_observed
+        assert sc_ref is not None and ob_ref is not None
+        ancestry_child = LazyAncestryChild(sc_ref, ancestry_states, ob_ref, child_meta[0], child_meta[1], packed=child_meta[2])
+    if lazy_post:
+        assert ancestry_states is not None and conf_diag is not None and post_floor is not None
+        sc_ref = scaled if rated else lazy_scaled
+        assert sc_ref is not None
+        ancestry_posterior = LazyAncestryPosterior(sc_ref, ancestry_states, conf_diag, post_floor)
+
+    ancestry_comp = None if comp_acc is None else comp_acc.finalize()
 
     return FamilyTerms(
         sample_ids,
@@ -522,10 +569,23 @@ def combine_with_sources(
 
     class_prior = np.empty((n_classes, total_sites, 3), dtype=np.float64)
     ancestry_prior = np.empty((n_classes, total_sites, n_configs), dtype=np.float64)
-    ancestry_child = np.empty((n_samples, total_sites, child_width), dtype=np.float64)
-    ancestry_posterior = np.empty((n_samples, total_sites, n_configs), dtype=np.float64)
-    ancestry_emission = np.empty((n_samples, total_sites, 3), dtype=np.float64)
-    gaps = np.empty(total_sites, dtype=np.float64)
+    use_lazy = n_samples * total_sites * child_width * 8 > int(_rel_params.ANCESTRY_CHILD_CACHE_BYTES)
+    if use_lazy:
+        # Store only leave-one-out local states (24 B/cell) + conf_diag (80 B/site) and materialize packed/unpacked
+        # ancestry_child (440–800 B/cell) and ancestry_posterior (80 B/cell) on demand in bounded site chunks.
+        ancestry_states = np.empty((n_samples, total_sites, 3), dtype=np.float64)
+        conf_diag = np.empty((total_sites, n_configs), dtype=np.float64)
+        ancestry_child_buf = None
+        ancestry_posterior_buf = None
+    else:
+        ancestry_states = None
+        conf_diag = None
+        ancestry_child_buf = np.empty((n_samples, total_sites, child_width), dtype=np.float64)
+        ancestry_posterior_buf = np.empty((n_samples, total_sites, n_configs), dtype=np.float64)
+    comp_acc = CompositionAccumulator(
+        n_samples, [(0, total_sites), *ranges], sample_shares, model.shares,
+        model.classes, float(parameters.source_switch_rate),
+    )
 
     lo = 0
     for m, coords_c, freq_c in zip(chromosome_sites, coords_per_contig, model.frequencies, strict=True):
@@ -543,18 +603,30 @@ def combine_with_sources(
                 log_posterior=log_posterior,
                 class_prior=class_prior,
                 ancestry_prior=ancestry_prior,
-                ancestry_child=ancestry_child,
-                ancestry_posterior=ancestry_posterior,
-                ancestry_emission=ancestry_emission,
+                ancestry_child=ancestry_child_buf,
+                ancestry_posterior=ancestry_posterior_buf,
+                ancestry_states=ancestry_states,
+                conf_diag=conf_diag,
+                composition_state=comp_acc,
                 packed=packed,
             )
-            gaps[lo] = np.inf
-            if m > 1:
-                gaps[lo + 1 : hi] = np.diff(coords_c)
         lo = hi
 
-    ancestry_comp = _composition_from_emission(ancestry_emission, gaps, ranges, model, parameters)
-    del ancestry_emission, gaps
+    ancestry_comp = comp_acc.finalize()
+    del comp_acc
+    if use_lazy:
+        assert ancestry_states is not None and conf_diag is not None
+        ancestry_child: np.ndarray | LazyAncestryChild = LazyAncestryChild(
+            scaled, ancestry_states, observed,
+            float(parameters.source_state_error), float(parameters.term_floor), packed=packed,
+        )
+        ancestry_posterior: np.ndarray | LazyAncestryPosterior = LazyAncestryPosterior(
+            scaled, ancestry_states, conf_diag, float(parameters.term_floor),
+        )
+    else:
+        assert ancestry_child_buf is not None and ancestry_posterior_buf is not None
+        ancestry_child = ancestry_child_buf
+        ancestry_posterior = ancestry_posterior_buf
 
     return FamilyTerms(
         sample_ids,
@@ -574,17 +646,6 @@ def combine_with_sources(
         ancestry_posterior,
         ancestry_comp,
     ), model
-
-
-def _composition(terms, ranges, sources, parameters):
-    """rl21: ancestry.composition over the genome and each support unit of the concatenated family-site axis."""
-    if sources is None:
-        raise InputError("terms with ancestry classes need their fitted source model")
-    emission = np.ascontiguousarray(np.concatenate([t.ancestry_emission for t in terms], axis=1))
-    gaps = np.concatenate(
-        [np.concatenate(([np.inf], np.diff(t.coordinates))) for t in terms if len(t.coordinates)] or [np.empty(0)]
-    )
-    return _composition_from_emission(emission, gaps, ranges, sources, parameters)
 
 
 def fit_families(
@@ -624,6 +685,23 @@ def with_sources(terms: tuple[ContigTerms, ...], parameters: FamilyParameters = 
     return apply_sources(terms, model, parameters), model
 
 
+def _counting_sort_pairs(links: np.ndarray, n_keys: int) -> np.ndarray:
+    """Stable two-pass counting sort of int64 [H, 2] pairs with entries in ``[0, n_keys)`` in O(n_keys + H)."""
+    n_links = len(links)
+    if n_links <= 1:
+        return np.arange(n_links, dtype=np.int64)
+    buckets1: list[list[int]] = [[] for _ in range(n_keys)]
+    for i, v in enumerate(links[:, 1].tolist()):
+        buckets1[v].append(i)
+    col0 = links[:, 0].tolist()
+    buckets0: list[list[int]] = [[] for _ in range(n_keys)]
+    for bucket in buckets1:
+        for i in bucket:
+            buckets0[col0[i]].append(i)
+    buckets1.clear()
+    return np.asarray([i for bucket in buckets0 for i in bucket], dtype=np.int64)
+
+
 def publish_families(
     terms: FamilyTerms, fitted: FamilyFit, sources=None, parameters: FamilyParameters = _DEFAULT_FAMILY
 ) -> RelatednessFamilies:
@@ -635,7 +713,7 @@ def publish_families(
     for old, members in enumerate(fitted.members):
         family[members] = remap[old]
     links = np.sort(remap[fitted.half_sib], axis=1)
-    rows = np.lexsort((links[:, 1], links[:, 0]))
+    rows = _counting_sort_pairs(links, len(order))
     return RelatednessFamilies(
         sample_ids=terms.sample_ids,
         contigs=terms.contigs,

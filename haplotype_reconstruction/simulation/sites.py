@@ -412,7 +412,7 @@ def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray,
         b_lo = np.full(len(cand), lo, dtype=np.int64)
         b_hi = bp[cand].copy()
         while np.any(b_lo < b_hi):
-            mid = (b_lo + b_hi) // 2
+            mid = b_lo + (b_hi - b_lo) // 2
             rows = _separating_rows(extent, chromosome_map, mid, starts, keys)
             go_left = rows >= cand
             b_hi = np.where(go_left, mid, b_hi)
@@ -436,7 +436,7 @@ def _smc_bp_starts(extent, chromosome_map, lo: int, hi: int, starts: np.ndarray,
         b_lo = bp[cand].copy()
         b_hi = np.full(len(cand), hi + 1, dtype=np.int64)
         while np.any(b_lo < b_hi):
-            mid = (b_lo + b_hi) // 2
+            mid = b_lo + (b_hi - b_lo) // 2
             rows = _separating_rows(extent, chromosome_map, mid, starts, keys)
             go_right = rows < cand
             b_lo = np.where(go_right, mid + 1, b_lo)

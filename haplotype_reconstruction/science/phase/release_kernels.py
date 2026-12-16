@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from ...core.kernels import kernel, overload_table
+from ...core.kernels import kernel, overload_table, ro_view
 from ...core.numerics import log_add
 from ..shared.observation import misread_unordered
 from .kernels import _read_E, gauge_children_terms, slot_init, slot_label, subtree_terms
@@ -26,6 +26,8 @@ from .transitions import (
 NEG = IMPOSSIBLE_LOG_WEIGHT
 _NEG_GUARD = NEG * 0.5
 _LINEAR_LOG_FLOOR = -250.0  # exp(-250) * exp(-250) = exp(-500) ≈ 7.1e-218 >> float64 subnormal 2.2e-308
+_EMPTY_F64_1 = ro_view(np.empty(0, dtype=np.float64))
+_EMPTY_F32_2 = np.empty((0, 0), dtype=np.float32)
 
 
 class _StepWorkspace(NamedTuple):
@@ -52,10 +54,18 @@ _WS_T = namedtuple_type(_StepWorkspace, "f64[3]*2, f64[2]*3, f64[1]*10")
 
 _OVERLOADS = overload_table(
     {
-        "_pack_slot_transitions": "i64*3, f64[2], f64[2], f64[1]*6, omit(None)|none|f64[1]",
-        "block_tables": (
+        "_pack_slot_transitions_kernel": "i64*3, f64[2], f64[2], f64[1]*6, f64[1]:ro, b",
+        "_fill_bin_emissions": (
+            "i64*2, i64[1]*2, i64*3, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i8[1],"
+            " f64*2, f64[1], f64[1]*2, f64[2], i64[1]*2, f64[3]"
+        ),
+        "_block_tables_kernel": (
             "i64, i64[1], i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i64[1], i8[1],"
-            " i64, f64[2], f64[2], f64[1]*5, f64, f64, f64[1], omit(None)|none|f64[1]"
+            " i64, f64[2], f64[2], f64[1]*5, f64, f64, f64[1], f64[1]:ro, b"
+        ),
+        "_forward_backward_stream_kernel": (
+            "i64, i64[1], i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i64[1], i8[1],"
+            " i64, f64[2], f64[2], f64[1]*5, f64, f64, f64[1], b, f64[1]:ro, b"
         ),
         "_alloc_step_workspace": "i64*4",
         "_slice_max_g": "f64[3], i64",
@@ -76,13 +86,14 @@ _OVERLOADS = overload_table(
         "_normalize_bin_posterior": "f64[3], f64[3], f64[2]",
         "forward_backward": "f64[4], f64[2], f64[2], f64[3], i64, b[2]",
         "chain_messages": "f64[4], f64[2], f64[2], f64[3]",
+        "chain_checkpoints": "f64[4], f64[2], f64[2], f64[3]",
         "posterior_bins": "f64[4], f64[4]",
         "restricted": "f64[3], b[2]",
         "forward_from": "f64[3], f64[4], f64[2], f64[2], f64[3], i64, i64",
         "backward_to": "f64[3], f64[4], f64[2], f64[2], f64[3], i64, i64, b[2]",
         "_flip_pair": "f64*12, f64[2], i64, f64*3, b",
         "site_posteriors": "f64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
-        "site_calls": "f64[2], f64[2], f64, f64, i8[2], b[1], none|f32[2]|f32[2]:A",
+        "_site_calls_kernel": "f64[2], f64[2], f64, f64, i8[2], b[1], f32[2]|f32[2]:A, b",
         "label_pairs": "f64[3], i64[2], i64[2], i64",
         "_median_inplace": "f64[1], i64",
         "orientation": "f64[2], i64[1], f64, i64",
@@ -91,8 +102,8 @@ _OVERLOADS = overload_table(
 )
 
 
-@kernel(overloads=_OVERLOADS["_pack_slot_transitions"], cache=True, nogil=True)
-def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay=None):
+@kernel(overloads=_OVERLOADS["_pack_slot_transitions_kernel"], cache=True, nogil=True)
+def _pack_slot_transitions_kernel(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay):
     """Compact O(B * S) factorized representation of slot_log_transition (replaces dense [B, n, n]).
 
     Row 0 stores header metadata and the bin-invariant destination law:
@@ -121,7 +132,7 @@ def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, b
             c_swap = astay[eb] + mmove[eb]
             l_ain = ain[eb]
             l_exit = bout[eb] + log_half
-            if bstay is not None:
+            if has_bstay:
                 l_bstay = bstay[eb]
             else:
                 exp_bout = math.exp(bout[eb])
@@ -178,7 +189,98 @@ def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, b
     return T
 
 
-@kernel(overloads=_OVERLOADS["block_tables"], cache=True, nogil=True)
+def _pack_slot_transitions(kind, B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay=None):
+    """Compact O(B * S) factorized representation of slot_log_transition (replaces dense [B, n, n])."""
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _pack_slot_transitions_kernel(
+        kind, B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay_arr, has_bstay
+    )
+
+
+@kernel(overloads=_OVERLOADS["_fill_bin_emissions"], cache=True, inline="always", nogil=True)
+def _fill_bin_emissions(
+    n, b, kinds, parents, n0, n1, G, E, X, V, par, desc, mark,
+    init_copy, init_bottom, ldest, F0, F1, Pm, lab0, lab1, em_b,
+):
+    """Populate one bin's slot labels ``lab0, lab1`` and log emissions ``em_b [n0, n1, G]`` (bin 0 includes init)."""
+    for s0 in range(n0):
+        lab0[s0] = slot_label(kinds[0], parents[0], s0, X, b)
+    for s1 in range(n1):
+        lab1[s1] = slot_label(kinds[1], parents[1], s1, X, b)
+    for g in range(G):
+        hp = subtree_terms(n, b, g, E, X, V, par, desc, mark, F0, F1, Pm)
+        for s0 in range(n0):
+            l0 = lab0[s0]
+            for s1 in range(n1):
+                l1 = lab1[s1]
+                e = _read_E(E, n, l0, l1, b) + F0[l0] + F1[l1]
+                if hp:
+                    e += Pm[l0, l1]
+                if b == 0:
+                    e += slot_init(kinds[0], s0, init_copy, init_bottom, ldest) + slot_init(
+                        kinds[1], s1, init_copy, init_bottom, ldest
+                    )
+                em_b[s0, s1, g] = e
+
+
+@kernel(overloads=_OVERLOADS["_block_tables_kernel"], cache=True, nogil=True)
+def _block_tables_kernel(
+    n,
+    kinds,
+    parents,
+    E,
+    X,
+    V,
+    par,
+    desc,
+    child_tracks,
+    mark,
+    S,
+    lstay,
+    lmove,
+    mstay,
+    mmove,
+    ain,
+    astay,
+    bout,
+    init_copy,
+    init_bottom,
+    ldest,
+    bstay,
+    has_bstay,
+):
+    """The block's factors for forward_backward: em [B, n0, n1, G] (bin 0 includes the slots' initial terms), compact
+    factorized slot transitions T0, T1 [B, 8 + 2*S] and gauge transition TG [B, 2, 2], and slot labels per bin."""
+    B = E.shape[3]
+    n0 = S + 2 if kinds[0] == 1 else S
+    n1 = S + 2 if kinds[1] == 1 else S
+    G = 2 if len(child_tracks) > 0 else 1
+    em = np.empty((B, n0, n1, G))
+    TG = np.zeros((B, 2, 2))
+    labs0 = np.empty((B, n0), dtype=np.int64)
+    labs1 = np.empty((B, n1), dtype=np.int64)
+    F0 = np.zeros(S)
+    F1 = np.zeros(S)
+    Pm = np.zeros((S, S))
+    for b in range(B):
+        _fill_bin_emissions(
+            n, b, kinds, parents, n0, n1, G, E, X, V, par, desc, mark,
+            init_copy, init_bottom, ldest, F0, F1, Pm, labs0[b], labs1[b], em[b],
+        )
+        if b > 0 and G == 2:
+            for h in range(2):
+                for g in range(2):
+                    TG[b, h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
+    T0 = _pack_slot_transitions_kernel(
+        kinds[0], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay
+    )
+    T1 = _pack_slot_transitions_kernel(
+        kinds[1], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay
+    )
+    return em, T0, T1, TG, labs0, labs1
+
+
 def block_tables(
     n,
     kinds,
@@ -205,43 +307,12 @@ def block_tables(
 ):
     """The block's factors for forward_backward: em [B, n0, n1, G] (bin 0 includes the slots' initial terms), compact
     factorized slot transitions T0, T1 [B, 8 + 2*S] and gauge transition TG [B, 2, 2], and slot labels per bin."""
-    B = E.shape[3]
-    n0 = S + 2 if kinds[0] == 1 else S
-    n1 = S + 2 if kinds[1] == 1 else S
-    G = 2 if len(child_tracks) > 0 else 1
-    em = np.empty((B, n0, n1, G))
-    TG = np.zeros((B, 2, 2))
-    labs0 = np.empty((B, n0), dtype=np.int64)
-    labs1 = np.empty((B, n1), dtype=np.int64)
-    F0 = np.zeros(S)
-    F1 = np.zeros(S)
-    Pm = np.zeros((S, S))
-    for b in range(B):
-        for s0 in range(n0):
-            labs0[b, s0] = slot_label(kinds[0], parents[0], s0, X, b)
-        for s1 in range(n1):
-            labs1[b, s1] = slot_label(kinds[1], parents[1], s1, X, b)
-        for g in range(G):
-            hp = subtree_terms(n, b, g, E, X, V, par, desc, mark, F0, F1, Pm)
-            for s0 in range(n0):
-                l0 = labs0[b, s0]
-                for s1 in range(n1):
-                    l1 = labs1[b, s1]
-                    e = _read_E(E, n, l0, l1, b) + F0[l0] + F1[l1]
-                    if hp:
-                        e += Pm[l0, l1]
-                    if b == 0:
-                        e += slot_init(kinds[0], s0, init_copy, init_bottom, ldest) + slot_init(
-                            kinds[1], s1, init_copy, init_bottom, ldest
-                        )
-                    em[b, s0, s1, g] = e
-        if b > 0 and G == 2:
-            for h in range(2):
-                for g in range(2):
-                    TG[b, h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
-    T0 = _pack_slot_transitions(kinds[0], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
-    T1 = _pack_slot_transitions(kinds[1], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
-    return em, T0, T1, TG, labs0, labs1
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _block_tables_kernel(
+        n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay_arr, has_bstay,
+    )
 
 
 @kernel(overloads=_OVERLOADS["_alloc_step_workspace"], cache=True, inline="always", nogil=True)
@@ -562,7 +633,10 @@ def _normalize_bin_posterior(alpha_b, beta_b, post_b):
                 v = alpha_b[s0, s1, g] + beta_b[s0, s1, g]
                 if v > m_max:
                     m_max = v
-    if m_max <= _NEG_GUARD:
+    if not (m_max > _NEG_GUARD):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                post_b[s0, s1] = 0.0
         return
     total = 0.0
     has_border = False
@@ -693,14 +767,16 @@ def chain_messages(em, T0, T1, TG):
     """(alpha, beta), [B, n0, n1, G] each: the forward and backward messages of the unrestricted chain
     (forward_backward's, anchor_bin = -1). The gauge starts at 0."""
     B, n0, n1, G = em.shape
-    alpha = np.full((B, n0, n1, G), NEG)
-    beta = np.zeros((B, n0, n1, G))
+    alpha = np.empty((B, n0, n1, G))
+    beta = np.empty((B, n0, n1, G))
     if B == 0:
         return alpha, beta
     S = int(T0[0, 1])
     for s0 in range(n0):
         for s1 in range(n1):
             alpha[0, s0, s1, 0] = em[0, s0, s1, 0]
+            if G == 2:
+                alpha[0, s0, s1, 1] = NEG
     ws = _alloc_step_workspace(n0, n1, G, S)
     step = ws.step
     for b in range(1, B):
@@ -709,6 +785,10 @@ def chain_messages(em, T0, T1, TG):
             for s1 in range(n1):
                 for g in range(G):
                     alpha[b, s0, s1, g] = step[s0, s1, g] + em[b, s0, s1, g]
+    for s0 in range(n0):
+        for s1 in range(n1):
+            for g in range(G):
+                beta[B - 1, s0, s1, g] = 0.0
     nxt = step
     for b in range(B - 2, -1, -1):
         for s0 in range(n0):
@@ -717,6 +797,235 @@ def chain_messages(em, T0, T1, TG):
                     nxt[s0, s1, g] = beta[b + 1, s0, s1, g] + em[b + 1, s0, s1, g]
         _step_bwd_into(nxt, T0, T1, TG[b + 1], b + 1, G, beta[b], ws)
     return alpha, beta
+
+
+@kernel(overloads=_OVERLOADS["chain_checkpoints"], cache=True, nogil=True)
+def chain_checkpoints(em, T0, T1, TG):
+    """(chk_alpha, chk_beta, post, stride): exact O(sqrt(B)) checkpoints of ``chain_messages`` plus ``post [B, n0, n1]``.
+
+    ``chk_alpha[ci]`` equals ``alpha[ci * stride]``; ``chk_beta[ci]`` equals ``beta[min(B, (ci + 1) * stride) - 1]``.
+    Cuts ``alpha + beta`` from ``O(B * n0 * n1 * G)`` (133 MiB) to ``O(sqrt(B) * n0 * n1 * G)`` (~2.1 MiB at B=4000, K=30).
+    """
+    B, n0, n1, G = em.shape
+    post = np.zeros((B, n0, n1))
+    if B == 0:
+        return np.empty((0, n0, n1, G)), np.empty((0, n0, n1, G)), post, np.int64(1)
+    S = int(T0[0, 1])
+    stride = int(math.sqrt(float(B)))
+    if stride < 1:
+        stride = 1
+    n_chk = (B + stride - 1) // stride
+    chk_alpha = np.empty((n_chk, n0, n1, G))
+    chk_beta = np.empty((n_chk, n0, n1, G))
+    cur_a = np.empty((n0, n1, G))
+    next_a = np.empty((n0, n1, G))
+    for s0 in range(n0):
+        for s1 in range(n1):
+            v0 = em[0, s0, s1, 0]
+            chk_alpha[0, s0, s1, 0] = v0
+            cur_a[s0, s1, 0] = v0
+            if G == 2:
+                chk_alpha[0, s0, s1, 1] = NEG
+                cur_a[s0, s1, 1] = NEG
+    ws = _alloc_step_workspace(n0, n1, G, S)
+    step = ws.step
+    for b in range(1, B):
+        _step_fwd_into(cur_a, T0, T1, TG[b], b, G, step, ws)
+        save_chk = (b % stride) == 0
+        ci = b // stride
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    v = step[s0, s1, g] + em[b, s0, s1, g]
+                    next_a[s0, s1, g] = v
+                    if save_chk:
+                        chk_alpha[ci, s0, s1, g] = v
+        cur_a, next_a = next_a, cur_a
+    seg = np.empty((stride, n0, n1, G))
+    beta_cur = np.zeros((n0, n1, G))
+    nxt = step
+    for ci in range(n_chk - 1, -1, -1):
+        seg_lo = ci * stride
+        seg_hi = seg_lo + stride
+        if seg_hi > B:
+            seg_hi = B
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    seg[0, s0, s1, g] = chk_alpha[ci, s0, s1, g]
+        for b in range(seg_lo + 1, seg_hi):
+            off = b - seg_lo
+            _step_fwd_into(seg[off - 1], T0, T1, TG[b], b, G, step, ws)
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        seg[off, s0, s1, g] = step[s0, s1, g] + em[b, s0, s1, g]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    chk_beta[ci, s0, s1, g] = beta_cur[s0, s1, g]
+        for b in range(seg_hi - 1, seg_lo - 1, -1):
+            _normalize_bin_posterior(seg[b - seg_lo], beta_cur, post[b])
+            if b == 0:
+                break
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        nxt[s0, s1, g] = beta_cur[s0, s1, g] + em[b, s0, s1, g]
+            _step_bwd_into(nxt, T0, T1, TG[b], b, G, beta_cur, ws)
+    return chk_alpha, chk_beta, post, np.int64(stride)
+
+
+@kernel(overloads=_OVERLOADS["_forward_backward_stream_kernel"], cache=True, nogil=True)
+def _forward_backward_stream_kernel(
+    n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+    want_chain, bstay, has_bstay,
+):
+    """Exact O(sqrt(B))-checkpointed streaming ``(gposts [B, S, S], chain [2, 2, B])`` without materializing
+    ``em [B, n0, n1, G]`` or ``post [B, n0, n1]`` (for unrefined non-partitioned sample release)."""
+    B = E.shape[3]
+    gposts = np.zeros((B, S, S))
+    chain = np.full((2, 2, B), np.nan) if want_chain else np.empty((0, 0, 0))
+    if B == 0:
+        return gposts, chain
+    n0 = S + 2 if kinds[0] == 1 else S
+    n1 = S + 2 if kinds[1] == 1 else S
+    G = 2 if len(child_tracks) > 0 else 1
+    TG = np.zeros((B, 2, 2))
+    if G == 2:
+        for b in range(1, B):
+            for h in range(2):
+                for g in range(2):
+                    TG[b, h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
+    T0 = _pack_slot_transitions_kernel(
+        kinds[0], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay
+    )
+    T1 = _pack_slot_transitions_kernel(
+        kinds[1], B, S, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay
+    )
+    stride = int(math.sqrt(float(B)))
+    if stride < 1:
+        stride = 1
+    n_chk = (B + stride - 1) // stride
+    chk = np.empty((n_chk, n0, n1, G))
+    cur_a = np.empty((n0, n1, G))
+    next_a = np.empty((n0, n1, G))
+    em_b = np.empty((n0, n1, G))
+    lab0 = np.empty(n0, dtype=np.int64)
+    lab1 = np.empty(n1, dtype=np.int64)
+    F0 = np.zeros(S)
+    F1 = np.zeros(S)
+    Pm = np.zeros((S, S))
+    _fill_bin_emissions(
+        n, np.int64(0), kinds, parents, n0, n1, G, E, X, V, par, desc, mark,
+        init_copy, init_bottom, ldest, F0, F1, Pm, lab0, lab1, em_b,
+    )
+    for s0 in range(n0):
+        for s1 in range(n1):
+            v0 = em_b[s0, s1, 0]
+            chk[0, s0, s1, 0] = v0
+            cur_a[s0, s1, 0] = v0
+            if G == 2:
+                chk[0, s0, s1, 1] = NEG
+                cur_a[s0, s1, 1] = NEG
+    ws = _alloc_step_workspace(n0, n1, G, S)
+    step = ws.step
+    for b in range(1, B):
+        _fill_bin_emissions(
+            n, b, kinds, parents, n0, n1, G, E, X, V, par, desc, mark,
+            init_copy, init_bottom, ldest, F0, F1, Pm, lab0, lab1, em_b,
+        )
+        _step_fwd_into(cur_a, T0, T1, TG[b], b, G, step, ws)
+        save_chk = (b % stride) == 0
+        ci = b // stride
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    v = step[s0, s1, g] + em_b[s0, s1, g]
+                    next_a[s0, s1, g] = v
+                    if save_chk:
+                        chk[ci, s0, s1, g] = v
+        cur_a, next_a = next_a, cur_a
+    seg = np.empty((stride, n0, n1, G))
+    seg_em = np.empty((stride, n0, n1, G))
+    seg_lab0 = np.empty((stride, n0), dtype=np.int64)
+    seg_lab1 = np.empty((stride, n1), dtype=np.int64)
+    beta_cur = np.zeros((n0, n1, G))
+    post_b = np.zeros((n0, n1))
+    nxt = step
+    for ci in range(n_chk - 1, -1, -1):
+        seg_lo = ci * stride
+        seg_hi = seg_lo + stride
+        if seg_hi > B:
+            seg_hi = B
+        for s0 in range(n0):
+            for s1 in range(n1):
+                for g in range(G):
+                    seg[0, s0, s1, g] = chk[ci, s0, s1, g]
+        _fill_bin_emissions(
+            n, seg_lo, kinds, parents, n0, n1, G, E, X, V, par, desc, mark,
+            init_copy, init_bottom, ldest, F0, F1, Pm, seg_lab0[0], seg_lab1[0], seg_em[0],
+        )
+        for b in range(seg_lo + 1, seg_hi):
+            off = b - seg_lo
+            _fill_bin_emissions(
+                n, b, kinds, parents, n0, n1, G, E, X, V, par, desc, mark,
+                init_copy, init_bottom, ldest, F0, F1, Pm, seg_lab0[off], seg_lab1[off], seg_em[off],
+            )
+            _step_fwd_into(seg[off - 1], T0, T1, TG[b], b, G, step, ws)
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        seg[off, s0, s1, g] = step[s0, s1, g] + seg_em[off, s0, s1, g]
+        for b in range(seg_hi - 1, seg_lo - 1, -1):
+            off = b - seg_lo
+            _normalize_bin_posterior(seg[off], beta_cur, post_b)
+            for s0 in range(n0):
+                l0 = seg_lab0[off, s0]
+                for s1 in range(n1):
+                    gposts[b, l0, seg_lab1[off, s1]] += post_b[s0, s1]
+            if want_chain:
+                if kinds[0] == 1:
+                    c00 = 0.0
+                    c01 = 0.0
+                    for s1 in range(n1):
+                        c00 += post_b[0, s1]
+                        c01 += post_b[1, s1]
+                    chain[0, 0, b] = c00
+                    chain[0, 1, b] = c01
+                if kinds[1] == 1:
+                    c10 = 0.0
+                    c11 = 0.0
+                    for s0 in range(n0):
+                        c10 += post_b[s0, 0]
+                        c11 += post_b[s0, 1]
+                    chain[1, 0, b] = c10
+                    chain[1, 1, b] = c11
+            if b == 0:
+                break
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    for g in range(G):
+                        nxt[s0, s1, g] = beta_cur[s0, s1, g] + seg_em[off, s0, s1, g]
+            _step_bwd_into(nxt, T0, T1, TG[b], b, G, beta_cur, ws)
+    return gposts, chain
+
+
+def forward_backward_stream(
+    n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+    want_chain, bstay=None,
+):
+    """Exact O(sqrt(B))-checkpointed streaming ``(gposts [B, S, S], chain [2, 2, B])`` without materializing
+    ``em [B, n0, n1, G]`` or ``post [B, n0, n1]`` (for unrefined non-partitioned sample release)."""
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _forward_backward_stream_kernel(
+        n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        want_chain, bstay_arr, has_bstay,
+    )
 
 
 @kernel(overloads=_OVERLOADS["restricted"], cache=True, nogil=True)
@@ -781,6 +1090,9 @@ def backward_to(beta_anchor, em, T0, T1, TG, lo, anchor, anchor_mask):
 
 
 _PAIR_MASS_FLOOR = 1e-15
+# Tile size for unsorted site_bin inputs in site_posteriors (128 KiB/worker, ~9.5 MiB at 76 threads);
+# monotonic inputs (all production calls) stream directly with a single-bin buffer (O(S^2), ~23 KiB/worker).
+_SITE_CSR_UNSORTED_TILE = 16_384
 
 
 @kernel(overloads=_OVERLOADS["_flip_pair"], cache=True, inline="always", nogil=True)
@@ -859,66 +1171,24 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
     out = np.zeros((4, m))
     if m == 0 or S == 0:
         return out
-    b_min = site_bin[0]
-    b_max = site_bin[0]
+    is_inc = True
+    is_dec = True
+    prev_b = site_bin[0]
     for i in range(1, m):
         b = site_bin[i]
-        if b < b_min:
-            b_min = b
-        if b > b_max:
-            b_max = b
-    nb = b_max - b_min + 1
-    used = np.zeros(nb, dtype=np.bool_)
-    for i in range(m):
-        used[site_bin[i] - b_min] = True
-    # Precompute per-bin CSR active state-pair indices (P > 1e-15) and sorted active state lists once per used bin.
-    indptr = np.zeros(nb + 1, dtype=np.int64)
-    act_ptr = np.zeros(nb + 1, dtype=np.int64)
-    state_seen = np.zeros(S, dtype=np.bool_)
-    nnz = 0
-    n_act = 0
-    for k in range(nb):
-        if used[k]:
-            b = b_min + k
-            for x in range(S):
-                state_seen[x] = False
-            for x in range(S):
-                for y in range(S):
-                    if P[b, x, y] > _PAIR_MASS_FLOOR:
-                        nnz += 1
-                        state_seen[x] = True
-                        state_seen[y] = True
-            for x in range(S):
-                if state_seen[x]:
-                    n_act += 1
-        indptr[k + 1] = nnz
-        act_ptr[k + 1] = n_act
-    nz_x = np.empty(nnz, dtype=np.int64)
-    nz_y = np.empty(nnz, dtype=np.int64)
-    nz_p = np.empty(nnz, dtype=np.float64)
-    act_states = np.empty(n_act, dtype=np.int64)
-    pos = 0
-    apos = 0
-    for k in range(nb):
-        if not used[k]:
-            continue
-        b = b_min + k
-        for x in range(S):
-            state_seen[x] = False
-        for x in range(S):
-            for y in range(S):
-                p = P[b, x, y]
-                if p > _PAIR_MASS_FLOOR:
-                    nz_x[pos] = x
-                    nz_y[pos] = y
-                    nz_p[pos] = p
-                    pos += 1
-                    state_seen[x] = True
-                    state_seen[y] = True
-        for x in range(S):
-            if state_seen[x]:
-                act_states[apos] = x
-                apos += 1
+        if b < prev_b:
+            is_inc = False
+        elif b > prev_b:
+            is_dec = False
+        prev_b = b
+    direct = is_inc or is_dec
+    # Stream with a single reusable per-bin CSR buffer (24*S^2 + 9*S bytes, ~23 KiB/worker at K=30)
+    # instead of materialising O(nb * S^2) across the full window (up to 1.41 GiB/worker on site-level zones).
+    nz_x = np.empty(S * S, dtype=np.int64)
+    nz_y = np.empty(S * S, dtype=np.int64)
+    nz_p = np.empty(S * S, dtype=np.float64)
+    act_states = np.empty(S, dtype=np.int64)
+    state_seen = np.empty(S, dtype=np.bool_)
     mass = np.zeros(4)
     flip = np.zeros(S)
     side0 = np.zeros((S, 2))  # flipped label on homologue 0, mass by homologue 1's allele
@@ -927,103 +1197,131 @@ def site_posteriors(P, site_bin, alleles, gl, cohort, epsilon, flips, own_state,
     a = 1.0 - e
     a2 = a * a
     has_misread = allele_misread != 0.0
-    for i in range(m):
-        k = site_bin[i] - b_min
-        p_lo = indptr[k]
-        p_hi = indptr[k + 1]
-        if p_lo == p_hi:
-            continue
-        a_lo = act_ptr[k]
-        a_hi = act_ptr[k + 1]
-        mass[0] = 0.0
-        mass[1] = 0.0
-        mass[2] = 0.0
-        mass[3] = 0.0
-        g0 = float(gl[i, 0])
-        g1 = float(gl[i, 1])
-        g2 = float(gl[i, 2])
-        if has_misread:
-            t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
-        else:
-            t0, t1, t2 = g0, g1, g2
-        q0 = cohort[i, 0]
-        q1 = cohort[i, 1]
-        q2 = cohort[i, 2]
-        any_flip = False
-        for ap in range(a_lo, a_hi):
-            u = act_states[ap]
-            fu = flips[u, i]
-            flip[u] = fu
-            if fu != 0.0:
-                any_flip = True
-        for t in range(2):
-            os_u = own_state[t, i]
-            if os_u >= 0:
-                fu = own_flip[t, i]
-                flip[os_u] = fu
+    seg_step = m if direct else _SITE_CSR_UNSORTED_TILE
+    cur_b = -1
+    nnz = 0
+    n_act = 0
+    empty_order = np.empty(0, dtype=np.int64)
+    for seg_lo in range(0, m, seg_step):
+        seg_hi = seg_lo + seg_step
+        if seg_hi > m:
+            seg_hi = m
+        seg_len = seg_hi - seg_lo
+        order = empty_order if direct else np.argsort(site_bin[seg_lo:seg_hi], kind="mergesort")
+        for t_idx in range(seg_len):
+            i = seg_lo + (t_idx if direct else order[t_idx])
+            b = site_bin[i]
+            if b != cur_b:
+                cur_b = b
+                for x in range(S):
+                    state_seen[x] = False
+                nnz = 0
+                for x in range(S):
+                    for y in range(S):
+                        p = P[b, x, y]
+                        if p > _PAIR_MASS_FLOOR:
+                            nz_x[nnz] = x
+                            nz_y[nnz] = y
+                            nz_p[nnz] = p
+                            nnz += 1
+                            state_seen[x] = True
+                            state_seen[y] = True
+                n_act = 0
+                for x in range(S):
+                    if state_seen[x]:
+                        act_states[n_act] = x
+                        n_act += 1
+            if nnz == 0:
+                continue
+            mass[0] = 0.0
+            mass[1] = 0.0
+            mass[2] = 0.0
+            mass[3] = 0.0
+            g0 = float(gl[i, 0])
+            g1 = float(gl[i, 1])
+            g2 = float(gl[i, 2])
+            if has_misread:
+                t0, t1, t2 = misread_unordered(g0, g1, g2, allele_misread)
+            else:
+                t0, t1, t2 = g0, g1, g2
+            q0 = cohort[i, 0]
+            q1 = cohort[i, 1]
+            q2 = cohort[i, 2]
+            any_flip = False
+            for ap in range(n_act):
+                u = act_states[ap]
+                fu = flips[u, i]
+                flip[u] = fu
                 if fu != 0.0:
                     any_flip = True
-        if not any_flip:
-            for idx in range(p_lo, p_hi):
-                ax = alleles[nz_x[idx], i]
-                if ax < 0:
-                    continue
-                ay = alleles[nz_y[idx], i]
-                if ay < 0:
-                    continue
-                mass[2 * ax + ay] += nz_p[idx]
-        else:
-            for ap in range(a_lo, a_hi):
-                u = act_states[ap]
-                side0[u, 0] = 0.0
-                side0[u, 1] = 0.0
-                side1[u, 0] = 0.0
-                side1[u, 1] = 0.0
-            for idx in range(p_lo, p_hi):
-                x = nz_x[idx]
-                ax = alleles[x, i]
-                if ax < 0:
-                    continue
-                y = nz_y[idx]
-                ay = alleles[y, i]
-                if ay < 0:
-                    continue
-                dx = flip[x]
-                dy = flip[y]
-                p = nz_p[idx]
-                if dx == 0.0:
-                    if dy == 0.0:
-                        mass[2 * ax + ay] += p
+            for t in range(2):
+                os_u = own_state[t, i]
+                if os_u >= 0:
+                    fu = own_flip[t, i]
+                    flip[os_u] = fu
+                    if fu != 0.0:
+                        any_flip = True
+            if not any_flip:
+                for idx in range(nnz):
+                    ax = alleles[nz_x[idx], i]
+                    if ax < 0:
+                        continue
+                    ay = alleles[nz_y[idx], i]
+                    if ay < 0:
+                        continue
+                    mass[2 * ax + ay] += nz_p[idx]
+            else:
+                for ap in range(n_act):
+                    u = act_states[ap]
+                    side0[u, 0] = 0.0
+                    side0[u, 1] = 0.0
+                    side1[u, 0] = 0.0
+                    side1[u, 1] = 0.0
+                for idx in range(nnz):
+                    x = nz_x[idx]
+                    ax = alleles[x, i]
+                    if ax < 0:
+                        continue
+                    y = nz_y[idx]
+                    ay = alleles[y, i]
+                    if ay < 0:
+                        continue
+                    dx = flip[x]
+                    dy = flip[y]
+                    p = nz_p[idx]
+                    if dx == 0.0:
+                        if dy == 0.0:
+                            mass[2 * ax + ay] += p
+                        else:
+                            side1[y, ax] += p
+                    elif dy == 0.0:
+                        side0[x, ay] += p
                     else:
-                        side1[y, ax] += p
-                elif dy == 0.0:
-                    side0[x, ay] += p
-                else:
+                        _flip_pair(
+                            dx if ax == 0 else 1.0 - dx, dy if ay == 0 else 1.0 - dy,
+                            e, a, a2, q0, q1, q2, g0, g1, g2, p, out, i, t0, t1, t2, has_misread,
+                        )
+                for ap in range(n_act):
+                    x = act_states[ap]
+                    dx = flip[x]
+                    if dx == 0.0 or alleles[x, i] < 0:
+                        continue
+                    f1 = dx if alleles[x, i] == 0 else 1.0 - dx  # P(the flipped label's homologue carries allele 1)
+                    for c in range(2):
+                        if side0[x, c] != 0.0:
+                            _flip_pair(f1, float(c), e, a, a2, q0, q1, q2, g0, g1, g2, side0[x, c], out, i, t0, t1, t2, has_misread)
+                        if side1[x, c] != 0.0:
+                            _flip_pair(float(c), f1, e, a, a2, q0, q1, q2, g0, g1, g2, side1[x, c], out, i, t0, t1, t2, has_misread)
+            for h in range(4):
+                if mass[h] != 0.0:
                     _flip_pair(
-                        dx if ax == 0 else 1.0 - dx, dy if ay == 0 else 1.0 - dy,
-                        e, a, a2, q0, q1, q2, g0, g1, g2, p, out, i, t0, t1, t2, has_misread,
+                        float(h // 2), float(h % 2), e, a, a2, q0, q1, q2, g0, g1, g2, mass[h], out, i, t0, t1, t2, has_misread
                     )
-            for ap in range(a_lo, a_hi):
-                x = act_states[ap]
-                dx = flip[x]
-                if dx == 0.0 or alleles[x, i] < 0:
-                    continue
-                f1 = dx if alleles[x, i] == 0 else 1.0 - dx  # P(the flipped label's homologue carries allele 1)
-                for c in range(2):
-                    if side0[x, c] != 0.0:
-                        _flip_pair(f1, float(c), e, a, a2, q0, q1, q2, g0, g1, g2, side0[x, c], out, i, t0, t1, t2, has_misread)
-                    if side1[x, c] != 0.0:
-                        _flip_pair(float(c), f1, e, a, a2, q0, q1, q2, g0, g1, g2, side1[x, c], out, i, t0, t1, t2, has_misread)
-        for h in range(4):
-            if mass[h] != 0.0:
-                _flip_pair(
-                    float(h // 2), float(h % 2), e, a, a2, q0, q1, q2, g0, g1, g2, mass[h], out, i, t0, t1, t2, has_misread
-                )
     return out
 
 
-@kernel(overloads=_OVERLOADS["site_calls"], cache=True, nogil=True)
-def site_calls(genotype, ordered, tau_g, tau_p, calls, undetermined, scores):
+@kernel(overloads=_OVERLOADS["_site_calls_kernel"], cache=True, nogil=True)
+def _site_calls_kernel(genotype, ordered, tau_g, tau_p, calls, undetermined, scores, has_scores):
     """Release one window's calls in one pass, preferring the first genotype on a tie."""
     for i in range(len(calls)):
         g, maximum_genotype = 0, genotype[0, i]
@@ -1043,9 +1341,16 @@ def site_calls(genotype, ordered, tau_g, tau_p, calls, undetermined, scores):
                 calls[i, 1] = 1 - one_first
             else:
                 calls[i, 0] = calls[i, 1] = g // 2
-        if scores is not None:
+        if has_scores:
             scores[0, i] = maximum_genotype
             scores[1, i] = maximum_phase
+
+
+def site_calls(genotype, ordered, tau_g, tau_p, calls, undetermined, scores):
+    """Release one window's calls in one pass, preferring the first genotype on a tie."""
+    has_scores = np.bool_(scores is not None)
+    scores_arr = _EMPTY_F32_2 if scores is None else scores
+    _site_calls_kernel(genotype, ordered, tau_g, tau_p, calls, undetermined, scores_arr, has_scores)
 
 
 @kernel(overloads=_OVERLOADS["label_pairs"], cache=True, nogil=True)
@@ -1136,8 +1441,10 @@ def orientation(ordered, site_bin, tau_g, B):
 __all__ = [
     "backward_to",
     "block_tables",
+    "chain_checkpoints",
     "chain_messages",
     "forward_backward",
+    "forward_backward_stream",
     "forward_from",
     "label_pairs",
     "orientation",

@@ -8,7 +8,9 @@ There is deliberately no implicit ndarray conversion: kernels gather their input
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Any, Protocol
+import weakref
 
 import numpy as np
 from numba import prange
@@ -91,6 +93,40 @@ def _coded_flags(widths, rows, offsets, pairs, codes8, codes16, codes32, dense, 
             out[target, index] = pairs[base + code, 0] != 0 or pairs[base + code, 1] != 0
 
 
+_WIDTH_ATTR = {1: "codes8", 2: "codes16", 4: "codes32"}
+
+# Per-source weakref cache of compacted/sliced (offsets, pairs, codes8, codes16, codes32) keyed by
+# (lo, hi). Used strictly by LikelihoodSlice.__reduce__ / PairArray.__reduce__ so sibling views over
+# the same [lo, hi) inside one pickle stream share identical array objects (pickle memo deduplication)
+# without retaining sliced arrays or remap indices after pickling finishes.
+_SLICE_CACHE_LOCK = threading.RLock()
+_SLICE_CACHE: dict[int, tuple[weakref.ref[Any], dict[tuple[int, int], tuple[Any, ...]]]] = {}
+
+
+def _drop_slice_source(source_ref: weakref.ref[Any], source_id: int) -> None:
+    with _SLICE_CACHE_LOCK:
+        bucket = _SLICE_CACHE.get(source_id)
+        if bucket is not None and bucket[0] is source_ref:
+            _SLICE_CACHE.pop(source_id, None)
+
+
+def _drop_slice_entry(key_ref: weakref.ref[Any], source_id: int, span: tuple[int, int]) -> None:
+    with _SLICE_CACHE_LOCK:
+        bucket = _SLICE_CACHE.get(source_id)
+        if bucket is None:
+            return
+        spans = bucket[1]
+        entry = spans.get(span)
+        if entry is not None and entry[8] is key_ref:
+            spans.pop(span, None)
+
+
+def _set_readonly(array: Any) -> Any:
+    if isinstance(array, np.ndarray) and array.flags.writeable:
+        array.flags.writeable = False
+    return array
+
+
 def resident_coded(source: Any) -> bool:
     """Whether every table, code and dense array of a coded source is an in-memory ndarray."""
     names = ("values", "codes8", "codes16", "codes32", "dense")
@@ -152,6 +188,217 @@ class CodedLikelihoods:
     def materialise(self, out: np.ndarray | None = None) -> np.ndarray:
         return gather_coded(self, slice(None), slice(None), out=out)
 
+    def _slice_code_parts(
+        self, lo: int, hi: int, *, include_likelihoods: bool
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, np.ndarray | None, np.ndarray]:
+        """Slice code arrays to [lo, hi) and compact per-sample codebooks whenever (hi - lo) < U_s."""
+        n_sites = hi - lo
+        widths = self.widths
+        rows = self.rows
+        offsets = self.offsets
+        n_samples = len(widths)
+        c8 = np.ascontiguousarray(self.codes8[:, lo:hi])
+        c16 = np.ascontiguousarray(self.codes16[:, lo:hi])
+        c32 = np.ascontiguousarray(self.codes32[:, lo:hi])
+        counts = offsets[1:] - offsets[:-1] if n_samples else np.empty(0, dtype=np.int64)
+        needs_compact = (
+            n_samples > 0
+            and isinstance(self.pairs, np.ndarray)
+            and (not include_likelihoods or isinstance(self.values, np.ndarray))
+            and bool(np.any((widths > 0) & (counts > n_sites)))
+        )
+        if not needs_compact:
+            values = self.values if include_likelihoods else np.empty((0, 3), dtype=np.float64)
+            return (
+                _set_readonly(offsets),
+                _set_readonly(self.pairs),
+                _set_readonly(c8),
+                _set_readonly(c16),
+                _set_readonly(c32),
+                False,
+                None,
+                _set_readonly(values),
+            )
+        new_offsets = np.empty(n_samples + 1, dtype=np.int64)
+        new_offsets[0] = 0
+        if n_sites == 0:
+            new_offsets.fill(0)
+            new_pairs = np.empty((0, 2), dtype=self.pairs.dtype)
+            global_idx = np.empty(0, dtype=np.int64)
+            values = np.empty((0, 3), dtype=np.float64)
+        else:
+            code_arrays: dict[int, np.ndarray] = {1: c8, 2: c16, 4: c32}
+            owned_widths: set[int] = set()
+            idx_parts: list[np.ndarray] = []
+            cursor = 0
+            widths_list = widths.tolist()
+            rows_list = rows.tolist()
+            offsets_list = offsets.tolist()
+            for sample in range(n_samples):
+                width = widths_list[sample]
+                if width == 0:
+                    new_offsets[sample + 1] = cursor
+                    continue
+                first = offsets_list[sample]
+                last = offsets_list[sample + 1]
+                count = last - first
+                if count <= n_sites:
+                    if count:
+                        idx_parts.append(np.arange(first, last, dtype=np.int64))
+                        cursor += count
+                else:
+                    arr = code_arrays[width]
+                    if width not in owned_widths:
+                        if not arr.flags.writeable or np.shares_memory(arr, getattr(self, _WIDTH_ATTR[width])):
+                            arr = arr.copy()
+                            code_arrays[width] = arr
+                        owned_widths.add(width)
+                    row = rows_list[sample]
+                    used, inv = np.unique(arr[row], return_inverse=True)
+                    arr[row] = inv
+                    idx_parts.append(first + used.astype(np.int64, copy=False))
+                    cursor += len(used)
+                new_offsets[sample + 1] = cursor
+            c8, c16, c32 = code_arrays[1], code_arrays[2], code_arrays[4]
+            global_idx = np.concatenate(idx_parts) if idx_parts else np.empty(0, dtype=np.int64)
+            new_pairs = np.ascontiguousarray(self.pairs[global_idx])
+            values = (
+                np.ascontiguousarray(self.values[global_idx])
+                if include_likelihoods
+                else np.empty((0, 3), dtype=np.float64)
+            )
+        return (
+            _set_readonly(new_offsets),
+            _set_readonly(new_pairs),
+            _set_readonly(c8),
+            _set_readonly(c16),
+            _set_readonly(c32),
+            True,
+            global_idx,
+            _set_readonly(values),
+        )
+
+    def _slice_sites_shared(self, lo: int, hi: int, *, include_likelihoods: bool) -> CodedLikelihoods:
+        """Return a sliced CodedLikelihoods, sharing identical live code/pair arrays via weakref during pickling."""
+        dense = (
+            np.ascontiguousarray(self.dense[:, lo:hi])
+            if include_likelihoods
+            else np.empty((0, 0, 3), dtype=np.float64)
+        )
+        source_id = id(self)
+        span = (lo, hi)
+        empty_values = None if include_likelihoods else np.empty((0, 3), dtype=np.float64)
+        hit_o = hit_p = hit_c8 = hit_c16 = hit_c32 = None
+        hit_val: Any = None
+        hit_g_idx: np.ndarray | None = None
+        hit_val_holder: list[weakref.ref[np.ndarray] | None] | None = None
+        with _SLICE_CACHE_LOCK:
+            bucket = _SLICE_CACHE.get(source_id)
+            if bucket is not None and bucket[0]() is self:
+                spans = bucket[1]
+                entry = spans.get(span)
+                if entry is not None:
+                    o_ref, p_ref, c8_ref, c16_ref, c32_ref, compacted, g_holder, val_holder, _ = entry
+                    o_arr = o_ref()
+                    p_arr = p_ref()
+                    c8_arr = c8_ref()
+                    c16_arr = c16_ref()
+                    c32_arr = c32_ref()
+                    if (
+                        o_arr is not None
+                        and p_arr is not None
+                        and c8_arr is not None
+                        and c16_arr is not None
+                        and c32_arr is not None
+                    ):
+                        if not include_likelihoods:
+                            hit_o, hit_p, hit_c8, hit_c16, hit_c32 = o_arr, p_arr, c8_arr, c16_arr, c32_arr
+                            hit_val = empty_values
+                        elif not compacted:
+                            hit_o, hit_p, hit_c8, hit_c16, hit_c32 = o_arr, p_arr, c8_arr, c16_arr, c32_arr
+                            hit_val = self.values
+                        else:
+                            val_ref = val_holder[0] if val_holder is not None else None
+                            val_arr = val_ref() if val_ref is not None else None
+                            if val_arr is not None:
+                                hit_o, hit_p, hit_c8, hit_c16, hit_c32 = o_arr, p_arr, c8_arr, c16_arr, c32_arr
+                                hit_val = val_arr
+                            elif (
+                                isinstance(self.values, np.ndarray)
+                                and g_holder is not None
+                                and g_holder[0] is not None
+                            ):
+                                hit_g_idx = g_holder[0]
+                                g_holder[0] = None
+                                hit_val_holder = val_holder
+                                hit_o, hit_p, hit_c8, hit_c16, hit_c32 = o_arr, p_arr, c8_arr, c16_arr, c32_arr
+                    elif spans.get(span) is entry:
+                        spans.pop(span, None)
+        if hit_o is not None:
+            if hit_g_idx is not None:
+                values = _set_readonly(np.ascontiguousarray(self.values[hit_g_idx]))
+                if hit_val_holder is not None:
+                    new_val_ref = weakref.ref(values)
+                    with _SLICE_CACHE_LOCK:
+                        hit_val_holder[0] = new_val_ref
+            else:
+                values = hit_val
+            return CodedLikelihoods(
+                sites=hi - lo,
+                widths=self.widths,
+                rows=self.rows,
+                offsets=hit_o,
+                pairs=hit_p,
+                values=values,
+                codes8=hit_c8,
+                codes16=hit_c16,
+                codes32=hit_c32,
+                dense=dense,
+            )
+        o_arr, p_arr, c8_arr, c16_arr, c32_arr, compacted, g_idx, values = self._slice_code_parts(
+            lo, hi, include_likelihoods=include_likelihoods
+        )
+        # Anchor entry eviction to an array freshly allocated for this slice (new_offsets when compacted,
+        # else c8_arr — note _slice_sites_shared is only invoked for strict subslices so c8_arr is a new object).
+        anchor = o_arr if compacted else c8_arr
+        if isinstance(p_arr, np.ndarray) and anchor is not (self.offsets if compacted else self.codes8):
+            key_ref = weakref.ref(anchor, lambda ref, sid=source_id, sp=span: _drop_slice_entry(ref, sid, sp))
+            g_holder = [g_idx] if (compacted and not include_likelihoods) else None
+            val_holder = [weakref.ref(values)] if (compacted and include_likelihoods) else ([None] if compacted else None)
+            entry = (
+                weakref.ref(o_arr),
+                weakref.ref(p_arr),
+                weakref.ref(c8_arr),
+                weakref.ref(c16_arr),
+                weakref.ref(c32_arr),
+                compacted,
+                g_holder,
+                val_holder,
+                key_ref,
+            )
+            src_ref = weakref.ref(self, lambda ref, sid=source_id: _drop_slice_source(ref, sid))
+            new_spans: dict[tuple[int, int], tuple[Any, ...]] = {span: entry}
+            new_bucket = (src_ref, new_spans)
+            with _SLICE_CACHE_LOCK:
+                bucket = _SLICE_CACHE.get(source_id)
+                if bucket is None or bucket[0]() is not self:
+                    _SLICE_CACHE[source_id] = new_bucket
+                else:
+                    spans = bucket[1]
+                    spans[span] = entry
+        return CodedLikelihoods(
+            sites=hi - lo,
+            widths=self.widths,
+            rows=self.rows,
+            offsets=o_arr,
+            pairs=p_arr,
+            values=values,
+            codes8=c8_arr,
+            codes16=c16_arr,
+            codes32=c32_arr,
+            dense=dense,
+        )
+
     def slice_sites(
         self, start: int | None, stop: int | None, *, include_likelihoods: bool = True
     ) -> CodedLikelihoods:
@@ -159,22 +406,24 @@ class CodedLikelihoods:
         lo, hi, _ = slice(start, stop).indices(self.sites)
         if hi < lo:
             hi = lo
-        if include_likelihoods:
-            values = self.values
-            dense = np.ascontiguousarray(self.dense[:, lo:hi])
-        else:
-            values = np.empty((0, 3), dtype=np.float64)
-            dense = np.empty((0, 0, 3), dtype=np.float64)
+        dense = (
+            np.ascontiguousarray(self.dense[:, lo:hi])
+            if include_likelihoods
+            else np.empty((0, 0, 3), dtype=np.float64)
+        )
+        offsets, pairs, c8, c16, c32, _, _, values = self._slice_code_parts(
+            lo, hi, include_likelihoods=include_likelihoods
+        )
         return CodedLikelihoods(
             sites=hi - lo,
             widths=self.widths,
             rows=self.rows,
-            offsets=self.offsets,
-            pairs=self.pairs,
+            offsets=offsets,
+            pairs=pairs,
             values=values,
-            codes8=np.ascontiguousarray(self.codes8[:, lo:hi]),
-            codes16=np.ascontiguousarray(self.codes16[:, lo:hi]),
-            codes32=np.ascontiguousarray(self.codes32[:, lo:hi]),
+            codes8=c8,
+            codes16=c16,
+            codes32=c32,
             dense=dense,
         )
 
@@ -215,6 +464,60 @@ def _columns(columns: Any, length: int) -> np.ndarray:
     return _axis_indices(columns, length, "site")
 
 
+def _prepare_window_columns(columns: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """Deduplicate and sort window columns once per gather when unsorted or containing duplicates."""
+    if len(columns) > 1 and np.any(columns[1:] <= columns[:-1]):
+        selected, inverse = np.unique(columns, return_inverse=True)
+        return selected, inverse
+    return columns, None
+
+
+def _read_rows_prepared(
+    array: Any, samples: slice, columns: np.ndarray, prepared: tuple[np.ndarray, np.ndarray | None] | None
+) -> np.ndarray:
+    if isinstance(array, np.ndarray):
+        return array[samples][:, columns]
+    if prepared is None:
+        return _read_rows(array, samples, columns)
+    selected, inverse = prepared
+    block = array.gather(samples, selected)
+    return block if inverse is None else block[:, inverse]
+
+
+def _gather_row_runs(
+    array: Any,
+    entries: list[tuple[int, int, int]],
+    columns: np.ndarray,
+    prepared: tuple[np.ndarray, np.ndarray | None] | None,
+) -> list[tuple[int, int, np.ndarray]]:
+    """Gather ``(target, sample, row)`` items from ``array`` by contiguous ascending ``row`` runs."""
+    if not entries:
+        return []
+    if len(entries) == 1:
+        target, sample, row = entries[0]
+        return [(target, sample, _read_rows_prepared(array, slice(row, row + 1), columns, prepared)[0])]
+    ordered = sorted(entries, key=lambda item: item[2])
+    out: list[tuple[int, int, np.ndarray]] = []
+    n = len(ordered)
+    i = 0
+    while i < n:
+        r0 = ordered[i][2]
+        r_prev = r0
+        j = i + 1
+        while j < n:
+            rj = ordered[j][2]
+            if rj == r_prev or rj == r_prev + 1:
+                r_prev = rj
+                j += 1
+            else:
+                break
+        block = _read_rows_prepared(array, slice(r0, r_prev + 1), columns, prepared)
+        for target, sample, row in ordered[i:j]:
+            out.append((target, sample, block[row - r0]))
+        i = j
+    return out
+
+
 def _read_rows(array: Any, samples: slice, columns: np.ndarray) -> np.ndarray:
     if isinstance(array, np.ndarray):
         return array[samples][:, columns]
@@ -251,15 +554,37 @@ def gather_coded(source: Any, samples: Any, columns: Any, *, out: np.ndarray | N
             result,
         )
         return result
+    if not len(selected) or not len(columns):
+        return result
+    by_width: dict[int, list[tuple[int, int, int]]] = {}
     for target, sample in enumerate(selected.tolist()):
-        width, row = int(source.widths[sample]), int(source.rows[sample])
-        if width:
-            codes = getattr(source, {1: "codes8", 2: "codes16", 4: "codes32"}[width])
-            indices = _read_rows(codes, slice(row, row + 1), columns)[0]
-            first, last = source.offsets[sample : sample + 2]
-            result[target] = table_rows(source.values, int(first), int(last), indices)
-        else:
-            result[target] = _read_rows(source.dense, slice(row, row + 1), columns)[0]
+        width = int(source.widths[sample])
+        row = int(source.rows[sample])
+        by_width.setdefault(width, []).append((target, sample, row))
+    prepared = None if resident_coded(source) else _prepare_window_columns(columns)
+    dense_entries = by_width.get(0)
+    if dense_entries:
+        for target, _, row_vals in _gather_row_runs(source.dense, dense_entries, columns, prepared):
+            result[target] = row_vals
+    resident_values = isinstance(source.values, np.ndarray)
+    pending: list[tuple[int, int, int, np.ndarray]] = []
+    for width in (1, 2, 4):
+        entries = by_width.get(width)
+        if not entries:
+            continue
+        codes = getattr(source, _WIDTH_ATTR[width])
+        for target, sample, indices in _gather_row_runs(codes, entries, columns, prepared):
+            first = int(source.offsets[sample])
+            last = int(source.offsets[sample + 1])
+            if resident_values:
+                result[target] = source.values[first:last][indices]
+            else:
+                pending.append((first, last, target, indices))
+    if pending:
+        pending.sort(key=lambda item: item[0])
+        for idx, (first, last, target, indices) in enumerate(pending):
+            result[target] = table_rows(source.values, first, last, indices)
+            pending[idx] = (0, 0, 0, np.empty(0, dtype=np.uint8))
     return result
 
 
@@ -335,7 +660,7 @@ class LikelihoodSlice:
             hi = min(base_hi, base_lo + hi)
             source = source.source
         if isinstance(source, CodedLikelihoods) and (lo > 0 or hi < source.sites):
-            return (_restore_likelihood_slice, (source.slice_sites(lo, hi),))
+            return (_restore_likelihood_slice, (source._slice_sites_shared(lo, hi, include_likelihoods=True),))
         return (LikelihoodSlice, (source, lo, hi))
 
 

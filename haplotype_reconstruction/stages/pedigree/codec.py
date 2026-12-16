@@ -192,8 +192,8 @@ def _complete(product: records.Pedigree) -> None:
         ):
             raise InputError("pedigree joint assertion disagrees with its anchor, candidate set or risk")
         if outgoing[i]:
-            reached_mask = _descendants_mask(i)
-            if any((reached_mask >> c) & 1 for c in candidates):
+            reached = _descendants_mask(i).to_bytes((n + 7) >> 3, "little")
+            if any((reached[c >> 3] >> (c & 7)) & 1 for c in candidates):
                 raise InputError("pedigree second-parent set contains a descendant of the child")
     if not np.array_equal(lo, named + has_set):
         raise InputError("pedigree counts disagree with named edges and set assertions")

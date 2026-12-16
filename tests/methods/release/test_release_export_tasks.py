@@ -197,6 +197,7 @@ def test_export_task_and_manifest_tasks_graph_wiring(tmp_path):
         TaskKey("sites", "contig", "c1"),
         TaskKey("release", "contig", "c1"),
         TaskKey("phase", "contig", "c1"),
+        TaskKey("contamination", "run", "run"),
     )
     assert t_cold.resources == ResourceRequest(1, 4)
 

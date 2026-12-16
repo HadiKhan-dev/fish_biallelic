@@ -381,14 +381,26 @@ class ComponentPainting:
             member_ids=np.asarray(self.published_member_ids), published_status=None, published_member_ids=None,
         )
 
-    def held_out_labels(self) -> np.ndarray:
+    def held_out_labels(self, *, copy: bool = True) -> np.ndarray:
         """int16[N, 2, L_s]: the site allele-loss estimator's carriers at the selected sites (states.positions): the
-        released labels of each site's bin with the held-out cells replaced (held_out_cells)."""
+        released labels of each site's bin with the held-out cells replaced (held_out_cells).
+
+        Reuses the fresh writable ``int16`` array allocated by ``site_labels`` instead of copying it a second time.
+        When no cells are held out and ``copy=False``, allows ``site_labels`` to return a read-only view when
+        ``self.labels`` already maps 1:1 to ``states.positions`` as ``int16``.
+        """
         if self.held_out_cells is None or self.held_out_rows is None:
             raise InvariantError("this painting carries no held-out carriers")
-        labels = np.array(self.site_labels(np.asarray(self.states.positions, dtype=np.int64)), dtype=np.int16)
         cells = np.asarray(self.held_out_cells, dtype=np.int64).reshape(-1, 2)
         rows = np.asarray(self.held_out_rows, dtype=np.int16).reshape(-1, 2)
+        positions = np.asarray(self.states.positions, dtype=np.int64)
+        no_held_out = len(cells) == 0 and len(rows) == 0
+        base = self.site_labels(positions, copy=False) if (no_held_out and not copy) else self.site_labels(positions)
+        labels = np.asarray(base, dtype=np.int16)
+        if no_held_out:
+            return labels
+        if not labels.flags.writeable or (copy and np.shares_memory(labels, self.labels)):
+            labels = np.array(labels, dtype=np.int16, copy=True)
         labels[cells[:, 0], 0, cells[:, 1]] = rows[:, 0]
         labels[cells[:, 0], 1, cells[:, 1]] = rows[:, 1]
         return labels
@@ -444,20 +456,66 @@ class ComponentPainting:
             int(n_rows),
         )
 
-    def site_labels(self, positions: np.ndarray) -> np.ndarray:
-        """int16[N, 2, L] released labels at bp ``positions`` (sorted); -1 outside the bins."""
+    def site_labels(self, positions: np.ndarray, *, copy: bool = True) -> np.ndarray:
+        """int16[N, 2, L] released labels at bp ``positions`` (sorted); -1 outside the bins.
+
+        With ``copy=False``, returns a read-only view of ``self.labels`` without copying when ``self.labels`` is
+        already ``int16`` and ``positions`` maps 1:1 to bins ``0..n_bins - 1``. Otherwise fills the output in
+        bounded ``<= 32 MiB`` gather chunks to avoid a full-size temporary fancy-index copy.
+        """
         positions = np.asarray(positions, dtype=np.int64)
         n_samples = len(self.eligible)
-        result = np.full((n_samples, 2, len(positions)), -1, dtype=np.int16)
+        n_sites = len(positions)
         if self.bins.n_bins == 0:
-            return result
+            return np.full((n_samples, 2, n_sites), -1, dtype=np.int16)
         bins = np.searchsorted(self.bins.edges, positions, side="right") - 1
         inside = (bins >= 0) & (bins < self.bins.n_bins)
-        result[:, :, inside] = self.labels[:, :, bins[inside]]
+        all_inside = bool(np.all(inside))
+        if (
+            not copy
+            and all_inside
+            and n_sites == self.bins.n_bins
+            and self.labels.dtype == np.int16
+            and (n_sites == 0 or (bins[0] == 0 and bool(np.all(bins[1:] == bins[:-1] + 1))))
+        ):
+            view = self.labels.view()
+            view.flags.writeable = False
+            return view
+        result = np.full((n_samples, 2, n_sites), -1, dtype=np.int16)
+        if n_samples == 0 or n_sites == 0 or not bool(np.any(inside)):
+            return result
+        if all_inside:
+            src_bins = bins
+            dst_cols = None
+            contiguous_dst = True
+            dst_start = 0
+        else:
+            dst_cols = np.flatnonzero(inside)
+            src_bins = bins[dst_cols]
+            contiguous_dst = int(dst_cols[-1]) - int(dst_cols[0]) + 1 == len(dst_cols)
+            dst_start = int(dst_cols[0])
+        n_in = len(src_bins)
+        cell_bytes = 2 * max(2, int(self.labels.dtype.itemsize))
+        chunk_budget = max(1, int(_SITE_LABEL_CHUNK_BYTES))
+        row_step = max(1, chunk_budget // max(1, n_in * cell_bytes))
+        col_step = max(1, chunk_budget // max(1, row_step * cell_bytes))
+        for s0 in range(0, n_samples, row_step):
+            s1 = min(n_samples, s0 + row_step)
+            for c0 in range(0, n_in, col_step):
+                c1 = min(n_in, c0 + col_step)
+                gathered = self.labels[s0:s1, :, src_bins[c0:c1]]
+                if contiguous_dst:
+                    result[s0:s1, :, dst_start + c0 : dst_start + c1] = gathered
+                else:
+                    assert dst_cols is not None
+                    result[s0:s1, :, dst_cols[c0:c1]] = gathered
         return result
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
+
+
+_SITE_LABEL_CHUNK_BYTES = 32 << 20  # max transient gather buffer in ComponentPainting.site_labels
 
 
 @dataclass(frozen=True)

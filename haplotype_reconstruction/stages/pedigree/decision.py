@@ -44,14 +44,19 @@ def _contig_observed_counts(
     values = np.zeros(n, dtype=np.int64)
     if not parent_rows:
         return values
+    if len(parent_rows) > 1 and not all(parent_rows[i] < parent_rows[i + 1] for i in range(len(parent_rows) - 1)):
+        ordered_rows = sorted({int(row) for row in parent_rows})
+    else:
+        ordered_rows = parent_rows
     spans: list[tuple[int, int]] = []
-    start = stop = parent_rows[0]
-    for row in parent_rows[1:]:
-        if row == stop + 1:
-            stop = row
+    start = stop = int(ordered_rows[0])
+    for row in ordered_rows[1:]:
+        row_i = int(row)
+        if row_i == stop + 1:
+            stop = row_i
         else:
             spans.append((start, stop + 1))
-            start = stop = row
+            start = stop = row_i
     spans.append((start, stop + 1))
     with evidence_records.open_arrays(readers.contig(name), ("observed",), expected_identity=identity) as arrays:
         observed = arrays["observed"]

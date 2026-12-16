@@ -6,7 +6,7 @@ per-contig cell formatting and are removed by the run-level atomic writers.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -135,6 +135,7 @@ def run_tasks(
     recombination_seconds: Mapping[str, float] | None = None,
     pair_sharing: GeneticMapSet | None = None,
     calibration_bytes: int = 0,
+    selected: Collection[TaskKey] | None = None,
 ) -> tuple[Task, ...]:
     """Declare collectors and gathers without probing products or traversing the store.
 
@@ -142,7 +143,10 @@ def run_tasks(
     keys are truth, relatedness, pedigree, refit, phase, complete and optional science.
     ``pair_sharing`` (the run's configured maps, given only when the output is selected) adds the pair-sharing
     collectors, one per painted contig, and their writer; they read paintings and feed nothing back.
+    When ``selected`` is supplied, only matching tasks are constructed and working-set probes are skipped for
+    unselected contigs and families.
     """
+    selected_set = None if selected is None else frozenset(selected)
     tasks: list[Task] = []
     writer: Callable[..., list[Path]]
     for family, collector, writer in (
@@ -152,60 +156,68 @@ def run_tasks(
     ):
         if family not in dependencies:
             continue
-        readers = tuple(
-            make_task(
-                family,
-                collector,
-                (output, results, contig),
-                contig=contig,
-                depends_on=(dependency,),
-                kwargs={"elapsed_seconds": (recombination_seconds or {}).get(contig)}
-                if family == "recombination"
-                else {},
-                working_set_bytes=_contig_working_set_bytes(results, contig, family) if family == "painting" else 0,
+        reader_keys = tuple(TaskKey("report", "contig", scope=contig, round=family) for contig in results.contigs)
+        for contig, dependency, rkey in zip(results.contigs, dependencies[family], reader_keys, strict=True):
+            if selected_set is not None and rkey not in selected_set:
+                continue
+            tasks.append(
+                make_task(
+                    family,
+                    collector,
+                    (output, results, contig),
+                    contig=contig,
+                    depends_on=(dependency,),
+                    kwargs={"elapsed_seconds": (recombination_seconds or {}).get(contig)}
+                    if family == "recombination"
+                    else {},
+                    working_set_bytes=_contig_working_set_bytes(results, contig, family) if family == "painting" else 0,
+                )
             )
-            for contig, dependency in zip(results.contigs, dependencies[family], strict=True)
-        )
-        tasks.extend(readers)
-        writer_kwargs: dict[str, object] = {}
-        if family == "painting":
-            writer_kwargs["results"] = results
-        elif family == "quality":
-            writer_kwargs["input_ids"] = getattr(results, "input_sample_ids", None)
-        tasks.append(
-            make_task(
-                family,
-                writer,
-                (output, tuple(ResultRef(task.key) for task in readers)),
-                kwargs=writer_kwargs,
-                # Painting tables publish as soon as all contigs are painted without blocking partial/reconstruct
-                # cuts on contamination; full runs order painting after contamination when both are in the cut.
-                depends_on=tuple(task.key for task in readers),
-                working_set_bytes=recombination_bytes if family == "recombination" else 0,
+        gkey = TaskKey("report", "run", scope="run", round=family)
+        if selected_set is None or gkey in selected_set:
+            writer_kwargs: dict[str, object] = {}
+            if family == "painting":
+                writer_kwargs["results"] = results
+            elif family == "quality":
+                writer_kwargs["input_ids"] = getattr(results, "input_sample_ids", None)
+            tasks.append(
+                make_task(
+                    family,
+                    writer,
+                    (output, tuple(ResultRef(k) for k in reader_keys)),
+                    kwargs=writer_kwargs,
+                    # Painting tables publish as soon as all contigs are painted without blocking partial/reconstruct
+                    # cuts on contamination; full runs order painting after contamination when both are in the cut.
+                    depends_on=reader_keys,
+                    working_set_bytes=recombination_bytes if family == "recombination" else 0,
+                )
             )
-        )
     if pair_sharing is not None and "painting" in dependencies:
-        readers = tuple(
-            make_task(
-                "pair_sharing",
-                contig_pair_sharing,
-                (output, results, contig),
-                contig=contig,
-                depends_on=(dependency,),
-                kwargs={"genetic_maps": pair_sharing},
-                working_set_bytes=_contig_working_set_bytes(results, contig, "pair_sharing"),
+        reader_keys = tuple(TaskKey("report", "contig", scope=contig, round="pair_sharing") for contig in results.contigs)
+        for contig, dependency, rkey in zip(results.contigs, dependencies["painting"], reader_keys, strict=True):
+            if selected_set is not None and rkey not in selected_set:
+                continue
+            tasks.append(
+                make_task(
+                    "pair_sharing",
+                    contig_pair_sharing,
+                    (output, results, contig),
+                    contig=contig,
+                    depends_on=(dependency,),
+                    kwargs={"genetic_maps": pair_sharing.for_contig(contig)},
+                    working_set_bytes=_contig_working_set_bytes(results, contig, "pair_sharing"),
+                )
             )
-            for contig, dependency in zip(results.contigs, dependencies["painting"], strict=True)
-        )
-        tasks.extend(readers)
-        tasks.append(
-            make_task(
-                "pair_sharing",
-                write_pair_sharing,
-                (output, results, tuple(ResultRef(task.key) for task in readers)),
-                depends_on=tuple(task.key for task in readers),
+        gkey = TaskKey("report", "run", scope="run", round="pair_sharing")
+        if selected_set is None or gkey in selected_set:
+            tasks.append(
+                make_task(
+                    "pair_sharing",
+                    write_pair_sharing,
+                    (output, results, tuple(ResultRef(k) for k in reader_keys)),
+                    depends_on=reader_keys,
+                )
             )
-        )
     for name, writer in (
         ("calibration", write_calibration),
         ("contamination", write_contamination),
@@ -218,6 +230,8 @@ def run_tasks(
     ):
         if name not in dependencies:
             continue
+        round_name = "ties" if name == "complete" else name
+        gkey = TaskKey("report", "run", scope="run", round=round_name)
         kwargs = {}
         after = tuple(dependencies[name])
         if name == "pedigree":
@@ -232,36 +246,39 @@ def run_tasks(
                     run_sources.append(key)
                 else:
                     by_scope.setdefault(key.scope, []).append(key)
-            readers = tuple(
-                make_task(
-                    "ties",
-                    contig_ties,
-                    (results, contig),
-                    contig=contig,
-                    depends_on=tuple(dict.fromkeys((*by_scope.get(contig, ()), *run_sources))),
-                    working_set_bytes=_contig_working_set_bytes(results, contig, "ties"),
+            reader_keys = tuple(TaskKey("report", "contig", scope=contig, round="ties") for contig in results.contigs)
+            for contig, rkey in zip(results.contigs, reader_keys, strict=True):
+                if selected_set is not None and rkey not in selected_set:
+                    continue
+                tasks.append(
+                    make_task(
+                        "ties",
+                        contig_ties,
+                        (results, contig),
+                        contig=contig,
+                        depends_on=tuple(dict.fromkeys((*by_scope.get(contig, ()), *run_sources))),
+                        working_set_bytes=_contig_working_set_bytes(results, contig, "ties"),
+                    )
                 )
-                for contig in results.contigs
-            )
-            tasks.extend(readers)
             kwargs = {
-                "collected": tuple(ResultRef(task.key) for task in readers),
+                "collected": tuple(ResultRef(k) for k in reader_keys),
                 "reverse_conventions": reverse_conventions,
             }
-            after += tuple(task.key for task in readers)
-        tasks.append(
-            make_task(
-                "ties" if name == "complete" else name,
-                writer,
-                (output, results, results.contigs) if name == "complete" else (output, results),
-                kwargs=kwargs,
-                depends_on=after,
-                max_cores=max(1, len(results.contigs)) if name == "calibration" else 1,
-                working_set_bytes=(
-                    (calibration_bytes or _calibration_working_set_bytes(results))
-                    if name == "calibration"
-                    else 0
-                ),
+            after += reader_keys
+        if selected_set is None or gkey in selected_set:
+            tasks.append(
+                make_task(
+                    round_name,
+                    writer,
+                    (output, results, results.contigs) if name == "complete" else (output, results),
+                    kwargs=kwargs,
+                    depends_on=after,
+                    max_cores=max(1, len(results.contigs)) if name == "calibration" else 1,
+                    working_set_bytes=(
+                        (calibration_bytes or _calibration_working_set_bytes(results))
+                        if name == "calibration"
+                        else 0
+                    ),
+                )
             )
-        )
     return tuple(tasks)

@@ -10,8 +10,9 @@ from typing import Any
 from ...contracts.assembly import FounderRelease
 from ...contracts.payload import from_payload
 from ...core.errors import InputError, InvariantError
-from ...store.protocol import NumericalPolicy, bound_payload_identity, read_items
+from ...store.protocol import NumericalPolicy, read_items
 from ...store.store import CheckpointStore
+from ..inputs.protocol import cached_bound_payload_identity
 from ..record_support import (
     RecordReader,
     dataclass_reader,
@@ -74,7 +75,7 @@ def expected_with_requests(
         if request is None or read_items(file, request.key, request.identity, ("schema",)) is None:
             raise InputError("release upstream publication is incomplete")
         upstream[name] = request.identity
-    upstream["payload"] = bound_payload_identity(file)
+    upstream["payload"] = cached_bound_payload_identity(file)
     policy, ties = manifest_policy_and_ties(manifest)
     identity = derivation(upstream, reverse=ties.reverse, numerical_policy=policy)
     reader = _ReleaseReader(

@@ -20,10 +20,13 @@ from haplotype_reconstruction.engine.records import record_diagnostic
 from haplotype_reconstruction.science.assembly.evidence import DEFAULT_PILOT_WIDTH, READ_CLASSES, ReadMemory
 from haplotype_reconstruction.science.painting.parameters import PaintingParameters
 
+from ..record_support import DerivationCache
+
 __all__ = ["ReadMemorySource", "objective_sites", "open_builder", "open_read_memory", "source_identity"]
 
 _READ_SETUP_PREFIX = "assembly/read_setup/"
 _READ_SETUP_SCHEMA = 1
+_SOURCE_IDENTITY_CACHE: DerivationCache[str] = DerivationCache(require_fixed=True, maxsize=64)
 
 
 @dataclass(frozen=True)
@@ -40,24 +43,41 @@ def source_identity(store, manifest) -> str:
     the painting's read-state settings and path divisor, the evidence identity of every analysed contig (the run's
     read-sharing detection threshold is computed from all of them) and the observation product (the outlier rate
     and the misread rate)."""
-    from ...contracts.contigs import AnalysisContigs
     from ...contracts.payload import from_payload, to_payload
     from ...core.digest import json_digest
     from ..evidence import records as evidence_records
+    from ..inputs.protocol import analysis_contigs
     from ..observation import records as observation_records
+    from ..relatedness.working_map import infers_rate
 
-    painting = from_payload(PaintingParameters, manifest["parameters"]["painting"])
-    return json_digest(
-        dict(
-            read_state=to_payload(painting.read_state),
-            path_divisor=float(painting.path_divisor),
-            detection=[
-                evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
-                for contig in AnalysisContigs.from_manifest(manifest).included
-            ],
-            observation=observation_records.expected(store, manifest).identity,
+    included = analysis_contigs(manifest).included
+
+    def _compute() -> str:
+        painting = from_payload(PaintingParameters, manifest["parameters"]["painting"])
+        return json_digest(
+            dict(
+                read_state=to_payload(painting.read_state),
+                path_divisor=float(painting.path_divisor),
+                detection=[
+                    evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
+                    for contig in included
+                ],
+                observation=observation_records.expected(store, manifest).identity,
+            )
         )
-    )
+
+    if hasattr(store, "root") and hasattr(store, "run") and hasattr(store.run, "path"):
+        stamp_contigs = tuple(manifest.get("contigs", included)) if infers_rate(manifest) else included
+        found = _SOURCE_IDENTITY_CACHE.get_or_compute(
+            store,
+            manifest,
+            ("read_memory_source_identity",),
+            _compute,
+            contigs=stamp_contigs,
+        )
+        assert found is not None
+        return found
+    return _compute()
 
 
 def _read_setup_identity(evidence_identity: str, painting: PaintingParameters, manifest) -> str:
@@ -109,7 +129,7 @@ def _load_or_publish_read_setup(file, evidence_identity: str, painting: Painting
     )
 
 
-def open_builder(source: ReadMemorySource, *, evidence=None):
+def open_builder(source: ReadMemorySource, *, evidence=None, reader=None, store=None, detection=None):
     """(read-state builder, painting parameters with the run's detection threshold, reader, store, evidence, founder
     view) of the contig's read model from its evidence records (``evidence``: the contig's evidence when the caller
     already holds it). The caller checks that the read state is on (read_classes > 1)."""
@@ -117,14 +137,17 @@ def open_builder(source: ReadMemorySource, *, evidence=None):
     from ..inputs.products import task_inputs
     from ..painting.read_state import run_detection, stage_builder, with_detection
 
-    reader, store = task_inputs(source.root)
+    if reader is None or store is None:
+        reader, store = task_inputs(source.root)
     request = evidence_records.result_reader(store, reader.manifest, product="evidence", contig=source.contig)
     if evidence is None:
         evidence = reader.require(request, source.contig)
     founder = evidence.founder_view()
     # The run's family-wise read-sharing detection threshold, from every analysed contig's evidence record: the
     # same z* the calibration records for the paintings.
-    painting = with_detection(source.painting, run_detection(store, reader.manifest, source.painting.read_state))
+    if detection is None:
+        detection = run_detection(store, reader.manifest, source.painting.read_state)
+    painting = with_detection(source.painting, detection)
     file = store.contig(source.contig)
     setup = (
         None
@@ -168,6 +191,9 @@ def open_read_memory(
     *,
     evidence=None,
     label: str = "",
+    reader=None,
+    store=None,
+    detection=None,
 ) -> ReadMemory:
     """The role's ReadMemory: the objective sites of its ``prepared`` panels (the panels the role's joins and
     refinement read: science.assembly.prepared.prepare_panels of its selected panels) and the three-class chain's
@@ -176,7 +202,7 @@ def open_read_memory(
     only). ``evidence``: the contig's evidence when the caller holds it. ``label``: the role's name in the report
     line."""
     source = ReadMemorySource(root, contig, replace(painting, read_classes=READ_CLASSES, foreign_read_share=0.0))
-    builder = open_builder(source, evidence=evidence)[0]
+    builder = open_builder(source, evidence=evidence, reader=reader, store=store, detection=detection)[0]
     columns = np.arange(int(sites), dtype=np.int64)
     objective = objective_sites(prepared, sites)
 

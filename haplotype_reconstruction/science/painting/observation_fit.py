@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import math
 from dataclasses import dataclass
 
@@ -73,12 +73,25 @@ class StreamedCells:
             yield self.load_coefficients(idx)
 
     def iter_block_shards(self):
+        """Yield block shards as ``(coeffs, offsets, fine_blocks, n_slots)`` or with a trailing ``contig_token``.
+
+        Consecutive shards carrying the same non-None ``contig_token`` must share ``n_slots`` and are summed into
+        one contig-level influence array before appending; 4-tuples and ``None`` tokens denote standalone contigs.
+        """
         for idx in range(self.n_contigs):
             yield self.load_blocks(idx)
 
 
+# Target transient working-set cap per tile in collect_cells / iter_cell_chunks (dimension-only).
+_COLLECT_CHUNK_BYTES = 256 << 20
+# Per-cell transient scratch bytes: gl (24) + p (16) + q (16) + leave-one-out temp (16) + seen (1).
+_COLLECT_SCRATCH_BYTES_PER_CELL = 73
+
+
 @kernel(overloads="f64[3]*3, b[2], i64[1]*3, f64[2], i32[1], i64[1]", parallel=True, nogil=True, cache=True)
 def _fit_coefficients(gl, own, other, observed, sites, site_positions, offsets, coefficients, markers, positions):
+    write_markers = len(markers) > 0
+    write_positions = len(positions) > 0
     for n in prange(len(own)):
         cell = offsets[n]
         for s in range(len(sites)):
@@ -99,38 +112,198 @@ def _fit_coefficients(gl, own, other, observed, sites, site_positions, offsets, 
             coefficients[cell, 1] = 2 * p0 * (l1 - l0) + p1 * contrast + 2 * p2 * (l1 - l2)
             coefficients[cell, 2] = contrast * (p0 - p1 + p2)
             coefficients[cell, 3] = q0 * l0 + q1 * l1 + q2 * l2
-            markers[cell] = sites[s]
-            positions[cell] = site_positions[s]
+            if write_markers:
+                markers[cell] = sites[s]
+            if write_positions:
+                positions[cell] = site_positions[s]
             cell += 1
 
 
-def collect_cells(likelihoods, observed, sites, own, sums, batch_samples, *, positions=None):
+def _count_observed_slab(
+    observed, sites: np.ndarray, row_start: int, row_stop: int, step_n: int, budget: int
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return per-sample observed counts for ``[row_start, row_stop)`` and cached ``seen`` if it fits in ``budget``."""
+    n_slab = row_stop - row_start
+    n_sites = len(sites)
+    if n_slab == 0 or n_sites == 0:
+        return np.zeros(n_slab, dtype=np.int64), None
+    if n_slab * n_sites <= budget:
+        seen = np.require(gather_observed(observed, sites, slice(row_start, row_stop)), dtype=np.bool_,
+                          requirements=("C", "W"))
+        return seen.sum(axis=1, dtype=np.int64), seen
+    counts = np.zeros(n_slab, dtype=np.int64)
+    count_n = max(1, min(step_n, n_slab, budget))
+    count_sites = max(1, budget // count_n)
+    for start in range(row_start, row_stop, count_n):
+        stop = min(start + count_n, row_stop)
+        rows = slice(start, stop)
+        loc = slice(start - row_start, stop - row_start)
+        for c0 in range(0, n_sites, count_sites):
+            c1 = min(n_sites, c0 + count_sites)
+            counts[loc] += np.count_nonzero(gather_observed(observed, sites[c0:c1], rows), axis=1)
+    return counts, None
+
+
+def _fill_cells_slab(
+    likelihoods,
+    observed,
+    sites: np.ndarray,
+    site_positions: np.ndarray,
+    own,
+    sums,
+    n_total: int,
+    row_start: int,
+    row_stop: int,
+    offsets_slab: np.ndarray,
+    cached_seen: np.ndarray | None,
+    step_n: int,
+    site_step: int,
+    coefficients: np.ndarray,
+    markers: np.ndarray,
+    cell_positions: np.ndarray,
+) -> None:
+    """Populate ``coefficients``, ``markers``, and ``cell_positions`` for ``[row_start, row_stop)`` in bounded tiles."""
+    n_sites = len(sites)
+    for start in range(row_start, row_stop, step_n):
+        stop = min(start + step_n, row_stop)
+        rows = slice(start, stop)
+        cursor = np.array(offsets_slab[start - row_start : stop - row_start], dtype=np.int64, copy=True)
+        for c0 in range(0, n_sites, site_step):
+            c1 = min(n_sites, c0 + site_step)
+            sites_chunk = sites[c0:c1]
+            if cached_seen is not None:
+                seen_chunk = np.require(
+                    cached_seen[start - row_start : stop - row_start, c0:c1], dtype=np.bool_, requirements=("C", "W")
+                )
+            else:
+                seen_chunk = np.require(
+                    gather_observed(observed, sites_chunk, rows), dtype=np.bool_, requirements=("C", "W")
+                )
+            if not bool(np.any(seen_chunk)):
+                continue
+            gl = np.require(gather_likelihoods(likelihoods, sites_chunk, rows), dtype=np.float64,
+                            requirements=("C", "W"))
+            p = np.require(own[rows, c0:c1], dtype=np.float64, requirements=("C", "W"))
+            q = np.require(painting_leave_one_out(p, sums[c0:c1], n_total), dtype=np.float64, requirements=("C", "W"))
+            with bounded_team(stop - start):
+                _fit_coefficients(
+                    gl, p, q, seen_chunk, sites_chunk, site_positions[c0:c1], cursor,
+                    coefficients, markers, cell_positions,
+                )
+            cursor += np.count_nonzero(seen_chunk, axis=1)
+
+
+def iter_cell_chunks(
+    likelihoods,
+    observed,
+    sites,
+    own,
+    sums,
+    batch_samples,
+    *,
+    positions=None,
+    include_markers: bool = True,
+    chunk_bytes: int | None = None,
+) -> Iterator[tuple[int, int, Cells]]:
+    """Yield ``(row_start, row_stop, Cells)`` over disjoint contiguous sample slabs bounded by ``chunk_bytes``.
+
+    When one sample's output row fits within ``chunk_bytes // 2``, both the yielded slab buffers and transient
+    ``gl``/``p``/``q``/``seen`` scratch stay within ``chunk_bytes`` (default ``_COLLECT_CHUNK_BYTES = 256 MiB``).
+    """
+    n_samples = len(own)
+    sites_arr = np.require(sites, dtype=np.int64, requirements=("C", "W"))
+    n_sites = len(sites_arr)
+    if n_samples == 0:
+        return
+    budget = max(1, int(_COLLECT_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
+    scratch_budget = max(1, budget // 2)
+    out_budget = max(1, budget - scratch_budget)
+    bytes_per_cell = 32 + (4 if include_markers else 0) + (8 if positions is not None else 0)
+    slab_samples = max(1, min(n_samples, out_budget // max(1, bytes_per_cell * n_sites)))
+    site_positions = (
+        sites_arr if positions is None else np.require(positions, dtype=np.int64, requirements=("C", "W"))
+    )
+    req_batch = max(1, int(batch_samples))
+    empty_markers = np.empty(0, dtype=np.int32)
+    empty_positions = np.empty(0, dtype=np.int64)
+    for r0 in range(0, n_samples, slab_samples):
+        r1 = min(n_samples, r0 + slab_samples)
+        n_slab = r1 - r0
+        step_n = max(1, min(req_batch, n_slab, max(1, scratch_budget // _COLLECT_SCRATCH_BYTES_PER_CELL)))
+        site_step = max(1, scratch_budget // max(1, step_n * _COLLECT_SCRATCH_BYTES_PER_CELL))
+        counts, cached_seen = _count_observed_slab(observed, sites_arr, r0, r1, step_n, scratch_budget)
+        local_offsets = np.r_[0, counts.cumsum()]
+        total = int(local_offsets[-1])
+        coefficients = np.empty((total, 4), dtype=np.float64)
+        markers = np.empty(total, dtype=np.int32) if include_markers else empty_markers
+        cell_positions = np.empty(total, dtype=np.int64) if positions is not None else empty_positions
+        if total:
+            _fill_cells_slab(
+                likelihoods, observed, sites_arr, site_positions, own, sums, n_samples,
+                r0, r1, local_offsets, cached_seen, step_n, site_step, coefficients, markers, cell_positions,
+            )
+        del cached_seen
+        yield r0, r1, Cells(
+            coefficients,
+            local_offsets,
+            markers if include_markers else None,
+            None if positions is None else cell_positions,
+        )
+
+
+def collect_cells(
+    likelihoods,
+    observed,
+    sites,
+    own,
+    sums,
+    batch_samples,
+    *,
+    positions=None,
+    include_markers: bool = True,
+    chunk_bytes: int | None = None,
+):
     """Use the held-out reference predictions and raw observed GLs to build one contig's cells.
 
     ``positions`` int64[H] (optional): physical bp position of each column in ``sites`` for
-    physical ``SANDWICH_WINDOWS_BP`` block-sandwich SEs.
+    physical ``SANDWICH_WINDOWS_BP`` block-sandwich SEs. Omitted output buffers (``positions=None`` or
+    ``include_markers=False``) are not allocated, and transient ``seen``/``gl``/``p``/``q`` scratch is tiled
+    within ``chunk_bytes`` (default ``_COLLECT_CHUNK_BYTES = 256 MiB``).
     """
-    sites = np.require(sites, dtype=np.int64, requirements=("C", "W"))
+    n_samples = len(own)
+    sites_arr = np.require(sites, dtype=np.int64, requirements=("C", "W"))
+    n_sites = len(sites_arr)
+    if n_samples == 0 or n_sites == 0:
+        return Cells(
+            np.empty((0, 4), dtype=np.float64),
+            np.zeros(n_samples + 1, dtype=np.int64),
+            np.empty(0, dtype=np.int32) if include_markers else None,
+            None if positions is None else np.empty(0, dtype=np.int64),
+        )
+    budget = max(1, int(_COLLECT_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
+    step_n = max(1, min(int(batch_samples), n_samples, max(1, budget // _COLLECT_SCRATCH_BYTES_PER_CELL)))
+    site_step = max(1, budget // max(1, step_n * _COLLECT_SCRATCH_BYTES_PER_CELL))
     site_positions = (
-        sites if positions is None else np.require(positions, dtype=np.int64, requirements=("C", "W"))
+        sites_arr if positions is None else np.require(positions, dtype=np.int64, requirements=("C", "W"))
     )
-    seen = np.require(gather_observed(observed, sites), dtype=np.bool_, requirements=("C", "W"))
-    offsets = np.r_[0, seen.sum(axis=1, dtype=np.int64).cumsum()]
-    coefficients = np.empty((offsets[-1], 4), dtype=np.float64)
-    markers = np.empty(offsets[-1], dtype=np.int32)
-    cell_positions = np.empty(offsets[-1], dtype=np.int64)
-    for start in range(0, len(own), batch_samples):
-        stop = min(start + batch_samples, len(own))
-        rows = slice(start, stop)
-        gl = np.require(gather_likelihoods(likelihoods, sites, rows), dtype=np.float64, requirements=("C", "W"))
-        p = np.require(own[rows], dtype=np.float64, requirements=("C", "W"))
-        q = painting_leave_one_out(p, sums, len(own))
-        with bounded_team(stop - start):
-            _fit_coefficients(
-                gl, p, q, seen[rows], sites, site_positions, offsets[start:stop + 1],
-                coefficients, markers, cell_positions,
-            )
-    return Cells(coefficients, offsets, markers, None if positions is None else cell_positions)
+    counts, cached_seen = _count_observed_slab(observed, sites_arr, 0, n_samples, step_n, budget)
+    offsets = np.r_[0, counts.cumsum()]
+    total = int(offsets[-1])
+    coefficients = np.empty((total, 4), dtype=np.float64)
+    markers = np.empty(total, dtype=np.int32) if include_markers else np.empty(0, dtype=np.int32)
+    cell_positions = np.empty(total, dtype=np.int64) if positions is not None else np.empty(0, dtype=np.int64)
+    if total:
+        _fill_cells_slab(
+            likelihoods, observed, sites_arr, site_positions, own, sums, n_samples,
+            0, n_samples, offsets, cached_seen, step_n, site_step, coefficients, markers, cell_positions,
+        )
+    del cached_seen
+    return Cells(
+        coefficients,
+        offsets,
+        markers if include_markers else None,
+        None if positions is None else cell_positions,
+    )
 
 
 @kernel(overloads="f64[2], i64[1], f64[1], f64", parallel=True, nogil=True, cache=True)
@@ -516,23 +689,68 @@ def sampling_uncertainty(cells, theta, common, observed, *, hessian=None):
     if isinstance(cells, StreamedCells):
         fine_parts = []
         occ_parts = []
+        cur_token = None
+        fine_contig = None
+        occ_contig = None
         eps_c = np.require(theta[:-1], dtype=np.float64, requirements=("C", "W"))
         d_inf_c = np.require(d_influence[:-1], dtype=np.float64, requirements=("C", "W"))
         d_glob = float(d_influence[-1])
-        for coeffs_c, offsets_c, fb_c, n_slots_c in cells.iter_block_shards():
-            if n_slots_c <= 0 or int(offsets_c[-1]) <= int(offsets_c[0]):
+        for shard in cells.iter_block_shards():
+            if len(shard) == 5:
+                coeffs_c, offsets_c, fb_c, n_slots_c, token = shard
+            else:
+                coeffs_c, offsets_c, fb_c, n_slots_c = shard
+                token = None
+            n_slots_i = int(n_slots_c)
+            offsets_arr = np.asarray(offsets_c, dtype=np.int64)
+            lo_val = int(offsets_arr[0])
+            hi_val = int(offsets_arr[-1])
+            if n_slots_i <= 0 or hi_val <= lo_val:
                 continue
-            coeffs_w = np.require(coeffs_c, dtype=np.float64, requirements=("C", "W"))
-            offsets_w = np.require(offsets_c, dtype=np.int64, requirements=("C", "W"))
-            fb_w = np.require(fb_c, dtype=np.int32 if fb_c.dtype == np.int32 else np.int64, requirements=("C", "W"))
-            with bounded_team(cells.samples):
-                rows_c, seen_c = _block_influences(
-                    coeffs_w, offsets_w, fb_w, eps_c, d, common,
-                    d_inf_c, d_glob, information, common_cross, 0, 1, int(n_slots_c), 0,
+            if token is None or token != cur_token:
+                if fine_contig is not None:
+                    assert occ_contig is not None
+                    fine_parts.append(fine_contig)
+                    occ_parts.append(occ_contig)
+                    fine_contig = None
+                    occ_contig = None
+                cur_token = token
+            elif fine_contig is not None and len(fine_contig) != n_slots_i:
+                raise ValueError(
+                    f"block shard slot count {n_slots_i} disagrees with active contig {len(fine_contig)}"
                 )
-            fine_parts.append(rows_c.sum(axis=0))
-            occ_parts.append(seen_c.any(axis=0))
-            del coeffs_c, coeffs_w, fb_c, fb_w, rows_c, seen_c
+            # Restrict _block_influences to the shard's active sample span (and tile rows for huge n_slots)
+            # so sample-slab streaming keeps transient RAM O(shard_bytes + n_slots) rather than O(N * n_slots).
+            r_lo = int(np.searchsorted(offsets_arr, lo_val, side="right")) - 1
+            r_hi = int(np.searchsorted(offsets_arr, hi_val, side="left"))
+            row_step = max(1, (64 << 20) // max(1, n_slots_i * 17))
+            coeffs_w = np.require(coeffs_c, dtype=np.float64, requirements=("C", "W"))
+            fb_w = np.require(fb_c, dtype=np.int32 if fb_c.dtype == np.int32 else np.int64, requirements=("C", "W"))
+            for s_lo in range(r_lo, r_hi, row_step):
+                s_hi = min(r_hi, s_lo + row_step)
+                if int(offsets_arr[s_hi]) <= int(offsets_arr[s_lo]):
+                    continue
+                offsets_w = np.require(offsets_arr[s_lo : s_hi + 1], dtype=np.int64, requirements=("C", "W"))
+                eps_w = np.require(eps_c[s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+                d_inf_w = np.require(d_inf_c[s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+                with bounded_team(s_hi - s_lo):
+                    rows_c, seen_c = _block_influences(
+                        coeffs_w, offsets_w, fb_w, eps_w, d, common,
+                        d_inf_w, d_glob, information, common_cross, 0, 1, n_slots_i, 0,
+                    )
+                if fine_contig is None:
+                    fine_contig = rows_c.sum(axis=0)
+                    occ_contig = seen_c.any(axis=0)
+                else:
+                    assert occ_contig is not None
+                    fine_contig += rows_c.sum(axis=0)
+                    occ_contig |= seen_c.any(axis=0)
+                del rows_c, seen_c
+            del coeffs_c, coeffs_w, fb_c, fb_w
+        if fine_contig is not None:
+            assert occ_contig is not None
+            fine_parts.append(fine_contig)
+            occ_parts.append(occ_contig)
         if not fine_parts:
             return correlation, {}
         fine = np.concatenate(fine_parts, axis=0)

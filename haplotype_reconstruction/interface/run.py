@@ -11,7 +11,7 @@ import json
 import os
 import tempfile
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -31,7 +31,8 @@ from .report_tasks import (
     _map_output,
     _phase_report,
     _recombination_contig,
-    _task_seconds,
+    _recombination_report,
+    _task_seconds as _task_seconds,  # re-exported: callers and tests inspect timing lookup here
 )
 from .settings.load import default_output
 from .settings.schema import Settings
@@ -289,12 +290,14 @@ def _match_bound_configuration(
     resolved: ResolvedConfiguration,
     *,
     allow_new_recombination: bool = False,
+    contigs: Sequence[str] | None = None,
+    check_recombination: bool = True,
 ) -> None:
     """Check immutable init science plus recombination's independently bound downstream choice."""
     from ..core.digest import canonical_json
 
     _match_manifest(candidate, manifest, recombination=True)
-    if allow_new_recombination:
+    if allow_new_recombination or not check_recombination:
         return  # The alias checks every existing RC binding before its first write.
     changed = canonical_json(candidate["parameters"]["recombination"]) != canonical_json(
         manifest["parameters"]["recombination"]
@@ -303,12 +306,16 @@ def _match_bound_configuration(
     from ..store.store import CheckpointStore
 
     store = CheckpointStore(location(store.root, resolved.analysis))
-    if changed and any(not store.contig(c).has("configuration/recombination") for c in resolved.analysis.included):
+    target_contigs = resolved.analysis.included if contigs is None else tuple(contigs)
+    if changed and any(not store.contig(c).has("configuration/recombination") for c in target_contigs):
         raise SettingsError(
             "resolved recombination configuration differs from init without a complete stage binding; "
             "use the recombination command on an independent upstream root"
         )
-    _check_recombination_bindings(store, resolved)
+    if contigs is None:
+        _check_recombination_bindings(store, resolved)
+    elif target_contigs:
+        _check_recombination_bindings(store, resolved, contigs=target_contigs)
 
 
 def _output_selection(output: Path, settings: Settings) -> None:
@@ -410,7 +417,11 @@ def _initialise(prepared: PreparedRun, *, tie_reverse: bool, tie_keep: tuple[str
 
 
 def _resume_configuration(
-    prepared: PreparedRun, *, tie_reverse: bool, tie_keep: tuple[str, ...]
+    prepared: PreparedRun,
+    *,
+    tie_reverse: bool,
+    tie_keep: tuple[str, ...],
+    contigs: Sequence[str] | None = None,
 ) -> ResolvedConfiguration:
     """Verify the full init binding and attach an already materialised source read-only."""
     from ..core.digest import jsonable
@@ -437,7 +448,7 @@ def _resume_configuration(
         ties=dict(reverse=tie_reverse, keep=list(tie_keep)),
         numerical_policy=jsonable(NumericalPolicy.current()),
     )
-    _match_bound_configuration(candidate, manifest, store, resolved)
+    _match_bound_configuration(candidate, manifest, store, resolved, contigs=contigs)
     if prepared.source is not None and prepared.source.kind == "simulation":
         from ..stages.inputs.simulation import COMPLETE, load_manifest
 
@@ -448,7 +459,10 @@ def _resume_configuration(
     if prepared.source is not None:
         _match_bound_configuration(
             _manifest_for(resolved, prepared.source, tie_reverse=tie_reverse, tie_keep=tie_keep),
-            manifest, store, resolved,
+            manifest,
+            store,
+            resolved,
+            check_recombination=False,
         )
     if resume(store.run, "configuration/resolved", init_records.expected(manifest, resolved)) is None:
         raise SettingsError("resolved configuration publication is missing; rerun haplotypes init")
@@ -550,10 +564,14 @@ def _phase_costs(prepared: PreparedRun, resolved: ResolvedConfiguration) -> dict
     for contig in resolved.contigs:
         file = store.contig(contig)
         costs[contig] = float(max(1, lengths.get(contig, 1)))
-        key = "evidence" if file.has("evidence") else "simulation/reads"
-        if file.has(key):
-            positions = file.get(key, items=("positions",), path=("payload",))["positions"]
-            costs[contig] = float(max(1, len(positions)) * len(resolved.sample_ids))
+        info = file.info("evidence")
+        if info is None:
+            info = file.info("simulation/reads")
+        if info is not None:
+            # Read ``positions`` shape from metadata placeholders without decoding the int64[L] buffer.
+            shape = file._array_shapes(info, ("positions",), nthreads=1, path=("payload",))["positions"]
+            n_sites = shape[0] if shape else 1
+            costs[contig] = float(max(1, n_sites) * len(resolved.sample_ids))
     return costs
 
 
@@ -561,6 +579,7 @@ def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_
     """Bind the stage-owned factories for the selected graph cut."""
     import importlib
 
+    from ..stages import record_support
     from ..stages.analysis import location, output_directory
     from ..stages.analysis.records import ANALYSIS_STAGES
     from ..stages.catalog import STAGES
@@ -593,16 +612,17 @@ def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_
         if outputs is None
         else {key: value for key, value in outputs.items() if key in cut_node_set and not isinstance(value, Node)}
     )
-    for key in cut.nodes:
-        if key not in actions:
-            module = importlib.import_module("haplotype_reconstruction." + STAGES[key.stage].tasks)
-            bound = selected if key.stage in ANALYSIS_STAGES else context
-            if key.stage == "calibration_divisor":
-                actions[key] = module.task(key, bound, gather_only=divisor_gather)
-            elif key.stage == "pedigree":
-                actions[key] = module.task(key, bound, gather_only=cut.step == "pedigree.gather")
-            else:
-                actions[key] = module.task(key, bound)
+    with record_support.stamp_scope():
+        for key in cut.nodes:
+            if key not in actions:
+                module = importlib.import_module("haplotype_reconstruction." + STAGES[key.stage].tasks)
+                bound = selected if key.stage in ANALYSIS_STAGES else context
+                if key.stage == "calibration_divisor":
+                    actions[key] = module.task(key, bound, gather_only=divisor_gather)
+                elif key.stage == "pedigree":
+                    actions[key] = module.task(key, bound, gather_only=cut.step == "pedigree.gather")
+                else:
+                    actions[key] = module.task(key, bound)
     return actions
 
 
@@ -704,17 +724,107 @@ def _complete_workflow(
 
 
 def _output_actions(
-    prepared: PreparedRun, resolved: ResolvedConfiguration, *, report_only: bool = False
+    prepared: PreparedRun,
+    resolved: ResolvedConfiguration,
+    *,
+    report_only: bool = False,
+    nodes_only: bool = False,
+    selected: Collection[TaskKey] | None = None,
 ) -> dict[TaskKey, Task | Node]:
-    """Declare output dependencies before cuts, preserving separate scientific release records."""
+    """Declare output dependencies before cuts, preserving separate scientific release records.
+
+    When ``nodes_only`` is true, return pure ``Node(key, depends_on)`` topology matching the full
+    declaration without opening the analysis reader or probing per-contig checkpoint containers.
+    When ``selected`` is supplied, materialize ``Task`` objects only for keys in ``selected``.
+    """
 
     from ..engine.graph import ResourceRequest, TaskKey
+    from ..stages.graph import Node
+
+    def key(stage: str, c: str = "run") -> TaskKey:
+        return TaskKey(stage, "run" if c == "run" else "contig", c)
+
+    included = resolved.analysis.included
+    export_enabled = prepared.settings.export.enabled
+    dependencies: dict[str, tuple[TaskKey, ...]] = {
+        "quality": tuple(key("evidence", c) for c in included),
+        "painting": tuple(key("painting", c) for c in included),
+        "calibration": (key("calibration"),),
+        "contamination": (key("contamination"),),
+        "relatedness": (key("relatedness"),),
+        "pedigree": (key("pedigree"),),
+        "refit": tuple(key("refit", c) for c in included),
+        "phase": tuple(key("phase", c) for c in included),
+        "recombination": tuple(key("recombination", c) for c in included),
+    }
+    manifest_key = TaskKey("report", "run", "run", "export_manifest")
+    actions: dict[TaskKey, Task | Node] = {}
+
+    if nodes_only:
+        synthetic = bool(prepared.manifest and prepared.manifest.get("source", {}).get("kind") == "simulation")
+        if prepared.manifest is None and prepared.source is not None:
+            synthetic = prepared.source.kind == "simulation"
+        if synthetic:
+            dependencies["truth"] = (key("init"),)
+        for c in included:
+            sk = key("sites", c)
+            actions[sk] = Node(sk, (key("evidence", c),))
+            rk = key("release", c)
+            actions[rk] = Node(rk, tuple(key(stage, c) for stage in ("assembly", "painting", "refit", "evidence")))
+            if export_enabled:
+                ek = key("export", c)
+                actions[ek] = Node(ek, (*(key(stage, c) for stage in ("sites", "release", "phase")), key("contamination")))
+        if export_enabled:
+            part_keys = tuple(TaskKey("report", "contig", c, "export_manifest") for c in included)
+            for c, pk in zip(included, part_keys, strict=True):
+                actions[pk] = Node(pk, (key("export", c), key("release", c)))
+            actions[manifest_key] = Node(manifest_key, part_keys)
+        dependencies["complete"] = tuple(dict.fromkeys(k for values in dependencies.values() for k in values))
+        dependencies["science"] = dependencies["complete"]
+        if export_enabled and not report_only:
+            dependencies["complete"] += (manifest_key,)
+        for family in ("quality", "painting", "recombination"):
+            reader_keys = tuple(TaskKey("report", "contig", c, family) for c in included)
+            for dependency, rkey in zip(dependencies[family], reader_keys, strict=True):
+                actions[rkey] = Node(rkey, (dependency,))
+            gkey = TaskKey("report", "run", "run", family)
+            actions[gkey] = Node(gkey, reader_keys)
+        if prepared.settings.painting.pair_sharing:
+            reader_keys = tuple(TaskKey("report", "contig", c, "pair_sharing") for c in included)
+            for dependency, rkey in zip(dependencies["painting"], reader_keys, strict=True):
+                actions[rkey] = Node(rkey, (dependency,))
+            gkey = TaskKey("report", "run", "run", "pair_sharing")
+            actions[gkey] = Node(gkey, reader_keys)
+        for name in ("calibration", "contamination", "truth", "relatedness", "pedigree", "refit", "phase", "complete"):
+            if name not in dependencies:
+                continue
+            round_name = "ties" if name == "complete" else name
+            after = tuple(dependencies[name])
+            if name == "pedigree":
+                after += tuple(dependencies.get("contamination", ()))
+            if name == "complete":
+                sources = tuple(dependencies.get("painting", ())) or dependencies.get("science", after)
+                run_sources: list[TaskKey] = []
+                by_scope: dict[str, list[TaskKey]] = {}
+                for src in sources:
+                    if src.scope == "run":
+                        run_sources.append(src)
+                    else:
+                        by_scope.setdefault(src.scope, []).append(src)
+                reader_keys = tuple(TaskKey("report", "contig", c, "ties") for c in included)
+                for c, rkey in zip(included, reader_keys, strict=True):
+                    actions[rkey] = Node(rkey, tuple(dict.fromkeys((*by_scope.get(c, ()), *run_sources))))
+                after += reader_keys
+            gkey = TaskKey("report", "run", "run", round_name)
+            actions[gkey] = Node(gkey, after)
+        return actions
+
     from ..outputs.reports.tasks import run_tasks
     from ..stages.analysis import location, output_directory
     from ..stages.context import StageRun
-    from ..stages.graph import Node
     from ..stages.sites.tasks import task as sites_task
 
+    sel = None if selected is None else frozenset(selected)
     reader = _analysis_reader(prepared, resolved.analysis)
     root = location(prepared.paths.checkpoints, resolved.analysis)
     output = output_directory(prepared.paths.output, resolved.analysis)
@@ -732,65 +842,54 @@ def _output_actions(
         prepared.cores,
         source=prepared.source,
     )
-    actions: dict[TaskKey, Task | Node] = {}
 
-    def key(stage: str, c: str = "run") -> TaskKey:
-        return TaskKey(stage, "run" if c == "run" else "contig", c)
-
-    if prepared.settings.export.enabled:
+    if export_enabled:
         from ..stages.export.tasks import task as export_task
 
-    for c in resolved.analysis.included:
-        actions[key("sites", c)] = sites_task(key("sites", c), context)
+    for c in included:
+        sk = key("sites", c)
+        if sel is None or sk in sel:
+            actions[sk] = sites_task(sk, context)
         # Defer release task construction (and its _has_matching_release check) to _model_actions so
         # commands whose cut omits release never inspect release checkpoints serially across every contig.
-        actions[key("release", c)] = Node(
-            key("release", c), tuple(key(stage, c) for stage in ("assembly", "painting", "refit", "evidence"))
-        )
-        if prepared.settings.export.enabled:
-            actions[key("export", c)] = export_task(
-                key("export", c), context, full_length=prepared.settings.export.full_length
-            )
-    dependencies = {
-        "quality": tuple(key("evidence", c) for c in resolved.analysis.included),
-        "painting": tuple(key("painting", c) for c in resolved.analysis.included),
-        "calibration": (key("calibration"),),
-        "contamination": (key("contamination"),),
-        "relatedness": (key("relatedness"),),
-        "pedigree": (key("pedigree"),),
-        "refit": tuple(key("refit", c) for c in resolved.analysis.included),
-        "phase": tuple(key("phase", c) for c in resolved.analysis.included),
-        "recombination": tuple(key("recombination", c) for c in resolved.analysis.included),
-    }
+        rk = key("release", c)
+        actions[rk] = Node(rk, tuple(key(stage, c) for stage in ("assembly", "painting", "refit", "evidence")))
+        if export_enabled:
+            ek = key("export", c)
+            if sel is None or ek in sel:
+                actions[ek] = export_task(ek, context, full_length=prepared.settings.export.full_length)
     if reader.synthetic:
         dependencies["truth"] = (key("init"),)
-    if prepared.settings.export.enabled:
-        from ..stages.export.tasks import manifest_tasks
+    if export_enabled:
+        if sel is None or any(k.stage == "report" and k.round == "export_manifest" for k in sel):
+            from ..stages.export.tasks import manifest_tasks
 
-        declarations = manifest_tasks(
-            context, full_length=prepared.settings.export.full_length, contigs=resolved.analysis.included
-        )
-        actions.update((task.key, task) for task in declarations)
-        manifest_key = declarations[-1].key
+            declarations = manifest_tasks(
+                context, full_length=prepared.settings.export.full_length, contigs=included
+            )
+            actions.update((task.key, task) for task in declarations if sel is None or task.key in sel)
+            manifest_key = declarations[-1].key
     dependencies["complete"] = tuple(dict.fromkeys(k for values in dependencies.values() for k in values))
     dependencies["science"] = dependencies["complete"]
-    if prepared.settings.export.enabled and not report_only:
+    if export_enabled and not report_only:
         dependencies["complete"] += (manifest_key,)
-    recombination_seconds = _task_seconds(reader, "recombination") if report_only else None
     for task in run_tasks(
         reader,
         output,
         dependencies,
         reverse_conventions=reader.manifest["ties"]["reverse"],
         pair_sharing=prepared.genetic_maps if prepared.settings.painting.pair_sharing else None,
+        selected=sel,
     ):
-        if task.key.round == "recombination" and task.key.unit == "contig":
-            kwargs = (
-                {"elapsed_seconds": recombination_seconds.get(task.key.scope), "lookup_elapsed": False}
-                if recombination_seconds is not None
-                else {}
-            )
-            task = replace(task, function=_recombination_contig, kwargs=kwargs)
+        if task.key.round == "recombination":
+            if task.key.unit == "contig":
+                task = replace(
+                    task,
+                    function=_recombination_contig,
+                    kwargs={"elapsed_seconds": None, "lookup_elapsed": False},
+                )
+            else:
+                task = replace(task, function=_recombination_report, kwargs={**task.kwargs, "reader": reader})
         elif task.key.round == "phase":
             task = replace(task, function=_phase_report, kwargs={})
         if task.key.round == "pedigree":
@@ -965,8 +1064,15 @@ def execute(
     from ..engine.runtime import kernel_run
     from .settings.schema import to_dict
 
+    raw_scope = (contig,) if contig is not None else contigs
+    scope_contigs: tuple[str, ...] | None = None
+    if raw_scope is not None:
+        included_set = frozenset(prepared.analysis.included)
+        scope_contigs = tuple(c for c in raw_scope if c in included_set)
     resolved = (
-        None if command == "init" else _resume_configuration(prepared, tie_reverse=tie_reverse, tie_keep=tie_keep)
+        None
+        if command == "init"
+        else _resume_configuration(prepared, tie_reverse=tie_reverse, tie_keep=tie_keep, contigs=scope_contigs)
     )
     if list_divisor_fits:
         from ..stages.analysis import location
@@ -1023,7 +1129,7 @@ def execute(
             workflow_cut,
         )
 
-        output_actions = _output_actions(prepared, resolved, report_only=command == "report")
+        output_actions = _output_actions(prepared, resolved, report_only=command == "report", nodes_only=True)
         output_nodes = tuple(
             item if isinstance(item, Node) else Node(item.key, item.depends_on) for item in output_actions.values()
         )
@@ -1064,6 +1170,15 @@ def execute(
         completed = _prerequisites(prepared, resolved, cut)
         if command == "report":
             cut = _available_reports(graph, cut, completed)
+        selected_outputs = frozenset(
+            k
+            for k in cut.nodes
+            if k in output_actions and isinstance(output_actions[k], Node) and k.stage != "release"
+        )
+        if selected_outputs:
+            output_actions = _output_actions(
+                prepared, resolved, report_only=command == "report", selected=selected_outputs
+            )
         from ..core.ties import TieSettings
 
         assert prepared.manifest is not None
@@ -1588,8 +1703,10 @@ def export_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_recombination_bindings(store: CheckpointStore, resolved: ResolvedConfiguration) -> None:
-    """Check all downstream bindings before any recombination task or report is written."""
+def _check_recombination_bindings(
+    store: CheckpointStore, resolved: ResolvedConfiguration, *, contigs: Sequence[str] | None = None
+) -> None:
+    """Check downstream bindings for ``contigs`` (default: all included) before writing recombination outputs."""
     from ..contracts.roles import require_schema
     from ..core.errors import InvariantError
     from ..stages.analysis import location
@@ -1621,7 +1738,7 @@ def _check_recombination_bindings(store: CheckpointStore, resolved: ResolvedConf
     # each contig derives its upstream chain (recombination, phase, painting, assembly, selection,
     # discovery readers: envelope reads and decodes); contig after contig this took 20-30 s of a resumed run's start
     # and 165 s of an export of one contig. The checks are independent reads; the first error in contig order wins.
-    _threaded_each(check, resolved.analysis.included)
+    _threaded_each(check, resolved.analysis.included if contigs is None else contigs)
 
 
 def _threaded_each(function: Callable[[Any], Any], items: Sequence[Any]) -> list[Any]:
@@ -1651,7 +1768,7 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
     store = CheckpointStore(prepared.paths.checkpoints, nthreads=prepared.cores)
     assert prepared.manifest is not None
     _check_recombination_bindings(store, resolved)
-    outputs = _output_actions(prepared, resolved)
+    outputs = _output_actions(prepared, resolved, nodes_only=True)
     graph = build_graph(
         resolved.contigs,
         output_nodes=tuple(
@@ -1662,6 +1779,11 @@ def rerun_recombination(settings: Settings, run_directory: str | Path) -> RunRes
     )
     cut = _attach_reports(graph, workflow_cut(graph, "recombination"))
     completed = _prerequisites(prepared, resolved, cut)
+    selected_outputs = frozenset(
+        k for k in cut.nodes if k in outputs and isinstance(outputs[k], Node) and k.stage != "release"
+    )
+    if selected_outputs:
+        outputs = _output_actions(prepared, resolved, selected=selected_outputs)
     bound = bind_tasks(graph, cut, _model_actions(prepared, resolved, cut, outputs=outputs), completed=completed)
     tasks = bind_report_tasks(bound)
     preload = tuple(dict.fromkeys((*task_preloads(bound), *preload_modules(tasks))))

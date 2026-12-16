@@ -13,11 +13,13 @@ import numpy as np
 
 from .likelihoods import (
     PARALLEL_GATHER_CELLS,
+    _WIDTH_ATTR,
     CodedLikelihoods,
     _axis_indices,
     _coded_flags,
     _columns,
-    _read_rows,
+    _gather_row_runs,
+    _prepare_window_columns,
     coded_arguments,
     readonly,
     resident_coded,
@@ -48,21 +50,50 @@ def gather_pairs(source: Any, dense: Any, kind: ObservationKind, samples: Any, c
             result,
         )
         return result
+    if not len(selected) or not len(columns):
+        return result
+    by_width: dict[int, list[tuple[int, int, int]]] = {}
     for target, sample in enumerate(selected.tolist()):
-        width, row = int(source.widths[sample]), int(source.rows[sample])
-        if width:
-            codes = getattr(source, {1: "codes8", 2: "codes16", 4: "codes32"}[width])
-            indices = _read_rows(codes, slice(row, row + 1), columns)[0]
-            first, last = source.offsets[sample : sample + 2]
-            if kind == "observed" and isinstance(source.pairs, np.ndarray) and last - first <= len(columns):
-                table = source.pairs[first:last]
-                flags = (table[:, 0] != 0) | (table[:, 1] != 0)
-                result[target] = flags[indices]
+        width = int(source.widths[sample])
+        row = int(source.rows[sample])
+        by_width.setdefault(width, []).append((target, sample, row))
+    need_window_plan = not isinstance(dense, np.ndarray) or any(
+        w in by_width and not isinstance(getattr(source, _WIDTH_ATTR[w]), np.ndarray) for w in (1, 2, 4)
+    )
+    prepared = _prepare_window_columns(columns) if need_window_plan else None
+    # Batch per backing array (dense, codes8, codes16, codes32, then pairs in ascending offset order)
+    # so windowed gathers never alternate across distinct ArrayReader buffer groups.
+    dense_entries = by_width.get(0)
+    if dense_entries:
+        for target, _, row_vals in _gather_row_runs(dense, dense_entries, columns, prepared):
+            result[target] = row_vals
+    resident_pairs = isinstance(source.pairs, np.ndarray)
+    pending: list[tuple[int, int, int, np.ndarray]] = []
+    n_cols = len(columns)
+    for width in (1, 2, 4):
+        entries = by_width.get(width)
+        if not entries:
+            continue
+        codes = getattr(source, _WIDTH_ATTR[width])
+        for target, sample, indices in _gather_row_runs(codes, entries, columns, prepared):
+            first = int(source.offsets[sample])
+            last = int(source.offsets[sample + 1])
+            if resident_pairs:
+                if kind == "observed" and last - first <= n_cols:
+                    table = source.pairs[first:last]
+                    flags = (table[:, 0] != 0) | (table[:, 1] != 0)
+                    result[target] = flags[indices]
+                else:
+                    pairs = source.pairs[first:last][indices]
+                    result[target] = pairs if kind == "counts" else (pairs[:, 0] != 0) | (pairs[:, 1] != 0)
             else:
-                pairs = table_rows(source.pairs, int(first), int(last), indices)
-                result[target] = pairs if kind == "counts" else (pairs[:, 0] != 0) | (pairs[:, 1] != 0)
-        else:
-            result[target] = _read_rows(dense, slice(row, row + 1), columns)[0]
+                pending.append((first, last, target, indices))
+    if pending:
+        pending.sort(key=lambda item: item[0])
+        for idx, (first, last, target, indices) in enumerate(pending):
+            pairs = table_rows(source.pairs, first, last, indices)
+            result[target] = pairs if kind == "counts" else (pairs[:, 0] != 0) | (pairs[:, 1] != 0)
+            pending[idx] = (0, 0, 0, np.empty(0, dtype=np.uint8))
     return result
 
 
@@ -117,7 +148,7 @@ class PairArray:
         if isinstance(self.source, CodedLikelihoods) and isinstance(self.dense, np.ndarray):
             lo, hi = self._bounds()
             if lo > 0 or hi < self.source.sites:
-                compact = self.source.slice_sites(lo, hi, include_likelihoods=False)
+                compact = self.source._slice_sites_shared(lo, hi, include_likelihoods=False)
                 compact_dense = np.ascontiguousarray(self.dense[:, lo:hi])
                 return (_restore_pair_array, (compact, compact_dense, self.kind, self.excluded))
             return (PairArray, (self.source, self.dense, self.kind, self.excluded, lo, hi))
@@ -222,6 +253,17 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
     if isinstance(observed, np.ndarray):
         subset = observed if rows is None else observed[first:stop]
         if subset.ndim == 3:
+            if subset.size >= (1 << 20):
+                if axis == 1:
+                    return np.fromiter(
+                        (int(np.count_nonzero((row[:, 0] != 0) | (row[:, 1] != 0))) for row in subset),
+                        dtype=np.int64,
+                        count=subset.shape[0],
+                    )
+                out = np.zeros(subset.shape[1], dtype=np.int64)
+                for row in subset:
+                    out += (row[:, 0] != 0) | (row[:, 1] != 0)
+                return out
             subset = (subset[..., 0] != 0) | (subset[..., 1] != 0)
         return np.count_nonzero(subset, axis=axis)
     result = np.zeros(stop - first if axis == 1 else observed.shape[1], dtype=np.int64)

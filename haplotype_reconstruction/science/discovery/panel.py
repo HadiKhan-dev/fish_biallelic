@@ -267,8 +267,10 @@ def _state_pairs(k):
 def _remap_tie_states(offsets, states, inverse, first, second, k):
     """Relabel tied states by the founder permutation; preserve sorted membership per sample."""
     n_pairs = k * (k + 1) // 2
-    remapped = np.empty(len(states), dtype=np.int32)
-    for index in range(len(states)):
+    n_states = n_pairs + k + 1
+    n_states_in = len(states)
+    remapped = np.empty(n_states_in, dtype=np.int32)
+    for index in range(n_states_in):
         a, b = first[states[index]], second[states[index]]
         a = inverse[a] if a < k else k
         b = inverse[b] if b < k else k
@@ -279,8 +281,51 @@ def _remap_tie_states(offsets, states, inverse, first, second, k):
             remapped[index] = n_pairs + lo
         else:
             remapped[index] = n_pairs + k
-    for sample in range(len(offsets) - 1):
-        remapped[offsets[sample] : offsets[sample + 1]].sort()
+    if n_states_in > 0:
+        stamp = np.empty(0, dtype=np.int64)
+        token = np.int64(0)
+        for sample in range(len(offsets) - 1):
+            t0 = offsets[sample]
+            t1 = offsets[sample + 1]
+            m = t1 - t0
+            if m <= 1:
+                continue
+            if m <= 16:
+                for i in range(t0 + 1, t1):
+                    val = remapped[i]
+                    j = i - 1
+                    while j >= t0 and remapped[j] > val:
+                        remapped[j + 1] = remapped[j]
+                        j -= 1
+                    remapped[j + 1] = val
+            else:
+                if len(stamp) == 0:
+                    stamp = np.zeros(n_states, dtype=np.int64)
+                token += 1
+                uniq = 0
+                lo_st = n_states
+                hi_st = -1
+                in_range = True
+                for i in range(t0, t1):
+                    st = int(remapped[i])
+                    if st < 0 or st >= n_states:
+                        in_range = False
+                        break
+                    if stamp[st] != token:
+                        stamp[st] = token
+                        uniq += 1
+                        if st < lo_st:
+                            lo_st = st
+                        if st > hi_st:
+                            hi_st = st
+                if in_range and uniq == m:
+                    pos = t0
+                    for st in range(lo_st, hi_st + 1):
+                        if stamp[st] == token:
+                            remapped[pos] = np.int32(st)
+                            pos += 1
+                else:
+                    remapped[t0:t1].sort(kind="mergesort")
     return remapped
 
 
@@ -306,6 +351,7 @@ def _remap_bin_assignments_kernel(seg_a, seg_b, tie_offsets, tie_states, inverse
         new_a[seg] = np.int16(a)
         new_b[seg] = np.int16(b)
     n_pairs = k * (k + 1) // 2
+    n_states = n_pairs + k + 1
     n_ties = len(tie_states)
     new_ties = np.empty(n_ties, dtype=np.int32)
     for idx in range(n_ties):
@@ -322,11 +368,51 @@ def _remap_bin_assignments_kernel(seg_a, seg_b, tie_offsets, tie_states, inverse
             new_ties[idx] = np.int32(n_pairs + a)
         else:
             new_ties[idx] = np.int32(n_pairs + k)
-    for seg in range(n_segs):
-        t0 = tie_offsets[seg]
-        t1 = tie_offsets[seg + 1]
-        if t1 - t0 > 1:
-            new_ties[t0:t1].sort()
+    if n_ties > 0:
+        stamp = np.empty(0, dtype=np.int64)
+        token = np.int64(0)
+        for seg in range(n_segs):
+            t0 = tie_offsets[seg]
+            t1 = tie_offsets[seg + 1]
+            m = t1 - t0
+            if m <= 1:
+                continue
+            if m <= 16:
+                for i in range(t0 + 1, t1):
+                    val = new_ties[i]
+                    j = i - 1
+                    while j >= t0 and new_ties[j] > val:
+                        new_ties[j + 1] = new_ties[j]
+                        j -= 1
+                    new_ties[j + 1] = val
+            else:
+                if len(stamp) == 0:
+                    stamp = np.zeros(n_states, dtype=np.int64)
+                token += 1
+                uniq = 0
+                lo_st = n_states
+                hi_st = -1
+                in_range = True
+                for i in range(t0, t1):
+                    sv = int(new_ties[i])
+                    if sv < 0 or sv >= n_states:
+                        in_range = False
+                        break
+                    if stamp[sv] != token:
+                        stamp[sv] = token
+                        uniq += 1
+                        if sv < lo_st:
+                            lo_st = sv
+                        if sv > hi_st:
+                            hi_st = sv
+                if in_range and uniq == m:
+                    pos = t0
+                    for sv in range(lo_st, hi_st + 1):
+                        if stamp[sv] == token:
+                            new_ties[pos] = np.int32(sv)
+                            pos += 1
+                else:
+                    new_ties[t0:t1].sort(kind="mergesort")
     return new_a, new_b, new_ties
 
 

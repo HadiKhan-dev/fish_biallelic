@@ -6,8 +6,9 @@ from array import array
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 from cyvcf2 import VCF
@@ -38,6 +39,11 @@ class VcfHeader:
     contigs: tuple[str, ...]
     lengths: dict  # contig -> length in bp (empty when the header gives none)
     has_allele_depths: bool
+
+    @cached_property
+    def contig_set(self) -> frozenset[str]:
+        """O(1) membership view of ``contigs`` (cached once per header)."""
+        return frozenset(self.contigs)
 
 
 def inspect(path: str | Path) -> VcfHeader:
@@ -158,6 +164,7 @@ def _decode_window(
         reader.close()
     if buf is not None and filled:
         chunks.append(buf[:filled].copy() if filled * 2 < chunk_cap else buf[:filled])
+    buf = None
     positions = np.asarray(admitted, np.int64)
     # Equal positions always belong to the same physical window. Drop every member of each
     # duplicate run, including the first copy, so no duplicate position enters the source axis.
@@ -178,7 +185,7 @@ def _decode_window(
             elif local.any():
                 n_kept = int(np.count_nonzero(local))
                 chunk[:n_kept] = chunk[local]
-                kept_chunks.append(chunk[:n_kept])
+                kept_chunks.append(chunk[:n_kept].copy() if n_kept * 2 < m else chunk[:n_kept])
         chunks = kept_chunks
     metadata = None
     if with_payload:
@@ -221,12 +228,15 @@ def _read(
     with_payload: bool,
     sample_order: np.ndarray | None = None,
     canonical_ids: tuple[str, ...] | None = None,
+    header: VcfHeader | None = None,
 ) -> ContigReads | tuple[ContigReads, ContigPayload]:
     """Decode admitted SNPs directly into one final sample-major buffer, optionally in canonical sample order."""
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise InputError(f"{path}: VCF reader workers must be a positive integer, got {workers!r}")
-    header = inspect(path)
-    if contig not in header.contigs:
+    if header is None:
+        header = inspect(path)
+    contig_set = getattr(header, "contig_set", None)
+    if contig not in (header.contigs if contig_set is None else contig_set):
         raise InputError(f"{path}: contig {contig!r} is not in the header")
     if not header.has_allele_depths:
         raise InputError(f"{path}: FORMAT/AD allele depths are required (GT- or PL-only input is not supported)")
@@ -251,9 +261,18 @@ def _read(
     out_sample_ids = sample_ids if canonical_ids is None else canonical_ids
     n_samples = len(out_sample_ids)
     counts = np.empty((n_samples, total_sites, 2), dtype=np.int32)
+    dropped_not_snp = dropped_multiallelic = dropped_dup = 0
+    meta_parts: list[tuple[int, Any]] = []
     col_offset = 0
-    for result in results:
-        win_chunks = result[1]
+    for ri in range(len(results)):
+        win_pos, win_chunks, win_meta, n_ns, n_ma, n_dup = results[ri]
+        results[ri] = None  # drop per-window tuple and positions immediately after unpacking
+        dropped_not_snp += n_ns
+        dropped_multiallelic += n_ma
+        dropped_dup += n_dup
+        if with_payload:
+            meta_parts.append((len(win_pos), win_meta))
+        del win_pos, win_meta
         for ci in range(len(win_chunks)):
             blk = win_chunks[ci]
             win_chunks[ci] = None  # release each site-major chunk immediately after transposing
@@ -261,30 +280,43 @@ def _read(
             if m:
                 if sample_order is None:
                     counts[:, col_offset : col_offset + m, :] = np.transpose(blk, (1, 0, 2))
+                elif m * n_samples * 8 > (16 << 20):
+                    # Reorder large chunks in bounded <=8 MiB sample strips instead of copying the full chunk.
+                    s_step = max(1, min(n_samples, (8 << 20) // (m * 8)))
+                    for s0 in range(0, n_samples, s_step):
+                        s1 = min(n_samples, s0 + s_step)
+                        counts[s0:s1, col_offset : col_offset + m, :] = np.transpose(
+                            blk[:, sample_order[s0:s1], :], (1, 0, 2)
+                        )
                 else:
                     counts[:, col_offset : col_offset + m, :] = np.transpose(blk[:, sample_order, :], (1, 0, 2))
                 col_offset += m
+            del blk
+        win_chunks.clear()
+        del win_chunks
+    results.clear()
     dropped = {
-        DROPPED_NOT_SNP: sum(r[3] for r in results),
-        DROPPED_MULTIALLELIC: sum(r[4] for r in results),
-        DROPPED_DUPLICATE_POSITION: sum(r[5] for r in results),
+        DROPPED_NOT_SNP: dropped_not_snp,
+        DROPPED_MULTIALLELIC: dropped_multiallelic,
+        DROPPED_DUPLICATE_POSITION: dropped_dup,
     }
     reads = ContigReads(contig, out_sample_ids, positions, counts, dropped)
     if not with_payload:
         return reads
-    ref = np.concatenate([result[2][0] for result in results]) if len(results) > 1 else results[0][2][0]
-    alt = np.concatenate([result[2][1] for result in results]) if len(results) > 1 else results[0][2][1]
-    usable = np.concatenate([result[2][2] for result in results]) if len(results) > 1 else results[0][2][2]
+    ref = np.concatenate([meta[0] for _, meta in meta_parts]) if len(meta_parts) > 1 else meta_parts[0][1][0]
+    alt = np.concatenate([meta[1] for _, meta in meta_parts]) if len(meta_parts) > 1 else meta_parts[0][1][1]
+    usable = np.concatenate([meta[2] for _, meta in meta_parts]) if len(meta_parts) > 1 else meta_parts[0][1][2]
     usable.flags.writeable = False
     gt_types: np.ndarray | None = None
     if not usable.all():
         gt_types = np.full((n_samples, total_sites), 2, dtype=np.int8)
         col_offset = 0
-        for result in results:
-            for local_col, fb in result[2][3]:
+        for win_len, meta in meta_parts:
+            for local_col, fb in meta[3]:
                 gt_types[:, col_offset + local_col] = fb if sample_order is None else fb[sample_order]
-            col_offset += len(result[0])
+            col_offset += win_len
         gt_types.flags.writeable = False
+    meta_parts.clear()
     payload = ContigPayload(
         contig,
         out_sample_ids,
@@ -337,7 +369,9 @@ class VcfSource:
             )
         if len(header.sample_ids) < 3 or len(set(header.sample_ids)) != len(header.sample_ids):
             raise InputError(f"{self.path}: at least three uniquely named samples are required")
-        header_contigs = set(header.contigs)
+        header_contigs = getattr(header, "contig_set", None)
+        if header_contigs is None:
+            header_contigs = set(header.contigs)
         missing = [contig for contig in self._contigs if contig not in header_contigs]
         if missing:
             raise InputError(f"{self.path}: contigs not in the header: {', '.join(missing)}")
@@ -382,6 +416,7 @@ class VcfSource:
                 with_payload=False,
                 sample_order=sample_order,
                 canonical_ids=sample_ids,
+                header=self.header,
             ),
         )
 
@@ -404,6 +439,7 @@ class VcfSource:
                 with_payload=True,
                 sample_order=sample_order,
                 canonical_ids=sample_ids,
+                header=self.header,
             ),
         )
 

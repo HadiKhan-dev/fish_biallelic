@@ -133,7 +133,11 @@ def bind_report_tasks(tasks: tuple[Task, ...]) -> tuple[Task, ...]:
         else:
             output = gather.args[0]
         if family == "pair_sharing":
-            options.append(next(task.kwargs["genetic_maps"].identity() for task in members if task != gather))
+            maps = [task.kwargs["genetic_maps"] for task in members if task != gather]
+            if maps and hasattr(maps[0], "maps"):
+                options.append(maps[0].identity())
+            else:
+                options.append(tuple(m.identity() for m in maps))
         path = Path(output) / ".report_receipts" / (family + ".json")
         roots = tuple(dict.fromkeys(task.function.__module__ for task in members))
         inputs = tuple((key, ResultRef(key)) for key in external)

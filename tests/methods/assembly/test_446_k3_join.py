@@ -447,16 +447,16 @@ def test_j_c_settle_and_deaths_multi_pure_mosaic_exactness_and_twins(monkeypatch
         for w in pf_calls[:-1]:
             assert w is not None and not w[0] and not w[1]
 
-    # 5. Census bypass runs exact 1-by-1 (no batch drop).
+    # 5. Census keeps all_uncond bulk-drop active so --tie-census stays strictly observational and O(K^3 log K) (ACT-52).
     sink = []
     cs_c = _make_counter(lay_u, pen_u, [6, 6, 6], census=sink.append, label="test_u")
     pf_calls.clear()
     settled_c, _, rec_c, _ = cs_c.settle(panel_u, sc_u, key="k")
     assert rec_c["removed_pure"] == 6
     assert tie_rules.panel_key(settled_c) == tie_rules.panel_key(core)
-    # 5 pure PF calls (6,5,4,3,2; len==1 skips PF) + 1 final death PF call = 6, with all 6 pure census records.
-    assert len(pf_calls) == 6
-    assert sum(1 for entry in sink if "/pure" in entry.key) == 6
+    # Bulk-drop removes all 6 unconditionally pure rows in 1 panel_scores call; only the final death check builds PF.
+    assert len(pf_calls) == 1
+    assert sum(1 for entry in sink if "/pure" in entry.key) == 0
     monkeypatch.undo()
 
     # 6. deaths() emits one count_death event per deleted pure mosaic, updates cleanup_steps, and never drops twins.

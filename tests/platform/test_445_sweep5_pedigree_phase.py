@@ -451,13 +451,16 @@ def test_a26_11_boundaries_and_predict_reject_non_functional_local():
 
 
 def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
-    """A27-04: contig_causes derives C=10 contigs in O(C) calls when _SOURCES_FIXED=False (not O(C^3))."""
+    """A27-04 / ACT-46: contig_causes derives C=10 contigs in O(C) calls when _SOURCES_FIXED=False (not O(C^3))."""
 
     from haplotype_reconstruction.contracts.contigs import AnalysisContigs
+    from haplotype_reconstruction.contracts.payload import to_payload
     from haplotype_reconstruction.core.ties import TieSettings
+    from haplotype_reconstruction.science.painting.parameters import PaintingParameters
     from haplotype_reconstruction.science.refit.parameters import RefitParameters
     from haplotype_reconstruction.stages.evidence import records as evidence_records
     from haplotype_reconstruction.stages.painting import (
+        calibration_records,
         contamination_records,
     )
     from haplotype_reconstruction.stages.painting import (
@@ -474,10 +477,11 @@ def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
         "parameters": {
             "refit": {},
             "pedigree": {},
-            "painting": {"read_classes": 5},
+            "painting": to_payload(PaintingParameters()),
         },
         "sample_ids": ["s0", "s1", "s2", "s3"],
         "numerical_policy": policy_dict,
+        "ties": {"reverse": False, "keep": []},
     }
 
     class _FakeFile:
@@ -492,13 +496,28 @@ def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
             return _FakeFile(c)
 
     store = _FakeStore()
-    calls = {"refit_expected": 0, "refit_upstream": 0, "contam_expected": 0}
+    calls = {
+        "refit_expected": 0,
+        "refit_upstream": 0,
+        "contam_expected": 0,
+        "cal_reader": 0,
+        "painting_expected": 0,
+        "bound_upstream": 0,
+    }
 
     def fake_contam_expected(st, mf, *, product):
         calls["contam_expected"] += 1
         return SimpleNamespace(identity="contam_id")
 
-    def fake_upstream(st, mf, contig):
+    def fake_cal_reader(st, mf):
+        calls["cal_reader"] += 1
+        return SimpleNamespace(identity="cal_id")
+
+    def fake_bound_upstream(st, mf, contig):
+        calls["bound_upstream"] += 1
+        return ("assembly/final", f"asm_{contig}", "evidence", f"ev_{contig}", f"map_{contig}")
+
+    def spy_upstream(st, mf, contig):
         calls["refit_upstream"] += 1
         return (f"pt_{contig}", f"ev_{contig}", f"pl_{contig}")
 
@@ -508,6 +527,11 @@ def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
         calls["refit_expected"] += 1
         return orig_refit_expected(*args, **kwargs)
 
+    def spy_painting_expected(*args, **kwargs):
+        calls["painting_expected"] += 1
+        contig = kwargs["contig"]
+        return SimpleNamespace(identity=f"pt_{contig}")
+
     monkeypatch.setattr(source_identity, "_SOURCES_FIXED", False)
     monkeypatch.setattr(
         AnalysisContigs,
@@ -515,11 +539,13 @@ def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
         classmethod(lambda cls, mf: SimpleNamespace(included=contigs)),
     )
     monkeypatch.setattr(contamination_records, "expected", fake_contam_expected)
-    monkeypatch.setattr(
-        painting_state_records,
-        "expected",
-        lambda st, mf, product, contig: SimpleNamespace(identity=f"ref_{contig}"),
-    )
+    monkeypatch.setattr(calibration_records, "result_reader", fake_cal_reader)
+    monkeypatch.setattr(painting_state_records, "bound_upstream", fake_bound_upstream)
+    monkeypatch.setattr(painting_state_records, "derivation", lambda *a, **kw: f"pt_{kw['contig']}")
+    monkeypatch.setattr(painting_state_records, "require_evidence_binding", lambda *a, **kw: None)
+    monkeypatch.setattr(painting_state_records, "expected", spy_painting_expected)
+    monkeypatch.setattr(pedigree_records, "read_items", lambda *a, **kw: SimpleNamespace(payload={"schema": 1}))
+    monkeypatch.setattr(pedigree_records, "cached_bound_payload_identity", lambda f: f"pl_{f.c}")
     monkeypatch.setattr(
         evidence_records,
         "result_reader",
@@ -531,14 +557,17 @@ def test_a27_04_contig_causes_linear_expected_calls(monkeypatch):
         "_settings",
         lambda mf: (RefitParameters(), TieSettings(), NumericalPolicy(**mf["numerical_policy"])),
     )
-    monkeypatch.setattr(refit_records, "_upstream", fake_upstream)
+    monkeypatch.setattr(refit_records, "_upstream", spy_upstream)
     monkeypatch.setattr(refit_records, "expected", spy_refit_expected)
 
     causes = pedigree_records.contig_causes(store, manifest)
     assert set(causes) == set(contigs)
     assert calls["refit_expected"] == 0  # eliminated O(C^3) refit_records.expected loop!
-    assert calls["refit_upstream"] == len(contigs)  # strictly O(C)!
+    assert calls["refit_upstream"] == 0  # eliminated per-contig refit_records._upstream calibration fan-out!
+    assert calls["painting_expected"] == 0  # eliminated per-contig painting_state_records.expected fan-out!
+    assert calls["bound_upstream"] == len(contigs)  # strictly O(C)!
     assert calls["contam_expected"] == 1  # strictly O(1)!
+    assert calls["cal_reader"] == 1  # strictly O(1)!
 
     # Verify exact identity parity against single-contig contig_cause on a sample contig.
     single = pedigree_records.contig_cause(store, manifest, contigs[3], contamination="contam_id")

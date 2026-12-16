@@ -268,8 +268,8 @@ def apply_artefacts(
     hemizygous (0/-, 1/-) and absent (-/-) cells never receive diploid heterozygote balance or spurious miss flags.
 
     Inputs are never written; outputs are frozen. pi is explicitly supplied by
-    the generating read model. Off state returns the original count values and
-    absent masks without constructing or consuming any artefact stream.
+    the generating read model. Off state returns a frozen view of the original
+    counts and absent masks without copying or constructing any artefact stream.
     """
     if dosage.dtype != np.int8 or dosage.ndim != 2:
         raise InputError("artefact dosage must be int8[N, L]")
@@ -294,7 +294,7 @@ def apply_artefacts(
     if not 0 < heterozygote_alt_probability < 1:
         raise InputError("artefact heterozygote_alt_probability must be in (0, 1)")
     if not model.enabled:
-        return ArtefactResult(counts.copy(), None, None)
+        return ArtefactResult(counts, None, None)
     shared = draw_site_artefacts(positions, seed, contig, model)
     result = counts.copy()
     missed = np.zeros((samples, sites), dtype=bool)

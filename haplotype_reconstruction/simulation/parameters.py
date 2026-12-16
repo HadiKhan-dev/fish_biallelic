@@ -41,7 +41,7 @@ __all__ = [
 # Genealogy traversal safety limits; these refuse work without changing the SMC' law.
 GENEALOGY_WORK_LIMIT: float = 5e7  # generation-Morgans; frozen first-tree length times contig-length proxy.
 GENEALOGY_RECORD_BLOCK: int = 65_536  # intervals per allocation step; avoids an up-front ceiling-sized record.
-GENEALOGY_INTERVAL_LIMIT: int = 60_000_000  # intervals; two float64 records use at most 960 MB of payload.
+GENEALOGY_INTERVAL_LIMIT: int = 60_000_000  # intervals; up to 3 float64 arrays (rx, rs, rb when by_bp=True) use ~1.44 GB live (~960 MB for rx, rs alone; transient reallocation up to ~2x).
 SITE_CHUNK_BP: int = 262_144  # integer bp per weight/clock chunk; bounds scratch memory, never a model scale.
 PROFILE_SCALES_BP: tuple[int, ...] = (10, 100, 1_000, 10_000, 100_000)  # bp; frozen cascade cell lengths.
 PROFILE_SIGMAS: tuple[float, ...] = (0.9, 0.6, 0.7, 0.6, 0.45)  # log-intensity SD per scale; prototype defaults.

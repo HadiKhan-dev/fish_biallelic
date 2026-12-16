@@ -49,8 +49,9 @@ from functools import cached_property
 import numpy as np
 from numba import prange
 
+from ...core.concurrency import live_threads
 from ...core.errors import InvariantError
-from ...core.kernels import kernel
+from ...core.kernels import bounded_team, kernel
 from ..shared.alleles import complement_calls
 from ..shared.observation import mix_likelihoods
 from .parameters import (
@@ -561,6 +562,137 @@ def corrected_likelihoods(alt_i, depth_i, error: float, heterozygote: float, alp
     return value
 
 
+# Target working-set cap for streamed painted-genotype-law and donor-cell tiles (dimension-only).
+_CONTAM_CHUNK_BYTES = 256 << 20
+
+
+def _normalize_row_selection(rows, n_samples: int) -> tuple[slice | np.ndarray, int]:
+    """Normalize ``rows`` once (safe for single-pass iterators) into a slice or int64 index array plus length."""
+    if rows is None:
+        return slice(0, n_samples), n_samples
+    if isinstance(rows, slice):
+        start, stop, step = rows.indices(n_samples)
+        if step == 1:
+            return slice(start, stop), max(0, stop - start)
+        arr = np.arange(start, stop, step, dtype=np.int64)
+        return arr, len(arr)
+    if isinstance(rows, range) and rows.step == 1 and 0 <= rows.start <= rows.stop <= n_samples:
+        return slice(rows.start, rows.stop), rows.stop - rows.start
+    arr = np.asarray([int(r) for r in rows], dtype=np.int64)
+    count = len(arr)
+    if count and int(arr[0]) >= 0 and int(arr[-1]) < n_samples:
+        first = int(arr[0])
+        if count == 1 or bool(np.array_equal(arr, np.arange(first, first + count, dtype=np.int64))):
+            return slice(first, first + count), count
+    return arr, count
+
+
+class PaintedLawIndex:
+    """Pre-indexed component state/bin maps for streaming ``painted_genotype_laws`` over sample/site tiles.
+
+    Holds only ``O(K L)`` state-allele arrays and references to each component's existing ``pair_states`` /
+    ``pair_masses`` (no full ``[N, L, 3]`` allocation and no whole-cohort pair copy when slicing a subset of rows).
+    """
+
+    def __init__(self, painting, positions: np.ndarray, *, search_alleles_reversed: bool = False) -> None:
+        pos = np.asarray(positions, dtype=np.int64)
+        self.n_samples = len(painting.sample_ids)
+        self.n_sites = len(pos)
+        entries: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        if self.n_sites > 0:
+            for component in painting.components:
+                bins, states = component.bins, component.states
+                if bins.n_bins == 0:
+                    continue
+                if component.pair_masses is None or component.pair_states is None:
+                    raise InvariantError(
+                        "the contamination screen reads the painting's pair masses (painting schema >= 3)"
+                    )
+                site_positions = np.asarray(states.positions, dtype=np.int64)
+                if not len(site_positions):
+                    continue
+                columns = np.searchsorted(pos, site_positions)
+                hit = (columns < self.n_sites) & (pos[np.minimum(columns, self.n_sites - 1)] == site_positions)
+                hit_idx = np.flatnonzero(hit)
+                if not len(hit_idx):
+                    continue
+                hit_cols = np.ascontiguousarray(columns[hit_idx], dtype=np.int64)
+                site_bin = np.repeat(
+                    np.arange(bins.n_bins, dtype=np.int64), np.asarray(bins.stops) - np.asarray(bins.starts)
+                )[hit_idx]
+                if len(hit_cols) > 1 and bool(np.any(hit_cols[1:] < hit_cols[:-1])):
+                    order = np.argsort(hit_cols, kind="stable")
+                    hit_idx = hit_idx[order]
+                    hit_cols = np.ascontiguousarray(hit_cols[order], dtype=np.int64)
+                    site_bin = site_bin[order]
+                named = np.asarray(states.named_alleles)
+                if len(hit_idx) == named.shape[1] and bool(np.array_equal(hit_idx, np.arange(named.shape[1]))):
+                    named_hit = named
+                else:
+                    named_hit = named[:, hit_idx]
+                if search_alleles_reversed:
+                    named_hit = complement_calls(named_hit)
+                n_classes = named_hit.shape[0]
+                # every state's allele per site: classes their call (-1 uncalled), BACKGROUND and unanchored -1
+                state_alleles = np.full((n_classes + 1, named_hit.shape[1]), -1, dtype=np.int8)
+                state_alleles[:n_classes] = named_hit
+                entries.append((
+                    hit_cols,
+                    np.ascontiguousarray(site_bin, dtype=np.int64),
+                    state_alleles,
+                    np.asarray(component.pair_states),
+                    np.asarray(component.pair_masses),
+                ))
+        self._components = tuple(entries)
+
+    def slice(
+        self, rows=None, start: int = 0, stop: int | None = None, *, out: np.ndarray | None = None
+    ) -> np.ndarray:
+        """Compute ``float32[len(rows), stop - start, 3]`` matching ``painted_genotype_laws[rows, start:stop]``."""
+        c0 = max(0, int(start))
+        c1 = self.n_sites if stop is None else min(self.n_sites, int(stop))
+        width = max(0, c1 - c0)
+        row_sel, n_rows = _normalize_row_selection(rows, self.n_samples)
+        if out is None:
+            result = np.zeros((n_rows, width, 3), dtype=np.float32)
+        else:
+            out.fill(np.float32(0.0))
+            result = out
+        if n_rows == 0 or width == 0 or not self._components:
+            return result
+        local_rows = np.arange(n_rows, dtype=np.int64)
+        for hit_cols, site_bin, state_alleles, pair_states, pair_masses in self._components:
+            k0 = 0 if c0 == 0 else int(np.searchsorted(hit_cols, c0, side="left"))
+            k1 = len(hit_cols) if c1 == self.n_sites else int(np.searchsorted(hit_cols, c1, side="left"))
+            if k1 <= k0:
+                continue
+            loc_cols = np.require(
+                hit_cols[k0:k1] if c0 == 0 else (hit_cols[k0:k1] - c0), dtype=np.int64, requirements=("C", "W")
+            )
+            sb_sub = site_bin[k0:k1]
+            b_lo = int(sb_sub.min())
+            b_hi = int(sb_sub.max()) + 1
+            if b_hi - b_lo <= len(sb_sub) or b_hi - b_lo <= 64:
+                bin_sel: slice | np.ndarray = slice(b_lo, b_hi)
+                loc_sb = np.require(sb_sub if b_lo == 0 else (sb_sub - b_lo), dtype=np.int64, requirements=("C", "W"))
+            else:
+                bin_sel, inv = np.unique(sb_sub, return_inverse=True)
+                loc_sb = np.require(inv, dtype=np.int64, requirements=("C", "W"))
+            sa_sub = np.require(state_alleles[:, k0:k1], dtype=np.int8, requirements=("C", "W"))
+            if isinstance(row_sel, slice) or isinstance(bin_sel, slice):
+                ps_sub = pair_states[row_sel, bin_sel]
+                pm_sub = pair_masses[row_sel, bin_sel]
+            else:
+                ix = np.ix_(row_sel, bin_sel)
+                ps_sub = pair_states[ix]
+                pm_sub = pair_masses[ix]
+            ps = np.require(ps_sub, dtype=np.uint8, requirements=("C", "W"))
+            pm = np.require(pm_sub, dtype=np.float32, requirements=("C", "W"))
+            with bounded_team(n_rows):
+                _genotype_law_kernel(sa_sub, loc_sb, ps, pm, local_rows, loc_cols, result)
+        return result
+
+
 def painted_genotype_laws(
     painting, positions: np.ndarray, rows=None, *, search_alleles_reversed: bool = False
 ) -> np.ndarray:
@@ -572,32 +704,11 @@ def painted_genotype_laws(
     no genotype: the sum over g is the site's named mass W <= 1. An entry below the float32 resolution of W (W + entry
     == W) is not resolved by the product and is zero. Zero at sites outside the painting and for samples without pair
     masses (ineligible)."""
-    positions = np.asarray(positions, dtype=np.int64)
-    selected = list(range(len(painting.sample_ids))) if rows is None else [int(r) for r in rows]
-    out = np.zeros((len(selected), len(positions), 3), dtype=np.float32)
-    if len(positions) == 0 or len(selected) == 0:
-        return out
-    for component in painting.components:
-        bins, states = component.bins, component.states
-        if bins.n_bins == 0:
-            continue
-        if component.pair_masses is None or component.pair_states is None:
-            raise InvariantError("the contamination screen reads the painting's pair masses (painting schema >= 3)")
-        site_positions = np.asarray(states.positions, dtype=np.int64)
-        columns = np.searchsorted(positions, site_positions)
-        hit = (columns < len(positions)) & (positions[np.minimum(columns, len(positions) - 1)] == site_positions)
-        named = np.asarray(states.named_alleles)
-        if search_alleles_reversed:
-            named = complement_calls(named)
-        n_classes = named.shape[0]
-        # every state's allele per site: classes their call (-1 uncalled), BACKGROUND and unanchored -1 (no genotype)
-        state_alleles = np.full((n_classes + 1, named.shape[1]), -1, dtype=np.int8)
-        state_alleles[:n_classes] = named
-        site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), np.asarray(bins.stops) - np.asarray(bins.starts))
-        _genotype_law_kernel(state_alleles, site_bin, np.array(component.pair_states, dtype=np.uint8),
-                             np.array(component.pair_masses, dtype=np.float32), np.asarray(selected, dtype=np.int64),
-                             np.where(hit, columns, -1).astype(np.int64), out)
-    return out
+    pos = np.asarray(positions, dtype=np.int64)
+    row_sel, n_rows = _normalize_row_selection(rows, len(painting.sample_ids))
+    if len(pos) == 0 or n_rows == 0:
+        return np.zeros((n_rows, len(pos), 3), dtype=np.float32)
+    return PaintedLawIndex(painting, pos, search_alleles_reversed=search_alleles_reversed).slice(row_sel)
 
 
 @kernel(overloads="i8[2], i64[1], u8[4], f32[3], i64[1]*2, f32[3]", cache=True, parallel=True, nogil=True)
@@ -682,11 +793,79 @@ def _mixture_kernel(log_f, top, scaled, site, law, weight, cells, total):
     return shift
 
 
-def donor_cell_rows(alt, depth, laws, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+def _is_dense_laws(laws) -> bool:
+    """True when ``laws`` is a compact 3D ``[N, L, 3]`` array (as returned by ``painted_genotype_laws``)."""
+    return isinstance(laws, np.ndarray) and laws.ndim == 3 and laws.shape[2] == 3
+
+
+def donor_cell_block(
+    alt_rows,
+    depth_rows,
+    row_laws,
+    donor_laws,
+    *,
+    chunk_bytes: int | None = None,
+    map_work=None,
+    donor_block: int = 64,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Donor sufficient statistics ``[F, D, 3, 3]`` between ``row_laws`` ``[F, L, 3]`` and ``donor_laws`` ``[D, L, 3]``.
+
+    Widens one dosage channel and one site chunk at a time so transient float64 buffers stay within ``chunk_bytes``
+    (default ``_CONTAM_CHUNK_BYTES = 256 MiB``) without materializing the full ``3 x float64[N, L]`` ``law_components``
+    triplet. When ``map_work`` is supplied, only the BLAS contractions over disjoint donor slices run concurrently.
+    """
+    row_arr = np.asarray(row_laws)
+    donor_arr = np.asarray(donor_laws)
+    n_rows = int(row_arr.shape[0])
+    n_donors = int(donor_arr.shape[0])
+    n_sites = int(row_arr.shape[1]) if row_arr.ndim >= 2 else 0
+    alt_cells = np.zeros((n_rows, n_donors, 3, 3), dtype=np.float64)
+    ref_cells = np.zeros_like(alt_cells)
+    if n_rows == 0 or n_donors == 0 or n_sites == 0:
+        return alt_cells, ref_cells
+    budget = max(1, int(_CONTAM_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
+    # f_alt (8) + f_ref (8) + mask (8) + w_alt (8) + w_ref (8) = 40 <= 44 per flagged cell; donor_h = 8 per donor cell.
+    site_step = max(1, budget // max(1, 44 * n_rows + 8 * n_donors))
+    n_threads = live_threads() if map_work is not None else 1
+    d_width = max(1, min(max(1, int(donor_block)), -(-n_donors // max(1, n_threads))))
+    d_blocks = [(d0, min(n_donors, d0 + d_width)) for d0 in range(0, n_donors, d_width)]
+    for s0 in range(0, n_sites, site_step):
+        s1 = min(n_sites, s0 + site_step)
+        f_alt = np.asarray(alt_rows[:, s0:s1], dtype=np.float64)
+        f_ref = np.asarray(depth_rows[:, s0:s1], dtype=np.float64) - f_alt
+        row_sub = row_arr[:, s0:s1]
+        donor_sub = donor_arr[:, s0:s1]
+        for h in range(3):
+            donor_h = np.ascontiguousarray(donor_sub[:, :, h], dtype=np.float64)
+            for g in range(3):
+                mask = np.asarray(row_sub[:, :, g], dtype=np.float64)
+                w_alt = f_alt * mask
+                w_ref = f_ref * mask
+                if map_work is not None and len(d_blocks) > 1:
+                    def _contract(bounds, w_alt=w_alt, w_ref=w_ref, donor_h=donor_h):
+                        lo, hi = bounds
+                        d_t = donor_h[lo:hi].T
+                        return lo, hi, w_alt @ d_t, w_ref @ d_t
+
+                    for lo, hi, a_part, r_part in map_work(_contract, d_blocks):
+                        alt_cells[:, lo:hi, g, h] += a_part
+                        ref_cells[:, lo:hi, g, h] += r_part
+                else:
+                    d_t = donor_h.T
+                    alt_cells[:, :, g, h] += w_alt @ d_t
+                    ref_cells[:, :, g, h] += w_ref @ d_t
+    return alt_cells, ref_cells
+
+
+def donor_cell_rows(
+    alt, depth, laws, lo: int, hi: int, *, chunk_bytes: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Donor sufficient statistics of libraries lo..hi-1 against every donor D: expected ALT and REF read sums
-    [hi - lo, N, 3, 3] in (g_i, g_D) cells, each site weighted by the product of the two painted genotype laws
-    (``laws`` float [3][N, L]: law component g of every sample, painted_genotype_laws split once per contig and shared
-    by every block); nine weighted products (BLAS)."""
+    [hi - lo, N, 3, 3] in (g_i, g_D) cells, each site weighted by the product of the two painted genotype laws.
+    Accepts either a compact ``[N, L, 3]`` array (widened in bounded tiles via ``donor_cell_block``) or a 3-tuple of
+    ``float64[N, L]`` arrays from ``law_components``."""
+    if _is_dense_laws(laws):
+        return donor_cell_block(alt[lo:hi], depth[lo:hi], laws[lo:hi], laws, chunk_bytes=chunk_bytes)
     rows_alt = np.asarray(alt[lo:hi], dtype=np.float64)
     rows_ref = np.asarray(depth[lo:hi], dtype=np.float64) - rows_alt
     alt_cells = np.empty((hi - lo, laws[0].shape[0], 3, 3))
@@ -701,13 +880,38 @@ def donor_cell_rows(alt, depth, laws, lo: int, hi: int) -> tuple[np.ndarray, np.
 
 
 def law_component_sums(laws) -> np.ndarray:
-    """float64 [L, 3] column sums of law_components across all samples (for O(N L) pooled donor cells)."""
+    """float64 [L, 3] column sums across all samples (for O(N L) pooled donor cells). Accepts either a compact
+    ``[N, L, 3]`` array (avoiding ``law_components`` materialization) or a 3-tuple of ``[N, L]`` arrays."""
+    if _is_dense_laws(laws):
+        return np.ascontiguousarray(np.stack([laws[:, :, g].sum(axis=0, dtype=np.float64) for g in range(3)], axis=1))
     return np.ascontiguousarray(np.stack([c.sum(axis=0, dtype=np.float64) for c in laws], axis=1))
 
 
-def pooled_donor_cell_rows(alt, depth, laws, law_sums: np.ndarray, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+def pooled_donor_cell_rows(
+    alt, depth, laws, law_sums: np.ndarray, lo: int, hi: int, *, chunk_bytes: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Donor sufficient statistics of libraries lo..hi-1 summed over every donor D: [hi - lo, 3, 3] exact match to
-    ``donor_cell_rows(...).sum(axis=1)`` in O((hi - lo) L) using linearity against precomputed ``law_sums`` [L, 3]."""
+    ``donor_cell_rows(...).sum(axis=1)`` in O((hi - lo) L) using linearity against precomputed ``law_sums`` [L, 3].
+    Accepts either a compact ``[N, L, 3]`` array or a 3-tuple of ``[N, L]`` arrays."""
+    if _is_dense_laws(laws):
+        n_rows = hi - lo
+        n_sites = int(laws.shape[1])
+        pooled_alt = np.zeros((n_rows, 3, 3), dtype=np.float64)
+        pooled_ref = np.zeros_like(pooled_alt)
+        if n_rows == 0 or n_sites == 0:
+            return pooled_alt, pooled_ref
+        budget = max(1, int(_CONTAM_CHUNK_BYTES if chunk_bytes is None else chunk_bytes))
+        site_step = max(1, budget // max(1, 32 * n_rows + 24))
+        for s0 in range(0, n_sites, site_step):
+            s1 = min(n_sites, s0 + site_step)
+            rows_alt = np.asarray(alt[lo:hi, s0:s1], dtype=np.float64)
+            rows_ref = np.asarray(depth[lo:hi, s0:s1], dtype=np.float64) - rows_alt
+            sums_sub = law_sums[s0:s1]
+            for g in range(3):
+                mask = np.asarray(laws[lo:hi, s0:s1, g], dtype=np.float64)
+                pooled_alt[:, g, :] += (rows_alt * mask) @ sums_sub
+                pooled_ref[:, g, :] += (rows_ref * mask) @ sums_sub
+        return pooled_alt, pooled_ref
     rows_alt = np.asarray(alt[lo:hi], dtype=np.float64)
     rows_ref = np.asarray(depth[lo:hi], dtype=np.float64) - rows_alt
     pooled_alt = np.empty((hi - lo, 3, 3), dtype=np.float64)
@@ -719,10 +923,15 @@ def pooled_donor_cell_rows(alt, depth, laws, law_sums: np.ndarray, lo: int, hi: 
     return pooled_alt, pooled_ref
 
 
-def donor_cell_rows_for(alt_rows, depth_rows, laws, rows) -> tuple[np.ndarray, np.ndarray]:
+def donor_cell_rows_for(
+    alt_rows, depth_rows, laws, rows, *, chunk_bytes: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Donor sufficient statistics [len(rows), N, 3, 3] for selected library indices ``rows`` whose ALT and depth
-    counts are supplied in ``alt_rows`` and ``depth_rows`` [len(rows), L]: O(len(rows) N L) (exact)."""
+    counts are supplied in ``alt_rows`` and ``depth_rows`` [len(rows), L]: O(len(rows) N L) (exact).
+    Accepts either a compact ``[N, L, 3]`` array or a 3-tuple of ``[N, L]`` arrays."""
     idx = np.asarray(rows, dtype=np.int64)
+    if _is_dense_laws(laws):
+        return donor_cell_block(alt_rows, depth_rows, laws[idx], laws, chunk_bytes=chunk_bytes)
     r_alt = np.asarray(alt_rows, dtype=np.float64)
     r_ref = np.asarray(depth_rows, dtype=np.float64) - r_alt
     alt_cells = np.empty((len(idx), laws[0].shape[0], 3, 3), dtype=np.float64)
@@ -737,7 +946,9 @@ def donor_cell_rows_for(alt_rows, depth_rows, laws, rows) -> tuple[np.ndarray, n
 
 
 def law_components(laws) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """float64 [N, L] law component g = 0, 1, 2 of painted_genotype_laws (built once per contig for every block)."""
+    """float64 [N, L] law component g = 0, 1, 2 of painted_genotype_laws. Prefer passing ``float32[N, L, 3]``
+    directly (or slicing via ``PaintedLawIndex``) into ``law_component_sums``, ``pooled_donor_cell_rows``,
+    ``donor_cell_rows``, ``donor_cell_rows_for``, or ``donor_cell_block`` to avoid allocating ``24 N L`` bytes."""
     laws = np.asarray(laws)
     return tuple(np.ascontiguousarray(laws[..., g], dtype=np.float64) for g in range(3))
 
@@ -804,12 +1015,14 @@ __all__ = [
     "AlphaFit",
     "ERROR_GRID",
     "LibraryContamination",
+    "PaintedLawIndex",
     "Q_BINS",
     "Q_CENTRES",
     "SoftSites",
     "cohort_sums",
     "corrected_likelihoods",
     "decide",
+    "donor_cell_block",
     "donor_cell_rows",
     "donor_cell_rows_for",
     "donor_frequency",

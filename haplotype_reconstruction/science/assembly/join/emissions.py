@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numba import prange
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 from haplotype_reconstruction.science.shared.copying import COPYING_RATE, reset_probability, switch_cost
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
@@ -57,7 +57,6 @@ from haplotype_reconstruction.science.shared.emissions import (
 from ...shared.symmetry import ceil_snap as _ceil_snap
 from ..pairs import emission_pair_index as pair_index  # noqa: F401 (re-exported to join/ and tests)
 from ..parameters import JoinParameters, path_strength
-from .kernels import overloads_for
 
 if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.assembly import JoinInputs
@@ -790,174 +789,194 @@ def _scatter_incomplete_row(acc, alleles, src, row_idx, founders, p0, p1, p2, lo
             p += 1
 
 
-@kernel(overloads=overloads_for(__name__, "_binned_log_emissions"), cache=True, parallel=True, nogil=True)
-def _binned_log_emissions(
-    flat, start, likelihoods, offset, alleles, source_rows, usable, complete, site_bins, n_bins
+@kernel(
+    overloads="i8[2]:ro, i32[2]:ro, b[1]:ro, b[1]:ro, i64[1]:ro, i64*3",
+    cache=True,
+    nogil=True,
+)
+def _prepare_binned_fast(alleles, source_rows, usable, complete, site_bins, founders, sites, n_bins):
+    """Group usable sites by bin and deduplicate complete-site allele bitmasks (founders <= 64)."""
+    comp_counts = np.zeros(n_bins, np.int64)
+    inc_counts = np.zeros(n_bins, np.int64)
+    n_comp = 0
+    n_inc = 0
+    for site in range(sites):
+        if usable[site]:
+            b = site_bins[site]
+            if complete[site]:
+                comp_counts[b] += 1
+                n_comp += 1
+            else:
+                inc_counts[b] += 1
+                n_inc += 1
+    comp_starts = np.empty(n_bins + 1, np.int64)
+    inc_starts = np.empty(n_bins + 1, np.int64)
+    comp_starts[0] = 0
+    inc_starts[0] = 0
+    for b in range(n_bins):
+        comp_starts[b + 1] = comp_starts[b] + comp_counts[b]
+        inc_starts[b + 1] = inc_starts[b] + inc_counts[b]
+    comp_sites = np.empty(n_comp, np.int64)
+    comp_masks = np.empty(n_comp, np.uint64)
+    inc_sites = np.empty(n_inc, np.int64)
+    inc_alleles = np.empty((n_inc if n_inc > 0 else 1, founders), np.int8)
+    inc_src = np.empty((n_inc if n_inc > 0 else 1, founders), np.int32)
+    c_cur = comp_starts[:-1].copy()
+    i_cur = inc_starts[:-1].copy()
+    for site in range(sites):
+        if usable[site]:
+            b = site_bins[site]
+            if complete[site]:
+                pos = c_cur[b]
+                c_cur[b] = pos + 1
+                comp_sites[pos] = site
+                mask = np.uint64(0)
+                for f in range(founders):
+                    if alleles[f, site] != 0:
+                        mask |= np.uint64(1) << np.uint64(f)
+                comp_masks[pos] = mask
+            else:
+                pos = i_cur[b]
+                i_cur[b] = pos + 1
+                inc_sites[pos] = site
+                for f in range(founders):
+                    inc_alleles[pos, f] = alleles[f, site]
+                    inc_src[pos, f] = source_rows[f, site]
+
+    pat_starts = np.empty(n_bins + 1, np.int64)
+    pat_starts[0] = 0
+    site_pat = np.empty(n_comp, np.int64)
+    pat_masks = np.empty(n_comp, np.uint64)
+    n_pats = 0
+    max_pats = 1
+    for b in range(n_bins):
+        lo = comp_starts[b]
+        hi = comp_starts[b + 1]
+        if lo < hi:
+            order = np.argsort(comp_masks[lo:hi], kind="mergesort")
+            local_pat = 0
+            prev_m = comp_masks[lo + order[0]]
+            pat_masks[n_pats] = prev_m
+            site_pat[lo + order[0]] = 0
+            n_pats += 1
+            for i in range(1, hi - lo):
+                m = comp_masks[lo + order[i]]
+                if m != prev_m:
+                    prev_m = m
+                    local_pat += 1
+                    pat_masks[n_pats] = m
+                    n_pats += 1
+                site_pat[lo + order[i]] = local_pat
+            npb = local_pat + 1
+            if npb > max_pats:
+                max_pats = npb
+        pat_starts[b + 1] = n_pats
+
+    pat_alleles = np.empty((n_pats, founders), np.int8)
+    for pid in range(n_pats):
+        m = pat_masks[pid]
+        for f in range(founders):
+            pat_alleles[pid, f] = 1 if ((m >> np.uint64(f)) & np.uint64(1)) != np.uint64(0) else 0
+    return comp_starts, inc_starts, comp_sites, inc_sites, inc_alleles, inc_src, pat_starts, site_pat, pat_alleles, max_pats
+
+
+@kernel(
+    overloads="i64, f64[1], i64, f32[3]:ro|f32[3]:A:ro, i64, i64[1]*4, i8[2], i32[2], i64[1]*2, i8[2], i64*5",
+    cache=True,
+    nogil=True,
+)
+def _binned_emissions_sample_fast(
+    sample,
+    flat,
+    start,
+    likelihoods,
+    offset,
+    comp_starts,
+    inc_starts,
+    comp_sites,
+    inc_sites,
+    inc_alleles,
+    inc_src,
+    pat_starts,
+    site_pat,
+    pat_alleles,
+    max_pats,
+    founders,
+    pairs,
+    width,
+    n_bins,
 ):
-    """Fill one block's binned emissions into ``flat`` (EmissionLayout order, from ``start``).
-
-    likelihoods: float[S, L_total, 3] the batch's evidence; the block's sites are the columns
-    offset .. offset + L - 1. alleles: int8[K, L] inference calls; source_rows: int32[K, L];
-    usable: kept sites with some called founder; complete: every founder called at the site;
-    site_bins: int64[L] bin index in ``0 .. n_bins - 1`` of each site.
-
-    At a complete site only the three dosage codes occur, so only their logs are evaluated; the
-    values are the same as with all seven (each code's log is computed alone).
-    """
-    founders, sites = alleles.shape
-    pairs = founders * (founders + 1) // 2
-    width = pairs * n_bins
-    if width == 0:
-        return
-    # Fast path for founders <= 64: deduplicate complete-site allele bitmasks per bin so each sample
-    # sums log-likelihoods once per distinct allele pattern before scattering into acc[pairs].
-    if founders <= 64:
-        comp_counts = np.zeros(n_bins, np.int64)
-        inc_counts = np.zeros(n_bins, np.int64)
-        n_comp = 0
-        n_inc = 0
-        for site in range(sites):
-            if usable[site]:
-                b = site_bins[site]
-                if complete[site]:
-                    comp_counts[b] += 1
-                    n_comp += 1
-                else:
-                    inc_counts[b] += 1
-                    n_inc += 1
-        comp_starts = np.empty(n_bins + 1, np.int64)
-        inc_starts = np.empty(n_bins + 1, np.int64)
-        comp_starts[0] = 0
-        inc_starts[0] = 0
-        for b in range(n_bins):
-            comp_starts[b + 1] = comp_starts[b] + comp_counts[b]
-            inc_starts[b + 1] = inc_starts[b] + inc_counts[b]
-        comp_sites = np.empty(n_comp, np.int64)
-        comp_masks = np.empty(n_comp, np.uint64)
-        inc_sites = np.empty(n_inc, np.int64)
-        inc_alleles = np.empty((n_inc if n_inc > 0 else 1, founders), np.int8)
-        inc_src = np.empty((n_inc if n_inc > 0 else 1, founders), np.int32)
-        c_cur = comp_starts[:-1].copy()
-        i_cur = inc_starts[:-1].copy()
-        for site in range(sites):
-            if usable[site]:
-                b = site_bins[site]
-                if complete[site]:
-                    pos = c_cur[b]
-                    c_cur[b] = pos + 1
-                    comp_sites[pos] = site
-                    mask = np.uint64(0)
-                    for f in range(founders):
-                        if alleles[f, site] != 0:
-                            mask |= np.uint64(1) << np.uint64(f)
-                    comp_masks[pos] = mask
-                else:
-                    pos = i_cur[b]
-                    i_cur[b] = pos + 1
-                    inc_sites[pos] = site
-                    for f in range(founders):
-                        inc_alleles[pos, f] = alleles[f, site]
-                        inc_src[pos, f] = source_rows[f, site]
-
-        pat_starts = np.empty(n_bins + 1, np.int64)
-        pat_starts[0] = 0
-        site_pat = np.empty(n_comp, np.int64)
-        pat_masks = np.empty(n_comp, np.uint64)
-        n_pats = 0
-        max_pats = 1
-        for b in range(n_bins):
-            lo = comp_starts[b]
-            hi = comp_starts[b + 1]
-            if lo < hi:
-                order = np.argsort(comp_masks[lo:hi], kind="mergesort")
-                local_pat = 0
-                prev_m = comp_masks[lo + order[0]]
-                pat_masks[n_pats] = prev_m
-                site_pat[lo + order[0]] = 0
-                n_pats += 1
-                for i in range(1, hi - lo):
-                    m = comp_masks[lo + order[i]]
-                    if m != prev_m:
-                        prev_m = m
-                        local_pat += 1
-                        pat_masks[n_pats] = m
-                        n_pats += 1
-                    site_pat[lo + order[i]] = local_pat
-                npb = local_pat + 1
-                if npb > max_pats:
-                    max_pats = npb
-            pat_starts[b + 1] = n_pats
-
-        pat_alleles = np.empty((n_pats, founders), np.int8)
-        for pid in range(n_pats):
-            m = pat_masks[pid]
-            for f in range(founders):
-                pat_alleles[pid, f] = 1 if ((m >> np.uint64(f)) & np.uint64(1)) != np.uint64(0) else 0
-
-        for sample in prange(likelihoods.shape[0]):
-            base = start + sample * width
-            for index in range(width):
-                flat[base + index] = 0.0
-            logs = np.empty(7, np.float64)
-            acc = np.empty(pairs, np.float64)
-            pl0 = np.empty(max_pats, np.float64)
-            pl1 = np.empty(max_pats, np.float64)
-            pl2 = np.empty(max_pats, np.float64)
-            for b in range(n_bins):
-                c_lo = comp_starts[b]
-                c_hi = comp_starts[b + 1]
-                i_lo = inc_starts[b]
-                i_hi = inc_starts[b + 1]
-                if c_lo == c_hi and i_lo == i_hi:
+    """Fill one sample's binned emissions using deduplicated complete-site allele patterns."""
+    base = start + sample * width
+    for index in range(width):
+        flat[base + index] = 0.0
+    logs = np.empty(7, np.float64)
+    acc = np.empty(pairs, np.float64)
+    pl0 = np.empty(max_pats, np.float64)
+    pl1 = np.empty(max_pats, np.float64)
+    pl2 = np.empty(max_pats, np.float64)
+    for b in range(n_bins):
+        c_lo = comp_starts[b]
+        c_hi = comp_starts[b + 1]
+        i_lo = inc_starts[b]
+        i_hi = inc_starts[b + 1]
+        if c_lo == c_hi and i_lo == i_hi:
+            continue
+        dirty = False
+        if c_lo < c_hi:
+            p_lo = pat_starts[b]
+            npb = pat_starts[b + 1] - p_lo
+            for k_p in range(npb):
+                pl0[k_p] = 0.0
+                pl1[k_p] = 0.0
+                pl2[k_p] = 0.0
+            c_dirty = False
+            for u in range(c_lo, c_hi):
+                site = comp_sites[u]
+                p0, p1, p2 = likelihoods[sample, offset + site]
+                informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
+                if not informative:
                     continue
-                dirty = False
-                if c_lo < c_hi:
-                    p_lo = pat_starts[b]
-                    npb = pat_starts[b + 1] - p_lo
-                    for k_p in range(npb):
-                        pl0[k_p] = 0.0
-                        pl1[k_p] = 0.0
-                        pl2[k_p] = 0.0
-                    c_dirty = False
-                    for u in range(c_lo, c_hi):
-                        site = comp_sites[u]
-                        p0, p1, p2 = likelihoods[sample, offset + site]
-                        informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
-                        if not informative:
-                            continue
-                        c_dirty = True
-                        pid = site_pat[u]
-                        pl0[pid] += robust_log_likelihood(np.float64(p0)) - CENTER
-                        pl1[pid] += robust_log_likelihood(np.float64(p1)) - CENTER
-                        pl2[pid] += robust_log_likelihood(np.float64(p2)) - CENTER
-                    if c_dirty:
-                        for p in range(pairs):
-                            acc[p] = 0.0
-                        dirty = True
-                        for k_p in range(npb):
-                            l0 = pl0[k_p]
-                            l1 = pl1[k_p]
-                            l2 = pl2[k_p]
-                            if l0 == 0.0 and l1 == 0.0 and l2 == 0.0:
-                                continue
-                            _scatter_complete_row(acc, pat_alleles, p_lo + k_p, founders, l0, l1, l2)
-                if i_lo < i_hi:
-                    for u in range(i_lo, i_hi):
-                        site = inc_sites[u]
-                        p0, p1, p2 = likelihoods[sample, offset + site]
-                        informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
-                        if not informative:
-                            continue
-                        if not dirty:
-                            for p in range(pairs):
-                                acc[p] = 0.0
-                            dirty = True
-                        _scatter_incomplete_row(acc, inc_alleles, inc_src, u, founders, p0, p1, p2, logs)
-                if dirty:
+                c_dirty = True
+                pid = site_pat[u]
+                pl0[pid] += robust_log_likelihood(np.float64(p0)) - CENTER
+                pl1[pid] += robust_log_likelihood(np.float64(p1)) - CENTER
+                pl2[pid] += robust_log_likelihood(np.float64(p2)) - CENTER
+            if c_dirty:
+                for p in range(pairs):
+                    acc[p] = 0.0
+                dirty = True
+                for k_p in range(npb):
+                    l0 = pl0[k_p]
+                    l1 = pl1[k_p]
+                    l2 = pl2[k_p]
+                    if l0 == 0.0 and l1 == 0.0 and l2 == 0.0:
+                        continue
+                    _scatter_complete_row(acc, pat_alleles, p_lo + k_p, founders, l0, l1, l2)
+        if i_lo < i_hi:
+            for u in range(i_lo, i_hi):
+                site = inc_sites[u]
+                p0, p1, p2 = likelihoods[sample, offset + site]
+                informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
+                if not informative:
+                    continue
+                if not dirty:
                     for p in range(pairs):
-                        flat[base + p * n_bins + b] = acc[p]
-        return
-    # Fallback for founders > 64: group usable sites by bin and transpose alleles/source_rows.
+                        acc[p] = 0.0
+                    dirty = True
+                _scatter_incomplete_row(acc, inc_alleles, inc_src, u, founders, p0, p1, p2, logs)
+        if dirty:
+            for p in range(pairs):
+                flat[base + p * n_bins + b] = acc[p]
+
+
+@kernel(
+    overloads="i8[2]:ro, i32[2]:ro, b[1]:ro, b[1]:ro, i64[1]:ro, i64*3",
+    cache=True,
+    nogil=True,
+)
+def _prepare_binned_wide(alleles, source_rows, usable, complete, site_bins, founders, sites, n_bins):
+    """Group usable sites by bin and transpose alleles/source_rows (founders > 64 fallback)."""
     counts = np.zeros(n_bins, np.int64)
     n_usable = 0
     any_incomplete = False
@@ -991,38 +1010,115 @@ def _binned_log_emissions(
             if not is_comp:
                 for f in range(founders):
                     src_t[pos, f] = source_rows[f, site]
-    for sample in prange(likelihoods.shape[0]):
-        base = start + sample * width
-        for index in range(width):
-            flat[base + index] = 0.0
-        logs = np.empty(7, np.float64)
-        acc = np.empty(pairs, np.float64)
-        for b in range(n_bins):
-            lo = bin_starts[b]
-            hi = bin_starts[b + 1]
-            if lo == hi:
+    return bin_starts, bin_sites, bin_complete, alleles_t, src_t
+
+
+@kernel(
+    overloads="i64, f64[1], i64, f32[3]:ro|f32[3]:A:ro, i64, i64[1]*2, b[1], i8[2], i32[2], i64*4",
+    cache=True,
+    nogil=True,
+)
+def _binned_emissions_sample_wide(
+    sample, flat, start, likelihoods, offset, bin_starts, bin_sites, bin_complete, alleles_t, src_t,
+    founders, pairs, width, n_bins,
+):
+    """Fill one sample's binned emissions for the founders > 64 fallback path."""
+    base = start + sample * width
+    for index in range(width):
+        flat[base + index] = 0.0
+    logs = np.empty(7, np.float64)
+    acc = np.empty(pairs, np.float64)
+    for b in range(n_bins):
+        lo = bin_starts[b]
+        hi = bin_starts[b + 1]
+        if lo == hi:
+            continue
+        dirty = False
+        for u in range(lo, hi):
+            site = bin_sites[u]
+            p0, p1, p2 = likelihoods[sample, offset + site]
+            informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
+            if not informative:
                 continue
-            dirty = False
-            for u in range(lo, hi):
-                site = bin_sites[u]
-                p0, p1, p2 = likelihoods[sample, offset + site]
-                informative, p0, p1, p2 = centred_likelihoods(p0, p1, p2)
-                if not informative:
-                    continue
-                if not dirty:
-                    for p in range(pairs):
-                        acc[p] = 0.0
-                    dirty = True
-                if bin_complete[u]:
-                    l0 = robust_log_likelihood(np.float64(p0)) - CENTER
-                    l1 = robust_log_likelihood(np.float64(p1)) - CENTER
-                    l2 = robust_log_likelihood(np.float64(p2)) - CENTER
-                    _scatter_complete_row(acc, alleles_t, u, founders, l0, l1, l2)
-                else:
-                    _scatter_incomplete_row(acc, alleles_t, src_t, u, founders, p0, p1, p2, logs)
-            if dirty:
+            if not dirty:
                 for p in range(pairs):
-                    flat[base + p * n_bins + b] = acc[p]
+                    acc[p] = 0.0
+                dirty = True
+            if bin_complete[u]:
+                l0 = robust_log_likelihood(np.float64(p0)) - CENTER
+                l1 = robust_log_likelihood(np.float64(p1)) - CENTER
+                l2 = robust_log_likelihood(np.float64(p2)) - CENTER
+                _scatter_complete_row(acc, alleles_t, u, founders, l0, l1, l2)
+            else:
+                _scatter_incomplete_row(acc, alleles_t, src_t, u, founders, p0, p1, p2, logs)
+        if dirty:
+            for p in range(pairs):
+                flat[base + p * n_bins + b] = acc[p]
+
+
+@kernel(
+    overloads="f64[1], i64, f32[3]:ro|f32[3]:A:ro, i64, i8[2]:ro, i32[2]:ro, b[1]:ro, b[1]:ro, i64[1]:ro, i64",
+    cache=True,
+    parallel=True,
+    nogil=True,
+)
+def _binned_log_emissions_kernel(
+    flat, start, likelihoods, offset, alleles, source_rows, usable, complete, site_bins, n_bins
+):
+    """Fill one block's binned emissions into ``flat`` (EmissionLayout order, from ``start``).
+
+    likelihoods: float[S, L_total, 3] the batch's evidence (C-contiguous or strided view); the block's
+    sites are the columns offset .. offset + L - 1. alleles: int8[K, L] inference calls; source_rows:
+    int32[K, L]; usable: kept sites with some called founder; complete: every founder called at the site;
+    site_bins: int64[L] bin index in ``0 .. n_bins - 1`` of each site.
+
+    At a complete site only the three dosage codes occur, so only their logs are evaluated; the
+    values are the same as with all seven (each code's log is computed alone).
+    """
+    founders, sites = alleles.shape
+    pairs = founders * (founders + 1) // 2
+    width = pairs * n_bins
+    if width == 0:
+        return
+    # Fast path for founders <= 64: deduplicate complete-site allele bitmasks per bin so each sample
+    # sums log-likelihoods once per distinct allele pattern before scattering into acc[pairs].
+    if founders <= 64:
+        (
+            comp_starts, inc_starts, comp_sites, inc_sites, inc_alleles, inc_src,
+            pat_starts, site_pat, pat_alleles, max_pats,
+        ) = _prepare_binned_fast(alleles, source_rows, usable, complete, site_bins, founders, sites, n_bins)
+        for sample in prange(likelihoods.shape[0]):
+            _binned_emissions_sample_fast(
+                np.int64(sample), flat, start, likelihoods, offset,
+                comp_starts, inc_starts, comp_sites, inc_sites, inc_alleles, inc_src,
+                pat_starts, site_pat, pat_alleles, max_pats, founders, pairs, width, n_bins,
+            )
+        return
+    # Fallback for founders > 64: group usable sites by bin and transpose alleles/source_rows.
+    bin_starts, bin_sites, bin_complete, alleles_t, src_t = _prepare_binned_wide(
+        alleles, source_rows, usable, complete, site_bins, founders, sites, n_bins
+    )
+    for sample in prange(likelihoods.shape[0]):
+        _binned_emissions_sample_wide(
+            np.int64(sample), flat, start, likelihoods, offset,
+            bin_starts, bin_sites, bin_complete, alleles_t, src_t, founders, pairs, width, n_bins,
+        )
+
+
+def _binned_log_emissions(
+    flat, start, likelihoods, offset, alleles, source_rows, usable, complete, site_bins, n_bins
+):
+    """Fill one block's binned emissions into ``flat`` via zero-copy read-only views on inputs."""
+    return _binned_log_emissions_kernel(
+        flat, start, ro_view(likelihoods), offset, ro_view(alleles), ro_view(source_rows),
+        ro_view(usable), ro_view(complete), ro_view(site_bins), n_bins,
+    )
+
+
+_binned_log_emissions.kernel_declaration = _binned_log_emissions_kernel.kernel_declaration  # type: ignore[attr-defined]
+_binned_log_emissions.overloads = _binned_log_emissions_kernel.overloads  # type: ignore[attr-defined]
+_binned_log_emissions.signatures = _binned_log_emissions_kernel.overloads.keys()  # type: ignore[attr-defined]
+_binned_log_emissions.py_func = _binned_log_emissions_kernel.py_func  # type: ignore[attr-defined]
 
 
 def binned_emissions(

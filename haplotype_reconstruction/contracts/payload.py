@@ -138,6 +138,9 @@ def to_payload(record: Any) -> dict[str, Any]:
         raise InputError(f"{cls.__name__} is a derived view, not a stored record")
     if getattr(cls, "__payload_custom__", False):
         raise InputError(f"{cls.__name__} requires its explicit payload codec")
+    encode_hook = getattr(cls, "__payload_encode__", None)
+    if encode_hook is not None:
+        return encode_hook(record)
     payload_out: dict[str, Any] = {}
     for name, storage_dtype, int_keys in _to_payload_spec(cls):
         value = getattr(record, name)
@@ -147,58 +150,124 @@ def to_payload(record: Any) -> dict[str, Any]:
     return payload_out
 
 
-def _readonly(value: Any) -> Any:
-    if isinstance(value, np.ndarray):
-        if not value.flags.writeable:
-            return value
-        result = value.view()
-        result.flags.writeable = False
-        return result
-    if is_dataclass(value) and not isinstance(value, type):
-        updates = {}
-        for item in fields(value):
-            if not item.init:
-                continue
-            current = getattr(value, item.name)
-            frozen = _readonly(current)
-            if frozen is not current:
-                updates[item.name] = frozen
-        return replace(value, **updates) if updates else value
-    if isinstance(value, Mapping):
-        items = {key: _readonly(item) for key, item in value.items()}
-        if all(items[key] is value[key] for key in value):
-            return value
-        if isinstance(value, MappingProxyType):
-            return MappingProxyType(items)
-        if isinstance(value, _FrozenDict):
-            return _FrozenDict(items)
-        return items
-    if isinstance(value, list):
-        items = [_readonly(item) for item in value]
-        return value if all(new is old for new, old in zip(items, value, strict=True)) else items
-    if isinstance(value, tuple):
-        items = [_readonly(item) for item in value]
-        return value if all(new is old for new, old in zip(items, value, strict=True)) else tuple(items)
-    return value
+def _readonly(value: Any, *, _seen: dict[int, tuple[Any, Any]] | None = None) -> Any:
+    memo: dict[int, tuple[Any, Any]] = {} if _seen is None else _seen
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, np.ndarray):
+            if not node.flags.writeable:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            result = node.view()
+            result.flags.writeable = False
+            memo[key] = (node, result)
+            return result
+        if is_dataclass(node) and not isinstance(node, type):
+            updates = {}
+            for item in fields(node):
+                if not item.init:
+                    continue
+                current = getattr(node, item.name)
+                frozen = walk(current)
+                if frozen is not current:
+                    updates[item.name] = frozen
+            return replace(node, **updates) if updates else node
+        if isinstance(node, Mapping):
+            if not node:
+                return node
+            immutable = isinstance(node, (MappingProxyType, _FrozenDict))
+            if immutable:
+                key = id(node)
+                cached = memo.get(key)
+                if cached is not None and cached[0] is node:
+                    return cached[1]
+            items = {k: walk(item) for k, item in node.items()}
+            if all(items[k] is node[k] for k in node):
+                out = node
+            elif isinstance(node, MappingProxyType):
+                out = MappingProxyType(items)
+            elif isinstance(node, _FrozenDict):
+                out = _FrozenDict(items)
+            else:
+                out = items
+            if immutable:
+                memo[id(node)] = (node, out)
+            return out
+        if isinstance(node, list):
+            if not node:
+                return node
+            items = [walk(item) for item in node]
+            return node if all(new is old for new, old in zip(items, node, strict=True)) else items
+        if isinstance(node, tuple):
+            if not node:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            items = [walk(item) for item in node]
+            out = node if all(new is old for new, old in zip(items, node, strict=True)) else tuple(items)
+            memo[key] = (node, out)
+            return out
+        return node
+
+    return walk(value)
 
 
-def _freeze_immutable(value: Any) -> Any:
+def _freeze_immutable(value: Any, *, _seen: dict[int, tuple[Any, Any]] | None = None) -> Any:
     """Recursively freeze unstructured payloads (bare tuple / Any) so lists become tuples and dicts stay immutable."""
-    if isinstance(value, np.ndarray):
-        return _readonly(value)
-    if is_dataclass(value) and not isinstance(value, type):
-        return _readonly(value)
-    if isinstance(value, list):
-        return tuple(_freeze_immutable(item) for item in value)
-    if isinstance(value, tuple):
-        items = [_freeze_immutable(item) for item in value]
-        return value if all(new is old for new, old in zip(items, value, strict=True)) else tuple(items)
-    if isinstance(value, Mapping):
-        items = {key: _freeze_immutable(item) for key, item in value.items()}
-        if isinstance(value, (MappingProxyType, _FrozenDict)) and all(items[key] is value[key] for key in value):
-            return value
-        return MappingProxyType(items) if isinstance(value, MappingProxyType) else _FrozenDict(items)
-    return value
+    memo: dict[int, tuple[Any, Any]] = {} if _seen is None else _seen
+    ro_memo: dict[int, tuple[Any, Any]] | None = None
+
+    def walk(node: Any) -> Any:
+        nonlocal ro_memo
+        if isinstance(node, np.ndarray):
+            return _readonly(node, _seen=memo)
+        if is_dataclass(node) and not isinstance(node, type):
+            if ro_memo is None:
+                ro_memo = {}
+            return _readonly(node, _seen=ro_memo)
+        if isinstance(node, list):
+            if not node:
+                return ()
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            out = tuple(walk(item) for item in node)
+            memo[key] = (node, out)
+            return out
+        if isinstance(node, tuple):
+            if not node:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            items = [walk(item) for item in node]
+            out = node if all(new is old for new, old in zip(items, node, strict=True)) else tuple(items)
+            memo[key] = (node, out)
+            return out
+        if isinstance(node, Mapping):
+            if not node:
+                return node if isinstance(node, (MappingProxyType, _FrozenDict)) else _FrozenDict()
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            items = {k: walk(item) for k, item in node.items()}
+            if isinstance(node, (MappingProxyType, _FrozenDict)) and all(items[k] is node[k] for k in node):
+                out = node
+            else:
+                out = MappingProxyType(items) if isinstance(node, MappingProxyType) else _FrozenDict(items)
+            memo[key] = (node, out)
+            return out
+        return node
+
+    return walk(value)
 
 
 def _stored_equal(expected: Any, actual: Any) -> bool:
@@ -493,6 +562,9 @@ def from_payload(cls: type[T], payload: Mapping[str, Any], *, derived: Mapping[s
         raise InputError(f"{cls.__name__} is not a stored dataclass record")
     if getattr(cls, "__payload_custom__", False) or getattr(cls, "__payload_custom_decode__", False):
         raise InputError(f"{cls.__name__} requires its explicit payload codec")
+    decode_hook = getattr(cls, "__payload_decode__", None)
+    if decode_hook is not None:
+        return decode_hook(payload, derived=derived)
     stored, has_schema, schema_version, init_decoders, post_decoders, derived_names = _from_payload_layout(cls)
     if has_schema:
         if schema_version is MISSING:

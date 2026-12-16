@@ -18,7 +18,9 @@ from __future__ import annotations
 import csv
 import gzip
 import io
+import logging
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -42,7 +44,10 @@ _ALLELE_BYTES = np.array([46, 48, 49], dtype=np.uint8)  # '.', '0', '1'
 _HAPLOID_BCF = np.array([0, 2, 4], dtype=np.int32)  # bcf_gt_missing, bcf_gt_unphased(0), bcf_gt_unphased(1)
 # Sites formatted at once: the text temporaries stay below ~20 bytes x founder rows x CHUNK_SITES.
 CHUNK_SITES = 1 << 16
-# Founder VCF rows formatted at once per component (text lists of founder rows x VCF_CHUNK_SITES).
+_LOG = logging.getLogger(__name__)
+# Warn before emitting an unusually large wide founder VCF/BCF matrix (sites x total segment columns).
+# Keeps the existing public wide column contract intact while flagging fragmented releases.
+WIDE_MATRIX_WARN_CELLS = 10**9
 VCF_CHUNK_SITES = 4096
 
 
@@ -182,6 +187,151 @@ def _founder_chunk_sites(total_cols: int) -> int:
     return max(1, min(VCF_CHUNK_SITES, (1 << 20) // total_cols))
 
 
+def _format_release_header_line(
+    channel: str,
+    rec_tag: str,
+    detail: Mapping,
+    first_comp: int,
+    last_comp: int,
+    src: int,
+    first_seg: int,
+    last_seg: int,
+) -> str:
+    first, last = detail["uncertainty_interval"]
+    if first_comp == last_comp and first_seg == last_seg:
+        loc = f"SourceComponent={src},SegmentIndex={first_seg}"
+    else:
+        loc = (
+            f"SourceComponent={src},SegmentStart={first_seg},SegmentEnd={last_seg},"
+            f"ComponentStart={first_comp},ComponentEnd={last_comp}"
+        )
+    if channel == "count_unverified":
+        capped = ",DomainSizeCapped=true" if detail.get("combinations_capped") else ""
+        return (
+            f"##founder_count_verification=<ID=u{rec_tag},Status=count_unverified,{loc},"
+            f"Start={first},End={last},Cause={detail['cause']},"
+            f"DomainSize={detail['domain_size']}{capped},Evaluated={detail['evaluated']}>\n"
+        )
+    if channel == "continuation_unverified":
+        return (
+            f"##founder_continuation_verification=<ID=v{rec_tag},Status=continuation_unverified,{loc},"
+            f"Start={first},End={last},Cause={detail['cause']},Alternatives={detail['alternative_count']},"
+            f"ObservedIntervals={len(detail['local_disagreement_intervals'])}>\n"
+        )
+    return (
+        f"##founder_ambiguity=<ID=a{rec_tag},{loc},"
+        f"Start={first},End={last},Reason={detail['kind']},"
+        f"Alternatives={detail['alternative_count']}>\n"
+    )
+
+
+def _header_dedup_key(channel: str, detail: Mapping, src: int) -> tuple:
+    first, last = detail["uncertainty_interval"]
+    if channel == "count_unverified":
+        return (
+            channel,
+            src,
+            int(first),
+            int(last),
+            detail["cause"],
+            detail["domain_size"],
+            bool(detail.get("combinations_capped", False)),
+            detail["evaluated"],
+        )
+    if channel == "continuation_unverified":
+        return (
+            channel,
+            src,
+            int(first),
+            int(last),
+            detail["cause"],
+            detail["alternative_count"],
+            len(detail["local_disagreement_intervals"]),
+        )
+    return (channel, src, int(first), int(last), detail["kind"], detail["alternative_count"])
+
+
+def _append_release_run(runs: list[list[int]], component: int, src: int, seg_i: int) -> None:
+    if not runs:
+        runs.append([component, component, src, seg_i, seg_i])
+        return
+    run = runs[-1]
+    if component == run[1]:
+        return
+    if component != run[1] + 1 or src != run[2] or seg_i != run[4] + 1:
+        runs.append([component, component, src, seg_i, seg_i])
+        return
+    run[1] = component
+    run[4] = seg_i
+
+
+def _emit_release_runs(
+    lines: list[str], channel: str, idx: int, detail: Mapping, runs: Sequence[Sequence[int]]
+) -> None:
+    if len(runs) == 1:
+        lines.append(_format_release_header_line(channel, str(idx), detail, *runs[0]))
+        return
+    for run_i, run in enumerate(runs):
+        lines.append(_format_release_header_line(channel, f"{idx}_{run_i}", detail, *run))
+
+
+def _founder_release_header_lines(
+    release_segments: Sequence[Mapping],
+    release_records: Mapping[str, Sequence[Mapping]] | None = None,
+) -> list[str]:
+    """Emit each unique verification/ambiguity record once per contiguous per-source segment run."""
+    lines: list[str] = []
+    channels = ("count_unverified", "continuation_unverified", "ambiguity")
+    for channel in channels:
+        idx_key = f"{channel}_indices"
+        table = () if release_records is None else release_records.get(channel, ())
+        if bool(table) or any(idx_key in segment for segment in release_segments):
+            if not table:
+                continue
+            runs_by_idx: dict[int, list[list[int]]] = {}
+            for component, segment in enumerate(release_segments):
+                idxs = segment.get(idx_key, ())
+                if not idxs:
+                    continue
+                src = int(segment["source_component"])
+                seg_i = int(segment["segment_index"])
+                for idx in idxs:
+                    _append_release_run(runs_by_idx.setdefault(int(idx), []), component, src, seg_i)
+            for idx, detail in enumerate(table):
+                runs = runs_by_idx.get(idx)
+                if runs:
+                    _emit_release_runs(lines, channel, idx, detail, runs)
+            continue
+        records: list[Mapping] = []
+        runs_list: list[list[list[int]]] = []
+        by_id: dict[tuple[int, int], tuple[Mapping, int]] = {}
+        by_key: dict[tuple, int] = {}
+        for component, segment in enumerate(release_segments):
+            items = segment.get(channel, ())
+            if not items:
+                continue
+            src = int(segment["source_component"])
+            seg_i = int(segment["segment_index"])
+            for detail in items:
+                id_key = (id(detail), src)
+                cached = by_id.get(id_key)
+                if cached is not None and cached[0] is detail:
+                    rec_idx = cached[1]
+                else:
+                    dkey = _header_dedup_key(channel, detail, src)
+                    rec_idx = by_key.get(dkey, -1)
+                    if rec_idx < 0:
+                        rec_idx = len(records)
+                        records.append(detail)
+                        runs_list.append([])
+                        by_key[dkey] = rec_idx
+                    by_id[id_key] = (detail, rec_idx)
+                _append_release_run(runs_list[rec_idx], component, src, seg_i)
+        for rec_idx, (detail, runs) in enumerate(zip(records, runs_list, strict=True)):
+            _emit_release_runs(lines, channel, rec_idx, detail, runs)
+    return lines
+
+
 def write_founder_vcf(
     path: Path,
     sites: SiteTable,
@@ -192,7 +342,10 @@ def write_founder_vcf(
     file_format: str,
     withheld=None,
     release_segments=None,
+    release_records: Mapping[str, Sequence[Mapping]] | None = None,
     threads: int = 1,
+    warn_cells: int | None = WIDE_MATRIX_WARN_CELLS,
+    max_cells: int | None = None,
 ) -> None:
     """Write the founder VCF of one chromosome (module docstring) to ``path`` (format "bcf" or "vcf").
 
@@ -234,32 +387,7 @@ def write_founder_vcf(
             f"Founders={len(calls)},Sites={len(positions)}{unobserved}{release_info}>\n"
         )
     if release_segments is not None:
-        for component, segment in enumerate(release_segments):
-            for number, detail in enumerate(segment.get("count_unverified", ())):
-                first, last = detail["uncertainty_interval"]
-                header_parts.append(
-                    f"##founder_count_verification=<ID=c{component}u{number},Status=count_unverified,"
-                    f"SourceComponent={segment['source_component']},SegmentIndex={segment['segment_index']},"
-                    f"Start={first},End={last},Cause={detail['cause']},"
-                    f"DomainSize={detail['domain_size']},Evaluated={detail['evaluated']}>\n"
-                )
-            for number, detail in enumerate(segment.get("continuation_unverified", ())):
-                first, last = detail["uncertainty_interval"]
-                header_parts.append(
-                    f"##founder_continuation_verification=<ID=c{component}v{number},"
-                    f"Status=continuation_unverified,SourceComponent={segment['source_component']},"
-                    f"SegmentIndex={segment['segment_index']},Start={first},End={last},"
-                    f"Cause={detail['cause']},Alternatives={detail['alternative_count']},"
-                    f"ObservedIntervals={len(detail['local_disagreement_intervals'])}>\n"
-                )
-            for number, detail in enumerate(segment.get("ambiguity", ())):
-                first, last = detail["uncertainty_interval"]
-                header_parts.append(
-                    f"##founder_ambiguity=<ID=c{component}a{number},SourceComponent="
-                    f"{segment['source_component']},SegmentIndex={segment['segment_index']},"
-                    f"Start={first},End={last},Reason={detail['kind']},"
-                    f"Alternatives={detail['alternative_count']}>\n"
-                )
+        header_parts.extend(_founder_release_header_lines(release_segments, release_records))
     if withheld is not None:
         header_parts.append(
             f"##unobserved_founder_alleles={int(sum(withheld))}\n"
@@ -286,6 +414,24 @@ def write_founder_vcf(
         col_offsets.append(total_cols)
         total_cols += len(calls)
     n_rows = len(sites.positions)
+    total_cells = n_rows * total_cols
+    if max_cells is not None and total_cells > max_cells:
+        raise ValueError(
+            f"{contig}: wide founder {file_format.upper()} matrix has {total_cells:,} cells "
+            f"({n_rows:,} sites x {total_cols:,} columns across {len(panels):,} release segments), "
+            f"exceeding max_cells={max_cells:,}; export product 'tracks' for O(L * K) long-format output"
+        )
+    if warn_cells is not None and total_cells >= warn_cells:
+        _LOG.warning(
+            "%s: writing wide founder %s matrix of %s cells (%s sites x %s columns across %s release segments); "
+            "consider product 'tracks' for O(L * K) output on fragmented releases",
+            contig,
+            file_format.upper(),
+            f"{total_cells:,}",
+            f"{n_rows:,}",
+            f"{total_cols:,}",
+            f"{len(panels):,}",
+        )
     # Row ranges with one set of covering components (spans are disjoint in practice; overlaps are handled).
     boundaries = sorted({0, n_rows, *(lo for lo, _, _ in blocks), *(hi for _, hi, _ in blocks)})
     if file_format == "bcf":

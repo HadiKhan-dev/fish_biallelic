@@ -80,7 +80,6 @@ SIGNATURES = overload_table(
         "join.objective.widest_block": "i64[1]",
         "join.pair_segments.best_without": "f64[1], i64[1], i64[1], i64, i64",
         "join.pair_segments.interval_values": "f64[1], i64[1]*4, f64[1]",
-        "join.pair_segments.pair_segment_dp": "f64[2], i64[1]*4, f64[1], omit(True)|b",
         "join.proposals._exclusion_scores": "f64[3]",
         "join.proposals._improve_permutation": "f64[2], i64[1]",
         "join.proposals._possibly_novel": "f64[3], i64[2], f64[1]",

@@ -38,7 +38,7 @@ import heapq
 import math
 import zlib
 from bisect import bisect_left
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import blake2b
@@ -1233,6 +1233,78 @@ def data_birth_order(
 # (dosage families x K + seed families) x chunk x L int8 cells at a time).
 
 
+class _InsertedPanelKey:
+    """Compact key for inserting one row into a sorted parent tuple without allocating ``(K + 1) * L`` bytes."""
+
+    __slots__ = ("_rows_table", "_first_diff", "parent_index", "ins", "row", "digest")
+
+    def __init__(
+        self,
+        rows_table: Sequence[tuple[bytes, ...]],
+        first_diff: dict[tuple[int, int], int],
+        parent_index: int,
+        ins: int,
+        row: bytes,
+        digest: bytes,
+    ) -> None:
+        self._rows_table = rows_table
+        self._first_diff = first_diff
+        self.parent_index = parent_index
+        self.ins = ins
+        self.row = row
+        self.digest = digest
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _InsertedPanelKey):
+            return NotImplemented
+        return self.parent_index == other.parent_index and self.row == other.row
+
+    def __hash__(self) -> int:
+        return hash((self.parent_index, self.row))
+
+    def __lt__(self, other: _InsertedPanelKey) -> bool:
+        pi, pj = self.parent_index, other.parent_index
+        if pi == pj:
+            return self.row < other.row
+        ri, rj = self._rows_table[pi], self._rows_table[pj]
+        ii, ij = self.ins, other.ins
+        t = self._first_diff[(pi, pj)]
+        if ii < t:
+            t = ii
+        if ij < t:
+            t = ij
+        li, lj = len(ri) + 1, len(rj) + 1
+        lim = li if li < lj else lj
+        while t < lim:
+            ai = ri[t] if t < ii else (self.row if t == ii else ri[t - 1])
+            aj = rj[t] if t < ij else (other.row if t == ij else rj[t - 1])
+            if ai != aj:
+                return ai < aj
+            t += 1
+        return li < lj
+
+
+class _RevOrderKey:
+    """Invert comparison order for a bounded max-heap of the smallest ``hard_cap`` keys."""
+
+    __slots__ = ("key",)
+
+    def __init__(self, key: Any) -> None:
+        self.key = key
+
+    def __lt__(self, other: _RevOrderKey) -> bool:
+        return other.key < self.key
+
+
+def _compact_birth_digest(key: Any) -> Any:
+    """Map a birth start key to a compact 32-byte BLAKE2b digest when longer than 32 bytes."""
+    if isinstance(key, _InsertedPanelKey):
+        return key.digest
+    if isinstance(key, bytes) and len(key) > 32:
+        return blake2b(key, digest_size=32).digest()
+    return key
+
+
 def collect_birth_starts(
     order: Sequence[Any],
     groups: Sequence[Hashable],
@@ -1241,8 +1313,9 @@ def collect_birth_starts(
     hard_cap: int,
     omissions: list[dict] | None = None,
     *,
-    key_of: Callable[[Any], bytes] = panel_key,
-    count_rest: Callable[[Sequence[Any], set[bytes]], int] | None = None,
+    key_of: Callable[[Any], Any] = panel_key,
+    count_rest: Callable[[Sequence[Any], set[Any]], int] | None = None,
+    digest_of: Callable[[Any], Any] | None = None,
     reverse: bool = False,
 ) -> tuple[list[list[Any]], bool]:
     """Union each excess/coverage class's distinct starts before its hard-cap decision.
@@ -1256,9 +1329,12 @@ def collect_birth_starts(
     distinct start keys of ``items`` (the rest of ``order``) not in ``seen``, computed in bulk. The omitted
     classes are only counted (the ranked-truncation diagnostic), and the count is the size of the same union,
     so it equals the group-by-group enumeration it replaces.
+    ``digest_of`` (optional): compact deduplication key stored in ``seen`` (defaults to 32-byte BLAKE2b
+    when ``count_rest`` is omitted, preserving raw keys for external ``count_rest`` callers).
     """
     collected = []
-    seen: set[bytes] = set()
+    seen: set[Any] = set()
+    to_digest = digest_of if digest_of is not None else (_compact_birth_digest if count_rest is None else None)
     total = position = ranked = 0
     cut = stopped = False
     while position < len(order):
@@ -1266,34 +1342,64 @@ def collect_birth_starts(
             ranked += count_rest(order[position:], seen)
             break
         group_id = groups[position]
-        unique: dict[bytes, object] = {}
+        group_seen: set[Any] = set()
+        retain = not stopped and not (total >= budget and total > 0)
+        keep_prefix = retain and total == 0 and hard_cap > 0
+        unique: dict[Any, Any] | None = {} if retain else None
+        prefix_heap: list[tuple[Any, Any]] | None = None
         while position < len(order) and groups[position] == group_id:
             for row in seeds_of(order[position]):
                 key = key_of(row)
-                if key not in seen:
-                    unique.setdefault(key, row if not stopped else None)
+                dig = key if to_digest is None else to_digest(key)
+                if dig in seen or dig in group_seen:
+                    continue
+                group_seen.add(dig)
+                if not retain:
+                    continue
+                if prefix_heap is not None:
+                    if reverse:
+                        if prefix_heap[0][0] < key:
+                            heapq.heapreplace(prefix_heap, (key, row))
+                    else:
+                        if key < prefix_heap[0][0].key:
+                            heapq.heapreplace(prefix_heap, (_RevOrderKey(key), row))
+                elif unique is not None:
+                    unique[key] = row
+                    if total + len(unique) > hard_cap:
+                        if keep_prefix:
+                            if reverse:
+                                prefix_heap = list(unique.items())
+                            else:
+                                prefix_heap = [(_RevOrderKey(k), v) for k, v in unique.items()]
+                            heapq.heapify(prefix_heap)
+                            heapq.heappop(prefix_heap)
+                            unique = None
+                        else:
+                            unique = None
+                            retain = False
             position += 1
-        seen.update(unique)
+        seen.update(group_seen)
+        group_count = len(group_seen)
         if stopped or (total >= budget and total > 0):
             stopped = True
-            ranked += len(unique)
-        elif total + len(unique) > hard_cap:
+            ranked += group_count
+        elif total + group_count > hard_cap:
             cut = stopped = True
-            if total == 0 and hard_cap > 0:
-                if len(unique) > 2 * hard_cap:
-                    admitted_keys = heapq.nlargest(hard_cap, unique) if reverse else heapq.nsmallest(hard_cap, unique)
+            if total == 0 and hard_cap > 0 and prefix_heap is not None:
+                if reverse:
+                    prefix_heap.sort(key=itemgetter(0), reverse=True)
                 else:
-                    admitted_keys = sorted(unique, reverse=reverse)[:hard_cap]
-                collected.append([unique[key] for key in admitted_keys])
-                total += len(admitted_keys)
+                    prefix_heap.sort(key=lambda item: item[0].key)
+                collected.append([row for _, row in prefix_heap])
+                total += len(prefix_heap)
                 _note_omission(
                     omissions,
                     "data_birth_tie_class_at_budget",
-                    len(unique) - len(admitted_keys),
+                    group_count - len(prefix_heap),
                     "excess/coverage seed class",
                 )
             else:
-                _note_omission(omissions, "data_birth_tie_class_at_budget", len(unique), "excess/coverage seed class")
+                _note_omission(omissions, "data_birth_tie_class_at_budget", group_count, "excess/coverage seed class")
         elif unique:
             collected.append([unique[key] for key in sorted(unique)])
             total += len(unique)
@@ -1372,37 +1478,74 @@ def data_births(
         else tuple(sorted(np.asarray(row, dtype=np.int8).tobytes() for row in parent.haplotypes))
         for parent in parents
     ]
-    parent_keys = [
-        parent.key if len(parent.key) == parent.k * width else b"".join(rows)
-        for parent, rows in zip(parents, parent_rows, strict=True)
-    ]
-    seen = [set(rows) for rows in parent_rows]
+    seen_rows = [{_compact_birth_digest(row_b) for row_b in rows_t} for rows_t in parent_rows]
     single_parent = len(parents) == 1
-    parent_row_sets = [set(rows) for rows in parent_rows]
-    can_cross_collide = (
-        len(parents) > 1
-        and (
-            len(parents) > 2
-            or any(len(s) != len(r) for s, r in zip(parent_row_sets, parent_rows, strict=True))
-            or len(parent_row_sets[0] - parent_row_sets[1]) <= 1
-        )
-    )
+    parent_alias = list(range(len(parents)))
+    first_diff: dict[tuple[int, int], int] = {}
+    cross_canon: dict[tuple[int, bytes], tuple[int, bytes, bytes]] = {}
+    cross_canon_by_parent: dict[int, dict[bytes, bytes]] = {}
+    if not single_parent:
+        seen_parents: dict[tuple[bytes, ...], int] = {}
+        for idx, rows_t in enumerate(parent_rows):
+            prev = seen_parents.get(rows_t)
+            if prev is None:
+                seen_parents[rows_t] = idx
+            else:
+                parent_alias[idx] = prev
+        canon_indices = [idx for idx, alias in enumerate(parent_alias) if alias == idx]
+        counters = {idx: Counter(parent_rows[idx]) for idx in canon_indices}
+        panel_rep: dict[tuple[bytes, ...], tuple[int, bytes, bytes]] = {}
+        # Two distinct equal-size multisets P_i + {a} and P_j + {b} coincide iff P_j - P_i = {a} and P_i - P_j = {b},
+        # so at most m * (m - 1) (parent, row) pairs can ever cross-collide across all m parents.
+        for pos_i, i in enumerate(canon_indices):
+            ri = parent_rows[i]
+            ci = counters[i]
+            for j in canon_indices[pos_i + 1 :]:
+                rj = parent_rows[j]
+                lim = min(len(ri), len(rj))
+                r = 0
+                while r < lim and ri[r] == rj[r]:
+                    r += 1
+                first_diff[(i, j)] = first_diff[(j, i)] = r
+                if len(ri) != len(rj):
+                    continue
+                diff_ij = counters[j] - ci
+                if sum(diff_ij.values()) == 1:
+                    row_i = next(iter(diff_ij.elements()))
+                    row_j = next(iter((ci - counters[j]).elements()))
+                    ins_i = bisect_left(ri, row_i)
+                    merged = ri[:ins_i] + (row_i,) + ri[ins_i:]
+                    rep = panel_rep.get(merged)
+                    if rep is None:
+                        rep = (i, row_i, blake2b(i.to_bytes(8, "little") + row_i, digest_size=32).digest())
+                        panel_rep[merged] = rep
+                    cross_canon[(i, row_i)] = rep
+                    cross_canon[(j, row_j)] = rep
+                    cross_canon_by_parent.setdefault(i, {})[_compact_birth_digest(row_i)] = rep[2]
+                    cross_canon_by_parent.setdefault(j, {})[_compact_birth_digest(row_j)] = rep[2]
 
     def seeds_of(pair):
         parent_index, sample = divmod(pair, len(growth.active))
+        ai = parent_alias[parent_index]
         parent = parents[parent_index]
         for key in _data_seed_keys(growth, sample, parent.haplotypes, parent.bin_assignments):
-            if key in seen[parent_index]:
+            rd = _compact_birth_digest(key)
+            if rd in seen_rows[ai]:
                 continue
-            seen[parent_index].add(key)
+            seen_rows[ai].add(rd)
             if single_parent:
                 # Inserting one row into a single fixed sorted parent preserves exact lexicographic order
                 # (a < b iff P U {a} < P U {b}), avoiding O(K L) full-panel concatenation.
                 yield key, 0, key
             else:
-                offset = bisect_left(parent_rows[parent_index], key) * width
-                base = parent_keys[parent_index]
-                yield base[:offset] + key + base[offset:], parent_index, key
+                rep = cross_canon.get((ai, key))
+                if rep is not None:
+                    ci, crow, cdig = rep
+                else:
+                    ci, crow = ai, key
+                    cdig = blake2b(ai.to_bytes(8, "little") + key, digest_size=32).digest()
+                ins = bisect_left(parent_rows[ci], crow)
+                yield _InsertedPanelKey(parent_rows, first_diff, ci, ins, crow, cdig), parent_index, key
 
     def count_rest(pairs, seen_keys) -> int:
         """Distinct start keys of the stopped pairs not in ``seen_keys``: the union of seeds_of over ``pairs``
@@ -1412,11 +1555,13 @@ def data_births(
             return 0
         pairs = np.asarray(pairs, dtype=np.int64)
         novel_count = 0
-        novel_full: set[bytes] = set()
+        novel_cross: set[bytes] = set()
         for parent_index, parent in enumerate(parents):
             samples = pairs[pairs // len(growth.active) == parent_index] % len(growth.active)
             if not len(samples):
                 continue
+            ai = parent_alias[parent_index]
+            seen_ai = seen_rows[ai]
             haplotypes = np.asarray(parent.haplotypes, dtype=np.int8)
             rows: set[bytes] = set()
             for start in range(0, len(samples), _COUNT_CHUNK):
@@ -1429,7 +1574,10 @@ def data_births(
                 ]
                 blocks.extend(np.asarray(seed[chunk], dtype=np.int8) for seed in growth.seed_rows)
                 packed = np.ascontiguousarray(np.concatenate(blocks), dtype=np.int8).tobytes()
-                rows.update(packed[offset : offset + width] for offset in range(0, len(packed), width))
+                for offset in range(0, len(packed), width):
+                    rd = _compact_birth_digest(packed[offset : offset + width])
+                    if rd not in seen_ai:
+                        rows.add(rd)
                 if parent.bin_assignments is not None and len(parent.bin_assignments.seg_a) > parent.bin_assignments.n_samples:
                     for sample_id in chunk:
                         mosaics = _viterbi_partner_rows(parent.haplotypes, parent.bin_assignments, int(sample_id))
@@ -1437,19 +1585,22 @@ def data_births(
                             m_arr = np.stack(mosaics)
                             for dosage in growth.dosages:
                                 for sub_row in np.clip(dosage[int(sample_id)][None, :] - m_arr, 0, 1):
-                                    rows.add(np.asarray(sub_row, dtype=np.int8).tobytes())
-            # `seen[parent_index]` already contains this parent's own rows plus every key previously yielded by seeds_of.
-            remaining = rows - seen[parent_index]
-            if not can_cross_collide:
-                novel_count += len(remaining)
+                                    rd = _compact_birth_digest(np.asarray(sub_row, dtype=np.int8).tobytes())
+                                    if rd not in seen_ai:
+                                        rows.add(rd)
+            if any(parent_alias[later] == ai for later in range(parent_index + 1, len(parents))):
+                seen_ai.update(rows)
+            cc = cross_canon_by_parent.get(ai)
+            if cc is None:
+                novel_count += len(rows)
                 continue
-            base = parent_keys[parent_index]
-            for key in remaining:
-                offset = bisect_left(parent_rows[parent_index], key) * width
-                full = base[:offset] + key + base[offset:]
-                if full not in seen_keys:
-                    novel_full.add(full)
-        return novel_count + len(novel_full)
+            hits = rows & cc.keys()
+            novel_count += len(rows) - len(hits)
+            for rd in hits:
+                cd = cc[rd]
+                if cd not in seen_keys:
+                    novel_cross.add(cd)
+        return novel_count + len(novel_cross)
 
     omissions: list[dict] = []
     collected, cut = collect_birth_starts(
@@ -1461,6 +1612,7 @@ def data_births(
         omissions,
         key_of=itemgetter(0),
         count_rest=count_rest,
+        digest_of=_compact_birth_digest,
         reverse=workspace.reverse,
     )
     children = []

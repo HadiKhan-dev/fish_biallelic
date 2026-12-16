@@ -156,6 +156,7 @@ def render(
     painted_junctions_per_morgan: np.ndarray | None = None,
     contamination: Mapping[str, str] | None = None,
     skip_collections: bool = False,
+    input_ids: Sequence[str] | None = None,
 ) -> dict[str, pd.DataFrame | None]:
     """Render numeric rows and text only; never choose or recompute a scientific value."""
     del painted_junctions_per_morgan
@@ -169,6 +170,11 @@ def render(
             result[table] = pd.DataFrame(columns=list(EMPTY_COLUMNS[table]))
             continue
         if table == "second_parent_sets":
+            # Sort the <= N set records before expanding up to N^2 candidate rows (avoids O(N^2 log N) sort).
+            if input_ids is not None and len(values) > 1:
+                rank = {str(name): index for index, name in enumerate(input_ids)}
+                missing = len(rank)
+                values = sorted(values, key=lambda g: rank.get(str(names[g.sample]), missing))
             # The same joint risk repeats on each member row. Each candidate is an alternative to the others.
             result[table] = pd.DataFrame(
                 [(names[g.sample], names[g.anchor], names[j], len(g.candidates), g.set_risk)
@@ -235,7 +241,9 @@ def write_pedigree(
     the sample and its called parents (4.22 QC A)."""
     from .tables import frame_in_input_order
 
-    frames = render(product.views, product.sample_ids, contamination=contamination, skip_collections=True)
+    frames = render(
+        product.views, product.sample_ids, contamination=contamination, skip_collections=True, input_ids=input_ids
+    )
     directory = Path(output) / "pedigree"
     items_path = directory / "cell_items.csv"
     items_path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,7 +253,8 @@ def write_pedigree(
         writer.writerows(_iter_collection_items(frames, product.views, product.sample_ids, input_ids))
 
     def write_table(name):
-        return write_frame(directory / f"{name}.csv", frame_in_input_order(frames[name], input_ids))
+        frame = frames[name] if name == "second_parent_sets" else frame_in_input_order(frames[name], input_ids)
+        return write_frame(directory / f"{name}.csv", frame)
 
     names = [field.name for field in fields(product.views) if field.name in frames and frames[field.name] is not None]
     written = list(map(write_table, names)) if map_work is None else map_work(write_table, names)

@@ -342,8 +342,34 @@ def partition_blocks(
                 qstack.append((node * 2, nl, mid))
             return -1
 
-        # Lazily initialized when a tier first fails: keep failed tiers masked across intact child intervals
-        # and restore only tiers straddling (or containing) a child's [v_lo, v_hi) (plus eps_m-adjacent tiers).
+        def _seg_set_min(seg: list[int], idx: int, val: int) -> None:
+            pos = size + idx
+            seg[pos] = val
+            pos >>= 1
+            while pos:
+                lv = seg[pos * 2]
+                rv = seg[pos * 2 + 1]
+                seg[pos] = lv if lv <= rv else rv
+                pos >>= 1
+
+        def _seg_find_lt(seg: list[int], ql: int, qr: int, limit: int) -> int:
+            if ql >= qr:
+                return -1
+            qstack = [(1, 0, size)]
+            while qstack:
+                node, nl, nr = qstack.pop()
+                if nr <= ql or nl >= qr or seg[node] >= limit:
+                    continue
+                if node >= size:
+                    return node - size
+                mid = (nl + nr) >> 1
+                qstack.append((node * 2 + 1, mid, nr))
+                qstack.append((node * 2, nl, mid))
+            return -1
+
+        # Lazily initialized when a tier first fails: keep failed tiers masked across intact child intervals,
+        # restore only tiers straddling a child's [v_lo, v_hi), and unmask eps_m-adjacent masked tiers inside
+        # [v_lo, v_hi) lazily only when a straddling tier strictly lost its top gap (so right siblings stay masked).
         n_masked = 0
         seg_a: list[int] | None = None
         seg_b: list[int] = []
@@ -359,7 +385,7 @@ def partition_blocks(
             if seg_a is None:
                 seg_a = [-1] * (2 * size)
                 seg_b = [-n_cuts] * (2 * size)
-                seg_gap = [0] * (2 * size)
+                seg_gap = [n_cuts] * (2 * size)
                 gap_order = sorted(range(n_cuts), key=cut_gaps.__getitem__)
                 sorted_gaps = [cut_gaps[i] for i in gap_order]
                 gap_rank = [0] * n_cuts
@@ -376,7 +402,7 @@ def partition_blocks(
             tier_at_gap[r_top] = info_t
             _seg_set_max(seg_a, a_t, b_t)
             _seg_set_max(seg_b, b_t, -a_t)
-            _seg_set_max(seg_gap, r_top, 1)
+            _seg_set_min(seg_gap, r_top, a_t)
             n_masked += 1
             for idx in idxs:
                 _tree_set(idx, -math.inf)
@@ -390,14 +416,14 @@ def partition_blocks(
             tier_at_gap[r_top] = None
             _seg_set_max(seg_a, a_t, -1)
             _seg_set_max(seg_b, b_t, -n_cuts)
-            _seg_set_max(seg_gap, r_top, 0)
+            _seg_set_min(seg_gap, r_top, n_cuts)
             n_masked -= 1
-            return b_t, idxs_t
+            return r_top, idxs_t
 
         out: list[tuple[int, int]] = []
-        stack: list[tuple[int, int, int, int]] = [(s_lo, s_hi, 0, n_cuts)]
+        stack: list[tuple[int, int, int, int, bool]] = [(s_lo, s_hi, 0, n_cuts, False)]
         while stack:
-            lo, hi, c_lo, c_hi = stack.pop()
+            lo, hi, c_lo, c_hi, gap_dirty = stack.pop()
             if (hi - lo) < 2 * m_min or c_lo >= c_hi:
                 out.append((lo, hi))
                 continue
@@ -429,7 +455,18 @@ def partition_blocks(
                 out.append((lo, hi))
                 continue
 
+            check_gap = gap_dirty
+            dropped_upper = -math.inf
             if n_masked > 0 and seg_a is not None:
+                # Left-to-right DFS never revisits cuts < v_lo; discard finished masked tiers permanently so
+                # seg_gap min-a_t queries stay strictly 1-sided (a_t < v_hi) without touching right siblings.
+                while True:
+                    hit_dead = _seg_find_ge(seg_b, 0, v_lo, 1 - n_cuts)
+                    if hit_dead < 0:
+                        break
+                    info_dead = tier_at_b[hit_dead]
+                    assert info_dead is not None
+                    _pop_masked_tier(info_dead)
                 pending_restore: list[tuple[int, list[int]]] = []
                 while True:
                     hit_a = _seg_find_ge(seg_a, 0, v_lo, v_lo)
@@ -445,37 +482,46 @@ def partition_blocks(
                     info_b = tier_at_b[hit_b]
                     assert info_b is not None
                     pending_restore.append(_pop_masked_tier(info_b))
-                while pending_restore:
-                    b_t, idxs_t = pending_restore.pop()
-                    if b_t < v_lo:
-                        continue
-                    g_lo_t = math.inf
+                for r_top, idxs_t in pending_restore:
+                    old_top = sorted_gaps[r_top]
                     g_hi_t = -math.inf
                     for idx in idxs_t:
                         if idx >= v_lo:
                             gv = cut_gaps[idx]
                             _tree_set(idx, gv)
-                            if gv < g_lo_t:
-                                g_lo_t = gv
-                            if gv > g_hi_t:
+                            if idx < v_hi and gv > g_hi_t:
                                 g_hi_t = gv
-                    if eps_m > 0.0 and g_lo_t <= g_hi_t:
-                        pad = 2.0 * math.ulp(max(g_hi_t, eps_m, 1.0)) if (math.isfinite(g_hi_t) and math.isfinite(eps_m)) else 0.0
-                        ql_g = bisect_left(sorted_gaps, g_lo_t - eps_m - pad)
-                        qr_g = bisect_right(sorted_gaps, g_hi_t + eps_m + pad)
-                        while True:
-                            hit_g = _seg_find_ge(seg_gap, ql_g, qr_g, 1)
-                            if hit_g < 0:
-                                break
-                            info_g = tier_at_gap[hit_g]
-                            assert info_g is not None
-                            pending_restore.append(_pop_masked_tier(info_g))
+                    if g_hi_t > -math.inf and g_hi_t < old_top:
+                        check_gap = True
+                        if old_top > dropped_upper:
+                            dropped_upper = old_top
 
             chosen_idxs: list[int] | None = None
             while True:
                 tier_gap = _tree_max(v_lo, v_hi)
                 if tier_gap == -math.inf:
                     break
+                if check_gap and n_masked > 0 and seg_a is not None and eps_m > 0.0 and seg_gap[1] < v_hi:
+                    ref_scale = max(abs(tier_gap), eps_m, 1.0)
+                    if not gap_dirty and math.isfinite(dropped_upper) and abs(dropped_upper) > ref_scale:
+                        ref_scale = abs(dropped_upper)
+                    pad = 2.0 * math.ulp(ref_scale) if (math.isfinite(tier_gap) and math.isfinite(eps_m)) else 0.0
+                    ql_g = bisect_left(sorted_gaps, tier_gap - eps_m - pad)
+                    upper = tier_gap if gap_dirty else min(tier_gap, dropped_upper - eps_m + pad)
+                    qr_g = bisect_right(sorted_gaps, upper)
+                    while ql_g < qr_g:
+                        hit_g = _seg_find_lt(seg_gap, ql_g, qr_g, v_hi)
+                        if hit_g < 0:
+                            break
+                        top_g = sorted_gaps[hit_g]
+                        if top_g != tier_gap and (tier_gap - top_g) > eps_m:
+                            ql_g = bisect_right(sorted_gaps, top_g)
+                            continue
+                        info_g = tier_at_gap[hit_g]
+                        assert info_g is not None
+                        _, idxs_g = _pop_masked_tier(info_g)
+                        for idx in idxs_g:
+                            _tree_set(idx, cut_gaps[idx])
                 tier_idxs = _collect_tier(v_lo, v_hi, tier_gap)
                 tier = [raw_cuts[i] for i in tier_idxs]
                 if _valid_soft_cuts(lo, hi, tier):
@@ -495,14 +541,15 @@ def partition_blocks(
             if chosen_idxs is None:
                 out.append((lo, hi))
                 continue
+            child_dirty = check_gap
             last_idx = chosen_idxs[-1]
-            stack.append((raw_cuts[last_idx], hi, last_idx + 1, v_hi))
+            stack.append((raw_cuts[last_idx], hi, last_idx + 1, v_hi, child_dirty))
             for t in range(len(chosen_idxs) - 1, 0, -1):
                 i_prev = chosen_idxs[t - 1]
                 i_cur = chosen_idxs[t]
-                stack.append((raw_cuts[i_prev], raw_cuts[i_cur], i_prev + 1, i_cur))
+                stack.append((raw_cuts[i_prev], raw_cuts[i_cur], i_prev + 1, i_cur, child_dirty))
             first_idx = chosen_idxs[0]
-            stack.append((lo, raw_cuts[first_idx], v_lo, first_idx))
+            stack.append((lo, raw_cuts[first_idx], v_lo, first_idx, child_dirty))
         return out
 
     soft_segs: list[tuple[int, int]] = []

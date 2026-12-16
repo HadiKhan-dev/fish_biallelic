@@ -56,19 +56,44 @@ from dataclasses import dataclass
 import math
 import os
 import threading
+import warnings
 import weakref
 
 import numpy as np
 from numba import objmode, prange
+from numba.core.errors import NumbaWarning
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 
 from .emissions import centred_likelihoods, predictive_likelihood, robust_log_likelihood
 from .overloads import overloads_for
 
+# `_lookup_cost_index` enters `objmode` strictly on the slow cold-miss path (outside `prange`)
+# to populate the weakref-cached chunk index; suppress only Numba's expected `nogil=True` notice
+# so `-W error` does not abort on warm-cache or cold-miss compiles (T2-62).
+warnings.filterwarnings(
+    "ignore",
+    message=r".*Code running in object mode won't allow parallel execution despite nogil=True\.",
+    category=NumbaWarning,
+    module=r".*science[/\\.]assembly[/\\.]refinement[/\\.](window|guard|acceptance)$",
+)
+
 # Field indices of a window's meta array.
 BASE, LENGTH, FIRST, LAST, FOUNDERS, COST_ORIENT, SITES, RESIDENT = range(8)
 META = 8
+
+
+def _ro_win(win):
+    """Return ``win`` with its four shared input arrays wrapped as zero-copy read-only views (``TUP5``)."""
+    ev, kept, partial, hazards = win[0], win[1], win[2], win[3]
+    if (
+        getattr(getattr(ev, "flags", None), "writeable", False)
+        or getattr(getattr(kept, "flags", None), "writeable", False)
+        or getattr(getattr(partial, "flags", None), "writeable", False)
+        or getattr(getattr(hazards, "flags", None), "writeable", False)
+    ):
+        return (ro_view(ev), ro_view(kept), ro_view(partial), ro_view(hazards), *win[4:])
+    return win
 
 # Per sample-site bytes of a window: codes 0-2 (float64) and one switch cost (float32); codes 3-6 add 32
 # bytes per partial sample-site.
@@ -101,8 +126,6 @@ MEMO_SLOTS = 2048
 _LOCAL_PROBE = 256
 _COST_INDEX_CHUNK = 4096
 _HAZ_LEAF = 64
-_COST_INDEX_MAX_ENTRIES = 8
-_COST_INDEX_MAX_BYTES = 128 << 20
 
 
 @dataclass
@@ -269,7 +292,7 @@ def site_cost(win, s, f, k, r):
     meta = win[8]
     if k >= 0 and meta[COST_ORIENT] == (1 if win[9] else 0):
         return win[7][r, k]
-    return cost_value(win[0], win[1], win[3], s, f, meta[FOUNDERS], win[9])
+    return cost_value(win[0], win[1], win[3], np.int64(s), f, meta[FOUNDERS], win[9])
 
 
 @kernel(overloads=overloads_for(__name__, "skipped"), inline="always", nogil=True)
@@ -304,6 +327,96 @@ def _memo_slot(x0, x1, x2):
     return h & (MEMO_SLOTS - 1)
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_logs_direct_sample(s, s0, ev, kept, partial, logs, plogs, pmap, base, c0, c1):
+    """Fill log evidence for one sample ``s`` across columns ``[c0, c1)`` without memoisation."""
+    r = s - s0
+    v = np.empty(7)
+    for k in range(c0, c1):
+        f = base + k
+        if site_values(ev, kept, partial, s, f, v):
+            logs[r, k, 0] = v[0]
+            logs[r, k, 1] = v[1]
+            logs[r, k, 2] = v[2]
+            slot = pmap[k]
+            if slot >= 0:
+                plogs[r, slot, 0] = v[3]
+                plogs[r, slot, 1] = v[4]
+                plogs[r, slot, 2] = v[5]
+                plogs[r, slot, 3] = v[6]
+        else:
+            logs[r, k, 0] = 0.0
+            logs[r, k, 1] = 0.0
+            logs[r, k, 2] = 0.0
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_logs_memo_sample(s, s0, ev, kept, partial, logs, plogs, pmap, base, c0, c1, has_partial, n_codes):
+    """Fill log evidence for one sample ``s`` across columns ``[c0, c1)`` using a per-sample hash memo."""
+    r = s - s0
+    keys = np.empty((MEMO_SLOTS, 3), np.float32)
+    used = np.zeros(MEMO_SLOTS, np.bool_)
+    found = np.zeros(MEMO_SLOTS, np.bool_)
+    values = np.empty((MEMO_SLOTS, n_codes))
+    v = np.empty(7)
+    for k in range(c0, c1):
+        f = base + k
+        if not kept[f]:
+            logs[r, k, 0] = 0.0
+            logs[r, k, 1] = 0.0
+            logs[r, k, 2] = 0.0
+            continue
+        x0, x1, x2 = ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]
+        if not (0.0 <= x0 < 1.0e6 and 0.0 <= x1 < 1.0e6 and 0.0 <= x2 < 1.0e6):
+            # outside the memo's domain (a centred likelihood is at most 1 / min q, far below 1e6, so the
+            # slot hash stays in int64): computed alone
+            informative = site_values(ev, kept, partial, s, f, v)
+            if informative:
+                logs[r, k, 0] = v[0]
+                logs[r, k, 1] = v[1]
+                logs[r, k, 2] = v[2]
+                slot = pmap[k]
+                if slot >= 0:
+                    plogs[r, slot, 0] = v[3]
+                    plogs[r, slot, 1] = v[4]
+                    plogs[r, slot, 2] = v[5]
+                    plogs[r, slot, 3] = v[6]
+            else:
+                logs[r, k, 0] = 0.0
+                logs[r, k, 1] = 0.0
+                logs[r, k, 2] = 0.0
+            continue
+        h = _memo_slot(x0, x1, x2)
+        if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
+            informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
+            if informative:
+                q0 = np.float64(p0)
+                q1 = np.float64(p1)
+                q2 = np.float64(p2)
+                for c in range(n_codes):
+                    values[h, c] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, c))
+            keys[h, 0] = x0
+            keys[h, 1] = x1
+            keys[h, 2] = x2
+            used[h] = True
+            found[h] = informative
+        if found[h]:
+            logs[r, k, 0] = values[h, 0]
+            logs[r, k, 1] = values[h, 1]
+            logs[r, k, 2] = values[h, 2]
+            if has_partial:
+                slot = pmap[k]
+                if slot >= 0:
+                    plogs[r, slot, 0] = values[h, 3]
+                    plogs[r, slot, 1] = values[h, 4]
+                    plogs[r, slot, 2] = values[h, 5]
+                    plogs[r, slot, 3] = values[h, 6]
+        else:
+            logs[r, k, 0] = 0.0
+            logs[r, k, 1] = 0.0
+            logs[r, k, 2] = 0.0
+
+
 @kernel(overloads=overloads_for(__name__, "_fill_logs"), cache=True, parallel=True, nogil=True)
 def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
     """Codes 0-2 of columns [c0, c1) (forward sites base + c) and codes 3-6 of their partial sites (slots
@@ -318,89 +431,75 @@ def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
             break
     if span < 256:
         for s in prange(s0, s1):
-            r = s - s0
-            v = np.empty(7)
-            for k in range(c0, c1):
-                f = base + k
-                if site_values(ev, kept, partial, s, f, v):
-                    logs[r, k, 0] = v[0]
-                    logs[r, k, 1] = v[1]
-                    logs[r, k, 2] = v[2]
-                    slot = pmap[k]
-                    if slot >= 0:
-                        plogs[r, slot, 0] = v[3]
-                        plogs[r, slot, 1] = v[4]
-                        plogs[r, slot, 2] = v[5]
-                        plogs[r, slot, 3] = v[6]
-                else:
-                    logs[r, k, 0] = 0.0
-                    logs[r, k, 1] = 0.0
-                    logs[r, k, 2] = 0.0
+            _fill_logs_direct_sample(np.int64(s), s0, ev, kept, partial, logs, plogs, pmap, base, c0, c1)
         return
-    n_codes = 7 if has_partial else 3
+    n_codes = np.int64(7 if has_partial else 3)
     for s in prange(s0, s1):
-        r = s - s0
-        keys = np.empty((MEMO_SLOTS, 3), np.float32)
-        used = np.zeros(MEMO_SLOTS, np.bool_)
-        found = np.zeros(MEMO_SLOTS, np.bool_)
-        values = np.empty((MEMO_SLOTS, n_codes))
-        v = np.empty(7)
-        for k in range(c0, c1):
-            f = base + k
-            if not kept[f]:
-                logs[r, k, 0] = 0.0
-                logs[r, k, 1] = 0.0
-                logs[r, k, 2] = 0.0
-                continue
-            x0, x1, x2 = ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]
-            if not (0.0 <= x0 < 1.0e6 and 0.0 <= x1 < 1.0e6 and 0.0 <= x2 < 1.0e6):
-                # outside the memo's domain (a centred likelihood is at most 1 / min q, far below 1e6, so the
-                # slot hash stays in int64): computed alone
-                informative = site_values(ev, kept, partial, s, f, v)
-                if informative:
-                    logs[r, k, 0] = v[0]
-                    logs[r, k, 1] = v[1]
-                    logs[r, k, 2] = v[2]
-                    slot = pmap[k]
-                    if slot >= 0:
-                        plogs[r, slot, 0] = v[3]
-                        plogs[r, slot, 1] = v[4]
-                        plogs[r, slot, 2] = v[5]
-                        plogs[r, slot, 3] = v[6]
-                else:
-                    logs[r, k, 0] = 0.0
-                    logs[r, k, 1] = 0.0
-                    logs[r, k, 2] = 0.0
-                continue
-            h = _memo_slot(x0, x1, x2)
-            if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
-                informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
-                if informative:
-                    q0 = np.float64(p0)
-                    q1 = np.float64(p1)
-                    q2 = np.float64(p2)
-                    for c in range(n_codes):
-                        values[h, c] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, c))
-                keys[h, 0] = x0
-                keys[h, 1] = x1
-                keys[h, 2] = x2
-                used[h] = True
-                found[h] = informative
-            if found[h]:
-                logs[r, k, 0] = values[h, 0]
-                logs[r, k, 1] = values[h, 1]
-                logs[r, k, 2] = values[h, 2]
-                if has_partial:
-                    slot = pmap[k]
-                    if slot >= 0:
-                        plogs[r, slot, 0] = values[h, 3]
-                        plogs[r, slot, 1] = values[h, 4]
-                        plogs[r, slot, 2] = values[h, 5]
-                        plogs[r, slot, 3] = values[h, 6]
-            else:
-                logs[r, k, 0] = 0.0
-                logs[r, k, 1] = 0.0
-                logs[r, k, 2] = 0.0
+        _fill_logs_memo_sample(np.int64(s), s0, ev, kept, partial, logs, plogs, pmap, base, c0, c1, has_partial, n_codes)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_partial_direct_sample(s, s0, ev, kept, partial, plogs, pmap, pcols, n_partial, base):
+    """Fill partial codes 3-6 for one sample ``s`` without memoisation."""
+    r = s - s0
+    v = np.empty(7)
+    for idx in range(n_partial):
+        k = pcols[idx]
+        f = base + k
+        if not partial[f]:
+            continue
+        if site_values(ev, kept, partial, s, f, v):
+            slot = pmap[k]
+            plogs[r, slot, 0] = v[3]
+            plogs[r, slot, 1] = v[4]
+            plogs[r, slot, 2] = v[5]
+            plogs[r, slot, 3] = v[6]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_partial_memo_sample(s, s0, ev, kept, partial, plogs, pmap, pcols, n_partial, base):
+    """Fill partial codes 3-6 for one sample ``s`` using a per-sample hash memo."""
+    r = s - s0
+    keys = np.empty((MEMO_SLOTS, 3), np.float32)
+    used = np.zeros(MEMO_SLOTS, np.bool_)
+    found = np.zeros(MEMO_SLOTS, np.bool_)
+    values = np.empty((MEMO_SLOTS, 4))
+    v = np.empty(7)
+    for idx in range(n_partial):
+        k = pcols[idx]
+        f = base + k
+        if not kept[f] or not partial[f]:
+            continue
+        slot = pmap[k]
+        x0, x1, x2 = ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]
+        if not (0.0 <= x0 < 1.0e6 and 0.0 <= x1 < 1.0e6 and 0.0 <= x2 < 1.0e6):
+            if site_values(ev, kept, partial, s, f, v):
+                plogs[r, slot, 0] = v[3]
+                plogs[r, slot, 1] = v[4]
+                plogs[r, slot, 2] = v[5]
+                plogs[r, slot, 3] = v[6]
+            continue
+        h = _memo_slot(x0, x1, x2)
+        if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
+            informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
+            if informative:
+                q0 = np.float64(p0)
+                q1 = np.float64(p1)
+                q2 = np.float64(p2)
+                values[h, 0] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3))
+                values[h, 1] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4))
+                values[h, 2] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5))
+                values[h, 3] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6))
+            keys[h, 0] = x0
+            keys[h, 1] = x1
+            keys[h, 2] = x2
+            used[h] = True
+            found[h] = informative
+        if found[h]:
+            plogs[r, slot, 0] = values[h, 0]
+            plogs[r, slot, 1] = values[h, 1]
+            plogs[r, slot, 2] = values[h, 2]
+            plogs[r, slot, 3] = values[h, 3]
 
 
 @kernel(overloads=overloads_for(__name__, "_fill_partial"), cache=True, parallel=True, nogil=True)
@@ -410,7 +509,7 @@ def _fill_partial(ev, kept, partial, plogs, pmap, base, s0, s1, c0, c1):
     are present, matching `_fill_logs` with zero cross-call mutable state."""
     if c1 <= c0 or s1 <= s0:
         return
-    n_partial = 0
+    n_partial = np.int64(0)
     for k in range(c0, c1):
         if pmap[k] >= 0:
             n_partial += 1
@@ -424,62 +523,10 @@ def _fill_partial(ev, kept, partial, plogs, pmap, base, s0, s1, c0, c1):
             pos += 1
     if n_partial < 256:
         for s in prange(s0, s1):
-            r = s - s0
-            v = np.empty(7)
-            for idx in range(n_partial):
-                k = pcols[idx]
-                f = base + k
-                if not partial[f]:
-                    continue
-                if site_values(ev, kept, partial, s, f, v):
-                    slot = pmap[k]
-                    plogs[r, slot, 0] = v[3]
-                    plogs[r, slot, 1] = v[4]
-                    plogs[r, slot, 2] = v[5]
-                    plogs[r, slot, 3] = v[6]
+            _fill_partial_direct_sample(np.int64(s), s0, ev, kept, partial, plogs, pmap, pcols, n_partial, base)
         return
     for s in prange(s0, s1):
-        r = s - s0
-        keys = np.empty((MEMO_SLOTS, 3), np.float32)
-        used = np.zeros(MEMO_SLOTS, np.bool_)
-        found = np.zeros(MEMO_SLOTS, np.bool_)
-        values = np.empty((MEMO_SLOTS, 4))
-        v = np.empty(7)
-        for idx in range(n_partial):
-            k = pcols[idx]
-            f = base + k
-            if not kept[f] or not partial[f]:
-                continue
-            slot = pmap[k]
-            x0, x1, x2 = ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]
-            if not (0.0 <= x0 < 1.0e6 and 0.0 <= x1 < 1.0e6 and 0.0 <= x2 < 1.0e6):
-                if site_values(ev, kept, partial, s, f, v):
-                    plogs[r, slot, 0] = v[3]
-                    plogs[r, slot, 1] = v[4]
-                    plogs[r, slot, 2] = v[5]
-                    plogs[r, slot, 3] = v[6]
-                continue
-            h = _memo_slot(x0, x1, x2)
-            if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
-                informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
-                if informative:
-                    q0 = np.float64(p0)
-                    q1 = np.float64(p1)
-                    q2 = np.float64(p2)
-                    values[h, 0] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3))
-                    values[h, 1] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4))
-                    values[h, 2] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5))
-                    values[h, 3] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6))
-                keys[h, 0] = x0
-                keys[h, 1] = x1
-                keys[h, 2] = x2
-                used[h] = True
-                found[h] = informative
-            if found[h]:
-                plogs[r, slot, 0] = values[h, 0]
-                plogs[r, slot, 1] = values[h, 1]
-                plogs[r, slot, 2] = values[h, 2]
-                plogs[r, slot, 3] = values[h, 3]
+        _fill_partial_memo_sample(np.int64(s), s0, ev, kept, partial, plogs, pmap, pcols, n_partial, base)
 
 
 @kernel(overloads=overloads_for(__name__, "_build_hazard_tree"), cache=True, nogil=True)
@@ -505,7 +552,19 @@ def _build_hazard_tree(hazards):
     return tree
 
 
-@kernel(overloads=(), inline="always", nogil=True)
+_build_hazard_tree_kernel = _build_hazard_tree
+
+
+def _build_hazard_tree(hazards):
+    """Iterative power-of-two bottom-up segment tree of `_HAZ_LEAF`-site hazard sums (length `2 * cap`)."""
+    return _build_hazard_tree_kernel(ro_view(hazards))
+
+
+_build_hazard_tree.kernel_declaration = _build_hazard_tree_kernel.kernel_declaration  # type: ignore[attr-defined]
+_build_hazard_tree.overloads = _build_hazard_tree_kernel.overloads  # type: ignore[attr-defined]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
 def _hazard_sum(hazards, tree, leaves, a, b):
     """Canonical sum of `hazards[a:b]` without subtraction in `O(log((b - a) / _HAZ_LEAF))`.
 
@@ -537,7 +596,7 @@ def _hazard_sum(hazards, tree, leaves, a, b):
     return mass
 
 
-@kernel(overloads=(), inline="always", nogil=True)
+@kernel(overloads=(), cache=True, nogil=True)
 def _hazard_sum_direct(hazards, a, b):
     """Stateless canonical sum of `hazards[a:b]` in `O(b - a)` matching `_hazard_sum` bitwise."""
     mass = 0.0
@@ -613,13 +672,28 @@ def _index_cost_samples(ev, kept, todo, prev_inf, next_inf):
         _index_one_sample(ev, kept, todo[idx], sites, chunks, prev_inf, next_inf)
 
 
+_index_cost_samples_kernel = _index_cost_samples
+
+
+def _index_cost_samples(ev, kept, todo, prev_inf, next_inf):
+    """Python boundary normalising ``ev`` and ``kept`` to zero-copy read-only views."""
+    return _index_cost_samples_kernel(ro_view(ev), ro_view(kept), todo, prev_inf, next_inf)
+
+
+_index_cost_samples.kernel_declaration = _index_cost_samples_kernel.kernel_declaration  # type: ignore[attr-defined]
+_index_cost_samples.overloads = _index_cost_samples_kernel.overloads  # type: ignore[attr-defined]
+
+
 def _get_cost_index(
     ev: np.ndarray, kept: np.ndarray, hazards: np.ndarray, missed: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return `(prev_inf, next_inf, haz_tree)` for `(ev, kept, hazards)`, lazily indexing `missed` samples.
 
-    Keyed by array identity with weakref eviction on GC and bounded LRU size; treats `(ev, kept, hazards)` as
-    immutable component evidence matching the `Windows` contract.
+    Keyed by array identity with weakref eviction on GC (lifetime matches the owning `(ev, kept, hazards)`
+    buffers, so concurrent components never thrash an entry cap and large spans never fall back to an
+    uncached `O(N L)` rebuild; `prev_inf`/`next_inf` occupy `<= 0.52%` of `ev.nbytes` for `sites > _LOCAL_PROBE`
+    and `~0.033%` at `L = 1M`). Treats `(ev, kept, hazards)` as immutable component evidence matching the
+    `Windows` contract (ACT-13).
     """
     global _COST_INDEX_SEQ
     samples, sites = int(ev.shape[0]), int(ev.shape[1])
@@ -627,15 +701,6 @@ def _get_cost_index(
     leaves = (sites + _HAZ_LEAF - 1) // _HAZ_LEAF
     haz_cap = 1 << (leaves - 1).bit_length() if leaves > 0 else 0
     nbytes = 2 * samples * chunks * 8 + samples + 2 * haz_cap * 8
-    if nbytes > _COST_INDEX_MAX_BYTES:
-        # Never pin a single entry exceeding the cache byte cap.
-        prev_inf = np.empty((samples, chunks), np.int64)
-        next_inf = np.empty((samples, chunks), np.int64)
-        haz_tree = _build_hazard_tree(hazards)
-        todo = np.ascontiguousarray(np.unique(missed), np.int64)
-        if todo.size:
-            _index_cost_samples(ev, kept, todo, prev_inf, next_inf)
-        return prev_inf, next_inf, haz_tree
     key = (id(ev), id(kept), id(hazards))
     meta_sig = (
         int(ev.ctypes.data),
@@ -701,16 +766,6 @@ def _get_cost_index(
                 lock=threading.Lock(),
             )
             cache[key] = entry
-            while len(cache) > 1:
-                total_bytes = sum(item.nbytes for item in tuple(cache.values()))
-                if len(cache) <= _COST_INDEX_MAX_ENTRIES and total_bytes <= _COST_INDEX_MAX_BYTES:
-                    break
-                oldest_key = next(iter(cache))
-                if oldest_key == key:
-                    break
-                removed = cache.pop(oldest_key, None)
-                if removed is not None:
-                    dropped.append(removed)
     dropped.clear()
     with entry.lock:
         haz_tree = entry.haz_tree
@@ -719,6 +774,8 @@ def _get_cost_index(
             entry.haz_tree = haz_tree
         todo = missed[~entry.indexed[missed]]
         if todo.size:
+            if todo.size > 1 and not bool(np.all(todo[1:] > todo[:-1])):
+                todo = np.unique(todo)
             todo = np.ascontiguousarray(todo, np.int64)
             _index_cost_samples(ev, kept, todo, entry.prev_inf, entry.next_inf)
             entry.indexed[todo] = True
@@ -727,9 +784,281 @@ def _get_cost_index(
 
 @kernel(overloads=(), cache=True, nogil=True)
 def _lookup_cost_index(ev, kept, hazards, missed):
+    """Fetch `(prev_inf, next_inf, haz_tree)` via `objmode` on the cold-miss path outside `prange`.
+
+    Retaining the `objmode` bridge preserves the 10-field `Windows` tuple ABI across `storage.py`
+    and `overloads.py`; its expected `NumbaWarning` under `nogil=True` is filtered narrowly at import
+    (T2-62). Removing `objmode` altogether requires attaching pre-allocated index arrays to `Windows`
+    and accepting `:ro` on `kept`/`hazards` across all declared window overloads.
+    """
     with objmode(prev_inf="int64[:, ::1]", next_inf="int64[:, ::1]", haz_tree="float64[::1]"):
         prev_inf, next_inf, haz_tree = _get_cost_index(ev, kept, hazards, missed)
     return prev_inf, next_inf, haz_tree
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _collect_unique_missed(stream_bound, samples, n_miss):
+    """Return sorted unique sample indices where ``stream_bound[i] == -2``."""
+    raw_missed = np.empty(n_miss, np.int64)
+    pos = 0
+    for i in range(len(samples)):
+        if stream_bound[i] == -2:
+            raw_missed[pos] = samples[i]
+            pos += 1
+    if n_miss <= 1:
+        return raw_missed
+    m_ord = np.argsort(raw_missed, kind="mergesort")
+    missed = np.empty(n_miss, np.int64)
+    u_cnt = 0
+    for m_i in range(n_miss):
+        sv = raw_missed[m_ord[m_i]]
+        if u_cnt == 0 or sv != missed[u_cnt - 1]:
+            missed[u_cnt] = sv
+            u_cnt += 1
+    return missed[:u_cnt]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _lookup_prev_site(ev, kept, prev_inf, next_inf, s, stop, m0):
+    """Largest informative forward site strictly before ``stop`` for sample ``s`` using chunk index ``m0``."""
+    p = prev_inf[s, m0]
+    if p < stop:
+        return p
+    nx = next_inf[s, m0]
+    if nx >= stop:
+        return prev_inf[s, m0 - 1] if m0 > 0 else np.int64(-1)
+    k = stop - 1
+    while k > nx and not informative_at(ev, kept, s, k):
+        k -= 1
+    return k
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _lookup_next_site(ev, kept, prev_inf, next_inf, s, stop, m1, chunks, sites_total):
+    """Smallest informative forward site at or after ``stop`` for sample ``s`` using chunk index ``m1``."""
+    nx = next_inf[s, m1]
+    if nx >= stop:
+        return nx
+    p = prev_inf[s, m1]
+    if p < stop:
+        return next_inf[s, m1 + 1] if m1 + 1 < chunks else sites_total
+    k = stop
+    while k < p and not informative_at(ev, kept, s, k):
+        k += 1
+    return k
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _resolve_stream_bounds(ev, kept, hazards, samples, lo, sites_total, reverse_win):
+    """Resolve the nearest informative forward site outside a streamed stretch starting at `lo`.
+
+    For `not reverse_win`, returns the largest informative site in `[0, lo)` (`-1` if none); for
+    `reverse_win`, returns the smallest informative site in `[sites_total - lo, sites_total)`
+    (`sites_total` if none). Uses a `_LOCAL_PROBE` local scan and hoists one `_lookup_cost_index`
+    call for all misses outside `prange` (matching `_fill_costs` and `guard.py`).
+    """
+    n = len(samples)
+    stream_bound = np.empty(n, np.int64)
+    haz_tree = np.empty(0, np.float64)
+    haz_leaves = np.int64(0)
+    if n == 0:
+        return stream_bound, haz_tree, haz_leaves
+    if not reverse_win:
+        if lo <= 0:
+            for i in range(n):
+                stream_bound[i] = -1
+            return stream_bound, haz_tree, haz_leaves
+        stop = lo - _LOCAL_PROBE if lo > _LOCAL_PROBE else np.int64(0)
+        for i in prange(n):
+            s = samples[i]
+            k = lo - 1
+            while k >= stop and not informative_at(ev, kept, s, k):
+                k -= 1
+            stream_bound[i] = -2 if (k < stop and stop > 0) else k
+        n_miss = np.int64(0)
+        for i in range(n):
+            if stream_bound[i] == -2:
+                n_miss += 1
+        if n_miss > 0:
+            missed = _collect_unique_missed(stream_bound, samples, n_miss)
+            prev_inf, next_inf, haz_tree = _lookup_cost_index(ev, kept, hazards, missed)
+            haz_leaves = np.int64(haz_tree.shape[0] >> 1)
+            m0 = np.int64((stop - 1) // _COST_INDEX_CHUNK)
+            for i in prange(n):
+                if stream_bound[i] == -2:
+                    stream_bound[i] = _lookup_prev_site(ev, kept, prev_inf, next_inf, samples[i], stop, m0)
+        return stream_bound, haz_tree, haz_leaves
+    f_hi_scan = sites_total - lo
+    if f_hi_scan >= sites_total:
+        for i in range(n):
+            stream_bound[i] = sites_total
+        return stream_bound, haz_tree, haz_leaves
+    stop = f_hi_scan + _LOCAL_PROBE if f_hi_scan + _LOCAL_PROBE < sites_total else sites_total
+    for i in prange(n):
+        s = samples[i]
+        nx = f_hi_scan
+        while nx < stop and not informative_at(ev, kept, s, nx):
+            nx += 1
+        stream_bound[i] = -2 if (nx >= stop and stop < sites_total) else nx
+    n_miss = np.int64(0)
+    for i in range(n):
+        if stream_bound[i] == -2:
+            n_miss += 1
+    if n_miss > 0:
+        missed = _collect_unique_missed(stream_bound, samples, n_miss)
+        prev_inf, next_inf, haz_tree = _lookup_cost_index(ev, kept, hazards, missed)
+        haz_leaves = np.int64(haz_tree.shape[0] >> 1)
+        chunks = np.int64(next_inf.shape[1])
+        m1 = np.int64(stop // _COST_INDEX_CHUNK)
+        for i in prange(n):
+            if stream_bound[i] == -2:
+                stream_bound[i] = _lookup_next_site(ev, kept, prev_inf, next_inf, samples[i], stop, m1, chunks, sites_total)
+    return stream_bound, haz_tree, haz_leaves
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_costs_fwd0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1, lo, K):
+    """Forward switch costs for sample ``s`` starting at site 0 (no prior-site probe)."""
+    r = s - s0
+    seen = False
+    mass = 0.0
+    last = np.int64(-1)
+    for f in range(f0, f1):
+        if seen and f - last <= _LOCAL_PROBE:
+            mass += hazards[f]
+        if not informative_at(ev, kept, s, f):
+            costs[r, f - base] = np.inf
+            continue
+        if not seen:
+            costs[r, f - base] = np.inf
+        elif last == f - 1:
+            costs[r, f - base] = unit[f - lo]
+        else:
+            if f - last > _LOCAL_PROBE:
+                mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+            costs[r, f - base] = gap_cost(mass, K)
+        seen = True
+        mass = 0.0
+        last = f
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_costs_fwd_sample(
+    s, s0, ev, kept, hazards, costs, unit, bound, prev_inf, next_inf, haz_tree, haz_leaves, base, f0, f1, lo, stop, m0, K
+):
+    """Forward switch costs for sample ``s`` across interior slice ``[f0, f1)``."""
+    r = s - s0
+    b = bound[r]
+    if b == -2:
+        i = _lookup_prev_site(ev, kept, prev_inf, next_inf, s, stop, m0)
+        seen = i >= 0
+        mass = 0.0
+        need_pre_mass = seen
+    else:
+        i = b
+        seen = i >= 0
+        mass = 0.0
+        if seen:
+            for t in range(i + 1, f0):
+                mass += hazards[t]
+        need_pre_mass = False
+    last = i
+    for f in range(f0, f1):
+        if seen and not need_pre_mass and f - last <= _LOCAL_PROBE:
+            mass += hazards[f]
+        if not informative_at(ev, kept, s, f):
+            costs[r, f - base] = np.inf
+            continue
+        if not seen:
+            costs[r, f - base] = np.inf
+        elif last == f - 1:
+            costs[r, f - base] = unit[f - lo]
+        else:
+            if need_pre_mass:
+                mass = _hazard_sum(hazards, haz_tree, haz_leaves, i + 1, f + 1)
+                need_pre_mass = False
+            elif f - last > _LOCAL_PROBE:
+                mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+            costs[r, f - base] = gap_cost(mass, K)
+        seen = True
+        mass = 0.0
+        last = f
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_costs_rev0_sample(s, s0, ev, kept, hazards, costs, unit, base, f0, f1, lo, sites, K):
+    """Reversed switch costs for sample ``s`` ending at ``sites`` (no trailing-site probe)."""
+    r = s - s0
+    nxt = sites
+    for f in range(f1 - 1, f0 - 1, -1):
+        if not informative_at(ev, kept, s, f):
+            costs[r, f - base] = np.inf
+            continue
+        if nxt >= sites:
+            costs[r, f - base] = np.inf
+        elif nxt == f + 1:
+            costs[r, f - base] = unit[nxt - lo]
+        elif nxt - f > _LOCAL_PROBE:
+            costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
+        else:
+            mass = 0.0
+            for t in range(f + 1, nxt + 1):
+                mass += hazards[t]
+            costs[r, f - base] = gap_cost(mass, K)
+        nxt = f
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _fill_costs_rev_sample(
+    s,
+    s0,
+    ev,
+    kept,
+    hazards,
+    costs,
+    unit,
+    bound,
+    prev_inf,
+    next_inf,
+    haz_tree,
+    haz_leaves,
+    base,
+    f0,
+    f1,
+    lo,
+    stop,
+    m1,
+    chunks,
+    sites,
+    K,
+):
+    """Reversed switch costs for sample ``s`` across interior slice ``[f0, f1)``."""
+    r = s - s0
+    b = bound[r]
+    if b == -2:
+        nxt = _lookup_next_site(ev, kept, prev_inf, next_inf, s, stop, m1, chunks, sites)
+        from_idx = True
+    else:
+        nxt = b
+        from_idx = False
+    for f in range(f1 - 1, f0 - 1, -1):
+        if not informative_at(ev, kept, s, f):
+            costs[r, f - base] = np.inf
+            continue
+        if nxt >= sites:
+            costs[r, f - base] = np.inf
+        elif nxt == f + 1:
+            costs[r, f - base] = unit[nxt - lo]
+        elif from_idx and nxt >= f1:
+            costs[r, f - base] = gap_cost(_hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1), K)
+        elif nxt - f > _LOCAL_PROBE:
+            costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
+        else:
+            mass = 0.0
+            for t in range(f + 1, nxt + 1):
+                mass += hazards[t]
+            costs[r, f - base] = gap_cost(mass, K)
+        nxt = f
 
 
 @kernel(overloads=overloads_for(__name__, "_fill_costs"), cache=True, parallel=True, nogil=True)
@@ -741,8 +1070,8 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
     `_LOCAL_PROBE` resolve via the lazy chunked `prev_inf`/`next_inf` index and zero-subtraction canonical
     dyadic hazard tree in `O(1)` chunk lookup + `O(log L)` hazard sum (matching `cost_value`, resident
     fills, and `boundary_costs` bitwise via `_hazard_sum_direct`)."""
-    sites = len(kept)
-    f0, f1 = base + c0, base + c1
+    sites = np.int64(len(kept))
+    f0, f1 = np.int64(base + c0), np.int64(base + c1)
     rows = s1 - s0
     if f1 <= f0 or rows <= 0 or sites == 0:
         return
@@ -756,38 +1085,15 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
     if not reverse:
         if f0 == 0:
             for s in prange(s0, s1):
-                r = s - s0
-                seen = False
-                mass = 0.0
-                last = -1
-                for f in range(f0, f1):
-                    if seen and f - last <= _LOCAL_PROBE:
-                        mass += hazards[f]
-                    if not informative_at(ev, kept, s, f):
-                        costs[r, f - base] = np.inf
-                        continue
-                    if not seen:
-                        costs[r, f - base] = np.inf
-                    elif last == f - 1:
-                        costs[r, f - base] = unit[f - lo]
-                    else:
-                        if f - last > _LOCAL_PROBE:
-                            mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-                        costs[r, f - base] = gap_cost(mass, K)
-                    seen = True
-                    mass = 0.0
-                    last = f
+                _fill_costs_fwd0_sample(np.int64(s), s0, ev, kept, hazards, costs, unit, base, f0, f1, lo, K)
             return
-        stop = max(0, f0 - _LOCAL_PROBE)
+        stop = np.int64(max(np.int64(0), f0 - _LOCAL_PROBE))
         bound = np.empty(rows, np.int64)
         for s in prange(s0, s1):
             i = f0 - 1
             while i >= stop and not informative_at(ev, kept, s, i):
                 i -= 1
-            if i < stop and stop > 0:
-                bound[s - s0] = -2
-            else:
-                bound[s - s0] = i
+            bound[s - s0] = -2 if (i < stop and stop > 0) else i
         n_miss = 0
         for r in range(rows):
             if bound[r] == -2:
@@ -804,87 +1110,25 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
             prev_inf = np.empty((0, 0), np.int64)
             next_inf = np.empty((0, 0), np.int64)
             haz_tree = np.empty(0, np.float64)
-        haz_leaves = haz_tree.shape[0] >> 1
-        m0 = (stop - 1) // _COST_INDEX_CHUNK if stop > 0 else 0
+        haz_leaves = np.int64(haz_tree.shape[0] >> 1)
+        m0 = np.int64((stop - 1) // _COST_INDEX_CHUNK if stop > 0 else 0)
         for s in prange(s0, s1):
-            r = s - s0
-            b = bound[r]
-            if b == -2:
-                p = prev_inf[s, m0]
-                if p < stop:
-                    i = p
-                else:
-                    n = next_inf[s, m0]
-                    if n >= stop:
-                        i = prev_inf[s, m0 - 1] if m0 > 0 else -1
-                    else:
-                        i = stop - 1
-                        while i > n and not informative_at(ev, kept, s, i):
-                            i -= 1
-                seen = i >= 0
-                mass = 0.0
-                need_pre_mass = seen
-            else:
-                i = b
-                seen = i >= 0
-                mass = 0.0
-                if seen:
-                    for t in range(i + 1, f0):
-                        mass += hazards[t]
-                need_pre_mass = False
-            last = i
-            for f in range(f0, f1):
-                if seen and not need_pre_mass and f - last <= _LOCAL_PROBE:
-                    mass += hazards[f]
-                if not informative_at(ev, kept, s, f):
-                    costs[r, f - base] = np.inf
-                    continue
-                if not seen:
-                    costs[r, f - base] = np.inf
-                elif last == f - 1:
-                    costs[r, f - base] = unit[f - lo]
-                else:
-                    if need_pre_mass:
-                        mass = _hazard_sum(hazards, haz_tree, haz_leaves, i + 1, f + 1)
-                        need_pre_mass = False
-                    elif f - last > _LOCAL_PROBE:
-                        mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-                    costs[r, f - base] = gap_cost(mass, K)
-                seen = True
-                mass = 0.0
-                last = f
+            _fill_costs_fwd_sample(
+                np.int64(s), s0, ev, kept, hazards, costs, unit, bound, prev_inf, next_inf, haz_tree, haz_leaves,
+                base, f0, f1, lo, stop, m0, K,
+            )
         return
     if f1 >= sites:
         for s in prange(s0, s1):
-            r = s - s0
-            nxt = sites
-            for f in range(f1 - 1, f0 - 1, -1):
-                if not informative_at(ev, kept, s, f):
-                    costs[r, f - base] = np.inf
-                    continue
-                if nxt >= sites:
-                    costs[r, f - base] = np.inf
-                elif nxt == f + 1:
-                    costs[r, f - base] = unit[nxt - lo]
-                elif nxt - f > _LOCAL_PROBE:
-                    costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
-                else:
-                    mass = 0.0
-                    for t in range(f + 1, nxt + 1):
-                        mass += hazards[t]
-                    costs[r, f - base] = gap_cost(mass, K)
-                nxt = f
+            _fill_costs_rev0_sample(np.int64(s), s0, ev, kept, hazards, costs, unit, base, f0, f1, lo, sites, K)
         return
-    stop = min(sites, f1 + _LOCAL_PROBE)
+    stop = np.int64(min(sites, f1 + _LOCAL_PROBE))
     bound = np.empty(rows, np.int64)
     for s in prange(s0, s1):
         nxt = f1
         while nxt < stop and not informative_at(ev, kept, s, nxt):
             nxt += 1
-        if nxt >= stop and stop < sites:
-            bound[s - s0] = -2
-        else:
-            bound[s - s0] = nxt
+        bound[s - s0] = -2 if (nxt >= stop and stop < sites) else nxt
     n_miss = 0
     for r in range(rows):
         if bound[r] == -2:
@@ -901,46 +1145,14 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
         prev_inf = np.empty((0, 0), np.int64)
         next_inf = np.empty((0, 0), np.int64)
         haz_tree = np.empty(0, np.float64)
-    haz_leaves = haz_tree.shape[0] >> 1
-    chunks = next_inf.shape[1]
-    m1 = stop // _COST_INDEX_CHUNK if stop < sites else 0
+    haz_leaves = np.int64(haz_tree.shape[0] >> 1)
+    chunks = np.int64(next_inf.shape[1])
+    m1 = np.int64(stop // _COST_INDEX_CHUNK if stop < sites else 0)
     for s in prange(s0, s1):
-        r = s - s0
-        b = bound[r]
-        if b == -2:
-            n = next_inf[s, m1]
-            if n >= stop:
-                nxt = n
-            else:
-                p = prev_inf[s, m1]
-                if p < stop:
-                    nxt = next_inf[s, m1 + 1] if m1 + 1 < chunks else sites
-                else:
-                    nxt = stop
-                    while nxt < p and not informative_at(ev, kept, s, nxt):
-                        nxt += 1
-            from_idx = True
-        else:
-            nxt = b
-            from_idx = False
-        for f in range(f1 - 1, f0 - 1, -1):
-            if not informative_at(ev, kept, s, f):
-                costs[r, f - base] = np.inf
-                continue
-            if nxt >= sites:
-                costs[r, f - base] = np.inf
-            elif nxt == f + 1:
-                costs[r, f - base] = unit[nxt - lo]
-            elif from_idx and nxt >= f1:
-                costs[r, f - base] = gap_cost(_hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1), K)
-            elif nxt - f > _LOCAL_PROBE:
-                costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
-            else:
-                mass = 0.0
-                for t in range(f + 1, nxt + 1):
-                    mass += hazards[t]
-                costs[r, f - base] = gap_cost(mass, K)
-            nxt = f
+        _fill_costs_rev_sample(
+            np.int64(s), s0, ev, kept, hazards, costs, unit, bound, prev_inf, next_inf, haz_tree, haz_leaves,
+            base, f0, f1, lo, stop, m1, chunks, sites, K,
+        )
 
 
 @kernel(overloads=overloads_for(__name__, "_shift"), cache=True, parallel=True, nogil=True)
@@ -1043,22 +1255,23 @@ def refill(win, f0, f1, s0, s1):
     meta[COST_ORIENT] = orient
     if length == 0:
         return
+    zero = np.int64(0)
     if reuse:
         if keep0 > f0:
-            _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, 0, keep0 - f0)
+            _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, zero, keep0 - f0)
         if f1 > keep1:
             _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, keep1 - f0, f1 - f0)
         if slot and not reuse_plogs:
             _fill_partial(ev, kept, partial, plogs, pmap, f0, s0, s1, keep0 - f0, keep1 - f0)
     else:
-        _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, 0, f1 - f0)
+        _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, zero, f1 - f0)
     if reuse_costs:
         if keep0 > f0:
-            _fill_costs(ev, kept, hazards, costs, f0, s0, s1, 0, keep0 - f0, founders, reverse)
+            _fill_costs(ev, kept, hazards, costs, f0, s0, s1, zero, keep0 - f0, founders, reverse)
         if f1 > keep1:
             _fill_costs(ev, kept, hazards, costs, f0, s0, s1, keep1 - f0, f1 - f0, founders, reverse)
     else:
-        _fill_costs(ev, kept, hazards, costs, f0, s0, s1, 0, f1 - f0, founders, reverse)
+        _fill_costs(ev, kept, hazards, costs, f0, s0, s1, zero, f1 - f0, founders, reverse)
 
 
 @kernel(overloads=overloads_for(__name__, "cover"), cache=True, nogil=True)
@@ -1108,7 +1321,7 @@ def cover(win, lo, hi, s0, s1, backward):
         f0 = max(0, req_lo)
         f1 = min(sites, f0 + size)
         f0 = max(0, f1 - size)
-    refill(win, f0, f1, s0, s1)
+    refill(win, np.int64(f0), np.int64(f1), np.int64(s0), np.int64(s1))
 
 
 @kernel(overloads=overloads_for(__name__, "stretch"), inline="always", nogil=True)
@@ -1134,42 +1347,61 @@ def stretch_back(offsets, b0, b1, limit):
 # ------------------------------------------------------------------ whole-component scans of the evidence
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _boundary_costs_sample(s, ev, kept, hazards, offsets, blocks, K, out):
+    """Fill boundary-entering forward switch costs for sample ``s``."""
+    seen = False
+    mass = 0.0
+    last = np.int64(-1)
+    c = 0
+    for f in range(offsets[blocks]):
+        if seen and f - last <= _LOCAL_PROBE:
+            mass += hazards[f]
+        if not informative_at(ev, kept, s, f):
+            continue
+        if c < blocks + 1 and offsets[c] <= f:
+            if seen:
+                if f - last > _LOCAL_PROBE:
+                    mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+                value = np.float32(gap_cost(mass, K))
+            else:
+                value = np.float32(np.inf)
+            while c < blocks + 1 and offsets[c] <= f:
+                out[c, s] = value
+                c += 1
+        seen = True
+        mass = 0.0
+        last = f
+    while c < blocks + 1:
+        out[c, s] = np.inf
+        c += 1
+
+
 @kernel(overloads=overloads_for(__name__, "boundary_costs"), cache=True, parallel=True, nogil=True)
 def boundary_costs(ev, kept, hazards, offsets, founders):
     """float64 (B + 1, S): the forward switch cost (K = founders) entering each sample's first informative site
     at or after every block boundary (+inf when there is none, or it is the sample's first).
     Only the costs of these boundary sites are computed."""
-    blocks = len(offsets) - 1
+    blocks = np.int64(len(offsets) - 1)
     samples = ev.shape[0]
     K = float(founders)
     out = np.empty((blocks + 1, samples))
     for s in prange(samples):
-        seen = False
-        mass = 0.0
-        last = -1
-        c = 0
-        for f in range(offsets[blocks]):
-            if seen and f - last <= _LOCAL_PROBE:
-                mass += hazards[f]
-            if not informative_at(ev, kept, s, f):
-                continue
-            if c < blocks + 1 and offsets[c] <= f:
-                if seen:
-                    if f - last > _LOCAL_PROBE:
-                        mass = _hazard_sum_direct(hazards, last + 1, f + 1)
-                    value = np.float32(gap_cost(mass, K))
-                else:
-                    value = np.float32(np.inf)
-                while c < blocks + 1 and offsets[c] <= f:
-                    out[c, s] = value
-                    c += 1
-            seen = True
-            mass = 0.0
-            last = f
-        while c < blocks + 1:
-            out[c, s] = np.inf
-            c += 1
+        _boundary_costs_sample(np.int64(s), ev, kept, hazards, offsets, blocks, K, out)
     return out
+
+
+_boundary_costs_kernel = boundary_costs
+
+
+def boundary_costs(ev, kept, hazards, offsets, founders):
+    """Python boundary normalising shared inputs to zero-copy read-only views."""
+    return _boundary_costs_kernel(ro_view(ev), ro_view(kept), ro_view(hazards), ro_view(offsets), founders)
+
+
+boundary_costs.__doc__ = _boundary_costs_kernel.__doc__
+boundary_costs.kernel_declaration = _boundary_costs_kernel.kernel_declaration  # type: ignore[attr-defined]
+boundary_costs.overloads = _boundary_costs_kernel.overloads  # type: ignore[attr-defined]
 
 
 # ------------------------------------------------------------------ windows of a workspace
@@ -1207,13 +1439,7 @@ __all__ = [
 ]
 
 
-@kernel(
-    overloads=(
-        "f32[3]:?, b[1], i64[1]",
-        "f32[3]:ro, b[1]:ro, i64[1]:?",
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads="f32[3]:ro, b[1]:ro, i64[1]:ro", cache=True, parallel=True, nogil=True)
 def block_informative(ev, kept, offsets):
     """bool (B, S): whether sample s has at least one informative kept site in block b."""
     blocks = len(offsets) - 1
@@ -1230,6 +1456,18 @@ def block_informative(ev, kept, offsets):
     return out
 
 
+_block_informative_kernel = block_informative
+
+
+def block_informative(ev, kept, offsets):
+    """bool (B, S): whether sample s has at least one informative kept site in block b."""
+    return _block_informative_kernel(ro_view(ev), ro_view(kept), ro_view(offsets))
+
+
+block_informative.kernel_declaration = _block_informative_kernel.kernel_declaration  # type: ignore[attr-defined]
+block_informative.overloads = _block_informative_kernel.overloads  # type: ignore[attr-defined]
+
+
 @kernel(overloads=overloads_for(__name__, "informative_samples"), cache=True, parallel=True, nogil=True)
 def informative_samples(ev, kept):
     """bool (S,): samples with evidence at one of the component's objective sites. Every other sample's F_s is
@@ -1244,26 +1482,64 @@ def informative_samples(ev, kept):
     return result
 
 
+_informative_samples_kernel = informative_samples
+
+
+def informative_samples(ev, kept):
+    """Python boundary normalising shared inputs to zero-copy read-only views."""
+    return _informative_samples_kernel(ro_view(ev), ro_view(kept))
+
+
+informative_samples.__doc__ = _informative_samples_kernel.__doc__
+informative_samples.kernel_declaration = _informative_samples_kernel.kernel_declaration  # type: ignore[attr-defined]
+informative_samples.overloads = _informative_samples_kernel.overloads  # type: ignore[attr-defined]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _map_normaliser_sample(ev, kept, hazards, sites, founders, s):
+    """Panel-independent max-path normaliser of sample ``s``."""
+    seen = False
+    mass = 0.0
+    last = np.int64(-1)
+    total = 0.0
+    for j in range(sites):
+        if seen and j - last <= _LOCAL_PROBE:
+            mass += hazards[j]
+        if not informative_at(ev, kept, s, j):
+            continue
+        if seen:
+            if j - last > _LOCAL_PROBE:
+                mass = _hazard_sum_direct(hazards, last + 1, j + 1)
+            total += 2.0 * math.log1p(-(-math.expm1(-mass)) * (1.0 - 1.0 / founders))  # noqa: B002 - stay term
+        else:
+            total = -2.0 * math.log(founders)
+            seen = True
+        mass = 0.0
+        last = j
+    return total
+
+
 @kernel(overloads=overloads_for(__name__, "map_normalisers"), cache=True, parallel=True, nogil=True)
 def map_normalisers(ev, kept, hazards, founders):
     """float64 (S,) panel-independent terms of every sample's max-path score: -2 log K at its first informative
-    site (the uniform start), 2 log(1 - rho (1 - 1/K)) at every later one (0 without evidence)."""
-    samples, sites = ev.shape[0], ev.shape[1]
+    site (the uniform start), 2 log(1 - rho (1 - 1/K)) at every later one (0 without evidence). Gaps exceeding
+    `_LOCAL_PROBE` use canonical dyadic `_HAZ_LEAF` reduction (`_hazard_sum_direct`), matching `_fill_costs` and
+    `boundary_costs` (T2-66)."""
+    samples, sites = ev.shape[0], np.int64(ev.shape[1])
     out = np.zeros(samples)
     for s in prange(samples):
-        seen = False
-        mass = 0.0
-        total = 0.0
-        for j in range(sites):
-            if seen:
-                mass += hazards[j]
-            if not informative_at(ev, kept, s, j):
-                continue
-            if seen:
-                total += 2.0 * math.log1p(-(-math.expm1(-mass)) * (1.0 - 1.0 / founders))  # noqa: B002 - stay term
-            else:
-                total = -2.0 * math.log(founders)
-                seen = True
-            mass = 0.0
-        out[s] = total
+        out[s] = _map_normaliser_sample(ev, kept, hazards, sites, founders, np.int64(s))
     return out
+
+
+_map_normalisers_kernel = map_normalisers
+
+
+def map_normalisers(ev, kept, hazards, founders):
+    """Python boundary normalising shared inputs to zero-copy read-only views."""
+    return _map_normalisers_kernel(ro_view(ev), ro_view(kept), ro_view(hazards), founders)
+
+
+map_normalisers.__doc__ = _map_normalisers_kernel.__doc__
+map_normalisers.kernel_declaration = _map_normalisers_kernel.kernel_declaration  # type: ignore[attr-defined]
+map_normalisers.overloads = _map_normalisers_kernel.overloads  # type: ignore[attr-defined]

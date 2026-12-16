@@ -195,29 +195,80 @@ def write_contig_tables(output, family, parts):
     return written
 
 
-def _json_finite(value):
-    """Sanitize non-finite floats (NaN, ±inf) recursively to None for strict RFC 8259 JSON."""
+def _json_finite(value, *, _seen: dict[int, tuple[Any, Any]] | None = None):
+    """Sanitize non-finite floats (NaN, ±inf) recursively to None for strict RFC 8259 JSON.
+
+    Returns unchanged ``dict``/``list``/``tuple`` nodes by identity and memoizes shared containers
+    with strong references so DAG inputs are never re-walked or duplicated during sanitization.
+    """
     from collections.abc import Mapping
 
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, np.generic):
-        item = value.item()
-        return item if not isinstance(item, float) or math.isfinite(item) else None
-    if isinstance(value, Mapping):
-        return {key: _json_finite(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_finite(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return _json_finite(value.tolist())
-    return value
+    memo: dict[int, tuple[Any, Any]] = {} if _seen is None else _seen
+
+    def clean(node: Any) -> Any:
+        if isinstance(node, float):
+            return node if math.isfinite(node) else None
+        if node is None or isinstance(node, (str, int, bool)):
+            return node
+        if isinstance(node, np.generic):
+            item = node.item()
+            return item if not isinstance(item, float) or math.isfinite(item) else None
+        if isinstance(node, Mapping):
+            if not node:
+                return node if isinstance(node, dict) else {}
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            if isinstance(node, dict):
+                out_dict: dict[Any, Any] | None = None
+                for k, item in node.items():
+                    cleaned = clean(item)
+                    if out_dict is not None:
+                        out_dict[k] = cleaned
+                    elif cleaned is not item:
+                        out_dict = {}
+                        for prev_k, prev_v in node.items():
+                            if prev_k == k:
+                                break
+                            out_dict[prev_k] = prev_v
+                        out_dict[k] = cleaned
+                out: Any = node if out_dict is None else out_dict
+            else:
+                out = {k: clean(item) for k, item in node.items()}
+            memo[key] = (node, out)
+            return out
+        if isinstance(node, (list, tuple)):
+            if not node:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            out_list: list[Any] | None = None
+            for idx, item in enumerate(node):
+                cleaned = clean(item)
+                if out_list is not None:
+                    out_list.append(cleaned)
+                elif cleaned is not item:
+                    out_list = list(node[:idx])
+                    out_list.append(cleaned)
+            out = node if out_list is None else (tuple(out_list) if isinstance(node, tuple) else out_list)
+            memo[key] = (node, out)
+            return out
+        if isinstance(node, np.ndarray):
+            return clean(node.tolist())
+        return node
+
+    return clean(value)
 
 
 def write_json(path, value) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_path(path) as temporary:
-        temporary.write_text(json.dumps(_json_finite(value), indent=2, allow_nan=False) + "\n")
+    with atomic_path(path) as temporary, temporary.open("w", encoding="utf-8") as handle:
+        json.dump(_json_finite(value), handle, indent=2, allow_nan=False)
+        handle.write("\n")
     return path
 
 
@@ -244,12 +295,11 @@ def write_site_miss(output, fit) -> list[Path]:
     directory = Path(output) / "founder_refit"
     if fit is None:
         return []
-    rows = [
-        dict(contig=contig, position=int(position), direction="ALT" if rate > 0 else "REF", rate=abs(float(rate)),
-             loss_weight=float(weight))
+    rows = (
+        (contig, int(position), "ALT" if rate > 0 else "REF", abs(float(rate)), float(weight))
         for contig, part in fit["contigs"].items()
         for position, rate, weight in zip(part["positions"], part["rates"], part["weight"], strict=True)
-    ]
+    )
     shares = dict(zip(fit["classes"], (float(x) for x in fit["shares"]), strict=True))
     sites = dict(zip(fit["classes"], (int(x) for x in fit["class_sites"]), strict=True))
     summary = dict(
@@ -261,7 +311,7 @@ def write_site_miss(output, fit) -> list[Path]:
         share_guard_reached=bool(fit["capped"]), homozygote_factor=float(fit["homozygote_factor"]),
     )
     return [
-        write_rows(directory / "site_miss.csv", rows, columns=SITE_MISS_COLUMNS),
+        write_text_table(directory / "site_miss.csv", SITE_MISS_COLUMNS, rows),
         write_rows(directory / "site_miss_fit.csv", [summary], columns=SITE_MISS_FIT_COLUMNS),
     ]
 
@@ -291,11 +341,22 @@ def frame_in_input_order(frame, input_ids: Sequence[str] | None, column: str = "
     ``input_ids`` is None or it has no ``column``."""
     if input_ids is None or column not in getattr(frame, "columns", ()):
         return frame
-    position = {str(name): index for index, name in enumerate(input_ids)}
-    keys: np.ndarray = np.asarray([position.get(str(name), len(position)) for name in frame[column]], dtype=np.int64)
-    order = np.argsort(keys, kind="stable")
-    if np.array_equal(order, np.arange(len(order))):
+    n_rows = len(frame)
+    if n_rows <= 1:
         return frame
+    position = {str(name): index for index, name in enumerate(input_ids)}
+    missing = len(position)
+    keys: np.ndarray = np.asarray([position.get(str(name), missing) for name in frame[column]], dtype=np.int64)
+    if bool(np.all(keys[:-1] <= keys[1:])):
+        return frame
+    n_buckets = max(len(input_ids), missing) + 1
+    if n_rows > n_buckets:
+        buckets: list[list[int]] = [[] for _ in range(n_buckets)]
+        for row_idx, bucket in enumerate(keys.tolist()):
+            buckets[bucket].append(row_idx)
+        order: Any = [row_idx for group in buckets if group for row_idx in group]
+    else:
+        order = np.argsort(keys, kind="stable")
     return frame.iloc[order].reset_index(drop=True)
 
 

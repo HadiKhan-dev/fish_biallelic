@@ -213,6 +213,147 @@ class Encoded:
         self.spool.close()
 
 
+class _SpoolSlice:
+    """Read-only slice over a shared batch spill file (matches a rolled SpooledTemporaryFile)."""
+
+    __slots__ = ("_handle", "_start", "_length", "_pos")
+    _rolled = True
+
+    def __init__(self, handle: Any, start: int, length: int) -> None:
+        self._handle = handle
+        self._start = start
+        self._length = length
+        self._pos = 0
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._length + offset
+        else:
+            raise ValueError(f"unsupported whence: {whence!r}")
+        if target < 0:
+            raise ValueError("negative seek position")
+        self._pos = min(target, self._length)
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._length - self._pos
+        if remaining <= 0:
+            return b""
+        count = remaining if size is None or size < 0 else min(size, remaining)
+        self._handle.seek(self._start + self._pos)
+        data = self._handle.read(count)
+        self._pos += len(data)
+        return data
+
+    def close(self) -> None:
+        pass
+
+
+class _RelativeWriter:
+    """Append view at an offset inside a shared batch spill file, tracking relative length and CRC32."""
+
+    __slots__ = ("_handle", "written", "crc")
+
+    def __init__(self, handle: Any, start: int) -> None:
+        self._handle = handle
+        self._handle.seek(start)
+        self.written = 0
+        self.crc = 0
+
+    def write(self, data: Any) -> int:
+        if not data:
+            return 0
+        self.crc = zlib.crc32(data, self.crc)
+        count = self._handle.write(data)
+        self.written += count
+        return count
+
+    def tell(self) -> int:
+        return self.written
+
+
+class _BatchSpool:
+    """Encode a batch with cumulative in-memory spool bytes capped at ``_SPOOL_BYTES`` and <= 1 spill FD."""
+
+    def __init__(self, file: CheckpointFile, *, nthreads=None, clevel=None, budget: int | None = None) -> None:
+        self._nthreads = codec.cpu_threads(file.nthreads if nthreads is None else nthreads)
+        self._clevel = file.clevel if clevel is None else int(clevel)
+        self._remaining = max(0, int(_SPOOL_BYTES if budget is None else budget))
+        self._spill: Any = None
+        self._spill_end = 0
+        self._mem_spools: list[Any] = []
+
+    def __enter__(self) -> _BatchSpool:
+        return self
+
+    def _ensure_spill(self) -> Any:
+        if self._spill is None:
+            self._spill = tempfile.TemporaryFile(mode="w+b")
+        return self._spill
+
+    def encode(self, payload: Any) -> Encoded:
+        if isinstance(payload, Encoded):
+            return payload
+        if self._remaining > 0:
+            spool = tempfile.SpooledTemporaryFile(max_size=self._remaining, mode="w+b")
+            try:
+                metadata_offset, n_buffers, decoded = codec.encode(spool, payload, self._nthreads, self._clevel)
+                stored_bytes, crc = _spool_crc(spool)
+            except BaseException:
+                spool.close()
+                raise
+            if not getattr(spool, "_rolled", False):
+                self._remaining = max(0, self._remaining - stored_bytes)
+                self._mem_spools.append(spool)
+                return Encoded(spool, metadata_offset, n_buffers, decoded, stored_bytes, crc)
+            # Consolidate rolled records into one shared spill file so M-item batches never open M FDs.
+            try:
+                spill = self._ensure_spill()
+                start = self._spill_end
+                spill.seek(start)
+                spool.seek(0)
+                while chunk := spool.read(_COPY_BYTES):
+                    spill.write(chunk)
+                self._spill_end = start + stored_bytes
+                self._remaining = 0
+            finally:
+                spool.close()
+            return Encoded(
+                _SpoolSlice(spill, start, stored_bytes), metadata_offset, n_buffers, decoded, stored_bytes, crc
+            )
+        spill = self._ensure_spill()
+        start = self._spill_end
+        writer = _RelativeWriter(spill, start)
+        metadata_offset, n_buffers, decoded = codec.encode(writer, payload, self._nthreads, self._clevel)
+        self._spill_end = start + writer.written
+        return Encoded(
+            _SpoolSlice(spill, start, writer.written), metadata_offset, n_buffers, decoded, writer.written, writer.crc
+        )
+
+    def __exit__(self, *exc: Any) -> None:
+        spools = self._mem_spools
+        self._mem_spools = []
+        spill = self._spill
+        self._spill = None
+        for spool in spools:
+            try:
+                spool.close()
+            except OSError:
+                pass
+        if spill is not None:
+            try:
+                spill.close()
+            except OSError:
+                pass
+
+
 class RecordInfo:
     """Index entry of one committed record; reading it needs no payload access.
 
@@ -931,6 +1072,14 @@ def _pwritev_all(fd, buffers, offset):
     return offset
 
 
+class _RetryWithSharedLock(Exception):
+    """Internal signal to release index.lock, synchronize via LOCK_SH, and retry _refresh once."""
+
+    def __init__(self, handle=None):
+        super().__init__()
+        self.handle = handle
+
+
 class CheckpointFile:
     """One append-only container: a run's ``run.ckpt`` or a contig's file.
 
@@ -982,26 +1131,99 @@ class CheckpointFile:
             if not index.verified:
                 index.reset(None)
 
+    @staticmethod
+    def _is_retryable_crc_error(err: ValueError) -> bool:
+        msg = str(err)
+        return "record CRC mismatch" in msg or "corrupt batch TOC" in msg
+
+    def _sync_shared_lock(self, fd: int | None = None) -> None:
+        """Synchronize with any concurrent writer's LOCK_EX without holding ``index.lock``."""
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            try:
+                pass
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        try:
+            with open(self.path, "rb") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                try:
+                    pass
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except FileNotFoundError:
+            pass
+
+    @contextmanager
+    def _refreshed_lock(self, index, *, verify: bool = False):
+        """Acquire ``index.lock`` with a fresh index, dropping it around any LOCK_SH CRC-mismatch retry.
+
+        Preserves the global lock order ``flock -> index.lock`` so a concurrent writer holding
+        ``LOCK_EX`` while waiting on ``index.lock`` can never deadlock against a retrying reader.
+        """
+        for attempt in (0, 1):
+            index.lock.acquire()
+            keep_locked = False
+            retry_handle = None
+            try:
+                if verify and not index.verified:
+                    index.reset(None)
+                self._refresh(index, allow_lock_retry=(attempt == 0))
+                keep_locked = True
+            except _RetryWithSharedLock as retry:
+                retry_handle = retry.handle
+            finally:
+                if not keep_locked:
+                    index.lock.release()
+            if keep_locked:
+                try:
+                    yield
+                finally:
+                    index.lock.release()
+                return
+            if retry_handle is not None:
+                try:
+                    self._sync_shared_lock(retry_handle.fileno())
+                finally:
+                    retry_handle.close()
+            else:
+                self._sync_shared_lock()
+
     def _refresh_reads(self) -> None:
         """Refresh the index up to the end of data as reads see it (defeating a lagging st_size attribute)."""
         index = _index(self.path)
-        with index.lock:
+        for attempt in (0, 1):
+            sync_fd = -1
+            with index.lock:
+                try:
+                    fd = os.open(self.path, os.O_RDONLY)
+                except FileNotFoundError:
+                    index.reset(None)
+                    return
+                try:
+                    self._refresh(index, fd, allow_lock_retry=(attempt == 0))
+                    return
+                except _RetryWithSharedLock:
+                    sync_fd = fd
+                    fd = -1
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
             try:
-                fd = os.open(self.path, os.O_RDONLY)
-            except FileNotFoundError:
-                index.reset(None)
-                return
-            try:
-                self._refresh(index, fd)
+                self._sync_shared_lock(sync_fd)
             finally:
-                os.close(fd)
+                os.close(sync_fd)
 
-    def _refresh(self, index, fd=None):
+    def _refresh(self, index, fd=None, *, allow_lock_retry: bool = False):
         """Bring the index up to the file's current complete records (index lock held).
 
         ``fd``: the descriptor used to establish the end of data as reads see it (_data_end), never taken
         from a possibly lagging size attribute; also refuses any unverified status-index snapshot.
         Without it the size attribute bounds the scan, and a reader may see the file one append behind.
+        ``allow_lock_retry``: callers that do not hold ``flock`` (via ``_refreshed_lock`` or
+        ``_refresh_reads``) pass ``True`` on their first attempt so a transient Format-2 CRC mismatch
+        signals ``_RetryWithSharedLock`` instead of calling blocking ``flock(LOCK_SH)`` under ``index.lock``.
         Tracks ``(st_dev, st_ino)`` plus the 16-byte ``file_identity`` embedded in ``_FILE_HEADER`` so
         ext4 inode reuse resets stale cache entries while keeping zero extra opens on warm unchanged
         containers and preserving lagging-``st_size`` tolerance for the same file.
@@ -1059,25 +1281,22 @@ class CheckpointFile:
             elif size == 0:
                 index._from_fork = False
                 return 0
-            index._from_fork = False
 
             if size > index.end:
-                if fd is None:
+                scan_fd = fd
+                if scan_fd is None:
                     if opened is None:
                         opened = open(self.path, "rb")
-                    try:
-                        _scan(index, opened.fileno(), size, self.path)
-                    except ValueError as err:
-                        if "record CRC mismatch" not in str(err) and "corrupt batch TOC" not in str(err):
-                            raise
-                        # Retry once after synchronizing with any concurrent writer's LOCK_EX (multi-RPC NFS/Lustre).
-                        fcntl.flock(opened.fileno(), fcntl.LOCK_SH)
-                        fcntl.flock(opened.fileno(), fcntl.LOCK_UN)
-                        status = os.fstat(opened.fileno())
-                        size = max(status.st_size, index.end)
-                        _scan(index, opened.fileno(), size, self.path)
-                else:
-                    _scan(index, fd, size, self.path)
+                    scan_fd = opened.fileno()
+                try:
+                    _scan(index, scan_fd, size, self.path)
+                except ValueError as err:
+                    if allow_lock_retry and self._is_retryable_crc_error(err):
+                        handle = opened
+                        opened = None
+                        raise _RetryWithSharedLock(handle) from err
+                    raise
+            index._from_fork = False
             index.stat_size = max(status.st_size, index.end)
             index.ctime_ns = status.st_ctime_ns
             index.mtime_ns = status.st_mtime_ns
@@ -1089,14 +1308,12 @@ class CheckpointFile:
 
     def _lookup_many(self, keys):
         index = _index(self.path)
-        with index.lock:
-            self._refresh(index)
+        with self._refreshed_lock(index):
             return {key: index.records.get(key) for key in keys}
 
     def _records_snapshot(self):
         index = _index(self.path)
-        with index.lock:
-            self._refresh(index)
+        with self._refreshed_lock(index):
             return dict(index.records), index.verified
 
     def _records(self):
@@ -1117,8 +1334,7 @@ class CheckpointFile:
     def info(self, key) -> RecordInfo | None:
         # One lookup in the refreshed index, not a copy of it (a contig holds ~10^4 records, looked up per read).
         index = _index(self.path)
-        with index.lock:
-            self._refresh(index)
+        with self._refreshed_lock(index):
             return index.records.get(key)
 
     def get(self, key, *, nthreads=None, items=None, out=None, path=()):
@@ -1135,16 +1351,16 @@ class CheckpointFile:
         return self._read(info, self.nthreads if nthreads is None else nthreads, items, out, path=path)
 
     @contextmanager
-    def open_arrays(self, key, items, *, nthreads=None, path=()):
+    def open_arrays(self, key, items, *, nthreads=None, path=(), cache_bytes: int | None = None):
         """Read selected C-contiguous numeric arrays by bounded windows while this context is open."""
         info = self.info(key)
         if info is None:
             raise KeyError(f"{self.label}: no checkpoint record {key!r}")
-        with self._open_arrays(info, items, nthreads=nthreads, path=path) as reader:
+        with self._open_arrays(info, items, nthreads=nthreads, path=path, cache_bytes=cache_bytes) as reader:
             yield reader
 
     @contextmanager
-    def _open_arrays(self, info, items, *, nthreads=None, path=(), check=None):
+    def _open_arrays(self, info, items, *, nthreads=None, path=(), check=None, cache_bytes: int | None = None):
         """Open windows against the caller's immutable record snapshot."""
         from .slices import ArrayReader
 
@@ -1161,6 +1377,7 @@ class CheckpointFile:
                 f"{self.label}:{info.key}",
                 path=path,
                 check=check,
+                cache_bytes=cache_bytes,
             )
             try:
                 yield reader
@@ -1170,6 +1387,28 @@ class CheckpointFile:
     def _read(self, info, nthreads, items=None, out=None, *, path=(), metadata_only=False, check=None):
         with open(self.path, "rb") as handle:
             return self._decode(handle, info, nthreads, items, out, path=path, metadata_only=metadata_only, check=check)
+
+    def _array_shapes(self, info, items, *, nthreads=None, path=(), check=None) -> dict[str, tuple[int, ...]]:
+        """Read ``{item: shape}`` from record metadata placeholders without scanning or decoding buffer groups."""
+        with open(self.path, "rb") as handle:
+            return codec.item_shapes(
+                handle,
+                info.payload_end,
+                info.payload_offset + info.metadata_offset,
+                info.n_buffers,
+                tuple(items),
+                codec.cpu_threads(self.nthreads if nthreads is None else nthreads),
+                f"{self.label}:{info.key}",
+                path=path,
+                check=check,
+            )
+
+    def array_shapes(self, key, items, *, nthreads=None, path=()) -> dict[str, tuple[int, ...]]:
+        """Return ``{item: shape}`` for selected array entries without scanning or decoding any buffer group."""
+        info = self.info(key)
+        if info is None:
+            raise KeyError(f"{self.label}: no checkpoint record {key!r}")
+        return self._array_shapes(info, items, nthreads=nthreads, path=path)
 
     def _decode(self, handle, info, nthreads, items=None, out=None, *, path=(), metadata_only=False, check=None):
         nthreads = codec.cpu_threads(nthreads)
@@ -1223,6 +1462,10 @@ class CheckpointFile:
             raise
         return Encoded(spool, metadata_offset, n_buffers, decoded, stored_bytes, crc)
 
+    def _encode_batch(self, *, nthreads=None, clevel=None, budget: int | None = None) -> _BatchSpool:
+        """Context manager encoding many payloads under one shared ``_SPOOL_BYTES`` RAM cap and <= 1 spill FD."""
+        return _BatchSpool(self, nthreads=nthreads, clevel=clevel, budget=budget)
+
     def _prepare_physical_key(self, key: str) -> str:
         phys = self.physical_key(key) if hasattr(self, "physical_key") else str(key)
         key_bytes = phys.encode()
@@ -1254,16 +1497,25 @@ class CheckpointFile:
             if not key_bytes or len(key_bytes) > _MAX_KEY_BYTES:
                 raise ValueError(f"invalid checkpoint record key: {key!r}")
             prepared_keys.append((str(key), self._prepare_physical_key(key)))
-        with ExitStack() as stack:
-            group_entries = [
-                (
-                    logical_key,
-                    phys_key,
-                    None,
+        if len(entries) == 1:
+            (logical_key, phys_key) = prepared_keys[0]
+            payload = entries[0][1]
+            with (
+                ExitStack() as stack
+            ):
+                enc = (
                     payload
                     if isinstance(payload, Encoded)
-                    else stack.enter_context(self.encode(payload, nthreads=nthreads, clevel=clevel)),
+                    else stack.enter_context(self.encode(payload, nthreads=nthreads, clevel=clevel))
                 )
+                group_entries = [(logical_key, phys_key, None, enc)]
+                if not self._group_commit_enabled:
+                    with self._append_lock() as (fd, index):
+                        return self._append_many(fd, index, [(logical_key, enc)], None, None)
+                return self._commit_group(tuple(group_entries), check_derivations=False)
+        with self._encode_batch(nthreads=nthreads, clevel=clevel) as batch:
+            group_entries = [
+                (logical_key, phys_key, None, batch.encode(payload))
                 for (logical_key, phys_key), (_key, payload) in zip(prepared_keys, entries, strict=True)
             ]
             if not self._group_commit_enabled:
@@ -1289,7 +1541,7 @@ class CheckpointFile:
 
     def _gc_prefix(self) -> tuple[str, str]:
         directory, basename = os.path.split(self.path)
-        return directory, f".{basename}.gc."
+        return os.path.join(directory, f".{basename}.gc"), ""
 
     def _gc_pending_path(self) -> str:
         directory, prefix = self._gc_prefix()
@@ -1300,6 +1552,13 @@ class CheckpointFile:
         try:
             fd = os.open(pending_path, os.O_CREAT | os.O_WRONLY, 0o666)
             os.close(fd)
+        except FileNotFoundError:
+            try:
+                os.makedirs(os.path.dirname(pending_path), exist_ok=True)
+                fd = os.open(pending_path, os.O_CREAT | os.O_WRONLY, 0o666)
+                os.close(fd)
+            except OSError:
+                pass
         except OSError:
             pass
 
@@ -1422,7 +1681,7 @@ class CheckpointFile:
         if stale:
             if fd is not None:
                 with index.lock:
-                    self._refresh(index, fd)
+                    self._refresh(index, fd, allow_lock_retry=False)
             else:
                 self._refresh_reads()
         return infos
@@ -1438,7 +1697,7 @@ class CheckpointFile:
     def _refresh_and_recover_locked(self, fd, index) -> None:
         """Refresh index from ``fd``, discard a genuine torn tail, and mark existing records durable."""
         with index.lock:
-            size = self._refresh(index, fd)
+            size = self._refresh(index, fd, allow_lock_retry=False)
             if index.header is None:
                 raise ValueError(f"{self.path}: not a checkpoint container (missing header)")
             if size > index.end:
@@ -1482,11 +1741,12 @@ class CheckpointFile:
                 pass
             batch_bytes = sum(self._encoded_size(enc) for _, _, _, enc in leader_entries)
             try:
-                peer_names = sorted(
-                    entry.name
-                    for entry in os.scandir(directory)
-                    if entry.name.startswith(prefix) and entry.name.endswith(".req.tmp")
-                )
+                with os.scandir(directory) as entries:
+                    peer_names = sorted(
+                        entry.name
+                        for entry in entries
+                        if (not prefix or entry.name.startswith(prefix)) and entry.name.endswith(".req.tmp")
+                    )
             except OSError:
                 peer_names = []
             for name in peer_names:
@@ -1662,10 +1922,8 @@ class CheckpointFile:
 
         index = _index(self.path)
         # Lockless pre-refresh outside flock so cold workers never scan megabytes while blocking peers.
-        with index.lock:
-            if not index.verified:
-                index.reset(None)
-            self._refresh(index)
+        with self._refreshed_lock(index, verify=True):
+            pass
 
         # Fast uncontended attempt: non-blocking append_lock + non-blocking flock.
         got_thread_lock = index.append_lock.acquire(blocking=False)
@@ -1705,9 +1963,14 @@ class CheckpointFile:
         req_path = os.path.join(directory, f"{prefix}{token}.req.tmp")
         done_path = os.path.join(directory, f"{prefix}{token}.done.tmp")
         try:
+            os.makedirs(directory, exist_ok=True)
             self._write_gc_request(stage_path, req_path, entries, check_derivations)
             self._touch_gc_pending()
         except OSError:
+            try:
+                os.unlink(req_path)
+            except OSError:
+                pass
             # Staging failed (e.g. read-only dir): fall back to ordinary blocking append lock.
             with self._append_lock() as (blk_fd, blk_index):
                 phys_index = getattr(blk_index, "physical", blk_index)
@@ -1716,16 +1979,19 @@ class CheckpointFile:
         wait_start = time.perf_counter()
         delay = 0.0005
         fd = None
+        served = False
         try:
             while True:
                 done_result = self._consume_gc_done(done_path)
                 if done_result is not None:
+                    served = True
                     _record_publish_time("lock_wait_seconds", time.perf_counter() - wait_start)
                     return self._apply_gc_done(index, done_result)
                 if index.append_lock.acquire(blocking=False):
                     try:
                         done_result = self._consume_gc_done(done_path)
                         if done_result is not None:
+                            served = True
                             _record_publish_time("lock_wait_seconds", time.perf_counter() - wait_start)
                             return self._apply_gc_done(index, done_result)
                         if not os.path.exists(self.path):
@@ -1741,11 +2007,13 @@ class CheckpointFile:
                             try:
                                 done_result = self._consume_gc_done(done_path)
                                 if done_result is not None:
+                                    served = True
                                     return self._apply_gc_done(index, done_result, fd=fd)
                                 try:
                                     os.unlink(req_path)
                                 except FileNotFoundError:
                                     pass
+                                served = True
                                 return self._execute_group_locked(
                                     fd, index, entries, check_derivations, sweep_peers=True
                                 )
@@ -1762,6 +2030,12 @@ class CheckpointFile:
         finally:
             if fd is not None:
                 os.close(fd)
+            if not served:
+                for path in (req_path, done_path):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
 
     def put_once(self, key, payload, *, nthreads=None):
         """Bind ``key`` to a JSON-compatible payload, exactly once; return the bound payload.
@@ -1785,11 +2059,24 @@ class CheckpointFile:
     def _create(self):
         """Publish a new container with its complete header (atomic: link)."""
         directory = os.path.dirname(self.path)
-        os.makedirs(directory, exist_ok=True)
         temporary = os.path.join(
             directory, f".{os.path.basename(self.path)}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp"
         )
-        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        fd = -1
+        for attempt in range(6):
+            if directory:
+                try:
+                    os.makedirs(directory, exist_ok=True)
+                except FileNotFoundError:
+                    if attempt == 5:
+                        raise
+                    continue
+            try:
+                fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                break
+            except FileNotFoundError:
+                if attempt == 5:
+                    raise
         try:
             try:
                 _pwrite_all(fd, _file_header(self.kind, self.name, os.urandom(16)), 0)
@@ -1813,10 +2100,8 @@ class CheckpointFile:
         """
         index = _index(self.path)
         if os.path.exists(self.path):
-            with index.lock:
-                if not index.verified:
-                    index.reset(None)
-                self._refresh(index)
+            with self._refreshed_lock(index, verify=True):
+                pass
         fd = None
         try:
             with _timed_lock(index.append_lock):
@@ -1900,13 +2185,21 @@ class CheckpointFile:
         count = len(prepared)
         if count > 0xFFFFFFFF:
             raise ValueError(f"checkpoint batch exceeds maximum item count ({count})")
-        with ExitStack() as stack:
+        with (
+            self._encode_batch(nthreads=nthreads, clevel=clevel)
+            if count > 1
+            else ExitStack()
+        ) as spool_ctx:
             encoded_items: list[tuple[bytes, Encoded]] = [
                 (
                     key_bytes,
-                    payload
-                    if isinstance(payload, Encoded)
-                    else stack.enter_context(self.encode(payload, nthreads=nthreads, clevel=clevel)),
+                    spool_ctx.encode(payload)
+                    if isinstance(spool_ctx, _BatchSpool)
+                    else (
+                        payload
+                        if isinstance(payload, Encoded)
+                        else spool_ctx.enter_context(self.encode(payload, nthreads=nthreads, clevel=clevel))
+                    ),
                 )
                 for key_bytes, payload in prepared
             ]

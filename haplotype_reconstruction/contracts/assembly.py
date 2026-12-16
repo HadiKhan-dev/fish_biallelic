@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from ..core.errors import InputError
 from ..core.ties import TieCensus, TieCounts
 from .genetic_map import ChromosomeGeneticMap
 from .panels import ComponentPanel, FounderComponent, PreparedPanel
-from .roles import freeze_record_arrays, record_field, schema_field
+from .roles import freeze_record_arrays, freeze_value, record_field, require_schema, schema_field
 
 if TYPE_CHECKING:
     from ..science.assembly.count_rule.parameters import CountRuleParameters
@@ -318,6 +319,7 @@ class ReleaseFamily:
     count_unverified: bool | None = record_field("diagnostic", default=None)
     cause: str | None = record_field("state", default=None)
     domain_size: int | None = record_field("state", default=None)
+    combinations_capped: bool | None = record_field("diagnostic", default=None)
     evaluated: int | None = record_field("state", default=None)
     scope: Any = record_field("state", default=None)
     source_count_key: Any = record_field("state", default=None)
@@ -569,9 +571,31 @@ class ReleaseSegment:
     called_alleles: int = record_field("report")
     missing_alleles: int = record_field("report")
     withheld_unobserved_alleles: int = record_field("report")
+    ambiguity_indices: tuple[int, ...] = record_field("call", default=())
+    continuation_unverified_indices: tuple[int, ...] = record_field("call", default=())
+    count_unverified_indices: tuple[int, ...] = record_field("diagnostic", default=())
 
     def __post_init__(self) -> None:
         freeze_record_arrays(self)
+
+    @classmethod
+    def _from_frozen(cls, **kwargs: Any) -> ReleaseSegment:
+        """Construct a segment whose metadata tuples already share frozen contig-level records."""
+        seg = object.__new__(cls)
+        set_ = object.__setattr__
+        pos = kwargs["positions"]
+        if isinstance(pos, np.ndarray) and pos.flags.writeable:
+            pos = pos.view()
+            pos.flags.writeable = False
+            kwargs["positions"] = pos
+        calls = kwargs["calls"]
+        if isinstance(calls, np.ndarray) and calls.flags.writeable:
+            calls = calls.view()
+            calls.flags.writeable = False
+            kwargs["calls"] = calls
+        for name, value in kwargs.items():
+            set_(seg, name, value)
+        return seg
 
 
 @dataclass(frozen=True)
@@ -601,6 +625,302 @@ class FounderIdentityFlag:
     status: str = record_field("report", default="diagnostic_only")
 
 
+_RELEASE_RECORD_CHANNELS = ("ambiguity", "continuation_unverified", "count_unverified")
+_RELEASE_SEGMENT_REQUIRED = frozenset(
+    (
+        "positions",
+        "calls",
+        "source_component",
+        "segment_index",
+        "block_start",
+        "block_stop",
+        "source_founder_rows",
+        "ambiguity",
+        "continuation_unverified",
+        "count_unverified",
+        "withheld_ambiguous_alleles",
+        "r5_withheld_rows",
+        "first_position",
+        "last_position",
+        "markers",
+        "called_alleles",
+        "missing_alleles",
+        "withheld_unobserved_alleles",
+    )
+)
+_RELEASE_SEGMENT_OPTIONAL = frozenset(f"{name}_indices" for name in _RELEASE_RECORD_CHANNELS)
+_RELEASE_REQUIRED = frozenset(
+    (
+        "schema",
+        "segments",
+        "carrier_withheld_by_component",
+        "unobserved_founder_alleles",
+        "founder_continuity_breaks",
+        "assembly_ambiguous_alleles",
+        "assembly_ambiguity_metadata",
+        "assembly_continuation_unverified_records",
+        "assembly_count_unverified_records",
+        "identity_flags",
+        "refit_ambiguous_alleles",
+        "work_counters",
+        "status",
+    )
+)
+_RELEASE_OPTIONAL = frozenset(f"{name}_records" for name in _RELEASE_RECORD_CHANNELS)
+
+
+def compact_overflow_release(overflow: Mapping[str, Any]) -> dict[str, Any]:
+    """Hoist repeated ``source_anchor`` and ``source_multiplicities`` vectors out of ``local_groups``."""
+    groups = overflow.get("local_groups")
+    if not isinstance(groups, (list, tuple)) or not groups:
+        return dict(overflow)
+    anchors: list[list[int]] = []
+    anchor_by_id: dict[int, tuple[Any, int]] = {}
+    anchor_by_val: dict[tuple[int, ...], int] = {}
+    existing_anchors = overflow.get("source_anchors")
+    if existing_anchors is not None:
+        if not isinstance(existing_anchors, (list, tuple)):
+            raise InputError("overflow_release anchor/multiplicity tables must be sequences")
+        for raw_a in existing_anchors:
+            val_a = tuple(int(x) for x in raw_a)
+            idx_a = len(anchors)
+            anchors.append(list(val_a))
+            anchor_by_val.setdefault(val_a, idx_a)
+            anchor_by_id[id(raw_a)] = (raw_a, idx_a)
+    mults: list[list[int]] = []
+    mult_by_id: dict[int, tuple[Any, int]] = {}
+    mult_by_val: dict[tuple[int, ...], int] = {}
+    existing_mults = overflow.get("source_multiplicities_table")
+    if existing_mults is not None:
+        if not isinstance(existing_mults, (list, tuple)):
+            raise InputError("overflow_release anchor/multiplicity tables must be sequences")
+        for raw_m0 in existing_mults:
+            val_m0 = tuple(int(x) for x in raw_m0)
+            idx_m0 = len(mults)
+            mults.append(list(val_m0))
+            mult_by_val.setdefault(val_m0, idx_m0)
+            mult_by_id[id(raw_m0)] = (raw_m0, idx_m0)
+    compacted_groups: list[dict[str, Any]] = []
+    extracted_anchor = False
+    extracted_mult = False
+    for entry in groups:
+        if not isinstance(entry, Mapping):
+            compacted_groups.append(entry)
+            continue
+        item = dict(entry)
+        if "source_anchor" in item:
+            raw = item.pop("source_anchor")
+            cached = anchor_by_id.get(id(raw))
+            if cached is not None and cached[0] is raw:
+                idx = cached[1]
+            else:
+                val = tuple(int(x) for x in raw)
+                idx = anchor_by_val.get(val)
+                if idx is None:
+                    idx = len(anchors)
+                    anchors.append(list(val))
+                    anchor_by_val[val] = idx
+                anchor_by_id[id(raw)] = (raw, idx)
+            item["source_anchor_index"] = idx
+            extracted_anchor = True
+        if "source_multiplicities" in item:
+            raw_m = item.pop("source_multiplicities")
+            cached_m = mult_by_id.get(id(raw_m))
+            if cached_m is not None and cached_m[0] is raw_m:
+                midx = cached_m[1]
+            else:
+                val_m = tuple(int(x) for x in raw_m)
+                midx = mult_by_val.get(val_m)
+                if midx is None:
+                    midx = len(mults)
+                    mults.append(list(val_m))
+                    mult_by_val[val_m] = midx
+                mult_by_id[id(raw_m)] = (raw_m, midx)
+            item["source_multiplicities_index"] = midx
+            extracted_mult = True
+        compacted_groups.append(item)
+    out = dict(overflow)
+    out["local_groups"] = compacted_groups
+    if extracted_anchor:
+        out["source_anchors"] = anchors
+    if extracted_mult:
+        out["source_multiplicities_table"] = mults
+    return out
+
+
+def compact_continuation_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Compact an inline ``overflow_release`` inside one continuation-unverified record without mutating input."""
+    overflow = record.get("overflow_release")
+    if isinstance(overflow, Mapping) and overflow.get("local_groups"):
+        return {**record, "overflow_release": compact_overflow_release(overflow)}
+    return record
+
+
+def _expand_continuation_record(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Restore shared immutable ``source_anchor``/``source_multiplicities`` tuples on a decoded record."""
+    from .payload import _FrozenDict
+
+    overflow = record.get("overflow_release")
+    if not isinstance(overflow, Mapping):
+        return record
+    has_anchors = "source_anchors" in overflow
+    has_mults = "source_multiplicities_table" in overflow
+    if not has_anchors and not has_mults:
+        return record
+    anchors = overflow.get("source_anchors", ())
+    mults = overflow.get("source_multiplicities_table", ())
+    if not isinstance(anchors, tuple) or not isinstance(mults, tuple):
+        raise InputError("overflow_release anchor/multiplicity tables must be sequences")
+    groups = overflow.get("local_groups", ())
+    if not isinstance(groups, tuple):
+        raise InputError("overflow_release local_groups must be a sequence")
+    expanded_groups = []
+    n_anchors = len(anchors)
+    n_mults = len(mults)
+    for entry in groups:
+        if not isinstance(entry, Mapping):
+            expanded_groups.append(entry)
+            continue
+        item = dict(entry)
+        if "source_anchor_index" in item:
+            idx = item.pop("source_anchor_index")
+            if type(idx) is not int or not 0 <= idx < n_anchors:
+                raise InputError(f"overflow_release source_anchor_index {idx!r} out of range")
+            item["source_anchor"] = anchors[idx]
+        if "source_multiplicities_index" in item:
+            midx = item.pop("source_multiplicities_index")
+            if type(midx) is not int or not 0 <= midx < n_mults:
+                raise InputError(f"overflow_release source_multiplicities_index {midx!r} out of range")
+            item["source_multiplicities"] = mults[midx]
+        expanded_groups.append(_FrozenDict(item))
+    expanded_overflow = {
+        k: v for k, v in overflow.items() if k not in ("source_anchors", "source_multiplicities_table")
+    }
+    expanded_overflow["local_groups"] = tuple(expanded_groups)
+    out = dict(record)
+    out["overflow_release"] = _FrozenDict(expanded_overflow)
+    return _FrozenDict(out)
+
+
+def _records_equal(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    from .payload import _stored_equal
+
+    return _stored_equal(left, right)
+
+
+def _validate_channel_indices(
+    indices: Any,
+    table: tuple[Mapping[str, Any], ...],
+    inline: tuple[Mapping[str, Any], ...],
+    name: str,
+) -> tuple[int, ...]:
+    if not isinstance(indices, (list, tuple)):
+        raise InputError(f"ReleaseSegment.{name}_indices needs a sequence payload")
+    if not indices:
+        return ()
+    n_tab = len(table)
+    checked: list[int] = []
+    all_int = True
+    for i in indices:
+        if type(i) is int:
+            idx = i
+        elif isinstance(i, (int, np.integer)) and not isinstance(i, bool):
+            idx = int(i)
+            all_int = False
+        else:
+            raise InputError(f"ReleaseSegment.{name}_indices index {i!r} out of range [0, {n_tab})")
+        if not 0 <= idx < n_tab:
+            raise InputError(f"ReleaseSegment.{name}_indices index {i!r} out of range [0, {n_tab})")
+        checked.append(idx)
+    if inline and (
+        len(inline) != len(checked)
+        or any(not _records_equal(rec, table[idx]) for rec, idx in zip(inline, checked, strict=True))
+    ):
+        raise InputError(
+            f"ReleaseSegment.{name} disagrees with ReleaseSegment.{name}_indices and FounderRelease.{name}_records"
+        )
+    return indices if (all_int and isinstance(indices, tuple)) else tuple(checked)
+
+
+def collect_release_tables(
+    release: FounderRelease,
+) -> tuple[dict[str, tuple[Mapping[str, Any], ...]], dict[str, list[tuple[int, ...]]]]:
+    """Return deduplicated contig-level tables and per-segment index tuples for all three release channels."""
+    segments = release.segments
+    tables: dict[str, tuple[Mapping[str, Any], ...]] = {}
+    seg_indices: dict[str, list[tuple[int, ...]]] = {}
+    for name in _RELEASE_RECORD_CHANNELS:
+        table = getattr(release, f"{name}_records")
+        idx_attr = f"{name}_indices"
+        checked_per_seg: list[tuple[int, ...]] = []
+        all_indexed = True
+        any_inline = False
+        for seg in segments:
+            inline = getattr(seg, name)
+            checked = _validate_channel_indices(getattr(seg, idx_attr), table, inline, name)
+            checked_per_seg.append(checked)
+            if inline:
+                any_inline = True
+                if not checked:
+                    all_indexed = False
+        if not table and not any_inline:
+            tables[name] = ()
+            seg_indices[name] = checked_per_seg
+            continue
+        if table and all_indexed:
+            tables[name] = table
+            seg_indices[name] = checked_per_seg
+            continue
+        items = list(table)
+        by_id: dict[int, tuple[Mapping[str, Any], int]] = {id(rec): (rec, i) for i, rec in enumerate(items)}
+        per_seg: list[tuple[int, ...]] = []
+        for seg, checked in zip(segments, checked_per_seg, strict=True):
+            inline = getattr(seg, name)
+            if not inline or checked:
+                per_seg.append(checked)
+                continue
+            idxs: list[int] = []
+            for rec in inline:
+                cached = by_id.get(id(rec))
+                if cached is not None and cached[0] is rec:
+                    idxs.append(cached[1])
+                else:
+                    idx = len(items)
+                    items.append(rec)
+                    by_id[id(rec)] = (rec, idx)
+                    idxs.append(idx)
+            per_seg.append(tuple(idxs))
+        tables[name] = tuple(items)
+        seg_indices[name] = per_seg
+    return tables, seg_indices
+
+
+def _decode_index_tuple(raw: Any, limit: int, label: str) -> tuple[int, ...]:
+    if not isinstance(raw, (list, tuple)):
+        raise InputError(f"ReleaseSegment.{label} needs a sequence payload")
+    out: list[int] = []
+    for item in raw:
+        if type(item) is not int or not 0 <= item < limit:
+            raise InputError(f"ReleaseSegment.{label} index {item!r} out of range [0, {limit})")
+        out.append(item)
+    return tuple(out)
+
+
+def _decode_record_table(raw: Any, label: str, seen: dict[int, tuple[Any, Any]]) -> tuple[Mapping[str, Any], ...]:
+    from .payload import _freeze_immutable
+
+    if not isinstance(raw, (list, tuple)):
+        raise InputError(f"FounderRelease.{label} needs a sequence payload")
+    out: list[Mapping[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping) or not all(isinstance(k, str) for k in item):
+            raise InputError(f"FounderRelease.{label} entries need string-keyed mappings")
+        out.append(_freeze_immutable(item, _seen=seen))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class FounderRelease:
     """Option-free contig release published by release[c], formatted by outputs.
@@ -608,6 +928,9 @@ class FounderRelease:
     Calls include carrier and assembly masks. Identity flags are already renamed;
     outputs computes no science. Work counters are diagnostic; timers belong to
     stage run records. Input arrays are borrowed read-only and never modified.
+    Repeated ambiguity/verification records are hoisted to contig-level tables
+    referenced by each segment's ``*_indices`` while segment attributes expose
+    shared read-only references for backwards compatibility.
     """
 
     segments: tuple[ReleaseSegment, ...] = record_field("call")
@@ -622,7 +945,227 @@ class FounderRelease:
     refit_ambiguous_alleles: int = record_field("report", default=0)
     work_counters: Mapping[str, int] = record_field("diagnostic", default_factory=dict)
     status: str = record_field("call", default="recorded")
+    ambiguity_records: tuple[Mapping[str, Any], ...] = record_field("call", default=())
+    continuation_unverified_records: tuple[Mapping[str, Any], ...] = record_field("call", default=())
+    count_unverified_records: tuple[Mapping[str, Any], ...] = record_field("diagnostic", default=())
     schema: int = schema_field(1)
+
+    def __post_init__(self) -> None:
+        # Freeze contig-level record tables, validate all segment index refs, and hydrate index-only segments.
+        raw_tables = (self.ambiguity_records, self.continuation_unverified_records, self.count_unverified_records)
+        seen: dict[int, tuple[Any, Any]] | None = None
+        tables: list[tuple[Mapping[str, Any], ...]] = []
+        for name, table in zip(_RELEASE_RECORD_CHANNELS, raw_tables, strict=True):
+            if table:
+                if seen is None:
+                    seen = {}
+                frozen_table = freeze_value(table, seen=seen)
+                if frozen_table is not table:
+                    object.__setattr__(self, f"{name}_records", frozen_table)
+                    table = frozen_table
+            tables.append(table)
+        if not self.segments:
+            return
+        hydrated: list[ReleaseSegment] | None = None
+        for s_idx, seg in enumerate(self.segments):
+            updates: dict[str, Any] = {}
+            for name, table in zip(_RELEASE_RECORD_CHANNELS, tables, strict=True):
+                indices = getattr(seg, f"{name}_indices")
+                inline = getattr(seg, name)
+                checked = _validate_channel_indices(indices, table, inline, name)
+                if checked and not inline:
+                    updates[name] = tuple(table[i] for i in checked)
+            if updates:
+                if hydrated is None:
+                    hydrated = list(self.segments)
+                data = {f.name: getattr(seg, f.name) for f in fields(ReleaseSegment)}
+                data.update(updates)
+                hydrated[s_idx] = ReleaseSegment._from_frozen(**data)
+        if hydrated is not None:
+            object.__setattr__(self, "segments", tuple(hydrated))
+
+    def __payload_encode__(self) -> dict[str, Any]:
+        from .payload import _encode, to_payload
+
+        tables, seg_indices = collect_release_tables(self)
+        cont_table = [compact_continuation_record(rec) for rec in tables["continuation_unverified"]]
+        encoded_segments = [
+            {
+                "positions": seg.positions,
+                "calls": seg.calls,
+                "source_component": int(seg.source_component),
+                "segment_index": int(seg.segment_index),
+                "block_start": int(seg.block_start),
+                "block_stop": int(seg.block_stop),
+                "source_founder_rows": [int(x) for x in seg.source_founder_rows],
+                "ambiguity": [],
+                "continuation_unverified": [],
+                "count_unverified": [],
+                "withheld_ambiguous_alleles": int(seg.withheld_ambiguous_alleles),
+                "r5_withheld_rows": [int(x) for x in seg.r5_withheld_rows],
+                "first_position": int(seg.first_position),
+                "last_position": int(seg.last_position),
+                "markers": int(seg.markers),
+                "called_alleles": int(seg.called_alleles),
+                "missing_alleles": int(seg.missing_alleles),
+                "withheld_unobserved_alleles": int(seg.withheld_unobserved_alleles),
+                "ambiguity_indices": [int(x) for x in ai],
+                "continuation_unverified_indices": [int(x) for x in ci],
+                "count_unverified_indices": [int(x) for x in ki],
+            }
+            for seg, ai, ci, ki in zip(
+                self.segments,
+                seg_indices["ambiguity"],
+                seg_indices["continuation_unverified"],
+                seg_indices["count_unverified"],
+                strict=True,
+            )
+        ]
+        return {
+            "schema": self.schema,
+            "segments": encoded_segments,
+            "carrier_withheld_by_component": _encode(self.carrier_withheld_by_component),
+            "unobserved_founder_alleles": _encode(self.unobserved_founder_alleles),
+            "founder_continuity_breaks": _encode(self.founder_continuity_breaks),
+            "assembly_ambiguous_alleles": _encode(self.assembly_ambiguous_alleles),
+            "assembly_ambiguity_metadata": _encode(self.assembly_ambiguity_metadata),
+            "assembly_continuation_unverified_records": _encode(self.assembly_continuation_unverified_records),
+            "assembly_count_unverified_records": _encode(self.assembly_count_unverified_records),
+            "identity_flags": [to_payload(flag) for flag in self.identity_flags],
+            "refit_ambiguous_alleles": _encode(self.refit_ambiguous_alleles),
+            "work_counters": _encode(self.work_counters),
+            "status": _encode(self.status),
+            "ambiguity_records": [_encode(rec) for rec in tables["ambiguity"]],
+            "continuation_unverified_records": [_encode(rec) for rec in cont_table],
+            "count_unverified_records": [_encode(rec) for rec in tables["count_unverified"]],
+        }
+
+    @classmethod
+    def __payload_decode__(
+        cls, raw_payload: Mapping[str, Any], *, derived: Mapping[str, Any] | None = None
+    ) -> FounderRelease:
+        from .payload import _FrozenDict, _from_payload_layout, _readonly, from_payload
+
+        if derived:
+            raise InputError(f"FounderRelease unknown derived fields {sorted(derived)}")
+        if not isinstance(raw_payload, Mapping):
+            raise InputError("FounderRelease needs a mapping")
+        require_schema(raw_payload, 1)
+        keys = set(raw_payload.keys())
+        missing = _RELEASE_REQUIRED - keys
+        unknown = keys - (_RELEASE_REQUIRED | _RELEASE_OPTIONAL)
+        if missing or unknown:
+            raise InputError(f"FounderRelease payload fields: missing {sorted(missing)}, unknown {sorted(unknown)}")
+        seen: dict[int, tuple[Any, Any]] = {}
+        amb_table = _decode_record_table(raw_payload.get("ambiguity_records", ()), "ambiguity_records", seen)
+        raw_cont = _decode_record_table(
+            raw_payload.get("continuation_unverified_records", ()), "continuation_unverified_records", seen
+        )
+        cont_table = tuple(_expand_continuation_record(rec) for rec in raw_cont)
+        cnt_table = _decode_record_table(raw_payload.get("count_unverified_records", ()), "count_unverified_records", seen)
+        tables_by_name = {
+            "ambiguity": amb_table,
+            "continuation_unverified": cont_table,
+            "count_unverified": cnt_table,
+        }
+        raw_segments = raw_payload["segments"]
+        if not isinstance(raw_segments, (list, tuple)):
+            raise InputError("FounderRelease.segments needs a sequence payload")
+        _, _, _, seg_init, _, _ = _from_payload_layout(ReleaseSegment)
+        seg_decoders = dict(seg_init)
+        segments: list[ReleaseSegment] = []
+        for raw_seg in raw_segments:
+            if not isinstance(raw_seg, Mapping):
+                raise InputError("ReleaseSegment needs a mapping")
+            s_keys = set(raw_seg.keys())
+            s_missing = _RELEASE_SEGMENT_REQUIRED - s_keys
+            s_unknown = s_keys - (_RELEASE_SEGMENT_REQUIRED | _RELEASE_SEGMENT_OPTIONAL)
+            if s_missing or s_unknown:
+                raise InputError(
+                    f"ReleaseSegment payload fields: missing {sorted(s_missing)}, unknown {sorted(s_unknown)}"
+                )
+            seg_vals: dict[str, Any] = {}
+            for fname in (
+                "positions",
+                "calls",
+                "source_component",
+                "segment_index",
+                "block_start",
+                "block_stop",
+                "source_founder_rows",
+                "withheld_ambiguous_alleles",
+                "r5_withheld_rows",
+                "first_position",
+                "last_position",
+                "markers",
+                "called_alleles",
+                "missing_alleles",
+                "withheld_unobserved_alleles",
+            ):
+                seg_vals[fname] = seg_decoders[fname](raw_seg[fname])
+            for name in _RELEASE_RECORD_CHANNELS:
+                table = tables_by_name[name]
+                raw_inline = raw_seg[name]
+                raw_idxs = raw_seg.get(f"{name}_indices")
+                if raw_idxs is not None:
+                    idxs = _decode_index_tuple(raw_idxs, len(table), f"{name}_indices")
+                else:
+                    idxs = ()
+                if not isinstance(raw_inline, (list, tuple)):
+                    raise InputError(f"ReleaseSegment.{name} needs a sequence payload")
+                if raw_inline:
+                    decoded_inline = _decode_record_table(raw_inline, name, seen)
+                    if name == "continuation_unverified":
+                        decoded_inline = tuple(_expand_continuation_record(rec) for rec in decoded_inline)
+                    if idxs:
+                        _validate_channel_indices(idxs, table, decoded_inline, name)
+                    seg_vals[name] = decoded_inline
+                    seg_vals[f"{name}_indices"] = idxs
+                elif idxs:
+                    seg_vals[name] = tuple(table[i] for i in idxs)
+                    seg_vals[f"{name}_indices"] = idxs
+                else:
+                    seg_vals[name] = ()
+                    seg_vals[f"{name}_indices"] = ()
+            segments.append(ReleaseSegment._from_frozen(**seg_vals))
+        _, _, _, rel_init, _, _ = _from_payload_layout(cls)
+        rel_decoders = dict(rel_init)
+        raw_flags = raw_payload["identity_flags"]
+        if not isinstance(raw_flags, (list, tuple)):
+            raise InputError("FounderRelease.identity_flags needs a sequence payload")
+        raw_wc = raw_payload["work_counters"]
+        if not isinstance(raw_wc, Mapping) or not all(isinstance(k, str) and type(v) is int for k, v in raw_wc.items()):
+            raise InputError("FounderRelease.work_counters needs a string-to-int mapping")
+        return cls(
+            segments=tuple(segments),
+            carrier_withheld_by_component=rel_decoders["carrier_withheld_by_component"](
+                raw_payload["carrier_withheld_by_component"]
+            ),
+            unobserved_founder_alleles=rel_decoders["unobserved_founder_alleles"](
+                raw_payload["unobserved_founder_alleles"]
+            ),
+            founder_continuity_breaks=rel_decoders["founder_continuity_breaks"](raw_payload["founder_continuity_breaks"]),
+            assembly_ambiguous_alleles=rel_decoders["assembly_ambiguous_alleles"](
+                raw_payload["assembly_ambiguous_alleles"]
+            ),
+            assembly_ambiguity_metadata=rel_decoders["assembly_ambiguity_metadata"](
+                raw_payload["assembly_ambiguity_metadata"]
+            ),
+            assembly_continuation_unverified_records=rel_decoders["assembly_continuation_unverified_records"](
+                raw_payload["assembly_continuation_unverified_records"]
+            ),
+            assembly_count_unverified_records=rel_decoders["assembly_count_unverified_records"](
+                raw_payload["assembly_count_unverified_records"]
+            ),
+            identity_flags=tuple(from_payload(FounderIdentityFlag, flag) for flag in raw_flags),
+            refit_ambiguous_alleles=rel_decoders["refit_ambiguous_alleles"](raw_payload["refit_ambiguous_alleles"]),
+            work_counters=_FrozenDict(raw_wc) if not isinstance(raw_wc, _FrozenDict) else _readonly(raw_wc),
+            status=rel_decoders["status"](raw_payload["status"]),
+            ambiguity_records=amb_table,
+            continuation_unverified_records=cont_table,
+            count_unverified_records=cnt_table,
+            schema=1,
+        )
 
 
 __all__ += [

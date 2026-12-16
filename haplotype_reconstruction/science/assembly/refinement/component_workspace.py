@@ -27,7 +27,7 @@ from numpy.typing import NDArray
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.core.errors import InputError
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
     centred_likelihoods,
@@ -161,6 +161,99 @@ def morgan_surrogate_bins(
     return site_bins, np.asarray(bin_counts, dtype=np.int64), np.ascontiguousarray(all_centers, dtype=np.float64)
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _be_write_site_codes(local, site, r, is_full, codes, c_pos):
+    """Write packed upper-triangle pair codes for one kept ``site`` starting at ``codes[c_pos]``."""
+    pos = c_pos
+    if is_full:
+        for second in range(r):
+            a2 = local[second, site]
+            for first in range(second + 1):
+                codes[pos] = local[first, site] + a2
+                pos += 1
+    else:
+        for second in range(r):
+            a2 = local[second, site]
+            for first in range(second + 1):
+                codes[pos] = pair_code7(local[first, site], a2)
+                pos += 1
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _be_accum_sample(evidence, sample, off, kept_sites, kept_bins, k0, k1, codes, c_base, n_pairs, is_full, out):
+    """Accumulate binned surrogate emissions for one ``(block, sample)`` over ``kept_sites[k0:k1]``."""
+    logs = np.empty(7, np.float64)
+    for ki in range(k0, k1):
+        site = kept_sites[ki]
+        index = off + site
+        informative, p0, p1, p2 = centred_likelihoods(
+            evidence[sample, index, 0], evidence[sample, index, 1], evidence[sample, index, 2]
+        )
+        if not informative:
+            continue
+        if is_full:
+            logs[0] = robust_log_likelihood(p0) - CENTER
+            logs[1] = robust_log_likelihood(p1) - CENTER
+            logs[2] = robust_log_likelihood(p2) - CENTER
+        else:
+            for code in range(7):
+                logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+        bin_index = kept_bins[ki]
+        row_base = c_base + (ki - k0) * n_pairs
+        for p in range(n_pairs):
+            out[sample, p, bin_index] += logs[codes[row_base + p]]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _be_batch_block(bi, b_start, leaves, keeps, site_bins, full, kept_off, code_off, kept_sites, kept_bins, codes):
+    """Collect kept sites, bins and packed pair codes for batch entry ``bi``."""
+    block = b_start + bi
+    local = leaves[block]
+    kept = keeps[block]
+    sb = site_bins[block]
+    is_full = full[block]
+    r = len(local)
+    n_pairs = r * (r + 1) // 2
+    k_pos = kept_off[bi]
+    c_pos = code_off[bi]
+    for site in range(local.shape[1]):
+        if not kept[site]:
+            continue
+        kept_sites[k_pos] = site
+        kept_bins[k_pos] = sb[site]
+        k_pos += 1
+        _be_write_site_codes(local, np.int64(site), r, is_full, codes, c_pos)
+        c_pos += n_pairs
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _be_batch_task(
+    task, samples, b_start, evidence, offsets, kept_off, code_off, pairs_arr, full, kept_sites, kept_bins, codes, outputs
+):
+    """Accumulate one flattened ``(bi, sample)`` task of a batched ``binned_emissions`` sweep."""
+    bi = task // samples
+    sample = task % samples
+    k0 = kept_off[bi]
+    k1 = kept_off[bi + 1]
+    if k0 == k1:
+        return
+    block = b_start + bi
+    _be_accum_sample(
+        evidence,
+        sample,
+        offsets[block],
+        kept_sites,
+        kept_bins,
+        k0,
+        k1,
+        codes,
+        code_off[bi],
+        pairs_arr[bi],
+        full[block],
+        outputs[block],
+    )
+
+
 @kernel(overloads=overloads_for(__name__, "binned_emissions"), cache=True, parallel=True, nogil=True)
 def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs):
     """Binned surrogate emissions of every block and pair of its local rows, into the zeroed
@@ -200,6 +293,54 @@ def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs)
             batch_codes += add_codes
             b_stop += 1
         nb = b_stop - b_start
+        if nb == 1 and batch_codes > max_code_bytes and batch_kept > 0:
+            # Tile a single oversized block's kept sites so `codes` stays <= max_code_bytes (exact left-to-right order).
+            block = b_start
+            local = leaves[block]
+            kept = keeps[block]
+            sb = site_bins[block]
+            is_full = full[block]
+            r = len(local)
+            n_pairs = r * (r + 1) // 2
+            off = offsets[block]
+            out = outputs[block]
+            tile_sites = max(1, max_code_bytes // max(1, n_pairs))
+            if tile_sites > batch_kept:
+                tile_sites = batch_kept
+            all_kept_sites = np.empty(batch_kept, np.int64)
+            all_kept_bins = np.empty(batch_kept, np.int64)
+            k_pos = 0
+            for site in range(local.shape[1]):
+                if kept[site]:
+                    all_kept_sites[k_pos] = site
+                    all_kept_bins[k_pos] = sb[site]
+                    k_pos += 1
+            codes = np.empty(tile_sites * n_pairs, np.int8)
+            for t0 in range(0, batch_kept, tile_sites):
+                t1 = t0 + tile_sites if t0 + tile_sites < batch_kept else batch_kept
+                t_len = t1 - t0
+                t0_i = np.int64(t0)
+                t1_i = np.int64(t1)
+                for ki in prange(t_len):
+                    ki_i = np.int64(ki)
+                    _be_write_site_codes(local, all_kept_sites[t0_i + ki_i], r, is_full, codes, ki_i * n_pairs)
+                for sample in prange(samples):
+                    _be_accum_sample(
+                        evidence,
+                        np.int64(sample),
+                        off,
+                        all_kept_sites,
+                        all_kept_bins,
+                        t0_i,
+                        t1_i,
+                        codes,
+                        np.int64(0),
+                        n_pairs,
+                        is_full,
+                        out,
+                    )
+            b_start = b_stop
+            continue
         kept_off = np.empty(nb + 1, np.int64)
         code_off = np.empty(nb + 1, np.int64)
         pairs_arr = np.empty(nb, np.int64)
@@ -220,67 +361,42 @@ def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs)
         kept_sites = np.empty(batch_kept, np.int64)
         kept_bins = np.empty(batch_kept, np.int64)
         codes = np.empty(batch_codes, np.int8)
+        b_start_i = np.int64(b_start)
+        samples_i = np.int64(samples)
         for bi in prange(nb):
-            block = b_start + bi
-            local = leaves[block]
-            kept = keeps[block]
-            sb = site_bins[block]
-            is_full = full[block]
-            r = len(local)
-            k_pos = kept_off[bi]
-            c_pos = code_off[bi]
-            for site in range(local.shape[1]):
-                if not kept[site]:
-                    continue
-                kept_sites[k_pos] = site
-                kept_bins[k_pos] = sb[site]
-                k_pos += 1
-                if is_full:
-                    for second in range(r):
-                        a2 = local[second, site]
-                        for first in range(second + 1):
-                            codes[c_pos] = local[first, site] + a2
-                            c_pos += 1
-                else:
-                    for second in range(r):
-                        a2 = local[second, site]
-                        for first in range(second + 1):
-                            codes[c_pos] = pair_code7(local[first, site], a2)
-                            c_pos += 1
+            _be_batch_block(
+                np.int64(bi), b_start_i, leaves, keeps, site_bins, full, kept_off, code_off, kept_sites, kept_bins, codes
+            )
         for task in prange(nb * samples):
-            bi = task // samples
-            sample = task % samples
-            block = b_start + bi
-            k0 = kept_off[bi]
-            k1 = kept_off[bi + 1]
-            if k0 == k1:
-                continue
-            n_pairs = pairs_arr[bi]
-            c_base = code_off[bi]
-            off = offsets[block]
-            is_full = full[block]
-            out = outputs[block]
-            logs = np.empty(7, np.float64)
-            for ki in range(k0, k1):
-                site = kept_sites[ki]
-                index = off + site
-                informative, p0, p1, p2 = centred_likelihoods(
-                    evidence[sample, index, 0], evidence[sample, index, 1], evidence[sample, index, 2]
-                )
-                if not informative:
-                    continue
-                if is_full:
-                    logs[0] = robust_log_likelihood(p0) - CENTER
-                    logs[1] = robust_log_likelihood(p1) - CENTER
-                    logs[2] = robust_log_likelihood(p2) - CENTER
-                else:
-                    for code in range(7):
-                        logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
-                bin_index = kept_bins[ki]
-                row_base = c_base + (ki - k0) * n_pairs
-                for p in range(n_pairs):
-                    out[sample, p, bin_index] += logs[codes[row_base + p]]
+            _be_batch_task(
+                np.int64(task),
+                samples_i,
+                b_start_i,
+                evidence,
+                offsets,
+                kept_off,
+                code_off,
+                pairs_arr,
+                full,
+                kept_sites,
+                kept_bins,
+                codes,
+                outputs,
+            )
         b_start = b_stop
+
+
+_binned_emissions_kernel = binned_emissions
+
+
+def binned_emissions(evidence, offsets, leaves, keeps, full, site_bins, outputs):
+    """Python boundary normalising ``evidence`` and ``offsets`` to zero-copy read-only views."""
+    return _binned_emissions_kernel(ro_view(evidence), ro_view(offsets), leaves, keeps, full, site_bins, outputs)
+
+
+binned_emissions.__doc__ = _binned_emissions_kernel.__doc__
+binned_emissions.kernel_declaration = _binned_emissions_kernel.kernel_declaration  # type: ignore[attr-defined]
+binned_emissions.overloads = _binned_emissions_kernel.overloads  # type: ignore[attr-defined]
 
 
 # ------------------------------------------------------------------ map-derived switch costs
@@ -352,8 +468,8 @@ class ComponentWorkspace:
     evidence: float32 (S, L_c, 3) component evidence (component_evidence), frozen (C-contiguous, read-only).
     leaves: typed List of the blocks' coded calls int16 (R_b, L_b): the called allele, or -2 - local
         row where uncalled (objective.pair_code7); every likelihood reads them. offsets: int64 (B + 1)
-        block site offsets. kept: bool (L_c), the objective's sites: kept sites with at least one
-        called local row (candidate-independent). partial: bool (L_c), kept sites where a local row is
+        block site offsets, frozen. kept: bool (L_c), frozen, the objective's sites: kept sites with at least one
+        called local row (candidate-independent). partial: bool (L_c), frozen, kept sites where a local row is
         uncalled (the only sites where pair codes 3-6 occur). windows: stages.assembly.storage.Windows over them, the
         robust log evidence of the seven pair codes and the switch costs (resident or streamed).
     count_samples: int64 evidence rows of the informative samples (informative_samples), the
@@ -405,7 +521,7 @@ class ComponentWorkspace:
         self.leaves = List(
             [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(self.panels)]
         )
-        self.offsets = np.asarray([0, *np.cumsum([panel.sites for panel in self.panels])], np.int64)
+        self.offsets = frozen(np.asarray([0, *np.cumsum([panel.sites for panel in self.panels])], np.int64), np.int64)
         self.samples = int(evidence.shape[0])
         site_bins, bin_counts, bin_centers = morgan_surrogate_bins(
             self.panels,
@@ -421,15 +537,21 @@ class ComponentWorkspace:
         # prepared row (the assembly's usable sites, join/emissions.py; the binned surrogate's mask). A site
         # where every prepared row is uncalled is excluded: there every panel's pairs are unknown-allele codes and
         # the site would only weigh same-row against different-row pairs through the uniform allele prior.
-        self.kept = np.concatenate(
-            [np.asarray(panel.kept, np.bool_) & np.any(panel.inference >= 0, axis=0) for panel in self.panels]
+        self.kept = frozen(
+            np.concatenate(
+                [np.asarray(panel.kept, np.bool_) & np.any(panel.inference >= 0, axis=0) for panel in self.panels]
+            ),
+            np.bool_,
         )
-        self.partial = self.kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in self.panels])
+        self.partial = frozen(
+            self.kept & np.concatenate([np.any(panel.inference < 0, axis=0) for panel in self.panels]),
+            np.bool_,
+        )
         informative = informative_samples(evidence, self.kept)
         self.count_samples = None if informative.all() or not informative.any() else np.flatnonzero(informative)
         self.emissions = self._binned_emissions()
         positions = np.concatenate([np.asarray(panel.positions, np.int64) for panel in self.panels])
-        self.hazards = map_hazards(positions, genetic_map, reset_rate, map_probability_floor)
+        self.hazards = frozen(map_hazards(positions, genetic_map, reset_rate, map_probability_floor), np.float64)
         # The binned surrogate's uniform cost of a diplotype state change: the copying process's cost of a change
         # across this component's typical Morgan gap between adjacent surrogate bins, at assembly's path strength
         # (parameters.path_strength: the cost alone where ``evidence`` carries the read-sharing correction,

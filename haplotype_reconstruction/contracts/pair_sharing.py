@@ -69,39 +69,67 @@ def bin_morgans(edges: NDArray[np.int64], genetic_map: ChromosomeGeneticMap) -> 
     return np.diff(np.asarray(genetic_map.cumulative_morgans(np.asarray(edges, dtype=np.float64)), dtype=np.float64))
 
 
+_PAIR_WORKSPACE_BYTES = 64 << 20  # per-stage cap (<= ~128 MiB combined for bin tile + pair-code scratch)
+
+
 def component_pair_lengths(
     component: ComponentPainting, weights: NDArray[np.float64], out: NDArray[np.float64]
 ) -> None:
     """Add one component's per-pair lengths (``weights`` float64[B] per bin) to ``out`` float64[P, 6].
 
-    Row passes over the pairs (i, j > i): O(N^2 B) time, O(N B) workspace; the pair-bin code is the shared-row count
-    (0, 1, 2) when all four tracks are named, else 2 + the pair's category, and ``np.bincount`` sums the weights per
-    pair and code.
+    Row-and-bin tiled passes over the pairs (i, j > i): O(N^2 B) time, bounded <= ~128 MiB workspace
+    (chunking both the bin tile and the inner partner rows so ``tiled`` and ``code`` never scale as
+    O(N B)). The pair-bin code is the shared-row count (0, 1, 2) when all four tracks are named, else
+    2 + the pair's category, and ``np.bincount`` sums the weights per pair and code.
     """
     n_samples, _, n_bins = component.labels.shape
     if n_bins == 0 or n_samples < 2:
         return
     if weights.shape != (n_bins,) or out.shape != (n_samples * (n_samples - 1) // 2, len(LENGTHS)):
         raise InvariantError("pair-sharing weights or output do not match the component")
-    category = np.maximum(TRACK_CATEGORY[component.status[:, 0]], TRACK_CATEGORY[component.status[:, 1]])
-    low = np.minimum(component.labels[:, 0], component.labels[:, 1])
-    high = np.maximum(component.labels[:, 0], component.labels[:, 1])
-    tiled = np.tile(np.asarray(weights, dtype=np.float64), n_samples - 1)  # first n * B entries serve n rows
+    w_arr = np.asarray(weights, dtype=np.float64)
     columns = len(LENGTHS)
-    start = 0
-    for i in range(n_samples - 1):
-        n = n_samples - 1 - i
-        pair_category = np.maximum(category[i + 1 :], category[i])
-        # Multiset intersection of {low, high} pairs: the larger of the straight and crossed matches.
-        straight = (low[i + 1 :] == low[i]).view(np.uint8) + (high[i + 1 :] == high[i]).view(np.uint8)
-        crossed = (high[i + 1 :] == low[i]).view(np.uint8) + (low[i + 1 :] == high[i]).view(np.uint8)
-        np.maximum(straight, crossed, out=straight)
-        code = np.where(pair_category == NAMED, straight, pair_category + np.uint8(2)).astype(np.intp)
-        code += (columns * np.arange(n, dtype=np.intp))[:, None]
-        out[start : start + n] += np.bincount(code.ravel(), weights=tiled[: n * n_bins], minlength=columns * n).reshape(
-            n, columns
-        )
-        start += n
+    budget = max(1, int(_PAIR_WORKSPACE_BYTES))
+    # Bin tile holds category (1 B) + low/high (2 * label itemsize) per sample-bin.
+    tile_cell_bytes = 1 + 2 * int(component.labels.dtype.itemsize)
+    bin_chunk = max(1, min(n_bins, budget // max(1, n_samples * tile_cell_bytes)))
+    # Inner scratch holds tiled (8 B) + code (intp, 8 B) + pair_category/straight/crossed (~3 B) ≈ 20 B/cell.
+    scratch_cell_bytes = 8 + np.dtype(np.intp).itemsize + 4
+    for b0 in range(0, n_bins, bin_chunk):
+        b1 = min(n_bins, b0 + bin_chunk)
+        bw = b1 - b0
+        status_b0 = component.status[:, 0, b0:b1]
+        status_b1 = component.status[:, 1, b0:b1]
+        cat_b = np.maximum(TRACK_CATEGORY[status_b0], TRACK_CATEGORY[status_b1])
+        lbl_b0 = component.labels[:, 0, b0:b1]
+        lbl_b1 = component.labels[:, 1, b0:b1]
+        low_b = np.minimum(lbl_b0, lbl_b1)
+        high_b = np.maximum(lbl_b0, lbl_b1)
+        row_chunk = max(1, min(n_samples - 1, budget // max(1, bw * scratch_cell_bytes)))
+        tiled = np.tile(np.ascontiguousarray(w_arr[b0:b1], dtype=np.float64), row_chunk)
+        row_offsets = (columns * np.arange(row_chunk, dtype=np.intp))[:, None]
+        start = 0
+        for i in range(n_samples - 1):
+            n = n_samples - 1 - i
+            cat_i = cat_b[i]
+            low_i = low_b[i]
+            high_i = high_b[i]
+            for r0 in range(0, n, row_chunk):
+                r1 = min(n, r0 + row_chunk)
+                rn = r1 - r0
+                j0 = i + 1 + r0
+                j1 = i + 1 + r1
+                pair_category = np.maximum(cat_b[j0:j1], cat_i)
+                # Multiset intersection of {low, high} pairs: the larger of the straight and crossed matches.
+                straight = (low_b[j0:j1] == low_i).view(np.uint8) + (high_b[j0:j1] == high_i).view(np.uint8)
+                crossed = (high_b[j0:j1] == low_i).view(np.uint8) + (low_b[j0:j1] == high_i).view(np.uint8)
+                np.maximum(straight, crossed, out=straight)
+                code = np.where(pair_category == NAMED, straight, pair_category + np.uint8(2)).astype(np.intp)
+                code += row_offsets[:rn]
+                out[start + r0 : start + r1] += np.bincount(
+                    code.ravel(), weights=tiled[: rn * bw], minlength=columns * rn
+                ).reshape(rn, columns)
+            start += n
 
 
 def contig_pair_lengths(painting: Painting, genetic_map: ChromosomeGeneticMap) -> NDArray[np.float64]:

@@ -39,15 +39,17 @@ cell when present, otherwise every founder). When more than ``deletion_screen_ca
 are eligible, each candidate's unrefitted score F0(X \\ d) is evaluated via the shared score
 ledger and only the top ``deletion_screen_cap`` candidates plus members sharing the cap-th
 candidate's ``refine_F`` tie class (capped at ``2 * deletion_screen_cap`` total in deterministic
-mirror-symmetric canonical order, together with the cached self-gate ``argmin G_free`` or
+mirror-symmetric canonical order, together with the explicit round-local self-gate ``argmin G_free`` or
 prescreen-rejected tie class when failing C_K, capped to the same limit at zero extra Viterbi cost) are refitted. The
 best-F refit is decided; a rejection ends step-1 deletions; K >= 2. Once
 ``deletion_gallop_start`` consecutive single-founder drops are accepted, deletion closure
 switches to refitted galloping and binary search on K using twin-proof K - step starts
-(greedy private-cell elimination recomputed after each drop, twin-safe top-F0, optional
-cached -G_free, and skip variants), the cumulative path-code threshold
+(greedy private-cell elimination recomputed after each drop, twin-safe top-F0, and skip variants),
+the cumulative path-code threshold
 C_{K, step} = sum_{j = K - step + 1}^K C_j, and an unconditional single-step overshoot guard against
-K - step + 1 whenever an accepted batch probe has K - step + 1 < K. There is no
+K - step + 1 whenever an accepted batch probe has K - step + 1 < K. Post-gallop step-1 confirmation
+runs at most ``deletion_gallop_start`` consecutive drops before re-entering galloping (capped at
+``DELETION_GALLOP_MAX_REENTRIES`` re-entries so total rounds stay O(log K)). There is no
 zero-gain cleanup before the ordinary count decision.
 
 Ties (fits are in canonical founder order, so founder indices are content ranks): the refit
@@ -106,7 +108,7 @@ from numpy.typing import NDArray
 from haplotype_reconstruction.contracts.assembly import CountDecisionRecord, CountPass
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.errors import InvariantError
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
@@ -117,9 +119,19 @@ from ..count_rule.parameters import CountRuleParameters
 from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 
 _FOUNDER_GATE_ADMITS = FounderGate.admits
+_FOUNDER_GATE_BOUND_SKIPS = FounderGate.bound_skips
+
+
+def _is_unpatched_founder_gate(gate) -> bool:
+    """True when ``gate`` is an unpatched ``FounderGate`` exposing pure ``prescreen_panel`` and ``panel_evidence``."""
+    return (
+        isinstance(gate, FounderGate)
+        and "bound_skips" not in vars(gate)
+        and type(gate).bound_skips is _FOUNDER_GATE_BOUND_SKIPS
+    )
 from .acceptance import TOL
 from .capabilities import RefinementExecution
-from .ledger import panel_digest
+from .ledger import _FitTokenDict, _FitTokenList, panel_digest
 
 if TYPE_CHECKING:
     from .fit import SweepEngine
@@ -143,12 +155,13 @@ from .parameters import (
     COUNT_FANOUT_BYTES,
     DEFAULT_DELETION_GALLOP_START,
     DEFAULT_DELETION_SCREEN_CAP,
+    DELETION_GALLOP_MAX_REENTRIES,
     FAMILY_BYTES,
     INTERMEDIATE_FIXING_PROBE_CAP,
     incoming_panel_cap,
 )
 from .reductions import panel_objective
-from .window import capacity, cover, locate, samples_of, site_cost, site_logs
+from .window import _ro_win, capacity, cover, locate, samples_of, site_cost, site_logs
 from .workspace import sample_ranges, sample_threads
 
 
@@ -311,6 +324,35 @@ def _row_pair_marginals(row, r_b, out_1, out_hom, ro, s):
     return mb
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _option_scores_task(
+    task, samples, opt0, b0, target, del_q, opt_block, opt_removed, block_rows, offsets, dos_base, dos_stride, flat_dos, del_map, win, sigma
+):
+    """Score one flattened ``(option, sample)`` task of ``option_scores``."""
+    opt = opt0 + task // samples
+    s = task % samples
+    block = opt_block[opt]
+    bi = block - b0
+    rem = opt_removed[opt]
+    start = offsets[block]
+    stop = offsets[block + 1]
+    base_b = dos_base[bi]
+    q_b = dos_stride[bi]
+    e = np.empty(7)
+    if rem >= 0:
+        row = np.zeros(del_q, np.float64)
+        R = np.empty(target, np.float64)
+        _forward_sites_mapped(row, flat_dos, base_b, q_b, del_map[rem], win, s, start, stop, R, e)
+        sigma[opt, s] = row_max(row)
+    else:
+        r_b = block_rows[block]
+        row = np.zeros(q_b, np.float64)
+        R = np.empty(r_b, np.float64)
+        dos_2d = flat_dos[base_b : base_b + (stop - start) * q_b].reshape((stop - start, q_b))
+        forward_sites(row, dos_2d, start, win, s, start, stop, R, e)
+        sigma[opt, s] = row_max(row)
+
+
 @kernel(overloads=overloads_for(__name__, "option_scores"), cache=True, parallel=True, nogil=True)
 def option_scores(leaves, offsets, win, target):
     """Optimistic per-sample block scores for the deletion round's summed bound.
@@ -322,8 +364,8 @@ def option_scores(leaves, offsets, win, target):
     costs. Normalisers are added by the caller. Builds one O(R_b^2 * L_b) dosage
     table per block and parallelizes across flattened (option, sample) pairs.
     """
-    samples = samples_of(win)
-    blocks = len(leaves)
+    samples = np.int64(samples_of(win))
+    blocks = np.int64(len(leaves))
     option_offsets = np.zeros(blocks + 1, np.int64)
     block_rows = np.empty(blocks, np.int64)
     for block in range(blocks):
@@ -333,7 +375,7 @@ def option_scores(leaves, offsets, win, target):
     total_options = option_offsets[blocks]
     sigma = np.empty((total_options, samples), np.float64)
     del_rows = target + 1
-    del_q = target * (target + 1) // 2
+    del_q = np.int64(target * (target + 1) // 2)
     del_map = _omission_pair_maps(del_rows, np.arange(del_rows, dtype=np.int64))
     opt_block = np.empty(total_options, np.int64)
     opt_removed = np.empty(total_options, np.int64)
@@ -348,57 +390,125 @@ def option_scores(leaves, offsets, win, target):
             opt_block[o0] = block
             opt_removed[o0] = -1
     win_cap = capacity(win)
-    b0 = 0
+    zero = np.int64(0)
+    fwd_flag = np.bool_(False)
+    b0 = zero
     while b0 < blocks:
         b1 = _next_dosage_strip(offsets, block_rows, b0, blocks, win_cap)
-        cover(win, offsets[b0], offsets[b1], 0, samples, False)
+        cover(win, offsets[b0], offsets[b1], zero, samples, fwd_flag)
         flat_dos, dos_base, dos_stride = _fill_flat_dosages(leaves, offsets, block_rows, b0, b1)
         opt0 = option_offsets[b0]
         opt1 = option_offsets[b1]
         n_opts = opt1 - opt0
         for task in prange(n_opts * samples):
-            opt = opt0 + task // samples
-            s = task % samples
-            block = opt_block[opt]
-            bi = block - b0
-            rem = opt_removed[opt]
-            start = offsets[block]
-            stop = offsets[block + 1]
-            base_b = dos_base[bi]
-            q_b = dos_stride[bi]
-            e = np.empty(7)
-            if rem >= 0:
-                row = np.zeros(del_q, np.float64)
-                R = np.empty(target, np.float64)
-                _forward_sites_mapped(row, flat_dos, base_b, q_b, del_map[rem], win, s, start, stop, R, e)
-                sigma[opt, s] = row_max(row)
-            else:
-                r_b = block_rows[block]
-                row = np.zeros(q_b, np.float64)
-                R = np.empty(r_b, np.float64)
-                dos_2d = flat_dos[base_b : base_b + (stop - start) * q_b].reshape((stop - start, q_b))
-                forward_sites(row, dos_2d, start, win, s, start, stop, R, e)
-                sigma[opt, s] = row_max(row)
+            _option_scores_task(
+                np.int64(task), samples, opt0, b0, target, del_q, opt_block, opt_removed, block_rows,
+                offsets, dos_base, dos_stride, flat_dos, del_map, win, sigma,
+            )
         b0 = b1
     return sigma, option_offsets
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
-def _block_endpoints(leaves, offsets, win):
-    """Per-block forward-end and backward-start allele summaries (minus block max M_blk) plus boundary
-    switch costs for the coupled super-block deletion bound (A20-03).
+_option_scores_kernel = option_scores
 
-    For each block b (with R_b local rows) and sample s:
-      - M_blk[b, s] = max_q F_end[b](s, q) = max_q B_start[b](s, q)
-      - f1[row_off[b] + u, s]    = max_v F_end[b](s, (u, v)) - M_blk[b, s] <= 0
-      - f_hom[row_off[b] + u, s] = F_end[b](s, (u, u)) - M_blk[b, s] <= 0
-      - b1[row_off[b] + u, s]    = max_v B_start[b](s, (u, v)) - M_blk[b, s] <= 0
-      - b_hom[row_off[b] + u, s] = B_start[b](s, (u, u)) - M_blk[b, s] <= 0
-      - c_cross[b, s] (b < B-1)  = finite switch cost entering first informative site of block b+1
-                                   when block b also has an informative site for sample s, else 0.0.
+
+def option_scores(leaves, offsets, win, target):
+    """Python boundary normalising ``offsets`` and ``win`` to zero-copy read-only views."""
+    return _option_scores_kernel(leaves, ro_view(offsets), _ro_win(win), target)
+
+
+option_scores.__doc__ = _option_scores_kernel.__doc__
+option_scores.kernel_declaration = _option_scores_kernel.kernel_declaration  # type: ignore[attr-defined]
+option_scores.overloads = _option_scores_kernel.overloads  # type: ignore[attr-defined]
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _block_endpoints_task(
+    task, samples, b0, sample_ids, block_rows, dos_stride, dos_base, offsets, row_off, flat_dos, win,
+    m_blk, f1, f_hom, b1, b_hom, has_inf, first_cost,
+):
+    """Compute forward-end and backward-start allele summaries for one ``(block, sample)`` task."""
+    bi = task // samples
+    si = task % samples
+    s = sample_ids[si]
+    blk = b0 + bi
+    r_b = block_rows[blk]
+    q_b = dos_stride[bi]
+    base_b = dos_base[bi]
+    lo = offsets[blk]
+    hi = offsets[blk + 1]
+    ro = row_off[blk]
+    row = np.zeros(q_b, np.float64)
+    R = np.empty(r_b, np.float64)
+    e = np.empty(7)
+    ec = np.empty(7)
+    first_j = -1
+    seen = False
+    for j in range(lo, hi):
+        fj, kj, rj = locate(win, s, j)
+        if not site_logs(win, s, fj, kj, rj, e):
+            continue
+        if not seen:
+            first_j = j
+            cv = site_cost(win, s, fj, kj, rj)
+            first_cost[blk, si] = cv if cv < np.inf else 0.0
+            has_inf[blk, si] = True
+            seen = True
+        else:
+            cv = site_cost(win, s, fj, kj, rj)
+            if cv < np.inf:
+                transition(row, cv, R)
+        centred(e, ec)
+        roff = base_b + (j - lo) * q_b
+        for q in range(q_b):
+            row[q] += ec[flat_dos[roff + q]]
+    m_blk[blk, si] = _row_pair_marginals(row, r_b, f1, f_hom, ro, si)
+    # Exact backward pass through block blk with no transition before first_j.
+    if first_j >= 0:
+        for q in range(q_b):
+            row[q] = 0.0
+        owed = False
+        owed_c = 0.0
+        for j in range(hi - 1, first_j - 1, -1):
+            fj, kj, rj = locate(win, s, j)
+            if not site_logs(win, s, fj, kj, rj, e):
+                continue
+            if owed:
+                transition(row, owed_c, R)
+            centred(e, ec)
+            roff = base_b + (j - lo) * q_b
+            for q in range(q_b):
+                row[q] += ec[flat_dos[roff + q]]
+            if j > first_j:
+                cv = site_cost(win, s, fj, kj, rj)
+                owed = cv < np.inf
+                owed_c = cv
+            else:
+                owed = False
+        _row_pair_marginals(row, r_b, b1, b_hom, ro, si)
+    else:
+        for u in range(r_b):
+            b1[ro + u, si] = 0.0
+            b_hom[ro + u, si] = 0.0
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _block_endpoints_samples(leaves, offsets, win, sample_ids):
+    """Per-block forward-end and backward-start allele summaries for ``sample_ids`` only (A20-03).
+
+    Avoids allocating and subsequently slicing full ``ws.samples`` arrays when ``view.rows`` is a subset.
+    For each block b (with R_b local rows) and selected index si (sample s = sample_ids[si]):
+      - M_blk[b, si] = max_q F_end[b](s, q) = max_q B_start[b](s, q)
+      - f1[row_off[b] + u, si]    = max_v F_end[b](s, (u, v)) - M_blk[b, si] <= 0
+      - f_hom[row_off[b] + u, si] = F_end[b](s, (u, u)) - M_blk[b, si] <= 0
+      - b1[row_off[b] + u, si]    = max_v B_start[b](s, (u, v)) - M_blk[b, si] <= 0
+      - b_hom[row_off[b] + u, si] = B_start[b](s, (u, u)) - M_blk[b, si] <= 0
+      - c_cross[b, si] (b < B-1)  = finite switch cost entering first informative site of block b+1
+                                    when block b also has an informative site for sample s, else 0.0.
     """
-    samples = samples_of(win)
-    blocks = len(leaves)
+    all_samples = np.int64(samples_of(win))
+    samples = np.int64(len(sample_ids))
+    blocks = np.int64(len(leaves))
     row_off = np.zeros(blocks + 1, np.int64)
     block_rows = np.empty(blocks, np.int64)
     for b in range(blocks):
@@ -414,101 +524,67 @@ def _block_endpoints(leaves, offsets, win):
     has_inf = np.zeros((blocks, samples), np.bool_)
     first_cost = np.zeros((blocks, samples), np.float64)
     win_cap = capacity(win)
-    b0 = 0
+    zero = np.int64(0)
+    fwd_flag = np.bool_(False)
+    b0 = zero
     while b0 < blocks:
         b1_blk = _next_dosage_strip(offsets, block_rows, b0, blocks, win_cap)
-        cover(win, offsets[b0], offsets[b1_blk], 0, samples, False)
+        cover(win, offsets[b0], offsets[b1_blk], zero, all_samples, fwd_flag)
         n_blk = b1_blk - b0
         flat_dos, dos_base, dos_stride = _fill_flat_dosages(leaves, offsets, block_rows, b0, b1_blk)
         for task in prange(n_blk * samples):
-            bi = task // samples
-            s = task % samples
-            blk = b0 + bi
-            r_b = block_rows[blk]
-            q_b = dos_stride[bi]
-            base_b = dos_base[bi]
-            lo = offsets[blk]
-            hi = offsets[blk + 1]
-            ro = row_off[blk]
-            row = np.zeros(q_b, np.float64)
-            R = np.empty(r_b, np.float64)
-            e = np.empty(7)
-            ec = np.empty(7)
-            first_j = -1
-            seen = False
-            for j in range(lo, hi):
-                fj, kj, rj = locate(win, s, j)
-                if not site_logs(win, s, fj, kj, rj, e):
-                    continue
-                if not seen:
-                    first_j = j
-                    cv = site_cost(win, s, fj, kj, rj)
-                    first_cost[blk, s] = cv if cv < np.inf else 0.0
-                    has_inf[blk, s] = True
-                    seen = True
-                else:
-                    cv = site_cost(win, s, fj, kj, rj)
-                    if cv < np.inf:
-                        transition(row, cv, R)
-                centred(e, ec)
-                roff = base_b + (j - lo) * q_b
-                for q in range(q_b):
-                    row[q] += ec[flat_dos[roff + q]]
-            m_blk[blk, s] = _row_pair_marginals(row, r_b, f1, f_hom, ro, s)
-            # Exact backward pass through block blk with no transition before first_j.
-            if first_j >= 0:
-                for q in range(q_b):
-                    row[q] = 0.0
-                owed = False
-                owed_c = 0.0
-                for j in range(hi - 1, first_j - 1, -1):
-                    fj, kj, rj = locate(win, s, j)
-                    if not site_logs(win, s, fj, kj, rj, e):
-                        continue
-                    if owed:
-                        transition(row, owed_c, R)
-                    centred(e, ec)
-                    roff = base_b + (j - lo) * q_b
-                    for q in range(q_b):
-                        row[q] += ec[flat_dos[roff + q]]
-                    if j > first_j:
-                        cv = site_cost(win, s, fj, kj, rj)
-                        owed = cv < np.inf
-                        owed_c = cv
-                    else:
-                        owed = False
-                _row_pair_marginals(row, r_b, b1, b_hom, ro, s)
-            else:
-                for u in range(r_b):
-                    b1[ro + u, s] = 0.0
-                    b_hom[ro + u, s] = 0.0
+            _block_endpoints_task(
+                np.int64(task), samples, b0, sample_ids, block_rows, dos_stride, dos_base, offsets, row_off,
+                flat_dos, win, m_blk, f1, f_hom, b1, b_hom, has_inf, first_cost,
+            )
         b0 = b1_blk
     c_cross = np.zeros((max(0, blocks - 1), samples), np.float64)
     for b in range(blocks - 1):
-        for s in range(samples):
-            if has_inf[b, s] and has_inf[b + 1, s]:
-                c_cross[b, s] = first_cost[b + 1, s]
+        for si in range(samples):
+            if has_inf[b, si] and has_inf[b + 1, si]:
+                c_cross[b, si] = first_cost[b + 1, si]
     return row_off, m_blk, f1, f_hom, b1, b_hom, c_cross
 
 
+@kernel(overloads=(), cache=True, nogil=True)
+def _block_endpoints(leaves, offsets, win):
+    """Per-block forward-end and backward-start allele summaries across all samples (A20-03)."""
+    return _block_endpoints_samples(leaves, offsets, win, np.arange(samples_of(win), dtype=np.int64))
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _pigeonhole_task(task, samples, pi, k_opts, r_sub, q_sub, q_b, lo, hi, sample_ids, flat_dos, maps, win, out):
+    """Score one ``(omission, sample)`` task inside ``_pigeonhole_block_scores_samples``."""
+    oi = task // samples
+    si = task % samples
+    s = sample_ids[si]
+    row = np.zeros(q_sub, np.float64)
+    R = np.empty(r_sub, np.float64)
+    e = np.empty(7)
+    _forward_sites_mapped(row, flat_dos, 0, q_b, maps[oi], win, s, lo, hi, R, e)
+    out[pi * k_opts + oi, si] = row_max(row)
+
+
 @kernel(overloads=(), cache=True, parallel=True, nogil=True)
-def _pigeonhole_block_scores(leaves, offsets, win, blocks_idx, omit_rows):
-    """Exact single-block omission scores for blocks with R_b > target + 1 (pigeonhole subset A_b of
-    size target + 1): every Y in P_{target} must omit at least one row rem in A_b."""
-    samples = samples_of(win)
+def _pigeonhole_block_scores_samples(leaves, offsets, win, blocks_idx, omit_rows, sample_ids):
+    """Exact single-block omission scores for blocks with R_b > target + 1 over ``sample_ids`` only."""
+    all_samples = np.int64(samples_of(win))
+    samples = np.int64(len(sample_ids))
     n_p = len(blocks_idx)
-    k_opts = omit_rows.shape[1]
+    k_opts = np.int64(omit_rows.shape[1])
     out = np.empty((n_p * k_opts, samples), np.float64)
+    zero = np.int64(0)
+    fwd_flag = np.bool_(False)
     for pi in range(n_p):
         blk = blocks_idx[pi]
         lo = offsets[blk]
         hi = offsets[blk + 1]
         haps = leaves[blk]
         r_b = len(haps)
-        r_sub = r_b - 1
-        q_b = r_b * (r_b + 1) // 2
-        q_sub = r_sub * (r_sub + 1) // 2
-        cover(win, lo, hi, 0, samples, False)
+        r_sub = np.int64(r_b - 1)
+        q_b = np.int64(r_b * (r_b + 1) // 2)
+        q_sub = np.int64(r_sub * (r_sub + 1) // 2)
+        cover(win, lo, hi, zero, all_samples, fwd_flag)
         p1, p2 = unordered_pairs(r_b)
         length = hi - lo
         flat_dos = np.empty(length * q_b, np.int8)
@@ -517,15 +593,126 @@ def _pigeonhole_block_scores(leaves, offsets, win, blocks_idx, omit_rows):
             for q in range(q_b):
                 flat_dos[roff + q] = pair_code7(haps[p1[q], j], haps[p2[q], j])
         maps = _omission_pair_maps(r_b, omit_rows[pi])
+        pi_i = np.int64(pi)
         for task in prange(k_opts * samples):
-            oi = task // samples
-            s = task % samples
-            row = np.zeros(q_sub, np.float64)
-            R = np.empty(r_sub, np.float64)
-            e = np.empty(7)
-            _forward_sites_mapped(row, flat_dos, 0, q_b, maps[oi], win, s, lo, hi, R, e)
-            out[pi * k_opts + oi, s] = row_max(row)
+            _pigeonhole_task(
+                np.int64(task), samples, pi_i, k_opts, r_sub, q_sub, q_b, lo, hi, sample_ids, flat_dos, maps, win, out
+            )
     return out
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _pigeonhole_block_scores(leaves, offsets, win, blocks_idx, omit_rows):
+    """Exact single-block omission scores for blocks with R_b > target + 1 across all samples."""
+    return _pigeonhole_block_scores_samples(
+        leaves, offsets, win, blocks_idx, omit_rows, np.arange(samples_of(win), dtype=np.int64)
+    )
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _dual_boundary_one(b, samples, row_off, f1, f_hom, b1, b_hom, c_cross, target, n_iter, savings, best_tau):
+    """Optimize Lagrangian dual multiplier ``tau[b, :]`` for boundary ``b -> b + 1``."""
+    ra0 = row_off[b]
+    ra = row_off[b + 1] - ra0
+    rb0 = row_off[b + 1]
+    rb = row_off[b + 2] - rb0
+    n_edges = ra * rb
+    if n_edges <= target or samples == 0:
+        return
+    # Evaluate w_e and hom_e on the fly via contiguous 1-D (rb,) row buffers instead of materializing
+    # (samples, n_edges) arrays per thread (eliminating O(T N R^2) transient spikes, bitwise identical).
+    cs = c_cross[b]
+    b1_s = np.empty(rb, np.float64)
+    bh_s = np.empty(rb, np.float64)
+    tau = np.zeros(samples, np.float64)
+    tot_e = np.empty(n_edges, np.float64)
+    top_idx = np.empty(target, np.int64)
+    top_val = np.empty(target, np.float64)
+    top_u = np.empty(target, np.int64)
+    top_v = np.empty(target, np.int64)
+    best_val = 0.0
+    for it in range(n_iter):
+        for e_idx in range(n_edges):
+            tot_e[e_idx] = 0.0
+        base_sum = 0.0
+        for s in range(samples):
+            c_val = cs[s]
+            c2 = 2.0 * c_val
+            t_s = tau[s]
+            t2 = 2.0 * t_s
+            base_sum += -c2 + t2
+            for v in range(rb):
+                b1_s[v] = b1[rb0 + v, s]
+                bh_s[v] = b_hom[rb0 + v, s]
+            e_idx = 0
+            for u in range(ra):
+                do = f1[ra0 + u, s]
+                dho = f_hom[ra0 + u, s]
+                for v in range(rb):
+                    wv = 0.5 * (do + b1_s[v]) + c_val
+                    wv = wv if wv > 0.0 else 0.0
+                    hv = dho + bh_s[v] + c2
+                    hv = hv if hv > 0.0 else 0.0
+                    ex1 = wv - t_s
+                    ex2 = hv - t2
+                    ex = ex1 if ex1 > ex2 else ex2
+                    if ex > 0.0:
+                        tot_e[e_idx] += ex
+                    e_idx += 1
+        # Find top `target` edges by tot_e[e_idx].
+        for k_i in range(target):
+            top_val[k_i] = -1.0
+            top_idx[k_i] = -1
+        for e_idx in range(n_edges):
+            val = tot_e[e_idx]
+            if val > top_val[target - 1]:
+                pos = target - 1
+                while pos > 0 and val > top_val[pos - 1]:
+                    top_val[pos] = top_val[pos - 1]
+                    top_idx[pos] = top_idx[pos - 1]
+                    pos -= 1
+                top_val[pos] = val
+                top_idx[pos] = e_idx
+        edge_sum = 0.0
+        for k_i in range(target):
+            e_idx = top_idx[k_i]
+            if e_idx >= 0:
+                edge_sum += top_val[k_i]
+                top_u[k_i] = ra0 + (e_idx // rb)
+                top_v[k_i] = rb0 + (e_idx % rb)
+            else:
+                top_u[k_i] = -1
+                top_v[k_i] = -1
+        cur_val = base_sum + edge_sum
+        if cur_val < best_val:
+            best_val = cur_val
+            for s in range(samples):
+                best_tau[b, s] = tau[s]
+        step = 1.5 / (1.0 + 0.15 * it)
+        for s in range(samples):
+            c_val = cs[s]
+            c2 = 2.0 * c_val
+            t_s = tau[s]
+            t2 = 2.0 * t_s
+            grad = 2.0
+            for k_i in range(target):
+                u_i = top_u[k_i]
+                if u_i < 0:
+                    continue
+                v_i = top_v[k_i]
+                wv = 0.5 * (f1[u_i, s] + b1[v_i, s]) + c_val
+                wv = wv if wv > 0.0 else 0.0
+                hv = f_hom[u_i, s] + b_hom[v_i, s] + c2
+                hv = hv if hv > 0.0 else 0.0
+                ex1 = wv - t_s
+                ex2 = hv - t2
+                if ex2 > 0.0 and ex2 > ex1:
+                    grad -= 2.0
+                elif ex1 > 0.0:
+                    grad -= 1.0
+            nt = t_s - step * grad
+            tau[s] = nt if nt > 0.0 else 0.0
+    savings[b] = best_val
 
 
 @kernel(overloads=(), cache=True, parallel=True, nogil=True)
@@ -540,93 +727,11 @@ def _dual_boundary_savings(row_off, f1, f_hom, b1, b_hom, c_cross, target, n_ite
     Optimizes tau[b, s] >= 0 per boundary via subgradient descent to minimize the point upper bound.
     """
     n_bounds = len(row_off) - 2
-    samples = c_cross.shape[1]
+    samples = np.int64(c_cross.shape[1])
     savings = np.zeros(n_bounds, np.float64)
     best_tau = np.zeros((n_bounds, samples), np.float64)
     for b in prange(n_bounds):
-        ra0 = row_off[b]
-        ra = row_off[b + 1] - ra0
-        rb0 = row_off[b + 1]
-        rb = row_off[b + 2] - rb0
-        n_edges = ra * rb
-        if n_edges <= target or samples == 0:
-            continue
-        w_e = np.empty((samples, n_edges), np.float64)
-        hom_e = np.empty((samples, n_edges), np.float64)
-        cs = c_cross[b]
-        for s in range(samples):
-            c_val = cs[s]
-            c2 = 2.0 * c_val
-            e_idx = 0
-            for u in range(ra):
-                do = f1[ra0 + u, s]
-                dho = f_hom[ra0 + u, s]
-                for v in range(rb):
-                    wv = 0.5 * (do + b1[rb0 + v, s]) + c_val
-                    w_e[s, e_idx] = wv if wv > 0.0 else 0.0
-                    hv = dho + b_hom[rb0 + v, s] + c2
-                    hom_e[s, e_idx] = hv if hv > 0.0 else 0.0
-                    e_idx += 1
-        tau = np.zeros(samples, np.float64)
-        tot_e = np.empty(n_edges, np.float64)
-        top_idx = np.empty(target, np.int64)
-        top_val = np.empty(target, np.float64)
-        best_val = 0.0
-        for it in range(n_iter):
-            for e_idx in range(n_edges):
-                tot_e[e_idx] = 0.0
-            base_sum = 0.0
-            for s in range(samples):
-                t_s = tau[s]
-                t2 = 2.0 * t_s
-                base_sum += -2.0 * cs[s] + t2
-                for e_idx in range(n_edges):
-                    ex1 = w_e[s, e_idx] - t_s
-                    ex2 = hom_e[s, e_idx] - t2
-                    ex = ex1 if ex1 > ex2 else ex2
-                    if ex > 0.0:
-                        tot_e[e_idx] += ex
-            # Find top `target` edges by tot_e[e_idx].
-            for k_i in range(target):
-                top_val[k_i] = -1.0
-                top_idx[k_i] = -1
-            for e_idx in range(n_edges):
-                val = tot_e[e_idx]
-                if val > top_val[target - 1]:
-                    pos = target - 1
-                    while pos > 0 and val > top_val[pos - 1]:
-                        top_val[pos] = top_val[pos - 1]
-                        top_idx[pos] = top_idx[pos - 1]
-                        pos -= 1
-                    top_val[pos] = val
-                    top_idx[pos] = e_idx
-            edge_sum = 0.0
-            for k_i in range(target):
-                if top_idx[k_i] >= 0:
-                    edge_sum += top_val[k_i]
-            cur_val = base_sum + edge_sum
-            if cur_val < best_val:
-                best_val = cur_val
-                for s in range(samples):
-                    best_tau[b, s] = tau[s]
-            step = 1.5 / (1.0 + 0.15 * it)
-            for s in range(samples):
-                t_s = tau[s]
-                t2 = 2.0 * t_s
-                grad = 2.0
-                for k_i in range(target):
-                    e_idx = top_idx[k_i]
-                    if e_idx < 0:
-                        continue
-                    ex1 = w_e[s, e_idx] - t_s
-                    ex2 = hom_e[s, e_idx] - t2
-                    if ex2 > 0.0 and ex2 > ex1:
-                        grad -= 2.0
-                    elif ex1 > 0.0:
-                        grad -= 1.0
-                nt = t_s - step * grad
-                tau[s] = nt if nt > 0.0 else 0.0
-        savings[b] = best_val
+        _dual_boundary_one(np.int64(b), samples, row_off, f1, f_hom, b1, b_hom, c_cross, target, n_iter, savings, best_tau)
     return savings, best_tau
 
 
@@ -714,12 +819,23 @@ def _coupled_deletion_bound_excludes(
     target = len(X) - 1
     if blocks < 2 or target < 1:
         return False, None, None
+    # Restrict sample axis to the informative samples (`view`) before computing endpoints/pigeonhole scores
+    # so `view.rows is not None` allocates only `len(view.rows)` columns directly without copying full matrices.
+    score_v = np.asarray(view(scores_all), np.float64)
+    norm_v = np.asarray(view(normalisers_all), np.float64)
+    samples = len(score_v)
+    if samples == 0:
+        return False, None, None
+    idx = None if view.rows is None else np.ascontiguousarray(view.rows, dtype=np.int64)
+    if idx is not None and len(idx) == ws.samples and np.array_equal(idx, np.arange(ws.samples, dtype=np.int64)):
+        idx = None
+    sample_ids = np.arange(ws.samples, dtype=np.int64) if idx is None else idx
     win = ws.windows.view(target)
     with budget.scope(sample_threads(ws.samples, budget)):
-        row_off, m_blk_all, f1_all, fh_all, b1_all, bh_all, c_cross_all = _block_endpoints(ws.leaves, ws.offsets, win)
+        row_off, m_blk, f1, fh, b1, bh, c_cross = _block_endpoints_samples(ws.leaves, ws.offsets, win, sample_ids)
     # Score R_b > target + 1 blocks via exact pigeonhole subset A_b of size target + 1 (preferring X's rows).
     pigeon_blocks = [b for b in range(blocks) if len(ws.leaves[b]) > target + 1]
-    pigeon_map: dict[int, NDArray[np.float64]] = {}
+    pigeon_v: dict[int, NDArray[np.float64]] = {}
     if pigeon_blocks:
         k_opts = target + 1
         omit_rows = np.empty((len(pigeon_blocks), k_opts), np.int64)
@@ -739,46 +855,23 @@ def _coupled_deletion_bound_excludes(
                     seen_r.append(iv)
             omit_rows[pi] = seen_r
         with budget.scope(sample_threads(ws.samples, budget)):
-            p_sigma = _pigeonhole_block_scores(
-                ws.leaves, ws.offsets, win, np.asarray(pigeon_blocks, np.int64), omit_rows
+            p_sigma = _pigeonhole_block_scores_samples(
+                ws.leaves, ws.offsets, win, np.asarray(pigeon_blocks, np.int64), omit_rows, sample_ids
             )
         for pi, b in enumerate(pigeon_blocks):
-            pigeon_map[b] = p_sigma[pi * k_opts : (pi + 1) * k_opts]
-
-    # Restrict sample axis to the informative samples (`view`) matching count_criterion.deletion_bound_excludes.
-    score_v = np.asarray(view(scores_all), np.float64)
-    norm_v = np.asarray(view(normalisers_all), np.float64)
-    samples = len(score_v)
-    if samples == 0:
-        return False, None, None
-    if view.rows is None:
-        m_blk = m_blk_all
-        f1, fh, b1, bh, c_cross = f1_all, fh_all, b1_all, bh_all, c_cross_all
-        sigma_v = sigma_old
-        pigeon_v = pigeon_map
-    else:
-        idx = view.rows
-        m_blk = np.ascontiguousarray(m_blk_all[:, idx])
-        f1 = np.ascontiguousarray(f1_all[:, idx])
-        fh = np.ascontiguousarray(fh_all[:, idx])
-        b1 = np.ascontiguousarray(b1_all[:, idx])
-        bh = np.ascontiguousarray(bh_all[:, idx])
-        c_cross = np.ascontiguousarray(c_cross_all[:, idx])
-        sigma_v = np.ascontiguousarray(sigma_old[:, idx])
-        pigeon_v = {b: np.ascontiguousarray(arr[:, idx]) for b, arr in pigeon_map.items()}
+            pigeon_v[b] = p_sigma[pi * k_opts : (pi + 1) * k_opts]
 
     with budget.scope(sample_threads(max(1, blocks - 1), budget)):
         savings, best_tau = _dual_boundary_savings(row_off, f1, fh, b1, bh, c_cross, target, 25)
 
     # Optimal disjoint partition of 0..blocks-1 into singletons {b} and adjacent pairs {(b, b+1)}.
-    single_opts: list[NDArray[np.float64]] = []
     single_pt = np.empty(blocks, np.float64)
     for b in range(blocks):
         if b in pigeon_v:
             blk_sig = pigeon_v[b]
         else:
-            blk_sig = sigma_v[int(option_offsets[b]) : int(option_offsets[b + 1])]
-        single_opts.append(blk_sig)
+            blk_raw = sigma_old[int(option_offsets[b]) : int(option_offsets[b + 1])]
+            blk_sig = blk_raw if idx is None else blk_raw[:, idx]
         single_pt[b] = float(blk_sig.sum(axis=1).max())
     pair_pt = np.empty(blocks - 1, np.float64)
     m_sums = m_blk.sum(axis=1)
@@ -844,32 +937,73 @@ def _coupled_deletion_bound_excludes(
     weights = np.bincount(rep_off + index.ravel(), minlength=replicates * samples).reshape(replicates, samples)
     weights = np.ascontiguousarray(weights, np.float64)
 
+    order_is_ident = bool(np.array_equal(order, np.arange(samples, dtype=np.int64)))
     u_rep = np.zeros(replicates, np.float64)
     if chosen_singles:
-        sing_sig = np.vstack([single_opts[b][:, order] for b in chosen_singles])
-        sing_starts = np.zeros(len(chosen_singles), np.int64)
-        pos = 0
-        for idx_b, b in enumerate(chosen_singles):
-            sing_starts[idx_b] = pos
-            pos += len(single_opts[b])
-        u_rep += count_criterion._summed_optimum(sing_sig, sing_starts, weights)
+        # Gather chosen singleton blocks in bounded chunks (~_CHUNK_ENTRIES floats) instead of copying all of sing_sig.
+        eff_sigma = None if (idx is None and order_is_ident) else (order if idx is None else idx[order])
+        eff_pigeon = None if order_is_ident else order
+        chunk_width = max(1, samples, replicates)
+        max_opts = max(1, count_criterion._CHUNK_ENTRIES // chunk_width)
+        ci0 = 0
+        n_sing = len(chosen_singles)
+        while ci0 < n_sing:
+            parts: list[NDArray[np.float64]] = []
+            starts_list: list[int] = []
+            pos = 0
+            ci1 = ci0
+            while ci1 < n_sing:
+                b = chosen_singles[ci1]
+                if b in pigeon_v:
+                    n_rows_b = len(pigeon_v[b])
+                    if ci1 > ci0 and pos + n_rows_b > max_opts:
+                        break
+                    arr_b = pigeon_v[b]
+                    parts.append(arr_b if eff_pigeon is None else arr_b[:, eff_pigeon])
+                else:
+                    o0_b, o1_b = int(option_offsets[b]), int(option_offsets[b + 1])
+                    n_rows_b = o1_b - o0_b
+                    if ci1 > ci0 and pos + n_rows_b > max_opts:
+                        break
+                    arr_b = sigma_old[o0_b:o1_b]
+                    parts.append(arr_b if eff_sigma is None else arr_b[:, eff_sigma])
+                starts_list.append(pos)
+                pos += n_rows_b
+                ci1 += 1
+            sing_chunk = parts[0] if len(parts) == 1 else np.vstack(parts)
+            u_rep += count_criterion._summed_optimum(sing_chunk, np.asarray(starts_list, np.int64), weights)
+            ci0 = ci1
     if chosen_pairs:
         with budget.scope(sample_threads(replicates, budget)):
             for b in chosen_pairs:
                 ra0, ra1 = int(row_off[b]), int(row_off[b + 1])
                 rb0, rb1 = ra1, int(row_off[b + 2])
-                u_rep += _pair_replicates_upper(
-                    weights,
-                    np.ascontiguousarray(m_blk[b, order]),
-                    np.ascontiguousarray(m_blk[b + 1, order]),
-                    np.ascontiguousarray(f1[ra0:ra1, order]),
-                    np.ascontiguousarray(fh[ra0:ra1, order]),
-                    np.ascontiguousarray(b1[rb0:rb1, order]),
-                    np.ascontiguousarray(bh[rb0:rb1, order]),
-                    np.ascontiguousarray(c_cross[b, order]),
-                    np.ascontiguousarray(best_tau[b, order]),
-                    target,
-                )
+                if order_is_ident:
+                    u_rep += _pair_replicates_upper(
+                        weights,
+                        m_blk[b],
+                        m_blk[b + 1],
+                        f1[ra0:ra1],
+                        fh[ra0:ra1],
+                        b1[rb0:rb1],
+                        bh[rb0:rb1],
+                        c_cross[b],
+                        best_tau[b],
+                        target,
+                    )
+                else:
+                    u_rep += _pair_replicates_upper(
+                        weights,
+                        np.ascontiguousarray(m_blk[b, order]),
+                        np.ascontiguousarray(m_blk[b + 1, order]),
+                        np.ascontiguousarray(f1[ra0:ra1, order]),
+                        np.ascontiguousarray(fh[ra0:ra1, order]),
+                        np.ascontiguousarray(b1[rb0:rb1, order]),
+                        np.ascontiguousarray(bh[rb0:rb1, order]),
+                        np.ascontiguousarray(c_cross[b, order]),
+                        np.ascontiguousarray(best_tau[b, order]),
+                        target,
+                    )
     replicate_bounds = weights @ score_o - u_rep - weights @ norm_o - samples * terms.start - terms.threshold
     band_bound = float(np.quantile(replicate_bounds, (1.0 - float(rule.bootstrap_level)) / 2.0))
     return bool(band_bound > tolerance), band_bound, optimistic
@@ -879,6 +1013,66 @@ def _coupled_deletion_bound_excludes(
 def _family_sites(row, R, e, haps, col0, win, s, j0, j1, first, second):
     """Fused direct site step over sites [j0, j1) fallback when hoisted dosages exceed SCORE_DOSAGE_BYTES."""
     forward_sites_direct(row, haps, col0, win, s, j0, j1, R, e)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _family_forward_sample(
+    s, s0, founders, states, units, sites, hoist_base, hoist_slabs,
+    base, base_dos, slab_dos, slab_base, unit_start, unit_stop, unit_offsets, unit_alleles, first, second, win, out,
+):
+    """Depth-first prefix-sharing family score evaluation for one sample ``s``."""
+    R = np.empty(founders)
+    e = np.empty(7)
+    stack = np.zeros((units + 1, states))
+    row = np.zeros(states)
+    if hoist_base:
+        forward_sites(row, base_dos, 0, win, s, 0, unit_start[0], R, e)
+    else:
+        _family_sites(row, R, e, base, 0, win, s, 0, unit_start[0], first, second)
+    stack[0, :] = row
+    index = np.zeros(units, np.int64)
+    depth = 0
+    leaf = 0
+    while True:
+        row[:] = stack[depth]
+        c_idx = unit_offsets[depth] + index[depth]
+        if hoist_slabs:
+            forward_sites(
+                row,
+                slab_dos,
+                unit_start[depth] - slab_base[c_idx],
+                win,
+                s,
+                unit_start[depth],
+                unit_stop[depth],
+                R,
+                e,
+            )
+        else:
+            slab = unit_alleles[c_idx]
+            _family_sites(
+                row, R, e, slab, unit_start[depth], win, s, unit_start[depth], unit_stop[depth], first, second
+            )
+        following = unit_start[depth + 1] if depth + 1 < units else sites
+        if hoist_base:
+            forward_sites(row, base_dos, 0, win, s, unit_stop[depth], following, R, e)
+        else:
+            _family_sites(row, R, e, base, 0, win, s, unit_stop[depth], following, first, second)
+        if depth + 1 < units:
+            depth += 1
+            stack[depth, :] = row
+            index[depth] = 0
+            continue
+        out[s - s0, leaf] = row_max(row)
+        leaf += 1
+        while depth >= 0:
+            index[depth] += 1
+            if index[depth] < unit_offsets[depth + 1] - unit_offsets[depth]:
+                break
+            index[depth] = 0
+            depth -= 1
+        if depth < 0:
+            break
 
 
 @kernel(overloads=overloads_for(__name__, "_family_forward"), cache=True, parallel=True, nogil=True)
@@ -892,11 +1086,12 @@ def _family_forward(base, win, s0, s1, unit_start, unit_stop, unit_offsets, unit
     site of them: a sample's depth-first walk revisits the whole component). Hoists pair_code7 across all
     samples and DFS revisits into shared dosage tables when they fit SCORE_DOSAGE_BYTES, using fused
     forward_sites steps."""
-    founders, sites = base.shape
+    founders, sites = np.int64(base.shape[0]), np.int64(base.shape[1])
     first, second = unordered_pairs(founders)
-    states = len(first)
-    units = len(unit_start)
-    cover(win, 0, sites, s0, s1, False)
+    states = np.int64(len(first))
+    units = np.int64(len(unit_start))
+    zero = np.int64(0)
+    cover(win, zero, sites, s0, s1, np.bool_(False))
     n_slabs = unit_offsets[units]
     slab_base = np.empty(n_slabs, np.int64)
     slab_unit = np.empty(n_slabs, np.int64)
@@ -909,7 +1104,7 @@ def _family_forward(base, win, s0, s1, unit_start, unit_stop, unit_offsets, unit
             total_slab_sites += w_u
     hoist_base = sites * states <= SCORE_DOSAGE_BYTES
     hoist_slabs = total_slab_sites * states <= SCORE_DOSAGE_BYTES
-    base_dos = pair_dosages(base, first, second, np.int64(0), sites) if hoist_base else np.empty((0, 0), np.int8)
+    base_dos = pair_dosages(base, first, second, zero, sites) if hoist_base else np.empty((0, 0), np.int8)
     slab_dos = np.empty((total_slab_sites if hoist_slabs else 0, states), np.int8)
     if hoist_slabs and n_slabs > 0:
         for c in prange(n_slabs):
@@ -921,58 +1116,24 @@ def _family_forward(base, win, s0, s1, unit_start, unit_stop, unit_offsets, unit
                 for q in range(states):
                     slab_dos[off + j, q] = pair_code7(slab[first[q], j], slab[second[q], j])
     for s in prange(s0, s1):
-        R = np.empty(founders)
-        e = np.empty(7)
-        stack = np.zeros((units + 1, states))
-        row = np.zeros(states)
-        if hoist_base:
-            forward_sites(row, base_dos, 0, win, s, 0, unit_start[0], R, e)
-        else:
-            _family_sites(row, R, e, base, 0, win, s, 0, unit_start[0], first, second)
-        stack[0, :] = row
-        index = np.zeros(units, np.int64)
-        depth = 0
-        leaf = 0
-        while True:
-            row[:] = stack[depth]
-            c_idx = unit_offsets[depth] + index[depth]
-            if hoist_slabs:
-                forward_sites(
-                    row,
-                    slab_dos,
-                    unit_start[depth] - slab_base[c_idx],
-                    win,
-                    s,
-                    unit_start[depth],
-                    unit_stop[depth],
-                    R,
-                    e,
-                )
-            else:
-                slab = unit_alleles[c_idx]
-                _family_sites(
-                    row, R, e, slab, unit_start[depth], win, s, unit_start[depth], unit_stop[depth], first, second
-                )
-            following = unit_start[depth + 1] if depth + 1 < units else sites
-            if hoist_base:
-                forward_sites(row, base_dos, 0, win, s, unit_stop[depth], following, R, e)
-            else:
-                _family_sites(row, R, e, base, 0, win, s, unit_stop[depth], following, first, second)
-            if depth + 1 < units:
-                depth += 1
-                stack[depth, :] = row
-                index[depth] = 0
-                continue
-            out[s - s0, leaf] = row_max(row)
-            leaf += 1
-            while depth >= 0:
-                index[depth] += 1
-                if index[depth] < unit_offsets[depth + 1] - unit_offsets[depth]:
-                    break
-                index[depth] = 0
-                depth -= 1
-            if depth < 0:
-                break
+        _family_forward_sample(
+            np.int64(s), s0, founders, states, units, sites, hoist_base, hoist_slabs,
+            base, base_dos, slab_dos, slab_base, unit_start, unit_stop, unit_offsets, unit_alleles,
+            first, second, win, out,
+        )
+
+
+_family_forward_kernel = _family_forward
+
+
+def _family_forward(base, win, s0, s1, unit_start, unit_stop, unit_offsets, unit_alleles, out):
+    """Python boundary normalising ``win`` to ``TUP5``."""
+    return _family_forward_kernel(base, _ro_win(win), s0, s1, unit_start, unit_stop, unit_offsets, unit_alleles, out)
+
+
+_family_forward.__doc__ = _family_forward_kernel.__doc__
+_family_forward.kernel_declaration = _family_forward_kernel.kernel_declaration  # type: ignore[attr-defined]
+_family_forward.overloads = _family_forward_kernel.overloads  # type: ignore[attr-defined]
 
 
 class _RoundScoreCache:
@@ -1034,14 +1195,21 @@ def _family_scores(engine, choices, shape, budget, *, score_cache: _RoundScoreCa
     founders, blocks = shape
     ws = engine.workspace
     get_score = getattr(engine.ledger, "get_score", engine.ledger.scores.get)
-    keys = [tie_rules.panel_key(np.asarray(cells, np.int64).reshape(shape)) for cells in itertools.product(*choices)]
+    varying = [i for i, options in enumerate(choices) if len(options) > 1]
+    base_rows = np.asarray([options[0] for options in choices], np.int64).reshape(shape)
+    # Retain only 32-byte canonical digests instead of full nested PanelKey tuples (~64 KB vs ~8.8 GB at M=2048).
+    buf = base_rows.copy()
+    buf_flat = buf.ravel()
+    keys: list[bytes] = []
+    for vals in itertools.product(*(choices[i] for i in varying)):
+        for cell, val in zip(varying, vals, strict=True):
+            buf_flat[cell] = val
+        keys.append(panel_digest(buf))
     result = [get_score(key) for key in keys]
     if all(value is not None for value in result):
         if score_cache is not None:
             score_cache.put(cache_key, result, sum(v.nbytes for v in result if v is not None) + 128 + 64 * len(result))
         return result
-    varying = [i for i, options in enumerate(choices) if len(options) > 1]
-    base_rows = np.asarray([options[0] for options in choices], np.int64).reshape(shape)
     by_block = {}
     for i in varying:
         by_block.setdefault(i % blocks, []).append(i)
@@ -1425,11 +1593,12 @@ def _death_class(engine, rows, budget):
     return engine.ledger.remember_death_class(token, members)
 
 
-def _cached_gate_candidates(gate, X, chosen, threshold, *, reverse: bool) -> list[int]:
-    """Read-only lookup of cached self-gate argmin G_free (plus refine_F tie class) or prescreen-rejected row(s)."""
-    if gate is None or threshold is None or not hasattr(gate, "cached_self_evidence"):
+def _cached_gate_candidates(gate_evidence, X, chosen, threshold, *, reverse: bool) -> list[int]:
+    """Select argmin G_free (plus refine_F tie class) or prescreen-rejected row(s) from an explicit round-local
+    ``(g_free, rejected)`` payload (never reads shared mutable ``FounderGate`` caches)."""
+    if gate_evidence is None or threshold is None:
         return []
-    g_free, rejected = gate.cached_self_evidence(X, threshold)
+    g_free, rejected = gate_evidence
     thr = float(threshold)
     if g_free is not None:
         pool = [int(d) for d in chosen if int(d) < len(g_free)]
@@ -1465,11 +1634,13 @@ def _symmetric_panel_key(panel, *, reverse: bool):
     return (ties.conv_key(pair, reverse=reverse), ties.conv_key(panel, reverse=reverse))
 
 
-def _screen_deletion_candidates(engine, X, F, chosen, screen_cap, budget, *, gate=None, threshold=None) -> list[int]:
+def _screen_deletion_candidates(
+    engine, X, F, chosen, screen_cap, budget, *, gate_evidence=None, threshold=None
+) -> list[int]:
     """Keep top ``screen_cap`` candidates by descending unrefitted F0(X \\ d) plus the refine_F tie class
     at the cut up to ``2 * screen_cap`` total (truncated in deterministic mirror-symmetric canonical order,
-    recording truncation in ``engine.census`` when present), plus the cached self-gate rejection tie class
-    capped to the same ``2 * screen_cap`` limit when failing ``threshold`` (zero extra Viterbi)."""
+    recording truncation in ``engine.census`` when present), plus the explicit round-local self-gate rejection
+    tie class capped to the same ``2 * screen_cap`` limit when failing ``threshold`` (zero extra Viterbi)."""
     if len(chosen) <= screen_cap:
         return list(chosen)
     scored = _scores_many(
@@ -1498,7 +1669,7 @@ def _screen_deletion_candidates(engine, X, F, chosen, screen_cap, budget, *, gat
             sink=getattr(engine, "census", None),
         )
     kept = {int(chosen[i]) for i in kept_idx}
-    gate_cands = _cached_gate_candidates(gate, X, chosen, threshold, reverse=rev)
+    gate_cands = _cached_gate_candidates(gate_evidence, X, chosen, threshold, reverse=rev)
     if len(gate_cands) > cut_cap:
         gate_cands = sorted(gate_cands, key=lambda d: _symmetric_path_key(X[d], reverse=rev))[:cut_cap]
     kept.update(gate_cands)
@@ -1941,7 +2112,8 @@ def _gate_admits(
 def _score_bytes(engine, founders: int) -> int:
     """Transient bytes of one engine.per_sample of a K = founders panel: its int16 alleles, the
     <= SCORE_DOSAGE_BYTES pair-dosage strip when objective.score_panel uses table/chunked mode
-    (parameters.PAIR_TABLE_BYTES), the per-sample DP rows, and its result."""
+    (parameters.PAIR_TABLE_BYTES), the per-sample DP rows, its result, and one streaming window
+    (0 when resident, since unleased worker threads allocate a fresh view per concurrent call)."""
     from .parameters import PAIR_TABLE_BYTES
 
     ws = engine.workspace
@@ -1949,7 +2121,9 @@ def _score_bytes(engine, founders: int) -> int:
     states = founders * (founders + 1) // 2
     table = sites * states
     dos_bytes = min(table, max(states, SCORE_DOSAGE_BYTES)) if table <= PAIR_TABLE_BYTES else 0
-    return 2 * founders * sites + dos_bytes + 8 * int(ws.samples) * states + 8 * int(ws.samples)
+    win_bytes_fn = getattr(getattr(ws, "windows", None), "window_bytes", None)
+    win_bytes = 0 if win_bytes_fn is None else int(win_bytes_fn())
+    return 2 * founders * sites + dos_bytes + 8 * int(ws.samples) * states + 8 * int(ws.samples) + win_bytes
 
 
 def _waves(sizes):
@@ -2647,7 +2821,7 @@ class _SteppedReplay:
         worker._work_counters = {}
         worker._profile_lock = threading.Lock()
         worker.ledger.fits = _HeldFits(worker.ledger.fits)
-        worker.ledger.inflight = {}
+        worker.ledger.inflight = _FitTokenDict()
 
     def confirm(self):
         """Hand on what the held replay produced: its records to the branch's record scope (in save order), its tie
@@ -2682,6 +2856,8 @@ class _SteppedReplay:
         if held is None:
             raise InvariantError("only a held replay can be discarded")
         self._held = None
+        if held["records"] is not None:
+            worker.records.clear()
         worker.ledger.fits, worker.ledger.inflight = held["fits"], held["inflight"]
         worker.records, worker.counter, worker.census = held["records"], held["counter"], held["census"]
         worker._work_counters, worker._profile_lock = held["work_counters"], held["profile_lock"]
@@ -2694,7 +2870,7 @@ class _HeldFits:
 
     def __init__(self, shared):
         self.shared = shared
-        self.local: dict[Any, Any] = {}
+        self.local: dict[Any, Any] = _FitTokenDict()
 
     def get(self, key, default=None):
         if key in self.local:
@@ -2717,25 +2893,67 @@ class _HeldFits:
 
 
 class _HeldRecords:
-    """A branch's fit records kept in memory until flushed (_SteppedReplay): loads see the held saves first."""
+    """A branch's fit records kept in memory until flushed (_SteppedReplay): loads see the held saves first.
+
+    Thread-safe for concurrent ``fwd``/``rev`` saves. Once a ``<stem>.done`` record is saved, superseded
+    intermediate ``<stem>.sweep<n>`` (and fit-level ``<stem>.{fwd,rev}.{done,sweep<n>}``) payloads are dropped
+    immediately so held replays do not retain ~60 intermediate sweep snapshots per completed fit; resume in
+    ``fit.py`` checks ``<stem>.done`` first and ignores superseded records (``_pruned`` prevents ``load``
+    from surfacing stale copies from ``inner`` before ``flush()``).
+    """
 
     def __init__(self, inner):
         self.inner = inner
         self.saved: dict[str, Any] = {}
+        self._pruned: set[str] = set()
+        self._lock = threading.Lock()
 
     def load(self, name):
-        if name in self.saved:
-            return self.saved[name]
+        with self._lock:
+            if name in self.saved:
+                return self.saved[name]
+            if name in self._pruned:
+                return None
         return self.inner.load(name)
 
     def save(self, name, payload):
-        self.saved.pop(name, None)
-        self.saved[name] = payload
+        with self._lock:
+            self._pruned.discard(name)
+            self.saved.pop(name, None)
+            self.saved[name] = payload
+            if name.endswith(".done"):
+                stem = name[:-5]
+                sweep_prefix = f"{stem}.sweep"
+                fwd_sweep = f"{stem}.fwd.sweep"
+                rev_sweep = f"{stem}.rev.sweep"
+                dir_done = (f"{stem}.fwd.done", f"{stem}.rev.done")
+                drop = [
+                    k
+                    for k in self.saved
+                    if k != name
+                    and (
+                        k in dir_done
+                        or (k.startswith(sweep_prefix) and k[len(sweep_prefix) :].isdigit())
+                        or (k.startswith(fwd_sweep) and k[len(fwd_sweep) :].isdigit())
+                        or (k.startswith(rev_sweep) and k[len(rev_sweep) :].isdigit())
+                    )
+                ]
+                for k in drop:
+                    del self.saved[k]
+                    self._pruned.add(k)
+
+    def clear(self):
+        with self._lock:
+            self.saved.clear()
+            self._pruned.clear()
 
     def flush(self):
-        for name, payload in self.saved.items():
+        with self._lock:
+            items = list(self.saved.items())
+            self.saved = {}
+            self._pruned.clear()
+        for name, payload in items:
             self.inner.save(name, payload)
-        self.saved = {}
 
 
 def keep_margin(F):
@@ -2833,9 +3051,69 @@ def _count_pass_point(
     round_index = 0
     # Best-F converged fit computed at each K: (F, panel, fit label, per-sample scores, fit).
     best_at = {}
-    # Pass-local cache of refit batches keyed by (panel_digest(X), target, fix_cap) -> (starts_meta, raw_refits)
-    # so binary-search probes visiting a previously guard-probed target from the same X reuse those fits.
-    probe_cache: dict[tuple[bytes, int, int], tuple[list[Any], list[Any]]] = {}
+    # Pass-local per-start cache of converged refits keyed by (panel_digest(X), target, eff_fix_cap) -> {cand: Fit}
+    # so binary-search probes visiting a previously guard-probed target from the same X reuse already-fitted starts
+    # even when round-local gate candidates add or omit a candidate (no whole-batch miss).
+    probe_cache: dict[tuple[bytes, int, int], dict[Any, Any]] = {}
+    # Pass-local memo of deterministic round-local bound_skips / self-gate evidence (never leaks across histories).
+    pass_gate_bounds: dict[tuple[bytes, float], tuple[bool, Any]] = {}
+    supports_fix_cap = INTERMEDIATE_FIXING_PROBE_CAP > 0 and bool(getattr(engine, "_supports_fixing_probe_cap", False))
+
+    def _eval_round_gate(panel, threshold):
+        """Evaluate ``bound_skips`` and, when rejected on a real ``FounderGate`` with ``K > screen_cap``, build a
+        pure round-local ``(g_free, pruned)`` payload without reading shared mutable ``cached_self_evidence`` state."""
+        if gate is None or threshold is None:
+            return True, None
+        thr = float(threshold)
+        g_key = (panel_digest(panel), thr)
+        hit = pass_gate_bounds.get(g_key)
+        if hit is not None:
+            return hit
+        with budget.scope(sample_threads(ws.samples, budget)):
+            gate_open = bool(gate.bound_skips(panel, threshold))
+            ev_payload = None
+            if not gate_open and len(panel) > screen_cap and _is_unpatched_founder_gate(gate):
+                # Check lossless canonical prescreen before panel_evidence so a concurrent history populating
+                # _panel_evidence can never silently upgrade U_seq to G_free, and LRU eviction cannot drop data.
+                pruned = gate.prescreen_panel(panel, thr)
+                if pruned:
+                    ev_payload = (None, pruned)
+                else:
+                    ev_payload = (np.array(gate.panel_evidence(panel), dtype=np.float64, copy=True), {})
+        pass_gate_bounds[g_key] = (gate_open, ev_payload)
+        return gate_open, ev_payload
+
+    def _run_probe_fits(p_key, cand_keys, origins, starts, labels, companions=(), *, fix_cap: int = 0):
+        """Fit only starts absent from ``probe_cache[p_key]`` (unless ``companions`` require a batch) and expand."""
+        bucket = probe_cache.setdefault(p_key, {})
+        if companions:
+            raw_refits = _fit_many(engine, starts, labels, budget, companions, fixing_probe_cap=fix_cap)
+            for ck, rf in zip(cand_keys, raw_refits, strict=True):
+                bucket[ck] = rf
+            # Keep one work summary per actual convergence; the endpoint table expands evidence already computed.
+            fits.extend(rf.summary for rf in raw_refits)
+            out_origins, out_refits, endpoint_family = _count_refit_endpoints(engine, origins, raw_refits)
+            candidate_fits.extend(out_refits)
+            return out_origins, out_refits, endpoint_family
+        missing = [i for i, ck in enumerate(cand_keys) if ck not in bucket]
+        if missing:
+            m_starts = [starts[i] for i in missing]
+            m_labels = [labels[i] for i in missing]
+            if fix_cap > 0:
+                fitted = _fit_many(engine, m_starts, m_labels, budget, fixing_probe_cap=fix_cap)
+            else:
+                fitted = _fit_many(engine, m_starts, m_labels, budget)
+            for i, rf in zip(missing, fitted, strict=True):
+                bucket[cand_keys[i]] = rf
+            fits.extend(rf.summary for rf in fitted)
+        raw_refits = [bucket[ck] for ck in cand_keys]
+        out_origins, out_refits, endpoint_family = _count_refit_endpoints(engine, origins, raw_refits)
+        if missing:
+            new_origin_set = {origins[i] for i in missing}
+            candidate_fits.extend(
+                rf for orig, rf in zip(out_origins, out_refits, strict=True) if orig in new_origin_set
+            )
+        return out_origins, out_refits, endpoint_family
 
     def key(*parts):
         return None if census_prefix is None else "/".join([census_prefix, *map(str, parts)])
@@ -2882,6 +3160,7 @@ def _count_pass_point(
         # Founders without a private cell (q = 0) are decided first, as in the join.
         without = tuple(int(f) for f in np.flatnonzero(~_own_sequence(X)))
         optimistic = band_bound = None
+        gate_evidence = None
         # The bound proves the larger panel's keep; a panel the founder gate does not admit is never kept, so its
         # round runs (and its decision is the gate's). Concurrent count histories take turns here (_decision_gate):
         # both the founder gate and the option table are decision scratch budgeted for one call at a time.
@@ -2892,8 +3171,7 @@ def _count_pass_point(
                 if gate is None:
                     gate_open = True
                 else:
-                    with budget.scope(sample_threads(ws.samples, budget)):
-                        gate_open = gate.bound_skips(X, terms.threshold)
+                    gate_open, gate_evidence = _eval_round_gate(X, terms.threshold)
                 if gate_open:
                     # Every founder has a private cell: the optimistic block options of any K - 1 panel also
                     # bound every shadow panel, so a bound that proves the total-gain test for every deletion
@@ -2911,16 +3189,16 @@ def _count_pass_point(
                     )
                     charge = terms.threshold + len(view(scores)) * terms.start
                     tolerance = COUNT_BOUND_RELATIVE * max(1.0, abs(F), abs(optimistic), abs(charge))
-                    excluded, band_bound = count_criterion.deletion_bound_excludes(
-                        view(scores),
-                        sigma if view.rows is None else sigma[:, view.rows],
-                        starts,
-                        view(normalisers),
-                        terms,
+                    bound_kwargs: dict[str, Any] = dict(
                         tolerance=tolerance,
                         config=rule,
                         seed_key=[*seed_key, label, "deletion"],
                         sample_keys=view.sample_keys,
+                    )
+                    if view.rows is not None:
+                        bound_kwargs["sample_indices"] = view.rows
+                    excluded, band_bound = count_criterion.deletion_bound_excludes(
+                        view(scores), sigma, starts, view(normalisers), terms, **bound_kwargs
                     )
                     bound_kind = "deletion_summed"
                     if not excluded and ws.blocks >= 2:
@@ -2965,28 +3243,18 @@ def _count_pass_point(
                     None,
                 )
         # Private-cell eligibility is unchanged; screen by unrefitted F0(X \ d) + whole refine_F tie class
-        # at the cut (plus optional cached self-gate rejection tie class, zero extra Viterbi) -> O(N L K^3)/round.
+        # at the cut (plus optional round-local self-gate rejection tie class, zero extra Viterbi) -> O(N L K^3)/round.
         eligible = list(without) or list(range(K))
         gate_thr = float(cost.at(K, include_start=False).threshold)
-        chosen = _screen_deletion_candidates(engine, X, F, eligible, screen_cap, budget, gate=gate, threshold=gate_thr)
+        chosen = _screen_deletion_candidates(
+            engine, X, F, eligible, screen_cap, budget, gate_evidence=gate_evidence, threshold=gate_thr
+        )
         starts, labels = [np.delete(X, d, axis=0) for d in chosen], [f"{label}.del{d}" for d in chosen]
         companions = [] if path is None else path.companion_work()
         p_key = (panel_digest(X), K - 1, 0)
-        cached_probe = None if companions else probe_cache.get(p_key)
-        if cached_probe is not None and cached_probe[0] == chosen:
-            refits = list(cached_probe[1])
-            chosen, refits, endpoint_family = _count_refit_endpoints(engine, chosen, refits)
-        else:
-            if companions:
-                refits = _fit_many(engine, starts, labels, budget, companions)
-            else:
-                refits = _fit_many(engine, starts, labels, budget)
-            probe_cache[p_key] = (list(chosen), list(refits))
-            # Keep one work summary per actual convergence; the endpoint table
-            # expands evidence already computed, not the number of searches run.
-            fits.extend(refit.summary for refit in refits)
-            chosen, refits, endpoint_family = _count_refit_endpoints(engine, chosen, refits)
-            candidate_fits.extend(refits)
+        chosen, refits, endpoint_family = _run_probe_fits(
+            p_key, chosen, chosen, starts, labels, companions, fix_cap=0
+        )
         pick, members = _refit_choice(
             [refit.summary.F for refit in refits],
             [tie_rules.path_key(X[d]) for d in chosen],
@@ -3142,7 +3410,7 @@ def _count_pass_point(
         remember(smaller.rows, smaller, smaller_scores)
         return entry, smaller, smaller_scores, (X, smaller.rows), int(chosen[pick])
 
-    def _f0_and_cached_gate(X, label_suffix):
+    def _f0_totals(X, label_suffix):
         K = len(X)
         scored = _scores_many(
             engine,
@@ -3150,15 +3418,9 @@ def _count_pass_point(
             budget,
             f"founder_refinement {label_suffix}",
         )
-        f0_totals = [panel_objective(vec) for vec in scored]
-        g_free = (
-            gate.cached_self_evidence(X, None)[0]
-            if (gate is not None and hasattr(gate, "cached_self_evidence"))
-            else None
-        )
-        return f0_totals, g_free
+        return [panel_objective(vec) for vec in scored]
 
-    def _probe_best_fit(X, scores, target, label_prefix):
+    def _probe_best_fit(X, scores, target, label_prefix, *, fixing_probe_cap: int = 0):
         """Fit <= screen_cap candidate starts of size ``target`` from ``X`` and return the best-F (fit, scores)."""
         K = len(X)
         F = panel_objective(scores)
@@ -3167,41 +3429,26 @@ def _count_pass_point(
         if step_g == 1:
             without_g = tuple(int(f) for f in np.flatnonzero(~_own_sequence(X)))
             eligible = list(without_g) or list(range(K))
-            gate_thr = float(cost.at(K, include_start=False).threshold)
             cands = _screen_deletion_candidates(
-                engine, X, F, eligible, screen_cap, budget, gate=gate, threshold=gate_thr
+                engine, X, F, eligible, screen_cap, budget, gate_evidence=None, threshold=None
             )
-            p_key = (x_key, target, 0)
-            cached_probe = probe_cache.get(p_key)
-            if cached_probe is not None and cached_probe[0] == cands:
-                g_refits = list(cached_probe[1])
-                cands, g_refits, _ = _count_refit_endpoints(engine, cands, g_refits)
-            else:
-                starts = [np.delete(X, d, axis=0) for d in cands]
-                labels = [f"{label_prefix}.del{d}" for d in cands]
-                g_refits = _fit_many(engine, starts, labels, budget)
-                probe_cache[p_key] = (list(cands), list(g_refits))
-                fits.extend(refit.summary for refit in g_refits)
-                cands, g_refits, _ = _count_refit_endpoints(engine, cands, g_refits)
-                candidate_fits.extend(g_refits)
+            fix_cap_g = int(fixing_probe_cap) if (fixing_probe_cap > 0 and supports_fix_cap) else 0
+            p_key = (x_key, target, fix_cap_g)
+            starts = [np.delete(X, d, axis=0) for d in cands]
+            labels = [f"{label_prefix}.del{d}" for d in cands]
+            cands, g_refits, _ = _run_probe_fits(p_key, cands, cands, starts, labels, fix_cap=fix_cap_g)
             rkeys = [tie_rules.path_key(X[d]) for d in cands]
         else:
-            f0_totals, g_free = _f0_and_cached_gate(X, "batch guard screen")
-            b_starts = _batch_deletion_starts(X, step_g, screen_cap, f0_totals, F, g_free, reverse=engine.reverse)
-            fix_cap_g = INTERMEDIATE_FIXING_PROBE_CAP
+            f0_totals = _f0_totals(X, "batch guard screen")
+            b_starts = _batch_deletion_starts(X, step_g, screen_cap, f0_totals, F, None, reverse=engine.reverse)
+            req_cap = int(fixing_probe_cap) if fixing_probe_cap > 0 else INTERMEDIATE_FIXING_PROBE_CAP
+            fix_cap_g = req_cap if supports_fix_cap else 0
             p_key = (x_key, target, fix_cap_g)
-            cached_probe = probe_cache.get(p_key)
-            if cached_probe is not None and cached_probe[0] == b_starts:
-                g_refits = list(cached_probe[1])
-                slots, g_refits, _ = _count_refit_endpoints(engine, list(range(len(b_starts))), g_refits)
-            else:
-                starts = [np.delete(X, dropped, axis=0) for dropped in b_starts]
-                labels = [f"{label_prefix}.del{'_'.join(str(d) for d in dropped)}" for dropped in b_starts]
-                g_refits = _fit_many(engine, starts, labels, budget, fixing_probe_cap=fix_cap_g)
-                probe_cache[p_key] = (list(b_starts), list(g_refits))
-                fits.extend(refit.summary for refit in g_refits)
-                slots, g_refits, _ = _count_refit_endpoints(engine, list(range(len(b_starts))), g_refits)
-                candidate_fits.extend(g_refits)
+            starts = [np.delete(X, dropped, axis=0) for dropped in b_starts]
+            labels = [f"{label_prefix}.del{'_'.join(str(d) for d in dropped)}" for dropped in b_starts]
+            slots, g_refits, _ = _run_probe_fits(
+                p_key, b_starts, list(range(len(b_starts))), starts, labels, fix_cap=fix_cap_g
+            )
             rkeys = [tuple(sorted(tie_rules.path_key(X[d]) for d in b_starts[s])) for s in slots]
         g_pick, _ = _refit_choice([refit.summary.F for refit in g_refits], rkeys, F, reverse=engine.reverse)
         g_best = g_refits[g_pick]
@@ -3218,26 +3465,16 @@ def _count_pass_point(
             round_index += 1
         F = panel_objective(scores)
         without = tuple(int(f) for f in np.flatnonzero(~_own_sequence(X)))
-        f0_totals, g_free = _f0_and_cached_gate(X, "batch deletion screen")
-        batch_starts = _batch_deletion_starts(X, step, screen_cap, f0_totals, F, g_free, reverse=engine.reverse)
+        f0_totals = _f0_totals(X, "batch deletion screen")
+        batch_starts = _batch_deletion_starts(X, step, screen_cap, f0_totals, F, None, reverse=engine.reverse)
         starts = [np.delete(X, dropped, axis=0) for dropped in batch_starts]
         labels = [f"{label}.del{'_'.join(str(d) for d in dropped)}" for dropped in batch_starts]
         companions = [] if path is None else path.companion_work()
-        fix_cap = INTERMEDIATE_FIXING_PROBE_CAP if step >= 2 else 0
+        fix_cap = INTERMEDIATE_FIXING_PROBE_CAP if (step >= 2 and supports_fix_cap) else 0
         p_key = (panel_digest(X), K - step, fix_cap)
-        cached_probe = None if companions else probe_cache.get(p_key)
-        if cached_probe is not None and cached_probe[0] == batch_starts:
-            refits = list(cached_probe[1])
-            chosen, refits, endpoint_family = _count_refit_endpoints(engine, list(range(len(batch_starts))), refits)
-        else:
-            if companions:
-                refits = _fit_many(engine, starts, labels, budget, companions, fixing_probe_cap=fix_cap)
-            else:
-                refits = _fit_many(engine, starts, labels, budget, fixing_probe_cap=fix_cap)
-            probe_cache[p_key] = (list(batch_starts), list(refits))
-            fits.extend(refit.summary for refit in refits)
-            chosen, refits, endpoint_family = _count_refit_endpoints(engine, list(range(len(batch_starts))), refits)
-            candidate_fits.extend(refits)
+        chosen, refits, endpoint_family = _run_probe_fits(
+            p_key, batch_starts, list(range(len(batch_starts))), starts, labels, companions, fix_cap=fix_cap
+        )
         pick, members = _refit_choice(
             [refit.summary.F for refit in refits],
             [tuple(sorted(tie_rules.path_key(X[d]) for d in batch_starts[s])) for s in chosen],
@@ -3320,10 +3557,13 @@ def _count_pass_point(
         # when target + 1 beats target): confirm target + 1 does not beat target under the exact step=1 rule.
         target = K - step
         guarded = False
+        batch_shadow_details = shadow_details
         if not outcomes[resolved].accept_larger and target + 1 < K:
             cand_fit = refits[resolved]
             cand_scores = engine.fit_scores(cand_fit.summary.label, cand_fit.rows, budget)
-            guard_fit, guard_scores = _probe_best_fit(X, scores, target + 1, f"{label}.guard")
+            guard_fit, guard_scores = _probe_best_fit(
+                X, scores, target + 1, f"{label}.guard", fixing_probe_cap=fix_cap
+            )
             g_dec, _, _, _ = _symmetric_decision(
                 engine,
                 geometry,
@@ -3344,32 +3584,56 @@ def _count_pass_point(
                 guarded = True
                 orig_dec = outcomes[resolved]
                 decision = g_dec
-                outcomes = dict(outcomes)
-                outcomes[resolved] = g_dec
+                # Keep outcomes and tie_records strictly scoped to the K -> target batch scale so
+                # tie_decisions_agree and _eligible_count_records never mix target + 1 vs target margins
+                # with K vs target margins; attach the guard verdict alongside the selected row.
                 if tie_records is not None:
                     idx_res = list(members).index(resolved)
                     updated_ties = list(tie_records)
                     updated_ties[idx_res] = dict(
                         updated_ties[idx_res],
-                        accept_larger=bool(g_dec.accept_larger),
-                        margin=float(g_dec.margin),
+                        overshoot_guarded=True,
+                        guard_founders=int(target + 1),
+                        guard_accept_larger=bool(g_dec.accept_larger),
+                        guard_margin=float(g_dec.margin),
                     )
                     tie_records = tuple(updated_ties)
-                    agree = len({item["accept_larger"] for item in tie_records}) == 1
-                shadow_details[resolved] = dict(
-                    shadow_details[resolved],
-                    overshoot_guarded=True,
-                    guard_founders=int(target + 1),
-                    guard_fit=guard_fit.summary.label,
-                    guard_decision=view.record(g_dec),
-                    batch_decision=view.record(orig_dec),
-                )
+                batch_shadow_details = {p: dict(d) for p, d in shadow_details.items()}
+                # Clear unresolved / count_unverified flags from the overridden K -> target batch shadows so
+                # they never leak into CountDecisionRecord.count_unverified or CountPass.count_unverified.
+                for p, det in list(shadow_details.items()):
+                    if p == resolved:
+                        shadow_details[p] = dict(
+                            det,
+                            unresolved=False,
+                            count_unverified=False,
+                            batch_shadow_unresolved=bool(det.get("unresolved", False)),
+                            batch_shadow_count_unverified=bool(det.get("count_unverified", False)),
+                            overshoot_guarded=True,
+                            guard_founders=int(target + 1),
+                            guard_fit=guard_fit.summary.label,
+                            guard_decision=view.record(g_dec),
+                            batch_decision=view.record(orig_dec),
+                        )
+                    elif det.get("unresolved") or det.get("count_unverified"):
+                        shadow_details[p] = dict(
+                            det,
+                            unresolved=False,
+                            count_unverified=False,
+                            batch_shadow_unresolved=bool(det.get("unresolved", False)),
+                            batch_shadow_count_unverified=bool(det.get("count_unverified", False)),
+                        )
                 pick = resolved
                 smaller = cand_fit
                 smaller_scores = cand_scores
                 shadow_cells = shadow_cells_map[pick]
+                # Reset superseded K -> target decision flags so an unkeyed ambiguous_k family cannot leak
+                # into ancestry / CountPass.unresolved_alternatives when _count_choice is skipped.
                 flags = dict(
                     flags,
+                    ambiguous_k=bool(g_dec.ambiguous),
+                    unresolved_panels=(),
+                    prior=None,
                     competitive_fits=tuple(sorted(set(flags.get("competitive_fits", ())) | {smaller.summary.label})),
                     alternatives=(),
                 )
@@ -3411,7 +3675,7 @@ def _count_pass_point(
                     members,
                     outcomes,
                     shadow_options,
-                    shadow_details,
+                    batch_shadow_details,
                     pick,
                     view,
                     reverse=engine.reverse,
@@ -3485,7 +3749,6 @@ def _count_pass_point(
     consecutive_drops = 0
     final_capped = False
     direct_step1_probed = False
-    supports_fix_cap = INTERMEDIATE_FIXING_PROBE_CAP > 0 and bool(getattr(engine, "_supports_fixing_probe_cap", False))
 
     def _run_probe(target: int):
         nonlocal final, X, scores, final_capped, direct_step1_probed
@@ -3517,45 +3780,62 @@ def _count_pass_point(
         consecutive_drops += 1
 
     # R-3b: after >= deletion_gallop_start consecutive drops, switch to refitted galloping + binary search on K.
+    # Re-enter at most DELETION_GALLOP_MAX_REENTRIES times if post-gallop step-1 confirmation accepts
+    # deletion_gallop_start consecutive drops (keeping total deletion rounds strictly O(log K)).
     if len(X) > 2 and consecutive_drops >= gallop_start:
-        step = 2
-        lo: int | None = None
+        reentries = 0
         while len(X) > 2:
-            probe_step = min(step, len(X) - 2)
-            target = len(X) - probe_step
-            entry = _run_probe(target)
-            if entry.accept_larger:
-                lo = target
-                break
-            step = min(2 * probe_step, max(1, len(X) - 2))
-        if lo is not None:
-            while len(X) - lo > 1:
-                mid = (lo + len(X)) // 2
-                entry = _run_probe(mid)
+            step = 2
+            lo: int | None = None
+            while len(X) > 2:
+                probe_step = min(step, len(X) - 2)
+                target = len(X) - probe_step
+                entry = _run_probe(target)
                 if entry.accept_larger:
-                    lo = mid
-        if final_capped:
-            # Refit once with exact fixing_probe_cap=0 when the returned panel originated from a capped step >= 2 fit.
-            exact_label = f"exact.k{len(X)}"
-            exact_companions = [] if path is None else path.companion_work()
-            if exact_companions:
-                exact_fit = _fit_many(engine, [X], [exact_label], budget, exact_companions)[0]
-            else:
-                exact_fit = engine.converge(X, exact_label, budget)
-            capture(exact_fit)
-            adopt(exact_fit)
-            exact_scores = engine.fit_scores(exact_fit.summary.label, exact_fit.rows, budget)
-            remember(exact_fit.rows, exact_fit, exact_scores)
-            if not np.array_equal(exact_fit.rows, X):
-                direct_step1_probed = False
-            final, X, scores = exact_fit, exact_fit.rows, exact_scores
-            final_capped = False
-            if path is not None:
-                path.steps.append((exact_label, (), X))
-        while len(X) > 2 and not direct_step1_probed:
-            entry = _run_probe(len(X) - 1)
-            if entry.accept_larger:
+                    lo = target
+                    break
+                step = min(2 * probe_step, max(1, len(X) - 2))
+            if lo is not None:
+                while len(X) - lo > 1:
+                    mid = (lo + len(X)) // 2
+                    entry = _run_probe(mid)
+                    if entry.accept_larger:
+                        lo = mid
+            if final_capped:
+                # Refit once with exact fixing_probe_cap=0 when the returned panel came from a capped step >= 2 fit.
+                exact_label = f"exact.k{len(X)}"
+                exact_companions = [] if path is None else path.companion_work()
+                if exact_companions:
+                    exact_fit = _fit_many(engine, [X], [exact_label], budget, exact_companions)[0]
+                else:
+                    exact_fit = engine.converge(X, exact_label, budget)
+                capture(exact_fit)
+                adopt(exact_fit)
+                exact_scores = engine.fit_scores(exact_fit.summary.label, exact_fit.rows, budget)
+                remember(exact_fit.rows, exact_fit, exact_scores)
+                if not np.array_equal(exact_fit.rows, X):
+                    direct_step1_probed = False
+                final, X, scores = exact_fit, exact_fit.rows, exact_scores
+                final_capped = False
+                if path is not None:
+                    path.steps.append((exact_label, (), X))
+            tail_drops = 0
+            while len(X) > 2 and not direct_step1_probed and tail_drops < gallop_start:
+                entry = _run_probe(len(X) - 1)
+                if entry.accept_larger:
+                    break
+                tail_drops += 1
+            if len(X) <= 2 or direct_step1_probed:
                 break
+            if reentries >= DELETION_GALLOP_MAX_REENTRIES:
+                tie_rules.census(
+                    "assembly.refine_death_screen",
+                    key("gallop_reentry_cap") or "gallop_reentry_cap",
+                    [float(reentries), float(len(X))],
+                    sink=engine.census,
+                )
+                break
+            reentries += 1
     # A count-margin gap is data resolution. Only the selected search ancestry and
     # its actual symmetric count outcomes may re-enter the final comparison; an
     # unrelated discarded fit's own direction tie is not a live alternative of this component.
@@ -3625,6 +3905,16 @@ def _sequential_reuse(first, branches):
     """Fits that the branches took from the shared ledger, counted as the sequential driver would: a request
     reuses a fit when the nominal pass (first) or an earlier branch in driver order, or an earlier request of
     the same branch, requested the same (label, start panel). Independent of the order histories ran in."""
+    if isinstance(first, _FitTokenList) and all(isinstance(b.ledger.requests, _FitTokenList) for b in branches):
+        seen = set(first._compact_iter())
+        reused = 0
+        for branch in branches:
+            for token in branch.ledger.requests._compact_iter():
+                if token in seen:
+                    reused += 1
+                else:
+                    seen.add(token)
+        return reused
     seen = set(first)
     reused = 0
     for branch in branches:
@@ -3693,7 +3983,8 @@ def count_pass(
         # while preserving the original biological input and seed passed to run.
         identity = input_key if not count_choices else (input_key, tuple(sorted(count_choices.items())))
         worker = engine.branch(fit_choices, input_key=identity)
-        worker.ledger.forced_count_choices = dict(count_choices)
+        worker.ledger.forced_count_choices.clear()
+        worker.ledger.forced_count_choices.update(count_choices)
         return worker
 
     def event_of(family, worker):
@@ -3722,7 +4013,7 @@ def count_pass(
     keys: list[Any] | tuple[Any, ...]
     family: dict[str, Any]
     event: tuple[str, Any, dict[str, Any]] | dict[str, Any] | None
-    engine.ledger.forced_count_choices = {}
+    engine.ledger.forced_count_choices.clear()
     nominal_path = _DeletionPath()
     nominal_input = tie_rules.panel_key(start)
     input_set = {nominal_input, *(tie_rules.panel_key(np.asarray(panel)) for panel in alternative_starts)}

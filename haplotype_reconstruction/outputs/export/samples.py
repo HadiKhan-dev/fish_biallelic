@@ -53,6 +53,9 @@ def phase_set_starts(components: np.ndarray, breaks) -> list[np.ndarray] | None:
         return None if not len(starts) else [starts]
     result = []
     for row_breaks in breaks:
+        if len(row_breaks) == 0:
+            result.append(starts)
+            continue
         extra = np.asarray(row_breaks, dtype=np.int64) + 1
         extra = extra[(extra > 0) & (extra < n_sites)]
         result.append(np.unique(np.r_[starts, extra]))

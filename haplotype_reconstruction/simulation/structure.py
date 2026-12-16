@@ -286,6 +286,11 @@ class ContigStructure:
         dup_anchor = np.where(self.target == self.end, self.end - 1, self.target)
         anchor = np.where(self.kind == DUPLICATION, dup_anchor, self.start).astype(np.int64)
         del_idx = np.flatnonzero(self.kind == DELETION).astype(np.int64)
+        del_starts = self.start[del_idx].copy()
+        if len(del_idx) > 1 and not bool(np.all(del_starts[1:] >= del_starts[:-1])):
+            del_order = np.argsort(del_starts, kind="stable")
+            del_idx = del_idx[del_order]
+            del_starts = del_starts[del_order]
         inv_idx = np.flatnonzero(self.kind == INVERSION).astype(np.int64)
         inv_starts = self.start[inv_idx].copy()
         if len(inv_idx) > 1 and not bool(np.all(inv_starts[1:] >= inv_starts[:-1])):
@@ -297,7 +302,7 @@ class ContigStructure:
         for name, arr in (
             ("_anchor", anchor),
             ("_del_idx", del_idx),
-            ("_del_starts", self.start[del_idx].copy()),
+            ("_del_starts", del_starts),
             ("_del_ends", self.end[del_idx].copy()),
             ("_inv_idx", inv_idx),
             ("_inv_starts", inv_starts),
@@ -564,6 +569,58 @@ def _random_variants(model: StructureModel, rng, first_bp: int, last_bp: int):
     return kinds, starts, ends, targets
 
 
+_SV_DRAW_CHUNK = 65_536  # float64 draws per chunk (~512 KiB) when streaming carrier indicators
+
+
+def _draw_bernoulli_columns(
+    rng: np.random.Generator,
+    total_sources: int,
+    total_cols: int,
+    selected_cols: np.ndarray,
+    probability: float,
+    *,
+    chunk: int = _SV_DRAW_CHUNK,
+) -> NDArray[np.bool_]:
+    """bool[total_sources, len(selected_cols)] bit-identical to
+    ``rng.random((total_sources, total_cols))[:, selected_cols] < probability`` in O(chunk) scratch."""
+    m = len(selected_cols)
+    if m == 0 or total_sources == 0 or probability <= 0.0:
+        return np.zeros((total_sources, m), dtype=bool)
+    if probability >= 1.0:
+        return np.ones((total_sources, m), dtype=bool)
+    out = np.empty((total_sources, m), dtype=bool)
+    step = max(1, int(chunk))
+    if m == total_cols and bool(
+        selected_cols[0] == 0 and (m == 1 or np.all(selected_cols[1:] == selected_cols[:-1] + 1))
+    ):
+        for s in range(total_sources):
+            for c0 in range(0, total_cols, step):
+                c1 = min(total_cols, c0 + step)
+                out[s, c0:c1] = rng.random(c1 - c0) < probability
+        return out
+    order = np.argsort(selected_cols, kind="stable")
+    sorted_cols = selected_cols[order]
+    chunks: list[tuple[int, np.ndarray | None, np.ndarray | None]] = []
+    pos = 0
+    for c0 in range(0, total_cols, step):
+        c1 = min(total_cols, c0 + step)
+        width = c1 - c0
+        end = int(np.searchsorted(sorted_cols, c1, side="left"))
+        if end > pos:
+            chunks.append((width, sorted_cols[pos:end] - c0, order[pos:end]))
+            pos = end
+        else:
+            chunks.append((width, None, None))
+    last_active = max(idx for idx, (_w, src, _dst) in enumerate(chunks) if src is not None)
+    for s in range(total_sources):
+        row_chunks = chunks[: last_active + 1] if s == total_sources - 1 else chunks
+        for width, src, dst in row_chunks:
+            vals = rng.random(width)
+            if src is not None:
+                out[s, dst] = vals[src] < probability
+    return out
+
+
 def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int, last_bp: int, total_sources: int,
                    genealogy=None, *, copy_genealogy=None) -> ContigStructure:
     """Realise a contig's variants on the extent [first_bp, last_bp] and their carriers among ``total_sources`` stable
@@ -594,10 +651,11 @@ def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int,
     carriers = np.zeros((total_sources, len(kind)), dtype=bool)
     dup_anchor = np.where(target == end, end - 1, target)
     anchors = np.where(kind == DUPLICATION, dup_anchor, start).astype(np.int64)
-    uniforms = rng.random(len(kind))
-    frequency = rng.random((total_sources, len(kind)))
     drawn = [v for v in range(len(kind)) if kind[v] in POLYMORPHIC and not listed[v]]
+    # ``rng`` is strictly local and unused after this block, so skipping the unused (total_sources, V)
+    # draw when ``genealogy is not None`` (or ``not drawn``) preserves every output bit-for-bit.
     if genealogy is not None and drawn:
+        uniforms = rng.random(len(kind))
         if copy_genealogy is not None:
             inv_drawn = [v for v in drawn if kind[v] == INVERSION]
             cn_drawn = [v for v in drawn if kind[v] != INVERSION]
@@ -621,9 +679,17 @@ def draw_structure(model: StructureModel, seed: int, contig: str, first_bp: int,
                     # A deletion or duplication carried by the reference is sequence the other haplotypes lack or the
                     # reference holds: neither changes reference-axis calls, so only non-reference carriers count.
                     carriers[:, v] = derived[:-1, column] & ~reference[column]
-    else:
-        for v in drawn:
-            carriers[:, v] = frequency[:, v] < model.carrier_frequency
+    elif drawn:
+        if 0.0 < model.carrier_frequency < 1.0:
+            # Advance past the ``uniforms`` draws in bounded chunks to stay bit-identical to the genealogy draw offset.
+            for c0 in range(0, len(kind), _SV_DRAW_CHUNK):
+                rng.random(min(_SV_DRAW_CHUNK, len(kind) - c0))
+        drawn_arr = np.asarray(drawn, dtype=np.int64)
+        drawn_carriers = _draw_bernoulli_columns(rng, total_sources, len(kind), drawn_arr, model.carrier_frequency)
+        if len(drawn) == len(kind):
+            carriers = drawn_carriers
+        else:
+            carriers[:, drawn_arr] = drawn_carriers
     for v, listed_carriers in enumerate(listed):
         if listed_carriers:
             carriers[list(listed_carriers), v] = True
@@ -1039,7 +1105,6 @@ def draw_collapsed(model: StructureModel, seed: int, contig: str, first_bp: int,
     n = int(rng.poisson(model.collapsed_fraction * extent / model.collapsed_mean_bp))
     starts = first_bp + rng.integers(0, extent, size=n)
     lengths = np.maximum(1, np.rint(rng.exponential(model.collapsed_mean_bp, size=n))).astype(np.int64)
-    draws = rng.random((total_sources, n))
     kept, kept_end, last_end = [], [], first_bp
     for i in np.argsort(starts, kind="stable"):
         a, b = int(starts[i]), min(int(starts[i] + lengths[i]), last_bp + 1)
@@ -1048,7 +1113,9 @@ def draw_collapsed(model: StructureModel, seed: int, contig: str, first_bp: int,
             kept_end.append(b)
             last_end = b
     kept = np.asarray(kept, np.int64)
-    carriers = draws[:, kept] < model.collapsed_carrier_frequency
+    # Filter overlaps before drawing carriers; stream ``rng.random`` in bounded chunks matching the
+    # original C-order ``(total_sources, n)`` draw layout so outputs stay bit-identical without the float64 tensor.
+    carriers = _draw_bernoulli_columns(rng, total_sources, n, kept, model.collapsed_carrier_frequency)
     return CollapsedParalogs(contig, starts[kept].astype(np.int64), np.asarray(kept_end, np.int64), carriers,
                              int(seed), float(model.collapsed_psv_share))
 

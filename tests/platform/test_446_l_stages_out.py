@@ -595,17 +595,20 @@ def test_pedigree_report_n03_separate_collections() -> None:
 def test_discovery_checked_survives_append_and_invalidates_on_replace(tmp_path: Path) -> None:
     p = tmp_path / "c1.ckpt"
     p.write_bytes(b"initial")
-    k1 = discovery_records._checked_key(p, "plan-1")
+    assert discovery_records._checked_key(p, "plan-1") is None
+    token = "a" * 32
+    k1 = discovery_records._checked_key(p, "plan-1", token)
     with p.open("ab") as fh:
         fh.write(b"appended-downstream-record")
-    k2 = discovery_records._checked_key(p, "plan-1")
-    assert k1 == k2
+    k2 = discovery_records._checked_key(p, "plan-1", token)
+    assert k1 is not None and k1 == k2
+    assert discovery_records._checked_key(p, "plan-1", "b" * 32) != k1
 
     # Atomic replace yields a new inode -> new cache key.
     tmp2 = tmp_path / "c1.ckpt.new"
     tmp2.write_bytes(b"replaced")
     os.replace(tmp2, p)
-    k3 = discovery_records._checked_key(p, "plan-1")
+    k3 = discovery_records._checked_key(p, "plan-1", token)
     assert k3 != k1
 
 

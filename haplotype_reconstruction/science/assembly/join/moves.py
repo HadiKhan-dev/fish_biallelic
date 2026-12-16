@@ -34,6 +34,23 @@ MOVES_PER_CHUNK = 8192
 _BOUND_RELATIVE = 2.5e-10
 
 
+def _normalise_slots(k: int, slots) -> np.ndarray:
+    """Validate and sort distinct integer panel indices in ``[0, k)``, rejecting booleans and out-of-range values."""
+    if isinstance(slots, np.ndarray) and slots.dtype == np.bool_:
+        raise TypeError("slots must contain integer panel indices, not booleans")
+    mask = np.zeros(k, dtype=np.bool_)
+    for s in slots:
+        if isinstance(s, (bool, np.bool_)):
+            raise TypeError("slots must contain integer panel indices, not booleans")
+        if not isinstance(s, (int, np.integer)):
+            raise TypeError(f"slots must contain integer panel indices, not {type(s).__name__}")
+        idx = int(s)
+        if idx < 0 or idx >= k:
+            raise IndexError(f"slot index {idx} out of range for panel size {k}")
+        mask[idx] = True
+    return np.flatnonzero(mask).astype(np.int64, copy=False)
+
+
 class Moves:
     """Same-count neighbourhood moves as arrays in kernel order, with canonical keys.
 
@@ -97,21 +114,11 @@ class Moves:
         Returns the number of eligible pool paths tested.
         """
         k, blocks = self.rows.shape
+        kept_slots = np.arange(k, dtype=np.int64) if slots is None else _normalise_slots(k, slots)
         pool = np.asarray(pool, dtype=np.int64).reshape(-1, blocks)
         eligible = np.flatnonzero(self._members(pool) < 0)
         if not len(eligible):
             return 0
-        if slots is None:
-            kept_slots = np.arange(k, dtype=np.int64)
-        else:
-            if isinstance(slots, np.ndarray) and slots.dtype == np.bool_:
-                raise TypeError("slots must contain integer panel indices, not booleans")
-            slot_list = []
-            for s in slots:
-                if isinstance(s, (bool, np.bool_)):
-                    raise TypeError("slots must contain integer panel indices, not booleans")
-                slot_list.append(int(s))
-            kept_slots = np.flatnonzero(np.isin(np.arange(k), slot_list)).astype(np.int64, copy=False)
         births = (k + 1 <= self.capacity) and ((slots is None) if include_births is None else bool(include_births))
         self.pool_births = births
         self.pool_slots = None if slots is None else kept_slots
@@ -157,7 +164,11 @@ class Moves:
         slots: if given, only moves that change at least one of these rows (a seed refit)."""
         rows = self.rows
         k, blocks = rows.shape
-        mine = np.ones(k, dtype=bool) if slots is None else np.isin(np.arange(k), list(slots))
+        if slots is None:
+            mine = np.ones(k, dtype=bool)
+        else:
+            mine = np.zeros(k, dtype=bool)
+            mine[_normalise_slots(k, slots)] = True
         founders, positions, alternatives = [], [], []
         for block in range(blocks):
             choices = np.arange(block_sizes[block])
@@ -419,7 +430,16 @@ def improvement_cutoff(current_score: float) -> tuple[float, float]:
 
 
 def lower_bounds(
-    moves, forwards, likelihood, to_local, offsets, replaced=None, *, splice_totals=None, include_flat: bool = False
+    moves,
+    forwards,
+    likelihood,
+    to_local,
+    offsets,
+    replaced=None,
+    *,
+    splice_totals=None,
+    include_flat: bool = False,
+    max_birth_bytes: int | None = None,
 ):
     """Lower bound of every move's change of the join score -2 LL: -2 (sum_s U_s - LL(P)).
 
@@ -452,7 +472,12 @@ def lower_bounds(
         else:
             allowed = {int(slot) for slot in replaced}
             pool_replaced = [int(f) for f in pool_slots.tolist() if int(f) in allowed]
-        values, kept = forwards.pool_bounds(to_local(moves.pool_paths), offsets, keep, pool_replaced)
+        local_pool = to_local(moves.pool_paths)
+        values, kept = (
+            forwards.pool_bounds(local_pool, offsets, keep, pool_replaced)
+            if max_birth_bytes is None
+            else forwards.pool_bounds(local_pool, offsets, keep, pool_replaced, max_birth_bytes=max_birth_bytes)
+        )
         if pool_slots is None:
             group = values.shape[1] - (0 if moves.pool_births else 1)
             shift = 0 if moves.pool_births else 1
@@ -566,21 +591,19 @@ def best_improvement(
                 caps["flat" if is_flat else "scores"] = True
             break
         panel = materialize(move)
+        # Check admissibility before signature(panel) / canon so inadmissible moves skip O(K B log K) sorting
+        # and can neither be returned nor overwrite a recorded admissible witness.
+        if not admissible(panel):
+            continue
         key = signature(panel)
         canon = tuple(int(x) for x in canonical[move])
         entry = seen.get(key)
-        # An already-admissible panel whose recorded witness has an earlier (or equal) canonical key
-        # needs neither re-checking nor updating; admissibility is checked only for unseen panels or
-        # strictly earlier canonical witnesses so an inadmissible witness can never overwrite a valid one.
-        if entry is not None and canon >= entry[1]:
-            continue
-        if not admissible(panel):
-            continue
         if entry is not None:
-            entry[1] = canon
-            entry[2] = move
-            if entry[3] is not None:
-                entry[3] = panel
+            if canon < entry[1]:
+                entry[1] = canon
+                entry[2] = move
+                if entry[3] is not None:
+                    entry[3] = panel
             continue
         exact_score, payload = score(panel, move)
         scored += 1

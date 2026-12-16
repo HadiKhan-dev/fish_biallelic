@@ -14,7 +14,7 @@ from numba import prange
 from ...contracts.likelihoods import gather_likelihoods, readonly
 from ...contracts.painting import state_alt_probabilities
 from ...core.digest import array_digest
-from ...core.kernels import kernel, overload_table
+from ...core.kernels import kernel, overload_table, ro_view
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from .parameters import (
@@ -30,37 +30,28 @@ _WIN_RW = "f64[3], b[2], f64[2], f64[1]"
 _WIN_RO = "f64[3]:ro, b[2]:ro, f64[2]:ro, f64[1]:ro"
 _OVERLOADS = overload_table(
     {
-        "informative_sites": (
-            "f64[3], b[2]",
-            "f64[3]:ro, b[2]:ro",
-            "f64[3], b[2]:ro",
+        "_informative_sites_kernel": "f64[3]:ro, b[2]:ro",
+        "_gather_kernel_impl": "f64[3]:ro, b[2]:ro, i64[1]:ro",
+        "_emission_task": (
+            f"i64, {_WIN_RO}, i64[1]:ro*2, f64[1], b[1], u8[2], i64[2]*2, i64[1]*3, f64*2, f64[3]"
         ),
-        "_gather_kernel": "f64[3]:?, b[2]:?, i64[1]",
-        # Phase mixes GLs into writable storage while borrowing observation flags and background.
-        "_emission_kernel": (
-            "f64[3], b[2], f64[2], f64[1]:?, i64[1]*2, f64",
-            "f64[3], b[2], f64[2], f64[1]:ro, i64[1]:ro*2, f64",
-            "f64[3]:ro, b[2]:ro, f64[2], f64[1]:?, i64[1]*2, f64",
-            "f64[3]:ro, b[2]:ro, f64[2], f64[1]:ro, i64[1]:ro*2, f64",
-            "f64[3], b[2]:ro, f64[2], f64[1]:ro, i64[1]*2, f64",
-            "f64[3], b[2]:ro, f64[2], f64[1]:ro, i64[1]:ro*2, f64",
-        ),
+        "_emission_kernel_impl": f"{_WIN_RO}, i64[1]:ro*2, f64",
         "pack_emissions": "f64[3]*2, i64*2",
-        "unpack_emissions": "f64[3]:?, i64",
-        # The score helper is inlined into both emission kernels; its declarations serve the compilation audit.
+        "_unpack_emissions_kernel": "f64[3]:ro, i64",
+        # The score helper is inlined into both emission kernels; RW stays for direct Python reference tests.
         "_pair_bin_score": (
             f"{_WIN_RW}, i64*7, f64*2",
             f"{_WIN_RO}, i64*7, f64*2",
         ),
         "_eval_site_laws": "f64*5, b, f64, f64[1]",
         "_build_bin_reps": "u8[2], b[1], i64*3, i64[1]*2",
-        "_code_site_alleles": (
-            "f64[2], i64*2, u8[1]",
-            "f64[2]:ro, i64*2, u8[1]",
-        ),
+        "_code_site_alleles": "f64[2]:ro, i64*2, u8[1]",
         "_init_law_tables": "i64[1]*2",
         "_accumulate_compact_bin": (
-            "f64[3]:?, b[2]:?, f64[1]:?, f64[1], b[1], u8[2], i64[1]*4, i64*8, f64*3, f64[3]"
+            "f64[3]:ro, b[2]:ro, f64[1]:ro, f64[1], b[1], u8[2], i64[1]*4, i64*8, f64*3, f64[3]"
+        ),
+        "_tempered_task": (
+            f"i64, {_WIN_RO}, i64[1]:ro*3, i64*5, f64[2], f64[1], b[1], u8[2], i64[2]*2, i64[1]*3, f64*2, f64[3]"
         ),
         # tempered_into passes every input as a read-only view and the batch's outputs writable.
         "_tempered_into": f"{_WIN_RO}, i64[1]:ro*5, i64*5, f64*2, f64[3], b[2]*2, i64",
@@ -69,8 +60,8 @@ _OVERLOADS = overload_table(
 )
 
 
-@kernel(overloads=_OVERLOADS["informative_sites"], cache=True, parallel=True, nogil=True)
-def informative_sites(likelihoods, observed):
+@kernel(overloads=_OVERLOADS["_informative_sites_kernel"], cache=True, parallel=True, nogil=True)
+def _informative_sites_kernel(likelihoods, observed):
     """bool[N, L]: observed and max - min of the normalised GL row > 16 eps."""
     n_samples, n_sites, _ = likelihoods.shape
     result = np.empty((n_samples, n_sites), dtype=np.bool_)
@@ -83,8 +74,13 @@ def informative_sites(likelihoods, observed):
     return result
 
 
-@kernel(overloads=_OVERLOADS["_gather_kernel"], cache=True, parallel=True, nogil=True)
-def _gather_kernel(likelihoods, observed, sites):
+def informative_sites(likelihoods, observed):
+    """bool[N, L]: observed and max - min of the normalised GL row > 16 eps."""
+    return _informative_sites_kernel(ro_view(likelihoods), ro_view(observed))
+
+
+@kernel(overloads=_OVERLOADS["_gather_kernel_impl"], cache=True, parallel=True, nogil=True)
+def _gather_kernel_impl(likelihoods, observed, sites):
     n_samples = likelihoods.shape[0]
     values = np.empty((n_samples, len(sites), 3), dtype=np.float64)
     flags = np.empty((n_samples, len(sites)), dtype=np.bool_)
@@ -96,6 +92,10 @@ def _gather_kernel(likelihoods, observed, sites):
             values[sample, site, 2] = likelihoods[sample, source, 2]
             flags[sample, site] = observed[sample, source]
     return values, flags
+
+
+def _gather_kernel(likelihoods, observed, sites):
+    return _gather_kernel_impl(ro_view(likelihoods), ro_view(observed), ro_view(sites))
 
 
 def window_bin_starts(window_index: np.ndarray) -> np.ndarray:
@@ -324,7 +324,10 @@ class SharedEmissions:
     those sums divided by the same design effect: the same values, bit for bit, as a direct build at r. Requests are
     matched on the sample range, the label alleles, background frequency, log floor, sites, bin, window and part layout
     and the outlier rate; the evidence source (likelihoods, observed flags) must be the one this instance was made for.
-    ``max_bytes`` bounds the kept sums; a request that does not fit is built directly at its own strength.
+    ``max_bytes`` bounds the combined kept entries (``sums``, ``flags``, ``informative``, ``extra``) and the
+    read-only input-array digest memo (``_ro_digest``); ``_ro_digest`` entries are evicted LRU-first when storing into
+    ``kept``, a request that does not fit is built directly at its own strength, and nothing is cached when
+    ``max_bytes <= 0``.
     """
 
     def __init__(self, builder: "EmissionBuilder", max_bytes: int) -> None:
@@ -336,6 +339,11 @@ class SharedEmissions:
         self._ro_digest_bytes = 0
         self.builds = 0
         self.served = 0
+
+    def _evict_ro_digest_to(self, limit: int) -> None:
+        while self._ro_digest and self._ro_digest_bytes > limit:
+            _, (old_arr, _) = self._ro_digest.popitem(last=False)
+            self._ro_digest_bytes -= int(old_arr.nbytes)
 
     def _digest(self, slot: str, arr: np.ndarray) -> str:
         # Memoize only owned read-only arrays (no mutable base view) so in-place mutations can never cause stale hits.
@@ -349,10 +357,9 @@ class SharedEmissions:
                 self._ro_digest.pop(slot)
                 self._ro_digest_bytes -= int(prev[0].nbytes)
             nbytes = int(arr.nbytes)
-            if self.max_bytes > 0 and nbytes <= self.max_bytes:
-                while self._ro_digest and self._ro_digest_bytes + nbytes > self.max_bytes:
-                    _, (old_arr, _) = self._ro_digest.popitem(last=False)
-                    self._ro_digest_bytes -= int(old_arr.nbytes)
+            budget = self.remaining
+            if self.max_bytes > 0 and budget > 0 and nbytes <= budget:
+                self._evict_ro_digest_to(budget - nbytes)
                 self._ro_digest[slot] = (arr, sig)
                 self._ro_digest_bytes += nbytes
             return sig
@@ -421,9 +428,17 @@ class SharedEmissions:
             if parts is not None:
                 extra = extra[:, np.asarray(parts[2], dtype=np.int64)]
             entry_bytes = int(sums.nbytes + flags.nbytes + informative.nbytes + extra.nbytes)
-            if key is not None and entry_bytes <= self.remaining:
-                self.remaining -= entry_bytes
+            if key is not None and self.max_bytes > 0 and entry_bytes <= self.remaining:
+                new_remaining = self.remaining - entry_bytes
+                self._evict_ro_digest_to(new_remaining)
+                if new_remaining == 0:
+                    self._ro_digest.clear()
+                    self._ro_digest_bytes = 0
+                self.remaining = new_remaining
                 self.kept[key] = (sums, flags, informative, extra)
+            elif not self.kept and entry_bytes > self.max_bytes:
+                self._ro_digest.clear()
+                self._ro_digest_bytes = 0
         self.served += 1
         design = 1.0 + extra * float(site_correlation)
         return sums / design[:, None, :], flags, informative
@@ -753,8 +768,50 @@ def _accumulate_compact_bin(
             out[target, second * n_states + first, bin_out] = val
 
 
-@kernel(overloads=_OVERLOADS["_emission_kernel"], cache=True, parallel=True, nogil=True)
-def _emission_kernel(likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops, log_floor):
+@kernel(overloads=_OVERLOADS["_emission_task"], cache=True, nogil=True)
+def _emission_task(
+    task, likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops,
+    fill_q, site_has_fill, codes, class_rep, rep_class, bin_n_rep, same_law, diff_law,
+    floor_probability, uniform_log, result,
+):
+    n_classes = alt_probability.shape[0]
+    n_states = n_classes + 1
+    n_bins = len(bin_starts)
+    sample = task // n_bins
+    bin_index = task % n_bins
+    s_start = bin_starts[bin_index]
+    s_stop = bin_stops[bin_index]
+    r_cnt = bin_n_rep[bin_index]
+    if r_cnt == 0:
+        for first in range(n_states):
+            for second in range(first, n_states):
+                score = _pair_bin_score(
+                    likelihoods,
+                    observed,
+                    alt_probability,
+                    background_frequency,
+                    sample,
+                    first,
+                    second,
+                    n_classes,
+                    s_start,
+                    s_stop,
+                    0,
+                    floor_probability,
+                    uniform_log,
+                )
+                result[sample, first * n_states + second, bin_index] = score
+                result[sample, second * n_states + first, bin_index] = score
+        return
+    _accumulate_compact_bin(
+        likelihoods, observed, background_frequency, fill_q, site_has_fill, codes,
+        rep_class[bin_index], class_rep[bin_index], same_law, diff_law,
+        sample, sample, bin_index, s_start, s_stop, 0, r_cnt, n_states,
+        floor_probability, uniform_log, 1.0, result,
+    )
+
+@kernel(overloads=_OVERLOADS["_emission_kernel_impl"], cache=True, parallel=True, nogil=True)
+def _emission_kernel_impl(likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops, log_floor):
     """float64[N, S*S, B] binned log emissions, evaluating <= 11 unique site laws per observed site on compact bins.
 
     The ordered states (a, b) and (b, a) have equal emissions (the genotype law is symmetric in the two homologues),
@@ -794,40 +851,67 @@ def _emission_kernel(likelihoods, observed, alt_probability, background_frequenc
     _init_law_tables(same_law, diff_law)
 
     for task in prange(n_samples * n_bins):
-        sample = task // n_bins
-        bin_index = task % n_bins
-        s_start = bin_starts[bin_index]
-        s_stop = bin_stops[bin_index]
-        r_cnt = bin_n_rep[bin_index]
-        if r_cnt == 0:
-            for first in range(n_states):
-                for second in range(first, n_states):
-                    score = _pair_bin_score(
-                        likelihoods,
-                        observed,
-                        alt_probability,
-                        background_frequency,
-                        sample,
-                        first,
-                        second,
-                        n_classes,
-                        s_start,
-                        s_stop,
-                        0,
-                        floor_probability,
-                        uniform_log,
-                    )
-                    result[sample, first * n_states + second, bin_index] = score
-                    result[sample, second * n_states + first, bin_index] = score
-            continue
-        _accumulate_compact_bin(
-            likelihoods, observed, background_frequency, fill_q, site_has_fill, codes,
-            rep_class[bin_index], class_rep[bin_index], same_law, diff_law,
-            sample, sample, bin_index, s_start, s_stop, 0, r_cnt, n_states,
-            floor_probability, uniform_log, 1.0, result,
+        _emission_task(
+            np.int64(task), likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops,
+            fill_q, site_has_fill, codes, class_rep, rep_class, bin_n_rep, same_law, diff_law,
+            floor_probability, uniform_log, result,
         )
     return result
 
+
+def _emission_kernel(likelihoods, observed, alt_probability, background_frequency, bin_starts, bin_stops, log_floor):
+    """float64[N, S*S, B] binned log emissions, evaluating <= 11 unique site laws per observed site on compact bins."""
+    return _emission_kernel_impl(
+        ro_view(likelihoods), ro_view(observed), ro_view(alt_probability), ro_view(background_frequency),
+        ro_view(bin_starts), ro_view(bin_stops), log_floor,
+    )
+
+
+@kernel(overloads=_OVERLOADS["_tempered_task"], cache=True, nogil=True)
+def _tempered_task(
+    task, values, seen, alt_probability, background_frequency, part_starts, part_stops, part_bins,
+    first_part, first_bin, left, sample_offset, n_parts, design,
+    fill_q, site_has_fill, codes, class_rep, rep_class, part_n_rep, same_law, diff_law,
+    floor_probability, uniform_log, raw,
+):
+    n_classes = alt_probability.shape[0]
+    n_states = n_classes + 1
+    sample = task // n_parts
+    p = task % n_parts
+    part = first_part + p
+    s_start = part_starts[part] - left
+    s_stop = part_stops[part] - left
+    d_val = design[sample, part_bins[part] - first_bin]
+    target = sample_offset + sample
+    r_cnt = part_n_rep[p]
+    if r_cnt == 0:
+        for first in range(n_states):
+            for second in range(first, n_states):
+                score = _pair_bin_score(
+                    values,
+                    seen,
+                    alt_probability,
+                    background_frequency,
+                    sample,
+                    first,
+                    second,
+                    n_classes,
+                    s_start,
+                    s_stop,
+                    left,
+                    floor_probability,
+                    uniform_log,
+                )
+                value = score / d_val
+                raw[target, first * n_states + second, part] = value
+                raw[target, second * n_states + first, part] = value
+        return
+    _accumulate_compact_bin(
+        values, seen, background_frequency, fill_q, site_has_fill, codes,
+        rep_class[p], class_rep[p], same_law, diff_law,
+        sample, target, part, s_start, s_stop, left, r_cnt, n_states,
+        floor_probability, uniform_log, 1.0 / d_val, raw,
+    )
 
 @kernel(overloads=_OVERLOADS["_tempered_into"], cache=True, parallel=True, nogil=True)
 def _tempered_into(
@@ -920,41 +1004,11 @@ def _tempered_into(
     _init_law_tables(same_law, diff_law)
 
     for task in prange(n_samples * n_parts):
-        sample = task // n_parts
-        p = task % n_parts
-        part = first_part + p
-        s_start = part_starts[part] - left
-        s_stop = part_stops[part] - left
-        d_val = design[sample, part_bins[part] - first_bin]
-        target = sample_offset + sample
-        r_cnt = part_n_rep[p]
-        if r_cnt == 0:
-            for first in range(n_states):
-                for second in range(first, n_states):
-                    score = _pair_bin_score(
-                        values,
-                        seen,
-                        alt_probability,
-                        background_frequency,
-                        sample,
-                        first,
-                        second,
-                        n_classes,
-                        s_start,
-                        s_stop,
-                        left,
-                        floor_probability,
-                        uniform_log,
-                    )
-                    value = score / d_val
-                    raw[target, first * n_states + second, part] = value
-                    raw[target, second * n_states + first, part] = value
-            continue
-        _accumulate_compact_bin(
-            values, seen, background_frequency, fill_q, site_has_fill, codes,
-            rep_class[p], class_rep[p], same_law, diff_law,
-            sample, target, part, s_start, s_stop, left, r_cnt, n_states,
-            floor_probability, uniform_log, 1.0 / d_val, raw,
+        _tempered_task(
+            np.int64(task), values, seen, alt_probability, background_frequency, part_starts, part_stops, part_bins,
+            first_part, first_bin, left, sample_offset, np.int64(n_parts), design,
+            fill_q, site_has_fill, codes, class_rep, rep_class, part_n_rep, same_law, diff_law,
+            floor_probability, uniform_log, raw,
         )
 
 
@@ -1061,9 +1115,8 @@ def pack_emissions(emissions, packed, sample_start, n_states):
                 ]
 
 
-@kernel(overloads=_OVERLOADS["unpack_emissions"], cache=True, parallel=True, nogil=True)
-def unpack_emissions(packed, n_states):
-    """float64[N, S*S, B] ordered-pair emissions from their packed upper triangle."""
+@kernel(overloads=_OVERLOADS["_unpack_emissions_kernel"], cache=True, parallel=True, nogil=True)
+def _unpack_emissions_kernel(packed, n_states):
     output = np.empty((packed.shape[0], n_states * n_states, packed.shape[2]))
     for task in prange(packed.shape[0] * n_states):
         sample, first = task // n_states, task % n_states
@@ -1074,6 +1127,11 @@ def unpack_emissions(packed, n_states):
                 output[sample, first * n_states + second, block] = value
                 output[sample, second * n_states + first, block] = value
     return output
+
+
+def unpack_emissions(packed, n_states):
+    """float64[N, S*S, B] ordered-pair emissions from their packed upper triangle."""
+    return _unpack_emissions_kernel(ro_view(packed), n_states)
 
 
 __all__ = [

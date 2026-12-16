@@ -43,7 +43,7 @@ LOG_SECONDS = 30.0
 TOKENS = 4096
 WAITERS = 4096
 LABELS = 256
-_MAGIC = 20338011472743740
+_MAGIC = 20338011472743741  # b"\x00HAPMEM="
 RUNNING, SUSPENDED, WAITING, QUEUED, RESIDENT = (1, 2, 3, 4, 5)
 _FIELDS = (
     "magic",
@@ -99,9 +99,20 @@ _FIELDS = (
     _LABEL_OFFSET,
     _RECOVERY_REQUEST_NS,
 ) = range(len(_FIELDS))
-_HEADER_SLOTS = 32
+_HEADER_SLOTS = 40
 # Private header slots beyond _FIELDS (zero-initialized on create; omitted from statistics()/diagnostic header dicts).
-_T_FREE_HEAD, _W_FREE_HEAD, _T_HIGH, _W_HIGH, _LABEL_NEXT, _ACTIVE_RESERVED, _ACTIVE_RUN_QUEUED = range(25, 32)
+(
+    _T_FREE_HEAD,
+    _W_FREE_HEAD,
+    _T_HIGH,
+    _W_HIGH,
+    _LABEL_NEXT,
+    _ACTIVE_RESERVED,
+    _ACTIVE_RUN_QUEUED,
+    _W_HEAD_SLOT,
+    _RES_HEAD,
+) = range(25, 34)
+_FREE_MARK = -1
 _LAYOUT_SLOTS = [_TOKEN_CAPACITY, _WAITER_CAPACITY, _LABEL_CAPACITY, _TOKEN_OFFSET, _WAITER_OFFSET, _LABEL_OFFSET]
 _TOKEN = np.dtype(
     [
@@ -112,6 +123,8 @@ _TOKEN = np.dtype(
         ("state", "<i8"),
         ("label", "<i8"),
         ("reserved", "<i8"),
+        ("res_prev", "<i8"),
+        ("res_next", "<i8"),
     ]
 )
 _WAITER = np.dtype(
@@ -240,7 +253,7 @@ def held_context() -> tuple[int, int] | None:
     return (held[-1][0], held[-1][1]) if held else None
 
 
-def depth_below(held: tuple[int, int] | None) -> int:
+def depth_below(held: tuple[int, int] | tuple[int, int, int] | None) -> int:
     """The depth of requests made under ``held`` (1 at the top level)."""
     return 1 if held is None else int(held[1]) + 1
 
@@ -250,7 +263,7 @@ def _executing_ids() -> list[int]:
 
 
 @contextmanager
-def adopted(held: tuple[int, int] | None, *, executing: bool = True):
+def adopted(held: tuple[int, int] | tuple[int, int, int] | None, *, executing: bool = True):
     """Run the block under a admission token made elsewhere: a pool task under the token its parent reserved for
     it (``executing``: this thread does that work, so it marks the token while it waits), or a helper thread
     under its parent's innermost admission token (``executing=False``: depth only)."""
@@ -349,6 +362,8 @@ class _Ledger:
     t_state: np.ndarray
     t_label: np.ndarray
     t_reserved: np.ndarray
+    t_res_prev: np.ndarray
+    t_res_next: np.ndarray
     w_id: np.ndarray
     w_pid: np.ndarray
     w_started: np.ndarray
@@ -378,6 +393,8 @@ class _Ledger:
             self.h = np.ndarray((_HEADER_SLOTS,), dtype="<i8", buffer=self.header_map)
             if create:
                 self.h[_LAYOUT_SLOTS] = (TOKENS, WAITERS, LABELS, _TOKENS_AT, _WAITERS_AT, _LABELS_AT)
+            elif int(self.h[_MAGIC_AT]) != _MAGIC:
+                raise RuntimeError(f"{self.path} is not a memory ledger of this package version")
             self._layout = ()
             with self.locked():
                 pass
@@ -432,21 +449,46 @@ class _Ledger:
     def _alloc_slot(self, table: str) -> int:
         """Return an empty slot index in ``table``, doubling it if full; caller holds flock."""
         if table == "waiters":
-            ids, links, head_i, high_i = self.w_id, self.w_label, _W_FREE_HEAD, _W_HIGH
+            ids, links, prevs, marks, head_i, high_i = (
+                self.w_id,
+                self.w_label,
+                self.w_pid,
+                self.w_started,
+                _W_FREE_HEAD,
+                _W_HIGH,
+            )
         else:
-            ids, links, head_i, high_i = self.t_id, self.t_label, _T_FREE_HEAD, _T_HIGH
+            ids, links, prevs, marks, head_i, high_i = (
+                self.t_id,
+                self.t_label,
+                self.t_pid,
+                self.t_started,
+                _T_FREE_HEAD,
+                _T_HIGH,
+            )
         cap = len(ids)
         head = int(self.h[head_i])
         while head:
             slot = head - 1
             if 0 <= slot < cap:
-                head = int(links[slot])
-                if ids[slot] == 0:
-                    self.h[head_i] = head
-                    return slot
+                if int(ids[slot]) != 0 or int(marks[slot]) != _FREE_MARK:
+                    self.h[head_i] = 0
+                    break
+                nxt = int(links[slot])
+                if 1 <= nxt <= cap and nxt != head and int(ids[nxt - 1]) == 0 and int(marks[nxt - 1]) == _FREE_MARK:
+                    self.h[head_i] = nxt
+                    prevs[nxt - 1] = 0
+                else:
+                    self.h[head_i] = 0
+                links[slot] = 0
+                prevs[slot] = 0
+                marks[slot] = 0
+                if slot + 1 > int(self.h[high_i]):
+                    self.h[high_i] = slot + 1
+                return slot
             else:
-                head = 0
-        self.h[head_i] = 0
+                self.h[head_i] = 0
+                break
         high = int(self.h[high_i])
         if 0 <= high < cap and ids[high] == 0:
             self.h[high_i] = high + 1
@@ -460,14 +502,87 @@ class _Ledger:
         return slot
 
     def _free_slot(self, table: str, slot: int) -> None:
-        """Clear a live slot and push it onto the table's intrusive free list; caller holds flock."""
+        """Clear a live slot, trimming the high watermark or pushing onto the doubly-linked free list; caller holds flock."""
         if table == "waiters":
-            ids, links, head_i = self.w_id, self.w_label, _W_FREE_HEAD
+            ids, links, prevs, marks, head_i, high_i = (
+                self.w_id,
+                self.w_label,
+                self.w_pid,
+                self.w_started,
+                _W_FREE_HEAD,
+                _W_HIGH,
+            )
+            if int(self.h[_W_HEAD_SLOT]) == slot + 1:
+                self.h[_W_HEAD_SLOT] = 0
         else:
-            ids, links, head_i = self.t_id, self.t_label, _T_FREE_HEAD
+            ids, links, prevs, marks, head_i, high_i = (
+                self.t_id,
+                self.t_label,
+                self.t_pid,
+                self.t_started,
+                _T_FREE_HEAD,
+                _T_HIGH,
+            )
+        if int(ids[slot]) == 0:
+            return
+        cap = len(ids)
         ids[slot] = 0
-        links[slot] = self.h[head_i]
+        prevs[slot] = 0
+        links[slot] = 0
+        marks[slot] = 0
+        high = min(cap, int(self.h[high_i]))
+        if slot + 1 >= high:
+            while high > 0 and ids[high - 1] == 0:
+                high -= 1
+                if int(marks[high]) == _FREE_MARK:
+                    prev_i = int(prevs[high])
+                    next_i = int(links[high])
+                    valid_prev = 1 <= prev_i <= cap and int(ids[prev_i - 1]) == 0 and int(marks[prev_i - 1]) == _FREE_MARK
+                    valid_next = 1 <= next_i <= cap and int(ids[next_i - 1]) == 0 and int(marks[next_i - 1]) == _FREE_MARK
+                    if valid_prev:
+                        links[prev_i - 1] = next_i if valid_next else 0
+                    elif int(self.h[head_i]) == high + 1:
+                        self.h[head_i] = next_i if valid_next else 0
+                    if valid_next:
+                        prevs[next_i - 1] = prev_i if valid_prev else 0
+                    prevs[high] = 0
+                    links[high] = 0
+                    marks[high] = 0
+            self.h[high_i] = high
+            if high == 0:
+                self.h[head_i] = 0
+            return
+        old_head = int(self.h[head_i])
+        if not (1 <= old_head <= cap and int(ids[old_head - 1]) == 0 and int(marks[old_head - 1]) == _FREE_MARK):
+            old_head = 0
+        links[slot] = old_head
+        prevs[slot] = 0
+        marks[slot] = _FREE_MARK
+        if old_head:
+            prevs[old_head - 1] = slot + 1
         self.h[head_i] = slot + 1
+
+    def _link_reserved(self, slot: int) -> None:
+        """Insert a live reserved token slot into the intrusive reserved list; caller holds flock."""
+        old = int(self.h[_RES_HEAD])
+        self.t_res_prev[slot] = 0
+        self.t_res_next[slot] = old
+        if old:
+            self.t_res_prev[old - 1] = slot + 1
+        self.h[_RES_HEAD] = slot + 1
+
+    def _unlink_reserved(self, slot: int) -> None:
+        """Remove a token slot from the intrusive reserved list in O(1); caller holds flock."""
+        prev_i = int(self.t_res_prev[slot])
+        next_i = int(self.t_res_next[slot])
+        if prev_i:
+            self.t_res_next[prev_i - 1] = next_i
+        elif int(self.h[_RES_HEAD]) == slot + 1:
+            self.h[_RES_HEAD] = next_i
+        if next_i:
+            self.t_res_prev[next_i - 1] = prev_i
+        self.t_res_prev[slot] = 0
+        self.t_res_next[slot] = 0
 
     def grow(self, table: str) -> None:
         """Append a doubled table, preserving every index. Call with the ledger locked.
@@ -534,6 +649,7 @@ class AdmissionToken:
         "_slot",
         "_label",
         "_logged",
+        "_refused_headroom",
     )
 
     def __init__(
@@ -555,12 +671,12 @@ class AdmissionToken:
         self.working_set_bytes = max(0, int(working_set_bytes))
         self.id = 0
         self.granted = self.waited = self.closed = self._logged = False
-        self._waiter = self._slot = self._label = -1
+        self._waiter = self._slot = self._label = self._refused_headroom = -1
 
     @property
-    def held(self) -> tuple[int, int]:
-        """(token id, depth): what work done under this admission token inherits (`adopted`)."""
-        return (self.id, self.depth)
+    def held(self) -> tuple[int, int, int]:
+        """(token id, depth, slot): what work done under this admission token inherits (`adopted`)."""
+        return (self.id, self.depth, self._slot)
 
     def poll(self, *, fresh: bool = False) -> bool:
         """Try to be admitted now (never blocks); True once granted. The first failed call queues the request."""
@@ -761,13 +877,13 @@ class MemoryGovernor:
             token.wait()
         return token
 
-    def start(self, token: int) -> None:
+    def start(self, token: int, *, slot: int = -1) -> None:
         """Mark an admitted task RUNNING only when it actually begins (never while it waits for a CPU slot)."""
         if token:
             with self._ledger.locked() as h:
-                slot = self._slot(token)
-                if slot >= 0 and self._ledger.t_state[slot] == QUEUED:
-                    self._ledger.t_state[slot] = RUNNING
+                resolved = self._slot(token, hint=slot)
+                if resolved >= 0 and self._ledger.t_state[resolved] == QUEUED:
+                    self._ledger.t_state[resolved] = RUNNING
                     h[_STARTS] += 1
 
     def suspend(self, token: int) -> None:
@@ -853,15 +969,18 @@ class MemoryGovernor:
         self._labels[label] = index
         return index
 
-    def _slot(self, token: int) -> int:
+    def _slot(self, token: int, *, hint: int = -1) -> int:
         """The slot of a live token (-1 if it is gone); call with the ledger locked.
 
         Only tokens created by this governor instance are kept in ``_slots`` (inserted in ``_admit`` and popped in
-        ``_release``); foreign tokens (e.g. coordinator tokens started by a worker) reuse a single-entry cache so
-        worker ``_slots`` never grows unboundedly with task count.
+        ``_release``); foreign tokens (e.g. coordinator tokens started by a worker) carry their slot hint in
+        ``AdmissionToken.held`` for O(1) lookup without growing worker ``_slots`` (falling back to a scan only if
+        no hint was supplied or it no longer matches).
         """
         ledger = self._ledger
         t_id = ledger.t_id
+        if 0 <= hint < len(t_id) and t_id[hint] == token:
+            return hint
         slot = self._slots.get(token, -1)
         if 0 <= slot < len(t_id) and t_id[slot] == token:
             return slot
@@ -882,23 +1001,42 @@ class MemoryGovernor:
     def _active_reserved_bytes(self, now_ns: int) -> int:
         """Sum of decaying soft working-set reservations of live RUNNING/QUEUED outer tasks; caller holds lock."""
         ledger = self._ledger
-        if int(ledger.h[_ACTIVE_RESERVED]) <= 0:
+        h = ledger.h
+        if int(h[_ACTIVE_RESERVED]) <= 0:
             return 0
-        hi = min(len(ledger.t_id), int(ledger.h[_T_HIGH]))
-        if hi <= 0:
+        cur = int(h[_RES_HEAD])
+        if not cur:
             return 0
-        t_id = ledger.t_id[:hi]
-        t_reserved = ledger.t_reserved[:hi]
-        t_state = ledger.t_state[:hi]
-        mask = (t_id != 0) & (t_reserved > 0) & ((t_state == RUNNING) | (t_state == QUEUED))
-        if not mask.any():
-            return 0
-        ages = np.maximum(0, now_ns - ledger.t_granted[:hi][mask])
-        keep = ages < _RESERVATION_DECAY_NS
-        if not keep.any():
-            return 0
-        weights = 1.0 - ages[keep] / float(_RESERVATION_DECAY_NS)
-        return int(np.sum(t_reserved[mask][keep] * weights))
+        t_id = ledger.t_id
+        t_reserved = ledger.t_reserved
+        t_state = ledger.t_state
+        t_granted = ledger.t_granted
+        t_next = ledger.t_res_next
+        decay = float(_RESERVATION_DECAY_NS)
+        total = 0.0
+        while cur:
+            slot = cur - 1
+            nxt = int(t_next[slot])
+            if t_id[slot] == 0:
+                ledger._unlink_reserved(slot)
+                cur = nxt
+                continue
+            res = int(t_reserved[slot])
+            age = now_ns - int(t_granted[slot])
+            if res <= 0 or age >= _RESERVATION_DECAY_NS:
+                if res > 0:
+                    t_reserved[slot] = 0
+                    h[_ACTIVE_RESERVED] = max(0, int(h[_ACTIVE_RESERVED]) - 1)
+                ledger._unlink_reserved(slot)
+                cur = nxt
+                continue
+            state = int(t_state[slot])
+            if state == RUNNING or state == QUEUED:
+                if age < 0:
+                    age = 0
+                total += res * (1.0 - age / decay)
+            cur = nxt
+        return int(total)
 
     def _admit(self, request: AdmissionToken, fresh: bool) -> bool:
         """Measured working-set pressure plus decaying soft reservations pace outer starts; nested work continues."""
@@ -943,33 +1081,62 @@ class MemoryGovernor:
                     ) = (request.id, pid, started, now, request.depth, request._label)
                     request._waiter = slot
                     h[_WAITING] += 1
-                ledger.w_polled[request._waiter] = now
+                my_slot = request._waiter
+                my_id = request.id
+                my_depth = request.depth
+                ledger.w_polled[my_slot] = now
                 # Only recent contenders can hold the head: a graph request whose
                 # affinity/CPU seat is no longer available must not deadlock peers.
                 if int(h[_WAITING]) <= 1:
+                    h[_W_HEAD_SLOT] = my_slot + 1
                     is_head = True
                 else:
-                    whi = min(len(ledger.w_id), int(h[_W_HIGH]))
-                    w_id = ledger.w_id[:whi]
-                    w_polled = ledger.w_polled[:whi]
-                    w_depth = ledger.w_depth[:whi]
                     cutoff = now - int(2 * POLL_SECONDS * _NS_PER_SECOND)
-                    my_id = request.id
-                    my_depth = request.depth
-                    ahead = (w_id != 0) & (w_polled >= cutoff) & (
-                        (w_depth > my_depth) | ((w_depth == my_depth) & (w_id < my_id))
-                    )
-                    is_head = not bool(ahead.any())
+                    head_s = int(h[_W_HEAD_SLOT]) - 1
+                    if (
+                        0 <= head_s < len(ledger.w_id)
+                        and int(ledger.w_id[head_s]) != 0
+                        and int(ledger.w_polled[head_s]) >= cutoff
+                    ):
+                        if head_s == my_slot:
+                            is_head = True
+                        else:
+                            hd = int(ledger.w_depth[head_s])
+                            hid = int(ledger.w_id[head_s])
+                            if my_depth > hd or (my_depth == hd and my_id < hid):
+                                h[_W_HEAD_SLOT] = my_slot + 1
+                                is_head = True
+                            else:
+                                is_head = False
+                    else:
+                        whi = min(len(ledger.w_id), int(h[_W_HIGH]))
+                        w_id = ledger.w_id[:whi]
+                        w_polled = ledger.w_polled[:whi]
+                        w_depth = ledger.w_depth[:whi]
+                        fresh_slots = np.flatnonzero((w_id != 0) & (w_polled >= cutoff))
+                        if fresh_slots.size == 0:
+                            h[_W_HEAD_SLOT] = my_slot + 1
+                            is_head = True
+                        else:
+                            fd = w_depth[fresh_slots]
+                            max_d = int(fd.max())
+                            at_max = fresh_slots[fd == max_d]
+                            best_s = int(at_max[int(w_id[at_max].argmin())])
+                            h[_W_HEAD_SLOT] = best_s + 1
+                            is_head = best_s == my_slot
                 admit = fits and (not request.outer or is_head)
                 if not admit and is_head and int(h[_ACTIVE_RUN_QUEUED]) <= 0:
                     admit = forced = True
-                since = int(ledger.w_since[request._waiter])
+                since = int(ledger.w_since[my_slot])
                 if not admit:
                     request.waited = True
+                    request._refused_headroom = max(0, soft - used - active_reserved) if request.outer else -1
             if admit:
+                request._refused_headroom = -1
                 if request._waiter >= 0:
-                    ledger._free_slot("waiters", request._waiter)
-                    h[_WAITING] -= 1
+                    if ledger.w_id[request._waiter] == request.id:
+                        ledger._free_slot("waiters", request._waiter)
+                        h[_WAITING] -= 1
                     request._waiter = -1
                 if not request.id:
                     request.id = int(h[_NEXT_ID]) + 1
@@ -984,6 +1151,8 @@ class MemoryGovernor:
                     ledger.t_state[slot],
                     ledger.t_label[slot],
                     ledger.t_reserved[slot],
+                    ledger.t_res_prev[slot],
+                    ledger.t_res_next[slot],
                 ) = (
                     request.id,
                     pid,
@@ -992,10 +1161,13 @@ class MemoryGovernor:
                     QUEUED if request.queued else RUNNING,
                     request._label,
                     req_reserved,
+                    0,
+                    0,
                 )
                 h[_ACTIVE_RUN_QUEUED] += 1
                 if req_reserved > 0:
                     h[_ACTIVE_RESERVED] += 1
+                    ledger._link_reserved(slot)
                 self._slots[request.id] = request._slot = slot
                 request.granted = True
                 if request.outer:
@@ -1073,7 +1245,9 @@ class MemoryGovernor:
             if int(ledger.t_state[slot]) in (RUNNING, QUEUED):
                 h[_ACTIVE_RUN_QUEUED] = max(0, int(h[_ACTIVE_RUN_QUEUED]) - 1)
             if int(ledger.t_reserved[slot]) > 0:
+                ledger.t_reserved[slot] = 0
                 h[_ACTIVE_RESERVED] = max(0, int(h[_ACTIVE_RESERVED]) - 1)
+                ledger._unlink_reserved(slot)
             ledger._free_slot("tokens", slot)
             h[_RELEASED] += 1
             if record:
@@ -1137,7 +1311,9 @@ class MemoryGovernor:
                     if int(ledger.t_state[slot_i]) in (RUNNING, QUEUED):
                         h[_ACTIVE_RUN_QUEUED] = max(0, int(h[_ACTIVE_RUN_QUEUED]) - 1)
                     if int(ledger.t_reserved[slot_i]) > 0:
+                        ledger.t_reserved[slot_i] = 0
                         h[_ACTIVE_RESERVED] = max(0, int(h[_ACTIVE_RESERVED]) - 1)
+                        ledger._unlink_reserved(slot_i)
                     ledger._free_slot("tokens", slot_i)
             whi = min(len(ledger.w_id), int(h[_W_HIGH]))
             for slot in np.flatnonzero(ledger.w_id[:whi]) if whi > 0 else ():
@@ -1465,7 +1641,7 @@ class LedgerWatchdog:
                 rows = np.ndarray((count,), dtype=dtype, buffer=ledger.map, offset=offset).copy()
                 result = []
                 for row in rows[rows["id"] != 0]:
-                    entry = {name: int(row[name]) for name in dtype.names}
+                    entry = {name: int(row[name]) for name in dtype.names if name not in ("res_prev", "res_next")}
                     idx = entry["label"]
                     entry["label_index"] = idx
                     entry["label"] = labels[idx] if 0 <= idx < len(labels) else f"label#{idx}"

@@ -205,15 +205,20 @@ def _rebind_panel_cap(founders: int) -> int:
     return max(BRANCH_LIMIT, 2 * max(1, int(founders)))
 
 
+def _is_biological_rebindable(family: Mapping[str, Any]) -> bool:
+    """True when ``family`` is a resolved biological family eligible for exact rebinding (ignoring panel cap)."""
+    if family.get("unresolved_search", False) or family.get(COUNT_UNVERIFIED, False) or budget_overflow(family):
+        return False
+    status = str(family.get("status", "") or "")
+    return release_family_kind(status) == "biological" and status != "unperformed_budget"
+
+
 def _skip_rebind(family: Mapping[str, Any], max_panels: int) -> bool:
     """Skip empty, unresolved, budget-overflow, diagnostic, or oversized families in O(1)."""
     panels = family.get("panels")
     if not panels or len(panels) > max_panels:
         return True
-    if family.get("unresolved_search", False) or family.get(COUNT_UNVERIFIED, False) or budget_overflow(family):
-        return True
-    status = str(family.get("status", "") or "")
-    return release_family_kind(status) != "biological" or status == "unperformed_budget"
+    return not _is_biological_rebindable(family)
 
 
 def _same_k_layout(
@@ -467,6 +472,8 @@ def _rebind_release_alternatives(
     old_rows: np.ndarray,
     new_rows: np.ndarray,
     origin: np.ndarray | None,
+    *,
+    skipped_panel_cap: list[int] | None = None,
 ) -> tuple[ReleaseFamily, ...]:
     """Carry gap-refit row substitutions onto matching release-alternative families.
 
@@ -500,6 +507,17 @@ def _rebind_release_alternatives(
     updated: list[ReleaseFamily] = []
     for family in alternatives:
         if _skip_rebind(family, max_panels):
+            panels = family.get("panels")
+            if panels and len(panels) > max_panels and _is_biological_rebindable(family):
+                src_start, src_stop = int(family["start"]), int(family["stop"])
+                lo, hi = max(c_start, src_start), min(c_stop, src_stop)
+                if lo < hi and np.any(changed_mask[:, lo - c_start : hi - c_start]):
+                    if skipped_panel_cap is not None:
+                        skipped_panel_cap[0] += 1
+                    record_diagnostic(
+                        f"[gap refit component {c_start}-{c_stop}] skipped exact rebind of biological "
+                        f"release family {src_start}-{src_stop}: {len(panels)} panels exceed cap {max_panels}"
+                    )
             updated.append(family)
             continue
         panels = family["panels"]
@@ -548,6 +566,73 @@ def _rebind_release_alternatives(
     return tuple(updated)
 
 
+_MIX_CHUNK_BYTES = 64 << 20
+
+
+def _shares_likelihood_memory(gl: np.ndarray, likelihoods: Any) -> bool:
+    """True when ``gl`` may alias ``likelihoods`` or a backing array inside a view wrapper."""
+    seen: set[int] = set()
+    cur: Any = likelihoods
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, np.ndarray):
+            return bool(np.shares_memory(gl, cur))
+        override_gl = getattr(cur, "override_gl", None)
+        if isinstance(override_gl, np.ndarray) and np.shares_memory(gl, override_gl):
+            return True
+        if isinstance(cur, CodedLikelihoods) or type(cur).__name__ == "LikelihoodWindows":
+            return False
+        if hasattr(cur, "source"):
+            cur = cur.source
+            continue
+        if hasattr(cur, "base"):
+            cur = cur.base
+            continue
+        return True
+    return False
+
+
+def _ensure_private_gl(gl: np.ndarray, source_likelihoods: Any) -> np.ndarray:
+    """Return a writable, C-contiguous, unaliased float64[N, L, 3] copy only when ``gl`` cannot be edited in place."""
+    if (
+        gl.dtype != np.float64
+        or not gl.flags.c_contiguous
+        or not gl.flags.writeable
+        or not gl.flags.owndata
+        or _shares_likelihood_memory(gl, source_likelihoods)
+    ):
+        return np.array(gl, dtype=np.float64, copy=True, order="C")
+    return gl
+
+
+def _mix_gl_in_place(
+    gl: np.ndarray,
+    law: np.ndarray,
+    outlier_rate: float,
+    allele_misread: float,
+    *,
+    chunk_bytes: int = _MIX_CHUNK_BYTES,
+) -> None:
+    """Mix ``gl`` float64[N, L, 3] in place with cohort background in bounded chunks (32 B/cell transient scratch)."""
+    if not 0.0 <= float(outlier_rate) < 1.0:
+        raise ValueError(f"an outlier rate is in [0, 1): {outlier_rate}")
+    n_samples, n_sites, _ = gl.shape
+    if n_samples == 0 or n_sites == 0:
+        return
+    budget = max(32, int(chunk_bytes))
+    row_bytes = n_sites * 32  # bg float64 (8 B) + mixed float64[3] (24 B)
+    row_step = max(1, min(n_samples, budget // row_bytes))
+    site_step = n_sites if row_bytes <= budget else max(1, budget // (32 * row_step))
+    for r0 in range(0, n_samples, row_step):
+        r1 = min(n_samples, r0 + row_step)
+        for c0 in range(0, n_sites, site_step):
+            c1 = min(n_sites, c0 + site_step)
+            gl_sub = gl[r0:r1, c0:c1]
+            bg_sub = background_likelihoods(gl_sub, law[r0:r1, c0:c1])
+            gl[r0:r1, c0:c1] = mix_likelihoods(gl_sub, bg_sub, outlier_rate, allele_misread)
+            del bg_sub
+
+
 def gap_refit_components(
     components: Sequence[FounderComponent],
     prepared: Sequence[PreparedPanel],
@@ -584,13 +669,24 @@ def gap_refit_components(
                 recovered_blocks=0,
                 called_alleles=0,
                 appended_rows=0,
+                skipped_panel_cap=0,
                 components=[],
             ),
         )
         return tuple(components), base_exchange, tuple(alternatives)
 
-    gap_ev = open_gap_evidence(source) if isinstance(source, GapRefitSource) else source
-    ev_pos = np.asarray(gap_ev.positions, dtype=np.int64)
+    gap_ev: GapEvidence | None = open_gap_evidence(source) if isinstance(source, GapRefitSource) else source
+    ev_pos: np.ndarray | None = np.asarray(gap_ev.positions, dtype=np.int64)
+    outlier_rate = float(gap_ev.outlier_rate)
+    allele_misread = float(gap_ev.allele_misread)
+    redraw_rate = float(gap_ev.redraw_rate)
+    unknown_mass = float(gap_ev.unknown_mass)
+    search_alleles_reversed = bool(gap_ev.search_alleles_reversed)
+    last_work_idx = max(
+        i
+        for i, (c, m) in enumerate(zip(components, mults, strict=True))
+        if int(c.blocks) >= 2 and int(c.founders) >= 1 and bool(np.any(m >= 2))
+    )
     current_prepared = list(apply_exchange(prepared, base_exchange))
     rows_out = list(exchange_rows(base_exchange))
     raw_origins = base_exchange.get("tail_origin")
@@ -615,6 +711,8 @@ def gap_refit_components(
     total_recovered_blocks = 0
     total_called = 0
     total_appended = 0
+    total_skipped_panel_cap = 0
+    total_relapse_exhausted = 0
 
     wall_start, cpu_start = perf_counter(), process_time()
     for number, (component, mult) in enumerate(zip(components, mults, strict=True)):
@@ -638,6 +736,7 @@ def gap_refit_components(
             )
             continue
 
+        assert gap_ev is not None and ev_pos is not None
         panels = current_prepared[component.start : component.stop]
         h_inf, h_rel, kept, starts, stops, positions = _component_arrays(component, panels)
         if panels and all(
@@ -661,6 +760,9 @@ def gap_refit_components(
 
         gl = gather_likelihoods(gap_ev.likelihoods, cols)
         if gl.shape[0] == 0:
+            if number == last_work_idx:
+                gap_ev = None
+                ev_pos = None
             updated_components.append(component)
             comp_reports.append(
                 dict(
@@ -679,6 +781,8 @@ def gap_refit_components(
                 )
             )
             continue
+        if outlier_rate > 0.0 or allele_misread > 0.0:
+            gl = _ensure_private_gl(gl, gap_ev.likelihoods)
         obs = np.ascontiguousarray(gather_observed(gap_ev.observed, cols), dtype=np.bool_)
         obs &= kept[None, :]
         src_coh = gap_ev.loo_frequencies
@@ -697,6 +801,11 @@ def gap_refit_components(
         else:
             raw_coh = None if src_coh is None else np.asarray(src_coh[:, cols], dtype=np.float64)
             law = cohort_law(raw_coh, gl.shape[:2], copy=False)
+        del src_coh
+        # Release GapEvidence once the final active component has gathered its arrays (frees source before solving).
+        if number == last_work_idx:
+            gap_ev = None
+            ev_pos = None
         scope = nullcontext() if team is None else team.scope(max(1, min(int(team.cores), int(gl.shape[0]))))
 
         def _claim(n: int = int(gl.shape[0])) -> int:
@@ -707,10 +816,8 @@ def gap_refit_components(
             return target
 
         with scope:
-            if gap_ev.outlier_rate > 0.0 or gap_ev.allele_misread > 0.0:
-                bg = background_likelihoods(gl, law)
-                gl = mix_likelihoods(gl, bg, gap_ev.outlier_rate, gap_ev.allele_misread)
-                del bg
+            if outlier_rate > 0.0 or allele_misread > 0.0:
+                _mix_gl_in_place(gl, law, outlier_rate, allele_misread)
             site_morgans = (
                 np.asarray(genetic_map.interval_morgans(positions[0], positions), dtype=np.float64)
                 if len(positions)
@@ -727,11 +834,11 @@ def gap_refit_components(
                 starts,
                 stops,
                 intervals_morgans,
-                gap_ev.redraw_rate,
-                gap_ev.unknown_mass,
+                redraw_rate,
+                unknown_mass,
                 parameters,
                 reverse=reverse,
-                search_alleles_reversed=gap_ev.search_alleles_reversed,
+                search_alleles_reversed=search_alleles_reversed,
                 claim_threads=_claim,
                 site_morgans=site_morgans,
                 owns_gl=True,
@@ -773,6 +880,7 @@ def gap_refit_components(
                 if block_adds:
                     current_prepared[g_block] = _append_panel_rows(panel, block_adds)
 
+        cap_skips = [0]
         if n_app:
             origin = None if tail_origins is None or number >= len(tail_origins) else tail_origins[number]
             if alts_sorted_sweep:
@@ -790,12 +898,20 @@ def gap_refit_components(
                         component.rows,
                         new_rows,
                         origin,
+                        skipped_panel_cap=cap_skips,
                     )
                     for idx_a, fam in zip(alt_active, rebound_slice, strict=True):
                         active_alternatives[idx_a] = fam
             elif active_alternatives:
                 active_alternatives = list(
-                    _rebind_release_alternatives(active_alternatives, component, component.rows, new_rows, origin)
+                    _rebind_release_alternatives(
+                        active_alternatives,
+                        component,
+                        component.rows,
+                        new_rows,
+                        origin,
+                        skipped_panel_cap=cap_skips,
+                    )
                 )
             new_rows_canon, row_order = tie_orders.canonical_rows(new_rows)
             if tail_origins is not None and number < len(tail_origins) and tail_origins[number] is not None:
@@ -812,6 +928,9 @@ def gap_refit_components(
         total_recovered_blocks += n_rec_blocks
         total_called += n_cal
         total_appended += n_app
+        total_skipped_panel_cap += cap_skips[0]
+        if result.relapse_budget_exhausted:
+            total_relapse_exhausted += 1
         comp_reports.append(
             dict(
                 component=int(number),
@@ -826,6 +945,8 @@ def gap_refit_components(
                 recovered_blocks=n_rec_blocks,
                 called_alleles=n_cal,
                 appended_rows=n_app,
+                **({"skipped_panel_cap": cap_skips[0]} if cap_skips[0] else {}),
+                **({"relapse_budget_exhausted": True} if result.relapse_budget_exhausted else {}),
             )
         )
 
@@ -840,16 +961,19 @@ def gap_refit_components(
         recovered_blocks=total_recovered_blocks,
         called_alleles=total_called,
         appended_rows=total_appended,
+        skipped_panel_cap=total_skipped_panel_cap,
+        **({"relapse_budget_exhausted": total_relapse_exhausted} if total_relapse_exhausted else {}),
         wall_seconds=wall,
         cpu_seconds=cpu,
         components=comp_reports,
     )
-    if total_unmasked_cells or total_appended:
+    if total_unmasked_cells or total_appended or total_relapse_exhausted:
+        exh_note = f", {total_relapse_exhausted} relapse-budget rollback" if total_relapse_exhausted else ""
         record_diagnostic(
             f"gap refit: {total_unmasked_cells} unmasked cells ({total_unmasked_blocks} blocks), "
             f"{total_nondrop_cells} nondrop-passed ({total_nondrop_blocks} blocks), "
             f"{total_recovered_cells} 1-carrier recovered ({total_recovered_blocks} blocks, "
-            f"{total_called} calls, {total_appended} rows appended); "
+            f"{total_called} calls, {total_appended} rows appended{exh_note}); "
             f"{wall:.1f} s wall, {cpu:.1f} s CPU"
         )
 

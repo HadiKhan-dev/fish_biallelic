@@ -21,6 +21,7 @@ from numba import prange
 
 from ...contracts.likelihoods import gather_likelihoods, likelihood_window_sites
 from ...contracts.observations import gather_observed
+from ...core.concurrency import live_threads
 from ...core.kernels import bounded_team, kernel
 from .observation import _column_indices
 from .parameters import UNIFORM_HOMOZYGOTE
@@ -765,9 +766,25 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
     return full_caps, loo_caps, loo_fits
 
 
+# Per-worker and aggregate float64 GL scratch budgets for _frequencies (AUDIT-03:174).
+_FREQ_WORKER_BYTES = 16 << 20
+_FREQ_TOTAL_BYTES = 1200 << 20
+
+
+def _frequency_block_sites(n_samples: int, n_threads: int) -> int:
+    """Size a worker's site block so T * 24 * block_sites * N stays <= ~1.2 GiB (with 16 MiB/worker cap)."""
+    per_worker = min(_FREQ_WORKER_BYTES, _FREQ_TOTAL_BYTES // max(1, int(n_threads)))
+    return max(64, min(4096, per_worker // max(1, 24 * int(n_samples))))
+
+
 def _frequencies(likelihoods, observed, n_sites, excluded, map_work, loo, diagnostics=None):
     keep = None if excluded is None or not np.any(excluded) else ~np.asarray(excluded, dtype=np.bool_)
-    width = likelihood_window_sites(likelihoods) if not isinstance(likelihoods, np.ndarray) else 4096
+    block_sites = _frequency_block_sites(likelihoods.shape[0], live_threads())
+    width = (
+        min(likelihood_window_sites(likelihoods), block_sites)
+        if not isinstance(likelihoods, np.ndarray)
+        else block_sites
+    )
     windows = [(start, min(n_sites, start + width)) for start in range(0, n_sites, width)]
     full = np.empty((n_sites, 3), dtype=np.float64)
 
@@ -981,6 +998,40 @@ class PaintingCohort:
         else:
             candidates = tuple(sorted(int(self._order[k]) for k in range(lo_p, hi_p) if self._ends[k] >= c_min))
         result = None
+        if len(candidates) > 1:
+            if len(cols) > 1 and bool(np.any(cols[1:] < cols[:-1])):
+                order = np.argsort(cols, kind="mergesort")
+                cols_s = cols[order]
+            else:
+                order = None
+                cols_s = cols
+            n_cols = len(cols_s)
+            for idx in candidates:
+                piece = self.predictions[idx]
+                q0 = int(np.searchsorted(cols_s, piece.sites[0], side="left"))
+                q1 = int(np.searchsorted(cols_s, piece.sites[-1], side="right"))
+                if q0 >= q1:
+                    continue
+                sub_cols = cols_s[q0:q1]
+                index = np.searchsorted(piece.sites, sub_cols)
+                found = index < len(piece.sites)
+                found[found] = piece.sites[index[found]] == sub_cols[found]
+                if not np.any(found):
+                    continue
+                predicted = _leave_one_out_rows(piece.own, piece.sums, samples, index[found])
+                if q0 == 0 and q1 == n_cols and np.all(found):
+                    if order is None:
+                        return np.asarray(predicted, dtype=np.float64)
+                    out = np.empty_like(predicted, dtype=np.float64)
+                    out[:, order] = predicted
+                    return out
+                if result is None:
+                    result = np.array(gather_laws(self.evidence, cols, samples), dtype=np.float64, copy=True)
+                hit_pos = (q0 + np.flatnonzero(found)) if order is None else order[q0:q1][found]
+                result[:, hit_pos] = predicted
+            if result is None:
+                return np.asarray(gather_laws(self.evidence, cols, samples), dtype=np.float64)
+            return result
         for idx in candidates:
             piece = self.predictions[idx]
             index = np.searchsorted(piece.sites, cols)

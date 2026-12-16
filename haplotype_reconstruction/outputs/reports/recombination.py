@@ -7,6 +7,8 @@ stretch. Figures retain the conditional rates and effective-meiosis staircase.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import csv
 from dataclasses import fields
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -169,11 +171,38 @@ def contig_recombination(output: str | Path, results: Results, contig: str, *, e
     return contig_part(output, "recombination", contig, frames), product.map
 
 
-def write_recombination(output, parts) -> list[Path]:
+def _patch_summary_elapsed(summary_path: Path, elapsed_seconds: Mapping[str, float]) -> None:
+    """Attach run-level elapsed_seconds into the concatenated 1-row-per-contig recombination summary CSV."""
+    with summary_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.reader(handle))
+    if len(rows) <= 1:
+        return
+    header = rows[0]
+    try:
+        contig_idx = header.index("contig")
+        elapsed_idx = header.index("elapsed_seconds")
+    except ValueError:
+        return
+    for row in rows[1:]:
+        if contig_idx < len(row) and elapsed_idx < len(row):
+            contig = row[contig_idx]
+            if contig in elapsed_seconds:
+                value = elapsed_seconds[contig]
+                row[elapsed_idx] = "" if value is None else str(float(value))
+    with atomic_path(summary_path) as temporary, temporary.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerows(rows)
+
+
+def write_recombination(output, parts, *, elapsed_seconds: Mapping[str, float] | None = None) -> list[Path]:
     """Publish seven run-level CSVs and one PDF page per contig, in configured order."""
     from matplotlib.backends.backend_pdf import PdfPages
 
     written = write_contig_tables(output, "recombination", [part for part, _ in parts])
+    if elapsed_seconds:
+        summary_path = Path(output) / "recombination" / "summary.csv"
+        if summary_path in written and summary_path.is_file():
+            _patch_summary_elapsed(summary_path, elapsed_seconds)
     if parts:
         path = Path(output) / "recombination" / "maps.pdf"
         with atomic_path(path) as temporary:

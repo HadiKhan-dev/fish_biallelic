@@ -243,14 +243,14 @@ def test_cost_index_lazy_weakref_lru_clear_and_threads():
     gc.collect()
     assert len(W._COST_INDEX_CACHE) == 0
 
-    # LRU cap.
+    # Weakref-only lifetime (ACT-13): > 8 live arrays stay cached without LRU eviction.
     live = []
-    for _ in range(W._COST_INDEX_MAX_ENTRIES + 4):
+    for _ in range(12):
         arr = np.ones((2, sites, 3), np.float32)
         out = np.empty((2, 100), np.float32)
         W._fill_costs(arr, kept, haz, out, 4500, 0, 2, 0, 100, 3, False)
         live.append(arr)
-    assert len(W._COST_INDEX_CACHE) <= W._COST_INDEX_MAX_ENTRIES
+    assert len(W._COST_INDEX_CACHE) == 12
     del live, arr
     gc.collect()
     assert len(W._COST_INDEX_CACHE) == 0
@@ -733,20 +733,21 @@ def test_cost_index_dtype_sig_oversized_skip_rlock_and_concurrent_gc(monkeypatch
     new_entry = next(iter(W._COST_INDEX_CACHE.values()))
     assert new_entry.token > old_token
 
-    # Entry exceeding `_COST_INDEX_MAX_BYTES` is computed cleanly without being pinned in the cache.
+    # ACT-13 removed fixed entry/byte caps; cache lifetime follows (ev, kept, haz) weakrefs.
+    assert not hasattr(W, "_COST_INDEX_MAX_BYTES")
+    assert not hasattr(W, "_COST_INDEX_MAX_ENTRIES")
     W._clear_cost_index_cache()
-    monkeypatch.setattr(W, "_COST_INDEX_MAX_BYTES", 64)
     for reverse in (False, True):
         ref = np.empty((2, sites), np.float32)
         W._fill_costs(ev, kept, haz, ref, 0, 0, 2, 0, sites, 4, reverse)
         buf = np.empty((2, 600), np.float32)
         f0 = 0 if reverse else 8200
         W._fill_costs(ev, kept, haz, buf, f0, 0, 2, 0, 600, 4, reverse)
-        assert len(W._COST_INDEX_CACHE) == 0
+        assert len(W._COST_INDEX_CACHE) == 1
         _assert_costs_match(buf, ref[:, f0 : f0 + 600])
-    monkeypatch.undo()
 
     # Concurrent insertions + weakref GC evictions stay race-free and leave no orphans.
+    W._clear_cost_index_cache()
     def _churn(tid: int) -> None:
         for _ in range(12):
             arr = np.ones((1, 5000, 3), np.float32)

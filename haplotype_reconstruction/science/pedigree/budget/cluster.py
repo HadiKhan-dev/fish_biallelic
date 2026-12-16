@@ -273,7 +273,7 @@ def signatures(r):
             if m < 3:
                 continue
             m2 = 2 * m
-            alleles[:m2].sort()
+            alleles[:m2].sort(kind="mergesort")
             na = 0
             idx = 0
             while idx < m2:
@@ -285,7 +285,7 @@ def signatures(r):
                 u_acnt[na] = nxt - idx
                 na += 1
                 idx = nxt
-            pair_keys[:m].sort()
+            pair_keys[:m].sort(kind="mergesort")
             np_u = 0
             idx = 0
             while idx < m:

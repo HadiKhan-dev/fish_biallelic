@@ -8,13 +8,12 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
-from ...contracts.contigs import AnalysisContigs
 from ...contracts.payload import from_payload
 from ...contracts.pedigree import ChromosomeSummaryView, ParentEligibility, Pedigree
 from ...contracts.roles import require_schema
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest, jsonable
-from ...core.errors import InputError
+from ...core.errors import InputError, InvariantError
 from ...core.ties import TieCounts
 from ...science.pedigree.material_parameters import MaterialParameters
 from ...science.pedigree.parameters import PedigreeParameters, PreparationParameters
@@ -22,11 +21,19 @@ from ...science.pedigree.regimes import MaterialAxis, axis
 from ...science.shared.parameters import RELEASE_ERROR
 from ...store import identity as source_identity
 from ...store.identity import CodeIdentity, code_dependency_identity, pin_generation
-from ...store.protocol import NumericalPolicy
+from ...store.protocol import NumericalPolicy, read_items
 from ...store.store import CheckpointStore
 from ..evidence import records as evidence_records
+from ..inputs.protocol import analysis_contigs, cached_bound_payload_identity
 from ..painting import repaint as painting_records  # the painting the pedigree reads (4.21 P)
-from ..record_support import DerivationCache, require_header, stage_derivation
+from ..record_support import (
+    DerivationCache,
+    manifest_policy_and_ties,
+    require_header,
+    scoped_map,
+    stage_derivation,
+    stamp_scope,
+)
 from ..relatedness.working_map import map_identity
 from . import model_data, prepare
 from .codec import PedigreeAdapter
@@ -68,32 +75,64 @@ def fitted_assets(folder: Path | None = None) -> str:
 
 def contig_causes(store: CheckpointStore, manifest: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
     """Bind repaint, evidence and map headers in O(C) even under editable sources (_SOURCES_FIXED=False)."""
-    from ..painting import contamination_records
+    from ...science.painting.parameters import PaintingParameters
+    from ..painting import calibration_records, contamination_records
     from ..painting import records as painting_state_records
     from ..refit import records as refit_records
 
-    contigs = AnalysisContigs.from_manifest(manifest).included
+    contigs = analysis_contigs(manifest).included
     if not contigs:
         return {}
-    # Contamination binds the original paintings of every contig. Bind that reduction once, outside
+    # Contamination and run calibration bind every analysed contig. Bind both reductions once, outside
     # the contig map, and compute shared refit miss_fit + priors derivations in O(C) instead of
-    # re-deriving refit_records.expected() quadratically inside each contig (A27-04).
+    # re-deriving calibration / painting / refit quadratically inside each contig (A27-04, ACT-46).
     contamination = contamination_records.expected(store, manifest, product="contamination").identity
-    refit_params, refit_ties, refit_policy = refit_records._settings(manifest)
-    sample_ids = tuple(manifest["sample_ids"])
-    policy = NumericalPolicy(**manifest["numerical_policy"])
-
-    def _per_contig_upstream(contig: str) -> tuple[str, str, str, tuple[str, str, str], str]:
+    for contig in contigs:
         if not store.contig(contig).has(painting_records.REFIT_REFERENCE):
             raise InputError(f"the pedigree requires repaint for {contig}")
-        reference = painting_state_records.expected(store, manifest, product="reference", contig=contig)
-        upstream = refit_records._upstream(store, manifest, contig)
-        observed = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
-        if reference is None or observed is None:
-            raise InputError(f"the pedigree requires painting, refit and evidence for {contig}")
-        return reference.identity, observed.identity, map_identity(store, manifest, contig), upstream, contig
+    calibrated = calibration_records.result_reader(store, manifest)
+    if calibrated is None:
+        raise InvariantError("painting requires run calibration; run haplotypes calibrate after all assemblies")
+    refit_params, refit_ties, refit_policy = refit_records._settings(manifest)
+    painting_params = from_payload(PaintingParameters, manifest["parameters"]["painting"])
+    policy, painting_ties = manifest_policy_and_ties(manifest)
+    sample_ids = tuple(manifest["sample_ids"])
+    calibration_id = calibrated.identity
 
-    per_contig = threaded_each(_per_contig_upstream, contigs)
+    def _per_contig_upstream(contig: str) -> tuple[str, str, str, tuple[str, str, str], str]:
+        file = store.contig(contig)
+        bound = painting_state_records.bound_upstream(store, manifest, contig)
+        if bound is None:
+            raise InvariantError("painting requires published assembly and evidence")
+        assembly_key, assembly_identity, evidence_key, evidence_identity, working_map = bound
+        if (
+            read_items(file, assembly_key, assembly_identity, ("schema",)) is None
+            or read_items(file, evidence_key, evidence_identity, ("schema",)) is None
+        ):
+            raise InvariantError("painting upstream publication is incomplete")
+        payload_id = cached_bound_payload_identity(file)
+        painting_id = painting_state_records.derivation(
+            painting_params,
+            contig=contig,
+            sample_ids=sample_ids,
+            assembly_identity=assembly_identity,
+            evidence_identity=evidence_identity,
+            payload_identity=payload_id,
+            map_identity=working_map,
+            calibration_identity=calibration_id,
+            ties=painting_ties,
+            numerical_policy=policy,
+        )
+        if (
+            not file.has(painting_state_records.PAINTING)
+            or read_items(file, painting_state_records.PAINTING, painting_id, ("schema",)) is None
+        ):
+            raise InvariantError("refit requires published painting and evidence")
+        painting_state_records.require_evidence_binding(file, painting_id, evidence_identity)
+        return painting_id, evidence_identity, working_map, (painting_id, evidence_identity, payload_id), contig
+
+    with stamp_scope():
+        per_contig = scoped_map(_per_contig_upstream, contigs)
     miss_profiles = {
         c: refit_records.derivation(
             refit_params,
@@ -309,7 +348,7 @@ def bound_inputs(
     parameters = run_parameters(manifest)
     policy = NumericalPolicy(**manifest["numerical_policy"])
     sample_ids = tuple(manifest["sample_ids"])
-    contigs = AnalysisContigs.from_manifest(manifest).included
+    contigs = analysis_contigs(manifest).included
     eligibility = ParentEligibility.unrestricted(sample_ids)
     contig_inputs = contig_causes(store, manifest) if causes is None else causes
 
@@ -410,7 +449,10 @@ def result_reader(
         return None
     if not source_identity._SOURCES_FIXED:
         return Reader(bound_inputs(store, manifest, causes=causes).identity, product)
-    contigs = AnalysisContigs.from_manifest(manifest).included
+    from ..relatedness.working_map import infers_rate
+
+    contigs = analysis_contigs(manifest).included
+    stamp_contigs = tuple(manifest.get("contigs", contigs)) if infers_rate(manifest) else contigs
     code = code_dependency_identity(_DECISION_CODE_MODULES)
     causes_key = None if causes is None else json_digest(jsonable(causes))
     return _DERIVED.get_or_compute(
@@ -418,7 +460,7 @@ def result_reader(
         manifest,
         (product,),
         lambda: Reader(bound_inputs(store, manifest, causes=causes).identity, product),
-        contigs=contigs,
+        contigs=stamp_contigs,
         extra=(causes_key, fitted_assets(), code.digest),
     )
 

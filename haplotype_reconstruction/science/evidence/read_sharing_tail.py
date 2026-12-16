@@ -33,12 +33,44 @@ def _partner_intervals(positions, anchors, edges, selected):
     return intervals
 
 
+# Coarse prefix-sum stride (64x smaller than float64[L+1] per lane) and total cross-lane budget (AUDIT-05:158).
+_PREFIX_TILE = 64
+_PREFIX_BUDGET_BYTES = 128 << 20
+
+
 @kernel(overloads="i64, i64, f64, f64[1], f64[1]", cache=True, inline="always")
 def _slab_moments(start, stop, a, prefix, prefix2):
     n = stop - start
     p = prefix[stop] - prefix[start]
     q = prefix2[stop] - prefix2[start]
     return n * a * a + q - 2 * a * p, n * a + p
+
+
+@kernel(overloads="i64[2]|i32[2], i64*3, f64[1]*2", cache=True, inline="always")
+def _tiled_range_sum(depth, r, start, stop, tpref, tpref2):
+    """Exact (sum d, sum d^2) over ``depth[r, start:stop]`` using coarse tile prefix sums (stride ``_PREFIX_TILE``)."""
+    t0 = (start + _PREFIX_TILE - 1) // _PREFIX_TILE
+    t1 = stop // _PREFIX_TILE
+    p = 0.0
+    q2 = 0.0
+    if t0 >= t1:
+        for j in range(start, stop):
+            d = float(depth[r, j])
+            p += d
+            q2 += d * d
+        return p, q2
+    left_end = t0 * _PREFIX_TILE
+    for j in range(start, left_end):
+        d = float(depth[r, j])
+        p += d
+        q2 += d * d
+    p += tpref[t1] - tpref[t0]
+    q2 += tpref2[t1] - tpref2[t0]
+    for j in range(t1 * _PREFIX_TILE, stop):
+        d = float(depth[r, j])
+        p += d
+        q2 += d * d
+    return p, q2
 
 
 @kernel(
@@ -49,26 +81,36 @@ def _paired_moments(depth, anchors, intervals, blocks, cuts, pair_count, rows, o
     """Full directed moments by sample and deleted moments by lane and physical block.
 
     A block deletion removes each pair with either endpoint in the block once. For a slab of partners, the
-    two partial blocks use prefixes, while complete intervening blocks use range additions of (1, a, a²).
+    two partial blocks use tiled prefixes, while complete intervening blocks use range additions of (1, a, a²).
     The anchor's block cannot be an intervening block in a strictly one-sided slab.
     """
     lanes = omitted.shape[0]
     n_rows, n_sites = depth.shape
     n_blocks = len(cuts) - 1
     n_anchors = len(anchors)
+    n_tiles = (n_sites + _PREFIX_TILE - 1) // _PREFIX_TILE
     for lane in prange(lanes):
         first = lane * n_rows // lanes
         last = (lane + 1) * n_rows // lanes
-        prefix = np.zeros(n_sites + 1)
-        prefix2 = np.zeros(n_sites + 1)
+        tpref = np.zeros(n_tiles + 1)
+        tpref2 = np.zeros(n_tiles + 1)
         change = np.empty((n_blocks + 1, 3))
         for r in range(first, last):
             highest = 1.0
-            for j in range(n_sites):
-                d = float(depth[r, j])
-                prefix[j + 1] = prefix[j] + d
-                prefix2[j + 1] = prefix2[j] + d * d
-                highest = max(highest, d)
+            acc = 0.0
+            acc2 = 0.0
+            for t in range(n_tiles):
+                j0 = t * _PREFIX_TILE
+                j1 = j0 + _PREFIX_TILE
+                if j1 > n_sites:
+                    j1 = n_sites
+                for j in range(j0, j1):
+                    d = float(depth[r, j])
+                    acc += d
+                    acc2 += d * d
+                    highest = max(highest, d)
+                tpref[t + 1] = acc
+                tpref2[t + 1] = acc2
             # Bound integer magnitudes in float64, including the expansion of (a - d)**2 before cancellation.
             bounds[r] = max(n_sites, 4.0 * pair_count) * highest * highest
             for b in range(intervals.shape[0]):
@@ -80,19 +122,25 @@ def _paired_moments(depth, anchors, intervals, blocks, cuts, pair_count, rows, o
                     anchor = anchors[q % n_anchors]
                     a = float(depth[r, anchor])
                     own, left, right = blocks[anchor], blocks[start], blocks[stop - 1]
-                    square, exposure = _slab_moments(start, stop, a, prefix, prefix2)
+                    n = stop - start
+                    p, q2 = _tiled_range_sum(depth, r, start, stop, tpref, tpref2)
+                    square, exposure = n * a * a + q2 - 2 * a * p, n * a + p
                     rows[r, b, 0] += square
                     rows[r, b, 1] += exposure
                     omitted[lane, b, own, 0] += square
                     omitted[lane, b, own, 1] += exposure
                     if left != own:
-                        square, exposure = _slab_moments(start, min(stop, cuts[left + 1]), a, prefix, prefix2)
-                        omitted[lane, b, left, 0] += square
-                        omitted[lane, b, left, 1] += exposure
+                        end_l = min(stop, cuts[left + 1])
+                        nl = end_l - start
+                        pl, ql = _tiled_range_sum(depth, r, start, end_l, tpref, tpref2)
+                        omitted[lane, b, left, 0] += nl * a * a + ql - 2 * a * pl
+                        omitted[lane, b, left, 1] += nl * a + pl
                     if right != left and right != own:
-                        square, exposure = _slab_moments(cuts[right], stop, a, prefix, prefix2)
-                        omitted[lane, b, right, 0] += square
-                        omitted[lane, b, right, 1] += exposure
+                        beg_r = cuts[right]
+                        nr = stop - beg_r
+                        pr, qr = _tiled_range_sum(depth, r, beg_r, stop, tpref, tpref2)
+                        omitted[lane, b, right, 0] += nr * a * a + qr - 2 * a * pr
+                        omitted[lane, b, right, 1] += nr * a + pr
                     if left + 1 < right:
                         change[left + 1, 0] += 1
                         change[right, 0] -= 1
@@ -108,8 +156,7 @@ def _paired_moments(depth, anchors, intervals, blocks, cuts, pair_count, rows, o
                     if number > 0:
                         start, stop = cuts[j], cuts[j + 1]
                         sites = stop - start
-                        p = prefix[stop] - prefix[start]
-                        q2 = prefix2[stop] - prefix2[start]
+                        p, q2 = _tiled_range_sum(depth, r, start, stop, tpref, tpref2)
                         omitted[lane, b, j, 0] += sites * squared + number * q2 - 2 * total * p
                         omitted[lane, b, j, 1] += sites * total + number * p
 
@@ -119,6 +166,8 @@ def _statistics(depth, anchors, intervals, blocks, cuts):
     n_bins = len(intervals)
     pair_count = int((intervals[:, :, 1] - intervals[:, :, 0]).sum())
     lanes = sample_team(n_rows, get_num_threads(), n_sites)
+    n_tiles = (n_sites + _PREFIX_TILE - 1) // _PREFIX_TILE
+    lanes = min(lanes, max(1, _PREFIX_BUDGET_BYTES // max(1, 16 * (n_tiles + 1))))
     rows = np.zeros((n_rows, n_bins, 2))
     omitted = np.zeros((lanes, n_bins, len(cuts) - 1, 2))
     bounds = np.empty(n_rows)

@@ -86,8 +86,7 @@ class NamespacedFile(CheckpointFile):
 
     def _lookup_many(self, keys):
         index = _index(self.path)
-        with index.lock:
-            self._refresh(index)
+        with self._refreshed_lock(index):
             names = _Names(index.records, self)
             return {key: names.get(key) for key in keys}
 

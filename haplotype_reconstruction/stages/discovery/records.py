@@ -104,9 +104,10 @@ def identities(
         ties.reverse, ties.keep,
     )
     with _CACHE_LOCK:
-        cached = _IDENTITIES.get(key)
+        cache = _PLAN_IDENTITIES if int(blocks) == 0 else _IDENTITIES
+        cached = cache.get(key)
         if cached is not None:
-            _IDENTITIES.move_to_end(key)
+            cache.move_to_end(key)
             return cached
 
     def text(unit: tuple[str, int]) -> str:
@@ -138,16 +139,22 @@ def identities(
         {PLAN: derive(("plan", 0)), **{block_key(i): derive(("block", i)) for i in range(blocks)}}
     )
     with _CACHE_LOCK:
-        _IDENTITIES[key] = result
-        _IDENTITIES.move_to_end(key)
-        if len(_IDENTITIES) > _IDENTITIES_MAX:
-            _IDENTITIES.popitem(last=False)
+        is_plan_only = int(blocks) == 0
+        cache = _PLAN_IDENTITIES if is_plan_only else _IDENTITIES
+        limit = _PLAN_IDENTITIES_MAX if is_plan_only else _IDENTITIES_MAX
+        cache[key] = result
+        cache.move_to_end(key)
+        if len(cache) > limit:
+            cache.popitem(last=False)
     return result
 
 
 # Discovery identities per process, keyed by everything they derive from (bounded LRU).
+# Separate tiny plan-only (blocks == 0) entries so probing plan_id does not halve _IDENTITIES capacity.
 _IDENTITIES_MAX = 512
 _IDENTITIES: OrderedDict[tuple, Mapping[str, str]] = OrderedDict()
+_PLAN_IDENTITIES_MAX = 4096
+_PLAN_IDENTITIES: OrderedDict[tuple, Mapping[str, str]] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
@@ -209,20 +216,26 @@ class Reader:
         return UnexplainedCopyEstimate(math.fsum(unknowns), copies)
 
 
-# Discovery derivations whose every block this process has checked: (realpath, st_dev, st_ino, plan identity).
-# Published records never change (containers are append-only; identities fix their content), so keying on
-# (realpath, st_dev, st_ino, plan_id) rather than (size, mtime_ns) preserves the cache across downstream appends
-# while still invalidating if the container is replaced at the same path (L-27).
+# Discovery derivations whose every block this process has checked:
+# (realpath, st_dev, st_ino, plan_record_identity, plan_id).
+# RecordInfo.identity is a unique 32-hex-digit per-commit physical token (store.container.RecordInfo), so keying
+# on it instead of (size, mtime_ns) or RecordInfo.seq preserves hits across downstream appends while invalidating
+# on container replacement, append-overwrite, and same-inode truncation+rewrite (L-27, T2-10).
 _CHECKED_MAX = 4096
-_CHECKED: OrderedDict[tuple[str, int, int, int, str], None] = OrderedDict()
+_CHECKED: OrderedDict[tuple[str, int, int, str, str], None] = OrderedDict()
 
 
-def _checked_key(path: Any, plan_id: str, seq: int = -1) -> tuple[str, int, int, int, str] | None:
+def _checked_key(
+    path: Any, plan_id: str, record_identity: str | None = None
+) -> tuple[str, int, int, str, str] | None:
+    if path is None or not isinstance(record_identity, str) or not record_identity:
+        return None
     try:
         st = os.stat(path)
-    except OSError:
+        real = os.path.realpath(os.fspath(path))
+    except (OSError, TypeError):
         return None
-    return (os.path.realpath(os.fspath(path)), st.st_dev, st.st_ino, seq, plan_id)
+    return (real, st.st_dev, st.st_ino, record_identity, plan_id)
 
 
 def expected(
@@ -305,8 +318,8 @@ def result_reader(
     file, count = store.contig(contig), request.blocks
     expected_identities = request.identities
     plan_info = file.info(PLAN) if hasattr(file, "info") else None
-    plan_seq = -1 if plan_info is None else int(plan_info.seq)
-    checked = _checked_key(file.path, expected_identities[PLAN], plan_seq)
+    plan_token = None if plan_info is None else getattr(plan_info, "identity", None)
+    checked = _checked_key(getattr(file, "path", None), expected_identities[PLAN], plan_token)
     if checked is not None:
         with _CACHE_LOCK:
             if checked in _CHECKED:
@@ -336,8 +349,8 @@ def result_reader(
             raise InvariantError("discovery block completion has invalid metadata")
     if checked is not None:
         after_info = file.info(PLAN) if hasattr(file, "info") else None
-        after_seq = -1 if after_info is None else int(after_info.seq)
-        checked_after = _checked_key(file.path, expected_identities[PLAN], after_seq)
+        after_token = None if after_info is None else getattr(after_info, "identity", None)
+        checked_after = _checked_key(getattr(file, "path", None), expected_identities[PLAN], after_token)
         if checked_after == checked:
             with _CACHE_LOCK:
                 _CHECKED[checked] = None

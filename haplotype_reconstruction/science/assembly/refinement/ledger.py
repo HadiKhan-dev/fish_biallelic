@@ -118,6 +118,569 @@ class _DigestDict(dict[bytes, NDArray[np.float64]]):
         out.update(other)
         return out
 
+    @classmethod
+    def fromkeys(cls, iterable: Any, value: Any = None) -> _DigestDict:
+        out = cls()
+        for k in iterable:
+            dict.__setitem__(out, panel_digest(k), value)
+        return out
+
+    @staticmethod
+    def _values_equal(left: Any, right: Any) -> bool:
+        if left is right:
+            return True
+        if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+            return (
+                isinstance(left, np.ndarray)
+                and isinstance(right, np.ndarray)
+                and left.shape == right.shape
+                and bool(np.array_equal(left, right))
+            )
+        return bool(left == right)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, dict):
+            return NotImplemented
+        if len(other) != len(self):
+            return False
+        if isinstance(other, _DigestDict):
+            for dk, sv in dict.items(self):
+                if not dict.__contains__(other, dk):
+                    return False
+                if not self._values_equal(sv, dict.__getitem__(other, dk)):
+                    return False
+            return True
+        seen: set[bytes] = set()
+        for k, v in other.items():
+            if not isinstance(k, (bytes, tuple, np.ndarray)):
+                return False
+            try:
+                dk = panel_digest(k)
+            except (TypeError, ValueError):
+                return False
+            if dk in seen or not dict.__contains__(self, dk):
+                return False
+            if not self._values_equal(dict.__getitem__(self, dk), v):
+                return False
+            seen.add(dk)
+        return True
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
+
+def _fit_token_key(token: Any) -> Any:
+    """Replace a ``FitToken``'s ``PanelKey`` element with its 32-byte ``panel_digest`` (preserving tuple arity)."""
+    if (
+        isinstance(token, tuple)
+        and len(token) >= 2
+        and isinstance(token[0], str)
+        and isinstance(token[1], (bytes, tuple, np.ndarray))
+    ):
+        try:
+            digest = panel_digest(token[1])
+        except (TypeError, ValueError):
+            return token
+        if len(token) == 2:
+            return (token[0], digest)
+        return (token[0], digest, *token[2:])
+    return token
+
+
+def _pack_panel_row(row: tuple[Any, ...]) -> tuple[bytes, NDArray[Any]] | None:
+    """Return ``(32-byte digest, read-only minimal signed-int 1-D ndarray)`` for an int64-compatible row."""
+    if len(row) == 0:
+        packed = np.empty(0, dtype=np.int8)
+        packed.setflags(write=False)
+        return panel_digest(packed), packed
+    raw = np.asarray(row)
+    if raw.ndim != 1:
+        return None
+    if raw.dtype.kind == "i":
+        lo = int(raw.min())
+        hi = int(raw.max())
+    elif raw.dtype.kind == "u":
+        hi = int(raw.max())
+        if hi > (1 << 63) - 1:
+            return None
+        lo = int(raw.min())
+    else:
+        return None
+    arr64 = np.ascontiguousarray(raw, dtype=np.int64)
+    digest = panel_digest(arr64)
+    if -128 <= lo and hi <= 127:
+        packed = np.ascontiguousarray(arr64, dtype=np.int8)
+    elif -32768 <= lo and hi <= 32767:
+        packed = np.ascontiguousarray(arr64, dtype=np.int16)
+    elif -(1 << 31) <= lo and hi <= (1 << 31) - 1:
+        packed = np.ascontiguousarray(arr64, dtype=np.int32)
+    else:
+        packed = np.array(arr64, dtype=np.int64, copy=True)
+    packed.setflags(write=False)
+    return digest, packed
+
+
+def _encode_panel_rows(panel: Any) -> tuple[bytes, list[tuple[bytes, NDArray[Any]]]] | None:
+    """Return ``(order-preserving 32-byte digest, [(row_digest, packed_row), ...])`` for a ``PanelKey``."""
+    if not isinstance(panel, tuple):
+        return None
+    row_items: list[tuple[bytes, NDArray[Any]]] = []
+    for row in panel:
+        if not isinstance(row, tuple):
+            return None
+        packed = _pack_panel_row(row)
+        if packed is None:
+            return None
+        row_items.append(packed)
+    h = hashlib.blake2b(digest_size=32)
+    h.update(f"ord:{len(row_items)}:".encode("ascii"))
+    for rd, _ in row_items:
+        h.update(rd)
+    return h.digest(), row_items
+
+
+class _InternedPanel:
+    """Lightweight 32-byte digest handle referencing a row-interned ``PanelKey`` in a ``_PanelPool``."""
+
+    __slots__ = ("digest",)
+
+    def __init__(self, digest: bytes) -> None:
+        self.digest = digest
+
+    def __hash__(self) -> int:
+        return hash(self.digest)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _InternedPanel):
+            return self.digest == other.digest
+        return NotImplemented
+
+
+class _PanelPool:
+    """Thread-safe row-interned compact store for ``PanelKey`` values shared across ``FitLedger`` branches.
+
+    Deduplicates individual founder rows as read-only minimal-width signed-int 1-D arrays (matching
+    ``work_limit.WindowWorkState``) and materializes exact nested Python ``int`` tuples on read.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._panels: dict[bytes, tuple[bytes, ...]] = {}
+        self._rows: dict[bytes, NDArray[Any]] = {}
+
+    def encode_panel(self, value: Any) -> Any:
+        if isinstance(value, _InternedPanel) or not isinstance(value, tuple):
+            return value
+        encoded = _encode_panel_rows(value)
+        if encoded is None:
+            return value
+        p_digest, row_items = encoded
+        with self._lock:
+            if p_digest not in self._panels:
+                rds: list[bytes] = []
+                for rd, packed in row_items:
+                    if rd not in self._rows:
+                        self._rows[rd] = packed
+                    rds.append(rd)
+                self._panels[p_digest] = tuple(rds)
+        return _InternedPanel(p_digest)
+
+    def decode_panel(self, value: Any) -> Any:
+        if not isinstance(value, _InternedPanel):
+            return value
+        with self._lock:
+            rds = self._panels[value.digest]
+            rows = [self._rows[rd] for rd in rds]
+        return tuple(tuple(r.tolist()) for r in rows)
+
+    def encode_token(self, token: Any) -> Any:
+        if (
+            isinstance(token, tuple)
+            and len(token) >= 2
+            and isinstance(token[0], str)
+            and isinstance(token[1], tuple)
+        ):
+            enc = self.encode_panel(token[1])
+            if enc is not token[1]:
+                return (token[0], enc) if len(token) == 2 else (token[0], enc, *token[2:])
+        return token
+
+    def decode_token(self, token: Any) -> Any:
+        if isinstance(token, tuple) and len(token) >= 2 and isinstance(token[1], _InternedPanel):
+            dec = self.decode_panel(token[1])
+            return (token[0], dec) if len(token) == 2 else (token[0], dec, *token[2:])
+        return token
+
+    def panel_equals_stored(self, stored: Any, raw: Any) -> bool:
+        if stored is raw:
+            return True
+        if isinstance(stored, _InternedPanel):
+            if isinstance(raw, _InternedPanel):
+                return stored.digest == raw.digest
+            if isinstance(raw, tuple):
+                enc = _encode_panel_rows(raw)
+                if enc is not None:
+                    return enc[0] == stored.digest
+                return bool(self.decode_panel(stored) == raw)
+            return False
+        if isinstance(raw, _InternedPanel):
+            return self.panel_equals_stored(raw, stored)
+        return _DigestDict._values_equal(stored, raw)
+
+    def token_equals_stored(self, stored: Any, raw: Any) -> bool:
+        if stored is raw:
+            return True
+        if (
+            isinstance(stored, tuple)
+            and isinstance(raw, tuple)
+            and len(stored) == len(raw)
+            and len(stored) >= 2
+            and isinstance(stored[1], _InternedPanel)
+        ):
+            if stored[0] != raw[0] or stored[2:] != raw[2:]:
+                return False
+            return self.panel_equals_stored(stored[1], raw[1])
+        return _DigestDict._values_equal(self.decode_token(stored), raw)
+
+
+class _FitTokenDict(dict[Any, Any]):
+    """dict keyed by ``(label, 32-byte panel_digest, ...)`` accepting raw or digested ``FitToken`` lookups.
+
+    Prevents ``FitLedger.fits`` and sibling ``FitToken``-keyed dicts from pinning multi-MiB nested
+    ``PanelKey`` tuples across fits and branches while staying fully compatible with callers/tests.
+    When ``value_pool`` is provided, ``PanelKey`` values are also row-interned and materialized on read.
+    """
+
+    def __init__(self, *args: Any, value_pool: _PanelPool | None = None, **kwargs: Any) -> None:
+        super().__init__()
+        self._value_pool = value_pool
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def _enc_v(self, value: Any) -> Any:
+        return value if self._value_pool is None else self._value_pool.encode_panel(value)
+
+    def _dec_v(self, value: Any) -> Any:
+        return value if self._value_pool is None else self._value_pool.decode_panel(value)
+
+    def _stored_eq(self, left: Any, right: Any, other_pool: _PanelPool | None = None) -> bool:
+        if self._value_pool is not None:
+            return self._value_pool.panel_equals_stored(left, right)
+        if other_pool is not None:
+            return other_pool.panel_equals_stored(right, left)
+        return _DigestDict._values_equal(left, right)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._dec_v(super().__getitem__(_fit_token_key(key)))
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(_fit_token_key(key), self._enc_v(value))
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(_fit_token_key(key))
+
+    def __contains__(self, key: object) -> bool:
+        try:
+            return super().__contains__(_fit_token_key(key))
+        except TypeError:
+            return False
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        dk = _fit_token_key(key)
+        if not dict.__contains__(self, dk):
+            return default
+        return self._dec_v(dict.__getitem__(self, dk))
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        if len(args) > 1:
+            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
+        dk = _fit_token_key(key)
+        if dict.__contains__(self, dk):
+            return self._dec_v(dict.pop(self, dk))
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def popitem(self) -> tuple[Any, Any]:
+        k, v = super().popitem()
+        return k, self._dec_v(v)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        dk = _fit_token_key(key)
+        if dict.__contains__(self, dk):
+            return self._dec_v(dict.__getitem__(self, dk))
+        dict.__setitem__(self, dk, self._enc_v(default))
+        return default
+
+    def values(self) -> Any:
+        if self._value_pool is None:
+            return super().values()
+        return [self._value_pool.decode_panel(v) for v in dict.values(self)]
+
+    def items(self) -> Any:
+        if self._value_pool is None:
+            return super().items()
+        return [(k, self._value_pool.decode_panel(v)) for k, v in dict.items(self)]
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if args:
+            other = args[0]
+            if isinstance(other, _FitTokenDict) and other._value_pool is self._value_pool:
+                for k, v in dict.items(other):
+                    super().__setitem__(k, v)
+            else:
+                for k, v in (other.items() if hasattr(other, "items") else other):
+                    super().__setitem__(_fit_token_key(k), self._enc_v(v))
+        for k, v in kwargs.items():
+            super().__setitem__(_fit_token_key(k), self._enc_v(v))
+
+    def copy(self) -> _FitTokenDict:
+        out = _FitTokenDict(value_pool=self._value_pool)
+        dict.update(out, self)
+        return out
+
+    def __ior__(self, other: Any) -> _FitTokenDict:
+        self.update(other)
+        return self
+
+    def __or__(self, other: Any) -> _FitTokenDict:
+        if not isinstance(other, dict):
+            return NotImplemented
+        out = self.copy()
+        out.update(other)
+        return out
+
+    @classmethod
+    def fromkeys(cls, iterable: Any, value: Any = None) -> _FitTokenDict:
+        out = cls()
+        for k in iterable:
+            dict.__setitem__(out, _fit_token_key(k), value)
+        return out
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, dict):
+            return NotImplemented
+        if len(other) != len(self):
+            return False
+        if isinstance(other, _FitTokenDict):
+            other_pool = other._value_pool
+            for dk, sv in dict.items(self):
+                if not dict.__contains__(other, dk):
+                    return False
+                if not self._stored_eq(sv, dict.__getitem__(other, dk), other_pool):
+                    return False
+            return True
+        seen: set[Any] = set()
+        for k, v in other.items():
+            dk = _fit_token_key(k)
+            if dk in seen or not dict.__contains__(self, dk):
+                return False
+            if not self._stored_eq(dict.__getitem__(self, dk), v):
+                return False
+            seen.add(dk)
+        return True
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
+
+class _PanelDict(dict[Any, Any]):
+    """dict keeping keys unchanged while row-interning ``PanelKey`` (or ``FitToken``) values via ``_PanelPool``."""
+
+    def __init__(self, pool: _PanelPool, *args: Any, tokens: bool = False, **kwargs: Any) -> None:
+        super().__init__()
+        self._pool = pool
+        self._tokens = bool(tokens)
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def _enc(self, value: Any) -> Any:
+        return self._pool.encode_token(value) if self._tokens else self._pool.encode_panel(value)
+
+    def _dec(self, value: Any) -> Any:
+        return self._pool.decode_token(value) if self._tokens else self._pool.decode_panel(value)
+
+    def _eq_val(self, stored: Any, raw: Any) -> bool:
+        return self._pool.token_equals_stored(stored, raw) if self._tokens else self._pool.panel_equals_stored(stored, raw)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._dec(super().__getitem__(key))
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, self._enc(value))
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if not dict.__contains__(self, key):
+            return default
+        return self._dec(dict.__getitem__(self, key))
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        if len(args) > 1:
+            raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
+        if dict.__contains__(self, key):
+            return self._dec(dict.pop(self, key))
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def popitem(self) -> tuple[Any, Any]:
+        k, v = super().popitem()
+        return k, self._dec(v)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if dict.__contains__(self, key):
+            return self._dec(dict.__getitem__(self, key))
+        dict.__setitem__(self, key, self._enc(default))
+        return default
+
+    def values(self) -> list[Any]:
+        return [self._dec(v) for v in dict.values(self)]
+
+    def items(self) -> list[tuple[Any, Any]]:
+        return [(k, self._dec(v)) for k, v in dict.items(self)]
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if args:
+            other = args[0]
+            if isinstance(other, _PanelDict) and other._pool is self._pool and other._tokens == self._tokens:
+                for k, v in dict.items(other):
+                    super().__setitem__(k, v)
+            else:
+                for k, v in (other.items() if hasattr(other, "items") else other):
+                    super().__setitem__(k, self._enc(v))
+        for k, v in kwargs.items():
+            super().__setitem__(k, self._enc(v))
+
+    def copy(self) -> _PanelDict:
+        out = _PanelDict(self._pool, tokens=self._tokens)
+        dict.update(out, self)
+        return out
+
+    def __ior__(self, other: Any) -> _PanelDict:
+        self.update(other)
+        return self
+
+    def __or__(self, other: Any) -> _PanelDict:
+        if not isinstance(other, dict):
+            return NotImplemented
+        out = self.copy()
+        out.update(other)
+        return out
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, dict):
+            return NotImplemented
+        if len(other) != len(self):
+            return False
+        if isinstance(other, _PanelDict) and other._tokens == self._tokens:
+            for k, sv in dict.items(self):
+                if not dict.__contains__(other, k):
+                    return False
+                if not self._eq_val(sv, dict.__getitem__(other, k)):
+                    return False
+            return True
+        for k, sv in dict.items(self):
+            if k not in other:
+                return False
+            if not self._eq_val(sv, other[k]):
+                return False
+        return True
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
+
+class _FitTokenList(list[Any]):
+    """list storing row-interned ``FitToken`` entries and materializing exact ``FitToken``s on read."""
+
+    def __init__(self, pool: _PanelPool, iterable: Any = ()) -> None:
+        super().__init__()
+        self._pool = pool
+        if iterable:
+            self.extend(iterable)
+
+    def _compact_iter(self) -> Any:
+        return list.__iter__(self)
+
+    def append(self, item: Any) -> None:
+        super().append(self._pool.encode_token(item))
+
+    def extend(self, iterable: Any) -> None:
+        if isinstance(iterable, _FitTokenList) and iterable._pool is self._pool:
+            super().extend(list.__iter__(iterable))
+            return
+        super().extend(self._pool.encode_token(item) for item in iterable)
+
+    def insert(self, index: Any, item: Any) -> None:
+        super().insert(index, self._pool.encode_token(item))
+
+    def __iadd__(self, other: Any) -> _FitTokenList:
+        self.extend(other)
+        return self
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        if isinstance(index, slice):
+            super().__setitem__(index, [self._pool.encode_token(v) for v in value])
+        else:
+            super().__setitem__(index, self._pool.encode_token(value))
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice):
+            return [self._pool.decode_token(v) for v in super().__getitem__(index)]
+        return self._pool.decode_token(super().__getitem__(index))
+
+    def __iter__(self) -> Any:
+        decode = self._pool.decode_token
+        for item in super().__iter__():
+            yield decode(item)
+
+    def __reversed__(self) -> Any:
+        decode = self._pool.decode_token
+        for item in super().__reversed__():
+            yield decode(item)
+
+    def pop(self, index: Any = -1) -> Any:
+        return self._pool.decode_token(super().pop(index))
+
+    def __contains__(self, item: object) -> bool:
+        eq = self._pool.token_equals_stored
+        return any(eq(stored, item) for stored in list.__iter__(self))
+
+    def count(self, item: Any) -> int:
+        eq = self._pool.token_equals_stored
+        return sum(1 for stored in list.__iter__(self) if eq(stored, item))
+
+    def index(self, item: Any, start: Any = 0, stop: Any = None) -> int:
+        n = len(self)
+        lo = max(0, n + start if start < 0 else start)
+        hi = n if stop is None else min(n, n + stop if stop < 0 else stop)
+        eq = self._pool.token_equals_stored
+        for i in range(lo, hi):
+            if eq(list.__getitem__(self, i), item):
+                return i
+        raise ValueError(f"{item!r} is not in list")
+
+    def copy(self) -> _FitTokenList:
+        out = _FitTokenList(self._pool)
+        list.extend(out, list.__iter__(self))
+        return out
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, list):
+            return NotImplemented
+        if len(self) != len(other):
+            return False
+        eq = self._pool.token_equals_stored
+        other_iter = list.__iter__(other) if isinstance(other, _FitTokenList) else iter(other)
+        return all(eq(a, b) for a, b in zip(list.__iter__(self), other_iter, strict=True))
+
+    def __ne__(self, other: object) -> bool:
+        eq = self.__eq__(other)
+        return NotImplemented if eq is NotImplemented else not eq
+
 
 @dataclass
 class _ScoreAdmission:
@@ -131,30 +694,31 @@ class _ScoreAdmission:
 class FitLedger:
     """Cache ownership for one engine branch; count-pass state resets explicitly."""
 
-    def __init__(self) -> None:
-        self.fits: dict[FitToken, tuple[Fit, ...]] = {}
+    def __init__(self, *, _panel_pool: _PanelPool | None = None) -> None:
+        self._panel_pool = _PanelPool() if _panel_pool is None else _panel_pool
+        self.fits: dict[Any, tuple[Fit, ...]] = _FitTokenDict()
         self.scores: dict[Any, NDArray[np.float64]] = _DigestDict()
         self._score_admission = _ScoreAdmission()
         self.minimum_switches: OrderedDict[bytes, int] = OrderedDict()
         self.death_classes: OrderedDict[tuple[tuple[int, ...], bytes], list[int]] = OrderedDict()
         self._meta_lock = threading.Lock()
-        self.invocations: dict[str, PanelKey] = {}
-        self.invocation_tokens: dict[str, FitToken] = {}
+        self.invocations: dict[str, PanelKey] = _PanelDict(self._panel_pool)
+        self.invocation_tokens: dict[str, FitToken] = _PanelDict(self._panel_pool, tokens=True)
         self.fit_scores: dict[str, NDArray[np.float64]] = {}
-        self.chosen_panels: dict[FitToken, PanelKey] = {}
-        self.forced_panels: dict[FitToken, PanelKey] = {}
-        self.forced_count_choices: dict[str, PanelKey] = {}
+        self.chosen_panels: dict[Any, PanelKey] = _FitTokenDict(value_pool=self._panel_pool)
+        self.forced_panels: dict[Any, PanelKey] = _FitTokenDict(value_pool=self._panel_pool)
+        self.forced_count_choices: dict[str, PanelKey] = _PanelDict(self._panel_pool)
         self.count_families: dict[str, dict[str, Any]] = {}
-        self.chosen_count_panels: dict[str, PanelKey] = {}
+        self.chosen_count_panels: dict[str, PanelKey] = _PanelDict(self._panel_pool)
         # Fits being computed now (token -> event set when done), shared by every branch with fits and lock.
-        self.inflight: dict[FitToken, threading.Event] = {}
+        self.inflight: dict[Any, threading.Event] = _FitTokenDict()
         self.lock = threading.Lock()
         # Every fit this branch requested, in request order (count_pass._sequential_reuse).
-        self.requests: list[FitToken] = []
+        self.requests: list[FitToken] = _FitTokenList(self._panel_pool)
 
     def branch(self, choices: dict[FitToken, PanelKey]) -> FitLedger:
         """Share completed results; bind only the new branch's forced fit choices."""
-        child = FitLedger()
+        child = FitLedger(_panel_pool=self._panel_pool)
         child.fits = self.fits
         child.inflight = self.inflight
         child.lock = self.lock
@@ -163,7 +727,7 @@ class FitLedger:
         child.minimum_switches = self.minimum_switches
         child.death_classes = self.death_classes
         child._meta_lock = self._meta_lock
-        child.forced_panels = dict(choices)
+        child.forced_panels = _FitTokenDict(choices, value_pool=self._panel_pool)
         return child
 
     def get_death_class(self, token: tuple[tuple[int, ...], bytes]) -> list[int] | None:
@@ -252,4 +816,4 @@ class FitLedger:
     def start_count_pass(self) -> None:
         """Reset the pass-local caches, preserving forced branch decisions."""
         self.count_families = {}
-        self.chosen_count_panels = {}
+        self.chosen_count_panels = _PanelDict(self._panel_pool)

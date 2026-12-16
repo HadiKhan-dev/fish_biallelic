@@ -252,7 +252,6 @@ def _symmetric_coalesce_spans(
 
     prev_w = [i - 1 for i in range(n_init)]
     next_w = [i + 1 if i + 1 < n_init else -1 for i in range(n_init)]
-    alive = [True] * n_init
 
     # Each living edge is keyed by its left window node u (when next_w[u] != -1).
     eligible = [False] * n_init
@@ -447,7 +446,6 @@ def _symmetric_coalesce_spans(
             x = next_w[a]
             while x != after:
                 nxt_x = next_w[x]
-                alive[x] = False
                 eligible[x] = False
                 good_starts[0].discard(x)
                 good_starts[1].discard(x)

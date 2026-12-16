@@ -25,6 +25,14 @@ from .parameters import LONG_CORRECTION_MIN, LONG_WINDOW_MAX
 # >= 1e-11 nats (5 orders of magnitude below refine_F / CANONICAL_TOL).
 _FLANK_SNAP = 1e11
 _FLANK_MAX = 4.0e7
+# Byte bound on cached (active_samples, c_first) beam-window metadata across K / state counts
+# (evicted LRU; pure derived function of WindowBeam so misses recompute identically).
+_BEAM_WINDOW_META_MAX_BYTES = 256 << 20
+
+
+def _beam_meta_bytes(entry) -> int:
+    active, c_first = entry
+    return 256 + int(active.nbytes) + int(c_first.nbytes)
 
 
 def _snap_flank(arr: np.ndarray) -> np.ndarray:
@@ -214,25 +222,27 @@ class PolishStores:
     bounded separately (PolishShare); the slots keep this bound.
     """
 
-    def __init__(self, beam=None):
+    def __init__(self, beam=None, *, meta_limit=_BEAM_WINDOW_META_MAX_BYTES):
         self.beam = {}
         self.gains = {}
         self.bridge = {}
         self.share = None
         self._beam_source = beam
-        self._beam_window_meta = {}
+        self._beam_window_meta = OrderedDict()
+        self._beam_window_meta_bytes = 0
+        self._beam_window_meta_limit = max(0, int(meta_limit))
 
     def _beam_window(self, kind, a, c, states):
         """Cached (active_samples int64, first_bin_switch_costs float64) for beam template (kind, a, c)."""
         token = (kind, int(a), int(c), int(states))
         if self.share is not None:
-            with self.share.lock:
-                found = self.share._beam_window_meta.get(token)
+            found = self.share._get_beam_meta(token)
             if found is not None:
                 return found
         else:
             found = self._beam_window_meta.get(token)
             if found is not None:
+                self._beam_window_meta.move_to_end(token)
                 return found
         wb = self._beam_source
         if kind == "fine":
@@ -260,10 +270,18 @@ class PolishStores:
             c_first = np.empty(0, np.float64)
         entry = (active, c_first)
         if self.share is not None:
-            with self.share.lock:
-                self.share._beam_window_meta.setdefault(token, entry)
+            self.share._put_beam_meta(token, entry)
         else:
-            self._beam_window_meta[token] = entry
+            size = _beam_meta_bytes(entry)
+            limit = self._beam_window_meta_limit
+            if token in self._beam_window_meta:
+                self._beam_window_meta.move_to_end(token)
+            elif size <= limit:
+                while self._beam_window_meta and self._beam_window_meta_bytes + size > limit:
+                    _, old = self._beam_window_meta.popitem(last=False)
+                    self._beam_window_meta_bytes -= _beam_meta_bytes(old)
+                self._beam_window_meta[token] = entry
+                self._beam_window_meta_bytes += size
         return entry
 
     def beam_problem(self, kind, a, c, width, convention, X, left, right):
@@ -411,13 +429,45 @@ class PolishShare:
     (an evicted answer still held by a search's slot stays valid there).
     """
 
-    def __init__(self, limit):
+    def __init__(self, limit, *, meta_limit=None):
         self.limit = max(0, int(limit))
         self.entries = OrderedDict()
         self.lock = threading.RLock()
         self.used = 0
         self.statistics = dict(calls=0, hits=0, evictions=0, peak_entry_bytes=0)
-        self._beam_window_meta = {}
+        self._beam_window_meta = OrderedDict()
+        self._beam_window_meta_bytes = 0
+        default_meta = min(self.limit, _BEAM_WINDOW_META_MAX_BYTES)
+        self._beam_window_meta_limit = default_meta if meta_limit is None else min(self.limit, max(0, int(meta_limit)))
+
+    def _get_beam_meta(self, token):
+        with self.lock:
+            found = self._beam_window_meta.get(token)
+            if found is not None:
+                self._beam_window_meta.move_to_end(token)
+            return found
+
+    def _put_beam_meta(self, token, entry):
+        size = _beam_meta_bytes(entry)
+        with self.lock:
+            if token in self._beam_window_meta:
+                self._beam_window_meta.move_to_end(token)
+                return
+            limit = min(self.limit, self._beam_window_meta_limit)
+            if size > limit:
+                return
+            while self._beam_window_meta and (
+                self._beam_window_meta_bytes + size > limit
+                or self.used + self._beam_window_meta_bytes + size > self.limit
+            ):
+                _, old = self._beam_window_meta.popitem(last=False)
+                self._beam_window_meta_bytes -= _beam_meta_bytes(old)
+            while self.entries and self.used + self._beam_window_meta_bytes + size > self.limit:
+                _, dropped = self.entries.popitem(last=False)
+                self.used -= dropped[1]
+                self.statistics["evictions"] += 1
+            self._beam_window_meta[token] = entry
+            self._beam_window_meta_bytes += size
 
     def get(self, name, key):
         with self.lock:
@@ -449,7 +499,10 @@ class PolishShare:
             return table
 
     def _evict(self, keep=None):
-        while self.used > self.limit and self.entries:
+        while self.used + self._beam_window_meta_bytes > self.limit and self._beam_window_meta:
+            _, old = self._beam_window_meta.popitem(last=False)
+            self._beam_window_meta_bytes -= _beam_meta_bytes(old)
+        while self.used + self._beam_window_meta_bytes > self.limit and self.entries:
             token = next(iter(self.entries))
             if token == keep:
                 if len(self.entries) == 1:
@@ -498,6 +551,7 @@ class PolishShare:
         with self.lock:
             self.entries.clear()
             self._beam_window_meta.clear()
+            self._beam_window_meta_bytes = 0
             self.used = 0
 
 

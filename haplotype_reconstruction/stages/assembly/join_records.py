@@ -203,29 +203,31 @@ def local_scoring_identity(
     if len(obj_local) and n_samples:
         obj_abs = obj_local + first_i
         n_obj = len(obj_abs)
+        chunk_size = 4096
         for out_i, s in enumerate(sample_indices.tolist()):
             row_p = probe[s]
             j_first = -1
-            for k in range(n_obj):
-                site = int(obj_abs[k])
-                v0 = float(row_p[site, 0])
-                v1 = float(row_p[site, 1])
-                v2 = float(row_p[site, 2])
-                if (v0 + v1 + v2) > 0.0 and not (v0 == v1 == v2):
-                    j_first = site
+            for start in range(0, n_obj, chunk_size):
+                chunk = obj_abs[start : start + chunk_size]
+                vals = np.asarray(row_p[chunk], dtype=np.float64)
+                ok = ((vals[:, 0] + vals[:, 1] + vals[:, 2]) > 0.0) & ~((vals[:, 0] == vals[:, 1]) & (vals[:, 1] == vals[:, 2]))
+                if np.any(ok):
+                    j_first = int(chunk[int(np.argmax(ok))])
                     break
             if j_first < 0:
                 continue
             j_last = j_first
-            for k in range(n_obj - 1, -1, -1):
-                site = int(obj_abs[k])
-                if site == j_first:
+            for stop_idx in range(n_obj, 0, -chunk_size):
+                start = max(0, stop_idx - chunk_size)
+                if int(obj_abs[stop_idx - 1]) <= j_first:
                     break
-                v0 = float(row_p[site, 0])
-                v1 = float(row_p[site, 1])
-                v2 = float(row_p[site, 2])
-                if (v0 + v1 + v2) > 0.0 and not (v0 == v1 == v2):
-                    j_last = site
+                chunk = obj_abs[start:stop_idx]
+                vals = np.asarray(row_p[chunk], dtype=np.float64)
+                ok = ((vals[:, 0] + vals[:, 1] + vals[:, 2]) > 0.0) & ~((vals[:, 0] == vals[:, 1]) & (vals[:, 1] == vals[:, 2]))
+                if np.any(ok):
+                    candidate = int(chunk[len(chunk) - 1 - int(np.argmax(ok[::-1]))])
+                    if candidate > j_first:
+                        j_last = candidate
                     break
             bounds_idx[out_i, 0] = j_first - first_i
             bounds_idx[out_i, 1] = j_last - first_i
@@ -310,7 +312,7 @@ def join_derivation(
         upstream = dict(evidence=evidence_identity, scoring=_scoring_slice_digest(scoring, task.samples, first, stop))
     return Derivation(
         code_dependency_identity(JOIN_CODE_ROOTS) if code is None else code,
-        identity_value(parameters),
+        parameters,
         numerical_policy or NumericalPolicy.current(),
         dict(upstream),
         tie_reverse=local.settings.reverse,
@@ -335,8 +337,8 @@ def decode_join(payload: Mapping[str, Any], *, index: int) -> JoinRecord:
     return JoinRecord(**payload)
 
 
-def load_join(file: CheckpointFile, identity: str, *, index: int) -> JoinRecord | None:
-    stored = resume(file, JOINS + identity, identity)
+def load_join(file: CheckpointFile, identity: str, *, index: int, reader: Any = None) -> JoinRecord | None:
+    stored = resume(file, JOINS + identity, identity, reader=reader)
     return None if stored is None else decode_join(stored.payload, index=index)
 
 

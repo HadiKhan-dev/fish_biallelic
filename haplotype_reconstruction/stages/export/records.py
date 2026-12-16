@@ -36,14 +36,14 @@ def expected(
     reader: Results, contig: str, config: ExportConfig, *, checked: Mapping[str, str] | None = None
 ) -> str:
     """Bind formatting to its checked source products and exact selected options."""
-    from ...contracts.contigs import AnalysisContigs
     from ...outputs.export.records import output_identity
+    from ..inputs.protocol import analysis_contigs, analysis_namespace
     from ..record_support import code_dependency_identity
 
-    selection = AnalysisContigs.from_manifest(reader.manifest)
+    selection = analysis_contigs(reader.manifest)
     upstream: dict[str, str] = {}
     if selection.excluded:
-        upstream["analysis_contigs"] = selection.namespace
+        upstream["analysis_contigs"] = analysis_namespace(reader.manifest, selection)
     products = set(config.products)
     names = []
     if products & {"founders", "samples"}:
@@ -53,7 +53,11 @@ def expected(
     if "samples" in products:
         names.append("phase")
     for name in names:
-        identity = reader.product_identity(name, contig) if checked is None else checked[name]
+        identity = (
+            checked[name]
+            if checked is not None and name in checked
+            else reader.product_identity(name, contig)
+        )
         if identity is None:
             raise SettingsError(f"{contig}: export requires published {name}")
         upstream[name] = identity

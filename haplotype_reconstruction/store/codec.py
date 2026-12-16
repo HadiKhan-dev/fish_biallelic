@@ -216,10 +216,11 @@ class _ChunkPipeline:
         _PARALLEL_READ_LOCK.acquire()
 
     def add(self, function, args, weight, consume):
-        while self.entries and self.bytes + weight > _CHUNK_BYTES:
+        while (self.entries if self.ordered else (self.queued or self.active)) and self.bytes + weight > _CHUNK_BYTES:
             self._progress()
         entry = dict(function=function, args=args, weight=weight, consume=consume, future=None, done=False)
-        self.entries.append(entry)
+        if self.ordered:
+            self.entries.append(entry)
         self.queued.append(entry)
         self.bytes += weight
         if self.started:
@@ -265,7 +266,6 @@ class _ChunkPipeline:
             future.result()
             entry["done"] = True
             if not self.ordered:
-                self.entries.remove(entry)
                 self._consume(entry)
         if self.ordered:
             while self.entries and self.entries[0]["done"]:
@@ -281,7 +281,7 @@ class _ChunkPipeline:
             self._launch()
 
     def finish(self):
-        while self.entries:
+        while self.entries or self.queued or self.active:
             self._progress()
 
     def close(self):
@@ -560,13 +560,20 @@ class _ChunkReader:
         self.fd = handle.fileno()
         self.pipeline = _ChunkPipeline(nthreads, ordered=False)
 
-    def add(self, payload_offset, compressed_size, checksum, destination, context):
+    @property
+    def has_pending(self) -> bool:
+        return bool(self.pipeline.queued or self.pipeline.active)
+
+    def add(self, payload_offset, compressed_size, checksum, destination, context, on_done=None):
         self.pipeline.add(
             _read_chunk_at,
             (self.fd, payload_offset, compressed_size, checksum, destination, context),
             compressed_size,
-            lambda _result: None,
+            (lambda _result: None) if on_done is None else on_done,
         )
+
+    def progress(self):
+        self.pipeline._progress()
 
     def flush(self):
         self.pipeline.finish()
@@ -614,19 +621,36 @@ def _read_chunk(handle, chunk, destination, nthreads, context):
     _decompress_into(compressed, destination, nthreads, context)
 
 
-def _read_chunks(handle, raw_total, n_chunks, limit, nthreads, context, reader=None, out=None):
-    """Decode a chunk list into one aligned buffer (through ``reader``'s pipeline when given)."""
+def _read_chunks(handle, raw_total, n_chunks, limit, nthreads, context, reader=None, out=None, *, on_done=None):
+    """Decode a chunk list into one aligned buffer (through ``reader``'s pipeline when given).
+
+    When ``on_done`` is supplied alongside ``reader``, ``on_done(backing)`` runs on the caller thread
+    as soon as the group's final chunk completes so callers can detach and drop ``backing`` immediately.
+    """
     chunks = _chunk_layout(handle, raw_total, n_chunks, limit, context)
     if not chunks:
-        return bytearray()
+        backing = bytearray()
+        if reader is not None and on_done is not None:
+            on_done(backing)
+        return backing
     backing = _aligned_buffer(raw_total) if out is None else out
     destination = memoryview(backing)
+    remaining = [len(chunks)] if (reader is not None and on_done is not None) else None
     raw_offset = 0
     for index, chunk in enumerate(chunks):
         raw_size, compressed_size, checksum, payload_offset = chunk
         target = destination[raw_offset : raw_offset + raw_size]
         if reader is not None:
-            reader.add(payload_offset, compressed_size, checksum, target, f"{context} chunk {index}")
+            if remaining is not None:
+
+                def _done(_result, _rem=remaining, _buf=backing, _cb=on_done):
+                    _rem[0] -= 1
+                    if _rem[0] == 0:
+                        _cb(_buf)
+
+            else:
+                _done = None
+            reader.add(payload_offset, compressed_size, checksum, target, f"{context} chunk {index}", on_done=_done)
         else:
             _read_chunk(handle, chunk, target, nthreads, f"{context} chunk {index}")
         raw_offset += raw_size
@@ -857,6 +881,43 @@ def _select_path(payload, path, context):
     return payload
 
 
+def item_shapes(
+    handle,
+    end,
+    metadata_offset,
+    expected_buffers,
+    keys,
+    nthreads,
+    context,
+    *,
+    path=(),
+    check=None,
+) -> dict[str, tuple[int, ...]]:
+    """Return ``{key: shape}`` for selected entries without scanning or decoding any buffer group."""
+    nthreads = cpu_threads(nthreads)
+    handle.seek(metadata_offset)
+    with tempfile.SpooledTemporaryFile(max_size=_METADATA_SPOOL_BYTES, mode="w+b") as metadata:
+        _spool_metadata(handle, end, nthreads, metadata)
+        record = _unpickle(metadata, _PlaceholderBuffers(expected_buffers))
+        if check is not None:
+            check(record)
+        payload = _select_path(record, path, context)
+        if not isinstance(payload, dict):
+            raise TypeError(f"{context}: selective reads need a dict payload")
+        shapes: dict[str, tuple[int, ...]] = {}
+        for key in keys:
+            if key not in payload:
+                continue
+            value = payload[key]
+            if isinstance(value, (*_PLACEHOLDER_TYPES, np.ndarray)):
+                shapes[key] = tuple(int(dim) for dim in value.shape)
+            elif isinstance(value, (list, tuple)):
+                shapes[key] = (len(value),)
+            else:
+                raise TypeError(f"{context}: item {key!r} has no array shape ({type(value).__name__})")
+        return shapes
+
+
 def decode_items(
     handle,
     start,
@@ -943,7 +1004,6 @@ def decode_items(
         for idx, out_keys in out_refs.items():
             if len(out_keys) > 1 or ref_counts.get(idx, 0) != 1:
                 destinations.pop(idx, None)
-        exclusive_out_any = {idx for idx, out_keys in out_refs.items() if len(out_keys) == 1 and ref_counts.get(idx, 0) == 1}
 
         real_buffers: dict[int, object] = {}
         needed: set[int] = set()
@@ -954,7 +1014,6 @@ def decode_items(
                 else:
                     real_buffers[array.index] = memoryview(b"" if array.readonly else bytearray())
 
-        decoded_groups: list[tuple[range, list, list, memoryview]] = []
         if needed:
             handle.seek(start)
             needed_groups = []
@@ -969,6 +1028,23 @@ def decode_items(
                 if not needed.isdisjoint(indices):
                     needed_groups.append((indices, descriptors, offsets, total, n_chunks, chunk_list))
 
+            def _extract_group(indices, descriptors, offsets, buf, *, detach):
+                backing = memoryview(buf)
+                for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
+                    if index not in needed:
+                        continue
+                    if len(descriptors) > 1 and index in destinations:
+                        dest = destinations[index]
+                        dest[:] = backing[offset : offset + size]
+                        view = dest
+                    elif detach:
+                        copy = _aligned_buffer(size)
+                        view = memoryview(copy)
+                        view[:] = backing[offset : offset + size]
+                    else:
+                        view = backing[offset : offset + size]
+                    real_buffers[index] = view.toreadonly() if readonly else view
+
             needed_bytes = sum(total for _i, _d, _o, total, _nc, _cl in needed_groups)
             use_reader = (
                 nthreads > 1
@@ -976,12 +1052,51 @@ def decode_items(
                 and (len(needed_groups) > 1 or any(nc > 1 for _i, _d, _o, _t, nc, _cl in needed_groups))
             )
             reader = _ChunkReader(handle, nthreads) if use_reader else None
+            in_flight_transient = 0
+            transient_limit = max(1, 2 * _GROUP_BYTES)
             try:
                 for indices, descriptors, offsets, total, n_chunks, chunk_list in needed_groups:
+                    # Detach selected buffers from a multi-buffer packed group immediately after the group finishes
+                    # so reading one small item from each of many packed groups never retains all group backings.
+                    # Compare against unpadded payload bytes so 64-byte alignment padding never forces a copy
+                    # when every buffer in the group is selected; skip intermediate copy for matching ``out=`` targets.
+                    group_bytes = sum(size for size, _readonly in descriptors)
+                    selected_bytes = sum(
+                        size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
+                    )
+                    detach = len(descriptors) > 1 and selected_bytes < group_bytes
+                    has_packed_dest = len(descriptors) > 1 and any(
+                        index in destinations for index in indices if index in needed
+                    )
+                    transient = total if (detach or has_packed_dest) else 0
+                    if reader is not None and transient:
+                        while (
+                            reader.has_pending
+                            and in_flight_transient > 0
+                            and in_flight_transient + transient > transient_limit
+                        ):
+                            reader.progress()
+                        in_flight_transient += transient
                     handle.seek(chunk_list)
                     destination = destinations.get(indices.start) if len(descriptors) == 1 else None
-                    backing = memoryview(
-                        _read_chunks(
+                    if reader is not None:
+
+                        def _finish(
+                            buf,
+                            *,
+                            _indices=indices,
+                            _descriptors=descriptors,
+                            _offsets=offsets,
+                            _detach=detach,
+                            _transient=transient,
+                        ):
+                            nonlocal in_flight_transient
+                            try:
+                                _extract_group(_indices, _descriptors, _offsets, buf, detach=_detach)
+                            finally:
+                                in_flight_transient -= _transient
+
+                        buf = _read_chunks(
                             handle,
                             total,
                             n_chunks,
@@ -990,39 +1105,27 @@ def decode_items(
                             "buffer group",
                             reader=reader,
                             out=destination,
+                            on_done=_finish,
                         )
-                    )
-                    decoded_groups.append((indices, descriptors, offsets, backing))
+                        del buf
+                    else:
+                        buf = _read_chunks(
+                            handle,
+                            total,
+                            n_chunks,
+                            metadata_offset,
+                            nthreads,
+                            "buffer group",
+                            reader=None,
+                            out=destination,
+                        )
+                        _extract_group(indices, descriptors, offsets, buf, detach=detach)
+                        del buf
                 if reader is not None:
                     reader.flush()
             finally:
                 if reader is not None:
                     reader.close()
-
-            for indices, descriptors, offsets, backing in decoded_groups:
-                # Detach selected buffers from a multi-buffer packed group so callers holding one item
-                # (e.g. one sample out of a 130 MiB packed group) do not pin the entire decompressed group.
-                # Compare against unpadded payload bytes so 64-byte alignment padding never forces a copy
-                # when every buffer in the group is selected; skip intermediate copy for exclusive ``out=`` targets.
-                group_bytes = sum(size for size, _readonly in descriptors)
-                selected_bytes = sum(
-                    size for index, (size, _readonly) in zip(indices, descriptors, strict=False) if index in needed
-                )
-                detach = len(descriptors) > 1 and selected_bytes < group_bytes
-                for index, (size, readonly), offset in zip(indices, descriptors, offsets, strict=False):
-                    if index not in needed:
-                        continue
-                    if len(descriptors) > 1 and index in destinations:
-                        dest = destinations[index]
-                        dest[:] = backing[offset : offset + size]
-                        view = dest
-                    elif detach and index not in exclusive_out_any:
-                        copy = _aligned_buffer(size)
-                        view = memoryview(copy)
-                        view[:] = backing[offset : offset + size]
-                    else:
-                        view = backing[offset : offset + size]
-                    real_buffers[index] = view.toreadonly() if readonly else view
 
         result = selected(
             _PlaceholderBuffers(expected_buffers, real=real_buffers, use_ndarray=placeholders.use_ndarray)
@@ -1031,7 +1134,6 @@ def decode_items(
             if not np.shares_memory(result[key], target):
                 np.copyto(target, result[key], casting="no")
             result[key] = target
-        decoded_groups.clear()
         return result
 
 

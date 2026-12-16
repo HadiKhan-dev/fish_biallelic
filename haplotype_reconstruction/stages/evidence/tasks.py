@@ -7,7 +7,7 @@ payload. Method: docs/methods/evidence.md#stage.4.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from ...contracts.source import ContigReads
@@ -28,8 +28,8 @@ def _search_alleles_reversed(ref: Iterable[str], alt: Iterable[str]) -> bool:
     """Choose a canonical allele frame that toggles under global REF/ALT exchange and stays invariant under
     chromosome mirroring (reversing site order). Inspects symmetric outer pairs (i, n - 1 - i) and selects the
     smaller unordered nucleotide pair key (swap-invariant); balanced opposing pairs skip inward."""
-    ref_list = list(ref)
-    alt_list = list(alt)
+    ref_list = ref if isinstance(ref, Sequence) else list(ref)
+    alt_list = alt if isinstance(alt, Sequence) else list(alt)
     if len(ref_list) != len(alt_list):
         raise ValueError("ref and alt must have equal length")
     n = len(ref_list)

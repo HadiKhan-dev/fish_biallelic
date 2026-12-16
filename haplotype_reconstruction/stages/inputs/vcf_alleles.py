@@ -112,14 +112,16 @@ def _allele_totals(
         ref += payload.counts[row, columns, 0]
         alt += payload.counts[row, columns, 1]
     if np.any(fallback):
-        ref[fallback] = 0
-        alt[fallback] = 0
         gt = np.asarray(payload.gt_types)
         fallback_columns = columns[fallback]
+        fb_ref = np.zeros(len(fallback_columns), dtype=np.int64)
+        fb_alt = np.zeros(len(fallback_columns), dtype=np.int64)
         for row in rows:
             counts = _FALLBACK_ALLELE_COUNTS[gt[row, fallback_columns]]
-            ref[fallback] += counts[:, 0]
-            alt[fallback] += counts[:, 1]
+            fb_ref += counts[:, 0]
+            fb_alt += counts[:, 1]
+        ref[fallback] = fb_ref
+        alt[fallback] = fb_alt
     return ref, alt, source
 
 

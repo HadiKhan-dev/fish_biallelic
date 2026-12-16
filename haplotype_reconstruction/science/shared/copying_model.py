@@ -42,7 +42,7 @@ from numba import prange
 from numpy.typing import NDArray
 
 from ...core.errors import InvariantError
-from ...core.kernels import bounded_team, kernel
+from ...core.kernels import bounded_team, kernel, ro_view
 from .misfit import cohort_law, site_frequency
 from .parameters import (
     CHAIN_HIGH,
@@ -158,7 +158,7 @@ def _chain(product, total, ratio):
     return product, total
 
 
-@kernel(overloads="i64, i64, f64[1]:?", cache=True, nogil=True)
+@kernel(overloads="i64, i64, f64[1]:ro", cache=True, nogil=True)
 def _emission(a, b, gl):
     # gl is a cell of PreparedBlock.gl: (g0, g1, g2, m0, m1, ww), the genotype likelihoods followed by the cell's
     # likelihood with one unexplained copy beside a known allele 0 or 1 and with two unexplained copies
@@ -172,8 +172,8 @@ def _emission(a, b, gl):
     return gl[a + b]
 
 
-@kernel(overloads="f64[4]:?, i64", cache=True, nogil=True)
-def _emission_lanes(emissions, width):
+@kernel(overloads="f64[4]:ro, i64", cache=True, nogil=True)
+def _emission_lanes_kernel(emissions, width):
     """Lane layout et of a block's emissions; padding lanes are never read."""
     n, length = emissions.shape[:2]
     blocks = (n + width - 1) // width
@@ -187,8 +187,13 @@ def _emission_lanes(emissions, width):
     return et
 
 
-@kernel(overloads="b[2]:?, f64[4], f64[3], i64", cache=True, nogil=True)
-def _ratio_lanes(observed, ratios, self_ratios, width):
+def _emission_lanes(emissions, width):
+    """Lane layout et of a block's emissions; padding lanes are never read."""
+    return _emission_lanes_kernel(ro_view(emissions), width)
+
+
+@kernel(overloads="b[2]:ro, f64[4]:ro, f64[3]:ro, i64", cache=True, nogil=True)
+def _ratio_lanes_kernel(observed, ratios, self_ratios, width):
     """Lane layouts rt, st, ot of a block's Q log ratios and observed mask."""
     n, length = observed.shape
     blocks = (n + width - 1) // width
@@ -204,6 +209,11 @@ def _ratio_lanes(observed, ratios, self_ratios, width):
                     rt[block, site, h, p, lane] = ratios[sample, site, h, p]
             ot[block, site, lane] = observed[sample, site]
     return rt, st, ot
+
+
+def _ratio_lanes(observed, ratios, self_ratios, width):
+    """Lane layouts rt, st, ot of a block's Q log ratios and observed mask."""
+    return _ratio_lanes_kernel(ro_view(observed), ro_view(ratios), ro_view(self_ratios), width)
 
 
 @kernel(overloads="i64*3", cache=True, inline="always", nogil=True)
@@ -339,7 +349,7 @@ def _reciprocals(denominator, inverse, lanes):
 
 
 @kernel(
-    overloads="f64[2], f64[1], f64[1], lit(True)|b, f64[2], f64[2], i64, i64, f64",
+    overloads="f64[2], f64[1], f64[1], b, f64[2], f64[2], i64, i64, f64",
     cache=True, error_model="numpy", nogil=True,
 )
 def _normalise_pairs(values, denominator, inverse, regular, normalized, marginal, s, lanes, copies):
@@ -396,10 +406,7 @@ def _normalise_pairs(values, denominator, inverse, regular, normalized, marginal
 
 
 @kernel(
-    overloads=(
-        "i64, i64, i64[2], f64[5], f64[1], f64[1]:?, f64[4], f64[4], lit(0)|i64, f64[2], f64[1], f64[1], b[1]",
-        "i64, i64, i64[2]:ro, f64[5], f64[1], f64[1]:ro, f64[4], f64[4], lit(0)|i64, f64[2], f64[1], f64[1], b[1]",
-    ),
+    overloads="i64, i64, i64[2]:ro, f64[5], f64[1], f64[1]:ro, f64[4], f64[4], i64, f64[2], f64[1], f64[1], b[1]",
     cache=True, error_model="numpy", nogil=True,
 )
 def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, scale, ll, alive):
@@ -480,17 +487,14 @@ def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, s
                 else:
                     ll[j] += np.log(scale[j])
         regular = _reciprocals(scale, inverse, lanes)
-        _normalise_pairs(filtered, scale, inverse, regular, filtered, wt[slot, ws], s, lanes, 1.0)
+        _normalise_pairs(filtered, scale, inverse, np.bool_(regular), filtered, wt[slot, ws], s, lanes, 1.0)
 
 
 @kernel(
-    overloads=(
-        "i64[2], f64[5], f64[1], f64[1]:?, i64, i64",
-        "i64[2]:ro, f64[5], f64[1], f64[1]:ro, i64, i64",
-    ),
+    overloads="i64[2]:ro, f64[5], f64[1], f64[1]:ro, i64, i64",
     cache=True, parallel=True, error_model="numpy", nogil=True,
 )
-def _score_lanes(panel, et, pi, rates, n, workers):
+def _score_lanes_kernel(panel, et, pi, rates, n, workers):
     """Per-sample log likelihoods without trajectories: the same forward
     recursion, each worker keeping one prior and two row marginals."""
     blocks, width = et.shape[0], et.shape[4]
@@ -505,30 +509,21 @@ def _score_lanes(panel, et, pi, rates, n, workers):
         pt, wt = np.empty((1, 1, pairs, width)), np.empty((1, 2, s, width))
         for block in range(worker, blocks, workers):
             lanes = min(width, n - block * width)
-            _forward_block(block, lanes, panel, et, pi, rates, pt, wt, 0, filtered, scale, ll, alive)
+            _forward_block(block, lanes, panel, et, pi, rates, pt, wt, np.int64(0), filtered, scale, ll, alive)
             for j in range(lanes):
                 likelihoods[block * width + j] = ll[j]
     return likelihoods
 
 
+def _score_lanes(panel, et, pi, rates, n, workers):
+    """Per-sample log likelihoods without trajectories."""
+    return _score_lanes_kernel(ro_view(panel), et, pi, ro_view(rates), n, workers)
+
+
 @kernel(
     overloads=(
-        (
-            "i64, lit(0), i64, i64[2], f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:?,"
-            " f64[4], f64[4], i64, lit(True), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
-        ),
-        (
-            "i64*3, i64[2], f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:?,"
-            " f64[4], f64[4], i64, lit(False), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
-        ),
-        (
-            "i64, lit(0), i64, i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro,"
-            " f64[4], f64[4], i64, lit(True), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
-        ),
-        (
-            "i64*3, i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro,"
-            " f64[4], f64[4], i64, lit(False), f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
-        ),
+        "i64*3, i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro,"
+        " f64[4], f64[4], i64, b, f64[3], f64[2], f64[4], f64[3], f64[2], f64[2], (f64[2]*16, f64[1])"
     ),
     cache=True, error_model="numpy", nogil=True,
 )
@@ -665,7 +660,7 @@ def _backward_block(
                         redraw[r, j] += future[p, j] * previous[b, j]
         regular = _reciprocals(vec[0], vec[5], lanes)
         if store_mass:
-            _normalise_pairs(mass, vec[0], vec[5], regular, posterior, copies, s, lanes, 2.0)
+            _normalise_pairs(mass, vec[0], vec[5], np.bool_(regular), posterior, copies, s, lanes, 2.0)
             for a in range(s):
                 if full_statistics:
                     if direct:
@@ -791,16 +786,16 @@ def _backward_block(
                     quotient[j] = (outside[a, j] + alt[a, j]) / vec[0, j]
                 if direct:
                     g0, g1, chain = gains[0, a, site], gains[1, a, site], gains[2, a, site]
-                for j in range(lanes):
-                    if ot[block, site, j]:
-                        if direct:
+                    for j in range(lanes):
+                        if ot[block, site, j]:
                             g0 += qgain[a, j]
                             chain, g1 = _chain(chain, g1, quotient[j])
-                        else:
+                    gains[0, a, site], gains[1, a, site], gains[2, a, site] = g0, g1, chain
+                else:
+                    for j in range(lanes):
+                        if ot[block, site, j]:
                             lane_gains[0, a, site, j] = qgain[a, j]
                             lane_gains[1, a, site, j] = quotient[j]
-                if direct:
-                    gains[0, a, site], gains[1, a, site], gains[2, a, site] = g0, g1, chain
         if site > 0:
             for j in range(lanes):
                 vec[1, j] = 0.0
@@ -882,12 +877,104 @@ def _backward_work(s, width):
 
 @kernel(
     overloads=(
-        "i64[2], f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:?, f64[4], f64[4], i64*3",
-        "i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro, f64[4], f64[4], i64*3",
+        "i64*6, i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro,"
+        " f64[4], f64[4], i64, f64[1], f64[3], f64[2], f64[5], f64[4], f64[3], f64[3]"
     ),
+    cache=True, error_model="numpy", nogil=True,
+)
+def _evaluate_wave_slot(
+    slot,
+    first,
+    width,
+    n,
+    pairs,
+    s,
+    panel,
+    et,
+    rt,
+    st,
+    ot,
+    pi,
+    rates,
+    pt,
+    wt,
+    level,
+    likelihoods,
+    gains,
+    occupancy,
+    lane_gains,
+    lane_occupancy,
+    lane_initial,
+    lane_destinations,
+):
+    """Run forward + backward pass for one lane-block slot in ``_evaluate_lanes_kernel``."""
+    block = first + slot
+    lanes = min(width, n - block * width)
+    filtered = np.empty((pairs, width))
+    scale, ll = np.empty(width), np.empty(width)
+    alive = np.empty(width, dtype=np.bool_)
+    _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, scale, ll, alive)
+    for j in range(lanes):
+        likelihoods[block * width + j] = ll[j]
+    work = _backward_work(s, width)
+    _backward_block(
+        block,
+        slot,
+        lanes,
+        panel,
+        et,
+        rt,
+        st,
+        ot,
+        pi,
+        rates,
+        pt,
+        wt,
+        level,
+        np.bool_(False),
+        gains,
+        occupancy,
+        lane_gains[slot],
+        lane_occupancy[slot],
+        lane_initial[slot],
+        lane_destinations[slot],
+        work,
+    )
+
+
+@kernel(overloads="i64*7, f64[3], f64[5]", cache=True, error_model="numpy", nogil=True)
+def _combine_wave_gains_row(a, length, count, width, first, n, level, gains, lane_gains):
+    """Fixed-order gain combine for founder row ``a`` across one parallel wave."""
+    for site in range(length):
+        g0, g1, chain = gains[0, a, site], gains[1, a, site], gains[2, a, site]
+        for slot in range(count):
+            lanes = min(width, n - (first + slot) * width)
+            for j in range(lanes):
+                g0 += lane_gains[slot, 0, a, site, j]
+            if level >= EXACT:
+                # A ratio of 1 (no observation) leaves the chain exactly as the direct path skips it.
+                for j in range(lanes):
+                    chain, g1 = _chain(chain, g1, lane_gains[slot, 1, a, site, j])
+        gains[0, a, site], gains[1, a, site], gains[2, a, site] = g0, g1, chain
+
+
+@kernel(overloads="i64*6, f64[2], f64[4]", cache=True, error_model="numpy", nogil=True)
+def _combine_wave_occupancy_row(a, length, count, width, first, n, occupancy, lane_occupancy):
+    """Fixed-order occupancy combine for state row ``a`` across one parallel wave."""
+    for site in range(length):
+        total = occupancy[a, site]
+        for slot in range(count):
+            lanes = min(width, n - (first + slot) * width)
+            for j in range(lanes):
+                total += lane_occupancy[slot, a, site, j]
+        occupancy[a, site] = total
+
+
+@kernel(
+    overloads="i64[2]:ro, f64[5], f64[5], f64[4], b[3], f64[1], f64[1]:ro, f64[4], f64[4], i64*3",
     cache=True, parallel=True, error_model="numpy", nogil=True,
 )
-def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers):
+def _evaluate_lanes_kernel(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers):
     """Per-sample log likelihoods and the sufficient statistics at ``level``, each lane block's
     forward pass followed at once by its backward pass over the trajectory just stored in its
     worker's slot of pt / wt (``workers`` slots, not one per lane block).
@@ -922,12 +1009,12 @@ def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers)
         no_gains, no_occupancy = np.empty((2, k, 0, 0)), np.empty((s, 0, 0))
         for block in range(blocks):
             lanes = min(width, n - block * width)
-            _forward_block(block, lanes, panel, et, pi, rates, pt, wt, 0, filtered, scale, ll, alive)
+            _forward_block(block, lanes, panel, et, pi, rates, pt, wt, np.int64(0), filtered, scale, ll, alive)
             for j in range(lanes):
                 likelihoods[block * width + j] = ll[j]
             _backward_block(
                 block,
-                0,
+                np.int64(0),
                 lanes,
                 panel,
                 et,
@@ -939,7 +1026,7 @@ def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers)
                 pt,
                 wt,
                 level,
-                True,
+                np.bool_(True),
                 gains,
                 occupancy,
                 no_gains,
@@ -963,20 +1050,13 @@ def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers)
     for first in range(0, blocks, wave):
         count = min(wave, blocks - first)
         for slot_index in prange(count):
-            slot = np.int64(slot_index)
-            block = first + slot
-            lanes = min(width, n - block * width)
-            filtered = np.empty((pairs, width))
-            scale, ll = np.empty(width), np.empty(width)
-            alive = np.empty(width, dtype=np.bool_)
-            _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, scale, ll, alive)
-            for j in range(lanes):
-                likelihoods[block * width + j] = ll[j]
-            work = _backward_work(s, width)
-            _backward_block(
-                block,
-                slot,
-                lanes,
+            _evaluate_wave_slot(
+                np.int64(slot_index),
+                np.int64(first),
+                width,
+                n,
+                pairs,
+                s,
                 panel,
                 et,
                 rt,
@@ -987,40 +1067,25 @@ def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers)
                 pt,
                 wt,
                 level,
-                False,
+                likelihoods,
                 gains,
                 occupancy,
-                lane_gains[slot],
-                lane_occupancy[slot],
-                lane_initial[slot],
-                lane_destinations[slot],
-                work,
+                lane_gains,
+                lane_occupancy,
+                lane_initial,
+                lane_destinations,
             )
         # Fixed-order combine: each element adds this wave's lanes in sample order; the founder rows
         # only distribute elements over threads.
         if full_statistics:
             for a_index in prange(k):
-                a = np.int64(a_index)
-                for site in range(length):
-                    g0, g1, chain = gains[0, a, site], gains[1, a, site], gains[2, a, site]
-                    for slot in range(count):
-                        lanes = min(width, n - (first + slot) * width)
-                        for j in range(lanes):
-                            g0 += lane_gains[slot, 0, a, site, j]
-                        if level >= EXACT:
-                            # A ratio of 1 (no observation) leaves the chain exactly as the direct path skips it.
-                            for j in range(lanes):
-                                chain, g1 = _chain(chain, g1, lane_gains[slot, 1, a, site, j])
-                    gains[0, a, site], gains[1, a, site], gains[2, a, site] = g0, g1, chain
+                _combine_wave_gains_row(
+                    np.int64(a_index), length, count, width, np.int64(first), n, level, gains, lane_gains
+                )
             for a_index in prange(s):
-                a = np.int64(a_index)
-                for site in range(length):
-                    total = occupancy[a, site]
-                    for slot in range(count):
-                        lanes = min(width, n - (first + slot) * width)
-                        for j in range(lanes):
-                            total += lane_occupancy[slot, a, site, j]
-                    occupancy[a, site] = total
+                _combine_wave_occupancy_row(
+                    np.int64(a_index), length, count, width, np.int64(first), n, occupancy, lane_occupancy
+                )
         for slot in range(count):
             lanes = min(width, n - (first + slot) * width)
             for j in range(lanes):
@@ -1030,6 +1095,11 @@ def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers)
     if level >= EXACT:
         _join_chains(gains)
     return likelihoods, gains, occupancy, initial, destinations
+
+
+def _evaluate_lanes(panel, et, rt, st, ot, pi, rates, pt, wt, level, n, workers):
+    """Per-sample log likelihoods and sufficient statistics at ``level``."""
+    return _evaluate_lanes_kernel(ro_view(panel), et, rt, st, ot, pi, ro_view(rates), pt, wt, level, n, workers)
 
 
 @kernel(overloads="f64[1], f64[1], f64, f64[1], f64[1]", cache=True, nogil=True)
@@ -1095,10 +1165,7 @@ def _backward_sym_into(weighted_future, pi, rate, row, out):
 
 
 @kernel(
-    overloads=(
-        "i64[2], f64[2], b[1], f64[1], f64[1], f64[2], f64[1]*3",
-        "i64[2]:?, f64[2]:ro, b[1]:ro, f64[1], f64[1]:ro, f64[2], f64[1]*3",
-    ),
+    overloads="i64[2]:ro, f64[2]:ro, b[1]:ro, f64[1], f64[1]:ro, f64[2], f64[1]*3",
     cache=True, nogil=True,
 )
 def _forward_sym_into(panel, gl, observed, pi, rates, history, filtered, prior, row):
@@ -1226,9 +1293,8 @@ def _outside_sym_into(mass, s, tl_diag, br_diag, cross, out):
         out[a] = tl_diag[a] + 2.0 * cross[a] + br_diag[a + 1]
 
 
-# observed may arrive read-only (a caller's frozen evidence view; the kernel only reads it).
-@kernel(overloads="f64[3], b[2]:?", cache=True, parallel=True, nogil=True)
-def _emission_tables(gl, observed):
+@kernel(overloads="f64[3]:ro, b[2]:ro", cache=True, parallel=True, nogil=True)
+def _emission_tables_kernel(gl, observed):
     """(N, L, 3, 3) emission of every allele pair (0, 1, 2 = unknown copy) per sample and site;
     1 at unobserved cells."""
     n, length = observed.shape
@@ -1245,14 +1311,13 @@ def _emission_tables(gl, observed):
     return output
 
 
-@kernel(
-    overloads=(
-        "f64[4], b[2]",
-        "f64[4]:ro, b[2]:ro",
-    ),
-    cache=True, nogil=True,
-)
-def _ratio_tables(emissions, observed):
+def _emission_tables(gl, observed):
+    """(N, L, 3, 3) emission of every allele pair (0, 1, 2 = unknown copy) per sample and site."""
+    return _emission_tables_kernel(ro_view(gl), ro_view(observed))
+
+
+@kernel(overloads="f64[4]:ro, b[2]:ro", cache=True, nogil=True)
+def _ratio_tables_kernel(emissions, observed):
     """Data-only Q log ratios of a one-allele flip: ratios[s, l, h, partner] (partner 0, 1 or
     unknown) and self_ratios[s, l, h] (both copies flipped)."""
     n, length = observed.shape
@@ -1269,6 +1334,11 @@ def _ratio_tables(emissions, observed):
                     if table[h, h] > 0:
                         self_ratios[sample, site, h] = _log_ratio(table[1 - h, 1 - h], table[h, h])
     return ratios, self_ratios
+
+
+def _ratio_tables(emissions, observed):
+    """Data-only Q log ratios of a one-allele flip."""
+    return _ratio_tables_kernel(ro_view(emissions), ro_view(observed))
 
 
 def balanced_width(samples: int, width: int) -> int:
@@ -1546,12 +1616,240 @@ def _unknown_count(none, one, two, band):
 
 @kernel(
     overloads=(
-        "i64[2], f64[3], b[2], f64[1], f64[1], f64, f64, i64, b",
-        "i64[2]:?, f64[3]:ro, b[2]:ro, f64[1], f64[1]:ro, f64, f64, i64, b",
+        "i64*6, f64*2, b, i64[2]:ro, f64[3]:ro, b[2]:ro, f64[1], f64[1]:ro,"
+        " f64[3], i64[3], f64[3]*3, f64[1], i64[1]*2, f64[1], i64[1], f64[3], b[1]"
     ),
+    cache=True, nogil=True,
+)
+def _release_one_sample(
+    worker,
+    start,
+    length,
+    k,
+    s,
+    n_tri,
+    favourable_margin,
+    count_band,
+    keep_gains,
+    panel,
+    gl,
+    observed,
+    pi,
+    rates,
+    gain_rows,
+    support_rows,
+    mass_rows,
+    occupancy_rows,
+    forward_buf,
+    likelihoods,
+    unknown_slots,
+    count_band_sites,
+    count_gaps,
+    band_cells,
+    sample_gains,
+    zero_normaliser,
+):
+    """Per-sample forward-backward posterior and release statistics for one batch slot."""
+    sample = start + worker
+    gain_rows[worker] = 0.0
+    support_rows[worker] = 0
+    mass_rows[worker] = 0.0
+    occupancy_rows[worker] = 0.0
+    forward = forward_buf[worker]
+    prior_tmp = np.empty(n_tri)
+    mass = np.empty(n_tri)
+    future = np.empty(n_tri)
+    backward = np.ones(n_tri)
+    row = np.empty(s)
+    row_mass = np.empty(s)
+    mass_diag = np.empty(s)
+    w_diag = np.empty(k)
+    w_zero = np.empty(k)
+    w_one = np.empty(k)
+    w_unk = np.empty(k)
+    outside = np.empty(s)
+    tl_diag = np.empty(s + 1)
+    br_diag = np.empty(s + 1)
+    cross = np.empty(s)
+    ll = _forward_sym_into(
+        panel, gl[sample], observed[sample], pi, rates, forward, mass, prior_tmp, row
+    )
+    likelihoods[sample] = ll
+    if not np.isfinite(ll):
+        return
+    slots = 0
+    for site in range(length - 1, -1, -1):
+        prior = forward[site]
+        obs_site = observed[sample, site]
+        for a in range(s):
+            row_mass[a] = 0.0
+        denominator = 0.0
+        none_mass = 0.0
+        one_mass = 0.0
+        g0 = 0.0
+        g1 = 0.0
+        g2 = 0.0
+        m0 = 0.0
+        m1 = 0.0
+        ww = 0.0
+        if obs_site:
+            g0 = gl[sample, site, 0]
+            g1 = gl[sample, site, 1]
+            g2 = gl[sample, site, 2]
+            m0 = gl[sample, site, 3]
+            m1 = gl[sample, site, 4]
+            ww = gl[sample, site, 5]
+            for a in range(k):
+                w_zero[a] = 0.0
+                w_one[a] = 0.0
+            p = 0
+            for a in range(k):
+                ha = panel[a, site]
+                if ha:
+                    e_self = g2
+                    e_zero = g1
+                    e_one = g2
+                    e_unk = m1
+                else:
+                    e_self = g0
+                    e_zero = g0
+                    e_one = g1
+                    e_unk = m0
+                w = prior[p] * backward[p]
+                w_diag[a] = w
+                m = w * e_self
+                mass[p] = m
+                mass_diag[a] = m
+                future[p] = e_self * backward[p]
+                denominator += m
+                row_mass[a] += m
+                none_mass += m
+                p += 1
+                wz_a = 0.0
+                wo_a = 0.0
+                if ha:
+                    for b in range(a + 1, k):
+                        hb = panel[b, site]
+                        em = e_one if hb else e_zero
+                        w = prior[p] * backward[p]
+                        if hb:
+                            wo_a += w
+                        else:
+                            wz_a += w
+                        w_one[b] += w
+                        m = w * em
+                        mass[p] = m
+                        future[p] = em * backward[p]
+                        denominator += 2.0 * m
+                        row_mass[a] += m
+                        row_mass[b] += m
+                        none_mass += 2.0 * m
+                        p += 1
+                else:
+                    for b in range(a + 1, k):
+                        hb = panel[b, site]
+                        em = e_one if hb else e_zero
+                        w = prior[p] * backward[p]
+                        if hb:
+                            wo_a += w
+                        else:
+                            wz_a += w
+                        w_zero[b] += w
+                        m = w * em
+                        mass[p] = m
+                        future[p] = em * backward[p]
+                        denominator += 2.0 * m
+                        row_mass[a] += m
+                        row_mass[b] += m
+                        none_mass += 2.0 * m
+                        p += 1
+                w_zero[a] += wz_a
+                w_one[a] += wo_a
+                w = prior[p] * backward[p]
+                w_unk[a] = w
+                m = w * e_unk
+                mass[p] = m
+                future[p] = e_unk * backward[p]
+                denominator += 2.0 * m
+                row_mass[a] += m
+                row_mass[k] += m
+                one_mass += m
+                p += 1
+            # a == k (unknown, unknown)
+            w = prior[p] * backward[p]
+            m = w * ww
+            mass[p] = m
+            mass_diag[k] = m
+            future[p] = ww * backward[p]
+            denominator += m
+            row_mass[k] += m
+        else:
+            p = 0
+            for a in range(s):
+                w = prior[p] * backward[p]
+                mass_diag[a] = w
+                denominator += w
+                row_mass[a] += w
+                p += 1
+                for b in range(a + 1, s):
+                    w = prior[p] * backward[p]
+                    denominator += 2.0 * w
+                    row_mass[a] += w
+                    row_mass[b] += w
+                    p += 1
+        if not (denominator > 0.0 and np.isfinite(denominator)):
+            zero_normaliser[sample] = True
+            break
+        for a in range(s):
+            occupancy_rows[worker, a, site] = (2.0 * row_mass[a]) / denominator
+        if obs_site:
+            # MAP number of unknown copies under the relative band (_unknown_count).
+            none = none_mass / denominator
+            one = (2.0 * one_mass) / denominator
+            two = mass_diag[k] / denominator
+            best, strict, gap = _unknown_count(none, one, two, count_band)
+            if best < strict:
+                count_band_sites[sample] += 1
+            if gap < count_gaps[sample]:
+                count_gaps[sample] = gap
+            if best > slots:
+                slots = best
+            _outside_sym_into(mass, s, tl_diag, br_diag, cross, outside)
+            for a in range(k):
+                carrier = (2.0 * row_mass[a] - mass_diag[a]) / denominator
+                if panel[a, site]:
+                    alt_mass = w_diag[a] * g0 + 2.0 * (w_zero[a] * g0 + w_one[a] * g1 + w_unk[a] * m0)
+                else:
+                    alt_mass = w_diag[a] * g2 + 2.0 * (w_zero[a] * g1 + w_one[a] * g2 + w_unk[a] * m1)
+                exact_gain = _log_ratio(outside[a] + alt_mass, denominator)
+                gain_rows[worker, a, site] = exact_gain
+                if exact_gain < -favourable_margin:
+                    support_rows[worker, a, site] = 1 if carrier > 0.5 else 0
+                    mass_rows[worker, a, site] = carrier
+                elif carrier > 0.5 and exact_gain <= favourable_margin:
+                    band_cells[sample] += 1
+                if keep_gains and carrier > 0.5:
+                    sample_gains[sample, a, site] = exact_gain
+        elif favourable_margin < 0.0:
+            for a in range(k):
+                carrier = (2.0 * row_mass[a] - mass_diag[a]) / denominator
+                support_rows[worker, a, site] = 1 if carrier > 0.5 else 0
+                mass_rows[worker, a, site] = carrier
+        if site > 0:
+            if obs_site:
+                _backward_sym_into(future, pi, rates[site - 1], row, backward)
+            else:
+                _backward_sym_into(backward, pi, rates[site - 1], row, future)
+                for p in range(n_tri):
+                    backward[p] = future[p]
+    unknown_slots[sample] = slots
+
+
+@kernel(
+    overloads="i64[2]:ro, f64[3]:ro, b[2]:ro, f64[1], f64[1]:ro, f64, f64, i64, b",
     cache=True, parallel=True, nogil=True,
 )
-def _release_samples(panel, gl, observed, pi, rates, favourable_margin, count_band, batch, keep_gains):
+def _release_samples_kernel(panel, gl, observed, pi, rates, favourable_margin, count_band, batch, keep_gains):
     """Per-sample posteriors for the release, aggregates summed in sample order.
 
     Returns per-sample log likelihoods; the exact one-bit gains summed over samples (K, L) (log
@@ -1595,200 +1893,34 @@ def _release_samples(panel, gl, observed, pi, rates, favourable_margin, count_ba
     for start in range(0, n, width):
         count = min(width, n - start)
         for slot_index in prange(count):
-            worker = np.int64(slot_index)
-            sample = start + worker
-            gain_rows[worker] = 0.0
-            support_rows[worker] = 0
-            mass_rows[worker] = 0.0
-            occupancy_rows[worker] = 0.0
-            forward = forward_buf[worker]
-            prior_tmp = np.empty(n_tri)
-            mass = np.empty(n_tri)
-            future = np.empty(n_tri)
-            backward = np.ones(n_tri)
-            row = np.empty(s)
-            row_mass = np.empty(s)
-            mass_diag = np.empty(s)
-            w_diag = np.empty(k)
-            w_zero = np.empty(k)
-            w_one = np.empty(k)
-            w_unk = np.empty(k)
-            outside = np.empty(s)
-            tl_diag = np.empty(s + 1)
-            br_diag = np.empty(s + 1)
-            cross = np.empty(s)
-            ll = _forward_sym_into(
-                panel, gl[sample], observed[sample], pi, rates, forward, mass, prior_tmp, row
+            _release_one_sample(
+                np.int64(slot_index),
+                np.int64(start),
+                length,
+                k,
+                s,
+                n_tri,
+                favourable_margin,
+                count_band,
+                keep_gains,
+                panel,
+                gl,
+                observed,
+                pi,
+                rates,
+                gain_rows,
+                support_rows,
+                mass_rows,
+                occupancy_rows,
+                forward_buf,
+                likelihoods,
+                unknown_slots,
+                count_band_sites,
+                count_gaps,
+                band_cells,
+                sample_gains,
+                zero_normaliser,
             )
-            likelihoods[sample] = ll
-            if not np.isfinite(ll):
-                continue
-            slots = 0
-            for site in range(length - 1, -1, -1):
-                prior = forward[site]
-                obs_site = observed[sample, site]
-                for a in range(s):
-                    row_mass[a] = 0.0
-                denominator = 0.0
-                none_mass = 0.0
-                one_mass = 0.0
-                g0 = 0.0
-                g1 = 0.0
-                g2 = 0.0
-                m0 = 0.0
-                m1 = 0.0
-                ww = 0.0
-                if obs_site:
-                    g0 = gl[sample, site, 0]
-                    g1 = gl[sample, site, 1]
-                    g2 = gl[sample, site, 2]
-                    m0 = gl[sample, site, 3]
-                    m1 = gl[sample, site, 4]
-                    ww = gl[sample, site, 5]
-                    for a in range(k):
-                        w_zero[a] = 0.0
-                        w_one[a] = 0.0
-                    p = 0
-                    for a in range(k):
-                        ha = panel[a, site]
-                        if ha:
-                            e_self = g2
-                            e_zero = g1
-                            e_one = g2
-                            e_unk = m1
-                        else:
-                            e_self = g0
-                            e_zero = g0
-                            e_one = g1
-                            e_unk = m0
-                        w = prior[p] * backward[p]
-                        w_diag[a] = w
-                        m = w * e_self
-                        mass[p] = m
-                        mass_diag[a] = m
-                        future[p] = e_self * backward[p]
-                        denominator += m
-                        row_mass[a] += m
-                        none_mass += m
-                        p += 1
-                        wz_a = 0.0
-                        wo_a = 0.0
-                        if ha:
-                            for b in range(a + 1, k):
-                                hb = panel[b, site]
-                                em = e_one if hb else e_zero
-                                w = prior[p] * backward[p]
-                                if hb:
-                                    wo_a += w
-                                else:
-                                    wz_a += w
-                                w_one[b] += w
-                                m = w * em
-                                mass[p] = m
-                                future[p] = em * backward[p]
-                                denominator += 2.0 * m
-                                row_mass[a] += m
-                                row_mass[b] += m
-                                none_mass += 2.0 * m
-                                p += 1
-                        else:
-                            for b in range(a + 1, k):
-                                hb = panel[b, site]
-                                em = e_one if hb else e_zero
-                                w = prior[p] * backward[p]
-                                if hb:
-                                    wo_a += w
-                                else:
-                                    wz_a += w
-                                w_zero[b] += w
-                                m = w * em
-                                mass[p] = m
-                                future[p] = em * backward[p]
-                                denominator += 2.0 * m
-                                row_mass[a] += m
-                                row_mass[b] += m
-                                none_mass += 2.0 * m
-                                p += 1
-                        w_zero[a] += wz_a
-                        w_one[a] += wo_a
-                        w = prior[p] * backward[p]
-                        w_unk[a] = w
-                        m = w * e_unk
-                        mass[p] = m
-                        future[p] = e_unk * backward[p]
-                        denominator += 2.0 * m
-                        row_mass[a] += m
-                        row_mass[k] += m
-                        one_mass += m
-                        p += 1
-                    # a == k (unknown, unknown)
-                    w = prior[p] * backward[p]
-                    m = w * ww
-                    mass[p] = m
-                    mass_diag[k] = m
-                    future[p] = ww * backward[p]
-                    denominator += m
-                    row_mass[k] += m
-                else:
-                    p = 0
-                    for a in range(s):
-                        w = prior[p] * backward[p]
-                        mass_diag[a] = w
-                        denominator += w
-                        row_mass[a] += w
-                        p += 1
-                        for b in range(a + 1, s):
-                            w = prior[p] * backward[p]
-                            denominator += 2.0 * w
-                            row_mass[a] += w
-                            row_mass[b] += w
-                            p += 1
-                if not (denominator > 0.0 and np.isfinite(denominator)):
-                    zero_normaliser[sample] = True
-                    break
-                for a in range(s):
-                    occupancy_rows[worker, a, site] = (2.0 * row_mass[a]) / denominator
-                if obs_site:
-                    # MAP number of unknown copies under the relative band (_unknown_count).
-                    none = none_mass / denominator
-                    one = (2.0 * one_mass) / denominator
-                    two = mass_diag[k] / denominator
-                    best, strict, gap = _unknown_count(none, one, two, count_band)
-                    if best < strict:
-                        count_band_sites[sample] += 1
-                    if gap < count_gaps[sample]:
-                        count_gaps[sample] = gap
-                    if best > slots:
-                        slots = best
-                    _outside_sym_into(mass, s, tl_diag, br_diag, cross, outside)
-                    for a in range(k):
-                        carrier = (2.0 * row_mass[a] - mass_diag[a]) / denominator
-                        if panel[a, site]:
-                            alt_mass = w_diag[a] * g0 + 2.0 * (w_zero[a] * g0 + w_one[a] * g1 + w_unk[a] * m0)
-                        else:
-                            alt_mass = w_diag[a] * g2 + 2.0 * (w_zero[a] * g1 + w_one[a] * g2 + w_unk[a] * m1)
-                        exact_gain = _log_ratio(outside[a] + alt_mass, denominator)
-                        gain_rows[worker, a, site] = exact_gain
-                        if exact_gain < -favourable_margin:
-                            support_rows[worker, a, site] = 1 if carrier > 0.5 else 0
-                            mass_rows[worker, a, site] = carrier
-                        elif carrier > 0.5 and exact_gain <= favourable_margin:
-                            band_cells[sample] += 1
-                        if keep_gains and carrier > 0.5:
-                            sample_gains[sample, a, site] = exact_gain
-                elif favourable_margin < 0.0:
-                    for a in range(k):
-                        carrier = (2.0 * row_mass[a] - mass_diag[a]) / denominator
-                        support_rows[worker, a, site] = 1 if carrier > 0.5 else 0
-                        mass_rows[worker, a, site] = carrier
-                if site > 0:
-                    if obs_site:
-                        _backward_sym_into(future, pi, rates[site - 1], row, backward)
-                    else:
-                        _backward_sym_into(backward, pi, rates[site - 1], row, future)
-                        for p in range(n_tri):
-                            backward[p] = future[p]
-            unknown_slots[sample] = slots
         # Fixed-order combine: each element adds this batch's rows in sample order; tiles only
         # distribute elements over threads.
         gain_matrix = gain_rows.reshape((width, gain_size))
@@ -1825,6 +1957,21 @@ def _release_samples(panel, gl, observed, pi, rates, favourable_margin, count_ba
         band_cells,
         sample_gains,
         zero_normaliser,
+    )
+
+
+def _release_samples(panel, gl, observed, pi, rates, favourable_margin, count_band, batch, keep_gains):
+    """Per-sample posteriors for the release, aggregates summed in sample order."""
+    return _release_samples_kernel(
+        ro_view(panel),
+        ro_view(gl),
+        ro_view(observed),
+        pi,
+        ro_view(rates),
+        favourable_margin,
+        count_band,
+        batch,
+        keep_gains,
     )
 
 

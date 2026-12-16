@@ -44,6 +44,7 @@ from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator
 
 from ...core.kernels import bounded_team, kernel
 from ..shared.symmetry import symmetric_stride
+from . import parameters as _rel_params
 from .parameters import FamilyParameters
 
 __all__ = [
@@ -86,6 +87,10 @@ def _ro_array(array: np.ndarray, dtype=None) -> np.ndarray:
         out = out.view()
         out.setflags(write=False)
     return out
+
+
+_STATE_RO = _ro_array(_STATE, np.int64)
+_GENOTYPE_RO = _ro_array(_GENOTYPE, np.int64)
 
 
 @dataclass(frozen=True)
@@ -330,15 +335,14 @@ _SPECTRAL_PROBE_SEED = 20260446
 
 
 def _orthonormalize_cols(basis: np.ndarray, *, rel_tol: float = 1e-13) -> np.ndarray:
-    """Reduced-QR orthonormal basis of ``basis`` [N, b] dropping numerically dependent columns."""
-    q, r = np.linalg.qr(basis, mode="reduced")
-    diag_r = np.abs(np.diag(r))
-    if diag_r.size == 0:
+    """Thin-SVD orthonormal basis of ``basis`` [N, b] dropping numerically dependent columns."""
+    if basis.shape[0] == 0 or basis.shape[1] == 0:
         return np.empty((basis.shape[0], 0), dtype=np.float64)
-    r_max = float(diag_r.max())
-    if r_max <= 0.0:
+    u, s, _ = np.linalg.svd(basis, full_matrices=False)
+    s_max = float(s[0]) if s.size else 0.0
+    if not (s_max > 0.0):
         return np.empty((basis.shape[0], 0), dtype=np.float64)
-    return q[:, diag_r > rel_tol * r_max]
+    return u[:, s > rel_tol * s_max]
 
 
 def _rayleigh_ritz_top2(c: np.ndarray, scale: float, basis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -405,49 +409,67 @@ def _block_subspace_top2(
     tol: float = 1e-10,
     max_iter: int = 200,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Deterministic matrix-free block subspace iteration for top-2 eigenpairs of ``(c @ c.T) / scale`` (O(N M))."""
+    """Deterministic matrix-free block subspace iteration for top-2 eigenpairs of ``(c @ c.T) / scale`` (O(N M)).
+
+    Iterates on Gaussian probes alone so exact subdominant eigenvectors in ``seed_vecs``, ``top_cols``, or
+    cohort-summary vectors cannot satisfy the residual exit check before the probes amplify the dominant modes, then
+    combines the converged probe subspace with those candidates once via ``_rayleigh_ritz_top2`` (width <= 16).
+    """
     n = c.shape[0]
-    alt = np.where(active, 1.0 - 2.0 * (np.arange(n) & 1), 0.0)
-    rng_block = np.random.default_rng(_SPECTRAL_PROBE_SEED + 1).standard_normal((n, 8))
+    rng_block = np.random.default_rng(_SPECTRAL_PROBE_SEED + 1).standard_normal((n, 12))
     rng_block[~active] = 0.0
-    parts = [
-        np.where(active, 1.0 + het + diag / d_max, 0.0)[:, None],
-        np.where(active, het, 0.0)[:, None],
-        np.where(active, diag / d_max, 0.0)[:, None],
-        alt[:, None],
-        rng_block,
-    ]
-    if top_cols.size > 0:
-        parts.append(c[:, top_cols])
-    if seed_vecs is not None and seed_vecs.size > 0:
-        parts.append(seed_vecs)
-    q = _orthonormalize_cols(np.hstack(parts))
+    q = _orthonormalize_cols(rng_block)
     best_vals = np.zeros(2, dtype=np.float64)
     best_vecs = np.zeros((n, 2), dtype=np.float64)
-    if q.shape[1] == 0:
-        return best_vals, best_vecs
-    res_tol = tol * max(trace, 1e-12)
-    for _ in range(max_iter):
-        w = (c @ (c.T @ q)) / scale
-        h = q.T @ w
-        h = 0.5 * (h + h.T)
-        vals, u = np.linalg.eigh(h)
-        vecs = q @ u
-        if vals.size >= 2:
-            best_vals, best_vecs = vals[-2:], vecs[:, -2:]
-            res = np.linalg.norm(w @ u[:, -2:] - best_vecs * best_vals[None, :], axis=0)
-        else:
-            best_vals = np.array([0.0, float(vals[0])], dtype=np.float64)
-            best_vecs = np.column_stack((np.zeros(n, dtype=np.float64), vecs[:, 0]))
-            res = np.linalg.norm(w @ u - vecs * vals[None, :], axis=0)
-        if float(res.max()) <= res_tol:
-            break
-        q_next, r_next = np.linalg.qr(w, mode="reduced")
-        diag_r = np.abs(np.diag(r_next))
-        r_max = float(diag_r.max()) if diag_r.size else 0.0
-        if r_max <= 1e-14 * max(1e-30, trace):
-            break
-        q = q_next[:, diag_r > 1e-15 * r_max]
+    probe_vecs = np.empty((n, 0), dtype=np.float64)
+    if q.shape[1] > 0:
+        res_tol = tol * max(trace, 1e-12)
+        for _ in range(max_iter):
+            w = (c @ (c.T @ q)) / scale
+            h = q.T @ w
+            h = 0.5 * (h + h.T)
+            vals, u = np.linalg.eigh(h)
+            vecs = q @ u
+            probe_vecs = vecs[:, -min(6, vals.size) :]
+            if vals.size >= 2:
+                best_vals, best_vecs = vals[-2:], vecs[:, -2:]
+                res = np.linalg.norm(w @ u[:, -2:] - best_vecs * best_vals[None, :], axis=0)
+            else:
+                best_vals = np.array([0.0, float(vals[0])], dtype=np.float64)
+                best_vecs = np.column_stack((np.zeros(n, dtype=np.float64), vecs[:, 0]))
+                res = np.linalg.norm(w @ u - vecs * vals[None, :], axis=0)
+            if float(res.max()) <= res_tol:
+                break
+            u_next, s_next, _ = np.linalg.svd(w, full_matrices=False)
+            s_max = float(s_next[0]) if s_next.size else 0.0
+            if not (s_max > 1e-14 * max(1e-30, trace)):
+                break
+            q = u_next[:, s_next > 1e-15 * s_max]
+    alt = np.where(active, 1.0 - 2.0 * (np.arange(n) & 1), 0.0)
+    d_norm = diag / d_max if d_max > 0.0 else np.zeros_like(diag, dtype=np.float64)
+    all_active = bool(np.all(active))
+    extra_raw = [
+        np.where(active, 1.0 + het + d_norm, 0.0)[:, None],
+        np.where(active, het, 0.0)[:, None],
+        np.where(active, d_norm, 0.0)[:, None],
+        alt[:, None],
+    ]
+    if top_cols.size > 0:
+        tc = c[:, top_cols]
+        extra_raw.append(tc if all_active else np.where(active[:, None], tc, 0.0))
+    if seed_vecs is not None and seed_vecs.size > 0:
+        sv = np.asarray(seed_vecs, dtype=np.float64)
+        if sv.ndim == 1:
+            sv = sv[:, None]
+        extra_raw.append(sv if all_active else np.where(active[:, None], sv, 0.0))
+    final_parts = [probe_vecs] if probe_vecs.shape[1] > 0 else []
+    for block in extra_raw:
+        norms = np.linalg.norm(block, axis=0)
+        keep = norms > 0.0
+        if np.any(keep):
+            final_parts.append(block[:, keep] / norms[keep][None, :])
+    if final_parts:
+        return _rayleigh_ritz_top2(c, scale, np.hstack(final_parts))
     return best_vals, best_vecs
 
 
@@ -971,6 +993,89 @@ def composition(emission, sample_shares, gaps, ranges, shares, classes, rate):
     return out - own[:, :, None, None], class_type, sample_type, types
 
 
+class CompositionAccumulator:
+    """Stream ``composition`` across contigs and sample chunks without allocating genome-wide ``ancestry_emission``.
+
+    Every contig boundary resets the Markov chain (``gaps[lo] = inf``), so each contig's contribution to every
+    overlapping support range ``[r_lo, r_hi)`` is strictly additive over its clamped local sub-range.
+    """
+
+    def __init__(self, n_samples: int, ranges, sample_shares, shares, classes, rate: float):
+        shares_arr = np.asarray(shares, dtype=np.float64)
+        transmitted = (shares_arr[classes[:, 0]] + shares_arr[classes[:, 1]]) / 2.0
+        self.types = np.require(np.unique(transmitted), dtype=np.float64, requirements=("C", "W"))
+        self.class_type = np.searchsorted(self.types, transmitted).astype(np.int64)
+        self.sample_shares = np.ascontiguousarray(sample_shares, dtype=np.float64)
+        index = self.sample_shares[:, 1] / 2.0 + self.sample_shares[:, 2]
+        self.sample_type = np.abs(index[:, None] - self.types[None, :]).argmin(axis=1).astype(np.int64)
+        self.spans = [(int(a), int(b)) for a, b in ranges]
+        self.rate = float(rate)
+        n_ranges = len(self.spans)
+        n_types = len(self.types)
+        self.out = np.zeros((n_ranges, int(n_samples), n_types, n_types), dtype=np.float64)
+        self.own = np.zeros((n_ranges, int(n_samples)), dtype=np.float64)
+
+    def prepare_contig(self, lo: int, coordinates: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        m = len(coordinates)
+        hi = lo + m
+        active: list[int] = []
+        local: list[tuple[int, int]] = []
+        for r, (r_lo, r_hi) in enumerate(self.spans):
+            a = max(r_lo, lo) - lo
+            b = min(r_hi, hi) - lo
+            if b > a:
+                active.append(r)
+                local.append((a, b))
+        active_arr = np.asarray(active, dtype=np.int64)
+        local_spans = (
+            np.ascontiguousarray(local, dtype=np.int64).reshape(-1, 2)
+            if local
+            else np.empty((0, 2), dtype=np.int64)
+        )
+        local_gaps = np.empty(m, dtype=np.float64)
+        if m:
+            local_gaps[0] = np.inf
+            if m > 1:
+                local_gaps[1:] = np.diff(coordinates)
+        return active_arr, local_spans, local_gaps
+
+    def add_chunk(
+        self,
+        prepared: tuple[np.ndarray, np.ndarray, np.ndarray],
+        s_lo: int,
+        s_hi: int,
+        emission: np.ndarray,
+    ) -> None:
+        active_arr, local_spans, local_gaps = prepared
+        ns = s_hi - s_lo
+        if not len(active_arr) or ns <= 0 or emission.shape[1] == 0:
+            return
+        em_w = np.require(emission, dtype=np.float64, requirements=("C", "W"))
+        shares_c = np.require(self.sample_shares[s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+        chunk_out = np.empty((len(active_arr), ns, len(self.types), len(self.types)), dtype=np.float64)
+        chunk_own = np.empty((len(active_arr), ns), dtype=np.float64)
+        with bounded_team(ns):
+            transmission_logliks(em_w, self.types, local_gaps, self.rate / 2.0, local_spans, chunk_out)
+            state_logliks(em_w, shares_c, local_gaps, self.rate, local_spans, chunk_own)
+        self.out[active_arr, s_lo:s_hi] += chunk_out
+        self.own[active_arr, s_lo:s_hi] += chunk_own
+
+    def add_contig(self, lo: int, emission: np.ndarray, coordinates: np.ndarray) -> None:
+        n, m = int(emission.shape[0]), int(emission.shape[1])
+        if n == 0 or m == 0:
+            return
+        prepared = self.prepare_contig(lo, np.ascontiguousarray(coordinates, dtype=np.float64))
+        if not len(prepared[0]):
+            return
+        step = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES) // max(1, m * 24))
+        for s_lo in range(0, n, step):
+            s_hi = min(n, s_lo + step)
+            self.add_chunk(prepared, s_lo, s_hi, emission[s_lo:s_hi])
+
+    def finalize(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return self.out - self.own[:, :, None, None], self.class_type, self.sample_type
+
+
 def _two_allele_weights(t1: float, t2: float) -> tuple[float, float, float]:
     return (1.0 - t1) * (1.0 - t2), t1 * (1.0 - t2) + t2 * (1.0 - t1), t1 * t2
 
@@ -1104,6 +1209,460 @@ def child_terms(
     return out
 
 
+@kernel(
+    overloads=(
+        "f32[3]:ro|f64[3]:ro, f64[3]:ro, b[2]:ro, f64[3]:ro, f64[2]:ro, i64[1]:ro, i64[1]:ro, "
+        "f64, f64, i64[1]:ro, i64[1]:ro, i64, i64, b, f64[3]"
+    ),
+    parallel=True, cache=True, nogil=True,
+)
+def _fill_family_sums_kernel(
+    scaled, states, observed, coeff, err_flag, pair_u, pair_v,
+    error, floor, member_off, member_ids, c_lo, c_hi, packed, out,
+):
+    """Fill ``out[lf, 0 : c_hi - c_lo, width]`` with canonical-order sums of packed-55 or unpacked-100 child terms."""
+    n_fams = len(member_off) - 1
+    w = c_hi - c_lo
+    G = 10
+    n_pairs = len(pair_u)
+    width = n_pairs if packed else G * G
+    for job in numba.prange(n_fams * w):
+        lf = job // w
+        dm = job - lf * w
+        m = c_lo + dm
+        for k in range(width):
+            out[lf, dm, k] = 0.0
+        for r in range(member_off[lf], member_off[lf + 1]):
+            s = member_ids[r]
+            if not observed[s, m]:
+                continue
+            g0 = float(scaled[s, m, 0])
+            g1 = float(scaled[s, m, 1])
+            g2 = float(scaled[s, m, 2])
+            s0 = states[s, m, 0]
+            s1 = states[s, m, 1]
+            s2 = states[s, m, 2]
+            for idx in range(n_pairs):
+                t0 = coeff[idx, 0, 0] * g0 + coeff[idx, 0, 1] * g1 + coeff[idx, 0, 2] * g2 + err_flag[idx, 0] * error
+                t1 = coeff[idx, 1, 0] * g0 + coeff[idx, 1, 1] * g1 + coeff[idx, 1, 2] * g2 + err_flag[idx, 1] * error
+                t2 = coeff[idx, 2, 0] * g0 + coeff[idx, 2, 1] * g1 + coeff[idx, 2, 2] * g2 + err_flag[idx, 2] * error
+                term = s0 * t0 + s1 * t1 + s2 * t2
+                val = math.log(term if term > floor else floor)
+                if packed:
+                    out[lf, dm, idx] += val
+                else:
+                    u = pair_u[idx]
+                    v = pair_v[idx]
+                    out[lf, dm, G * u + v] += val
+                    if u != v:
+                        out[lf, dm, G * v + u] += val
+
+
+@kernel(
+    overloads=(
+        "f32[3]:ro|f64[3]:ro, f64[3]:ro, f64[2]:ro, i64[1]:ro, i64[1]:ro, f64, i64[1]:ro, i64, i64, f64[3]"
+    ),
+    parallel=True, cache=True, nogil=True,
+)
+def _fill_posterior_kernel(scaled, states, conf_diag, state_of, geno_of, floor, samp_ids, c_lo, c_hi, out):
+    """Fill ``out[ls, 0 : c_hi - c_lo, G]`` with each sample's log parental configuration posterior."""
+    n_s = len(samp_ids)
+    w = c_hi - c_lo
+    G = len(state_of)
+    for job in numba.prange(n_s * w):
+        ls = job // w
+        dm = job - ls * w
+        s = samp_ids[ls]
+        m = c_lo + dm
+        total = 0.0
+        for h in range(G):
+            val = states[s, m, state_of[h]] * conf_diag[m, h] * float(scaled[s, m, geno_of[h]])
+            out[ls, dm, h] = val
+            total += val
+        denom = total if total > _TINY else _TINY
+        for h in range(G):
+            p = out[ls, dm, h] / denom
+            out[ls, dm, h] = math.log(p if p > floor else floor)
+
+
+@kernel(
+    overloads="f64[3]:ro, i64[1]:ro, i64[1]:ro, i64, i64, f64[3]",
+    parallel=True, cache=True, nogil=True,
+)
+def _sum_dense_member_slice_kernel(C, member_off, member_ids, c_lo, c_hi, out):
+    """Fill ``out[lf, 0 : c_hi - c_lo, width]`` by summing canonical-order rows of dense read-only ``C``."""
+    n_fams = len(member_off) - 1
+    w = c_hi - c_lo
+    width = C.shape[2]
+    for job in numba.prange(n_fams * w):
+        lf = job // w
+        dm = job - lf * w
+        m = c_lo + dm
+        r_lo = member_off[lf]
+        r_hi = member_off[lf + 1]
+        for k in range(width):
+            acc = 0.0
+            for r in range(r_lo, r_hi):
+                acc += C[member_ids[r], m, k]
+            out[lf, dm, k] = acc
+
+
+def _split_3d_key(key):
+    """Split a 3-D NumPy index into ``(prefix_on_first_two_axes, tail_on_third_axis)`` or ``None`` for full fallback."""
+    if not isinstance(key, tuple):
+        key = (key,)
+    ell = [i for i, item in enumerate(key) if item is Ellipsis]
+    if len(ell) > 1:
+        raise IndexError("an index can only have a single ellipsis ('...')")
+    if ell:
+        pos = ell[0]
+        n_real = 0
+        for item in key:
+            if item is Ellipsis or item is None or isinstance(item, (bool, np.bool_)):
+                continue
+            if isinstance(item, np.ndarray):
+                if item.dtype == np.bool_:
+                    n_real += item.ndim
+                elif np.issubdtype(item.dtype, np.integer):
+                    n_real += 1
+                else:
+                    return None
+            elif isinstance(item, (slice, int, np.integer)):
+                n_real += 1
+            else:
+                return None
+        if n_real > 3:
+            raise IndexError(f"too many indices for array: array is 3-dimensional, but {n_real} were indexed")
+        if n_real == 3:
+            # In NumPy, a 0-axis Ellipsis (e.g. a[..., 0, 1, 2]) returns a 0-d ndarray instead of a scalar.
+            return None
+        key = key[:pos] + (slice(None),) * (3 - n_real) + key[pos + 1 :]
+    real_seen = 0
+    prefix: list = []
+    tail: list = []
+    has_third = False
+    prefix_adv = False
+    tail_adv = False
+    prefix_int = False
+    tail_int = False
+    for item in key:
+        if item is None:
+            (prefix if real_seen < 2 else tail).append(item)
+            continue
+        if isinstance(item, (bool, np.bool_)):
+            if real_seen < 2:
+                prefix.append(item)
+                prefix_adv = True
+            else:
+                tail.append(item)
+                tail_adv = True
+            continue
+        if isinstance(item, np.ndarray):
+            if item.dtype == np.bool_:
+                if item.ndim == 0:
+                    if real_seen < 2:
+                        prefix.append(item)
+                        prefix_adv = True
+                    else:
+                        tail.append(item)
+                        tail_adv = True
+                    continue
+                if real_seen + item.ndim > 3:
+                    return None
+                if real_seen < 2 and real_seen + item.ndim > 2:
+                    return None
+                if real_seen < 2:
+                    prefix.append(item)
+                    prefix_adv = True
+                else:
+                    tail.append(item)
+                    tail_adv = True
+                    has_third = True
+                real_seen += item.ndim
+                continue
+            if not np.issubdtype(item.dtype, np.integer):
+                return None
+            if real_seen < 2:
+                prefix.append(item)
+                prefix_adv = True
+            elif real_seen == 2:
+                tail.append(item)
+                tail_adv = True
+                has_third = True
+            else:
+                return None
+            real_seen += 1
+            continue
+        if not isinstance(item, (slice, int, np.integer)):
+            return None
+        is_int = not isinstance(item, slice)
+        if real_seen < 2:
+            prefix.append(item)
+            prefix_int |= is_int
+        elif real_seen == 2:
+            tail.append(item)
+            tail_int |= is_int
+            has_third = True
+        else:
+            return None
+        real_seen += 1
+    # In NumPy, once any item triggers advanced indexing, scalar integers also act as 0-d advanced indices
+    # and can transpose the broadcast subspace across a separating slice/None.
+    if (prefix_adv or tail_adv) and (prefix_adv or prefix_int) and (tail_adv or tail_int):
+        return None
+    while real_seen < 2:
+        prefix.append(slice(None))
+        real_seen += 1
+    if tail and not has_third:
+        tail.append(slice(None))
+    return tuple(prefix), tuple(tail)
+
+
+def _index_3d_coords(
+    shape: tuple[int, int, int], key
+) -> tuple[bool, tuple[int, ...], np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve any 3-D NumPy index into ``(is_scalar, out_shape, r0, r1, r2)`` without materializing values."""
+    n, m, w = shape
+    i0 = np.broadcast_to(np.arange(n, dtype=np.int64)[:, None, None], shape)[key]
+    i1 = np.broadcast_to(np.arange(m, dtype=np.int64)[None, :, None], shape)[key]
+    i2 = np.broadcast_to(np.arange(w, dtype=np.int64)[None, None, :], shape)[key]
+    if not isinstance(i0, np.ndarray):
+        return (
+            True,
+            (),
+            np.array([int(i0)], dtype=np.int64),
+            np.array([int(i1)], dtype=np.int64),
+            np.array([int(i2)], dtype=np.int64),
+        )
+    return (
+        False,
+        tuple(int(d) for d in i0.shape),
+        np.ascontiguousarray(i0, dtype=np.int64).ravel(),
+        np.ascontiguousarray(i1, dtype=np.int64).ravel(),
+        np.ascontiguousarray(i2, dtype=np.int64).ravel(),
+    )
+
+
+class _LazyFlags:
+    writeable = False
+    c_contiguous = True
+
+
+class LazyAncestryChild:
+    """Compact read-only view of two-source ``ancestry_child`` [N, M, 55 or 100] computed on demand.
+
+    Borrows read-only views of ``scaled`` (float32/float64 [N, M, 3]), leave-one-out ``states`` (float64 [N, M, 3])
+    and ``observed`` (bool [N, M]), replacing the 440–800 B/cell dense array while reproducing exact ``float64``
+    entries on slices and canonical-order family sums.
+    """
+
+    is_lazy_ancestry: bool = True
+    flags = _LazyFlags()
+
+    def __init__(self, scaled: np.ndarray, states: np.ndarray, observed: np.ndarray, error: float, floor: float, *, packed: bool = True):
+        sc = _ro_array(scaled)
+        if sc.dtype not in (np.float32, np.float64):
+            sc = _ro_array(scaled, np.float64)
+        self.scaled = sc
+        self.states = _ro_array(states, np.float64)
+        self.observed = _ro_array(observed, np.bool_)
+        if self.observed.ndim != 2 or self.observed.shape != (int(self.scaled.shape[0]), int(self.scaled.shape[1])):
+            raise ValueError(
+                f"LazyAncestryChild observed must be 2-D matching scaled[:2] {self.scaled.shape[:2]}, "
+                f"got shape {self.observed.shape}"
+            )
+        self.error = float(error)
+        self.floor = float(floor)
+        self.packed = bool(packed)
+        g_len = len(CONFIGURATIONS)
+        self.width = PACKED_PAIR_COUNT if self.packed else g_len * g_len
+        self.shape = (int(self.scaled.shape[0]), int(self.scaled.shape[1]), int(self.width))
+        self.ndim = 3
+        self.dtype = np.dtype(np.float64)
+        self.size = self.shape[0] * self.shape[1] * self.shape[2]
+        self.nbytes = self.size * 8
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def fill_family_sums(
+        self, member_off: np.ndarray, member_ids: np.ndarray, c_lo: int, c_hi: int, out: np.ndarray
+    ) -> None:
+        n_fams = len(member_off) - 1
+        w = int(c_hi) - int(c_lo)
+        if n_fams <= 0 or w <= 0:
+            return
+        off_ro = _ro_array(member_off, np.int64)
+        ids_ro = _ro_array(member_ids, np.int64)
+        with bounded_team(n_fams * w):
+            _fill_family_sums_kernel(
+                self.scaled, self.states, self.observed, _CHILD_COEFF, _CHILD_ERR, _CHILD_U, _CHILD_V,
+                self.error, self.floor, off_ro, ids_ro, int(c_lo), int(c_hi), self.packed, out,
+            )
+
+    def materialize(self) -> np.ndarray:
+        out = np.empty(self.shape, dtype=np.float64)
+        n, m, _ = self.shape
+        if n == 0 or m == 0:
+            return out
+        step = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES) // max(1, m * 48))
+        for s_lo in range(0, n, step):
+            s_hi = min(n, s_lo + step)
+            child_terms(
+                self.scaled[s_lo:s_hi], self.states[s_lo:s_hi], self.error, self.floor,
+                observed=self.observed[s_lo:s_hi], packed=self.packed, out=out[s_lo:s_hi],
+            )
+        return out
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        arr = self.materialize()
+        return arr if dtype is None or arr.dtype == np.dtype(dtype) else arr.astype(dtype)
+
+    def __getitem__(self, key):
+        split = _split_3d_key(key)
+        if split is None:
+            is_scalar, out_shape, f0, f1, f2 = _index_3d_coords(self.shape, key)
+            total = int(f0.size)
+            out = np.empty(total, dtype=np.float64)
+            if total:
+                m = self.shape[1]
+                step = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES) // max(1, self.width * 8 + 64))
+                for lo in range(0, total, step):
+                    hi = min(total, lo + step)
+                    r0, r1, r2 = f0[lo:hi], f1[lo:hi], f2[lo:hi]
+                    uniq, inv = np.unique(r0 * m + r1, return_inverse=True)
+                    u0, u1 = uniq // m, uniq % m
+                    vals = child_terms(
+                        self.scaled[u0, u1][:, None, :], self.states[u0, u1][:, None, :],
+                        self.error, self.floor, observed=self.observed[u0, u1][:, None], packed=self.packed,
+                    )
+                    out[lo:hi] = vals[inv, 0, r2]
+            return np.float64(out[0]) if is_scalar else out.reshape(out_shape)
+        prefix, tail = split
+        sub_g = self.scaled[prefix]
+        sub_st = self.states[prefix]
+        sub_obs = self.observed[prefix]
+        lead = sub_g.shape[:-1]
+        if 0 in lead:
+            res = np.empty((*lead, self.width), dtype=np.float64)
+        elif len(lead) == 2:
+            res = child_terms(sub_g, sub_st, self.error, self.floor, observed=sub_obs, packed=self.packed)
+        else:
+            flat_n = int(np.prod(lead)) if lead else 1
+            res = child_terms(
+                sub_g.reshape(flat_n, 1, 3), sub_st.reshape(flat_n, 1, 3),
+                self.error, self.floor, observed=sub_obs.reshape(flat_n, 1), packed=self.packed,
+            ).reshape((*lead, self.width))
+        if not tail:
+            return res
+        return res[(slice(None),) * len(lead) + tail]
+
+
+class LazyAncestryPosterior:
+    """Compact read-only view of two-source ``ancestry_posterior`` [N, M, G] computed on demand."""
+
+    is_lazy_ancestry: bool = True
+    flags = _LazyFlags()
+
+    def __init__(self, scaled: np.ndarray, states: np.ndarray, conf_diag: np.ndarray, floor: float):
+        sc = _ro_array(scaled)
+        if sc.dtype not in (np.float32, np.float64):
+            sc = _ro_array(scaled, np.float64)
+        self.scaled = sc
+        self.states = _ro_array(states, np.float64)
+        self.conf_diag = _ro_array(conf_diag, np.float64)
+        self.floor = float(floor)
+        self.shape = (int(self.scaled.shape[0]), int(self.scaled.shape[1]), int(len(CONFIGURATIONS)))
+        self.ndim = 3
+        self.dtype = np.dtype(np.float64)
+        self.size = self.shape[0] * self.shape[1] * self.shape[2]
+        self.nbytes = self.size * 8
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def fill_samples(self, samp_ids: np.ndarray, c_lo: int, c_hi: int, out: np.ndarray) -> None:
+        n_s = len(samp_ids)
+        w = int(c_hi) - int(c_lo)
+        if n_s <= 0 or w <= 0:
+            return
+        ids_ro = _ro_array(samp_ids, np.int64)
+        with bounded_team(n_s * w):
+            _fill_posterior_kernel(
+                self.scaled, self.states, self.conf_diag, _STATE_RO, _GENOTYPE_RO,
+                self.floor, ids_ro, int(c_lo), int(c_hi), out,
+            )
+
+    def materialize(self) -> np.ndarray:
+        n, m, g_len = self.shape
+        out = np.empty((n, m, g_len), dtype=np.float64)
+        if n and m:
+            self.fill_samples(np.arange(n, dtype=np.int64), 0, m, out)
+        return out
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        arr = self.materialize()
+        return arr if dtype is None or arr.dtype == np.dtype(dtype) else arr.astype(dtype)
+
+    def __getitem__(self, key):
+        split = _split_3d_key(key)
+        if split is None:
+            is_scalar, out_shape, f0, f1, f2 = _index_3d_coords(self.shape, key)
+            total = int(f0.size)
+            out = np.empty(total, dtype=np.float64)
+            if total:
+                m = self.shape[1]
+                g_len = len(CONFIGURATIONS)
+                step = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES) // max(1, g_len * 32 + 64))
+                for lo in range(0, total, step):
+                    hi = min(total, lo + step)
+                    r0, r1, r2 = f0[lo:hi], f1[lo:hi], f2[lo:hi]
+                    uniq, inv = np.unique(r0 * m + r1, return_inverse=True)
+                    u0, u1 = uniq // m, uniq % m
+                    g_c = np.asarray(self.scaled[u0, u1], dtype=np.float64)
+                    st_c = self.states[u0, u1]
+                    joint = st_c[:, _STATE] * self.conf_diag[u1] * g_c[:, _GENOTYPE]
+                    joint /= np.maximum(joint.sum(axis=-1, keepdims=True), _TINY)
+                    vals = np.log(np.maximum(joint, self.floor))
+                    out[lo:hi] = vals[inv, r2]
+            return np.float64(out[0]) if is_scalar else out.reshape(out_shape)
+        prefix, tail = split
+        sub_g = np.asarray(self.scaled[prefix], dtype=np.float64)
+        sub_st = self.states[prefix]
+        lead = sub_g.shape[:-1]
+        if 0 in lead:
+            res = np.empty((*lead, len(CONFIGURATIONS)), dtype=np.float64)
+        else:
+            site_idx = np.broadcast_to(np.arange(self.shape[1], dtype=np.int64)[None, :], self.shape[:2])[prefix]
+            joint = sub_st[..., _STATE] * self.conf_diag[site_idx] * sub_g[..., _GENOTYPE]
+            joint /= np.maximum(joint.sum(axis=-1, keepdims=True), _TINY)
+            res = np.log(np.maximum(joint, self.floor))
+        if not tail:
+            return res
+        return res[(slice(None),) * len(lead) + tail]
+
+
+class DenseAncestryChild:
+    """Zero-copy read-only adapter over a dense ``float64 [N, M, width]`` array for chunked family-sum evaluation."""
+
+    def __init__(self, array: np.ndarray):
+        self.array = _ro_array(array, np.float64)
+        self.shape = tuple(int(d) for d in self.array.shape)
+        self.width = self.shape[2]
+
+    def fill_family_sums(
+        self, member_off: np.ndarray, member_ids: np.ndarray, c_lo: int, c_hi: int, out: np.ndarray
+    ) -> None:
+        n_fams = len(member_off) - 1
+        w = int(c_hi) - int(c_lo)
+        if n_fams <= 0 or w <= 0:
+            return
+        off_ro = _ro_array(member_off, np.int64)
+        ids_ro = _ro_array(member_ids, np.int64)
+        with bounded_team(n_fams * w):
+            _sum_dense_member_slice_kernel(self.array, off_ro, ids_ro, int(c_lo), int(c_hi), out)
+
+
 def _subsample(terms, limit):
     """Per contig, chromosome-mirror-symmetric family-site subsample (at most ``limit`` in all, independent of contig
     order)."""
@@ -1174,7 +1733,7 @@ def fit_sources(terms, parameters: FamilyParameters) -> SourceModel:
 
 def apply_contig_into(
     scaled: np.ndarray,
-    observed: np.ndarray,
+    observed: np.ndarray | None,
     coordinates: np.ndarray,
     frequencies: np.ndarray,
     sample_shares: np.ndarray,
@@ -1185,41 +1744,73 @@ def apply_contig_into(
     log_posterior: np.ndarray,
     class_prior: np.ndarray,
     ancestry_prior: np.ndarray,
-    ancestry_child: np.ndarray,
-    ancestry_posterior: np.ndarray,
-    ancestry_emission: np.ndarray,
+    ancestry_child: np.ndarray | None = None,
+    ancestry_posterior: np.ndarray | None = None,
+    ancestry_emission: np.ndarray | None = None,
+    ancestry_states: np.ndarray | None = None,
+    conf_diag: np.ndarray | None = None,
+    composition_state: CompositionAccumulator | None = None,
     packed: bool = True,
 ) -> None:
-    """Compute one contig's two-source terms directly into preallocated combined slices ``[:, lo : lo + m]``."""
-    g = np.asarray(scaled, dtype=np.float64)
-    n, m = g.shape[:2]
+    """Compute one contig's two-source terms into preallocated combined slices ``[:, lo : lo + m]``.
+
+    Streams samples in bounded chunks (``ANCESTRY_CHUNK_BYTES``) so per-contig ``float64`` temporaries
+    (``g``, ``emission``, ``others``, ``joint``, ``genotype``) stay bounded at any ``(N, m)``. Any of
+    ``ancestry_child``, ``ancestry_posterior``, and ``ancestry_emission`` may be ``None`` when the caller stores
+    compact ``ancestry_states`` / ``conf_diag`` and/or accumulates ``composition_state`` directly.
+    """
+    n, m = int(scaled.shape[0]), int(scaled.shape[1])
     if m == 0:
         return
     hi = lo + m
+    term_floor = float(parameters.term_floor)
+    state_error = float(parameters.source_state_error)
+    switch_rate = float(parameters.source_switch_rate)
+    coords_c = np.require(coordinates, dtype=np.float64, requirements=("C", "W"))
     states = state_laws(frequencies)  # [3, M, 3]
-    emission = np.ascontiguousarray(np.einsum("nmg,smg->nms", g, states))
-    ancestry_emission[:, lo:hi] = emission
-    others = np.empty((n, m, 3), dtype=np.float64)
-    local_states(
-        emission, sample_shares, np.ascontiguousarray(coordinates, dtype=np.float64),
-        float(parameters.source_switch_rate), others, np.empty((0, 0, 3), dtype=np.float64),
-    )
     configurations = configuration_laws(frequencies)  # [3, M, G]
-    joint = others[:, :, _STATE] * configurations[_STATE, :, np.arange(len(_STATE))].T[None] * g[:, :, _GENOTYPE]
-    joint /= np.maximum(joint.sum(axis=2, keepdims=True), _TINY)
-    genotype = np.zeros((n, m, 3), dtype=np.float64)
-    for h, value in enumerate(_GENOTYPE):
-        genotype[..., value] += joint[..., h]
-    log_posterior[:, lo:hi] = np.log(np.maximum(genotype, parameters.term_floor))
-    class_prior[:, lo:hi] = np.log(np.maximum(np.einsum("ks,smg->kmg", mix, states), parameters.term_floor))
-    ancestry_prior[:, lo:hi] = np.log(
-        np.maximum(np.einsum("ks,smg->kmg", mix, configurations), parameters.term_floor)
-    )
-    child_terms(
-        g, others, float(parameters.source_state_error), parameters.term_floor, observed=observed,
-        packed=packed, out=ancestry_child, col_offset=lo,
-    )
-    ancestry_posterior[:, lo:hi] = np.log(np.maximum(joint, parameters.term_floor))
+    conf_diag_c = np.ascontiguousarray(configurations[_STATE, :, np.arange(len(_STATE))].T, dtype=np.float64)
+    class_prior[:, lo:hi] = np.log(np.maximum(np.einsum("ks,smg->kmg", mix, states), term_floor))
+    ancestry_prior[:, lo:hi] = np.log(np.maximum(np.einsum("ks,smg->kmg", mix, configurations), term_floor))
+    if conf_diag is not None:
+        conf_diag[lo:hi] = conf_diag_c
+    if n == 0:
+        return
+    prepared_comp = None if composition_state is None else composition_state.prepare_contig(lo, coords_c)
+    # Transient float64 per (sample, site): g (24) + emission (24) + others (24) + joint (80) + genotype (24) = 176 B.
+    sample_step = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES) // max(1, m * 176))
+    empty_sm = np.empty((0, 0, 3), dtype=np.float64)
+    for s_lo in range(0, n, sample_step):
+        s_hi = min(n, s_lo + sample_step)
+        ns = s_hi - s_lo
+        g = np.ascontiguousarray(scaled[s_lo:s_hi], dtype=np.float64)
+        emission = np.require(np.einsum("nmg,smg->nms", g, states), dtype=np.float64, requirements=("C", "W"))
+        if ancestry_emission is not None:
+            ancestry_emission[s_lo:s_hi, lo:hi] = emission
+        if prepared_comp is not None and composition_state is not None:
+            composition_state.add_chunk(prepared_comp, s_lo, s_hi, emission)
+        others = np.empty((ns, m, 3), dtype=np.float64)
+        shares_c = np.require(sample_shares[s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+        with bounded_team(ns):
+            local_states(emission, shares_c, coords_c, switch_rate, others, empty_sm)
+        del emission
+        if ancestry_states is not None:
+            ancestry_states[s_lo:s_hi, lo:hi] = others
+        joint = others[:, :, _STATE] * conf_diag_c[None] * g[:, :, _GENOTYPE]
+        joint /= np.maximum(joint.sum(axis=2, keepdims=True), _TINY)
+        genotype = np.zeros((ns, m, 3), dtype=np.float64)
+        for h, value in enumerate(_GENOTYPE):
+            genotype[..., value] += joint[..., h]
+        log_posterior[s_lo:s_hi, lo:hi] = np.log(np.maximum(genotype, term_floor))
+        del genotype
+        if ancestry_posterior is not None:
+            ancestry_posterior[s_lo:s_hi, lo:hi] = np.log(np.maximum(joint, term_floor))
+        del joint
+        if ancestry_child is not None:
+            child_terms(
+                g, others, state_error, term_floor, observed=None if observed is None else observed[s_lo:s_hi],
+                packed=packed, out=ancestry_child[s_lo:s_hi], col_offset=lo,
+            )
 
 
 def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
@@ -1228,52 +1819,75 @@ def apply_sources(terms, model: SourceModel, parameters: FamilyParameters):
     (log; each class's law over the configurations), ``ancestry_posterior`` [N, M, G] (log; each sample's
     configuration posterior, its law as a sequenced slot), ``ancestry_emission`` [N, M, 3] (each ancestry state's
     probability of the sample's reads), ``class_prior`` [K, M, 3] (log; each class's genotype law) and
-    ``log_posterior`` [N, M, 3] rebuilt as the genotype marginal of the configuration posterior."""
+    ``log_posterior`` [N, M, 3] rebuilt as the genotype marginal of the configuration posterior.
+
+    When the combined dense unpacked ``ancestry_child`` would exceed ``ANCESTRY_CHILD_CACHE_BYTES``, emits compact
+    lazy views (``LazyAncestryChild`` / ``LazyAncestryPosterior``) instead of materializing ``float64 [N, M, 100]``.
+    """
+    terms = tuple(terms)
     mix = class_shares(model.shares, model.classes)
     sample_shares = np.ascontiguousarray(model.sample_shares, dtype=np.float64)
+    n_classes = len(mix)
+    n_configs = len(_STATE)
+    n_samples = int(terms[0].scaled.shape[0]) if terms else 0
+    total_sites = sum(int(t.scaled.shape[1]) for t in terms)
+    use_lazy = n_samples * total_sites * n_configs * n_configs * 8 > int(_rel_params.ANCESTRY_CHILD_CACHE_BYTES)
     out = []
     for t, f in zip(terms, model.frequencies, strict=True):
-        g = np.asarray(t.scaled, dtype=np.float64)
-        n, m = g.shape[:2]
+        n, m = int(t.scaled.shape[0]), int(t.scaled.shape[1])
+        obs = np.ones((n, m), dtype=np.bool_) if t.observed is None else t.observed
         if m == 0:
+            if use_lazy:
+                empty_states = np.empty((n, 0, 3), dtype=np.float64)
+                empty_conf = np.empty((0, n_configs), dtype=np.float64)
+                anc_child = LazyAncestryChild(
+                    t.scaled, empty_states, obs,
+                    float(parameters.source_state_error), float(parameters.term_floor), packed=False,
+                )
+                anc_post = LazyAncestryPosterior(t.scaled, empty_states, empty_conf, float(parameters.term_floor))
+            else:
+                anc_child = np.empty((n, 0, n_configs * n_configs), dtype=np.float64)
+                anc_post = np.empty((n, 0, n_configs), dtype=np.float64)
             out.append(
                 replace(
-                    t, class_prior=np.empty((len(mix), 0, 3)), ancestry_prior=np.empty((len(mix), 0, len(_STATE))),
-                    ancestry_child=np.empty((n, 0, len(_STATE) ** 2)), ancestry_posterior=np.empty((n, 0, len(_STATE))),
-                    ancestry_emission=np.empty((n, 0, 3)),
+                    t, class_prior=np.empty((n_classes, 0, 3)), ancestry_prior=np.empty((n_classes, 0, n_configs)),
+                    ancestry_child=anc_child, ancestry_posterior=anc_post, ancestry_emission=np.empty((n, 0, 3)),
                 )
             )
             continue
-        states = state_laws(f)  # [3, M, 3]
-        emission = np.ascontiguousarray(np.einsum("nmg,smg->nms", g, states))
-        others = np.empty((n, m, 3), dtype=np.float64)
-        local_states(
-            emission, sample_shares, np.ascontiguousarray(t.coordinates, dtype=np.float64),
-            float(parameters.source_switch_rate), others, np.empty((0, 0, 3), dtype=np.float64),
-        )
-        configurations = configuration_laws(f)  # [3, M, G]
-        # a sample's configuration posterior: its state from its other sites, the alleles given the state, its reads
-        joint = others[:, :, _STATE] * configurations[_STATE, :, np.arange(len(_STATE))].T[None] * g[:, :, _GENOTYPE]
-        joint /= np.maximum(joint.sum(axis=2, keepdims=True), _TINY)
-        genotype = np.zeros((n, m, 3))
-        for h, value in enumerate(_GENOTYPE):
-            genotype[..., value] += joint[..., h]
+        log_post = np.empty((n, m, 3), dtype=np.float64)
+        cls_prior = np.empty((n_classes, m, 3), dtype=np.float64)
+        anc_prior = np.empty((n_classes, m, n_configs), dtype=np.float64)
+        emission = np.empty((n, m, 3), dtype=np.float64)
+        if use_lazy:
+            states_arr = np.empty((n, m, 3), dtype=np.float64)
+            conf_arr = np.empty((m, n_configs), dtype=np.float64)
+            apply_contig_into(
+                t.scaled, obs, t.coordinates, f, sample_shares, mix, parameters,
+                lo=0, log_posterior=log_post, class_prior=cls_prior, ancestry_prior=anc_prior,
+                ancestry_emission=emission, ancestry_states=states_arr, conf_diag=conf_arr, packed=False,
+            )
+            anc_child = LazyAncestryChild(
+                t.scaled, states_arr, obs,
+                float(parameters.source_state_error), float(parameters.term_floor), packed=False,
+            )
+            anc_post = LazyAncestryPosterior(t.scaled, states_arr, conf_arr, float(parameters.term_floor))
+        else:
+            anc_child = np.empty((n, m, n_configs * n_configs), dtype=np.float64)
+            anc_post = np.empty((n, m, n_configs), dtype=np.float64)
+            apply_contig_into(
+                t.scaled, obs, t.coordinates, f, sample_shares, mix, parameters,
+                lo=0, log_posterior=log_post, class_prior=cls_prior, ancestry_prior=anc_prior,
+                ancestry_child=anc_child, ancestry_posterior=anc_post, ancestry_emission=emission, packed=False,
+            )
         out.append(
             replace(
                 t,
-                log_posterior=np.ascontiguousarray(np.log(np.maximum(genotype, parameters.term_floor))),
-                class_prior=np.ascontiguousarray(
-                    np.log(np.maximum(np.einsum("ks,smg->kmg", mix, states), parameters.term_floor))
-                ),
-                ancestry_prior=np.ascontiguousarray(
-                    np.log(np.maximum(np.einsum("ks,smg->kmg", mix, configurations), parameters.term_floor))
-                ),
-                ancestry_child=np.ascontiguousarray(
-                    child_terms(
-                        g, others, float(parameters.source_state_error), parameters.term_floor, observed=t.observed
-                    )
-                ),
-                ancestry_posterior=np.ascontiguousarray(np.log(np.maximum(joint, parameters.term_floor))),
+                log_posterior=log_post,
+                class_prior=cls_prior,
+                ancestry_prior=anc_prior,
+                ancestry_child=anc_child,
+                ancestry_posterior=anc_post,
                 ancestry_emission=emission,
             )
         )

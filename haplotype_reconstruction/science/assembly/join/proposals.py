@@ -150,6 +150,11 @@ def _possibly_novel(restart, candidates, margin):
     return result
 
 
+# Cap the transient (samples x chunk) score buffer in candidate_novelty to 64 MiB.
+_NOVELTY_CHUNK_BYTES = 64 << 20
+_NOVELTY_MAX_CHUNK = 4096
+
+
 def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, workspace):
     """novelty[c] = sum_s max(score_s(c) - V_s(P), 0) for the eligible candidates, where
     score_s(c) is prefix_scores' value (one strand on c, the other on a panel path or c).
@@ -158,8 +163,9 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     sample by more than the float resolution (the bound and the score sum the same terms in
     another order); then score_s(c) < V_s(P) in every sample and its novelty is exactly 0 (any
     candidate with score_s(c) > V_s(P) in some sample, even by rounding, is scored). Exact scores
-    reuse DP prefixes shared by consecutive scored candidates in sorted order, so every scored
-    value equals the all-candidate computation. Returns (novelty, candidates scored exactly)."""
+    reuse DP prefixes shared by consecutive scored candidates in sorted order within each
+    memory-bounded chunk (<= 64 MiB), so every scored value equals the all-candidate computation.
+    Returns (novelty, candidates scored exactly)."""
     layout, order, _ = workspace
     samples = layout.samples
     penalties = as_penalties(penalty, layout.total_bins)
@@ -171,12 +177,26 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     chosen = order[possible[order]]
     if not len(chosen):
         return novelty, 0
-    paths = np.ascontiguousarray(candidates[chosen])
-    common = leading_shared(paths)
-    scores = prefix_scores(
-        *layout.arrays(), offsets, local, paths, np.arange(len(chosen)), common, penalties, samples
-    )
-    novelty[chosen] = np.maximum(scores - panel_scores[:, None], 0.0).sum(axis=0)
+    layout_arrays = layout.arrays()
+    panel_col = np.asarray(panel_scores, dtype=np.float64)[:, None]
+    step = max(1, min(_NOVELTY_MAX_CHUNK, _NOVELTY_CHUNK_BYTES // (8 * max(1, samples))))
+    for start in range(0, len(chosen), step):
+        chunk = chosen[start : start + step]
+        paths = np.ascontiguousarray(candidates[chunk], dtype=np.int64)
+        common = leading_shared(paths)
+        scores = prefix_scores(
+            *layout_arrays,
+            offsets,
+            local,
+            paths,
+            np.arange(len(chunk), dtype=np.int64),
+            common,
+            penalties,
+            samples,
+        )
+        scores -= panel_col
+        np.maximum(scores, 0.0, out=scores)
+        novelty[chunk] = scores.sum(axis=0)
     return novelty, len(chosen)
 
 

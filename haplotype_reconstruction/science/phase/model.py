@@ -152,7 +152,16 @@ class LabelModel:
         rank = np.empty(N, dtype=np.int64)
         rank[self.order] = np.arange(N)
         self.rank = rank
+        release_order = (
+            self.order
+            if not self.reverse
+            else np.asarray(sorted(range(N), key=lambda i: (depth[i], i)), dtype=np.int64)
+        )
+        mask = np.zeros(N, dtype=np.bool_)
         self.desc = []
+        # Release sums use ancestors first, then ascending sample index, for both
+        # solves and every worker count. Search continues to use its own desc order.
+        self.release_desc = []
         for n in range(N):
             seen, stack = set(), [n]
             while stack:
@@ -162,12 +171,23 @@ class LabelModel:
                     if c not in seen:
                         seen.add(c)
                         stack.append(c)
-            self.desc.append(np.asarray(sorted(seen, key=lambda i: rank[i]), dtype=np.int64))
-        # Release sums use ancestors first, then ascending sample index, for both
-        # solves and every worker count. Search continues to use its own desc order.
-        self.release_desc = [
-            np.asarray(sorted(rows, key=lambda i: (depth[i], i)), dtype=np.int64) for rows in self.desc
-        ]
+            m = len(seen)
+            if m == 0:
+                self.desc.append(np.empty(0, dtype=np.int64))
+                self.release_desc.append(np.empty(0, dtype=np.int64))
+            elif m * m.bit_length() >= N:
+                idx = np.fromiter(seen, dtype=np.int64, count=m)
+                mask[idx] = True
+                desc_n = self.order[mask[self.order]]
+                self.desc.append(desc_n)
+                self.release_desc.append(desc_n.copy() if not self.reverse else release_order[mask[release_order]])
+                mask[idx] = False
+            else:
+                desc_n = np.asarray(sorted(seen, key=lambda i: rank[i]), dtype=np.int64)
+                self.desc.append(desc_n)
+                self.release_desc.append(
+                    desc_n.copy() if not self.reverse else np.asarray(sorted(seen, key=lambda i: (depth[i], i)), dtype=np.int64)
+                )
         # the samples whose labels or chains a block of n (or a pairing move of n) can change: n and its descendants
         self.affected = [np.concatenate(([n], self.desc[n])).astype(np.int64) for n in range(N)]
         self.mark = np.full(2 * N, -1, dtype=np.int8)
@@ -192,7 +212,14 @@ class LabelModel:
         self.reads = []
         for rows in self.affected:
             linked = np.concatenate((rows, self.par[rows].ravel()))
-            self.reads.append(np.unique(linked[linked >= 0]))
+            valid = linked[linked >= 0]
+            m = len(valid)
+            if m * m.bit_length() >= N and N > 0:
+                mask[valid] = True
+                self.reads.append(np.flatnonzero(mask).astype(np.int64, copy=False))
+                mask[valid] = False
+            else:
+                self.reads.append(np.unique(valid))
         self._scratch = threading.local()
         self._sweep_waves = None
         self._initial_waves = None

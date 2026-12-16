@@ -404,7 +404,7 @@ def test_adv_down_6_estimate_candidate_pairs_no_ordered_or_self_overcount():
     # Exact unique threshold pairs = 2 * C(5, 2) = 20 <= 28; old ordered+self sum = 2 * 25 = 50 > 28.
     m_l = 10
     dec = np.zeros((m_l, 20), dtype=np.bool_)
-    odd = np.zeros((m_l, 20), dtype=np.int64)
+    odd = np.zeros((m_l, 20), dtype=np.uint8)
     for i in range(m_l):
         dec[i, 2 * i : 2 * i + 2] = True
         odd[i, 2 * i] = 1

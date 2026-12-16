@@ -37,7 +37,52 @@ if TYPE_CHECKING:
 
 # Target working-set cap per streamed site chunk in chromosome_histogram and refit_chromosome (B-201).
 _REFIT_CHUNK_BYTES = 256 << 20
+# Max buffered active-site carrier array bytes (29 * N * M) before streaming refit_yield_loss per site chunk.
+_YIELD_BUFFER_BYTES = _REFIT_CHUNK_BYTES
 _NATIVE_CARRIER_MASSES = carrier_masses
+
+
+def _update_yield_filled_classes(
+    cell_class: np.ndarray,
+    yield_moved: np.ndarray,
+    released_in: np.ndarray,
+    published: np.ndarray,
+    y_sites: np.ndarray,
+    labels: np.ndarray,
+    masses: np.ndarray,
+    observed: np.ndarray,
+    corr_mask: np.ndarray,
+    *,
+    packed: bool,
+) -> None:
+    """Assign carrier classes to cells newly filled by FR10 (A24-08)."""
+    if len(y_sites) == 0:
+        return
+    y_filled_rows, y_filled_local = np.nonzero(
+        yield_moved[:, y_sites]
+        & (released_in[:, y_sites] < 0)
+        & (published[:, y_sites] >= 0)
+        & (cell_class[:, y_sites] < 0)
+    )
+    if not len(y_filled_rows):
+        return
+    for r_f, a_idx in zip(y_filled_rows.tolist(), y_filled_local.tolist(), strict=True):
+        j_f = int(y_sites[a_idx])
+        s_idx = a_idx if packed else j_f
+        obs_c = observed[:, s_idx] & ~corr_mask
+        la = labels[:, 0, s_idx]
+        lc = labels[:, 1, s_idx]
+        hom = obs_c & (la == r_f) & (lc == r_f)
+        het0 = obs_c & (la == r_f) & (lc != r_f) & (lc >= 0)
+        if np.any(het0):
+            het0 = het0 & (published[np.maximum(lc, 0), j_f] >= 0)
+        het1 = obs_c & (lc == r_f) & (la != r_f) & (la >= 0)
+        if np.any(het1):
+            het1 = het1 & (published[np.maximum(la, 0), j_f] >= 0)
+        w_car = float(masses[hom | het0, s_idx, 1].sum() + masses[het1, s_idx, 2].sum())
+        n_car = int(math.floor(w_car + 0.5))
+        if n_car >= 1:
+            cell_class[r_f, j_f] = np.int8(sum(1 for edge in CARRIER_CLASS_EDGES if n_car >= edge))
 
 
 def _chunk_plan(
@@ -475,12 +520,20 @@ def refit_chromosome(
                 active_rho = np.ascontiguousarray(active_rho[:, keep_yield], dtype=np.float64)
 
         n_active = len(active_cols)
-        active_labels = np.empty((n_samples, 2, n_active), dtype=np.int16) if n_active else None
-        active_masses = np.empty((n_samples, n_active, 3), dtype=np.float64) if n_active else None
-        active_observed = np.empty((n_samples, n_active), dtype=np.bool_) if n_active else None
+        kept = np.asarray(panel.kept, dtype=np.bool_)
+        stream_yield = bool(n_active and n_active * n_samples * 29 > max(0, int(_YIELD_BUFFER_BYTES)))
+        corr_mask = np.zeros(n_samples, dtype=np.bool_) if n_active else None
+        if corr_mask is not None and corrected_rows:
+            corr_mask[np.asarray(corrected_rows, dtype=np.int64)] = True
+        active_labels = np.empty((n_samples, 2, n_active), dtype=np.int16) if (n_active and not stream_yield) else None
+        active_masses = np.empty((n_samples, n_active, 3), dtype=np.float64) if (n_active and not stream_yield) else None
+        active_observed = np.empty((n_samples, n_active), dtype=np.bool_) if (n_active and not stream_yield) else None
 
         refit_calls = np.empty((n_rows_p, n_cols_p), dtype=np.int8)
         cell_class = np.empty((n_rows_p, n_cols_p), dtype=np.int8)
+        published = np.empty((n_rows_p, n_cols_p), dtype=np.int8) if stream_yield else None
+        inference = np.empty((n_rows_p, n_cols_p), dtype=np.int8) if stream_yield else None
+        yield_moved = np.zeros((n_rows_p, n_cols_p), dtype=np.bool_) if stream_yield else None
         # A24-16: avoid dense float64[K, L] gain and dense guard/residual arrays; keep sparse changed-cell gains.
         primary_gains: dict[tuple[int, int], float] = {}
         for c0, c1, labels, likelihoods, observed, masses in stream_chunks(component, panel, sites):
@@ -512,7 +565,51 @@ def refit_chromosome(
                 if len(mr):
                     for r_m, c_m, g_m in zip(mr.tolist(), mc.tolist(), c_gain[mr, mc].tolist(), strict=True):
                         primary_gains[(r_m, c0 + c_m)] = g_m
-                if n_active:
+                if stream_yield:
+                    assert published is not None and inference is not None and yield_moved is not None
+                    assert corr_mask is not None
+                    pub_c = withhold_unidentified(c_calls, c_class, priors.threshold)
+                    inf_c = np.where(kept[None, c0:c1], pub_c, -1).astype(np.int8)
+                    a0 = int(np.searchsorted(active_cols, c0, side="left"))
+                    a1 = int(np.searchsorted(active_cols, c1, side="left"))
+                    if a1 > a0:
+                        local_a = active_cols[a0:a1] - c0
+                        pub_new, inf_new = refit_yield_loss(
+                            pub_c,
+                            inf_c,
+                            kept[c0:c1],
+                            labels,
+                            masses[:, :, 0],
+                            observed,
+                            counts_source,
+                            sites[c0:c1],
+                            yield_cohort,
+                            local_a,
+                            active_rho[:, a0:a1],
+                            err_s,
+                            het_s,
+                            inv_conc,
+                            float(painting.robustness_epsilon),
+                            float(painting.allele_misread),
+                            int(config.min_supporters),
+                            mass_first=masses[:, :, 1],
+                            mass_second=masses[:, :, 2],
+                            excluded_rows=corrected_rows,
+                            skip_ev_sites=skip_ev_sites,
+                            skip_sorted=True,
+                        )
+                        ym_c = pub_new != pub_c
+                        yield_moved[:, c0:c1] = ym_c
+                        _update_yield_filled_classes(
+                            cell_class[:, c0:c1], ym_c, panel.released[:, c0:c1], pub_new, local_a,
+                            labels, masses, observed, corr_mask, packed=False,
+                        )
+                        published[:, c0:c1] = pub_new
+                        inference[:, c0:c1] = inf_new
+                    else:
+                        published[:, c0:c1] = pub_c
+                        inference[:, c0:c1] = inf_c
+                elif n_active:
                     a0 = int(np.searchsorted(active_cols, c0, side="left"))
                     a1 = int(np.searchsorted(active_cols, c1, side="left"))
                     if a1 > a0:
@@ -527,75 +624,48 @@ def refit_chromosome(
         # unknown (withhold_unidentified). The changed cells and class counts below are the refit's moves. The
         # inference is the published calls at the panel's kept sites (M-B12, 4.45: refit fills reach it, withheld
         # cells leave it, so family phase never reads an allele the refit declined to publish).
-        published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
-        kept = np.asarray(panel.kept, dtype=np.bool_)
-        inference = np.where(kept[None, :], published, -1).astype(np.int8)
         primary_moved = refit_calls != panel.released
-        yield_moved = np.zeros(refit_calls.shape, dtype=np.bool_)
-
-        yield_sites: np.ndarray | None = None
-        yield_rho: np.ndarray | None = None
-        if n_active:
-            assert active_labels is not None and active_masses is not None and active_observed is not None
-            yield_sites = active_cols
-            yield_rho = active_rho
-            published_before = published
-            published, inference = refit_yield_loss(
-                published,
-                inference,
-                kept,
-                active_labels,
-                active_masses[:, :, 0],
-                active_observed,
-                counts_source,
-                sites,
-                yield_cohort,
-                yield_sites,
-                yield_rho,
-                err_s,
-                het_s,
-                inv_conc,
-                float(painting.robustness_epsilon),
-                float(painting.allele_misread),
-                int(config.min_supporters),
-                mass_first=active_masses[:, :, 1],
-                mass_second=active_masses[:, :, 2],
-                excluded_rows=corrected_rows,
-                skip_ev_sites=skip_ev_sites,
-                skip_sorted=True,
-            )
-            yield_moved = published != published_before
-            # A24-08: cells newly filled by FR10 had cell_class == -1 from primary refit; assign their carrier class
-            # so FounderRefit.class_filled.sum() matches RefitSummary.filled_alleles.
-            y_filled_rows, y_filled_local = np.nonzero(
-                yield_moved[:, yield_sites]
-                & (panel.released[:, yield_sites] < 0)
-                & (published[:, yield_sites] >= 0)
-                & (cell_class[:, yield_sites] < 0)
-            )
-            if len(y_filled_rows):
-                corr_mask = np.zeros(n_samples, dtype=np.bool_)
-                if corrected_rows:
-                    corr_mask[np.asarray(corrected_rows, dtype=np.int64)] = True
-                for r_f, a_idx in zip(y_filled_rows.tolist(), y_filled_local.tolist(), strict=True):
-                    j_f = int(yield_sites[a_idx])
-                    obs_c = active_observed[:, a_idx] & ~corr_mask
-                    la = active_labels[:, 0, a_idx]
-                    lc = active_labels[:, 1, a_idx]
-                    hom = obs_c & (la == r_f) & (lc == r_f)
-                    het0 = obs_c & (la == r_f) & (lc != r_f) & (lc >= 0)
-                    if np.any(het0):
-                        het0 = het0 & (published[np.maximum(lc, 0), j_f] >= 0)
-                    het1 = obs_c & (lc == r_f) & (la != r_f) & (la >= 0)
-                    if np.any(het1):
-                        het1 = het1 & (published[np.maximum(la, 0), j_f] >= 0)
-                    w_car = float(
-                        active_masses[hom | het0, a_idx, 1].sum() + active_masses[het1, a_idx, 2].sum()
-                    )
-                    n_car = int(math.floor(w_car + 0.5))
-                    if n_car >= 1:
-                        cell_class[r_f, j_f] = np.int8(sum(1 for edge in CARRIER_CLASS_EDGES if n_car >= edge))
-            del active_labels, active_masses, active_observed
+        yield_sites: np.ndarray | None = active_cols if n_active else None
+        yield_rho: np.ndarray | None = active_rho if n_active else None
+        if not stream_yield:
+            published = withhold_unidentified(refit_calls, cell_class, priors.threshold)
+            inference = np.where(kept[None, :], published, -1).astype(np.int8)
+            yield_moved = np.zeros(refit_calls.shape, dtype=np.bool_)
+            if n_active:
+                assert active_labels is not None and active_masses is not None and active_observed is not None
+                assert yield_sites is not None and yield_rho is not None and corr_mask is not None
+                published_before = published
+                published, inference = refit_yield_loss(
+                    published,
+                    inference,
+                    kept,
+                    active_labels,
+                    active_masses[:, :, 0],
+                    active_observed,
+                    counts_source,
+                    sites,
+                    yield_cohort,
+                    yield_sites,
+                    yield_rho,
+                    err_s,
+                    het_s,
+                    inv_conc,
+                    float(painting.robustness_epsilon),
+                    float(painting.allele_misread),
+                    int(config.min_supporters),
+                    mass_first=active_masses[:, :, 1],
+                    mass_second=active_masses[:, :, 2],
+                    excluded_rows=corrected_rows,
+                    skip_ev_sites=skip_ev_sites,
+                    skip_sorted=True,
+                )
+                yield_moved = published != published_before
+                _update_yield_filled_classes(
+                    cell_class, yield_moved, panel.released, published, yield_sites,
+                    active_labels, active_masses, active_observed, corr_mask, packed=True,
+                )
+                del active_labels, active_masses, active_observed
+        assert published is not None and inference is not None and yield_moved is not None
         if use_yield and component.bins.n_bins > 0:
             # M-B16 (4.45): founder-conditioned allelic dropout and copy-gain / paralog withholding on every called
             # cell, site-miss classes included (science.refit.yield_loss.withhold_artefact_alleles).

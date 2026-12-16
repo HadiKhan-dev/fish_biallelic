@@ -9,7 +9,9 @@ sum support and use its weighted posterior, with a plain mean at zero support.
 Background count is the minimum label among individual pairs within
 BACKGROUND_COUNT_BAND of the pair maximum; pair weights are never aggregated by
 label. Interval Morgans are formed once before the redraw expm1 transition.
-The component stores one N x B x S x S workspace for bin emissions and cavity weights.
+The component streams cavity emissions and weights in sample chunks bounded by 256 MiB
+(matching ``gap_refit._CAVITY_GRID_BUDGET_BYTES``) whenever ``8 * N * B_sub * S^2`` exceeds
+the budget, avoiding materializing the full N x B_sub x S x S workspace.
 """
 
 from __future__ import annotations
@@ -64,6 +66,62 @@ __all__ = [
 RefitReport = dict[str, int | float | dict[int, int] | list[tuple[int, int]]]
 RefitOutputs = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, RefitReport, np.ndarray]
 RefitFinished = tuple[int, list[ContextProposal], int, int, int, int, RefitReport]
+
+# Mirrors science.assembly.alleles.gap_refit._CAVITY_GRID_BUDGET_BYTES without widening assembly.api imports.
+_CAVITY_GRID_BUDGET_BYTES = 256 << 20
+_CARRIED_TEMP_BUDGET_BYTES = 16 << 20
+
+
+def _carried_marginals_chunk(cav_chunk: np.ndarray, k: int) -> np.ndarray:
+    """float64[n_c, b_c, k]: per-sample marginal carrier probability (homozygote counted once)."""
+    return (
+        cav_chunk[:, :, :k, :].sum(axis=3)
+        + cav_chunk[:, :, :, :k].sum(axis=2)
+        - np.diagonal(cav_chunk, axis1=2, axis2=3)[:, :, :k]
+    )
+
+
+def _sum_carried_subbin_mass(cavity: np.ndarray, k: int) -> np.ndarray:
+    """float64[k, B_sub]: sum per-sample carrier marginals in bounded sample chunks (zero 3x full temp)."""
+    n, n_sub = int(cavity.shape[0]), int(cavity.shape[1])
+    out = np.zeros((k, n_sub), dtype=np.float64)
+    if n == 0 or k == 0 or n_sub == 0:
+        return out
+    per_sample = max(1, 3 * 8 * n_sub * k)
+    step = max(1, min(n, _CARRIED_TEMP_BUDGET_BYTES // per_sample))
+    for s0 in range(0, n, step):
+        out += _carried_marginals_chunk(cavity[s0 : min(n, s0 + step)], k).sum(axis=0).T
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
+def _dominant_single_carrier_subbin(
+    w_s: np.ndarray,
+    cav_sb: np.ndarray,
+    r: int,
+    k: int,
+    unmasked_blk: np.ndarray,
+    min_m: float,
+    max_m: float,
+    top_w: float,
+) -> tuple[int, tuple[int, ...]]:
+    """Exact match to ``gap_refit._dominant_single_carrier`` on a single ``(N, S, S)`` sub-bin slice."""
+    w_top = float(np.max(w_s))
+    tot_m = float(w_s.sum())
+    if tot_m < min_m or tot_m > max_m or w_top < top_w:
+        return -1, ()
+    top_samples = np.flatnonzero(w_s == w_top)
+    if len(top_samples) != 1:
+        return -1, ()
+    s_top = int(top_samples[0])
+    w_rj_s = cav_sb[s_top, r, :] + cav_sb[s_top, :, r]
+    w_rj_s[r] = cav_sb[s_top, r, r]
+    tied = np.flatnonzero(w_rj_s == float(np.max(w_rj_s)))
+    if len(tied) == 0:
+        return -1, ()
+    partners = tuple(int(p_raw) for p_raw in tied)
+    if any(p >= k or (p != r and bool(unmasked_blk[p])) for p in partners):
+        return -1, ()
+    return s_top, partners
 
 
 @kernel(
@@ -207,10 +265,227 @@ def refit_component(
     law = cohort_law(cohort, gl.shape[:2], copy=False)
     starts = np.ascontiguousarray(starts, dtype=np.int64)
     stops = np.ascontiguousarray(stops, dtype=np.int64)
+    n_samples = int(gl.shape[0])
     n_blk = int(len(starts))
     k_rows = int(len(h))
     mult = local_row_multiplicity(h, starts, stops)
-    if gl.shape[0] > 0 and n_blk >= 2 and k_rows >= 2 and np.any(mult >= 2):
+    if site_morgans is not None:
+        subbins_layout = build_cavity_subbins(
+            starts, stops, site_morgans, max_bin_morgans=float(gap_parameters.cavity_max_bin_morgans)
+        )
+        sub_starts = subbins_layout.starts
+        sub_stops = subbins_layout.stops
+        blk_sub_starts = subbins_layout.block_sub_starts
+        blk_sub_stops = subbins_layout.block_sub_stops
+        sub_intervals = subbins_layout.intervals_morgans
+    else:
+        subbins_layout = None
+        sub_starts = starts
+        sub_stops = stops
+        blk_sub_starts = np.arange(n_blk, dtype=np.int64)
+        blk_sub_stops = np.arange(1, n_blk + 1, dtype=np.int64)
+        sub_intervals = np.ascontiguousarray(intervals_morgans, dtype=np.float64)
+    n_sub = int(len(sub_starts))
+    states = k_rows + 1
+    budget_bytes = _CAVITY_GRID_BUDGET_BYTES
+    want_chunked = (
+        n_samples > 1 and n_sub > 0 and k_rows > 0 and (8 * n_samples * n_sub * states * states) > budget_bytes
+    )
+    do_census = census_key is not None and census_enabled(census_sink)
+
+    def _emit_census_chunk(cav_chunk: np.ndarray, sample_offset: int) -> None:
+        carried = _carried_marginals_chunk(cav_chunk, k_rows)
+        for sample, bin_index, founder in np.argwhere(np.abs(carried - 0.5) <= HALF_CENSUS_WINDOW):
+            census(
+                "ls.refit.half.band",
+                f"{census_key}/b{int(bin_index)}/n{sample_offset + int(sample)}/f{int(founder)}",
+                (0.0, float(carried[sample, bin_index, founder] - 0.5)),
+                sink=census_sink,
+            )
+
+    def _compute_intact_1c(unm: np.ndarray, cm_blk: np.ndarray, cm_sb: np.ndarray) -> np.ndarray:
+        est = np.any((~unm) & (cm_blk >= float(gap_parameters.established_carriers)), axis=1)
+        out_1c = np.zeros((k_rows, n_blk), dtype=np.bool_)
+        if n_blk >= 2 and n_samples > 0 and k_rows > 0:
+            sub_single = (cm_sb >= single_min) & (cm_sb <= single_max)
+            for b_i in range(n_blk):
+                s0_i, s1_i = int(blk_sub_starts[b_i]), int(blk_sub_stops[b_i])
+                if s0_i >= s1_i:
+                    continue
+                has_single = sub_single[:, s0_i] if (s1_i - s0_i == 1) else np.any(sub_single[:, s0_i:s1_i], axis=1)
+                cand_r = est & (~unm[:, b_i]) & has_single
+                if np.any(cand_r):
+                    lo_i, hi_i = int(starts[b_i]), int(stops[b_i])
+                    out_1c[:, b_i] = cand_r & np.any(h[:, lo_i:hi_i] >= 0, axis=1)
+        return out_1c
+
+    single_min = float(gap_parameters.single_carrier_min_mass)
+    single_max = float(gap_parameters.single_carrier_max_mass)
+    single_top_w = float(gap_parameters.single_carrier_top_weight)
+    # The kernel writes only the calls it releases; the rest keep h below (the release mask is kept).
+    result = np.full(h.shape, -1, dtype=h.dtype)
+    probabilities = np.full(h.shape, 0.5)
+    supporters = np.zeros(h.shape)
+    max_width = int(np.max(stops - starts)) if n_blk else 0
+    shells = np.zeros((k_rows, max(1, max_width)), dtype=np.float64)
+    site_info = np.zeros((INFO_FIELDS, h.shape[1]), np.int64)
+    site_boundary = np.zeros(h.shape[1])
+    site_withheld = np.zeros(h.shape[1], np.int64)
+    site_bands = np.zeros((2, h.shape[1]), np.int64)
+    settings = SitePosteriorParameters().vector(reverse)
+    nondrop_passed = np.zeros((k_rows, n_blk), dtype=np.bool_)
+    recovered = np.zeros((k_rows, n_blk), dtype=np.bool_)
+    gap_called_alleles = 0
+
+    def _finish_single_carrier_block(
+        b_i: int,
+        unm: np.ndarray,
+        i1c: np.ndarray,
+        cm_sb: np.ndarray,
+        cav_arg: np.ndarray,
+        dom_by_row: dict[int, tuple[list[int], list[tuple[int, ...]]]] | None,
+    ) -> None:
+        nonlocal gap_called_alleles
+        lo_i, hi_i = int(starts[b_i]), int(stops[b_i])
+        s0_i, s1_i = int(blk_sub_starts[b_i]), int(blk_sub_stops[b_i])
+        rel_starts = None if (s1_i - s0_i == 1) else (sub_starts[s0_i:s1_i] - lo_i)
+        rel_stops = None if (s1_i - s0_i == 1) else (sub_stops[s0_i:s1_i] - lo_i)
+        unm_blk = unm[:, b_i]
+        intact_blk = i1c[:, b_i]
+        multi_blk = site_info[INFO_MULTIMODAL, lo_i:hi_i] != 0
+        blk_calls, blk_passed, _blk_nd, _blk_cnt = single_carrier_block_calls(
+            h[:, lo_i:hi_i],
+            unm_blk,
+            gl[:, lo_i:hi_i],
+            observed[:, lo_i:hi_i],
+            cav_arg,
+            probabilities[:, lo_i:hi_i],
+            shells[:, : hi_i - lo_i],
+            multi_blk,
+            settings,
+            gap_parameters,
+            posterior_threshold=float(config.posterior_threshold),
+            intact_blk=intact_blk,
+            sub_starts=rel_starts,
+            sub_stops=rel_stops,
+            dom_by_row=dom_by_row,
+        )
+        for r in np.flatnonzero(unm_blk):
+            # Preserve _refit_sites multi-carrier calls above the 0/1-carrier regime while keeping
+            # (r, b) in unmasked so withheld sites never fall back to the chimeric duplicate template.
+            had_single = False
+            cell_called = 0
+            for sb_i in range(s0_i, s1_i):
+                if float(cm_sb[r, sb_i]) <= single_max:
+                    had_single = True
+                    sb_lo, sb_hi = int(sub_starts[sb_i]), int(sub_stops[sb_i])
+                    multi_called = (result[r, sb_lo:sb_hi] >= 0) & (
+                        supporters[r, sb_lo:sb_hi] >= max(2.0, float(config.min_support))
+                    )
+                    sb_calls = blk_calls[r, sb_lo - lo_i : sb_hi - lo_i]
+                    result[r, sb_lo:sb_hi] = np.where(multi_called, result[r, sb_lo:sb_hi], sb_calls)
+                    cell_called += int(np.count_nonzero((~multi_called) & (sb_calls >= 0)))
+            if had_single and blk_passed[r]:
+                nondrop_passed[r, b_i] = True
+                gap_called_alleles += cell_called
+                if cell_called > 0:
+                    recovered[r, b_i] = True
+        for r in np.flatnonzero(intact_blk):
+            if blk_passed[r]:
+                # Keep established intact single-carrier rows witnessed across selection rounds
+                # without overwriting any multi-carrier site calls released by _refit_sites.
+                fill_mask = (result[r, lo_i:hi_i] < 0) & (blk_calls[r] >= 0)
+                result[r, lo_i:hi_i] = np.where(fill_mask, blk_calls[r], result[r, lo_i:hi_i])
+
+    has_dup = n_samples > 0 and n_blk >= 2 and k_rows >= 2 and bool(np.any(mult >= 2))
+    stream_ready = False
+    stream_unmasked: np.ndarray | None = None
+    stream_intact: np.ndarray | None = None
+    stream_cm_sub: np.ndarray | None = None
+    stream_sub_to_blk: np.ndarray | None = None
+    stream_shells_sb = np.zeros((k_rows, 1), dtype=np.float64)
+    stream_cur_blk = -1
+    stream_dom: dict[int, tuple[list[int], list[tuple[int, ...]]]] | None = None
+    empty_cav4 = np.empty((0, 0, 0, 0), dtype=np.float64)
+
+    def _on_cavity_chunk(s0_c: int, _s1_c: int, cav_c: np.ndarray, _sl_c: np.ndarray) -> None:
+        if do_census:
+            _emit_census_chunk(cav_c, s0_c)
+
+    def _on_cavity_subbin(sb_i: int, cav_sb: np.ndarray, res_u: object) -> None:
+        nonlocal stream_ready, stream_unmasked, stream_intact, stream_cm_sub, stream_sub_to_blk
+        nonlocal stream_shells_sb, stream_cur_blk, stream_dom
+        if not stream_ready:
+            stream_unmasked = res_u.unmasked  # type: ignore[attr-defined]
+            cm_blk_u = res_u.carrier_mass  # type: ignore[attr-defined]
+            cm_sub_u = res_u.sub_carrier_mass  # type: ignore[attr-defined]
+            stream_cm_sub = cm_blk_u if (cm_sub_u is None and n_sub == n_blk) else cm_sub_u
+            assert stream_unmasked is not None and stream_cm_sub is not None
+            stream_intact = _compute_intact_1c(stream_unmasked, cm_blk_u, stream_cm_sub)
+            s2b = np.empty(n_sub, dtype=np.int64)
+            for b_i in range(n_blk):
+                s2b[int(blk_sub_starts[b_i]) : int(blk_sub_stops[b_i])] = b_i
+            stream_sub_to_blk = s2b
+            stream_ready = True
+        assert (
+            stream_unmasked is not None
+            and stream_intact is not None
+            and stream_cm_sub is not None
+            and stream_sub_to_blk is not None
+        )
+        b_i = int(stream_sub_to_blk[sb_i])
+        lo_i, s0_i, s1_i = int(starts[b_i]), int(blk_sub_starts[b_i]), int(blk_sub_stops[b_i])
+        sb_lo, sb_hi = int(sub_starts[sb_i]), int(sub_stops[sb_i])
+        if s1_i - s0_i == 1:
+            claim_threads()
+            _refit_sites(
+                result, probabilities, supporters, shells, gl, observed, cav_sb, law,
+                lo_i, int(stops[b_i]), float(config.posterior_threshold), float(config.min_support),
+                site_info, site_boundary, site_withheld, site_bands, settings,
+            )
+            if np.any(stream_unmasked[:, b_i]) or np.any(stream_intact[:, b_i]):
+                _finish_single_carrier_block(b_i, stream_unmasked, stream_intact, stream_cm_sub, cav_sb, None)
+            return
+        sb_len = sb_hi - sb_lo
+        if stream_shells_sb.shape[1] < max(1, sb_len):
+            stream_shells_sb = np.zeros((k_rows, max(1, sb_len)), dtype=np.float64)
+        else:
+            stream_shells_sb[:, : max(1, sb_len)] = 0.0
+        claim_threads()
+        _refit_sites(
+            result, probabilities, supporters, stream_shells_sb, gl, observed, cav_sb, law,
+            sb_lo, sb_hi, float(config.posterior_threshold), float(config.min_support),
+            site_info, site_boundary, site_withheld, site_bands, settings,
+        )
+        shells[:, sb_lo - lo_i : sb_hi - lo_i] = stream_shells_sb[:, :sb_len]
+        if np.any(stream_unmasked[:, b_i]) or np.any(stream_intact[:, b_i]):
+            unm_blk = stream_unmasked[:, b_i]
+            active_rows = np.flatnonzero(unm_blk | (stream_intact[:, b_i] & (~unm_blk)))
+            m_b = s1_i - s0_i
+            if b_i != stream_cur_blk:
+                stream_cur_blk = b_i
+                stream_dom = {int(r): ([-1] * m_b, [()] * m_b) for r in active_rows}
+            assert stream_dom is not None
+            u_off = sb_i - s0_i
+            w_sb = (
+                cav_sb[:, :k_rows, :].sum(axis=2)
+                + cav_sb[:, :, :k_rows].sum(axis=1)
+                - np.diagonal(cav_sb, axis1=1, axis2=2)[:, :k_rows]
+            )
+            for r in active_rows:
+                r_int = int(r)
+                st_r, pt_r = _dominant_single_carrier_subbin(
+                    w_sb[:, r_int], cav_sb, r_int, k_rows, unm_blk, single_min, single_max, single_top_w
+                )
+                stream_dom[r_int][0][u_off] = st_r
+                stream_dom[r_int][1][u_off] = pt_r
+            if sb_i == s1_i - 1:
+                _finish_single_carrier_block(b_i, stream_unmasked, stream_intact, stream_cm_sub, empty_cav4, stream_dom)
+                stream_cur_blk = -1
+                stream_dom = None
+
+    cavity: np.ndarray | None = None
+    if has_dup:
         unmask = cavity_zipper_unmask(
             h,
             mult,
@@ -223,73 +498,72 @@ def refit_component(
             float(rate),
             float(unknown_mass),
             gap_parameters,
-            return_cavity=True,
+            return_cavity=not want_chunked,
             claim_threads=claim_threads,
             site_morgans=site_morgans,
+            subbins=subbins_layout,
+            on_cavity_chunk=_on_cavity_chunk if want_chunked else None,
+            on_cavity_subbin=_on_cavity_subbin if want_chunked else None,
+            stream_budget_bytes=budget_bytes,
         )
         unmasked = unmask.unmasked
         carrier_mass = unmask.carrier_mass
-        assert unmask.cavity is not None and unmask.slots is not None
-        cavity = unmask.cavity
+        assert unmask.slots is not None
         slots = unmask.slots
-        if unmask.subbins is not None:
-            sub_starts = unmask.subbins.starts
-            sub_stops = unmask.subbins.stops
-            blk_sub_starts = unmask.subbins.block_sub_starts
-            blk_sub_stops = unmask.subbins.block_sub_stops
-        else:
-            sub_starts = starts
-            sub_stops = stops
-            blk_sub_starts = np.arange(n_blk, dtype=np.int64)
-            blk_sub_stops = np.arange(1, n_blk + 1, dtype=np.int64)
-        n_sub = int(len(sub_starts))
-        if unmask.sub_carrier_mass is not None:
-            car_mass_sub = unmask.sub_carrier_mass
-        elif n_sub == n_blk:
-            car_mass_sub = carrier_mass
-        else:
-            carried_all = (
-                cavity[:, :, :k_rows, :].sum(axis=3)
-                + cavity[:, :, :, :k_rows].sum(axis=2)
-                - np.diagonal(cavity, axis1=2, axis2=3)[:, :, :k_rows]
-            )
-            car_mass_sub = np.ascontiguousarray(carried_all.sum(axis=0).T, dtype=np.float64)
+        cavity = unmask.cavity
+        if cavity is not None:
+            if unmask.subbins is not None:
+                sub_starts = unmask.subbins.starts
+                sub_stops = unmask.subbins.stops
+                blk_sub_starts = unmask.subbins.block_sub_starts
+                blk_sub_stops = unmask.subbins.block_sub_stops
+            n_sub = int(len(sub_starts))
+            if unmask.sub_carrier_mass is not None:
+                car_mass_sub = unmask.sub_carrier_mass
+            elif n_sub == n_blk:
+                car_mass_sub = carrier_mass
+            else:
+                car_mass_sub = _sum_carried_subbin_mass(cavity, k_rows)
+    elif want_chunked:
+        unmask = cavity_zipper_unmask(
+            h,
+            mult,
+            gl,
+            observed,
+            law,
+            starts,
+            stops,
+            intervals_morgans,
+            float(rate),
+            float(unknown_mass),
+            gap_parameters,
+            return_cavity=False,
+            claim_threads=claim_threads,
+            site_morgans=site_morgans,
+            subbins=subbins_layout,
+            on_cavity_chunk=_on_cavity_chunk,
+            on_cavity_subbin=_on_cavity_subbin,
+            stream_budget_bytes=budget_bytes,
+            count_band_override=BACKGROUND_COUNT_BAND,
+        )
+        unmasked = unmask.unmasked
+        assert unmask.slots is not None
+        slots = unmask.slots
     else:
-        if site_morgans is not None:
-            sub_layout = build_cavity_subbins(
-                starts, stops, site_morgans, max_bin_morgans=float(gap_parameters.cavity_max_bin_morgans)
-            )
-            sub_starts = sub_layout.starts
-            sub_stops = sub_layout.stops
-            blk_sub_starts = sub_layout.block_sub_starts
-            blk_sub_stops = sub_layout.block_sub_stops
-            sub_intervals = sub_layout.intervals_morgans
-        else:
-            sub_starts = starts
-            sub_stops = stops
-            blk_sub_starts = np.arange(n_blk, dtype=np.int64)
-            blk_sub_stops = np.arange(1, n_blk + 1, dtype=np.int64)
-            sub_intervals = np.ascontiguousarray(intervals_morgans, dtype=np.float64)
-        n_sub = int(len(sub_starts))
         cavity, _uncalled = _emission_grid(h, gl, observed, law, sub_starts, sub_stops)
         claim_threads()
         slots_sub = _carrier_weights(cavity, sub_intervals, float(rate), float(unknown_mass), BACKGROUND_COUNT_BAND)
         if n_sub == n_blk:
             slots = slots_sub
         else:
-            slots = np.zeros((int(gl.shape[0]), n_blk), dtype=np.int8)
+            slots = np.zeros((n_samples, n_blk), dtype=np.int8)
             for b in range(n_blk):
                 s0, s1 = int(blk_sub_starts[b]), int(blk_sub_stops[b])
                 if s0 < s1:
                     slots[:, b] = slots_sub[:, s0] if (s1 - s0 == 1) else slots_sub[:, s0:s1].max(axis=1)
         unmasked = np.zeros((k_rows, n_blk), dtype=np.bool_)
-        if gl.shape[0] > 0 and k_rows > 0 and n_sub > 0:
-            carried_all = (
-                cavity[:, :, :k_rows, :].sum(axis=3)
-                + cavity[:, :, :, :k_rows].sum(axis=2)
-                - np.diagonal(cavity, axis1=2, axis2=3)[:, :, :k_rows]
-            )
-            car_mass_sub = np.ascontiguousarray(carried_all.sum(axis=0).T, dtype=np.float64)
+        if n_samples > 0 and k_rows > 0 and n_sub > 0:
+            car_mass_sub = _sum_carried_subbin_mass(cavity, k_rows)
             if n_sub == n_blk:
                 carrier_mass = car_mass_sub
             else:
@@ -309,94 +583,33 @@ def refit_component(
             car_mass_sub = np.zeros((k_rows, n_sub), dtype=np.float64)
             carrier_mass = np.zeros((k_rows, n_blk), dtype=np.float64)
 
-    established = np.any((~unmasked) & (carrier_mass >= float(gap_parameters.established_carriers)), axis=1)
-    single_min = float(gap_parameters.single_carrier_min_mass)
-    single_max = float(gap_parameters.single_carrier_max_mass)
-    intact_1c = np.zeros((k_rows, n_blk), dtype=np.bool_)
-    if n_blk >= 2 and gl.shape[0] > 0 and k_rows > 0:
-        sub_single = (car_mass_sub >= single_min) & (car_mass_sub <= single_max)
+    if cavity is not None:
+        intact_1c = _compute_intact_1c(unmasked, carrier_mass, car_mass_sub)
+        if do_census and n_samples > 0 and k_rows > 0 and n_sub > 0:
+            per_sample = max(1, 3 * 8 * n_sub * k_rows)
+            step = max(1, min(n_samples, _CARRIED_TEMP_BUDGET_BYTES // per_sample))
+            for s0_c in range(0, n_samples, step):
+                _emit_census_chunk(cavity[s0_c : min(n_samples, s0_c + step)], s0_c)
+        # Reuse one C-contiguous (N, S, S) bin buffer across sub-bins instead of duplicating the full
+        # 4-D (N, B_sub, S, S) cavity tensor (cuts peak extra RAM by B_sub-fold, ~80x on large components).
+        cavity_bin = np.empty((cavity.shape[0], cavity.shape[2], cavity.shape[3]), dtype=np.float64)
         for b in range(n_blk):
+            lo, hi = int(starts[b]), int(stops[b])
             s0, s1 = int(blk_sub_starts[b]), int(blk_sub_stops[b])
-            if s0 >= s1:
-                continue
-            has_single = sub_single[:, s0] if (s1 - s0 == 1) else np.any(sub_single[:, s0:s1], axis=1)
-            cand_r = established & (~unmasked[:, b]) & has_single
-            if np.any(cand_r):
-                lo_b, hi_b = int(starts[b]), int(stops[b])
-                intact_1c[:, b] = cand_r & np.any(h[:, lo_b:hi_b] >= 0, axis=1)
-    if census_key is not None and census_enabled(census_sink):
-        k = len(h)
-        carried = (
-            cavity[:, :, :k, :].sum(axis=3)
-            + cavity[:, :, :, :k].sum(axis=2)
-            - np.diagonal(cavity, axis1=2, axis2=3)[:, :, :k]
-        )
-        for sample, bin_index, founder in np.argwhere(np.abs(carried - 0.5) <= HALF_CENSUS_WINDOW):
-            census(
-                "ls.refit.half.band",
-                f"{census_key}/b{bin_index}/n{sample}/f{founder}",
-                (0.0, float(carried[sample, bin_index, founder] - 0.5)),
-                sink=census_sink,
-            )
-    # The kernel writes only the calls it releases; the rest keep h below (the release mask is kept).
-    result = np.full(h.shape, -1, dtype=h.dtype)
-    probabilities = np.full(h.shape, 0.5)
-    supporters = np.zeros(h.shape)
-    max_width = int(np.max(stops - starts)) if n_blk else 0
-    shells = np.zeros((k_rows, max(1, max_width)), dtype=np.float64)
-    site_info = np.zeros((INFO_FIELDS, h.shape[1]), np.int64)
-    site_boundary = np.zeros(h.shape[1])
-    site_withheld = np.zeros(h.shape[1], np.int64)
-    site_bands = np.zeros((2, h.shape[1]), np.int64)
-    settings = SitePosteriorParameters().vector(reverse)
-    nondrop_passed = np.zeros((k_rows, n_blk), dtype=np.bool_)
-    recovered = np.zeros((k_rows, n_blk), dtype=np.bool_)
-    gap_called_alleles = 0
-    # Reuse one C-contiguous (N, S, S) bin buffer across sub-bins instead of duplicating the full
-    # 4-D (N, B_sub, S, S) cavity tensor (cuts peak extra RAM by B_sub-fold, ~80x on large components).
-    cavity_bin = np.empty((cavity.shape[0], cavity.shape[2], cavity.shape[3]), dtype=np.float64)
-    for b in range(n_blk):
-        lo, hi = int(starts[b]), int(stops[b])
-        s0, s1 = int(blk_sub_starts[b]), int(blk_sub_stops[b])
-        if s1 - s0 == 1:
-            np.copyto(cavity_bin, cavity[:, s0])
-            claim_threads()
-            _refit_sites(
-                result,
-                probabilities,
-                supporters,
-                shells,
-                gl,
-                observed,
-                cavity_bin,
-                law,
-                lo,
-                hi,
-                float(config.posterior_threshold),
-                float(config.min_support),
-                site_info,
-                site_boundary,
-                site_withheld,
-                site_bands,
-                settings,
-            )
-        else:
-            for sb in range(s0, s1):
-                sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
-                shells_sb = np.zeros((k_rows, max(1, sb_hi - sb_lo)), dtype=np.float64)
-                np.copyto(cavity_bin, cavity[:, sb])
+            if s1 - s0 == 1:
+                np.copyto(cavity_bin, cavity[:, s0])
                 claim_threads()
                 _refit_sites(
                     result,
                     probabilities,
                     supporters,
-                    shells_sb,
+                    shells,
                     gl,
                     observed,
                     cavity_bin,
                     law,
-                    sb_lo,
-                    sb_hi,
+                    lo,
+                    hi,
                     float(config.posterior_threshold),
                     float(config.min_support),
                     site_info,
@@ -405,62 +618,36 @@ def refit_component(
                     site_bands,
                     settings,
                 )
-                shells[:, sb_lo - lo : sb_hi - lo] = shells_sb[:, : sb_hi - sb_lo]
-
-        if np.any(unmasked[:, b]) or np.any(intact_1c[:, b]):
-            if s1 - s0 == 1:
-                cav_arg = cavity_bin
-                rel_starts: np.ndarray | None = None
-                rel_stops: np.ndarray | None = None
             else:
-                cav_arg = np.ascontiguousarray(cavity[:, s0:s1], dtype=np.float64)
-                rel_starts = sub_starts[s0:s1] - lo
-                rel_stops = sub_stops[s0:s1] - lo
-            unm_blk = unmasked[:, b]
-            intact_blk = intact_1c[:, b]
-            multi_blk = site_info[INFO_MULTIMODAL, lo:hi] != 0
-            blk_calls, blk_passed, _blk_nd, _blk_cnt = single_carrier_block_calls(
-                h[:, lo:hi],
-                unm_blk,
-                gl[:, lo:hi],
-                observed[:, lo:hi],
-                cav_arg,
-                probabilities[:, lo:hi],
-                shells[:, : hi - lo],
-                multi_blk,
-                settings,
-                gap_parameters,
-                posterior_threshold=float(config.posterior_threshold),
-                intact_blk=intact_blk,
-                sub_starts=rel_starts,
-                sub_stops=rel_stops,
-            )
-            for r in np.flatnonzero(unm_blk):
-                # Preserve _refit_sites multi-carrier calls above the 0/1-carrier regime while keeping
-                # (r, b) in unmasked so withheld sites never fall back to the chimeric duplicate template.
-                had_single = False
-                cell_called = 0
                 for sb in range(s0, s1):
-                    if float(car_mass_sub[r, sb]) <= single_max:
-                        had_single = True
-                        sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
-                        multi_called = (result[r, sb_lo:sb_hi] >= 0) & (
-                            supporters[r, sb_lo:sb_hi] >= max(2.0, float(config.min_support))
-                        )
-                        sb_calls = blk_calls[r, sb_lo - lo : sb_hi - lo]
-                        result[r, sb_lo:sb_hi] = np.where(multi_called, result[r, sb_lo:sb_hi], sb_calls)
-                        cell_called += int(np.count_nonzero((~multi_called) & (sb_calls >= 0)))
-                if had_single and blk_passed[r]:
-                    nondrop_passed[r, b] = True
-                    gap_called_alleles += cell_called
-                    if cell_called > 0:
-                        recovered[r, b] = True
-            for r in np.flatnonzero(intact_blk):
-                if blk_passed[r]:
-                    # Keep established intact single-carrier rows witnessed across selection rounds
-                    # without overwriting any multi-carrier site calls released by _refit_sites.
-                    fill_mask = (result[r, lo:hi] < 0) & (blk_calls[r] >= 0)
-                    result[r, lo:hi] = np.where(fill_mask, blk_calls[r], result[r, lo:hi])
+                    sb_lo, sb_hi = int(sub_starts[sb]), int(sub_stops[sb])
+                    shells_sb = np.zeros((k_rows, max(1, sb_hi - sb_lo)), dtype=np.float64)
+                    np.copyto(cavity_bin, cavity[:, sb])
+                    claim_threads()
+                    _refit_sites(
+                        result,
+                        probabilities,
+                        supporters,
+                        shells_sb,
+                        gl,
+                        observed,
+                        cavity_bin,
+                        law,
+                        sb_lo,
+                        sb_hi,
+                        float(config.posterior_threshold),
+                        float(config.min_support),
+                        site_info,
+                        site_boundary,
+                        site_withheld,
+                        site_bands,
+                        settings,
+                    )
+                    shells[:, sb_lo - lo : sb_hi - lo] = shells_sb[:, : sb_hi - sb_lo]
+
+            if np.any(unmasked[:, b]) or np.any(intact_1c[:, b]):
+                cav_arg = cavity_bin if (s1 - s0 == 1) else np.ascontiguousarray(cavity[:, s0:s1], dtype=np.float64)
+                _finish_single_carrier_block(b, unmasked, intact_1c, car_mass_sub, cav_arg, None)
     released = result >= 0
     if np.any(unmasked):
         masked_sites = np.zeros(h.shape, dtype=np.bool_)

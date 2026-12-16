@@ -230,5 +230,7 @@ SCALE_EXPONENT = 500  # Power-of-two product-rescaling exponent (binary exponent
 EVIDENCE_COMPARE_CHUNK = 256  # Early-exit evidence-comparison chunk width (values).
 SCREEN_SITE_TILE = 256  # Storage-only site tile width (sites).
 TERM_FLOOR = 1e-300  # Smallest class-pair site term before its logarithm (probability; rl21).
+ANCESTRY_CHILD_CACHE_BYTES = 128 * 1024**2  # Dense two-source ancestry_child materialization ceiling (bytes; rl21).
+ANCESTRY_CHUNK_BYTES = 128 * 1024**2  # Site/sample-chunk scratch budget for lazy two-source terms (bytes; rl21).
 
 __all__ = ["FamilyParameters", "RateParameters"]

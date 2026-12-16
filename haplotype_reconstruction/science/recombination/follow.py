@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 
     _Breakpoints = tuple[NDArray[np.int64], NDArray[np.int64], tuple[str, ...]]
 
+# Peak RAM budget for expected + exposure float64 matrices in map_chromosome (AUDIT-05:160).
+_POSTERIOR_MATRIX_BUDGET_BYTES = 256 << 20
+
 _OVERLOADS = overload_table(
     {
         "_chain_bin_segments": "i64[1]:ro*2, i32[1]:ro",
@@ -349,32 +352,107 @@ def map_chromosome(
     rate = float(chromosome_map.fallback_rate_per_bp)
     support_arr = np.asarray(phase.chain_support)
     support_dtype = np.float32 if support_arr.dtype == np.float32 else np.float64
-    (
-        crossover_offsets,
-        crossover_rows,
-        reported_rows,
-        callable_offsets,
-        callable_rows,
-        marker_counts,
-        expected,
-        exposure,
-    ) = _follow_and_posterior_all(
-        _ro(phase.chain_source, np.int8),
-        _ro(support_arr, support_dtype),
-        _ro(phase.chain_reset, np.bool_),
-        _ro(segment_reset, np.bool_),
-        _ro(left, np.float64),
-        _ro(right, np.float64),
-        _ro(centres, np.float64),
-        _ro(segment, np.int64),
-        _ro(bins, np.float64),
-        rate,
-        has_map,
-        _ro(centre_genetic, np.float64) if has_map else _EMPTY_F1,
-        _ro(knots, np.float64) if has_map else _EMPTY_F1,
-        _ro(knot_genetic, np.float64) if has_map else _EMPTY_F1,
-    )
-    curve = aggregate_map(bins, crossover_rows, callable_rows, expected, exposure, knots, knot_genetic)
+    n_edges = int(phase.chain_source.shape[0])
+    n_map_bins = max(0, len(bins) - 1)
+    source_ro = _ro(phase.chain_source, np.int8)
+    support_ro = _ro(support_arr, support_dtype)
+    reset_ro = _ro(phase.chain_reset, np.bool_)
+    seg_reset_ro = _ro(segment_reset, np.bool_)
+    left_ro = _ro(left, np.float64)
+    right_ro = _ro(right, np.float64)
+    centres_ro = _ro(centres, np.float64)
+    segment_ro = _ro(segment, np.int64)
+    bins_ro = _ro(bins, np.float64)
+    cg_ro = _ro(centre_genetic, np.float64) if has_map else _EMPTY_F1
+    knots_ro = _ro(knots, np.float64) if has_map else _EMPTY_F1
+    kg_ro = _ro(knot_genetic, np.float64) if has_map else _EMPTY_F1
+    if n_edges > 0 and n_map_bins > 0 and 16 * n_edges * n_map_bins > _POSTERIOR_MATRIX_BUDGET_BYTES:
+        # Chunk over edges so expected + exposure stay <= 256 MiB instead of O(E * B_map) (AUDIT-05:160).
+        # Full (B_map,) bin totals feed aggregate_map; Recombination stores (E, 1) per-edge sums, preserving
+        # exact per-edge totals, RecombinationMap, summary, and exposure/expected shape equality.
+        per_edge_bytes = 16 * n_map_bins
+        edge_batch = max(1, (_POSTERIOR_MATRIX_BUDGET_BYTES - per_edge_bytes) // per_edge_bytes)
+        crossover_offsets = np.empty(n_edges + 1, dtype=np.int64)
+        crossover_offsets[0] = 0
+        callable_offsets = np.empty(n_edges + 1, dtype=np.int64)
+        callable_offsets[0] = 0
+        marker_counts = np.empty((n_edges, 3), dtype=np.int64)
+        expected_total = np.zeros(n_map_bins, dtype=np.float64)
+        exposure_total = np.zeros(n_map_bins, dtype=np.float64)
+        expected = np.empty((n_edges, 1), dtype=np.float64)
+        exposure = np.empty((n_edges, 1), dtype=np.float64)
+        co_parts: list[np.ndarray] = []
+        rep_parts: list[np.ndarray] = []
+        sp_parts: list[np.ndarray] = []
+        co_base = 0
+        sp_base = 0
+        for e0 in range(0, n_edges, edge_batch):
+            e1 = min(e0 + edge_batch, n_edges)
+            c_co_off, c_co, c_rep, c_sp_off, c_sp, c_mc, c_exp, c_exu = _follow_and_posterior_all(
+                source_ro[e0:e1],
+                support_ro[e0:e1],
+                reset_ro[e0:e1],
+                seg_reset_ro,
+                left_ro,
+                right_ro,
+                centres_ro,
+                segment_ro,
+                bins_ro,
+                rate,
+                has_map,
+                cg_ro,
+                knots_ro,
+                kg_ro,
+            )
+            crossover_offsets[e0 + 1 : e1 + 1] = c_co_off[1:] + co_base
+            callable_offsets[e0 + 1 : e1 + 1] = c_sp_off[1:] + sp_base
+            co_base = int(crossover_offsets[e1])
+            sp_base = int(callable_offsets[e1])
+            if len(c_co):
+                co_parts.append(c_co)
+                rep_parts.append(c_rep)
+            if len(c_sp):
+                sp_parts.append(c_sp)
+            marker_counts[e0:e1] = c_mc
+            expected_total += c_exp.sum(axis=0)
+            exposure_total += c_exu.sum(axis=0)
+            expected[e0:e1, 0] = c_exp.sum(axis=1)
+            exposure[e0:e1, 0] = c_exu.sum(axis=1)
+            del c_exp, c_exu
+        crossover_rows = np.concatenate(co_parts) if co_parts else np.empty((0, 5), dtype=np.float64)
+        reported_rows = np.concatenate(rep_parts) if rep_parts else np.empty((0, 2), dtype=np.int64)
+        callable_rows = np.concatenate(sp_parts) if sp_parts else np.empty((0, 3), dtype=np.float64)
+        map_expected = expected_total[None, :]
+        map_exposure = exposure_total[None, :]
+    else:
+        (
+            crossover_offsets,
+            crossover_rows,
+            reported_rows,
+            callable_offsets,
+            callable_rows,
+            marker_counts,
+            expected,
+            exposure,
+        ) = _follow_and_posterior_all(
+            source_ro,
+            support_ro,
+            reset_ro,
+            seg_reset_ro,
+            left_ro,
+            right_ro,
+            centres_ro,
+            segment_ro,
+            bins_ro,
+            rate,
+            has_map,
+            cg_ro,
+            knots_ro,
+            kg_ro,
+        )
+        map_expected = expected
+        map_exposure = exposure
+    curve = aggregate_map(bins, crossover_rows, callable_rows, map_expected, map_exposure, knots, knot_genetic)
     applied = None
     if origin is not None:
         # Calls and spans were followed per segment; report assembly components again.

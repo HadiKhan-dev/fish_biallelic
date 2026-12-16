@@ -114,42 +114,79 @@ def frozen_array(array: ArrayLike, dtype: DTypeLike) -> np.ndarray:
     return value
 
 
-def freeze_record_arrays(record: Any) -> None:
+def freeze_value(value: Any, *, seen: dict[int, tuple[Any, Any]] | None = None) -> Any:
+    """Return ``value`` with every nested ndarray wrapped read-only, memoizing shared containers by identity.
+
+    Entries in ``seen`` map ``id(node) -> (node, frozen)`` so visited objects stay alive for the duration of
+    the traversal and Python cannot reuse an address while checking ``seen``.
+    """
+    memo: dict[int, tuple[Any, Any]] = {} if seen is None else seen
+
+    def freeze(node: Any) -> Any:
+        if isinstance(node, np.ndarray):
+            if not node.flags.writeable:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            result = node.view()
+            result.flags.writeable = False
+            memo[key] = (node, result)
+            return result
+        if is_dataclass(node) and not isinstance(node, type):
+            return node
+        if isinstance(node, tuple):
+            if not node:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            items = [freeze(item) for item in node]
+            out = node if all(new is old for new, old in zip(items, node, strict=True)) else tuple(items)
+            memo[key] = (node, out)
+            return out
+        if isinstance(node, list):
+            if not node:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            items = [freeze(item) for item in node]
+            out = node if all(new is old for new, old in zip(items, node, strict=True)) else items
+            memo[key] = (node, out)
+            return out
+        if isinstance(node, Mapping):
+            if not node:
+                return node
+            key = id(node)
+            cached = memo.get(key)
+            if cached is not None and cached[0] is node:
+                return cached[1]
+            items = {k: freeze(item) for k, item in node.items()}
+            if all(items[k] is node[k] for k in node):
+                out = node
+            else:
+                out = MappingProxyType(items) if isinstance(node, MappingProxyType) else items
+            memo[key] = (node, out)
+            return out
+        return node
+
+    return freeze(value)
+
+
+def freeze_record_arrays(record: Any, *, seen: dict[int, tuple[Any, Any]] | None = None) -> None:
     """Publish read-only array views in a just-constructed frozen dataclass.
 
     Dtypes, values and order are unchanged. Writable producer buffers retain their
     flags; callers that mutate published data must copy. Already immutable arrays
     are shared by identity. Nested records enforce their own boundaries.
     """
-
-    def freeze(value: Any) -> Any:
-        if isinstance(value, np.ndarray):
-            if not value.flags.writeable:
-                return value
-            result = value.view()
-            result.flags.writeable = False
-            return result
-        if is_dataclass(value) and not isinstance(value, type):
-            return value
-        if isinstance(value, tuple):
-            items = [freeze(item) for item in value]
-            if all(new is old for new, old in zip(items, value, strict=True)):
-                return value
-            return tuple(items)
-        if isinstance(value, list):
-            items = [freeze(item) for item in value]
-            if all(new is old for new, old in zip(items, value, strict=True)):
-                return value
-            return items
-        if isinstance(value, Mapping):
-            items = {key: freeze(item) for key, item in value.items()}
-            if all(items[key] is value[key] for key in value):
-                return value
-            return MappingProxyType(items) if isinstance(value, MappingProxyType) else items
-        return value
-
+    memo: dict[int, tuple[Any, Any]] = {} if seen is None else seen
     for item in fields(record):
         current = getattr(record, item.name)
-        frozen = freeze(current)
+        frozen = freeze_value(current, seen=memo)
         if frozen is not current:
             object.__setattr__(record, item.name, frozen)

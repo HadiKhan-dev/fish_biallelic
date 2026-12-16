@@ -8,6 +8,8 @@ including the fixed exact frontier and the seeded search's dimension-derived arr
 
 from __future__ import annotations
 
+import heapq
+
 import numpy as np
 
 from . import checkpoints
@@ -21,6 +23,7 @@ from .parameters import (
     FINE_WINDOW_MIN,
     HYBRID_FRONTIER,
     INTERVAL_SEED_STARTS,
+    LONG_BEAM_WIDTH,
     LONG_CORRECTION_MIN,
     LONG_WINDOW_MAX,
     LONG_WINDOW_MIN,
@@ -37,7 +40,7 @@ from .parameters import (
 )
 from .objective import SCORE_DOSAGE_BYTES
 from .polish_cache import search_store_bytes
-from .window import PARTIAL_SITE_BYTES, RESIDENT_BYTES, resident_bytes, window_sites
+from .window import PARTIAL_SITE_BYTES, RESIDENT_BYTES, WINDOW_SITE_BYTES, resident_bytes, window_sites
 
 __all__ = [
     "component_bytes",
@@ -131,13 +134,17 @@ def component_bytes(
     leaves = sum(panel.rows * (6 * panel.sites + 64) for panel in panels)
     # One more cost array: an evicted array can stay referenced by an active search while its
     # replacement is built.
-    # The polish beam's compact ragged per-bin table (8 S sum_b b_b (1 + R_b(R_b + 1)/2),
-    # beam.rank_table_ragged), informative flags (S J) and bin resets (8 S J).
+    # The polish beam's compact ragged per-bin table is retained only up to BEAM_LOGS_CACHE_BYTES
+    # (above that WindowBeam streams directly from workspace.emissions); clamp monotonically at
+    # BEAM_LOGS_CACHE_BYTES because block_bins upper-bounds actual sub-bin counts, plus informative
+    # flags (S J) and bin resets (8 S J).
+    from .beam import BEAM_LOGS_CACHE_BYTES
+
     bins = sum(block_bins)
-    beam_table = (
-        sum(8 * samples * (1 + panel.rows * (panel.rows + 1) // 2) * b for panel, b in zip(panels, block_bins, strict=True))
-        + 9 * samples * bins
+    raw_beam_table = sum(
+        8 * samples * (1 + panel.rows * (panel.rows + 1) // 2) * b for panel, b in zip(panels, block_bins, strict=True)
     )
+    beam_table = min(raw_beam_table, BEAM_LOGS_CACHE_BYTES) + 9 * samples * bins
     partials = _panel_partials(panels)
     tables = resident_bytes(samples, sites, partials)
     if not (tables <= RESIDENT_BYTES):
@@ -165,22 +172,50 @@ def fit_bytes(workspace, founders, guarded, cached_boundaries, polish=False):
     states = founders * (founders + 1) // 2
     arrays = 4 if guarded else 2
     step = workspace.message_step or checkpoints.stride(founders, workspace.blocks, workspace.samples, guarded)
-    ncheck = len(checkpoints.boundaries(workspace.blocks, step))
-    # Dense step=1 flanks are zero-copy views; checkpointed passes materialise one temporary flank set.
+    bounds = checkpoints.boundaries(workspace.blocks, step)
+    ncheck = len(bounds)
+    # Dense step=1 flanks are zero-copy views; checkpointed passes keep concurrent fwd/bwd _LazyFlanks
+    # views, each with its own CACHE_SEGMENTS reconstruction cache and (when streaming) private window.
     if step == 1:
         boundaries = (workspace.blocks + 1) * arrays
     else:
+        flank_cap = 2 * min(
+            workspace.blocks + 1,
+            max(2, checkpoints.FLANK_CACHE_BYTES // max(1, 8 * workspace.samples * states)),
+        )
         boundaries = (
             ncheck * arrays
-            + cached_boundaries
-            + (2 if guarded else 1) * checkpoints.CACHE_SEGMENTS * (min(workspace.blocks, step) + 1)
+            + min(int(cached_boundaries), flank_cap)
+            + 2 * (2 if guarded else 1) * checkpoints.CACHE_SEGMENTS * (min(workspace.blocks, step) + 1)
         )
     if guarded:
         boundaries += 2 * ((workspace.blocks - 1) // 16 + 1)
     samples = workspace.samples
     span = max(48, 64) if polish else 48
     transients = 8 * samples * states * (3 * 3 * founders + 2 * span)
-    return 8 * boundaries * samples * states + transients + workspace.windows.window_bytes() + (32 << 20)
+    potts = 0
+    if polish:
+        from .beam import potts_message_bytes
+
+        potts = potts_message_bytes(workspace.blocks, samples, founders)
+    win_bytes = workspace.windows.window_bytes()
+    private_win = 0
+    if step > 1 and win_bytes > 0:
+        offsets = getattr(workspace, "offsets", None)
+        win_cap = getattr(workspace.windows, "capacity", None)
+        if offsets is not None and win_cap is not None and len(bounds) >= 2:
+            seg_sites = int(np.max(offsets[bounds[1:]] - offsets[bounds[:-1]]))
+            seg_size = min(int(win_cap), max(1, seg_sites))
+            part_cap = int(getattr(workspace.windows, "partial_capacity", seg_size))
+            seg_bytes = (
+                samples * seg_size * WINDOW_SITE_BYTES
+                + seg_size * 8
+                + samples * max(1, min(seg_size, part_cap)) * PARTIAL_SITE_BYTES
+            )
+            private_win = 2 * min(win_bytes, seg_bytes)
+        else:
+            private_win = 2 * win_bytes
+    return 8 * boundaries * samples * states + transients + potts + win_bytes + private_win + (32 << 20)
 
 
 def traceback_bytes(samples: int, sites: int, founders: int, threads: int) -> int:
@@ -223,16 +258,20 @@ def component_task_bytes(
     bins = [min(max(1, panel.sites), max_subbins) for panel in panels]
     guarded = context is not None
     step = checkpoints.stride(maximum_k, blocks, samples, guarded)
-    checks = len(checkpoints.boundaries(blocks, step))
-    # Every distinct proposal flank is at a block boundary (two orientations); ProposalCache keeps digests only.
-    cached_boundaries = 2 * (blocks + 1)
+    bounds = checkpoints.boundaries(blocks, step)
+    checks = len(bounds)
+    # ProposalCache keeps 16-byte digests (not dense boundary copies), and checkpointed proposals
+    # read flanks through concurrent fwd/bwd checkpoints._LazyFlanks capped at FLANK_CACHE_BYTES
+    # per direction, each with its own CACHE_SEGMENTS reconstruction cache and private window.
+    per_boundary = max(1, 8 * samples * q)
+    cached_boundaries = 2 * min(blocks + 1, max(2, checkpoints.FLANK_CACHE_BYTES // per_boundary))
     arrays = 4 if guarded else 2
     stored = (
         (blocks + 1) * arrays
         if step == 1
         else checks * arrays
         + cached_boundaries
-        + (2 if guarded else 1) * checkpoints.CACHE_SEGMENTS * (min(blocks, step) + 1)
+        + 2 * (2 if guarded else 1) * checkpoints.CACHE_SEGMENTS * (min(blocks, step) + 1)
     )
     if guarded:
         stored += 2 * ((blocks - 1) // 16 + 1)
@@ -253,13 +292,13 @@ def component_task_bytes(
         widths = [maximum_k + len(rows) for rows in paths]
         maximum_rows = max(maximum_rows, max(widths))
         coarse = sum(
-            sorted(
+            heapq.nlargest(
+                COARSE_WINDOW_MAX,
                 (
                     8 * samples * (r * (r + 1) // 2) * b + 16 * samples * q * b
                     for r, b in zip(widths, coarse_bins, strict=True)
                 ),
-                reverse=True,
-            )[:COARSE_WINDOW_MAX]
+            )
         )
     proposal = (
         8 * samples * q * (4 * maximum_total_bins + 2 * maximum_units + 1)
@@ -268,16 +307,57 @@ def component_task_bytes(
         + coarse
     )
     width = min(sites, window_sites(samples))
-    window = 0 if resident else samples * width * (28 + PARTIAL_SITE_BYTES)
+    window = 0 if resident else samples * width * (WINDOW_SITE_BYTES + PARTIAL_SITE_BYTES)
+    private_win = 0
+    if not resident and step > 1:
+        site_counts = [panel.sites for panel in panels]
+        seg_sites = max(sum(site_counts[int(a) : int(c)]) for a, c in zip(bounds[:-1], bounds[1:], strict=True))
+        seg_width = min(width, max(1, seg_sites))
+        private_win = 2 * min(window, samples * seg_width * (WINDOW_SITE_BYTES + PARTIAL_SITE_BYTES))
     # Guard traceback runs single-owner per active acceptance pass, not `cores` full-chromosome
     # tracebacks concurrently (A36-08).
     guard = traceback_bytes(samples, sites, maximum_k, cores) if guarded else 0
-    # Beam long repairs may span up to LONG_WINDOW_MAX blocks; coarse spans can be larger.
+    n_polish = min(max(1, cores), max(1, int(config.alternative_branches)))
+    # Beam long repairs may span up to LONG_WINDOW_MAX blocks; WindowBeam tiles over samples to keep
+    # per-solve and total scratch bounded, checkpoints Potts messages, and caps per-wave unit logs/tables.
     if config.polish:
-        beam_bins = max(maximum_total_bins, max(sum(bins[a : a + LONG_WINDOW_MAX]) for a in range(blocks)))
-        beam = 8 * samples * q * (6 * POLISH_BEAM_WIDTH + 12 + beam_bins) + 8 * samples * beam_bins * beam_bins
+        from .beam import (
+            BEAM_TABLE_BYTES,
+            BEAM_UNIT_LOGS_BYTES,
+            beam_working_bytes,
+            potts_message_bytes,
+        )
+
+        max_pairs = maximum_rows * (maximum_rows + 1) // 2
+        fine_w = min(blocks, max(maximum_units, FINE_WINDOW_MAX))
+        long_w = min(blocks, LONG_WINDOW_MAX)
+        c_eff = max(1, cores)
+
+        def _polish_beam_total(t: int) -> int:
+            return max(
+                beam_working_bytes(samples, maximum_k, fine_w, maximum_bin, POLISH_BEAM_WIDTH, t, max_pairs=max_pairs),
+                beam_working_bytes(samples, maximum_k, long_w, max(bins), LONG_BEAM_WIDTH, t, max_pairs=max_pairs),
+            )
+
+        beam_total = max(
+            (c_eff % m) * _polish_beam_total(c_eff // m + 1) + (m - c_eff % m) * _polish_beam_total(c_eff // m)
+            for m in range(1, n_polish + 1)
+        )
+        beam = (beam_total + c_eff - 1) // c_eff
+        potts_bytes = potts_message_bytes(blocks, samples, maximum_k)
+        raw_beam_logs = sum(
+            8 * samples * (2 + panel.rows * (panel.rows + 1) // 2) * b for panel, b in zip(panels, bins, strict=True)
+        )
+        raw_beam_tables = sum(8 * samples * ((b + 1) * q + 5 * b * b) for b in bins)
+        if context is not None:
+            raw_beam_tables = max(
+                raw_beam_tables, sum(8 * samples * ((b + 1) * q + 5 * b * b) for b in coarse_bins)
+            )
+        beam_shared_wave = min(raw_beam_logs, BEAM_UNIT_LOGS_BYTES) + min(raw_beam_tables, BEAM_TABLE_BYTES)
     else:
         beam = 0
+        potts_bytes = 0
+        beam_shared_wave = 0
     table = sites * q
     # score_panel uses score_direct (0 pair-table bytes) when sites * Q > PAIR_TABLE_BYTES, and
     # chunks pair_dosages into <= SCORE_DOSAGE_BYTES strips otherwise.
@@ -309,11 +389,12 @@ def component_task_bytes(
         else 0
     )
     # Every search keeps a standing-offer gain table per pass orientation (acceptance.gain_cache).
-    gains = 2 * gain_cache_bytes(gain_cache_slots(len(templates)), samples)
-    # Polish stores coexist only across concurrent polish fits (at most alternative_branches, single direction),
-    # and guard traceback sits at component level rather than multiplied by `cores` (A36-08).
-    polish_total = min(max(1, cores), max(1, int(config.alternative_branches))) * polish_stores
-    child = search + window + max(proposal, beam, score) + gains
+    gains = 2 * gain_cache_bytes(gain_cache_slots(len(templates), samples), samples)
+    # Polish stores, bounded Potts messages and per-wave beam tables coexist only across concurrent
+    # polish fits (at most alternative_branches, single direction), and guard traceback sits at
+    # component level rather than multiplied by `cores` (A36-08).
+    polish_total = n_polish * (polish_stores + potts_bytes + beam_shared_wave)
+    child = search + window + private_win + max(proposal, beam, score) + gains
     # The count driver evaluates shadow families in waves whose TOTAL scratch is
     # bounded by COUNT_FANOUT_BYTES. Charging a full FAMILY_BYTES to every CPU
     # made small components reserve tens of GiB for scratch that cannot coexist.
@@ -335,7 +416,7 @@ def component_task_bytes(
     # decision it is asked of runs (decisions take turns; count_rule.founder_gate.working_bytes).
     from ..count_rule.founder_gate import working_bytes as gate_bytes
 
-    gate = gate_bytes(sites, maximum_k, cores)
+    gate = gate_bytes(sites, maximum_k, cores, samples=samples)
     return (
         component_bytes(panels, samples, surrogate_max_bins_per_block=config.surrogate_max_bins_per_block)
         + max(1, cores) * child

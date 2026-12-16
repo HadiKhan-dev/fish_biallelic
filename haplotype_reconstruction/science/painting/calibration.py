@@ -21,8 +21,31 @@ from .states import build_calibration_fold_blocks, with_cohort
 
 @dataclass(frozen=True)
 class HiddenObserved:
+    """Observation view masking ``hidden`` columns to ``False`` without mutating ``source``.
+
+    ``hidden`` is either a boolean mask aligned with ``source``'s column axis or a 1D integer array of
+    non-negative column indices (sorted ascending automatically if unsorted; negative indices raise ``ValueError``).
+    """
+
     source: object
     hidden: np.ndarray
+
+    def __post_init__(self) -> None:
+        arr = np.asarray(self.hidden)
+        if arr.dtype != np.bool_:
+            if arr.ndim != 1:
+                raise ValueError("HiddenObserved.hidden integer indices must be a 1D array")
+            if arr.size > 0:
+                if not np.issubdtype(arr.dtype, np.integer):
+                    raise ValueError("HiddenObserved.hidden must be a boolean mask or integer column indices")
+                if bool(np.any(arr < 0)):
+                    raise ValueError("HiddenObserved.hidden column indices must be non-negative")
+                if arr.size > 1 and bool(np.any(arr[1:] < arr[:-1])):
+                    arr = np.sort(arr)
+            else:
+                arr = arr.astype(np.int64, copy=False)
+        if arr is not self.hidden:
+            object.__setattr__(self, "hidden", arr)
 
     @property
     def shape(self):
@@ -141,8 +164,41 @@ def hidden_scores(mass, paths, site_bin, probabilities, gl, observed, epsilon, b
     return predictive.sum(axis=1), path.sum(axis=1), int(np.count_nonzero(observed))
 
 
+_HELD_BYTES_PER_CELL = 33  # gl float64[3] (24) + seen bool (1) + background float64 (8)
+
+
+class _LazyHeldBatches:
+    """On-demand hidden-site ``(gl, seen, background)`` batch view avoiding 33*N*H retention above budget."""
+
+    def __init__(self, evidence, hidden_columns: np.ndarray, n_samples: int, batch_samples: int, allele_misread: float):
+        self._evidence = evidence
+        self._hidden_columns = hidden_columns
+        self._n_samples = int(n_samples)
+        self._batch_samples = int(batch_samples)
+        self._allele_misread = allele_misread
+
+    def __getitem__(self, start: int):
+        lo = int(start)
+        hi = min(lo + self._batch_samples, self._n_samples)
+        values, seen = emissions.gather_sites(
+            self._evidence.likelihoods, self._evidence.observed, self._hidden_columns, slice(lo, hi),
+        )
+        gl, background = _normalised(
+            values, gather_laws(self._evidence.loo_frequencies, self._hidden_columns, slice(lo, hi)),
+            self._allele_misread,
+        )
+        del values
+        return gl, seen, background
+
+    def pop(self, start: int):
+        return self[start]
+
+    def clear(self) -> None:
+        pass
+
+
 def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emission_builder, allele_misread=0.0,
-               *, collect_scores=True, fold_blocks=None):
+               *, collect_scores=True, fold_blocks=None, cache_held=True, held_budget_bytes=None):
     """One fold's view of a component, read once for every divisor: the observed flags with the fold's hidden sites
     masked, the shared weight-one evidence build, the hidden sites (selected-site indices, in order) with their
     reference bins and evidence columns and, per sample batch, their normalised genotype likelihoods and original
@@ -173,16 +229,26 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
         hidden = np.sort(hidden_columns)
     else:
         hidden = hidden_columns
-    held = {}
     n_samples = evidence.observed.shape[0]
-    for start in range(0, n_samples, batch_samples) if collect_scores and len(hidden_columns) else ():
-        stop = min(start + batch_samples, n_samples)
-        values, seen = emissions.gather_sites(
-            evidence.likelihoods, evidence.observed, hidden_columns, slice(start, stop)
-        )
-        gl, background = _normalised(values, gather_laws(evidence.loo_frequencies, hidden_columns, slice(start, stop)), allele_misread)
-        held[start] = (gl, seen, background)
-        del values
+    if collect_scores and len(hidden_columns):
+        held_bytes = n_samples * len(hidden_columns) * _HELD_BYTES_PER_CELL
+        budget = SCORE_CHUNK_BYTES if held_budget_bytes is None else int(held_budget_bytes)
+        if cache_held and held_bytes <= budget:
+            held: dict | _LazyHeldBatches = {}
+            for start in range(0, n_samples, batch_samples):
+                stop = min(start + batch_samples, n_samples)
+                values, seen = emissions.gather_sites(
+                    evidence.likelihoods, evidence.observed, hidden_columns, slice(start, stop)
+                )
+                gl, background = _normalised(
+                    values, gather_laws(evidence.loo_frequencies, hidden_columns, slice(start, stop)), allele_misread,
+                )
+                held[start] = (gl, seen, background)
+                del values
+        else:
+            held = _LazyHeldBatches(evidence, hidden_columns, n_samples, batch_samples, allele_misread)
+    else:
+        held = {}
     return (
         HiddenObserved(evidence.observed, hidden),
         emissions.SharedEmissions(emission_builder, EMISSION_CACHE_MAX_BYTES),
@@ -194,7 +260,7 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
 
 
 def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-                  *, copy_mass, law=None):
+                  *, copy_mass, law=None, drop_held=False):
     """(predictive log density, path score, observed cells) of one fold view's hidden sites at one divisor: the
     model fit, the label-continuity search, one forward-backward and decode per sample batch, and the scores.
     ``copy_mass``: the contig's discovery estimate of the unexplained copy's mass, used as the initial BACKGROUND
@@ -271,8 +337,9 @@ def _divisor_unit(panel, evidence, sites, reference, genetic_map, epsilon, batch
             reverse=reverse,
             tie=reference.viterbi_tie,
         )
-        gl, seen, background = held[start]
+        gl, seen, background = held.pop(start) if drop_held else held[start]
         score, path, count = hidden_scores(masses, paths, site_bin, probabilities, gl, seen, epsilon, background)
+        del gl, seen, background
         scores.extend(score.tolist())
         path_scores.extend(path.tolist())
         cells += count
@@ -311,11 +378,25 @@ def reference_fold(panels, evidence, config, genetic_map, epsilon, *, fold, fold
             panel, evidence, columns, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
             copy_mass=copy_mass, law=law,
         )
+        del view
         sites.append(held_columns)
         laws.append(law)
     if not sites:
         return np.empty(0, dtype=np.int64), np.empty((n_samples, 0, 2), dtype=np.float32)
-    return np.concatenate(sites), np.concatenate(laws, axis=1)
+    if len(sites) == 1:
+        return sites[0], laws[0]
+    total_sites = sum(len(part) for part in sites)
+    out_sites = np.concatenate(sites)
+    out_laws = np.empty((n_samples, total_sites, 2), dtype=np.float32)
+    cursor = 0
+    for idx in range(len(laws)):
+        part = laws[idx]
+        laws[idx] = None
+        width = part.shape[1]
+        out_laws[:, cursor : cursor + width, :] = part
+        cursor += width
+        del part
+    return out_sites, out_laws
 
 
 def divisor_unit(
@@ -336,14 +417,16 @@ def divisor_unit(
             continue
         sites = panel.site_indices()
         view = _fold_view(
-            states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
+            states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder,
+            allele_misread, cache_held=False,
         )
         if not len(view[4]):
             continue
         score, path, count = _divisor_unit(
             panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-            copy_mass=copy_mass,
+            copy_mass=copy_mass, drop_held=True,
         )
+        del view
         scores.append(score)
         paths.append(path)
         cells += count
@@ -364,10 +447,13 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
         grid = sorted(set(config.divisor_grid))
         if len(grid) == 1:
             return ()
+    else:
+        grid = tuple(grid)
     reference = replace(config, reference_grid=True)
     folds = range(config.calibration_folds) if folds is None else folds
     totals = {(divisor, fold): [[], [], 0] for divisor in grid for fold in folds}
     panels = with_cohort(panels, evidence.loo_frequencies)
+    n_grid = len(grid)
     for panel in panels:
         states, bins = decoding_grid(panel, reference, genetic_map)
         if not bins.n_bins:
@@ -375,14 +461,15 @@ def divisor_scores(panels, evidence, config, genetic_map, epsilon, *, batch_samp
         sites = panel.site_indices()
         for fold in folds:
             view = _fold_view(
-                states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder, allele_misread
+                states, bins, sites, evidence, fold, config.calibration_folds, batch_samples, emission_builder,
+                allele_misread, cache_held=n_grid > 1,
             )
             if not len(view[4]):
                 continue
-            for divisor in grid:
+            for d_idx, divisor in enumerate(grid):
                 score, path, count = _divisor_unit(
                     panel, evidence, sites, reference, genetic_map, epsilon, batch_samples, reverse, view, divisor,
-                    copy_mass=copy_mass,
+                    copy_mass=copy_mass, drop_held=d_idx == n_grid - 1,
                 )
                 entry = totals[(divisor, fold)]
                 entry[0].append(score)

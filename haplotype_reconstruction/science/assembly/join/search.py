@@ -72,7 +72,7 @@ from ..parameters import (
 from . import emissions, objective
 from .alternatives import MAX_FAMILY_PANELS, bounded_family_panels
 from .beam import CartesianBeamFamily
-from .certify import PanelForwards
+from .certify import _BIRTH_CACHE_BYTES, PanelForwards, trim_forwards_cache
 from .count_step import (
     CountStep,
     JoinFounderGate,
@@ -190,28 +190,35 @@ __all__ = [
 
 
 def _materialize(description, selected, candidates):
-    """Panel after a same-count move (paths keep their slots)."""
+    """Panel after a same-count move (paths keep their slots; unchanged tuples retain identity)."""
     kind, *args = description
-    result = [list(path) for path in selected]
+    result = [path if type(path) is tuple else tuple(path) for path in selected]
     if kind == "replace":
         founder, candidate = args
-        result[founder] = list(candidates[candidate])
+        row = candidates[candidate]
+        result[founder] = row if type(row) is tuple else tuple(row)
     elif kind == "local":
         founder, block, hap = args
-        result[founder][block] = hap
+        row = list(result[founder])
+        row[block] = hap
+        result[founder] = tuple(row)
     elif kind == "onesided":
         first, second, boundary = args
-        result[first][boundary:] = selected[second][boundary:]
+        result[first] = result[first][:boundary] + result[second][boundary:]
     elif kind == "splice":
         first, second, boundary = args
-        result[first][boundary:], result[second][boundary:] = (result[second][boundary:], result[first][boundary:])
+        a, b = result[first], result[second]
+        result[first] = a[:boundary] + b[boundary:]
+        result[second] = b[:boundary] + a[boundary:]
     elif kind == "cycle":
         boundary, permutation = args
+        base = tuple(result)
         for first, second in enumerate(permutation):
-            result[first][boundary:] = selected[second][boundary:]
+            if first != second:
+                result[first] = base[first][:boundary] + base[second][boundary:]
     else:
         raise ValueError(kind)
-    return [tuple(path) for path in result]
+    return result
 
 
 class _AdmissibilityChecker:
@@ -245,7 +252,7 @@ class _AdmissibilityChecker:
         self.path_counts = path_counts
         self.base_dups = dups
 
-    def check(self, new) -> bool:
+    def check(self, new, changed=None) -> bool:
         k = self.k
         if len(new) != k:
             return False
@@ -253,7 +260,10 @@ class _AdmissibilityChecker:
             return True
         old = self.old
         exempt = self.exempt
-        changed = [i for i in range(k) if new[i] != old[i]]
+        if changed is None:
+            changed = [i for i in range(k) if new[i] is not old[i] and new[i] != old[i]]
+        else:
+            changed = [i for i in changed if new[i] is not old[i] and new[i] != old[i]]
         if not changed:
             return bool(exempt) or self.base_dups == 0
         path_counts = self.path_counts
@@ -360,19 +370,31 @@ def _saw_birth_trap(events, since: int) -> bool:
     return any(e.get("trap_indicators", 0) > 0 for e in events[since:] if e.get("stage") == "count_birth")
 
 
-def _saw_count_cap(events, since: int, likelihood: float) -> bool:
-    """True if a count/seed event in ``events[since:]`` truncated a candidate that could improve ``likelihood``."""
+def _saw_count_cap(events, since: int, likelihood: float, base_likelihood: float | None = None) -> bool:
+    """True if a count/seed event in ``events[since:]`` truncated a candidate or hit an approximate backstop."""
+    ref_base = likelihood if base_likelihood is None else base_likelihood
     for event in events[since:]:
         stage = event.get("stage")
         if stage == "count_birth" and event.get("birth_cap_reached"):
             return True
+        if stage == "count_death" and event.get("pure_drop_backstop"):
+            return True
         if stage == "count_seed":
+            if event.get("refit_limit_reached") or event.get("survivor_cap_reached"):
+                return True
+            refit = event.get("refit")
+            if isinstance(refit, list) and any(
+                isinstance(entry, Mapping)
+                and (entry.get("survivor_cap_reached") or entry.get("refit_limit_reached"))
+                for entry in refit
+            ):
+                return True
             settle = event.get("settle")
             if isinstance(settle, dict):
                 if settle.get("pure_drop_backstop"):
                     return True
                 if settle.get("skipped_settle_cap") and _improves(
-                    likelihood + float(event.get("likelihood_change", 0.0)), likelihood
+                    ref_base + float(event.get("likelihood_change", 0.0)), likelihood
                 ):
                     return True
     return False
@@ -475,7 +497,9 @@ _UNSAVED = frozenset(
         "candidate_array",
         "candidate_workspace",
         "forwards_cache",
+        "forwards_cache_bytes",
         "births_by_set",
+        "birth_cache_bytes",
         "_cache_lock",
         "sweep_forwards",
         "sweep_backstop",
@@ -1131,9 +1155,7 @@ class PanelSearch:
                 if found is None:
                     found = computed
                 self.forwards_cache[path_set] = found
-                limit = max(FORWARDS_KEPT, int(self.forwards_kept))
-                while len(self.forwards_cache) > limit:
-                    self.forwards_cache.pop(next(iter(self.forwards_cache)))
+                trim_forwards_cache(self, default_kept=FORWARDS_KEPT)
         while len(canon_req) and not np.all(found.wanted[canon_req]):
             self.claim()
             expanded = found.with_exclusions(found.wanted | canon_req)
@@ -1142,9 +1164,7 @@ class PanelSearch:
                 if current is None or current is found:
                     self.forwards_cache.pop(path_set, None)
                     self.forwards_cache[path_set] = expanded
-                    limit = max(FORWARDS_KEPT, int(self.forwards_kept))
-                    while len(self.forwards_cache) > limit:
-                        self.forwards_cache.pop(next(iter(self.forwards_cache)))
+                    trim_forwards_cache(self, default_kept=FORWARDS_KEPT)
                     found = expanded
                     break
                 found = current
@@ -1153,7 +1173,19 @@ class PanelSearch:
             if shared is None:
                 shared = found.births
             elif shared is not found.births:
-                shared.update(found.births)
+                n_samples = int(found.forward.shape[0])
+                birth_budget = getattr(self, "birth_cache_bytes", None)
+                if birth_budget is None:
+                    birth_budget = _BIRTH_CACHE_BYTES
+                max_entries = max(0, int(birth_budget) // (8 * n_samples)) if n_samples > 0 else 0
+                room = max_entries - len(shared)
+                if room > 0:
+                    for bkey, bval in found.births.items():
+                        if bkey not in shared:
+                            shared[bkey] = bval
+                            room -= 1
+                            if room <= 0:
+                                break
                 found.births = shared
             self.births_by_set[path_set] = shared
             while len(self.births_by_set) > self.birth_sets:
@@ -1225,10 +1257,12 @@ class PanelSearch:
             replaced=slots,
             splice_totals=splice_table,
             include_flat=slots is None,
+            max_birth_bytes=getattr(self, "birth_cache_bytes", None),
         )
         # A seed refit moves the seed and its copy freely (no novelty rule for any path while the
         # copies separate); its panel is settled by the count rule afterwards.
         exempt = frozenset() if slots is None else frozenset(range(len(panel)))
+        checker = _AdmissibilityChecker(panel, exempt)
         if slots is not None:
             replacing = moves.kind == REPLACE
             bounds[replacing & ~np.isin(moves.first_removed, list(slots))] = np.inf
@@ -1241,6 +1275,50 @@ class PanelSearch:
                 if np.any(flat_uncovered):
                     idx = np.flatnonzero(flat_uncovered)
                     bounds[idx[uncovered[moves.first_removed[idx]]]] = np.inf
+            pool_moves = moves.pool_moves
+            if pool_moves > 0 and moves.pool_slots is None:
+                # Pre-screen inadmissible replace(f, c) moves before sorting survivors: for c not in P,
+                # (P \ {f}) U {c} gives c a private cell iff c has a count-0 cell (valid for all f) or
+                # hits a count-1 cell uniquely owned by f (valid only for those f).
+                pool_paths = moves.pool_paths
+                n_pool = len(pool_paths)
+                k = len(panel)
+                shift = 1 if moves.pool_births else 0
+                pool_view = bounds[:pool_moves].reshape(n_pool, k + shift)
+                if checker.base_dups >= 2:
+                    pool_view[:, shift:] = np.inf
+                else:
+                    if checker.base_dups == 1:
+                        non_dup = np.fromiter(
+                            (checker.path_counts[p] < 2 for p in checker.old), dtype=np.bool_, count=k
+                        )
+                        pool_view[:, shift + np.flatnonzero(non_dup)] = np.inf
+                    has_new = np.zeros(n_pool, dtype=np.bool_)
+                    owner_tables: list[np.ndarray] = []
+                    for b in range(self.blocks):
+                        col_p = rows[:, b]
+                        col_c = pool_paths[:, b]
+                        dim = int(max(col_p.max(), col_c.max())) + 1
+                        cnt = np.bincount(col_p, minlength=dim)
+                        owner = np.full(dim, -1, dtype=np.int64)
+                        owner[col_p] = np.arange(k, dtype=np.int64)
+                        owner[cnt != 1] = -1
+                        has_new |= cnt[col_c] == 0
+                        owner_tables.append(owner)
+                    need = np.flatnonzero(~has_new)
+                    for start in range(0, len(need), 65536):
+                        chunk = need[start : start + 65536]
+                        saved_parts = []
+                        for b in range(self.blocks):
+                            ow = owner_tables[b][pool_paths[chunk, b]]
+                            valid = np.flatnonzero(ow >= 0)
+                            if len(valid):
+                                rows_v = chunk[valid]
+                                cols_v = shift + ow[valid]
+                                saved_parts.append((rows_v, cols_v, pool_view[rows_v, cols_v].copy()))
+                        pool_view[chunk, shift:] = np.inf
+                        for rows_v, cols_v, vals_v in saved_parts:
+                            pool_view[rows_v, cols_v] = vals_v
         combined = self.candidates if not pool_offset else self.candidates + list(pool)
         cache = {}
         sparse = dict(scores=0, samples=0)
@@ -1332,7 +1410,6 @@ class PanelSearch:
         )
         max_flat_scores = _CERTIFY_MAX_FLAT_BASE + _CERTIFY_MAX_FLAT_LOG * log_k
         caps: dict[str, bool] = {}
-        checker = _AdmissibilityChecker(panel, exempt)
         best_move, survivors, exact_scores = best_improvement(
             bounds,
             moves.canonical,
@@ -1905,7 +1982,10 @@ class PanelSearch:
             # A tier-1 stall: count decisions first (re-certification only once they are quiescent).
             stall_forwards = self.panel_forwards(self.selected)
             events_before = len(self.events)
+            ll_before = self.likelihood
             if count_step(self, stall_forwards):
+                if _saw_count_cap(self.events, events_before, self.likelihood, ll_before):
+                    loop.backstop_reached = True
                 loop.phase_sweeps = 0
                 continue
             stall_trap = _saw_birth_trap(self.events, events_before)
@@ -1922,7 +2002,10 @@ class PanelSearch:
                 # The pool grew: test only newly added paths for birth (deaths already ran on this panel).
                 if added_paths:
                     events_before = len(self.events)
+                    ll_before = self.likelihood
                     if count_step(self, stall_forwards, pool=added_paths):
+                        if _saw_count_cap(self.events, events_before, self.likelihood, ll_before):
+                            loop.backstop_reached = True
                         loop.phase_sweeps = 0
                         continue
                     stall_trap = stall_trap or _saw_birth_trap(self.events, events_before)
@@ -1951,12 +2034,22 @@ class PanelSearch:
                 if loop.seed_steps < _SEED_STEP_BACKSTOP:
                     loop.seed_steps += 1
                     events_before = len(self.events)
+                    ll_before = self.likelihood
                     if seed_step(self):
+                        if _saw_count_cap(self.events, events_before, self.likelihood, ll_before):
+                            loop.backstop_reached = True
                         loop.phase_sweeps = 0
                         continue
                     stall_capped = stall_capped or _saw_count_cap(self.events, events_before, self.likelihood)
                 else:
                     stall_capped = True
+                    self.events.append(
+                        dict(
+                            stage="seed_step_backstop",
+                            seed_steps=loop.seed_steps,
+                            panel_size=len(self.selected),
+                        )
+                    )
             # Pool saturation: certify only when no doubled quota up to the ladder top adds an
             # improving replacement or accepted birth. The top is 256 for every join; once a
             # move was accepted at the 256 rung (the quota reached it) the ladder climbs on to
@@ -1995,7 +2088,10 @@ class PanelSearch:
                     accepted = True
                 elif doubled:
                     events_before = len(self.events)
+                    ll_before = self.likelihood
                     if count_step(self, level_forwards, pool=doubled):
+                        if _saw_count_cap(self.events, events_before, self.likelihood, ll_before):
+                            loop.backstop_reached = True
                         self.count["ladder_births"] += 1
                         accepted = True
                     else:
@@ -2006,7 +2102,7 @@ class PanelSearch:
                     # No fresh sweep/backstop/quota budget and no improvement
                     # counter. The chosen neighbor must pass its own continuation.
                     continue
-                if t2_capped or stall_capped:
+                if t2_capped or stall_capped or loop.backstop_reached:
                     loop.backstop_reached = True
                 else:
                     loop.certified = True

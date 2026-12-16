@@ -78,8 +78,147 @@ from .switch_refine import (
     orient_zone_slice_from_posts,
     refine_sample_posteriors,
 )
-from .transmission_passages import transmission_breaks
+from .transmission_passages import _contiguous_slice, transmission_breaks
 from .window import site_windows
+
+# Checkpoint alpha/beta and stream block emissions when B exceeds this threshold in unrefined release.
+_CHAIN_CHECKPOINT_MIN_B = 64
+_PAIR_DOM_CHUNK = 256
+
+
+class _DenseChainCursor:
+    """Zero-copy cursor over materialized ``(alpha, beta)`` arrays."""
+
+    __slots__ = ("_alpha", "_beta")
+
+    def __init__(self, alpha: np.ndarray, beta: np.ndarray):
+        self._alpha = alpha
+        self._beta = beta
+
+    def alpha_at(self, b: int) -> np.ndarray:
+        return self._alpha[b]
+
+    def beta_at(self, b: int) -> np.ndarray:
+        return self._beta[b]
+
+    def alpha_slice(self, lo: int, hi: int) -> np.ndarray:
+        return self._alpha[lo:hi]
+
+    def beta_slice(self, lo: int, hi: int) -> np.ndarray:
+        return self._beta[lo:hi]
+
+
+class _DenseChain:
+    __slots__ = ("_cursor",)
+
+    def __init__(self, alpha: np.ndarray, beta: np.ndarray):
+        self._cursor = _DenseChainCursor(alpha, beta)
+
+    def cursor(self) -> _DenseChainCursor:
+        return self._cursor
+
+
+class _CheckpointedChainCursor:
+    """Per-worker cached slice reader reconstructing ``alpha`` / ``beta`` from ``O(sqrt(B))`` checkpoints."""
+
+    __slots__ = ("_chain", "_fci", "_fseg", "_bci", "_bseg")
+
+    def __init__(self, chain: _CheckpointedChain):
+        self._chain = chain
+        self._fci = -1
+        self._fseg: np.ndarray | None = None
+        self._bci = -1
+        self._bseg: np.ndarray | None = None
+
+    def _fwd_seg(self, ci: int) -> np.ndarray:
+        if self._fci == ci and self._fseg is not None:
+            return self._fseg
+        ch = self._chain
+        seg_lo = ci * ch.stride
+        seg_hi = min(ch.B, seg_lo + ch.stride)
+        seg = np.empty((seg_hi - seg_lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
+        seg[0] = ch.chk_alpha[ci]
+        if seg_hi - seg_lo > 1:
+            seg[1:] = kernels.forward_from(seg[0], ch.em, ch.T0, ch.T1, ch.TG, seg_lo + 1, seg_hi)
+        self._fci = ci
+        self._fseg = seg
+        return seg
+
+    def _bwd_seg(self, ci: int) -> np.ndarray:
+        if self._bci == ci and self._bseg is not None:
+            return self._bseg
+        ch = self._chain
+        seg_lo = ci * ch.stride
+        seg_hi = min(ch.B, seg_lo + ch.stride)
+        seg = np.empty((seg_hi - seg_lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
+        seg[-1] = ch.chk_beta[ci]
+        if seg_hi - seg_lo > 1:
+            seg[:-1] = kernels.backward_to(seg[-1], ch.em, ch.T0, ch.T1, ch.TG, seg_lo, seg_hi - 1, ch.all_true)
+        self._bci = ci
+        self._bseg = seg
+        return seg
+
+    def alpha_at(self, b: int) -> np.ndarray:
+        st = self._chain.stride
+        return self._fwd_seg(b // st)[b % st]
+
+    def beta_at(self, b: int) -> np.ndarray:
+        st = self._chain.stride
+        return self._bwd_seg(b // st)[b % st]
+
+    def alpha_slice(self, lo: int, hi: int) -> np.ndarray:
+        ch = self._chain
+        if lo >= hi:
+            return np.empty((0, ch.n0, ch.n1, ch.G), dtype=np.float64)
+        st = ch.stride
+        ci0, ci1 = lo // st, (hi - 1) // st
+        if ci0 == ci1:
+            base = ci0 * st
+            return self._fwd_seg(ci0)[lo - base : hi - base]
+        out = np.empty((hi - lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
+        pos = 0
+        for ci in range(ci0, ci1 + 1):
+            base = ci * st
+            s_lo, s_hi = max(lo, base) - base, min(hi, base + st) - base
+            w = s_hi - s_lo
+            out[pos : pos + w] = self._fwd_seg(ci)[s_lo:s_hi]
+            pos += w
+        return out
+
+    def beta_slice(self, lo: int, hi: int) -> np.ndarray:
+        ch = self._chain
+        if lo >= hi:
+            return np.empty((0, ch.n0, ch.n1, ch.G), dtype=np.float64)
+        st = ch.stride
+        ci0, ci1 = lo // st, (hi - 1) // st
+        if ci0 == ci1:
+            base = ci0 * st
+            return self._bwd_seg(ci0)[lo - base : hi - base]
+        out = np.empty((hi - lo, ch.n0, ch.n1, ch.G), dtype=np.float64)
+        for ci in range(ci1, ci0 - 1, -1):
+            base = ci * st
+            s_lo, s_hi = max(lo, base) - base, min(hi, base + st) - base
+            dst_lo = base + s_lo - lo
+            out[dst_lo : dst_lo + (s_hi - s_lo)] = self._bwd_seg(ci)[s_lo:s_hi]
+        return out
+
+
+class _CheckpointedChain:
+    __slots__ = ("chk_alpha", "chk_beta", "stride", "em", "T0", "T1", "TG", "B", "n0", "n1", "G", "all_true")
+
+    def __init__(self, chk_alpha, chk_beta, stride: int, em, T0, T1, TG):
+        self.chk_alpha = chk_alpha
+        self.chk_beta = chk_beta
+        self.stride = int(stride)
+        self.em = em
+        self.T0 = T0
+        self.T1 = T1
+        self.TG = TG
+        self.B, self.n0, self.n1, self.G = (int(d) for d in em.shape)
+        self.all_true = np.ones((self.n0, self.n1), dtype=np.bool_)
+
+    def cursor(self) -> _CheckpointedChainCursor:
+        return _CheckpointedChainCursor(self)
 
 
 @dataclass(frozen=True)
@@ -245,7 +384,7 @@ def _site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, flips, lo=0, 
         return kernels.site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, *flips, allele_misread)
     window = None if shared is None else shared.get((lo, hi))
     if window is None:
-        window = (np.ascontiguousarray(alleles[:, lo:hi]), np.ascontiguousarray(flips[0][:, lo:hi]))
+        window = (_contiguous_slice(alleles, lo, hi, allow_f=True), _contiguous_slice(flips[0], lo, hi))
     return kernels.site_posteriors(
         post,
         site_bin[lo:hi],
@@ -254,7 +393,7 @@ def _site_posteriors(post, site_bin, alleles, gl, cohort, epsilon, flips, lo=0, 
         cohort,
         epsilon,
         window[1],
-        *(np.ascontiguousarray(a[:, lo:hi]) for a in flips[1:]),
+        *(_contiguous_slice(a, lo, hi) for a in flips[1:]),
         allele_misread,
     )
 
@@ -311,33 +450,44 @@ def _piece_orientation(
         y_err = float(yield_ctx.error[sample])
         y_het = float(yield_ctx.het[sample])
         y_inv = yield_ctx.inverse
-    for left, right in site_windows(site_bin, lo, hi, window=RELEASE_WINDOW) if windowed else ((lo, hi),):
+    win_size = max(1, int(RELEASE_WINDOW))
+    windows = site_windows(site_bin, lo, hi, window=win_size) if (windowed or (hi - lo) > win_size) else ((lo, hi),)
+    for left, right in windows:
         local = site_bin[left:right] - lo_bin
-        window_alleles = np.ascontiguousarray(alleles[:, left:right])
-        window_flips = tuple(np.ascontiguousarray(a[:, left:right]) for a in flips)
-        window_gl = gl[left:right]
-        law = dosage_window(None, left, right)
-        label_only = kernels.site_posteriors(
-            lp, local, window_alleles, window_gl, law, 0.0, *window_flips, allele_misread
+        al_view = alleles if (left == 0 and right == alleles.shape[1]) else alleles[:, left:right]
+        span_contig = (al_view.flags.c_contiguous or al_view.flags.f_contiguous) and all(
+            (a if (left == 0 and right == a.shape[1]) else a[:, left:right]).flags.c_contiguous for a in flips
         )
-        if y_active and bool(np.any(y_slot[left:right] >= 0)):
-            patch_site_posteriors_yield(
-                label_only,
-                lp,
-                local,
-                window_alleles,
-                window_gl,
-                law,
-                0.0,
-                window_flips,
-                allele_misread,
-                y_slot[left:right],
-                y_rho,
-                y_counts,
-                y_err,
-                y_het,
-                y_inv,
+        if (right - left) <= win_size or (span_contig and not windowed):
+            window_alleles = _contiguous_slice(alleles, left, right, allow_f=True)
+            window_flips = tuple(_contiguous_slice(a, left, right) for a in flips)
+            window_gl = gl[left:right]
+            law = dosage_window(None, left, right)
+            label_only = kernels.site_posteriors(
+                lp, local, window_alleles, window_gl, law, 0.0, *window_flips, allele_misread
             )
+            if y_active and bool(np.any(y_slot[left:right] >= 0)):
+                patch_site_posteriors_yield(
+                    label_only, lp, local, window_alleles, window_gl, law, 0.0, window_flips, allele_misread,
+                    y_slot[left:right], y_rho, y_counts, y_err, y_het, y_inv,
+                )
+        else:
+            # Sub-chunk oversized single bins when contiguous copies are required so per-worker scratch stays bounded.
+            label_only = np.empty((4, right - left), dtype=np.float64)
+            for s_lo in range(left, right, win_size):
+                s_hi = min(right, s_lo + win_size)
+                loc_s = local[s_lo - left : s_hi - left]
+                w_al = _contiguous_slice(alleles, s_lo, s_hi, allow_f=True)
+                w_fl = tuple(_contiguous_slice(a, s_lo, s_hi) for a in flips)
+                w_gl = gl[s_lo:s_hi]
+                law_s = dosage_window(None, s_lo, s_hi)
+                out_s = kernels.site_posteriors(lp, loc_s, w_al, w_gl, law_s, 0.0, *w_fl, allele_misread)
+                if y_active and bool(np.any(y_slot[s_lo:s_hi] >= 0)):
+                    patch_site_posteriors_yield(
+                        out_s, lp, loc_s, w_al, w_gl, law_s, 0.0, w_fl, allele_misread,
+                        y_slot[s_lo:s_hi], y_rho, y_counts, y_err, y_het, y_inv,
+                    )
+                label_only[:, s_lo - left : s_hi - left] = out_s
         first_l, last_l = int(local[0]), int(local[-1]) + 1
         orientation[first_l:last_l] = bin_orientation(label_only, local - first_l, tau_g, last_l - first_l)
     return orientation
@@ -462,11 +612,13 @@ def compute_parent_state_only(
     flips = sample_flips(model, n, ctx)
     alpha, beta = kernels.chain_messages(em, T0, T1, TG)
     post = kernels.posterior_bins(alpha, beta)
-    gposts = label_pair_posterior(post, tables.labels0, tables.labels1, S)
+    # Free-free slots (kinds == (0, 0)) map identity slot_label(0, ..., s) == s; reuse post without a 29 MiB copy.
+    gposts = post if not bool(np.any(tables.kinds == 1)) else label_pair_posterior(post, tables.labels0, tables.labels1, S)
     eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
     _, _, parent_state = refine_sample_posteriors(
         model, n, tables, alpha, beta, post, gposts, flips, ctx.site_bin, ctx.site_alleles,
         ctx.site_gl, ctx.site_cohort, eps_rel, ctx.allele_misread, refine, yield_ctx=ctx.yield_ctx,
+        return_zones=False,
     )
     assert parent_state is not None
     return parent_state
@@ -491,9 +643,7 @@ def release_sample_with_refine(
     tau_g, tau_p, tau_s = config.genotype_posterior, config.phase_posterior, config.set_posterior
     eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
     B, S = model.B, model.S
-    tables = release_tables(model, n)
-    em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
-    labs0, labs1, kinds = tables.labels0, tables.labels1, tables.kinds
+    kinds = model.kinds(n)
     anchored_by_parent = bool(np.any(kinds == 1))
     children = len(model.child_tracks[n])
     gauge = not anchored_by_parent and children == 0
@@ -507,14 +657,43 @@ def release_sample_with_refine(
     het_bins = np.flatnonzero(map0 != map1)
     partitioned = gauge and len(het_bins) > 0
     framed = not anchored_by_parent and children > 0 and len(het_bins) > 0
-    alpha = beta = None
-    if partitioned or framed or refine is not None:
-        # The anchored posteriors and switch-zone refinement below reuse the unanchored chain's messages.
-        alpha, beta = kernels.chain_messages(em, T0, T1, TG)
-        post = kernels.posterior_bins(alpha, beta)
+    tables = em = T0 = T1 = TG = labs0 = labs1 = None
+    alpha = beta = post = None
+    chain_source: _DenseChain | _CheckpointedChain | None = None
+    chain: np.ndarray | None = None
+    if not (partitioned or framed) and refine is None and B > _CHAIN_CHECKPOINT_MIN_B:
+        gposts, raw_chain = kernels.forward_backward_stream(
+            n, kinds, model.parents(n), model.E, model.X, model.V, model.par,
+            model.release_desc[n], model.child_tracks[n], np.full_like(model.mark, -1),
+            S, model.lstay, model.lmove, model.mstay, model.mmove,
+            model.ain, model.astay, model.bout, model.init_copy, model.init_bottom, model.ldest,
+            bool(ctx.chain), model.bstay,
+        )
+        chain = raw_chain if ctx.chain else None
     else:
-        post = kernels.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
-    gposts = label_pair_posterior(post, labs0, labs1, S)
+        tables = release_tables(model, n)
+        em, T0, T1, TG = tables.emissions, tables.transition0, tables.transition1, tables.gauge_transition
+        labs0, labs1 = tables.labels0, tables.labels1
+        if (partitioned or framed) and refine is None and B > _CHAIN_CHECKPOINT_MIN_B:
+            chk_a, chk_b, post, stride = kernels.chain_checkpoints(em, T0, T1, TG)
+            chain_source = _CheckpointedChain(chk_a, chk_b, int(stride), em, T0, T1, TG)
+        elif partitioned or framed or refine is not None:
+            # The anchored posteriors and switch-zone refinement below reuse the unanchored chain's messages.
+            alpha, beta = kernels.chain_messages(em, T0, T1, TG)
+            post = kernels.posterior_bins(alpha, beta)
+            if partitioned or framed:
+                chain_source = _DenseChain(alpha, beta)
+        else:
+            post = kernels.forward_backward(em, T0, T1, TG, -1, np.ones((1, 1), dtype=np.bool_))
+        # Free-free slots (not anchored_by_parent) satisfy slot_label == s; reuse post directly (unmutated below).
+        gposts = post if not anchored_by_parent else label_pair_posterior(post, labs0, labs1, S)
+        if ctx.chain:
+            chain = np.full((2, 2, B), np.nan, dtype=np.float64)
+            for k in (0, 1):
+                if kinds[k] == 1:
+                    source = post.sum(axis=2 - k)  # [B, n_k]: homologue k's state marginal
+                    chain[k, 0] = source[:, 0]
+                    chain[k, 1] = source[:, 1]
     # Windows contain complete bins, so every output slice and median is independent.
     windows = (
         tuple(site_windows(site_bin, window=RELEASE_WINDOW))
@@ -584,9 +763,12 @@ def release_sample_with_refine(
                 for bounds in windows:
                     _count_het_window(bounds)
         if S >= 2 and B > 0:
-            sym_gp = gposts + gposts.transpose(0, 2, 1)
             iu, iv = np.triu_indices(S, 1)
-            pair_dom = sym_gp[:, iu, iv].max(axis=1)
+            pair_dom = np.empty(B, dtype=np.float64)
+            for b0 in range(0, B, _PAIR_DOM_CHUNK):
+                b1 = min(B, b0 + _PAIR_DOM_CHUNK)
+                gp_c = gposts[b0:b1]
+                pair_dom[b0:b1] = (gp_c[:, iu, iv] + gp_c[:, iv, iu]).max(axis=1)
         else:
             pair_dom = np.zeros(B, dtype=np.float64)
         n0, n1, G = em.shape[1:]
@@ -612,6 +794,8 @@ def release_sample_with_refine(
             # (backward_to) until the continuation test fails on either side, pushing remaining sub-intervals
             # onto a stack (B-224).
             start0, hard0 = bounds
+            assert chain_source is not None
+            cursor = chain_source.cursor()
             breaks = [start0] if start0 > 0 else []
             stack = [(start0, hard0)]
             while stack:
@@ -623,8 +807,9 @@ def release_sample_with_refine(
                     continue
                 first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
                 mask = anchor_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
-                last_r = kernels.restricted(alpha[anchor], mask)
-                posts[anchor] = anchored(last_r[None], beta[anchor : anchor + 1], anchor, anchor + 1)[0]
+                last_r = kernels.restricted(cursor.alpha_at(anchor), mask)
+                anc_beta = cursor.beta_at(anchor)
+                posts[anchor] = anchored(last_r[None], anc_beta[None], anchor, anchor + 1)[0]
 
                 # Expand RIGHT from anchor + 1 up to hi_iv
                 right_stop = hi_iv
@@ -634,7 +819,7 @@ def release_sample_with_refine(
                 while cur_lo < hi_iv:
                     cur_hi = min(hi_iv, cur_lo + width)
                     forward = kernels.forward_from(last_fwd, em, T0, T1, TG, cur_lo, cur_hi)
-                    lp = anchored(forward, beta[cur_lo:cur_hi], cur_lo, cur_hi)
+                    lp = anchored(forward, cursor.beta_slice(cur_lo, cur_hi), cur_lo, cur_hi)
                     orientation = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n,
@@ -654,13 +839,13 @@ def release_sample_with_refine(
                 # Expand LEFT from anchor down to lo_iv
                 left_stop = lo_iv
                 cur_hi = anchor
-                last_bwd = beta[anchor]
+                last_bwd = anc_beta
                 cur_mask = mask
                 width = 1
                 while cur_hi > lo_iv:
                     cur_lo = max(lo_iv, cur_hi - width)
                     backward = kernels.backward_to(last_bwd, em, T0, T1, TG, cur_lo, cur_hi, cur_mask)
-                    lp = anchored(alpha[cur_lo:cur_hi], backward, cur_lo, cur_hi)
+                    lp = anchored(cursor.alpha_slice(cur_lo, cur_hi), backward, cur_lo, cur_hi)
                     orientation = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n,
@@ -709,6 +894,8 @@ def release_sample_with_refine(
 
         def framed_interval(bounds):
             start0, hard0 = bounds
+            assert chain_source is not None
+            cursor = chain_source.cursor()
             breaks = [start0] if start0 > 0 else []
             pieces: list[tuple[int, int]] = []
             stack = [(start0, hard0)]
@@ -721,15 +908,17 @@ def release_sample_with_refine(
                     continue
                 first_site, end_site = np.searchsorted(site_bin, (anchor, anchor + 1))
                 mask = frame_mask(gposts[anchor], labs0[anchor], labs1[anchor], alleles[:, first_site:end_site])
-                last_maj = kernels.restricted(alpha[anchor], mask)
-                z_maj = float(np.logaddexp.reduce((last_maj + beta[anchor]).ravel()))
+                anc_alpha = cursor.alpha_at(anchor)
+                anc_beta = cursor.beta_at(anchor)
+                last_maj = kernels.restricted(anc_alpha, mask)
+                z_maj = float(np.logaddexp.reduce((last_maj + anc_beta).ravel()))
                 minority = np.ascontiguousarray(~mask)
                 has_minor = bool(minority.any())
                 last_min = None
                 weight = 1.0
                 if has_minor:
-                    last_min = kernels.restricted(alpha[anchor], minority)
-                    z_min = float(np.logaddexp.reduce((last_min + beta[anchor]).ravel()))
+                    last_min = kernels.restricted(anc_alpha, minority)
+                    z_min = float(np.logaddexp.reduce((last_min + anc_beta).ravel()))
                     if not np.isfinite(z_min):
                         has_minor = False
                     elif not np.isfinite(z_maj):
@@ -740,9 +929,9 @@ def release_sample_with_refine(
                 def _mix(maj_p, min_p):
                     return weight * maj_p + (1.0 - weight) * min_p.transpose(0, 2, 1)
 
-                anc_p = anchored(last_maj[None], beta[anchor : anchor + 1], anchor, anchor + 1)
+                anc_p = anchored(last_maj[None], anc_beta[None], anchor, anchor + 1)
                 if has_minor:
-                    anc_min = anchored(last_min[None], beta[anchor : anchor + 1], anchor, anchor + 1)
+                    anc_min = anchored(last_min[None], anc_beta[None], anchor, anchor + 1)
                     anc_p = _mix(anc_p, anc_min)
                 posts[anchor] = anc_p[0]
                 framed_orientation[anchor : anchor + 1] = _piece_orientation(
@@ -759,10 +948,11 @@ def release_sample_with_refine(
                 while cur_lo < hi_iv:
                     cur_hi = min(hi_iv, cur_lo + width)
                     fwd_maj = kernels.forward_from(fwd_maj_prev, em, T0, T1, TG, cur_lo, cur_hi)
-                    lp = anchored(fwd_maj, beta[cur_lo:cur_hi], cur_lo, cur_hi)
+                    beta_sl = cursor.beta_slice(cur_lo, cur_hi)
+                    lp = anchored(fwd_maj, beta_sl, cur_lo, cur_hi)
                     if has_minor:
                         fwd_min = kernels.forward_from(fwd_min_prev, em, T0, T1, TG, cur_lo, cur_hi)
-                        lp = _mix(lp, anchored(fwd_min, beta[cur_lo:cur_hi], cur_lo, cur_hi))
+                        lp = _mix(lp, anchored(fwd_min, beta_sl, cur_lo, cur_hi))
                     orient_chunk = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n,
@@ -787,18 +977,19 @@ def release_sample_with_refine(
                 # Expand LEFT from anchor down to lo_iv
                 left_stop = lo_iv
                 cur_hi = anchor
-                bwd_maj_prev = beta[anchor]
-                bwd_min_prev = beta[anchor]
+                bwd_maj_prev = anc_beta
+                bwd_min_prev = anc_beta
                 cur_mask_maj = mask
                 cur_mask_min = minority
                 width = 1
                 while cur_hi > lo_iv:
                     cur_lo = max(lo_iv, cur_hi - width)
                     bwd_maj = kernels.backward_to(bwd_maj_prev, em, T0, T1, TG, cur_lo, cur_hi, cur_mask_maj)
-                    lp = anchored(alpha[cur_lo:cur_hi], bwd_maj, cur_lo, cur_hi)
+                    alpha_sl = cursor.alpha_slice(cur_lo, cur_hi)
+                    lp = anchored(alpha_sl, bwd_maj, cur_lo, cur_hi)
                     if has_minor:
                         bwd_min = kernels.backward_to(bwd_min_prev, em, T0, T1, TG, cur_lo, cur_hi, cur_mask_min)
-                        lp = _mix(lp, anchored(alpha[cur_lo:cur_hi], bwd_min, cur_lo, cur_hi))
+                        lp = _mix(lp, anchored(alpha_sl, bwd_min, cur_lo, cur_hi))
                     orient_chunk = _piece_orientation(
                         lp, site_bin, alleles, gl, flips, tau_g, cur_lo, cur_hi, windowed, ctx.allele_misread,
                         yield_ctx=yctx, sample=n,
@@ -851,13 +1042,18 @@ def release_sample_with_refine(
         assert alpha is not None and beta is not None
         prop_bin, zones, parent_state = refine_sample_posteriors(
             model, n, tables, alpha, beta, post, gposts, flips, site_bin, alleles, gl, cohort,
-            eps_rel, ctx.allele_misread, refine, yield_ctx=yctx,
+            eps_rel, ctx.allele_misread, refine, yield_ctx=yctx, lazy_zones=True,
         )
         ord_bin = prop_bin if anchored_by_parent else posts
     else:
         prop_bin = gposts
         ord_bin = posts
-    alpha = beta = None  # the chain messages are not read below
+    # Release block-factor tables, chain messages and state posteriors before site release & transmission_breaks.
+    tables = em = T0 = T1 = TG = labs0 = labs1 = alpha = beta = post = chain_source = None
+    if not (partitioned or framed) and prop_bin is not gposts and ord_bin is not gposts:
+        gposts = None
+        if not (children and not anchored_by_parent and len(ctx.tie_bins)):
+            posts = None
 
     ties = ctx.tie_bins
     if framed and len(ties):
@@ -936,33 +1132,41 @@ def release_sample_with_refine(
             for s_lo, s_hi, z_gp in zones[z_lo:z_hi]:
                 ov_lo = max(left, s_lo)
                 ov_hi = min(right, s_hi)
-                w_ov = ov_hi - ov_lo
-                idx = np.arange(w_ov, dtype=np.int64)
-                z_slice = np.require(z_gp[ov_lo - s_lo : ov_hi - s_lo], dtype=np.float64, requirements=("C", "W"))
-                al_ov = np.require(alleles[:, ov_lo:ov_hi], dtype=np.int8, requirements=("C", "W"))
-                gl_ov = np.require(gl[ov_lo:ov_hi], dtype=np.float32, requirements=("C", "W"))
-                lw_ov = np.require(law[ov_lo - left : ov_hi - left], dtype=np.float64, requirements=("C", "W"))
-                fl_ov = np.require(flips_all[:, ov_lo:ov_hi], dtype=np.float64, requirements=("C", "W"))
-                os_ov = np.require(own_state[:, ov_lo:ov_hi], dtype=np.int64, requirements=("C", "W"))
-                of_ov = np.require(own_flip[:, ov_lo:ov_hi], dtype=np.float64, requirements=("C", "W"))
-                out_g = kernels.site_posteriors(
-                    z_slice, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
-                )
-                ov_has_yield = y_active and bool(np.any(y_slot[ov_lo:ov_hi] >= 0))
-                if ov_has_yield:
-                    _patch_yield(out_g, z_slice, idx, al_ov, gl_ov, lw_ov, (fl_ov, os_ov, of_ov), ov_lo, ov_hi)
-                dst = slice(ov_lo - left, ov_hi - left)
-                genotype[:, dst] = out_g
-                if partitioned or framed:
-                    z_ord = orient_zone_slice_from_posts(
-                        z_slice, posts, site_bin[ov_lo:ov_hi], frame_breaks, _cache=orient_cache
+                if ov_hi <= ov_lo:
+                    continue
+                is_dense_zone = isinstance(z_gp, np.ndarray)
+                step = ov_hi - ov_lo if is_dense_zone else max(1, int(z_gp.chunk_size))
+                sub_lo = ov_lo
+                while sub_lo < ov_hi:
+                    sub_hi = ov_hi if is_dense_zone else min(ov_hi, s_lo + ((sub_lo - s_lo) // step + 1) * step)
+                    w_ov = sub_hi - sub_lo
+                    idx = np.arange(w_ov, dtype=np.int64)
+                    z_slice = np.require(z_gp[sub_lo - s_lo : sub_hi - s_lo], dtype=np.float64, requirements=("C", "W"))
+                    al_ov = np.require(alleles[:, sub_lo:sub_hi], dtype=np.int8, requirements=("C", "W"))
+                    gl_ov = np.require(gl[sub_lo:sub_hi], dtype=np.float32, requirements=("C", "W"))
+                    lw_ov = np.require(law[sub_lo - left : sub_hi - left], dtype=np.float64, requirements=("C", "W"))
+                    fl_ov = np.require(flips_all[:, sub_lo:sub_hi], dtype=np.float64, requirements=("C", "W"))
+                    os_ov = np.require(own_state[:, sub_lo:sub_hi], dtype=np.int64, requirements=("C", "W"))
+                    of_ov = np.require(own_flip[:, sub_lo:sub_hi], dtype=np.float64, requirements=("C", "W"))
+                    out_g = kernels.site_posteriors(
+                        z_slice, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
                     )
-                    out_o = kernels.site_posteriors(
-                        z_ord, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
-                    )
+                    ov_has_yield = y_active and bool(np.any(y_slot[sub_lo:sub_hi] >= 0))
                     if ov_has_yield:
-                        _patch_yield(out_o, z_ord, idx, al_ov, gl_ov, lw_ov, (fl_ov, os_ov, of_ov), ov_lo, ov_hi)
-                    ordered[:, dst] = out_o
+                        _patch_yield(out_g, z_slice, idx, al_ov, gl_ov, lw_ov, (fl_ov, os_ov, of_ov), sub_lo, sub_hi)
+                    dst = slice(sub_lo - left, sub_hi - left)
+                    genotype[:, dst] = out_g
+                    if partitioned or framed:
+                        z_ord = orient_zone_slice_from_posts(
+                            z_slice, posts, site_bin[sub_lo:sub_hi], frame_breaks, _cache=orient_cache
+                        )
+                        out_o = kernels.site_posteriors(
+                            z_ord, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
+                        )
+                        if ov_has_yield:
+                            _patch_yield(out_o, z_ord, idx, al_ov, gl_ov, lw_ov, (fl_ov, os_ov, of_ov), sub_lo, sub_hi)
+                        ordered[:, dst] = out_o
+                    sub_lo = sub_hi
         kernels.site_calls(
             genotype, ordered, tau_g, tau_p, calls[left:right], undetermined[left:right],
             None if scores is None else scores[:, left:right],
@@ -973,20 +1177,13 @@ def release_sample_with_refine(
     else:
         for bounds in windows:
             release_sites(bounds)
+    prop_bin = ord_bin = posts = gposts = zones = orient_cache = None  # type: ignore[assignment]
     passage_cuts = transmission_breaks(model, n, ctx, flips)
     if passage_cuts:
         cut_bins = np.zeros(B, dtype=bool)
         cut_bins[set_breaks] = True
         cut_bins[list(passage_cuts)] = True
         set_breaks = np.flatnonzero(cut_bins).tolist()
-    chain = None
-    if ctx.chain:
-        chain = np.full((2, 2, B), np.nan, dtype=np.float64)
-        for k in (0, 1):
-            if kinds[k] == 1:
-                source = post.sum(axis=2 - k)  # [B, n_k]: homologue k's state marginal
-                chain[k, 0] = source[:, 0]
-                chain[k, 1] = source[:, 1]
     return SampleRelease(calls, undetermined, tuple(set_breaks), scores, chain), parent_state
 
 

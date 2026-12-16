@@ -169,7 +169,10 @@ def run_status(
             pass  # Let check_layout() report a mismatched container header as unsupported_release.
         store.check_layout()
         for name in store.contig_names():
-            load_index(store.contig(name))
+            try:
+                load_index(store.contig(name))
+            except ValueError:
+                pass  # Retain healthy contigs; the per-contig loop reports mismatched headers cleanly.
         manifest = store.manifest("run")
         if manifest is None:
             raise OSError(f"{directory}: run has not been initialized; use haplotypes init")

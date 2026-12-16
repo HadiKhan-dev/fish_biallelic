@@ -42,7 +42,7 @@ def format_masses(masses: np.ndarray, *, slice_major: bool) -> np.ndarray:
         return masses
     n_slices, n_samples, width, n_bins = masses.shape
     if n_slices == 0:
-        return np.zeros((0, 0, n_bins), dtype=np.float64)
+        return np.zeros((n_samples, 0, n_bins), dtype=np.float64)
     if n_samples == 0:
         return np.zeros((0, n_slices * width, n_bins), dtype=np.float64)
     if n_slices == 1:
@@ -90,7 +90,7 @@ def apply_bin(matrix, s, p, b, swap, perm, v, out, work, backward):
     width = len(v)
     oriented, target = v, out
     if swap:
-        oriented, target = work[3], work[2]
+        oriented, target = work[3, :width], work[2, :width]
         for j in range(width):
             oriented[j] = v[perm[j]]
     if backward:
@@ -169,7 +169,11 @@ def prepare_edge_probs(transition, fidelity_edges, share):
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
 def alloc_chain_outputs(n_samples, n_labels, n_bins, want_masses, emission_masses, label_masses,
                         bin_likelihood, need_stats):
-    """Allocate the 14 zero-initialised output arrays of scalar and read-class forward-backward kernels."""
+    """Allocate the 14 zero-initialised output arrays of scalar and read-class forward-backward kernels.
+
+    When all three mass flags are ``False`` (``n_slices == 0``), the mass array has unified shape
+    ``(0, 0, n_labels * n_labels, n_bins)``.
+    """
     n_edges = max(n_bins - 1, 0)
     n_slices = int(want_masses) + int(label_masses) + int(emission_masses)
     return (
@@ -484,8 +488,12 @@ def _scalar_emit_scale(emissions, em_compact, em_label, em_bin, sample, bin_inde
         return 0.0
     if scale > 0.0:
         inv_scale = 1.0 / scale
-        for p in range(n_pairs):
-            dst[p, 0] *= inv_scale
+        if math.isfinite(inv_scale):
+            for p in range(n_pairs):
+                dst[p, 0] *= inv_scale
+        else:
+            for p in range(n_pairs):
+                dst[p, 0] /= scale
         return top + math.log(scale)
     return -np.inf
 
@@ -555,9 +563,14 @@ def _read_emit_fwd(emissions, em_idx, read, read_log, pair_unordered, pair_swap,
     scale = _scale_read_rows(dst_row, logs, top, perm, n, n_classes, sym, False, True)
     if scale > 0.0:
         inv_scale = 1.0 / scale
-        for p in range(n * n):
-            for j in range(n_classes):
-                dst_row[p, j] *= inv_scale
+        if math.isfinite(inv_scale):
+            for p in range(n * n):
+                for j in range(n_classes):
+                    dst_row[p, j] *= inv_scale
+        else:
+            for p in range(n * n):
+                for j in range(n_classes):
+                    dst_row[p, j] /= scale
         return top + math.log(scale)
     return -np.inf
 
@@ -742,16 +755,28 @@ def _fb_backward_step(sample, bin_index, edge_base, n_pairs, seg_fwd_flat, fwd_b
             if labels[p % n] == background:
                 bg_at_edge += acc
         if norm > 0.0:
-            sc = (2.0 if sym else 1.0) / norm
-            label_changes[sample, edge] = ch * sc
-            background_stays[sample, edge] = sb * sc
-            background_bins[sample, edge] = bg_at_edge / norm
-            starts[sample, edge] = rs * sc
-            ends[sample, edge] = re * sc
-            kept_faithful[sample, edge] = kf * sc
-            kept_error[sample, edge] = ke * sc
-            into_error[sample] += ee * sc
-            into_faithful[sample] += ef * sc
+            sym_fac = 2.0 if sym else 1.0
+            sc = sym_fac / norm
+            if math.isfinite(sc):
+                label_changes[sample, edge] = ch * sc
+                background_stays[sample, edge] = sb * sc
+                background_bins[sample, edge] = bg_at_edge / norm
+                starts[sample, edge] = rs * sc
+                ends[sample, edge] = re * sc
+                kept_faithful[sample, edge] = kf * sc
+                kept_error[sample, edge] = ke * sc
+                into_error[sample] += ee * sc
+                into_faithful[sample] += ef * sc
+            else:
+                label_changes[sample, edge] = (ch / norm) * sym_fac
+                background_stays[sample, edge] = (sb / norm) * sym_fac
+                background_bins[sample, edge] = bg_at_edge / norm
+                starts[sample, edge] = (rs / norm) * sym_fac
+                ends[sample, edge] = (re / norm) * sym_fac
+                kept_faithful[sample, edge] = (kf / norm) * sym_fac
+                kept_error[sample, edge] = (ke / norm) * sym_fac
+                into_error[sample] += (ee / norm) * sym_fac
+                into_faithful[sample] += (ef / norm) * sym_fac
     else:
         for y2 in range(n):
             transposed_sum(stage_flat, y2 * n_classes, row_stride, new_bwd_flat, y2 * n_classes, row_stride,
@@ -763,9 +788,14 @@ def _fb_backward_step(sample, bin_index, edge_base, n_pairs, seg_fwd_flat, fwd_b
             scale += new_backward[p, c]
     if scale > 0.0:
         inv_scale = 1.0 / scale
-        for p in range(n_pairs):
-            for c in range(n_classes):
-                backward[p, c] = new_backward[p, c] * inv_scale
+        if math.isfinite(inv_scale):
+            for p in range(n_pairs):
+                for c in range(n_classes):
+                    backward[p, c] = new_backward[p, c] * inv_scale
+        else:
+            for p in range(n_pairs):
+                for c in range(n_classes):
+                    backward[p, c] = new_backward[p, c] / scale
     else:
         for p in range(n_pairs):
             for c in range(n_classes):
@@ -840,8 +870,12 @@ def chain_fb_sample(sample, em_pack, read_pack, model_pack, outputs,
                 seg_fwd[0, p, 0] = 0.0
         if scale > 0.0:
             inv_s = 1.0 / scale
-            for p in range(n_pairs):
-                seg_fwd[0, p, 0] *= inv_s
+            if math.isfinite(inv_s):
+                for p in range(n_pairs):
+                    seg_fwd[0, p, 0] *= inv_s
+            else:
+                for p in range(n_pairs):
+                    seg_fwd[0, p, 0] /= scale
             term = top + math.log(scale)
         else:
             term = -np.inf
@@ -910,6 +944,7 @@ def chain_fb_sample(sample, em_pack, read_pack, model_pack, outputs,
                     total += acc
                 if total > 0.0:
                     inv_t = 1.0 / total
+                    use_inv = math.isfinite(inv_t)
                     if b == n_bins - 1 and need_stats:
                         bg_last = 0.0
                         for p in range(n_pairs):
@@ -917,10 +952,10 @@ def chain_fb_sample(sample, em_pack, read_pack, model_pack, outputs,
                                 bg_last += mass_of[p]
                             if labels[p % n] == background:
                                 bg_last += mass_of[p]
-                        background_bins[sample, b] = bg_last * inv_t
+                        background_bins[sample, b] = bg_last * inv_t if use_inv else bg_last / total
                     if b == 0 and need_stats:
                         for p in range(n_pairs):
-                            m = mass_of[p] * inv_t
+                            m = mass_of[p] * inv_t if use_inv else mass_of[p] / total
                             for ts in (p // n, p % n):
                                 if capable[labels[ts]]:
                                     if fids[ts] == 1:
@@ -929,7 +964,7 @@ def chain_fb_sample(sample, em_pack, read_pack, model_pack, outputs,
                                         first_faithful[sample] += m
                     if n_mass_slices > 0:
                         for p in range(n_pairs):
-                            m = mass_of[p] * inv_t
+                            m = mass_of[p] * inv_t if use_inv else mass_of[p] / total
                             t0, t1 = p // n, p % n
                             pair = labels[t0] * n_labels + labels[t1]
                             if want_masses and fids[t0] == 0 and fids[t1] == 0:

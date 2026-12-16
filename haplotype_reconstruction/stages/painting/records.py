@@ -35,10 +35,12 @@ from ...store.store import CheckpointStore
 from ..record_support import (
     DerivationCache,
     TieSource,
-    included_contigs,
+    has_contig,
     manifest_policy_and_ties,
     record_progress,
     stage_derivation,
+    stamp_contigs,
+    stamp_scope,
     validated_contig,
 )
 
@@ -221,6 +223,9 @@ class Reader:
 
 _UPSTREAM: DerivationCache[tuple[str, str, str, str, str]] = DerivationCache(require_fixed=False)
 _EXPECTED: DerivationCache[Reader] = DerivationCache()
+_UPSTREAM_RUN_KEYS = ("observation", "relatedness/families")
+_UPSTREAM_CONTIG_KEYS = ("input/payload", "evidence", "assembly/final")
+_EXPECTED_RUN_KEYS = ("observation", "relatedness/families", "painting/calibration")
 
 
 def bound_upstream(
@@ -230,22 +235,36 @@ def bound_upstream(
     its checked final-assembly and evidence readers; None while either is unpublished (never remembered)."""
     from ..assembly import records as assembly_records
     from ..evidence import records as evidence_records
-    from ..relatedness.working_map import map_identity
+    from ..relatedness.working_map import infers_rate, map_identity
+
+    bound_contig = contig if has_contig(manifest, contig) else None
+    # Assembly binds sibling observation/read-memory inputs; under adopt, map_identity also binds excluded contigs (T2-09).
+    siblings = stamp_contigs(manifest, include_excluded=infers_rate(manifest))
 
     def _compute() -> tuple[str, str, str, str, str] | None:
-        assembled = assembly_records.result_reader(store, manifest, product="assembly", contig=contig)
-        evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
-        if assembled is None or evidence is None:
-            return None
-        return (
-            assembled.key,
-            assembled.identity,
-            evidence.key,
-            evidence.identity,
-            map_identity(store, manifest, contig),
-        )
+        with stamp_scope():
+            assembled = assembly_records.result_reader(store, manifest, product="assembly", contig=contig)
+            evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+            if assembled is None or evidence is None:
+                return None
+            return (
+                assembled.key,
+                assembled.identity,
+                evidence.key,
+                evidence.identity,
+                map_identity(store, manifest, contig),
+            )
 
-    return _UPSTREAM.get_or_compute(store, manifest, (contig,), _compute, contig=contig)
+    return _UPSTREAM.get_or_compute(
+        store,
+        manifest,
+        (contig,),
+        _compute,
+        contig=bound_contig,
+        contigs=siblings,
+        run_keys=_UPSTREAM_RUN_KEYS,
+        contig_keys=_UPSTREAM_CONTIG_KEYS,
+    )
 
 
 def expected(
@@ -254,20 +273,35 @@ def expected(
     *,
     product: str,
     contig: str | None = None,
+    calibration_identity: str | None = None,
 ) -> Reader | None:
     """Rebuild painting identity from checked assembly/evidence requests and run settings.
 
     Never read an expected identity from this product's own envelope. Physical
     cache presence is independent of the scientific identity and its schema. Derived once per process and run
-    folder (_EXPECTED)."""
-    bound_contig = contig if contig is not None and contig in manifest.get("contigs", ()) else None
+    folder (_EXPECTED). Pass ``calibration_identity`` when the caller has already verified the run's published
+    calibration record to avoid re-deriving calibration during painting tasks.
+    """
+    from ..relatedness.working_map import infers_rate
+
+    bound_contig = contig if has_contig(manifest, contig) else None
+    siblings = stamp_contigs(manifest, include_excluded=infers_rate(manifest))
+    scope = (contig, product) if calibration_identity is None else (contig, product, calibration_identity)
+    if calibration_identity is None:
+        compute = lambda: _derive_expected(store, manifest, product=product, contig=contig)
+    else:
+        compute = lambda: _derive_expected(
+            store, manifest, product=product, contig=contig, calibration_identity=calibration_identity
+        )
     return _EXPECTED.get_or_compute(
         store,
         manifest,
-        (contig, product),
-        lambda: _derive_expected(store, manifest, product=product, contig=contig),
+        scope,
+        compute,
         contig=bound_contig,
-        contigs=included_contigs(manifest),
+        contigs=siblings,
+        run_keys=_EXPECTED_RUN_KEYS,
+        contig_keys=_UPSTREAM_CONTIG_KEYS,
     )
 
 
@@ -277,40 +311,44 @@ def _derive_expected(
     *,
     product: str,
     contig: str | None = None,
+    calibration_identity: str | None = None,
 ) -> Reader | None:
     """expected, derived afresh."""
     contig = validated_contig(manifest, contig, "painting")
     if product not in ("painting", "reference", "summary", "tie_sources", "painting_report"):
         raise InputError(f"unsupported painting reader product {product!r}")
     file = store.contig(contig)
-    bound = bound_upstream(store, manifest, contig)
-    if bound is None:
-        raise InvariantError("painting requires published assembly and evidence")
-    assembly_key, assembly_identity, evidence_key, evidence_identity, working_map = bound
-    # Identity checks read headers only; the assembly payload is decoded only when panels are wanted.
-    checked_assembly = read_items(file, assembly_key, assembly_identity, ("schema",))
-    checked_evidence = read_items(file, evidence_key, evidence_identity, ("schema",))
-    if checked_assembly is None or checked_evidence is None:
-        raise InvariantError("painting upstream publication is incomplete")
-    parameters = from_payload(PaintingParameters, manifest["parameters"]["painting"])
-    policy, ties = manifest_policy_and_ties(manifest)
-    from . import calibration_records
+    with stamp_scope():
+        bound = bound_upstream(store, manifest, contig)
+        if bound is None:
+            raise InvariantError("painting requires published assembly and evidence")
+        assembly_key, assembly_identity, evidence_key, evidence_identity, working_map = bound
+        # Identity checks read headers only; the assembly payload is decoded only when panels are wanted.
+        checked_assembly = read_items(file, assembly_key, assembly_identity, ("schema",))
+        checked_evidence = read_items(file, evidence_key, evidence_identity, ("schema",))
+        if checked_assembly is None or checked_evidence is None:
+            raise InvariantError("painting upstream publication is incomplete")
+        parameters = from_payload(PaintingParameters, manifest["parameters"]["painting"])
+        policy, ties = manifest_policy_and_ties(manifest)
+        if calibration_identity is None:
+            from . import calibration_records
 
-    calibrated = calibration_records.result_reader(store, manifest)
-    if calibrated is None:
-        raise InvariantError("painting requires run calibration; run haplotypes calibrate after all assemblies")
-    expected_identity = derivation(
-        parameters,
-        contig=contig,
-        sample_ids=tuple(manifest["sample_ids"]),
-        assembly_identity=assembly_identity,
-        evidence_identity=evidence_identity,
-        payload_identity=bound_payload_identity(file),
-        map_identity=working_map,
-        calibration_identity=calibrated.identity,
-        ties=ties,
-        numerical_policy=policy,
-    )
+            calibrated = calibration_records.result_reader(store, manifest)
+            if calibrated is None:
+                raise InvariantError("painting requires run calibration; run haplotypes calibrate after all assemblies")
+            calibration_identity = calibrated.identity
+        expected_identity = derivation(
+            parameters,
+            contig=contig,
+            sample_ids=tuple(manifest["sample_ids"]),
+            assembly_identity=assembly_identity,
+            evidence_identity=evidence_identity,
+            payload_identity=bound_payload_identity(file),
+            map_identity=working_map,
+            calibration_identity=calibration_identity,
+            ties=ties,
+            numerical_policy=policy,
+        )
     key = SUMMARY if product == "summary" else PAINTING
     return Reader(
         expected_identity,

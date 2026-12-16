@@ -38,6 +38,8 @@ from ...contracts.selection import PathFit
 from ...core.ties import TieCensus, census, fixed_policy
 from .objective import ContextFounders, edit_ball_code, regularizer
 from .parameters import (
+    BATCH_SNAPS_MAX_CALLS,
+    BATCH_SNAPS_MAX_STEPS,
     EXACT_FIRST_UPDATE_MAX_K,
     FLIP_TIE,
     FREQ_TAIL_COUNTS_GAIN,
@@ -343,10 +345,25 @@ def _census_top(kind, key, values, sink):
     census(kind, key, [-float(value) for value in flat], sink=sink)
 
 
-def _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace, selection):
+def _batch_snaps(
+    panel,
+    frequencies,
+    proposals,
+    top,
+    value,
+    tolerance,
+    workspace,
+    selection,
+    *,
+    max_trials: int = BATCH_SNAPS_MAX_STEPS,
+    calls: list[int] | None = None,
+):
     """Several context snaps at once: (trial panel, its log likelihood, its selection value, flips) or None, when the
     caller takes the single step. ``proposals``: (bound, row, site) of every snap; ``top``: the largest bound.
-    Halving never splits a tied bound class around ``len(chosen) // 2``."""
+    Halving never splits a tied bound class around ``len(chosen) // 2`` and evaluates at most ``max_trials``
+    non-duplicate batches (recording each ``selection`` call in ``calls[0]`` when supplied)."""
+    if max_trials <= 0:
+        return None
     by_site: dict[int, list[tuple[float, int]]] = {}
     for bound, k, site in proposals:
         by_site.setdefault(site, []).append((bound, k))
@@ -356,11 +373,15 @@ def _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace
         if entries[0][0] > tolerance and not (len(entries) > 1 and entries[1][0] >= entries[0][0] - tolerance):
             chosen.append((entries[0][0], site, entries[0][1]))
     chosen.sort(key=lambda entry: (-entry[0], entry[1]))
-    while len(chosen) >= 2:
+    trials_run = 0
+    while len(chosen) >= 2 and trials_run < max_trials:
         trial = panel.copy()
         for _bound, site, k in chosen:
             trial[k, site] = 1 - trial[k, site]
         if not has_duplicate_rows(trial):
+            trials_run += 1
+            if calls is not None:
+                calls[0] += 1
             trial_score = workspace.state(trial, frequencies, COUNTS)["log_likelihood"]
             trial_value = selection(trial, frequencies, trial_score)
             if trial_value - value >= top:
@@ -484,6 +505,7 @@ def _context_snaps(
 
     pair_dist: np.ndarray | None = None
     pair_xor: np.ndarray | None = None
+    batch_calls = [0]
     is_binary = rows == 0 or length == 0 or (int(panel.min()) >= 0 and int(panel.max()) <= 1)
     for _ in range(snap_limit):
         # A snap edits a row that a context founder claims: in the matching that bounds its gain the row stays
@@ -544,7 +566,23 @@ def _context_snaps(
             continue
         vk, vs = np.nonzero(valid)
         proposals = [(float(bounds[int(ki), int(si)]), int(ki), int(si)) for ki, si in zip(vk, vs, strict=True)]
-        batch = _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace, selection)
+        remaining_batch = BATCH_SNAPS_MAX_CALLS - batch_calls[0]
+        batch = (
+            _batch_snaps(
+                panel,
+                frequencies,
+                proposals,
+                top,
+                value,
+                tolerance,
+                workspace,
+                selection,
+                max_trials=min(BATCH_SNAPS_MAX_STEPS, remaining_batch),
+                calls=batch_calls,
+            )
+            if remaining_batch > 0
+            else None
+        )
         if batch is not None:
             panel, score, value, flipped = batch
             snaps += flipped

@@ -565,6 +565,8 @@ class _GraphRun:
         self.writers = {output: task.key for task in self.tasks for output in task.outputs}
         self.pending = set(self.indexed)
         self.requests: dict[TaskKey, AdmissionToken] = {}
+        self._pending_waiters: set[TaskKey] = set()
+        self._requests_tracked: int = 0
         self.gathers: dict[TaskKey, tuple[TaskKey, int]] = {}
         self.expansions: dict[TaskKey, tuple[tuple[TaskKey, ...], Task, int]] = {}
         self.parents: dict[TaskKey, TaskKey] = {}
@@ -596,11 +598,17 @@ class _GraphRun:
         self._zero_cost_kinds: set[tuple[str, str, str]] = set()
         self._pending_floors: dict[str | None, int] = {}
         self._memory_blocked: set[TaskKey] = set()
+        self._blocked_in_bucket: dict[tuple[Any, ...], int] = {}
+        self._blocked_in_owner: dict[str | None, int] = {}
+        self._blocked_synced_len: int = 0
+        self._blocked_version: int = 0
+        self._blocked_owner_cache: tuple[bool, int, int, dict[str | None, list[int]]] | None = None
         self._memory_released_seen: int = self.governor._released()
         self._memory_blocked_at: float = 0.0
         self._memory_blocked_live: int = 0
         self._memory_gate_blocked: bool = False
         self._memory_gate_depth: int = -1
+        self._memory_gate_tid: int = 0
         # Event-driven Kahn dependency tracking + per-bucket min-heaps grouped by cost_kind.
         self._remaining_deps: dict[TaskKey, int] = {}
         self._dependents: dict[TaskKey, list[TaskKey]] = {}
@@ -623,6 +631,8 @@ class _GraphRun:
         self._ready_in_heap: set[TaskKey] = set()
         self._ready_key_bucket: dict[TaskKey, tuple[Any, ...]] = {}
         self._ready_buckets: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+        self._bucket_count: dict[tuple[Any, ...], int] = {}
+        self._bucket_ws_heap: dict[tuple[Any, ...], list[tuple[int, TaskKey]]] = {}
         self._bucket_top: dict[tuple[Any, ...], TaskKey] = {}
         self._bucket_ver: dict[tuple[Any, ...], int] = {}
         self._bucket_ver_seq: int = 0
@@ -759,16 +769,182 @@ class _GraphRun:
         else:
             token.release(reply.peak_bytes)
 
+    def _set_request(self, key: TaskKey, token: AdmissionToken) -> None:
+        self.requests[key] = token
+        if key in self.pending and key not in self.gathers:
+            self._pending_waiters.add(key)
+        else:
+            self._pending_waiters.discard(key)
+        self._requests_tracked = len(self.requests)
+
+    def _pop_request(self, key: TaskKey) -> AdmissionToken | None:
+        token = self.requests.pop(key, None)
+        self._pending_waiters.discard(key)
+        self._requests_tracked = len(self.requests)
+        return token
+
+    def _sync_pending_waiters(self) -> set[TaskKey]:
+        if len(self.requests) != self._requests_tracked:
+            pending = self.pending
+            gathers = self.gathers
+            self._pending_waiters = {k for k in self.requests if k in pending and k not in gathers}
+            self._requests_tracked = len(self.requests)
+        return set(self._pending_waiters) if self._pending_waiters else set()
+
+    def _ensure_blocked_counts(self) -> None:
+        blocked = self._memory_blocked
+        if len(blocked) == self._blocked_synced_len:
+            return
+        in_bucket: dict[tuple[Any, ...], int] = {}
+        in_owner: dict[str | None, int] = {}
+        in_heap = self._ready_in_heap
+        key_bucket = self._ready_key_bucket
+        for bk in blocked:
+            if bk in in_heap:
+                bkey = key_bucket[bk]
+                in_bucket[bkey] = in_bucket.get(bkey, 0) + 1
+                owner = bkey[0]
+                in_owner[owner] = in_owner.get(owner, 0) + 1
+        self._blocked_in_bucket = in_bucket
+        self._blocked_in_owner = in_owner
+        self._blocked_synced_len = len(blocked)
+        self._blocked_version += 1
+
+    def _clear_memory_blocked(self) -> None:
+        if not self._memory_blocked and self._blocked_synced_len == 0:
+            return
+        self._memory_blocked.clear()
+        self._blocked_in_bucket.clear()
+        self._blocked_in_owner.clear()
+        self._blocked_synced_len = 0
+        self._blocked_version += 1
+
+    def _add_memory_blocked(self, key: TaskKey) -> None:
+        if key in self._memory_blocked:
+            return
+        self._ensure_blocked_counts()
+        self._memory_blocked.add(key)
+        self._blocked_synced_len = len(self._memory_blocked)
+        if key in self._ready_in_heap:
+            bkey = self._ready_key_bucket[key]
+            self._blocked_in_bucket[bkey] = self._blocked_in_bucket.get(bkey, 0) + 1
+            owner = bkey[0]
+            self._blocked_in_owner[owner] = self._blocked_in_owner.get(owner, 0) + 1
+            self._blocked_version += 1
+
+    def _discard_memory_blocked(self, key: TaskKey) -> None:
+        if key not in self._memory_blocked:
+            return
+        self._ensure_blocked_counts()
+        self._memory_blocked.discard(key)
+        self._blocked_synced_len = len(self._memory_blocked)
+        if key in self._ready_in_heap:
+            bkey = self._ready_key_bucket[key]
+            rem_b = self._blocked_in_bucket.get(bkey, 0) - 1
+            if rem_b <= 0:
+                self._blocked_in_bucket.pop(bkey, None)
+            else:
+                self._blocked_in_bucket[bkey] = rem_b
+            owner = bkey[0]
+            rem_o = self._blocked_in_owner.get(owner, 0) - 1
+            if rem_o <= 0:
+                self._blocked_in_owner.pop(owner, None)
+            else:
+                self._blocked_in_owner[owner] = rem_o
+            self._blocked_version += 1
+
+    def _bucket_all_blocked(self, bkey: tuple[Any, ...]) -> bool:
+        return bool(self._memory_blocked) and self._blocked_in_bucket.get(bkey, 0) >= self._bucket_count.get(bkey, 0)
+
+    def _bucket_min_ws(self, bkey: tuple[Any, ...]) -> int | None:
+        if bkey[5]:
+            return 0
+        ws_heap = self._bucket_ws_heap.get(bkey)
+        if not ws_heap:
+            return None
+        in_heap = self._ready_in_heap
+        key_bucket = self._ready_key_bucket
+        while ws_heap and (ws_heap[0][1] not in in_heap or key_bucket.get(ws_heap[0][1]) != bkey):
+            heapq.heappop(ws_heap)
+        return ws_heap[0][0] if ws_heap else None
+
+    def _bucket_ws_excluded(self, bkey: tuple[Any, ...], headroom: int) -> bool:
+        if bkey[2] or bkey[5]:
+            return False
+        if headroom <= 0:
+            return True
+        min_ws = self._bucket_min_ws(bkey)
+        return min_ws is None or min_ws >= headroom
+
+    def _has_bypass_waiter(
+        self,
+        depth: int,
+        cut_tid: int,
+        pool: set[TaskKey],
+        *,
+        bucket: tuple[Any, ...] | None = None,
+        exclude: TaskKey | None = None,
+        require_in_heap: bool = True,
+        skip_pinned_affs: Container[str] | None = None,
+        skip_owners: Container[str | None] | None = None,
+        skip_keys: Container[TaskKey] | None = None,
+    ) -> bool:
+        if not pool:
+            return False
+        requests = self.requests
+        pending = self.pending
+        gathers = self.gathers
+        in_heap = self._ready_in_heap
+        key_bucket = self._ready_key_bucket
+        depths = self.depths
+        blocked = self._memory_blocked if self.running else ()
+        indexed = self.indexed
+        owners = self.owners
+        stale: list[TaskKey] | None = None
+        found = False
+        for k2 in pool:
+            if k2 == exclude:
+                continue
+            tk = requests.get(k2)
+            if tk is None or k2 not in pending or k2 in gathers:
+                if stale is None:
+                    stale = [k2]
+                else:
+                    stale.append(k2)
+                continue
+            if require_in_heap and k2 not in in_heap:
+                continue
+            if bucket is not None and key_bucket.get(k2) != bucket:
+                continue
+            if skip_owners is not None and owners.get(k2) in skip_owners:
+                continue
+            if skip_pinned_affs is not None:
+                aff = indexed[k2].affinity
+                if aff is not None and aff in skip_pinned_affs:
+                    continue
+            if skip_keys is not None and k2 in skip_keys:
+                continue
+            if not tk.granted and blocked and k2 in blocked:
+                continue
+            if depths.get(k2, 0) > depth:
+                continue
+            if tk.granted or (cut_tid > 0 and 0 < int(getattr(tk, "id", 0) or 0) < cut_tid):
+                found = True
+                break
+        if stale:
+            pool.difference_update(stale)
+        return found
+
     def _return_token(
         self, key: TaskKey, token: AdmissionToken, *, was_gather_borrowed: bool, was_granted: bool
     ) -> None:
         assert self.governor is not None
         if was_gather_borrowed:
-            self.requests.pop(key, None)
+            self._pop_request(key)
             self.governor.suspend(token.id)
-            self.requests[self.gathers[key][0]] = token
+            self._set_request(self.gathers[key][0], token)
         elif not was_granted:
-            self.requests.pop(key, None)
+            self._pop_request(key)
             token.release(record=False)
 
     def _drop_task_args(self, key: TaskKey, task: Task) -> None:
@@ -779,6 +955,8 @@ class _GraphRun:
         if key in self.pending:
             return
         self.pending.add(key)
+        if key in self.requests and key not in self.gathers:
+            self._pending_waiters.add(key)
         owner = self.owners[key]
         self._owner_pending_count[owner] = self._owner_pending_count.get(owner, 0) + 1
         self._pending_tracked += 1
@@ -787,6 +965,7 @@ class _GraphRun:
         if key not in self.pending:
             return
         self.pending.remove(key)
+        self._pending_waiters.discard(key)
         self._dec_pending_owner(key)
 
     def _dec_pending_owner(self, key: TaskKey) -> None:
@@ -882,6 +1061,8 @@ class _GraphRun:
             heapq.heappop(heap)
         if not heap:
             self._ready_buckets.pop(bkey, None)
+            self._bucket_count.pop(bkey, None)
+            self._bucket_ws_heap.pop(bkey, None)
             self._bucket_top.pop(bkey, None)
             self._bucket_ver.pop(bkey, None)
             owner_set = self._owner_buckets.get(bkey[0])
@@ -910,9 +1091,21 @@ class _GraphRun:
         is_gather = key in self.gathers
         cost_kind = self._task_kind(task) if task.resources.cost == 0.0 else None
         ws = max(0, int(task.resources.working_set_bytes))
-        bkey = (owner, task.affinity is not None, is_gather, cost_kind, task.resources.min_cores, ws <= 0)
+        ws_bin = 0 if ws <= 0 else min(_WS_BITS, ws.bit_length())
+        bkey = (owner, task.affinity is not None, is_gather, cost_kind, task.resources.min_cores, ws <= 0, ws_bin)
         self._ready_in_heap.add(key)
         self._ready_key_bucket[key] = bkey
+        self._bucket_count[bkey] = self._bucket_count.get(bkey, 0) + 1
+        if ws > 0:
+            heapq.heappush(self._bucket_ws_heap.setdefault(bkey, []), (ws, key))
+        if (
+            self._memory_blocked
+            and key in self._memory_blocked
+            and self._blocked_synced_len == len(self._memory_blocked)
+        ):
+            self._blocked_in_bucket[bkey] = self._blocked_in_bucket.get(bkey, 0) + 1
+            self._blocked_in_owner[owner] = self._blocked_in_owner.get(owner, 0) + 1
+            self._blocked_version += 1
         self._lanes_dirty = True
         if cost_kind is not None:
             self._ready_zero_counts[cost_kind] = self._ready_zero_counts.get(cost_kind, 0) + 1
@@ -952,7 +1145,29 @@ class _GraphRun:
             return False
         self._ready_in_heap.remove(key)
         bkey = self._ready_key_bucket.pop(key)
-        owner, _, is_gather, cost_kind, _, _ = bkey
+        owner, _, is_gather, cost_kind, _, _, _ = bkey
+        rem_bc = self._bucket_count.get(bkey, 0) - 1
+        if rem_bc <= 0:
+            self._bucket_count.pop(bkey, None)
+            self._bucket_ws_heap.pop(bkey, None)
+        else:
+            self._bucket_count[bkey] = rem_bc
+        if (
+            self._memory_blocked
+            and key in self._memory_blocked
+            and self._blocked_synced_len == len(self._memory_blocked)
+        ):
+            rem_bb = self._blocked_in_bucket.get(bkey, 0) - 1
+            if rem_bb <= 0:
+                self._blocked_in_bucket.pop(bkey, None)
+            else:
+                self._blocked_in_bucket[bkey] = rem_bb
+            rem_bo = self._blocked_in_owner.get(owner, 0) - 1
+            if rem_bo <= 0:
+                self._blocked_in_owner.pop(owner, None)
+            else:
+                self._blocked_in_owner[owner] = rem_bo
+            self._blocked_version += 1
         self._lanes_dirty = True
         if cost_kind is not None:
             rem_z = self._ready_zero_counts.get(cost_kind, 0) - 1
@@ -1011,6 +1226,7 @@ class _GraphRun:
                 wake_at, key = heapq.heappop(self._deferred_heap)
                 if self.deferred.get(key) != wake_at:
                     continue
+                self.deferred.pop(key, None)
                 if key in self.pending and key not in self._ready_in_heap:
                     if self._track_ready(key):
                         changed = True
@@ -1022,6 +1238,7 @@ class _GraphRun:
             for key in stale:
                 self._untrack_ready(key)
                 self._ready_set.discard(key)
+                self._pending_waiters.discard(key)
                 changed = True
             if self._ready_sorted_valid and stale:
                 self._ready_compact = True
@@ -1272,7 +1489,8 @@ class _GraphRun:
                 self._ready_needs_resort = True
                 self._ready_sorted_valid = False
                 self._ready_compact = False
-        token = self.requests.pop(reply.key)
+        token = self._pop_request(reply.key)
+        assert token is not None
         self.running.pop(reply.key, None)
         self.assigned_lanes.pop(reply.key, None)
         self._prune_residents(worker, reply.resident_affinities)
@@ -1280,7 +1498,7 @@ class _GraphRun:
             if reply.key in self.gathers:
                 parent = self.gathers[reply.key][0]
                 self.governor.suspend(token.id)
-                self.requests[parent] = token
+                self._set_request(parent, token)
             else:
                 self._settle_token(task, worker, token, reply)
             if self.on_task is not None:
@@ -1466,7 +1684,7 @@ class _GraphRun:
             raise
         self.writers.update(writer_updates)
         self.governor.suspend(token.id)
-        self.requests[task.key] = token
+        self._set_request(task.key, token)
         self.expansions[task.key] = (child_keys, gather, worker)
         for child in new:
             self._add_task_refs(child)
@@ -1669,8 +1887,16 @@ class _GraphRun:
         seen_owners: set[str | None] = set(active_affinities)
         seen_owners.add(None)
         blocked = self._memory_blocked
-        for k, _ in self._iter_ready_ordered(skip_owners=seen_owners):
+        if blocked:
+            self._ensure_blocked_counts()
+        skip_b: set[tuple[Any, ...]] = set()
+        for k, bkey in self._iter_ready_ordered(skip_owners=seen_owners, skip_buckets=skip_b):
             if k in blocked:
+                owner = bkey[0]
+                if self._blocked_in_owner.get(owner, 0) >= self._owner_ready_count.get(owner, 0):
+                    seen_owners.add(owner)
+                elif self._bucket_all_blocked(bkey):
+                    skip_b.add(bkey)
                 continue
             owner = self.owners[k]
             if owner is None or owner in seen_owners:
@@ -1742,9 +1968,10 @@ class _GraphRun:
                 or (blocked_live > 0 and live_now < blocked_live)
                 or (blocked_at > 0.0 and now - blocked_at >= MEMORY_POLL_SECONDS)
             ):
-                self._memory_blocked.clear()
+                self._clear_memory_blocked()
                 self._memory_gate_blocked = False
                 self._memory_gate_depth = -1
+                self._memory_gate_tid = 0
                 self._memory_released_seen = released_now
                 self._memory_blocked_at = 0.0
                 self._memory_blocked_live = 0
@@ -1791,26 +2018,45 @@ class _GraphRun:
             new_owner_budget = max(0, lane_cap - len(active_affinities))
             blocked_by_owner: dict[str | None, list[int]] = {}
             if blocked:
-                in_heap = self._ready_in_heap
-                for bk in blocked:
-                    if bk not in in_heap or (filter_ws and self._ws_excluded(bk, headroom)):
-                        continue
-                    bo = self.owners[bk]
-                    bp = blocked_by_owner.get(bo)
-                    mc = int(self.indexed[bk].resources.max_cores)
-                    if bp is None:
-                        blocked_by_owner[bo] = [1, mc]
-                    else:
-                        bp[0] += 1
-                        bp[1] += mc
+                self._ensure_blocked_counts()
+                cache_entry = self._blocked_owner_cache
+                if (
+                    cache_entry is not None
+                    and cache_entry[0] == filter_ws
+                    and cache_entry[1] == headroom
+                    and cache_entry[2] == self._blocked_version
+                ):
+                    blocked_by_owner = cache_entry[3]
+                else:
+                    in_heap = self._ready_in_heap
+                    for bk in blocked:
+                        if bk not in in_heap or (filter_ws and self._ws_excluded(bk, headroom)):
+                            continue
+                        bo = self.owners[bk]
+                        bp = blocked_by_owner.get(bo)
+                        mc = int(self.indexed[bk].resources.max_cores)
+                        if bp is None:
+                            blocked_by_owner[bo] = [1, mc]
+                        else:
+                            bp[0] += 1
+                            bp[1] += mc
+                    self._blocked_owner_cache = (filter_ws, headroom, self._blocked_version, blocked_by_owner)
             new_owners_order: list[str | None] = []
             new_owners: set[str | None] = set()
             other_owners_order: list[str | None] = []
             saw_none = False
             skip_new: set[str | None] = set(active_affinities)
             if new_owner_budget > 0:
-                for k, bkey in self._iter_ready_ordered(skip_owners=skip_new):
-                    if k in blocked or (filter_ws and not bkey[5] and self._ws_excluded(k, headroom)):
+                skip_b_new: set[tuple[Any, ...]] = set()
+                for k, bkey in self._iter_ready_ordered(skip_owners=skip_new, skip_buckets=skip_b_new):
+                    if k in blocked or (filter_ws and not bkey[2] and not bkey[5] and self._ws_excluded(k, headroom)):
+                        owner = bkey[0]
+                        if self._owner_eligible_stats(owner, filter_ws, headroom, blocked_by_owner)[0] <= 0:
+                            skip_new.add(owner)
+                        elif (blocked and self._bucket_all_blocked(bkey)) or (
+                            filter_ws and self._bucket_ws_excluded(bkey, headroom)
+                        ):
+                            skip_b_new.add(bkey)
                         continue
                     owner = bkey[0]
                     if owner is None:
@@ -1841,7 +2087,11 @@ class _GraphRun:
             gather_owners: list[str | None] = []
             if self._gather_buckets:
                 seen_g: set[str | None] = set()
-                g_buckets = [b for b in self._gather_buckets if b[0] in eligible_owners]
+                g_buckets = [
+                    b
+                    for b in self._gather_buckets
+                    if b[0] in eligible_owners and not (blocked and self._bucket_all_blocked(b))
+                ]
                 for k, bkey in self._iter_ready_ordered(
                     initial_buckets=g_buckets, skip_owners=seen_g, pull_global=False
                 ):
@@ -1853,11 +2103,17 @@ class _GraphRun:
             active_elig = active_affinities & eligible_owners
             if active_elig:
                 seen_a: set[str | None] = set()
-                a_buckets = [b for o in active_elig for b in self._owner_buckets.get(o, ())]
+                a_buckets = [
+                    b
+                    for o in active_elig
+                    for b in self._owner_buckets.get(o, ())
+                    if not (blocked and self._bucket_all_blocked(b))
+                    and not (filter_ws and self._bucket_ws_excluded(b, headroom))
+                ]
                 for k, bkey in self._iter_ready_ordered(
                     initial_buckets=a_buckets, skip_owners=seen_a, pull_global=False
                 ):
-                    if k in blocked or (filter_ws and not bkey[5] and self._ws_excluded(k, headroom)):
+                    if k in blocked or (filter_ws and not bkey[2] and not bkey[5] and self._ws_excluded(k, headroom)):
                         continue
                     seen_a.add(bkey[0])
                     active_owners_order.append(bkey[0])
@@ -1933,57 +2189,84 @@ class _GraphRun:
         reserved_owners: set[str | None] = set()
         if dispatchable is None:
             cand_owners = set(ready_owners) & set(authority.owners)
-            if cand_owners:
+            if cand_owners and total_floors < self.cores:
                 skip_f = set(reserved_owners)
-                g_buckets = [b for b in self._gather_buckets if b[0] in cand_owners]
+                skip_bg: set[tuple[Any, ...]] = set()
+                g_buckets = [
+                    b
+                    for b in self._gather_buckets
+                    if b[0] in cand_owners
+                    and not (blocked and self._bucket_all_blocked(b))
+                    and (nf := min(self.cores, b[4])) > (cf := floors.get(b[0], 0))
+                    and total_floors - cf + nf <= self.cores
+                ]
                 for k, bkey in self._iter_ready_ordered(
-                    initial_buckets=g_buckets, skip_owners=skip_f, pull_global=False
+                    initial_buckets=g_buckets, skip_owners=skip_f, skip_buckets=skip_bg, pull_global=False
                 ):
+                    owner = bkey[0]
+                    needed_floor = min(self.cores, bkey[4])
+                    current_floor = floors.get(owner, 0)
+                    if needed_floor <= current_floor or total_floors - current_floor + needed_floor > self.cores:
+                        skip_bg.add(bkey)
+                        continue
                     if k in blocked:
                         continue
                     if not self.group.handles[self.gathers[k][1]].idle:
                         continue
-                    owner = bkey[0]
-                    needed_floor = min(self.cores, self.indexed[k].resources.min_cores)
-                    current_floor = floors.get(owner, 0)
-                    if needed_floor > current_floor and total_floors - current_floor + needed_floor <= self.cores:
+                    floors[owner] = needed_floor
+                    pending_floors[owner] = needed_floor
+                    total_floors = total_floors - current_floor + needed_floor
+                    reserved_owners.add(owner)
+                    skip_f.add(owner)
+                    if total_floors >= self.cores:
+                        break
+                rem_owners = cand_owners - reserved_owners
+                if rem_owners and total_floors < self.cores:
+                    busy_pinned = {
+                        aff for aff, w_idx in self.group.affinities.items() if not self.group.handles[w_idx].idle
+                    }
+                    f_buckets = []
+                    for o in rem_owners:
+                        cf = floors.get(o, 0)
+                        rf = running_floors.get(o, 0)
+                        for b in self._owner_buckets.get(o, ()):
+                            if not b[2] and b[1] and o in busy_pinned:
+                                continue
+                            if blocked and self._bucket_all_blocked(b):
+                                continue
+                            if filter_ws and self._bucket_ws_excluded(b, headroom):
+                                continue
+                            nf = min(self.cores, b[4]) if b[2] else min(self.cores, rf + b[4])
+                            if nf > cf and total_floors - cf + nf <= self.cores:
+                                f_buckets.append(b)
+                    skip_f = set(reserved_owners)
+                    skip_bf: set[tuple[Any, ...]] = set()
+                    for k, bkey in self._iter_ready_ordered(
+                        initial_buckets=f_buckets, skip_owners=skip_f, skip_buckets=skip_bf, pull_global=False
+                    ):
+                        owner = bkey[0]
+                        needed_floor = (
+                            min(self.cores, bkey[4])
+                            if bkey[2]
+                            else min(self.cores, running_floors.get(owner, 0) + bkey[4])
+                        )
+                        current_floor = floors.get(owner, 0)
+                        if needed_floor <= current_floor or total_floors - current_floor + needed_floor > self.cores:
+                            skip_bf.add(bkey)
+                            continue
+                        if k in blocked or (
+                            filter_ws and not bkey[2] and not bkey[5] and self._ws_excluded(k, headroom)
+                        ):
+                            continue
+                        if bkey[2] and not self.group.handles[self.gathers[k][1]].idle:
+                            continue
                         floors[owner] = needed_floor
                         pending_floors[owner] = needed_floor
                         total_floors = total_floors - current_floor + needed_floor
                         reserved_owners.add(owner)
                         skip_f.add(owner)
-                rem_owners = cand_owners - reserved_owners
-                if rem_owners:
-                    busy_pinned = {
-                        aff for aff, w_idx in self.group.affinities.items() if not self.group.handles[w_idx].idle
-                    }
-                    f_buckets = [
-                        b
-                        for o in rem_owners
-                        for b in self._owner_buckets.get(o, ())
-                        if not (not b[2] and b[1] and b[0] in busy_pinned)
-                    ]
-                    skip_f = set(reserved_owners)
-                    for k, bkey in self._iter_ready_ordered(
-                        initial_buckets=f_buckets, skip_owners=skip_f, pull_global=False
-                    ):
-                        if k in blocked or (filter_ws and not bkey[5] and self._ws_excluded(k, headroom)):
-                            continue
-                        owner = bkey[0]
-                        task = self.indexed[k]
-                        if bkey[2]:
-                            if not self.group.handles[self.gathers[k][1]].idle:
-                                continue
-                            needed_floor = min(self.cores, task.resources.min_cores)
-                        else:
-                            needed_floor = min(self.cores, running_floors.get(owner, 0) + task.resources.min_cores)
-                        current_floor = floors.get(owner, 0)
-                        if needed_floor > current_floor and total_floors - current_floor + needed_floor <= self.cores:
-                            floors[owner] = needed_floor
-                            pending_floors[owner] = needed_floor
-                            total_floors = total_floors - current_floor + needed_floor
-                            reserved_owners.add(owner)
-                            skip_f.add(owner)
+                        if total_floors >= self.cores:
+                            break
         else:
             for k in (*gathers_ready, *dispatchable):
                 owner = self.owners[k]
@@ -2038,6 +2321,7 @@ class _GraphRun:
         ):
             self._memory_gate_blocked = False
             self._memory_gate_depth = -1
+            self._memory_gate_tid = 0
             self._memory_gate_under_pressure = True
         use_buckets = ready is None
         if use_buckets:
@@ -2091,16 +2375,23 @@ class _GraphRun:
                 if pinned:
                     chosen = set(pinned)
                     ready = pinned + [k for k in ready if k not in chosen]
-        sends: list[tuple[TaskKey, int, Task, tuple[int, int], int]] = []
+        sends: list[tuple[TaskKey, int, Task, tuple[int, int] | tuple[int, int, int], int]] = []
         refused: set[TaskKey] = set()  # held back by memory this pass
         refused_owners: set[str | None] = set()
         probed_new_owners: set[str | None] = set()
-        # Per-depth minimum refused working_set_bytes and oldest refusing waiter token id (0 = cross-pass gate).
+        # Per-depth minimum refused working_set_bytes and oldest refusing waiter token id (0 = unknown/no tid).
         refused_by_depth: dict[int, tuple[int, int]] = (
-            {self._memory_gate_depth: (0, 0)} if (self._memory_gate_blocked and self.running and self._memory_gate_depth >= 0) else {}
+            {self._memory_gate_depth: (0, self._memory_gate_tid)}
+            if (self._memory_gate_blocked and self.running and self._memory_gate_depth >= 0)
+            else {}
         )
         memory_blocked_changed = False
+        authority_changed = False
         action: Any = None
+        if self._memory_blocked:
+            self._ensure_blocked_counts()
+        pass_waiters = self._sync_pending_waiters()
+        pinned_affs = set(self.group.affinities) if self.group is not None else set()
 
         def _depth_cutoff(depth: int) -> tuple[int, int] | None:
             best_ws = -1
@@ -2111,6 +2402,13 @@ class _GraphRun:
                     best_tid = d_tid
             return None if best_ws < 0 else (best_ws, best_tid)
 
+        def _skip_cutoff_tid(depth: int, cut_ws: int, cut_tid: int) -> int:
+            eff = cut_tid
+            for d, (d_ws, d_tid) in refused_by_depth.items():
+                if d < depth and d_ws < cut_ws and d_tid > eff:
+                    eff = d_tid
+            return eff
+
         def _try_candidate(
             key: TaskKey,
             bkey: tuple[Any, ...] | None,
@@ -2120,17 +2418,33 @@ class _GraphRun:
             skip_owners: set[str | None] | None = None,
             added_buckets: list[tuple[Any, ...]] | None = None,
         ) -> str:
-            nonlocal dispatched, running_cores, idle, memory_blocked_changed, action
+            nonlocal dispatched, running_cores, idle, memory_blocked_changed, authority_changed, action
             if idle is not None and idle <= 0:
                 return "stop_all"  # every worker is busy: nothing more can start this pass
+            pass_waiters.discard(key)
+            p1_pinned = pinned_affs if (in_phase1 and self.group is not None) else None
             if key in self._memory_blocked and self.running:
                 refused.add(key)
                 if in_phase1:
-                    cut = _depth_cutoff(self.depths.get(key, 0))
+                    depth = self.depths.get(key, 0)
+                    cut = _depth_cutoff(depth)
                     if cut is not None and cut[0] == 0:
                         existing_tok = self.requests.get(key)
-                        if existing_tok is None or (not existing_tok.granted and not (cut[1] > 0 and existing_tok.id < cut[1])):
-                            return "stop_all"
+                        if existing_tok is None or (
+                            not existing_tok.granted and not (cut[1] > 0 and 0 < existing_tok.id < cut[1])
+                        ):
+                            if not self._has_bypass_waiter(
+                                depth,
+                                cut[1],
+                                pass_waiters,
+                                exclude=key,
+                                require_in_heap=use_buckets,
+                                skip_pinned_affs=p1_pinned,
+                                skip_owners=skip_owners,
+                            ):
+                                return "stop_all"
+                if skip_buckets is not None and bkey is not None and self._bucket_all_blocked(bkey):
+                    skip_buckets.add(bkey)
                 return "next"
             task = self.indexed[key]
             owner = self.owners[key]
@@ -2141,14 +2455,49 @@ class _GraphRun:
                 cut = _depth_cutoff(depth) if (self.running and refused_by_depth) else None
                 if cut is not None and ws >= cut[0]:
                     existing_tok = self.requests.get(key)
-                    if existing_tok is None or (not existing_tok.granted and not (cut[1] > 0 and existing_tok.id < cut[1])):
+                    if existing_tok is None or (
+                        not existing_tok.granted and not (cut[1] > 0 and 0 < existing_tok.id < cut[1])
+                    ):
                         if cut[0] == 0:
-                            if in_phase1 and not self.requests:
+                            if in_phase1 and not self._has_bypass_waiter(
+                                depth,
+                                cut[1],
+                                pass_waiters,
+                                exclude=key,
+                                require_in_heap=use_buckets,
+                                skip_pinned_affs=p1_pinned,
+                                skip_owners=skip_owners,
+                            ):
                                 return "stop_all"
-                            if skip_buckets is not None and bkey is not None and len(self.requests) <= len(self.running) + len(self.expansions) + 1:
+                            if (
+                                skip_buckets is not None
+                                and bkey is not None
+                                and not self._has_bypass_waiter(
+                                    depth,
+                                    cut[1],
+                                    pass_waiters,
+                                    bucket=bkey,
+                                    exclude=key,
+                                    require_in_heap=use_buckets,
+                                    skip_pinned_affs=p1_pinned,
+                                )
+                            ):
                                 skip_buckets.add(bkey)
-                            elif in_phase1 and existing_tok is None and len(refused) == len(self._memory_blocked):
-                                return "stop_all"
+                        elif (
+                            skip_buckets is not None
+                            and bkey is not None
+                            and self._bucket_ws_excluded(bkey, cut[0])
+                            and not self._has_bypass_waiter(
+                                depth,
+                                _skip_cutoff_tid(depth, cut[0], cut[1]),
+                                pass_waiters,
+                                bucket=bkey,
+                                exclude=key,
+                                require_in_heap=use_buckets,
+                                skip_pinned_affs=p1_pinned,
+                            )
+                        ):
+                            skip_buckets.add(bkey)
                         return "next"
                 if task.resources.min_cores >= full.get(owner, self.cores + 1):
                     if skip_buckets is not None and bkey is not None:
@@ -2208,8 +2557,9 @@ class _GraphRun:
             ws = max(0, int(task.resources.working_set_bytes))
             if is_gather and token is None:
                 parent = self.gathers[key][0]
-                token = self.requests.pop(parent)
-                self.requests[key] = token
+                token = self._pop_request(parent)
+                assert token is not None
+                self._set_request(key, token)
                 self.governor.queue(token.id)
                 was_gather_borrowed = True
                 was_granted = bool(token.granted)
@@ -2224,10 +2574,11 @@ class _GraphRun:
                     depth=self.depths[key],
                     working_set_bytes=ws,
                 )
-                self.requests[key] = token
+                self._set_request(key, token)
+            released_before = self.governor._released()
             if not token.poll(fresh=True):
                 refused.add(key)
-                self._memory_blocked.add(key)
+                self._add_memory_blocked(key)
                 memory_blocked_changed = True
                 if getattr(self, "_memory_blocked_at", 0.0) <= 0.0:
                     self._memory_blocked_at = time.monotonic()
@@ -2242,28 +2593,60 @@ class _GraphRun:
                     refused_owners.add(owner)
                 if not is_gather and self.running:
                     depth = self.depths[key]
-                    r_ws = 0 if under_pressure_now else ws
+                    r_hr = int(getattr(token, "_refused_headroom", -1))
+                    if under_pressure_now or r_hr == 0:
+                        r_ws = 0
+                    elif r_hr > 0:
+                        r_ws = min(ws, r_hr)
+                    else:
+                        r_ws = ws
                     r_tid = int(getattr(token, "id", 0) or 0)
                     prev = refused_by_depth.get(depth)
                     if prev is None or r_ws < prev[0] or (r_ws == prev[0] and r_tid > 0 and (prev[1] == 0 or r_tid < prev[1])):
                         refused_by_depth[depth] = (r_ws, r_tid)
                     if r_ws == 0:
+                        if not self._memory_gate_blocked:
+                            self._memory_released_seen = released_before
                         self._memory_gate_blocked = True
                         self._memory_gate_under_pressure = bool(under_pressure_now)
                         if depth > self._memory_gate_depth:
                             self._memory_gate_depth = depth
-                        if in_phase1 and not (
-                            r_tid > 0
-                            and any(
-                                tk is not token and not tk.granted and tk.id < r_tid
-                                for k2, tk in self.requests.items()
-                                if k2 in self.pending and k2 not in self.gathers and self.depths.get(k2, 0) <= depth
-                            )
+                            self._memory_gate_tid = r_tid
+                        elif depth == self._memory_gate_depth and r_tid > 0 and (
+                            self._memory_gate_tid == 0 or r_tid < self._memory_gate_tid
+                        ):
+                            self._memory_gate_tid = r_tid
+                        if in_phase1 and not self._has_bypass_waiter(
+                            depth,
+                            r_tid,
+                            pass_waiters,
+                            exclude=key,
+                            require_in_heap=use_buckets,
+                            skip_pinned_affs=p1_pinned,
+                            skip_owners=skip_owners,
                         ):
                             return "stop_all"
+                    elif (
+                        skip_buckets is not None
+                        and bkey is not None
+                        and self._bucket_ws_excluded(bkey, r_ws)
+                        and not self._has_bypass_waiter(
+                            depth,
+                            _skip_cutoff_tid(depth, r_ws, r_tid),
+                            pass_waiters,
+                            bucket=bkey,
+                            exclude=key,
+                            require_in_heap=use_buckets,
+                            skip_pinned_affs=p1_pinned,
+                        )
+                    ):
+                        skip_buckets.add(bkey)
                 return "next"
             if self.group is not None:
+                was_owned = owner in self.group.authority.owners
                 lane = self.group.authority.acquire(owner, minimum=needed_floor)
+                if (not was_owned and owner in self.group.authority.owners) or lane is None:
+                    authority_changed = True
                 if lane is None:
                     self._return_token(key, token, was_gather_borrowed=was_gather_borrowed, was_granted=was_granted)
                     if not is_gather:
@@ -2280,13 +2663,14 @@ class _GraphRun:
                     self._return_token(key, token, was_gather_borrowed=was_gather_borrowed, was_granted=was_granted)
                     keep_floor = max(lane_load.get(lane, 0), self._pending_floors.get(owner, 0))
                     self.group.authority.set_floor(owner, keep_floor)
+                    authority_changed = True
                     full[owner] = min(full.get(owner, self.cores + 1), task.resources.min_cores)
                     if skip_buckets is not None and bkey is not None:
                         skip_buckets.add(bkey)
                     return "next"
                 self.assigned_lanes[key] = lane
             if key in self._memory_blocked:
-                self._memory_blocked.discard(key)
+                self._discard_memory_blocked(key)
                 memory_blocked_changed = True
             action = _resolved_task(task, self.results)
             self._remove_pending(key)
@@ -2332,7 +2716,6 @@ class _GraphRun:
 
         if use_buckets:
             stopped = False
-            pinned_affs = set(self.group.affinities) if self.group is not None else set()
             if self.group is not None and (self._gather_buckets or pinned_affs):
                 p0_buckets: set[tuple[Any, ...]] = set(self._gather_buckets)
                 for aff in pinned_affs:
@@ -2414,9 +2797,14 @@ class _GraphRun:
                 self.group.send(worker, send_action, token_held, lane=lane)
             if refused_owners:
                 running_owners = {self.owners[k] for k in self.running}
+                lent_any = False
                 for refused_owner in refused_owners:
                     if refused_owner not in running_owners:
-                        self.group.authority.lend_idle(refused_owner)
+                        self.group.authority.lend_idle(refused_owner, refresh=False)
+                        lent_any = True
+                if lent_any:
+                    self.group.authority.refresh()
+                    authority_changed = True
             if sends:
                 # The resolved gather carries all child values. Once sent,
                 # the transport's in-flight holds protect the segments;
@@ -2426,7 +2814,7 @@ class _GraphRun:
         if dispatched:
             self._queue_dirty = True
             self._lanes_dirty = True
-        elif memory_blocked_changed or refused:
+        elif memory_blocked_changed or refused or refused_owners or authority_changed:
             self._lanes_dirty = True
         return dispatched, (bool(self._ready_in_heap) if use_buckets else ready)
 
@@ -2464,12 +2852,33 @@ class _GraphRun:
         else:
             ref_map = {memory_refused[0]: (memory_refused[1], 0)}
 
+        if self._memory_blocked and self.running:
+            self._ensure_blocked_counts()
+        arrival_waiters = self._sync_pending_waiters() if ref_map is not None else set()
+        refused_in_bucket: dict[tuple[Any, ...], int] | None = None
+        if ready is None and refused:
+            refused_in_bucket = {}
+            key_bucket = self._ready_key_bucket
+            for rk in refused:
+                rb = key_bucket.get(rk)
+                if rb is not None:
+                    refused_in_bucket[rb] = refused_in_bucket.get(rb, 0) + 1
+
         def _consider(key: TaskKey, bkey: tuple[Any, ...] | None, skip_buckets: set[tuple[Any, ...]] | None) -> bool:
             nonlocal committed, free_pos
             if not free_set or committed >= self.cores:
                 return False
+            if arrival_waiters:
+                arrival_waiters.discard(key)
             lane = authority.owners.get(self.owners[key])
-            if key in counted or key in self.gathers or key in refused or lane is None:
+            if key in counted or key in self.gathers or lane is None:
+                return True
+            if key in refused or (self.running and key in self._memory_blocked):
+                if skip_buckets is not None and bkey is not None and (
+                    (self.running and self._bucket_all_blocked(bkey))
+                    or (refused_in_bucket is not None and refused_in_bucket.get(bkey, 0) >= self._bucket_count.get(bkey, 0))
+                ):
+                    skip_buckets.add(bkey)
                 return True
             if ref_map is not None:
                 depth = self.depths.get(key, 0)
@@ -2481,12 +2890,50 @@ class _GraphRun:
                         cut_tid = d_tid
                 if cut_ws >= 0:
                     existing_tok = self.requests.get(key)
-                    if existing_tok is None or (not existing_tok.granted and not (cut_tid > 0 and existing_tok.id < cut_tid)):
+                    if existing_tok is None or (
+                        not existing_tok.granted and not (cut_tid > 0 and 0 < existing_tok.id < cut_tid)
+                    ):
                         if cut_ws == 0:
-                            if skip_buckets is not None and bkey is not None and existing_tok is None:
+                            if bkey is not None and not self._has_bypass_waiter(
+                                depth,
+                                cut_tid,
+                                arrival_waiters,
+                                exclude=key,
+                                require_in_heap=True,
+                                skip_keys=refused,
+                            ):
+                                return False
+                            if (
+                                skip_buckets is not None
+                                and bkey is not None
+                                and not self._has_bypass_waiter(
+                                    depth,
+                                    cut_tid,
+                                    arrival_waiters,
+                                    bucket=bkey,
+                                    exclude=key,
+                                    require_in_heap=True,
+                                    skip_keys=refused,
+                                )
+                            ):
                                 skip_buckets.add(bkey)
                             return True
                         if max(0, int(self.indexed[key].resources.working_set_bytes)) >= cut_ws:
+                            if skip_buckets is not None and bkey is not None and self._bucket_ws_excluded(bkey, cut_ws):
+                                eff_tid = cut_tid
+                                for d, (d_ws, d_tid) in ref_map.items():
+                                    if d < depth and d_ws < cut_ws and d_tid > eff_tid:
+                                        eff_tid = d_tid
+                                if not self._has_bypass_waiter(
+                                    depth,
+                                    eff_tid,
+                                    arrival_waiters,
+                                    bucket=bkey,
+                                    exclude=key,
+                                    require_in_heap=True,
+                                    skip_keys=refused,
+                                ):
+                                    skip_buckets.add(bkey)
                             return True
             candidate = self.indexed[key]
             min_c = candidate.resources.min_cores

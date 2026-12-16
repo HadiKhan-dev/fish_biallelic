@@ -13,7 +13,7 @@ is kept beside its container, under the unit's own key and identity, in one of t
 - keyed records (refinement components): every completed sweep and fit, appended to a per-unit container
   (:meth:`records`); the refinement resumes them by label.
 
-The location is ``<container directory>/.<container name>.progress/<digest>.*``, the digest binding the unit's key
+The location is ``<container directory>/.<container name>.progress/<digest[:2]>/<digest>.*``, the digest binding the unit's key
 and progress identity: the unit's derivation identity (its code closure, parameters and inputs) and this module's
 code. A unit with another identity never finds it; a snapshot that cannot be read is discarded with a warning (the
 unit then starts afresh, with the same result). Only the process holding the unit's claim writes its progress,
@@ -92,7 +92,7 @@ class UnitProgress:
         self.key = str(key)
         self.identity = json_digest(dict(unit=str(identity), schema=PROGRESS_SCHEMA, code=_module_code()))
         stem = json_digest(dict(key=self.key, identity=self.identity))[:40]
-        directory = progress_directory(self.container)
+        directory = os.path.join(progress_directory(self.container), stem[:2])
         self.state_path = os.path.join(directory, f"{stem}.state{codec.PAYLOAD_SUFFIX}")
         self.records_path = os.path.join(directory, f"{stem}.ckpt")
         self.interval = max(0.0, float(interval))
@@ -173,10 +173,15 @@ class UnitProgress:
     def save(self, frames: dict[str, Any]) -> None:
         """Replace the unit's snapshot by ``frames`` (atomic and durable) and restart the interval."""
         started = time.perf_counter()
-        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
-        size = codec.write_payload(
-            self.state_path, dict(identity=self.identity, key=self.key, frames=frames), clevel=codec.FAST_CLEVEL
-        )
+        parent = os.path.dirname(self.state_path)
+        payload = dict(identity=self.identity, key=self.key, frames=frames)
+        os.makedirs(parent, exist_ok=True)
+        try:
+            size = codec.write_payload(self.state_path, payload, clevel=codec.FAST_CLEVEL)
+        except FileNotFoundError:
+            # A sibling unit clearing the last entry in this shard may have removed the empty shard directory.
+            os.makedirs(parent, exist_ok=True)
+            size = codec.write_payload(self.state_path, payload, clevel=codec.FAST_CLEVEL)
         self._written = True
         self.saved += 1
         self.saved_bytes += int(size)
@@ -197,11 +202,14 @@ class UnitProgress:
 
     def clear(self) -> None:
         """Remove the unit's progress once its record is published."""
+        was_written = self._written
         if self._written:
             for path in (self.state_path, self.records_path):
                 self._remove(path)
             forget_index(self.records_path)
             self._written = False
+        if not was_written and not self._loaded:
+            return
         # Also clean any unfinished snapshot temporary left by an interrupted prior attempt.
         directory, stem = os.path.split(self.state_path)
         try:
@@ -209,9 +217,19 @@ class UnitProgress:
         except FileNotFoundError:
             return
         prefix = stem + "."
+        removed_tmp = False
+        remaining = 0
         for name in names:
             if name.startswith(prefix) and name.endswith(".tmp"):
                 self._remove(os.path.join(directory, name))
+                removed_tmp = True
+            else:
+                remaining += 1
+        if remaining == 0 and (was_written or removed_tmp):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
 
     @staticmethod
     def _remove(path: str) -> None:

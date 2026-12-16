@@ -57,7 +57,7 @@ if TYPE_CHECKING:
         last: float
         members: list[tuple[int, int]]
         parent_count: int
-        odd: NDArray[np.int64]
+        odd: NDArray[np.uint8]
         decidable: NDArray[np.bool_]
 
 
@@ -100,7 +100,7 @@ _OVERLOADS = overload_table(
     {
         "_build_pairing_index": "u64[2]*2, i64[1]*2",
         "_decidable_matrix": "f64[1]:ro*2, f64[2]:ro, i64[1]:ro",
-        "_pack_parent_bits": "b[2], i64[2], i64[1]*3",
+        "_pack_parent_bits": "b[2], u8[2], i64[1]*3",
         "_pairing_best_sparse": "u64[2]*2, i64[1]*15, f64[1]*4, i64*3, b",
         "_pairing_scores_dense": "u64[2]*2, i64[1], f64[1]*4, i64*3, b*2",
     }
@@ -935,7 +935,7 @@ def _pairing_log_lr(loci, parents, *, parent_offsets=None, parent_edges=None, po
     if n_loci == 1:
         return np.full((1, 1), -np.inf, dtype=np.float64)
     decidable = np.ascontiguousarray([locus["decidable"] for locus in loci], dtype=np.bool_)
-    odd = np.ascontiguousarray([locus["odd"] for locus in loci], dtype=np.int64)
+    odd = np.ascontiguousarray([locus["odd"] for locus in loci], dtype=np.uint8)
     if parent_offsets is None:
         parent_edges = np.ascontiguousarray(np.argsort(parents, kind="stable"), dtype=np.int64)
         parent_offsets = np.ascontiguousarray(
@@ -1089,6 +1089,14 @@ def _best_pairing_scores(
     n_loci = len(loci)
     best_j = np.full(n_loci, -1, dtype=np.int64)
     best_score = np.zeros(n_loci, dtype=np.float64)
+    if max_pairing_loci is not None:
+        if isinstance(max_pairing_loci, (bool, np.bool_)) or max_pairing_loci < 0:
+            raise ValueError(f"max_pairing_loci must be >= 0 or None, got {max_pairing_loci!r}")
+        cap_loci: int | None = int(max_pairing_loci)
+        if cap_loci < 2:
+            return best_j, best_score
+    else:
+        cap_loci = None
     if n_loci < 2 or len(parent_offsets) <= 1:
         return best_j, best_score
     rev = bool(reverse)
@@ -1125,11 +1133,11 @@ def _best_pairing_scores(
     pw_off[0] = 0
     np.cumsum((p_sizes + 63) // 64, out=pw_off[1:])
     dec_act = np.ascontiguousarray(decidable_all[active], dtype=np.bool_)
-    odd_act = np.ascontiguousarray([loci[int(i)]["odd"] for i in active], dtype=np.int64)
+    odd_act = np.ascontiguousarray([loci[int(i)]["odd"] for i in active], dtype=np.uint8)
     dec_bits, odd_bits = _pack_parent_bits(dec_act, odd_act, p_off, p_edges, pw_off)
     idx_data = _build_pairing_index(dec_bits, odd_bits, pw_off, p_sizes)
-    if max_pairing_loci is not None and len(active) > max_pairing_loci:
-        budget = max_pairing_loci * (max_pairing_loci - 1) // 2
+    if cap_loci is not None and len(active) > cap_loci:
+        budget = cap_loci * (cap_loci - 1) // 2
         if _estimate_candidate_pairs(
             idx_data[2],
             idx_data[5],
@@ -1150,7 +1158,7 @@ def _best_pairing_scores(
                 else np.zeros(len(active), dtype=np.float64)
             )
             tie = -active if rev else active
-            keep_u = np.sort(np.lexsort((tie, -mix))[:max_pairing_loci])
+            keep_u = np.sort(np.lexsort((tie, -mix))[:cap_loci])
             active = active[keep_u]
             dec_bits = np.ascontiguousarray(dec_bits[keep_u], dtype=np.uint64)
             odd_bits = np.ascontiguousarray(odd_bits[keep_u], dtype=np.uint64)
@@ -1290,7 +1298,7 @@ def detect_junctions(
             groups[-1][2].append((edge, index))
         else:
             groups.append([lo, hi, [(edge, index)]])
-    admitted: list[tuple[int, int, float, float, list[tuple[int, int]], int, NDArray[np.int64]]] = []
+    admitted: list[tuple[int, int, float, float, list[tuple[int, int]], int, NDArray[np.uint8]]] = []
     for left, right, members in groups:
         parent_count = len({int(parents[edge]) for edge, _ in members})
         if parent_count < config.minimum_parents:
@@ -1300,7 +1308,7 @@ def detect_junctions(
             float(cast(Callable[[], np.float64], decoded[:, 0].min)()),
             float(cast(Callable[[], np.float64], decoded[:, 1].max)()),
         )
-        odd = np.zeros(edges, dtype=np.int64)
+        odd = np.zeros(edges, dtype=np.uint8)
         for edge, _ in members:
             odd[edge] ^= 1
         admitted.append((left, right, first, last, members, parent_count, odd))

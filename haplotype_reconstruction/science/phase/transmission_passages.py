@@ -314,6 +314,14 @@ def _continuation_odds(em, switch, labels, focal, pairs):
     return margins
 
 
+def _contiguous_slice(arr: np.ndarray, left: int, right: int, *, allow_f: bool = False) -> np.ndarray:
+    """Return a zero-copy view of ``arr[:, left:right]`` when already C- (or allowed F-) contiguous."""
+    view = arr if (left == 0 and right == arr.shape[1]) else arr[:, left:right]
+    if view.flags.c_contiguous or (allow_f and view.flags.f_contiguous):
+        return view
+    return np.ascontiguousarray(view)
+
+
 def transmission_breaks(model, child, ctx, flips):
     """Symmetric interior boundaries (left + 1, right) of passages below the set-continuation odds, ascending."""
     parents = model.par[child]
@@ -348,46 +356,59 @@ def transmission_breaks(model, child, ctx, flips):
     # pair the recursions depend on adjacent bins, and passages have disjoint interiors.
     eps_rel = float(ctx.robust_epsilon if ctx.release_epsilon is None else ctx.release_epsilon)
     emissions = np.zeros((model.B, 4), np.float64)
-    windows = site_windows(ctx.site_bin, window=RELEASE_WINDOW) if ctx.windowed else ((0, len(ctx.site_bin)),)
+    n_sites = len(ctx.site_bin)
+    win_size = max(1, int(RELEASE_WINDOW))
+    full_contig = (
+        (ctx.site_alleles.flags.c_contiguous or ctx.site_alleles.flags.f_contiguous)
+        and all(a.flags.c_contiguous for a in flips)
+        and isinstance(ctx.site_cohort, np.ndarray)
+        and ctx.site_cohort.flags.c_contiguous
+    )
+    windows = ((0, n_sites),) if (not ctx.windowed and full_contig) else site_windows(ctx.site_bin, window=win_size)
     for left, right in windows:
         if right == left:
             continue
-        bins = ctx.site_bin[left:right]
-        first, last = int(bins[0]), int(bins[-1]) + 1
-        win_alleles = np.ascontiguousarray(ctx.site_alleles[:, left:right])
-        win_flips = tuple(np.ascontiguousarray(a[:, left:right]) for a in flips)
-        win_cohort = dosage_window(ctx.site_cohort, left, right)
-        if y_active and bool(np.any(y_slot[left:right] >= 0)):
-            emissions[first:last] = _bin_evidence_yield(
-                labels[first:last],
-                bins - first,
-                win_alleles,
-                ctx.site_gl[left:right],
-                win_cohort,
-                eps_rel,
-                *win_flips,
-                ctx.allele_misread,
-                y_slot[left:right],
-                y_rho,
-                y_counts,
-                err_c,
-                log_e_n,
-                log_1me_n,
-                float(b_alt_n),
-                float(b_ref_n),
-                y_inv,
-            )
-        else:
-            emissions[first:last] = _bin_evidence(
-                labels[first:last],
-                bins - first,
-                win_alleles,
-                ctx.site_gl[left:right],
-                win_cohort,
-                eps_rel,
-                *win_flips,
-                ctx.allele_misread,
-            )
+        # Sub-chunk oversized single bins when copies are needed so per-worker scratch stays bounded.
+        step = (right - left) if (left == 0 and right == n_sites and full_contig) else win_size
+        for s_lo in range(left, right, step):
+            s_hi = min(right, s_lo + step)
+            bins = ctx.site_bin[s_lo:s_hi]
+            first, last = int(bins[0]), int(bins[-1]) + 1
+            win_alleles = _contiguous_slice(ctx.site_alleles, s_lo, s_hi, allow_f=True)
+            win_flips = tuple(_contiguous_slice(a, s_lo, s_hi) for a in flips)
+            win_cohort = dosage_window(ctx.site_cohort, s_lo, s_hi)
+            if y_active and bool(np.any(y_slot[s_lo:s_hi] >= 0)):
+                chunk_em = _bin_evidence_yield(
+                    labels[first:last],
+                    bins - first,
+                    win_alleles,
+                    ctx.site_gl[s_lo:s_hi],
+                    win_cohort,
+                    eps_rel,
+                    *win_flips,
+                    ctx.allele_misread,
+                    y_slot[s_lo:s_hi],
+                    y_rho,
+                    y_counts,
+                    err_c,
+                    log_e_n,
+                    log_1me_n,
+                    float(b_alt_n),
+                    float(b_ref_n),
+                    y_inv,
+                )
+            else:
+                chunk_em = _bin_evidence(
+                    labels[first:last],
+                    bins - first,
+                    win_alleles,
+                    ctx.site_gl[s_lo:s_hi],
+                    win_cohort,
+                    eps_rel,
+                    *win_flips,
+                    ctx.allele_misread,
+                )
+            emissions[first:last] += chunk_em
     odds = _continuation_odds(emissions, switch, labels, fitted, passages)
     posterior = ctx.config.set_posterior
     threshold = math.log(posterior / (1 - posterior))

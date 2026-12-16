@@ -152,6 +152,10 @@ _OVERLOADS = overload_table(
         "_combine_log_post_gauge": "f64[4], f64[1], i64, f64[3], f64[1], b, f64[3], f64[1], b, b, f64[4], i64",
         "site_zone_fb_gauge_log": "GRID, PAR, EV, PARAMS, YLD, b",
         "site_zone_fb_gauge": "GRID, PAR, EV, PARAMS, YLD, b",
+        "_site_zone_fb_fwd_chunk_log": "GRID, PAR, EV, PARAMS, YLD",
+        "site_zone_fb_fwd_chunk": "GRID, PAR, EV, PARAMS, YLD",
+        "_site_zone_fb_bwd_chunk_log": "GRID, PAR, EV, PARAMS, YLD",
+        "site_zone_fb_bwd_chunk": "GRID, PAR, EV, PARAMS, YLD",
     },
     PAR=_PARENT_T,
     EV=_EV_T,
@@ -1391,6 +1395,240 @@ def site_zone_fb_gauge(grid, parents, evidence, params, yield_data, collapse_gau
     if fallback:
         return site_zone_fb_gauge_log(grid, parents, evidence, params, yield_data, out_g == 1)
     return post_loso_g, log_z_loso
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _normalize_boundary_3d(mat, scale, is_log):
+    """Convert ``[G, n0, n1]`` (log or scaled linear) boundary message to max-shifted log ``[n0, n1, G]``."""
+    G, n0, n1 = mat.shape
+    out = np.full((n0, n1, G), NEG, dtype=np.float64)
+    top = NEG
+    for g in range(G):
+        if not is_log and scale[g] <= _NEG_GUARD:
+            continue
+        sg = 0.0 if is_log else scale[g]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                v = _log_entry(mat[g, s0, s1], sg, is_log)
+                if v > top:
+                    top = v
+    if top <= _NEG_GUARD:
+        return out
+    for g in range(G):
+        if not is_log and scale[g] <= _NEG_GUARD:
+            continue
+        sg = 0.0 if is_log else scale[g]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                v = _log_entry(mat[g, s0, s1], sg, is_log)
+                if v > _NEG_GUARD:
+                    d = v - top
+                    if d > _NEG_GUARD:
+                        out[s0, s1, g] = d
+    return out
+
+
+@kernel(overloads=_OVERLOADS["_site_zone_fb_fwd_chunk_log"], cache=True, nogil=True)
+def _site_zone_fb_fwd_chunk_log(grid, parents, evidence, params, yield_data):
+    """Exact log-space forward pass over ``W`` sites and ``W`` outgoing edges, returning ``alpha_pred[W]``."""
+    W = evidence.gl.shape[0]
+    S = evidence.alleles.shape[0]
+    kind0, kind1 = grid.kind0, grid.kind1
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = grid.init_log_g.shape[2]
+    if W == 0 or n0 == 0 or n1 == 0 or G == 0:
+        return grid.init_log_g.copy()
+    child_em_site, sb_local, init_log_g = grid.child_em_site, grid.sb_local, grid.init_log_g
+    has_child = bool(child_em_site.shape[0] > 0)
+    has_tg = bool(G == 2 and grid.tg_site.shape[0] > 0)
+    e_dep = 1.0 - math.sqrt(1.0 - params.eps_em) if params.eps_em > 0.0 else 0.0
+    a_keep = 1.0 - e_dep
+    misread = params.allele_misread
+    em_tile = np.zeros((n0, n1), dtype=np.float64)
+    em_scr = _alloc_em_scratch(S)
+    ws = _alloc_gauge_workspace(G, n0, n1)
+    init_g_t = np.empty((G, n0, n1), dtype=np.float64)
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                init_g_t[g, s0, s1] = init_log_g[s0, s1, g]
+    alpha_cur = np.full((G, n0, n1), NEG, dtype=np.float64)
+    ap_buf = np.full((G, n0, n1), NEG, dtype=np.float64)
+    flat0, _ = _site_em_tile_core(
+        em_tile, em_scr, np.int64(0), kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+    )
+    lb0 = sb_local[0] if has_child else np.int64(0)
+    _log_apply_em_gauge(init_g_t, alpha_cur, em_tile, flat0, has_child, child_em_site, lb0)
+    for i in range(W):
+        _log_step_gauge(alpha_cur, ap_buf, ws, grid, params, i, has_tg, np.bool_(False))
+        if i + 1 < W:
+            fl_n, _ = _site_em_tile_core(
+                em_tile, em_scr, i + 1, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+            )
+            lbn = sb_local[i + 1] if has_child else np.int64(0)
+            _log_apply_em_gauge(ap_buf, alpha_cur, em_tile, fl_n, has_child, child_em_site, lbn)
+    zero_scale = np.zeros(G, dtype=np.float64)
+    return _normalize_boundary_3d(ap_buf, zero_scale, np.bool_(True))
+
+
+@kernel(overloads=_OVERLOADS["site_zone_fb_fwd_chunk"], cache=True, nogil=True)
+def site_zone_fb_fwd_chunk(grid, parents, evidence, params, yield_data):
+    """Exact ``O(1)``-RAM forward boundary propagation over one chunk (``W`` sites, ``W`` outgoing edges)."""
+    W = evidence.gl.shape[0]
+    S = evidence.alleles.shape[0]
+    kind0, kind1 = grid.kind0, grid.kind1
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = grid.init_log_g.shape[2]
+    if W == 0 or n0 == 0 or n1 == 0 or G == 0:
+        return grid.init_log_g.copy()
+    pi = np.zeros(S, dtype=np.float64)
+    fallback = not _check_linear_safe(
+        params.r_site, params.rho_site, params.d_site, kind0, kind1, params.failure_rate, params.failure_length, params.ldest, pi
+    )
+    if not fallback:
+        child_em_site, sb_local, init_log_g = grid.child_em_site, grid.sb_local, grid.init_log_g
+        has_child = bool(child_em_site.shape[0] > 0)
+        has_tg = bool(G == 2 and grid.tg_site.shape[0] > 0)
+        e_dep = 1.0 - math.sqrt(1.0 - params.eps_em) if params.eps_em > 0.0 else 0.0
+        a_keep = 1.0 - e_dep
+        misread = params.allele_misread
+        init_g_t = np.empty((G, n0, n1), dtype=np.float64)
+        for g in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    init_g_t[g, s0, s1] = init_log_g[s0, s1, g]
+        em_tile = np.zeros((n0, n1), dtype=np.float64)
+        em_scr = _alloc_em_scratch(S)
+        ws = _alloc_gauge_workspace(G, n0, n1)
+        alpha_cur = np.zeros((G, n0, n1), dtype=np.float64)
+        ap_buf = np.zeros((G, n0, n1), dtype=np.float64)
+        c_alpha = np.full(G, NEG, dtype=np.float64)
+        c_pred = np.full(G, NEG, dtype=np.float64)
+        flat0, _ = _site_em_tile_core(
+            em_tile, em_scr, np.int64(0), kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+        )
+        lb0 = sb_local[0] if has_child else np.int64(0)
+        if not _norm_log_boundary_gauge(init_g_t, em_tile, flat0, has_child, child_em_site, lb0, alpha_cur, c_alpha):
+            fallback = True
+        else:
+            use_lin = not has_child
+            for i in range(W):
+                if not _lin_step_gauge(alpha_cur, c_alpha, ap_buf, c_pred, ws, grid, params, pi, i, has_tg, np.bool_(False)):
+                    fallback = True
+                    break
+                if i + 1 < W:
+                    fl_n, m_n = _site_em_tile_core(
+                        em_tile, em_scr, i + 1, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin)
+                    )
+                    lbn = sb_local[i + 1] if has_child else np.int64(0)
+                    if not _lin_apply_em_gauge(
+                        ap_buf, c_pred, alpha_cur, c_alpha, em_tile, m_n, fl_n, use_lin, has_child, child_em_site, lbn
+                    ):
+                        fallback = True
+                        break
+        if not fallback:
+            return _normalize_boundary_3d(ap_buf, c_pred, np.bool_(False))
+    return _site_zone_fb_fwd_chunk_log(grid, parents, evidence, params, yield_data)
+
+
+@kernel(overloads=_OVERLOADS["_site_zone_fb_bwd_chunk_log"], cache=True, nogil=True)
+def _site_zone_fb_bwd_chunk_log(grid, parents, evidence, params, yield_data):
+    """Exact log-space backward pass over ``W`` sites and ``W`` incoming edges, returning ``beta[-1]``."""
+    W = evidence.gl.shape[0]
+    S = evidence.alleles.shape[0]
+    kind0, kind1 = grid.kind0, grid.kind1
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = grid.end_log_g.shape[2]
+    if W == 0 or n0 == 0 or n1 == 0 or G == 0:
+        return grid.end_log_g.copy()
+    child_em_site, sb_local, end_log_g = grid.child_em_site, grid.sb_local, grid.end_log_g
+    has_child = bool(child_em_site.shape[0] > 0)
+    has_tg = bool(G == 2 and grid.tg_site.shape[0] > 0)
+    e_dep = 1.0 - math.sqrt(1.0 - params.eps_em) if params.eps_em > 0.0 else 0.0
+    a_keep = 1.0 - e_dep
+    misread = params.allele_misread
+    em_tile = np.zeros((n0, n1), dtype=np.float64)
+    em_scr = _alloc_em_scratch(S)
+    ws = _alloc_gauge_workspace(G, n0, n1)
+    beta_cur = np.empty((G, n0, n1), dtype=np.float64)
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                beta_cur[g, s0, s1] = end_log_g[s0, s1, g]
+    b_em = np.full((G, n0, n1), NEG, dtype=np.float64)
+    for i in range(W - 1, -1, -1):
+        fl_i, _ = _site_em_tile_core(
+            em_tile, em_scr, i, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+        )
+        lbi = sb_local[i] if has_child else np.int64(0)
+        _log_apply_em_gauge(beta_cur, b_em, em_tile, fl_i, has_child, child_em_site, lbi)
+        _log_step_gauge(b_em, beta_cur, ws, grid, params, i, has_tg, np.bool_(True))
+    zero_scale = np.zeros(G, dtype=np.float64)
+    return _normalize_boundary_3d(beta_cur, zero_scale, np.bool_(True))
+
+
+@kernel(overloads=_OVERLOADS["site_zone_fb_bwd_chunk"], cache=True, nogil=True)
+def site_zone_fb_bwd_chunk(grid, parents, evidence, params, yield_data):
+    """Exact ``O(1)``-RAM backward boundary propagation over one chunk (``W`` sites, ``W`` incoming edges)."""
+    W = evidence.gl.shape[0]
+    S = evidence.alleles.shape[0]
+    kind0, kind1 = grid.kind0, grid.kind1
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = grid.end_log_g.shape[2]
+    if W == 0 or n0 == 0 or n1 == 0 or G == 0:
+        return grid.end_log_g.copy()
+    pi = np.zeros(S, dtype=np.float64)
+    fallback = not _check_linear_safe(
+        params.r_site, params.rho_site, params.d_site, kind0, kind1, params.failure_rate, params.failure_length, params.ldest, pi
+    )
+    if not fallback:
+        child_em_site, sb_local, end_log_g = grid.child_em_site, grid.sb_local, grid.end_log_g
+        has_child = bool(child_em_site.shape[0] > 0)
+        has_tg = bool(G == 2 and grid.tg_site.shape[0] > 0)
+        e_dep = 1.0 - math.sqrt(1.0 - params.eps_em) if params.eps_em > 0.0 else 0.0
+        a_keep = 1.0 - e_dep
+        misread = params.allele_misread
+        end_g_t = np.empty((G, n0, n1), dtype=np.float64)
+        for g in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    end_g_t[g, s0, s1] = end_log_g[s0, s1, g]
+        em_tile = np.zeros((n0, n1), dtype=np.float64)
+        em_scr = _alloc_em_scratch(S)
+        ws = _alloc_gauge_workspace(G, n0, n1)
+        beta_cur = np.zeros((G, n0, n1), dtype=np.float64)
+        b_em = np.zeros((G, n0, n1), dtype=np.float64)
+        c_beta = np.full(G, NEG, dtype=np.float64)
+        d_b = np.full(G, NEG, dtype=np.float64)
+        fl_last, _ = _site_em_tile_core(
+            em_tile, em_scr, W - 1, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(False)
+        )
+        lb_last = sb_local[W - 1] if has_child else np.int64(0)
+        if not _norm_log_boundary_gauge(end_g_t, em_tile, fl_last, has_child, child_em_site, lb_last, b_em, d_b):
+            fallback = True
+        else:
+            use_lin = not has_child
+            for i in range(W - 1, -1, -1):
+                if not _lin_step_gauge(b_em, d_b, beta_cur, c_beta, ws, grid, params, pi, i, has_tg, np.bool_(True)):
+                    fallback = True
+                    break
+                if i > 0:
+                    fl_p, m_p = _site_em_tile_core(
+                        em_tile, em_scr, i - 1, kind0, kind1, parents, evidence, a_keep, e_dep, misread, yield_data, np.bool_(use_lin)
+                    )
+                    lbp = sb_local[i - 1] if has_child else np.int64(0)
+                    if not _lin_apply_em_gauge(
+                        beta_cur, c_beta, b_em, d_b, em_tile, m_p, fl_p, use_lin, has_child, child_em_site, lbp
+                    ):
+                        fallback = True
+                        break
+        if not fallback:
+            return _normalize_boundary_3d(beta_cur, c_beta, np.bool_(False))
+    return _site_zone_fb_bwd_chunk_log(grid, parents, evidence, params, yield_data)
 
 
 __all__ = [

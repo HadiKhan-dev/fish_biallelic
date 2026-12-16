@@ -273,26 +273,36 @@ def _evaluate_projected(task: EvaluationTask, reader: EvaluationReader, truth: C
         loaded_phase = _load_phase_arrays(reader, task.contig)
         if loaded_phase is not None:
             names = tuple(map(str, loaded_phase["sample_ids"]))
+            truth_names = tuple(map(str, truth.sample_ids))
             phase_positions = np.asarray(loaded_phase["positions"])
             sample_rows = _validate_projected_axes(truth, phase_positions, names)
-            if names == tuple(truth.sample_ids):
+            if names == truth_names or len(sample_rows) == len(truth_names):
+                # Identity or any full-sample permutation: phase_scores already aligns loaded_phase to score_names
+                # via sample_order without copying truth.alleles.
                 phase_truth: Any = truth
+                score_names = truth_names
             else:
+                from ..results.truth import _regular_slice
+
+                row_sel: Any = _regular_slice(sample_rows)
+                if row_sel is None:
+                    row_sel = sample_rows
                 sub_structure = (
                     None
                     if truth.structure is None
-                    else replace(truth.structure, sample_carries=truth.structure.sample_carries[sample_rows])
+                    else replace(truth.structure, sample_carries=truth.structure.sample_carries[row_sel])
                 )
                 phase_truth = SimpleNamespace(
                     positions=truth.positions,
-                    alleles=truth.alleles[sample_rows],
+                    alleles=truth.alleles[row_sel],
                     structure=sub_structure,
                 )
+                score_names = names
             counts = None
             if task.parent_counts is not None:
                 by_name = dict(zip(task.names, task.parent_counts, strict=True))
-                counts = np.asarray([by_name[name] for name in names], np.int64)
-            columns, phase_groups = phase_scores(loaded_phase, phase_truth, names, counts, contig=task.contig)
+                counts = np.asarray([by_name[name] for name in score_names], np.int64)
+            columns, phase_groups = phase_scores(loaded_phase, phase_truth, score_names, counts, contig=task.contig)
             del loaded_phase, phase_truth
             row.update(columns)
             _phase_shares(row)

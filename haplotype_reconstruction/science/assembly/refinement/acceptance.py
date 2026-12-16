@@ -44,10 +44,10 @@ from __future__ import annotations
 from collections import namedtuple
 
 import numpy as np
-from numba import prange
+from numba import prange, types
 
 from haplotype_reconstruction.core.errors import InputError, InvariantError
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view, sigs
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA, policy
 
 from ..orders import _move_cmp
@@ -68,7 +68,18 @@ from .guard import (
     removed_events_raw,
 )
 from .messages import advance, advance_lex, backward_chain, backward_chain_lex, forward_boundaries, forward_boundaries_lex
-from .objective import backward_sites, backward_sites_lex, forward_sites_lex, normalise, pair_dosages, unordered_pairs
+from .objective import (
+    backward_sites,
+    backward_sites_lex,
+    centred,
+    forward_sites_lex,
+    lex_emit_scan,
+    lex_founder_maxima,
+    lex_fused_step,
+    normalise,
+    pair_dosages,
+    unordered_pairs,
+)
 from .overloads import overloads_for
 from .parameters import (
     ACCEPTANCE_GAIN_FLOOR,
@@ -78,19 +89,29 @@ from .parameters import (
     GAIN_CACHE_MIN_SLOTS,
     GAIN_CACHE_TEMPLATE_SLOTS,
     GUARD_TOLERANCE,
+    MAX_JUNCTION_PROPOSALS_MIN,
+    MAX_JUNCTION_PROPOSALS_PER_FOUNDER,
     junction_proposal_limit,
 )
 from .window import (
+    _LOCAL_PROBE,
     BASE,
     COST_ORIENT,
     FIRST,
+    FOUNDERS,
     LAST,
     LENGTH,
     RESIDENT,
     SITES,
+    _hazard_sum,
+    _hazard_sum_direct,
+    _resolve_stream_bounds,
     capacity,
     cover,
+    gap_cost,
+    locate,
     samples_of,
+    site_logs,
     stretch,
     stretch_back,
 )
@@ -111,6 +132,21 @@ JUNCTION_BATCH = 16
 # On reaching a junction the pass covers the blocks it reads first (the lookahead and a fine
 # window ahead of it), so a streaming window slides with the pass instead of jumping between its reads.
 JUNCTION_REACH = 16 + 8  # Streaming window reach, in blocks.
+# Symmetric flank-doubling horizon (blocks per side; 1024 flank blocks total) for `_uncredited_switches_impl`.
+# Because B distinct coarse moves on an identical-founder chromosome can each stay uncoalesced across [0, B)
+# and yield O(N B L) removed events, exact unbounded doubling is O(N K^3 B L) even with cross-junction
+# guard memoisation. Samples still uncoalesced at this horizon are conservatively charged their saved switch
+# cost (ACT-12 / SEMANTIC-CHANGE); set to 0 to disable the cap and restore unbounded doubling.
+_GUARD_MAX_WIDTH = np.int64(512)
+# Guard memo bitmask flags and packed-array column indices (persisted across junctions & chunks in accept_pass).
+_GM_VALID = np.uint8(1)
+_GM_DIRTY_F = np.uint8(2)
+_GM_DIRTY_G = np.uint8(4)
+_GM_HAS_F = np.uint8(8)
+_GM_HAS_G = np.uint8(16)
+_GM_K, _GM_P1, _GM_P2, _GM_RS, _GM_LO_BLK, _GM_HI_BLK, _GM_SITE_LO, _GM_SITE_HI = range(8)
+_GM_HASH, _GM_FD1, _GM_FD2, _GM_GD1, _GM_GD2, _GM_GSD1, _GM_GSD2 = range(7)
+_GM_COUNT, _GM_CURSOR, _GM_ACTIVE = 0, 1, 2
 # A tie class wider than this many quanta keeps value order (core.ties.WIDE_CLASS_QUANTA).
 WIDE_QUANTA = WIDE_CLASS_QUANTA
 # K-independent bounds on rescoring at one junction, so a pass stays
@@ -192,6 +228,35 @@ INTEGER_KEYS = frozenset(ACC_KEYS) - {"fine_gain", "coarse_gain", "exchange_gain
 Chain = namedtuple("Chain", ["ok", "start", "end", "values", "counts", "scales"])
 # Exact current forward messages on boundaries [start, valid]; counts are populated only under the guard.
 Ahead = namedtuple("Ahead", ["ok", "start", "valid", "values", "counts"])
+
+
+_TUP5 = "(f32[3]:ro, b[1]:ro, b[1]:ro, f64[1]:ro, f64[3], f64[3], i64[1], f32[2], i64[1], b)"
+
+
+def _ro_win(win):
+    """Normalize ``win`` to ``TUP5`` (zero-copy read-only views for elements 0..3)."""
+    if (
+        win[0].flags.writeable
+        or win[1].flags.writeable
+        or win[2].flags.writeable
+        or win[3].flags.writeable
+    ):
+        return (ro_view(win[0]), ro_view(win[1]), ro_view(win[2]), ro_view(win[3]), *win[4:])
+    return win
+
+
+def _ro_chk(stored):
+    """Normalize checkpoint tuple ``stored`` to ``TUP8`` (``win`` -> ``TUP5``, ``offsets`` -> ``i64[1]:ro``)."""
+    win = _ro_win(stored[4])
+    offsets = ro_view(stored[5])
+    if win is stored[4] and offsets is stored[5]:
+        return stored
+    return (*stored[:4], win, offsets, *stored[6:])
+
+
+def _py_empty_cbuf():
+    """Python-side detached rolling-chain backing buffer placeholder."""
+    return (np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)), np.array([0, -1], np.int64))
 
 
 # ------------------------------------------------------------------ lazy suffix permutation helpers (L-11)
@@ -314,7 +379,127 @@ def _row_eq_boundary(row_u, cnt_u, old_u, old_cnt_u, ob, s, use_lex, suf_active,
     return True
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+@kernel(
+    overloads=sigs(
+        "i64, b, b[1], i64*7, b*2, f64[3]*2, f64[2], u64[3]*2, f64[3]*2, f64[2]*3, i64[1]*2, i8[2], TUP5, i64[1]:ro",
+        TUP5=_TUP5,
+    ),
+    cache=True,
+    nogil=True,
+)
+def _backward_chain_early_stop_sample(
+    s,
+    is_clean,
+    synced,
+    b0,
+    b1,
+    a,
+    lo,
+    old_start,
+    states,
+    founders,
+    use_lex,
+    suf_active,
+    old_vals,
+    old_cnts,
+    old_scales,
+    old_u,
+    old_cnt_u,
+    out,
+    out_cnt,
+    scale,
+    cur_row,
+    cur_cnt,
+    state_perm,
+    state_perm_inv,
+    dos,
+    win,
+    offsets,
+):
+    """Serial per-sample step outlined from ``_backward_chain_early_stop``'s ``prange`` body."""
+    if is_clean and synced[s]:
+        for b in range(b1 - 1, b0 - 1, -1):
+            ox = b - old_start
+            dx = b - a
+            for q in range(states):
+                out[dx, s, q] = old_vals[ox, s, q]
+            if use_lex:
+                for q in range(states):
+                    out_cnt[dx, s, q] = old_cnts[ox, s, q]
+            scale[dx, s] = old_scales[ox, s]
+        return
+    R = np.empty(founders)
+    Rc = np.empty(founders if use_lex else 0)
+    e = np.empty(7)
+    row = np.empty(states)
+    cnt = np.empty(states if use_lex else 0)
+    if synced[s]:
+        synced[s] = False
+        d1 = b1 - a
+        if suf_active:
+            for q in range(states):
+                row[q] = out[d1, s, state_perm_inv[q]]
+            if use_lex:
+                for q in range(states):
+                    cnt[q] = out_cnt[d1, s, state_perm_inv[q]]
+        else:
+            for q in range(states):
+                row[q] = out[d1, s, q]
+            if use_lex:
+                for q in range(states):
+                    cnt[q] = out_cnt[d1, s, q]
+    else:
+        for q in range(states):
+            row[q] = cur_row[s, q]
+        if use_lex:
+            for q in range(states):
+                cnt[q] = cur_cnt[s, q]
+    row_u = row.view(np.uint64)
+    cnt_u = cnt.view(np.uint64)
+    now_synced = False
+    for b in range(b1 - 1, b0 - 1, -1):
+        if use_lex:
+            backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+        else:
+            backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+        dx = b - a
+        scale[dx, s] = normalise(row)
+        if suf_active:
+            for q in range(states):
+                out[dx, s, q] = row[state_perm[q]]
+            if use_lex:
+                for q in range(states):
+                    out_cnt[dx, s, q] = cnt[state_perm[q]]
+        else:
+            for q in range(states):
+                out[dx, s, q] = row[q]
+            if use_lex:
+                for q in range(states):
+                    out_cnt[dx, s, q] = cnt[q]
+        if is_clean and _row_eq_boundary(
+            row_u, cnt_u, old_u, old_cnt_u, b - old_start, s, use_lex, suf_active, state_perm
+        ):
+            now_synced = True
+            synced[s] = True
+            for bx in range(b - 1, b0 - 1, -1):
+                ox = bx - old_start
+                dbx = bx - a
+                for q in range(states):
+                    out[dbx, s, q] = old_vals[ox, s, q]
+                if use_lex:
+                    for q in range(states):
+                        out_cnt[dbx, s, q] = old_cnts[ox, s, q]
+                scale[dbx, s] = old_scales[ox, s]
+            break
+    if not now_synced:
+        for q in range(states):
+            cur_row[s, q] = row[q]
+        if use_lex:
+            for q in range(states):
+                cur_cnt[s, q] = cnt[q]
+
+
+@kernel(overloads=overloads_for(__name__, "_backward_chain_early_stop"), cache=True, parallel=True, nogil=True)
 def _backward_chain_early_stop(
     haps,
     win,
@@ -335,9 +520,12 @@ def _backward_chain_early_stop(
     old_cnts,
     old_scales,
     chain_clean,
+    dirty_epoch,
+    epoch,
 ):
     """Exact logical-order backward chain on ``[a, c]`` reading physical ``haps`` (under ``suf_active``),
     reusing clean blocks of ``old_vals`` whenever a sample's boundary matches bitwise (L-13)."""
+    use_epoch = epoch > 0
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
@@ -377,10 +565,19 @@ def _backward_chain_early_stop(
     computed = np.int64(0)
     b1 = c
     while b1 > a:
-        is_clean = old_ok and old_start <= b1 - 1 and b1 <= old_end and chain_clean[b1 - 1]
+        is_clean = (
+            old_ok
+            and old_start <= b1 - 1
+            and b1 <= old_end
+            and (dirty_epoch[b1 - 1] != epoch if use_epoch else chain_clean[b1 - 1])
+        )
         if is_clean:
             clean_lo = b1 - 1
-            while clean_lo > a and clean_lo - 1 >= old_start and chain_clean[clean_lo - 1]:
+            while (
+                clean_lo > a
+                and clean_lo - 1 >= old_start
+                and (dirty_epoch[clean_lo - 1] != epoch if use_epoch else chain_clean[clean_lo - 1])
+            ):
                 clean_lo -= 1
             ob1 = b1 - old_start
             n_unsynced = 0
@@ -414,101 +611,60 @@ def _backward_chain_early_stop(
             target_lo = a
             if old_ok:
                 scan = b1 - 1
-                while scan > a and not (old_start <= scan - 1 and scan <= old_end and chain_clean[scan - 1]):
+                while scan > a and not (
+                    old_start <= scan - 1
+                    and scan <= old_end
+                    and (dirty_epoch[scan - 1] != epoch if use_epoch else chain_clean[scan - 1])
+                ):
                     scan -= 1
                 target_lo = scan
             b0 = stretch_back(offsets, target_lo, b1, cap)
         lo = offsets[b0]
-        cover(win, lo, offsets[b1], 0, samples, True)
+        cover(win, lo, offsets[b1], np.int64(0), np.int64(samples), np.bool_(True))
         dos = pair_dosages(haps, first, second, lo, offsets[b1])
         computed += b1 - b0
         for s in prange(samples):
-            if is_clean and synced[s]:
-                for b in range(b1 - 1, b0 - 1, -1):
-                    ox = b - old_start
-                    dx = b - a
-                    for q in range(states):
-                        out[dx, s, q] = old_vals[ox, s, q]
-                    if use_lex:
-                        for q in range(states):
-                            out_cnt[dx, s, q] = old_cnts[ox, s, q]
-                    scale[dx, s] = old_scales[ox, s]
-                continue
-            R = np.empty(founders)
-            Rc = np.empty(founders if use_lex else 0)
-            e = np.empty(7)
-            row = np.empty(states)
-            cnt = np.empty(states if use_lex else 0)
-            if synced[s]:
-                synced[s] = False
-                d1 = b1 - a
-                if suf_active:
-                    for q in range(states):
-                        row[q] = out[d1, s, state_perm_inv[q]]
-                    if use_lex:
-                        for q in range(states):
-                            cnt[q] = out_cnt[d1, s, state_perm_inv[q]]
-                else:
-                    for q in range(states):
-                        row[q] = out[d1, s, q]
-                    if use_lex:
-                        for q in range(states):
-                            cnt[q] = out_cnt[d1, s, q]
-            else:
-                for q in range(states):
-                    row[q] = cur_row[s, q]
-                if use_lex:
-                    for q in range(states):
-                        cnt[q] = cur_cnt[s, q]
-            row_u = row.view(np.uint64)
-            cnt_u = cnt.view(np.uint64)
-            now_synced = False
-            for b in range(b1 - 1, b0 - 1, -1):
-                if use_lex:
-                    backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                else:
-                    backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                dx = b - a
-                scale[dx, s] = normalise(row)
-                if suf_active:
-                    for q in range(states):
-                        out[dx, s, q] = row[state_perm[q]]
-                    if use_lex:
-                        for q in range(states):
-                            out_cnt[dx, s, q] = cnt[state_perm[q]]
-                else:
-                    for q in range(states):
-                        out[dx, s, q] = row[q]
-                    if use_lex:
-                        for q in range(states):
-                            out_cnt[dx, s, q] = cnt[q]
-                if is_clean and _row_eq_boundary(
-                    row_u, cnt_u, old_u, old_cnt_u, b - old_start, s, use_lex, suf_active, state_perm
-                ):
-                    now_synced = True
-                    synced[s] = True
-                    for bx in range(b - 1, b0 - 1, -1):
-                        ox = bx - old_start
-                        dbx = bx - a
-                        for q in range(states):
-                            out[dbx, s, q] = old_vals[ox, s, q]
-                        if use_lex:
-                            for q in range(states):
-                                out_cnt[dbx, s, q] = old_cnts[ox, s, q]
-                        scale[dbx, s] = old_scales[ox, s]
-                    break
-            if not now_synced:
-                for q in range(states):
-                    cur_row[s, q] = row[q]
-                if use_lex:
-                    for q in range(states):
-                        cur_cnt[s, q] = cnt[q]
+            _backward_chain_early_stop_sample(
+                np.int64(s),
+                is_clean,
+                synced,
+                b0,
+                b1,
+                a,
+                lo,
+                old_start,
+                states,
+                founders,
+                use_lex,
+                suf_active,
+                old_vals,
+                old_cnts,
+                old_scales,
+                old_u,
+                old_cnt_u,
+                out,
+                out_cnt,
+                scale,
+                cur_row,
+                cur_cnt,
+                state_perm,
+                state_perm_inv,
+                dos,
+                win,
+                offsets,
+            )
         b1 = b0
     return out, out_cnt, scale, computed
 
 
-@kernel(overloads=(), cache=True, nogil=True)
-def _ensure_chain_impl(
+@kernel(overloads=(), inline="always", nogil=True)
+def _empty_cbuf():
+    """Detached rolling-chain backing buffer placeholder ``(values, counts, scales, meta)``."""
+    return (np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)), np.array([0, -1], np.int64))
+
+
+@kernel(overloads=overloads_for(__name__, "_ensure_chain_buf"), cache=True, nogil=True)
+def _ensure_chain_buf(
     chain,
     old_chain,
     chain_clean,
@@ -525,72 +681,108 @@ def _ensure_chain_impl(
     suf_active,
     state_perm,
     state_perm_inv,
+    dirty_epoch,
+    epoch,
+    cbuf,
+    pad_left=True,
 ):
-    """Internal _ensure_chain supporting lazy suffix ``suf_perm`` and clean-block early stop."""
+    """Internal _ensure_chain with rolling-leftward buffer (T2-65), lazy ``suf_perm``, and epoch clean-block early stop."""
     if chain.ok and chain.end == frontier and p >= chain.start:
-        return chain, old_chain
+        return chain, old_chain, cbuf
     empty_old = (
         Chain(False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
         if old_chain.ok
         else old_chain
     )
+    cbuf_v, cbuf_c, cbuf_s, cbuf_meta = cbuf
     if chain.ok and chain.end == frontier:
         if not old_chain.ok and not suf_active:
             ident = np.arange(chain.values.shape[2], dtype=np.int64)
-            counts = chain.counts
             if guarded:
                 head, head_cnt, head_scales = backward_chain_lex(
                     haps, win, offsets, chain.values[0], chain.counts[0], ident, p, chain.start
                 )
-                counts = np.concatenate((head_cnt[:-1], chain.counts))
             else:
                 head, head_scales = backward_chain(haps, win, offsets, chain.values[0], ident, p, chain.start)
+                head_cnt = np.empty((0, 0, 0))
             acc[_A_CHAIN] += chain.start - p
-            return (
-                Chain(
-                    True,
-                    p,
-                    chain.end,
-                    np.concatenate((head[:-1], chain.values)),
-                    counts,
-                    np.concatenate((head_scales, chain.scales)),
-                ),
-                empty_old,
-            )
-        garg = state_perm_inv if suf_active else np.arange(chain.values.shape[2], dtype=np.int64)
-        head, head_cnt, head_scales, done = _backward_chain_early_stop(
-            haps,
-            win,
-            offsets,
-            chain.values[0],
-            chain.counts[0] if guarded else chain.values[0],
-            garg,
-            p,
-            chain.start,
-            guarded,
-            suf_active,
-            state_perm,
-            state_perm_inv,
-            old_chain.ok,
-            old_chain.start,
-            old_chain.end,
-            old_chain.values,
-            old_chain.counts,
-            old_chain.scales,
-            chain_clean,
-        )
-        counts = np.concatenate((head_cnt[:-1], chain.counts)) if guarded else chain.counts
-        acc[_A_CHAIN] += done
-        return (
-            Chain(
-                True,
+        else:
+            garg = state_perm_inv if suf_active else np.arange(chain.values.shape[2], dtype=np.int64)
+            head, head_cnt, head_scales, done = _backward_chain_early_stop(
+                haps,
+                win,
+                offsets,
+                chain.values[0],
+                chain.counts[0] if guarded else chain.values[0],
+                garg,
                 p,
-                chain.end,
-                np.concatenate((head[:-1], chain.values)),
-                counts,
-                np.concatenate((head_scales, chain.scales)),
-            ),
+                chain.start,
+                guarded,
+                suf_active,
+                state_perm,
+                state_perm_inv,
+                old_chain.ok,
+                old_chain.start,
+                old_chain.end,
+                old_chain.values,
+                old_chain.counts,
+                old_chain.scales,
+                chain_clean,
+                dirty_epoch,
+                epoch,
+            )
+            acc[_A_CHAIN] += done
+        add = chain.start - p
+        cb_start = cbuf_meta[0]
+        cb_end = cbuf_meta[1]
+        if (
+            cb_end == chain.end
+            and p >= cb_start
+            and cb_end - cb_start + 1 <= cbuf_v.shape[0]
+            and (not guarded or cb_end - cb_start + 1 <= cbuf_c.shape[0])
+            and cb_end - cb_start <= cbuf_s.shape[0]
+        ):
+            off = p - cb_start
+            end_v = cb_end - cb_start + 1
+            end_s = cb_end - cb_start
+            cbuf_v[off : off + add] = head[:add]
+            cbuf_s[off : off + add] = head_scales
+            if guarded:
+                cbuf_c[off : off + add] = head_cnt[:add]
+                out_c = cbuf_c[off:end_v]
+            else:
+                out_c = chain.counts
+            return Chain(True, p, chain.end, cbuf_v[off:end_v], out_c, cbuf_s[off:end_s]), empty_old, cbuf
+        samples = chain.values.shape[1]
+        states = chain.values.shape[2]
+        if pad_left:
+            live = chain.end - p + 1
+            extra = live // 2 if live // 2 > AHEAD_BLOCKS else np.int64(AHEAD_BLOCKS)
+            new_start = p - extra if p > extra else np.int64(0)
+        else:
+            new_start = p
+        cap_b = chain.end - new_start + 1
+        nv = np.empty((cap_b, samples, states))
+        ns = np.empty((cap_b - 1 if cap_b > 1 else 1, samples))
+        off = p - new_start
+        nv[off : off + add] = head[:add]
+        nv[off + add : cap_b] = chain.values
+        ns[off : off + add] = head_scales
+        ns[off + add : cap_b - 1] = chain.scales
+        if guarded:
+            nc = np.empty((cap_b, samples, states))
+            nc[off : off + add] = head_cnt[:add]
+            nc[off + add : cap_b] = chain.counts
+            out_c = nc[off:cap_b]
+        else:
+            nc = cbuf_c
+            out_c = chain.counts
+        cbuf_meta[0] = new_start
+        cbuf_meta[1] = chain.end
+        return (
+            Chain(True, p, chain.end, nv[off:cap_b], out_c, ns[off : cap_b - 1]),
             empty_old,
+            (nv, nc, ns, cbuf_meta),
         )
     end, end_cnt = read_checkpoint(stored, frontier)
     if not old_chain.ok and not suf_active:
@@ -600,7 +792,14 @@ def _ensure_chain_impl(
         else:
             values, scales = backward_chain(haps, win, offsets, end, gperm, p, frontier)
         acc[_A_CHAIN] += frontier - p
-        return Chain(True, p, frontier, values, counts, scales), empty_old
+        cbuf_meta[0] = p
+        cbuf_meta[1] = frontier
+        return Chain(True, p, frontier, values, counts, scales), empty_old, (
+            values,
+            counts if guarded else cbuf_c,
+            scales,
+            cbuf_meta,
+        )
     garg = gperm[state_perm_inv] if suf_active else gperm
     values, v_cnt, scales, done = _backward_chain_early_stop(
         haps,
@@ -622,12 +821,63 @@ def _ensure_chain_impl(
         old_chain.counts,
         old_chain.scales,
         chain_clean,
+        dirty_epoch,
+        epoch,
     )
     acc[_A_CHAIN] += done
-    return Chain(True, p, frontier, values, v_cnt if guarded else chain.counts, scales), empty_old
+    cbuf_meta[0] = p
+    cbuf_meta[1] = frontier
+    return (
+        Chain(True, p, frontier, values, v_cnt if guarded else chain.counts, scales),
+        empty_old,
+        (values, v_cnt if guarded else cbuf_c, scales, cbuf_meta),
+    )
 
 
-@kernel(overloads=overloads_for(__name__, "_ensure_chain"), cache=True, nogil=True)
+def _ensure_chain_impl(
+    chain,
+    old_chain,
+    chain_clean,
+    frontier,
+    p,
+    haps,
+    win,
+    offsets,
+    stored,
+    stored_cnt,
+    gperm,
+    guarded,
+    acc,
+    suf_active,
+    state_perm,
+    state_perm_inv,
+):
+    """Internal _ensure_chain supporting lazy suffix ``suf_perm`` and clean-block early stop."""
+    out, out_old, _ = _ensure_chain_buf(
+        chain,
+        old_chain,
+        chain_clean,
+        frontier,
+        p,
+        haps,
+        _ro_win(win),
+        ro_view(offsets),
+        _ro_chk(stored),
+        stored_cnt,
+        gperm,
+        np.bool_(guarded),
+        acc,
+        np.bool_(suf_active),
+        state_perm,
+        state_perm_inv,
+        np.zeros(0, np.int64),
+        np.int64(0),
+        _py_empty_cbuf(),
+        np.bool_(True),
+    )
+    return out, out_old
+
+
 def _ensure_chain(chain, frontier, p, haps, win, offsets, stored, stored_cnt, gperm, guarded, acc):
     """The backward chain exact on boundaries [p, frontier]. A chain that still ends at the frontier
     but starts right of p is extended over blocks [p, start) from its exact value at start (the
@@ -694,7 +944,7 @@ def _relabel_chain(chain, p, perm, guarded):
     return Chain(True, p, chain.end, relabelled, relabelled_cnt, chain.scales[k:])
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "_g_at_impl"), cache=True, nogil=True)
 def _g_at_impl(
     chain,
     old_chain,
@@ -714,16 +964,20 @@ def _g_at_impl(
     suf_active,
     state_perm,
     state_perm_inv,
+    dirty_epoch,
+    epoch,
+    cbuf,
+    pad_left=True,
 ):
-    """Internal _g_at returning ``(g, gc, chain, old_chain)``."""
+    """Internal _g_at returning ``(g, gc, chain, old_chain, cbuf)``."""
     if x >= frontier:
         g, gc = read_checkpoint(stored, x)
         if permuted:
             g = _permute_2d(g, gperm)
             if guarded:
                 gc = _permute_2d(gc, gperm)
-        return g, gc, chain, old_chain
-    chain, old_chain = _ensure_chain_impl(
+        return g, gc, chain, old_chain, cbuf
+    chain, old_chain, cbuf = _ensure_chain_buf(
         chain,
         old_chain,
         chain_clean,
@@ -740,18 +994,21 @@ def _g_at_impl(
         suf_active,
         state_perm,
         state_perm_inv,
+        dirty_epoch,
+        epoch,
+        cbuf,
+        np.bool_(pad_left),
     )
     g = chain.values[x - chain.start]
     gc = chain.counts[x - chain.start] if guarded else stored_cnt[0]
-    return g, gc, chain, old_chain
+    return g, gc, chain, old_chain, cbuf
 
 
-@kernel(overloads=overloads_for(__name__, "_g_at"), cache=True, nogil=True)
 def _g_at(chain, x, p, frontier, haps, win, offsets, stored, stored_cnt, gperm, permuted, guarded, acc):
     """Current backward message (and counts) at boundary x; returns (g, gc, chain)."""
     empty_old = Chain(False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
     ident = np.arange(len(gperm), dtype=np.int64)
-    g, gc, chain, _ = _g_at_impl(
+    g, gc, chain, _, _ = _g_at_impl(
         chain,
         empty_old,
         np.zeros(1, np.bool_),
@@ -759,22 +1016,26 @@ def _g_at(chain, x, p, frontier, haps, win, offsets, stored, stored_cnt, gperm, 
         p,
         frontier,
         haps,
-        win,
-        offsets,
-        stored,
+        _ro_win(win),
+        ro_view(offsets),
+        _ro_chk(stored),
         stored_cnt,
         gperm,
-        permuted,
-        guarded,
+        np.bool_(permuted),
+        np.bool_(guarded),
         acc,
         np.bool_(False),
         ident,
         ident,
+        np.zeros(0, np.int64),
+        np.int64(0),
+        _py_empty_cbuf(),
+        np.bool_(True),
     )
     return g, gc, chain
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "_forward_to_impl"), cache=True, nogil=True)
 def _forward_to_impl(ahead, p, need, f, fcnt, haps, win, offsets, guarded, acc, suf_active, state_perm, state_perm_inv):
     """Internal _forward_to with geometric-growth rolling buffer (L-13) and lazy suffix permutation (L-11)."""
     blocks = len(offsets) - 1
@@ -842,12 +1103,25 @@ def _forward_to_impl(ahead, p, need, f, fcnt, haps, win, offsets, guarded, acc, 
     return Ahead(True, p, stop, buf_v, buf_c)
 
 
-@kernel(overloads=overloads_for(__name__, "_forward_to"), cache=True, nogil=True)
 def _forward_to(ahead, p, need, f, fcnt, haps, win, offsets, guarded, acc):
     """The lookahead: current forward messages valid on boundaries [p, need], extended from what is still
     valid (at least AHEAD_BLOCKS blocks ahead)."""
     ident = np.arange(f.shape[1], dtype=np.int64)
-    return _forward_to_impl(ahead, p, need, f, fcnt, haps, win, offsets, guarded, acc, np.bool_(False), ident, ident)
+    return _forward_to_impl(
+        ahead,
+        p,
+        need,
+        f,
+        fcnt,
+        haps,
+        _ro_win(win),
+        ro_view(offsets),
+        np.bool_(guarded),
+        acc,
+        np.bool_(False),
+        ident,
+        ident,
+    )
 
 
 @kernel(overloads=overloads_for(__name__, "_truncate_ahead"), cache=True, nogil=True)
@@ -1137,7 +1411,7 @@ def _active_items(
     return n_items
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "_score_items_impl"), cache=True, nogil=True)
 def _score_items_impl(
     n_items,
     it_kind,
@@ -1172,8 +1446,12 @@ def _score_items_impl(
     suf_active,
     state_perm,
     state_perm_inv,
+    dirty_epoch,
+    epoch,
+    cbuf,
+    pad_left=True,
 ):
-    """Internal _score_items supporting lazy suffix ``suf_perm`` and clean-block chain early stop."""
+    """Internal _score_items supporting lazy suffix ``suf_perm``, epoch clean-block early stop, and rolling chain."""
     samples, states = stored[0].shape[1], stored[0].shape[2]
     gain = np.zeros(n_items)
     switch = np.zeros(n_items)
@@ -1248,10 +1526,24 @@ def _score_items_impl(
                 u_bounds[n_u] = bx
                 n_u += 1
             ge_idx[m] = pos
+        # Sort unique boundaries ascending so read_checkpoint's 2-slot cache is traversed monotonically
+        # without segment ping-pong, and _ensure_chain_buf extends once from frontier.
+        if n_u > 1:
+            u_ord = np.argsort(u_bounds[:n_u], kind="mergesort")
+            u_sorted = np.empty(n_u, np.int64)
+            u_inv = np.empty(n_u, np.int64)
+            for t in range(n_u):
+                u_sorted[t] = u_bounds[u_ord[t]]
+                u_inv[u_ord[t]] = t
+            for t in range(n_u):
+                u_bounds[t] = u_sorted[t]
+            for m in range(n_mem):
+                gs_idx[m] = u_inv[gs_idx[m]]
+                ge_idx[m] = u_inv[ge_idx[m]]
         g_pool = np.empty((n_u, samples, states))
         gc_pool = np.zeros((n_u if lex else 1, samples if lex else 1, states if lex else 1))
         for t in range(n_u):
-            g, gc, chain, old_chain = _g_at_impl(
+            g, gc, chain, old_chain, cbuf = _g_at_impl(
                 chain,
                 old_chain,
                 chain_clean,
@@ -1270,6 +1562,10 @@ def _score_items_impl(
                 suf_active,
                 state_perm,
                 state_perm_inv,
+                dirty_epoch,
+                epoch,
+                cbuf,
+                np.bool_(pad_left),
             )
             g_pool[t] = g
             if lex:
@@ -1288,7 +1584,7 @@ def _score_items_impl(
                 sums[m] = sums[reused_sum]
                 continue
             if lo_b < min(x, frontier):
-                chain, old_chain = _ensure_chain_impl(
+                chain, old_chain, cbuf = _ensure_chain_buf(
                     chain,
                     old_chain,
                     chain_clean,
@@ -1305,6 +1601,10 @@ def _score_items_impl(
                     suf_active,
                     state_perm,
                     state_perm_inv,
+                    dirty_epoch,
+                    epoch,
+                    cbuf,
+                    np.bool_(pad_left),
                 )
                 hi_b = min(x, frontier)
                 for r in range(lo_b - chain.start, hi_b - chain.start):
@@ -1572,10 +1872,9 @@ def _score_items_impl(
         for i in range(n_items):
             if it_kind[i] == MOVE_COARSE and gain[i] > TOL:
                 acc[_A_LEX_ITEMS] += 1
-    return gain, switch, gains_s, switches_s, chain, old_chain, ahead
+    return gain, switch, gains_s, switches_s, chain, old_chain, ahead, cbuf
 
 
-@kernel(overloads=overloads_for(__name__, "_score_items"), cache=True, nogil=True)
 def _score_items(
     n_items,
     it_kind,
@@ -1615,7 +1914,7 @@ def _score_items(
     empty_old = Chain(False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
     f_ident = np.arange(len(haps), dtype=np.int64)
     s_ident = np.arange(len(gperm), dtype=np.int64)
-    gain, switch, gains_s, switches_s, chain, _, ahead = _score_items_impl(
+    gain, switch, gains_s, switches_s, chain, _, ahead, _ = _score_items_impl(
         n_items,
         it_kind,
         it_k,
@@ -1627,14 +1926,14 @@ def _score_items(
         frontier,
         haps,
         leaves,
-        win,
-        offsets,
-        stored,
+        _ro_win(win),
+        ro_view(offsets),
+        _ro_chk(stored),
         stored_cnt,
         stored_scale,
         gperm,
-        permuted,
-        guarded,
+        np.bool_(permuted),
+        np.bool_(guarded),
         f,
         fcnt,
         chain,
@@ -1642,19 +1941,124 @@ def _score_items(
         np.zeros(1, np.bool_),
         ahead,
         acc,
-        lex_item,
+        np.int64(lex_item),
         X,
         reuse,
         f_ident,
         np.bool_(False),
         s_ident,
         s_ident,
+        np.zeros(0, np.int64),
+        np.int64(0),
+        _py_empty_cbuf(),
+        np.bool_(True),
     )
     return gain, switch, gains_s, switches_s, chain, ahead
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
-def _advance_lex_subset(haps, win, offsets, start, start_cnt, samples, a, c):
+@kernel(
+    overloads=sigs(
+        "i64, i64[1], i64, f64[2]*2, i64*4, b, i64[1], f64[1]:ro, f64[1], i64, f64, i64[1]:ro, TUP5, i8[2]",
+        TUP5=_TUP5,
+    ),
+    cache=True,
+    nogil=True,
+)
+def _advance_lex_subset_stream_sample(
+    i,
+    samples,
+    founders,
+    out,
+    out_cnt,
+    sites_total,
+    lo,
+    b0,
+    b1,
+    reverse_win,
+    stream_bound,
+    hazards,
+    haz_tree,
+    haz_leaves,
+    K_cost,
+    offsets,
+    win,
+    dos,
+):
+    """Serial per-sample step outlined from ``_advance_lex_subset``'s streaming ``prange`` body."""
+    s = samples[i]
+    R = np.empty(founders)
+    Rc = np.empty(founders)
+    Rn = np.empty(founders)
+    Rcn = np.empty(founders)
+    e = np.empty(7)
+    ec = np.empty(7)
+    row = out[i]
+    cnt = out_cnt[i]
+    seen = False
+    last = np.int64(-1)
+    mass = 0.0
+    nxt = sites_total
+    if not reverse_win:
+        last = stream_bound[i]
+        seen = last >= 0
+        if seen and lo - last <= _LOCAL_PROBE:
+            for t in range(last + 1, lo):
+                mass += hazards[t]
+    else:
+        nxt = stream_bound[i]
+    for b in range(b0, b1):
+        scanned = False
+        for j in range(offsets[b], offsets[b + 1]):
+            if not reverse_win and seen and j - last <= _LOCAL_PROBE:
+                mass += hazards[j]
+            fj, kj, rj = locate(win, s, j)
+            if not site_logs(win, s, fj, kj, rj, e):
+                continue
+            if not reverse_win:
+                if not seen:
+                    cj = np.float32(np.inf)
+                elif j - last > _LOCAL_PROBE:
+                    if haz_leaves > 0:
+                        mass = _hazard_sum(hazards, haz_tree, haz_leaves, last + 1, j + 1)
+                    else:
+                        mass = _hazard_sum_direct(hazards, last + 1, j + 1)
+                    cj = gap_cost(mass, K_cost)
+                else:
+                    cj = gap_cost(mass, K_cost)
+                seen = True
+                last = j
+                mass = 0.0
+            else:
+                if nxt >= sites_total:
+                    cj = np.float32(np.inf)
+                elif nxt - fj > _LOCAL_PROBE:
+                    if haz_leaves > 0:
+                        rmass = _hazard_sum(hazards, haz_tree, haz_leaves, fj + 1, nxt + 1)
+                    else:
+                        rmass = _hazard_sum_direct(hazards, fj + 1, nxt + 1)
+                    cj = gap_cost(rmass, K_cost)
+                else:
+                    rmass = 0.0
+                    for t in range(fj + 1, nxt + 1):
+                        rmass += hazards[t]
+                    cj = gap_cost(rmass, K_cost)
+                nxt = fj
+            centred(e, ec)
+            if cj < np.inf:
+                if not scanned:
+                    lex_founder_maxima(row, cnt, R, Rc)
+                lex_fused_step(row, cnt, cj, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
+            else:
+                lex_emit_scan(row, cnt, Rn, Rcn, ec, dos, j - lo)
+            for x in range(founders):
+                R[x] = Rn[x]
+                Rc[x] = Rcn[x]
+            scanned = True
+        normalise(row)
+
+
+@kernel(overloads=overloads_for(__name__, "_advance_lex_subset_kernel"), cache=True, parallel=True, nogil=True)
+def _advance_lex_subset_kernel(haps, win, offsets, start, start_cnt, samples, a, c):
     """Advance carried lexicographic forward messages for ``samples`` only over blocks ``[a, c)`` (L-05)."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
@@ -1680,6 +2084,7 @@ def _advance_lex_subset(haps, win, offsets, start, start_cnt, samples, a, c):
         b1 = stretch(offsets, b0, c, cap)
         lo = offsets[b0]
         hi = offsets[b1]
+        use_stream_scan = False
         if meta[RESIDENT] == 0 and hi > lo:
             f_lo, f_hi = (sites_total - hi, sites_total - lo) if reverse_win else (lo, hi)
             already = (
@@ -1690,24 +2095,64 @@ def _advance_lex_subset(haps, win, offsets, start, start_cnt, samples, a, c):
                 and meta[LAST] >= total_samples
                 and meta[COST_ORIENT] == orient
             )
-            if not already and 2 * n >= total_samples:
-                cover(win, lo, hi, 0, total_samples, False)
+            if not already:
+                if 2 * n >= total_samples:
+                    cover(win, lo, hi, np.int64(0), np.int64(total_samples), np.bool_(False))
+                else:
+                    # Hoist _LOCAL_PROBE + _lookup_cost_index instead of letting forward_sites_lex
+                    # call unindexed cost_value O(L) per site on uncovered gaps (T2-61).
+                    use_stream_scan = True
         dos = pair_dosages(haps, first, second, lo, hi)
-        for i in prange(n):
-            s = samples[i]
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            row = out[i]
-            cnt = out_cnt[i]
-            for b in range(b0, b1):
-                forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                normalise(row)
+        if use_stream_scan:
+            ev = win[0]
+            kept = win[1]
+            hazards = win[3]
+            K_cost = float(meta[FOUNDERS])
+            stream_bound, haz_tree, haz_leaves = _resolve_stream_bounds(
+                ev, kept, hazards, samples, lo, sites_total, reverse_win
+            )
+            for i in prange(n):
+                _advance_lex_subset_stream_sample(
+                    np.int64(i),
+                    samples,
+                    founders,
+                    out,
+                    out_cnt,
+                    sites_total,
+                    lo,
+                    b0,
+                    b1,
+                    reverse_win,
+                    stream_bound,
+                    hazards,
+                    haz_tree,
+                    haz_leaves,
+                    K_cost,
+                    offsets,
+                    win,
+                    dos,
+                )
+        else:
+            for i in prange(n):
+                s = samples[i]
+                R = np.empty(founders)
+                Rc = np.empty(founders)
+                e = np.empty(7)
+                row = out[i]
+                cnt = out_cnt[i]
+                for b in range(b0, b1):
+                    forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                    normalise(row)
         b0 = b1
     return out, out_cnt
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+def _advance_lex_subset(haps, win, offsets, start, start_cnt, samples, a, c):
+    """Python entry normalizing ``win`` and ``offsets`` to ``TUP5``/``i64[1]:ro`` for ``_advance_lex_subset_kernel``."""
+    return _advance_lex_subset_kernel(haps, _ro_win(win), ro_view(offsets), start, start_cnt, samples, a, c)
+
+
+@kernel(overloads=overloads_for(__name__, "_uncredited_switches_impl"), cache=True, nogil=True)
 def _uncredited_switches_impl(
     haps,
     leaves,
@@ -1742,8 +2187,13 @@ def _uncredited_switches_impl(
     suf_active,
     state_perm,
     state_perm_inv,
+    dirty_epoch,
+    epoch,
+    cbuf,
+    max_width,
+    pad_left=True,
 ):
-    """Internal _uncredited_switches returning ``(C_shared, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi)``."""
+    """Internal _uncredited_switches returning ``(C_shared, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi, cbuf)``."""
     samples = len(gains_s)
     blocks = len(offsets) - 1
     total_sites = offsets[blocks]
@@ -1757,7 +2207,7 @@ def _uncredited_switches_impl(
             n_aff += 1
     affected = affected[:n_aff]
     if n_aff == 0:
-        return 0.0, chain, old_chain, ahead, np.int64(-1), np.int64(-1), total_sites, np.int64(0)
+        return 0.0, chain, old_chain, ahead, np.int64(-1), np.int64(-1), total_sites, np.int64(0), cbuf
     mat_block = p if suf_active else np.int64(blocks)
     mat_site = offsets[p] if suf_active else total_sites
     # removed events per settled sample (flattened, in settling order; amortized doubling buffer)
@@ -1770,8 +2220,11 @@ def _uncredited_switches_impl(
     n_rem = 0
     lo_blk = np.int64(blocks)
     hi_blk = np.int64(0)
-    width = 2
+    uncoalesced_shared = 0.0
+    width = np.int64(2)
     while len(affected):
+        if max_width > 0 and width > max_width:
+            width = max_width
         lo, hi = max(0, p1 - width), min(blocks, p2 + width)
         if lo < lo_blk:
             lo_blk = lo
@@ -1782,7 +2235,7 @@ def _uncredited_switches_impl(
             anchor = (lo // JUNCTION_BATCH) * JUNCTION_BATCH
             f_lo, c_lo = local[lo // JUNCTION_BATCH], local_cnt[lo // JUNCTION_BATCH]
             if anchor != lo:
-                fa, ca = _advance_lex_subset(haps, win, offsets, f_lo, c_lo, affected, anchor, lo)
+                fa, ca = _advance_lex_subset_kernel(haps, win, offsets, f_lo, c_lo, affected, anchor, lo)
             else:
                 fa = np.empty((na, states))
                 ca = np.empty((na, states))
@@ -1797,7 +2250,7 @@ def _uncredited_switches_impl(
                 ca[i] = fcnt[affected[i]]
         else:
             ahead = _forward_to_impl(
-                ahead, p, lo, f, fcnt, haps, win, offsets, True, acc, suf_active, state_perm, state_perm_inv
+                ahead, p, lo, f, fcnt, haps, win, offsets, np.bool_(True), acc, suf_active, state_perm, state_perm_inv
             )
             f_lo, c_lo = ahead.values[lo - ahead.start], ahead.counts[lo - ahead.start]
             fa = np.empty((na, states))
@@ -1805,7 +2258,7 @@ def _uncredited_switches_impl(
             for i in range(na):
                 fa[i] = f_lo[affected[i]]
                 ca[i] = c_lo[affected[i]]
-        g_hi, gc_hi, chain, old_chain = _g_at_impl(
+        g_hi, gc_hi, chain, old_chain, cbuf = _g_at_impl(
             chain,
             old_chain,
             chain_clean,
@@ -1819,11 +2272,15 @@ def _uncredited_switches_impl(
             stored_cnt,
             gperm,
             permuted,
-            True,
+            np.bool_(True),
             acc,
             suf_active,
             state_perm,
             state_perm_inv,
+            dirty_epoch,
+            epoch,
+            cbuf,
+            np.bool_(pad_left),
         )
         ga = np.empty((na, states))
         gca = np.empty((na, states))
@@ -1831,20 +2288,45 @@ def _uncredited_switches_impl(
             ga[i] = g_hi[affected[i]]
             gca[i] = gc_hi[affected[i]]
         old = _path_switch_events_impl(
-            haps, leaves, win, offsets, fa, ca, ga, gca, lo, hi, affected, -1, 0, 0, rows, reverse, mat_block, suf_perm
+            haps,
+            leaves,
+            win,
+            offsets,
+            fa,
+            ca,
+            ga,
+            gca,
+            lo,
+            hi,
+            affected,
+            np.int64(-1),
+            np.int64(0),
+            np.int64(0),
+            rows,
+            reverse,
+            mat_block,
+            suf_perm,
         )
         new = _path_switch_events_impl(
             haps, leaves, win, offsets, fa, ca, ga, gca, lo, hi, affected, k, p1, p2, rows, reverse, mat_block, suf_perm
         )
         acc[_A_TRACED] += (hi - lo) * na
         everything = lo == 0 and hi == blocks
+        at_horizon = max_width > 0 and width >= max_width
         keep = np.ones(na, np.bool_)
         for i in range(na):
-            if everything or (old[0][i] == new[0][i] and old[1][i] == new[1][i]):
+            coalesced = everything or (
+                (lo == 0 or old[0][i] == new[0][i]) and (hi == blocks or old[1][i] == new[1][i])
+            )
+            if coalesced:
                 keep[i] = False
                 s_i = affected[i]
+                o0, o1 = old[4][i], old[4][i + 1]
+                n0, n1 = new[4][i], new[4][i + 1]
+                old_ev = old[5][o0:o1]
+                new_ev = new[5][n0:n1]
                 old_c = _canonical_sites_impl(
-                    old[4][i],
+                    old_ev,
                     old[3][i],
                     s_i,
                     haps,
@@ -1853,16 +2335,16 @@ def _uncredited_switches_impl(
                     offsets,
                     first,
                     second,
-                    -1,
-                    0,
-                    0,
+                    np.int64(-1),
+                    np.int64(0),
+                    np.int64(0),
                     rows,
                     offsets[lo],
                     mat_site,
                     suf_perm,
                 )
                 new_c = _canonical_sites_impl(
-                    new[4][i],
+                    new_ev,
                     new[3][i],
                     s_i,
                     haps,
@@ -1879,7 +2361,7 @@ def _uncredited_switches_impl(
                     mat_site,
                     suf_perm,
                 )
-                gone, gone_costs = removed_events_raw(old_c, old[4][i], len(old_c), new_c, len(new_c), old[5][i])
+                gone, gone_costs = removed_events_raw(old_c, old_ev, len(old_c), new_c, len(new_c), old[6][o0:o1])
                 ng = len(gone)
                 if ng:
                     if rem_len + ng > rem_cap:
@@ -1905,12 +2387,18 @@ def _uncredited_switches_impl(
                     rem_sample[n_rem] = affected[i]
                     rem_offsets[n_rem + 1] = rem_len
                     n_rem += 1
+            elif at_horizon:
+                # Conservatively treat switch savings of samples still uncoalesced at the horizon as shared (ACT-12).
+                keep[i] = False
+                sv = switches_s[affected[i]]
+                if sv < 0.0:
+                    uncoalesced_shared += -sv
         affected = affected[keep]
         width *= 2
     site_lo = offsets[lo_blk]
     site_hi = offsets[hi_blk]
     if n_rem == 0:
-        return 0.0, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi
+        return uncoalesced_shared, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi, cbuf
     saved = np.zeros(samples)
     for s in range(samples):
         if switches_s[s] < 0.0:
@@ -1934,10 +2422,9 @@ def _uncredited_switches_impl(
         site_lo = iv_lo
     if iv_hi > site_hi:
         site_hi = iv_hi
-    return total, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi
+    return total + uncoalesced_shared, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi, cbuf
 
 
-@kernel(overloads=overloads_for(__name__, "_uncredited_switches"), cache=True, nogil=True)
 def _uncredited_switches(
     haps,
     leaves,
@@ -1975,11 +2462,11 @@ def _uncredited_switches(
     empty_old = Chain(False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
     f_ident = np.arange(len(haps), dtype=np.int64)
     s_ident = np.arange(len(gperm), dtype=np.int64)
-    total, chain, _, ahead, _, _, _, _ = _uncredited_switches_impl(
+    total, chain, _, ahead, _, _, _, _, _ = _uncredited_switches_impl(
         haps,
         leaves,
-        win,
-        offsets,
+        _ro_win(win),
+        ro_view(offsets),
         p,
         k,
         p1,
@@ -1991,10 +2478,10 @@ def _uncredited_switches(
         frontier,
         local,
         local_cnt,
-        stored,
+        _ro_chk(stored),
         stored_cnt,
         gperm,
-        permuted,
+        np.bool_(permuted),
         f,
         fcnt,
         first,
@@ -2004,11 +2491,16 @@ def _uncredited_switches(
         np.zeros(1, np.bool_),
         ahead,
         acc,
-        reverse,
+        np.bool_(reverse),
         f_ident,
         np.bool_(False),
         s_ident,
         s_ident,
+        np.zeros(0, np.int64),
+        np.int64(0),
+        _py_empty_cbuf(),
+        _GUARD_MAX_WIDTH,
+        np.bool_(True),
     )
     return total, chain, ahead
 
@@ -2478,8 +2970,8 @@ def _rank_moves_impl(
                     if re - rs > 1:
                         _mergesort_moves_range(
                             order,
-                            rs,
-                            re,
+                            np.int64(rs),
+                            np.int64(re),
                             tmp,
                             X,
                             cand_rows,
@@ -2500,8 +2992,8 @@ def _rank_moves_impl(
             else:
                 _mergesort_moves_range(
                     order,
-                    start,
-                    end,
+                    np.int64(start),
+                    np.int64(end),
                     tmp,
                     X,
                     cand_rows,
@@ -2556,8 +3048,23 @@ def _rank_moves(order, n_ranked, gain, X, cand_rows, it_k, it_p1, it_p2, it_rs, 
 
 
 # ------------------------------------------------------------------ the pass
-@kernel(overloads=overloads_for(__name__, "_pass_chunk_impl"), cache=True, nogil=True)
-def _pass_chunk_impl(
+_CHAIN_TYPE = types.NamedTuple(sigs("b, i64*2, f64[3]*2, f64[2]")[0], Chain)
+_AHEAD_TYPE = types.NamedTuple(sigs("b, i64*2, f64[3]*2")[0], Ahead)
+_PASS_CHUNK_RUN_OVERLOADS = sigs(
+    "i16[2], i64[2], list(i16[2]), TUP5, i64[1]:ro, i64*3, f64[2], f64[2], f64[3], f64[3],"
+    " TUP8, f64[3], f64[2], i64[1]*10, b, b, f64[1], Ahead, Chain, Chain, b[1],"
+    " f64[3], f64[3], b, f64, b, b, TUP1, i64[1], b, i64, u64[2],"
+    " (u8[1], i64[2], f64[1], u64[2], i64[1]), i64[1], i64[1], (f64[3], f64[3], f64[2], i64[1])",
+    TUP1="(u64[1], u64[1], i64[1], u64[2], f64[2], i64[1], i64[2])",
+    TUP5=_TUP5,
+    TUP8="(f64[3], f64[3], i64[1], i16[2], TUP5, i64[1]:ro, b, b, f64[2], f64[4], f64[4], i64[1], b)",
+    Chain=_CHAIN_TYPE,
+    Ahead=_AHEAD_TYPE,
+)
+
+
+@kernel(overloads=_PASS_CHUNK_RUN_OVERLOADS, cache=True, nogil=True)
+def _pass_chunk_run_kernel(
     haps,
     X,
     leaves,
@@ -2601,9 +3108,14 @@ def _pass_chunk_impl(
     tree_ready0,
     tree_p0,
     diff_tree0,
+    gm,
+    dirty_epoch,
+    state_i64,
+    cbuf0,
 ):
-    """Internal pass_chunk carrying lazy suffix permutation ``suf_perm`` (L-11), previous-chain
-    cache ``old_chain0`` (L-13), and packed XOR diff-tree ``diff_tree0`` (L-14) across chunks."""
+    """Internal chunk kernel persisting lazy ``suf_perm``, ``old_chain0``, ``dirty_epoch``, rolling chain
+    buffer ``cbuf0``, packed XOR ``diff_tree0``, cross-junction guard memo ``gm``, and materialized-block
+    cursor ``state_i64[0]`` across chunks."""
     founders, blocks = X.shape
     states = stored[0].shape[2]
     first, second = unordered_pairs(founders)
@@ -2628,12 +3140,25 @@ def _pass_chunk_impl(
     tree_ready = tree_ready0
     tree_p = np.int64(tree_p0)
     diff_tree = diff_tree0
+    gm_flags, gm_i64, gm_shared, gm_u64, gm_meta = gm
+    gm_cap = len(gm_flags)
+    use_epoch = len(dirty_epoch) >= blocks and len(dirty_epoch) > 0
+    state_i64[0] = j0
+    epoch = state_i64[1] if use_epoch else np.int64(0)
+    cbuf = cbuf0
     accepted_any = False
     for p in range(j0, j1):
         if old_chain.ok and (p >= old_chain.end or (chain.ok and chain.end == frontier and p >= chain.start)):
             old_chain = Chain(
                 False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1))
             )
+        if chain.ok and p > chain.end:
+            chain = Chain(
+                False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1))
+            )
+            cbuf_meta = cbuf[3]
+            cbuf_meta[1] = -1
+            cbuf = (np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)), cbuf_meta)
         # L-06: clamp pre-warm reach to <= half the streaming window capacity (or the single block
         # when larger) so cover() advances in half-window steps instead of refilling every junction.
         p_lo = offsets[p]
@@ -2646,7 +3171,7 @@ def _pass_chunk_impl(
             half_cap = win_cap
         if p_hi - p_lo > half_cap:
             p_hi = p_lo + half_cap
-        cover(win, p_lo, p_hi, 0, stored[0].shape[1], False)
+        cover(win, p_lo, p_hi, np.int64(0), np.int64(stored[0].shape[1]), np.bool_(False))
         if guarded and p % JUNCTION_BATCH == 0:
             local[p // JUNCTION_BATCH] = f
             local_cnt[p // JUNCTION_BATCH] = fcnt
@@ -2655,7 +3180,7 @@ def _pass_chunk_impl(
             first_look = True
             n_exchanged = 0
             while True:
-                g, _, chain, old_chain = _g_at_impl(
+                g, _, chain, old_chain, cbuf = _g_at_impl(
                     chain,
                     old_chain,
                     chain_clean,
@@ -2668,12 +3193,16 @@ def _pass_chunk_impl(
                     stored,
                     stored_cnt,
                     gperm,
-                    permuted,
+                    np.bool_(permuted),
                     guarded,
                     acc,
                     suf_active,
                     state_perm,
                     state_perm_inv,
+                    dirty_epoch,
+                    epoch,
+                    cbuf,
+                    np.bool_(False),
                 )
                 gains = exchange_gains(f, np.ascontiguousarray(g), exchanges_parallel)
                 max_gain = -np.inf
@@ -2771,6 +3300,16 @@ def _pass_chunk_impl(
                     elif lab[m] == b:
                         lab[m] = a
                 chain = _relabel_chain(chain, p, perm, guarded)
+                cbuf_meta = cbuf[3]
+                cbuf_meta[1] = -1
+                cbuf = (np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)), cbuf_meta)
+                if guarded and gm_meta[_GM_ACTIVE] > 0:
+                    # Swapping founder indices at p changes state-index tie-breaks on [p, blocks).
+                    for m in range(gm_meta[_GM_COUNT]):
+                        gm_flags[m] = np.uint8(0)
+                    gm_meta[_GM_COUNT] = 0
+                    gm_meta[_GM_CURSOR] = 0
+                    gm_meta[_GM_ACTIVE] = 0
                 if old_chain.ok:
                     old_chain = Chain(
                         False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1))
@@ -2793,28 +3332,6 @@ def _pass_chunk_impl(
             evaluated = np.zeros(n_here, np.bool_)
             # rank of each candidate in the last full ranking (gain > TOL), -1 otherwise or once tried
             stale_rank = np.full(n_here, -1, np.int64)
-            # L-05: per-junction memo of guard-rejected _uncredited_switches results; invalidated on
-            # any overlapping edit and verified via 128-bit flank digests on disjoint edits.
-            gm_cap = n_here if guarded else 1
-            gm_valid = np.zeros(gm_cap, np.bool_)
-            gm_dirty_f = np.zeros(gm_cap, np.bool_)
-            gm_dirty_g = np.zeros(gm_cap, np.bool_)
-            gm_k = np.empty(gm_cap, np.int64)
-            gm_p1 = np.empty(gm_cap, np.int64)
-            gm_p2 = np.empty(gm_cap, np.int64)
-            gm_rs = np.empty(gm_cap, np.int64)
-            gm_lo_blk = np.empty(gm_cap, np.int64)
-            gm_hi_blk = np.empty(gm_cap, np.int64)
-            gm_site_lo = np.empty(gm_cap, np.int64)
-            gm_site_hi = np.empty(gm_cap, np.int64)
-            gm_shared = np.empty(gm_cap)
-            gm_f_d1 = np.empty(gm_cap, np.uint64)
-            gm_f_d2 = np.empty(gm_cap, np.uint64)
-            gm_g_d1 = np.empty(gm_cap, np.uint64)
-            gm_g_d2 = np.empty(gm_cap, np.uint64)
-            gm_gs_d1 = np.empty(gm_cap, np.uint64)
-            gm_gs_d2 = np.empty(gm_cap, np.uint64)
-            gm_count = 0
             rounds = 0
             while True:
                 it_cand = np.empty(n_here, np.int64)
@@ -2869,8 +3386,8 @@ def _pass_chunk_impl(
                 else:
                     acc[_A_ROUNDS] += 1
                 rounds += 1
-                act_gain, act_switch, act_gains_s, act_switches_s, chain, old_chain, ahead = _score_items_impl(
-                    n_act,
+                act_gain, act_switch, act_gains_s, act_switches_s, chain, old_chain, ahead, cbuf = _score_items_impl(
+                    np.int64(n_act),
                     it_kind,
                     it_k,
                     it_p1,
@@ -2887,7 +3404,7 @@ def _pass_chunk_impl(
                     stored_cnt,
                     stored_scale,
                     gperm,
-                    permuted,
+                    np.bool_(permuted),
                     guarded,
                     f,
                     fcnt,
@@ -2903,6 +3420,10 @@ def _pass_chunk_impl(
                     suf_active,
                     state_perm,
                     state_perm_inv,
+                    dirty_epoch,
+                    epoch,
+                    cbuf,
+                    np.bool_(False),
                 )
                 if optimistic:
                     for i in range(n_act):
@@ -2925,6 +3446,7 @@ def _pass_chunk_impl(
                                 tree_ready,
                                 tree_p,
                                 diff_tree,
+                                cbuf,
                             )
                 # the best guard-passing candidate: tie classes of the gains, content order inside
                 order = np.empty(n_act, np.int64)
@@ -2938,7 +3460,7 @@ def _pass_chunk_impl(
                 class_size = np.ones(max(n_ranked, 1), np.int64)
                 tree_ready, tree_p, diff_tree = _rank_moves_impl(
                     order,
-                    n_ranked,
+                    np.int64(n_ranked),
                     act_gain,
                     X,
                     cand_rows,
@@ -2969,14 +3491,24 @@ def _pass_chunk_impl(
                     i = order[r]
                     gain = act_gain[i]
                     if guarded and it_kind[i] == MOVE_COARSE:
-                        # Lazy lexicographic rescoring of the coarse item the loop reaches (_score_items).
-                        lex_gain, lex_switch, lex_gains_s, lex_switches_s, chain, old_chain, ahead = _score_items_impl(
-                            n_act,
-                            it_kind,
-                            it_k,
-                            it_p1,
-                            it_p2,
-                            it_rs,
+                        # Lazy lexicographic rescoring of item i alone (slice length 1 so gains_s/switches_s
+                        # allocate (1, samples) instead of (n_act, samples) per rejected coarse candidate).
+                        (
+                            lex_gain,
+                            lex_switch,
+                            lex_gains_s,
+                            lex_switches_s,
+                            chain,
+                            old_chain,
+                            ahead,
+                            cbuf,
+                        ) = _score_items_impl(
+                            np.int64(1),
+                            it_kind[i : i + 1],
+                            it_k[i : i + 1],
+                            it_p1[i : i + 1],
+                            it_p2[i : i + 1],
+                            it_rs[i : i + 1],
                             cand_rows,
                             p,
                             frontier,
@@ -2988,7 +3520,7 @@ def _pass_chunk_impl(
                             stored_cnt,
                             stored_scale,
                             gperm,
-                            permuted,
+                            np.bool_(permuted),
                             guarded,
                             f,
                             fcnt,
@@ -2997,21 +3529,25 @@ def _pass_chunk_impl(
                             chain_clean,
                             ahead,
                             acc,
-                            i,
+                            np.int64(0),
                             X,
                             reuse,
                             suf_perm,
                             suf_active,
                             state_perm,
                             state_perm_inv,
+                            dirty_epoch,
+                            epoch,
+                            cbuf,
+                            np.bool_(False),
                         )
-                        if abs(lex_gain[i] - gain) > 1e-9 * max(1.0, abs(gain)):
+                        if abs(lex_gain[0] - gain) > 1e-9 * max(1.0, abs(gain)):
                             if suf_active:
                                 _flush_suffix_perm(X, haps, offsets, p, blocks, suf_perm, tmp_x, tmp_h)
                             raise InvariantError("founder refinement: lexicographic and plain gains differ")
-                        act_switch[i] = lex_switch[i]
-                        act_gains_s[i] = lex_gains_s[i]
-                        act_switches_s[i] = lex_switches_s[i]
+                        act_switch[i] = lex_switch[0]
+                        act_gains_s[i] = lex_gains_s[0]
+                        act_switches_s[i] = lex_switches_s[0]
                     if guarded and it_kind[i] == MOVE_COARSE and (gain + act_switch[i] < -GUARD_TOLERANCE):
                         # the move lowers the genotype fit E = F + switch cost
                         acc[_A_GUARD_TESTS] += 1
@@ -3020,54 +3556,97 @@ def _pass_chunk_impl(
                         ci_p2 = it_p2[i]
                         ci_rs = it_rs[i]
                         ci_len = ci_p2 - ci_p1
+                        ci_h = _mix64(
+                            _mix64(_mix64(np.uint64(0x9E3779B97F4A7C15), np.uint64(ci_k)), np.uint64(ci_p1)),
+                            np.uint64(ci_p2),
+                        )
+                        for t in range(ci_len):
+                            ci_h = _mix64(ci_h, np.uint64(cand_rows[ci_rs + t]))
                         hit_m = -1
-                        for m in range(gm_count):
-                            if not gm_valid[m] or gm_k[m] != ci_k or gm_p1[m] != ci_p1 or gm_p2[m] != ci_p2:
-                                continue
-                            same_rows = True
-                            mrs = gm_rs[m]
-                            for t in range(ci_len):
-                                if cand_rows[mrs + t] != cand_rows[ci_rs + t]:
-                                    same_rows = False
-                                    break
-                            if not same_rows:
-                                continue
-                            if gm_dirty_f[m] or gm_dirty_g[m]:
-                                d1, d2 = _digest_1d_pair(act_gains_s[i], act_switches_s[i])
-                                if d1 != gm_gs_d1[m] or d2 != gm_gs_d2[m]:
-                                    gm_valid[m] = False
+                        have_gs = False
+                        cur_gs1 = np.uint64(0)
+                        cur_gs2 = np.uint64(0)
+                        if gm_meta[_GM_ACTIVE] > 0:
+                            g_cnt = gm_meta[_GM_COUNT]
+                            for m in range(g_cnt):
+                                fl = gm_flags[m]
+                                if (
+                                    (fl & _GM_VALID) == 0
+                                    or gm_u64[m, _GM_HASH] != ci_h
+                                    or gm_i64[m, _GM_K] != ci_k
+                                    or gm_i64[m, _GM_P1] != ci_p1
+                                    or gm_i64[m, _GM_P2] != ci_p2
+                                ):
                                     continue
-                                if gm_dirty_f[m]:
-                                    lb = gm_lo_blk[m]
-                                    if not (ahead.ok and ahead.start <= lb <= ahead.valid):
-                                        gm_valid[m] = False
+                                same_rows = True
+                                mrs = gm_i64[m, _GM_RS]
+                                for t in range(ci_len):
+                                    if cand_rows[mrs + t] != cand_rows[ci_rs + t]:
+                                        same_rows = False
+                                        break
+                                if not same_rows:
+                                    continue
+                                if not have_gs:
+                                    cur_gs1, cur_gs2 = _digest_1d_pair(act_gains_s[i], act_switches_s[i])
+                                    have_gs = True
+                                if cur_gs1 != gm_u64[m, _GM_GSD1] or cur_gs2 != gm_u64[m, _GM_GSD2]:
+                                    gm_flags[m] = np.uint8(0)
+                                    gm_meta[_GM_ACTIVE] -= 1
+                                    continue
+                                if (fl & _GM_DIRTY_F) != 0:
+                                    lb = gm_i64[m, _GM_LO_BLK]
+                                    if lb == p:
+                                        fd1, fd2 = _digest_2d_pair(f, fcnt)
+                                    elif ahead.ok and ahead.start <= lb <= ahead.valid:
+                                        fd1, fd2 = _digest_2d_pair(
+                                            ahead.values[lb - ahead.start], ahead.counts[lb - ahead.start]
+                                        )
+                                    else:
+                                        gm_flags[m] = np.uint8(0)
+                                        gm_meta[_GM_ACTIVE] -= 1
                                         continue
-                                    fd1, fd2 = _digest_2d_pair(
-                                        ahead.values[lb - ahead.start], ahead.counts[lb - ahead.start]
-                                    )
-                                    if fd1 != gm_f_d1[m] or fd2 != gm_f_d2[m]:
-                                        gm_valid[m] = False
+                                    if fd1 != gm_u64[m, _GM_FD1] or fd2 != gm_u64[m, _GM_FD2]:
+                                        gm_flags[m] = np.uint8(0)
+                                        gm_meta[_GM_ACTIVE] -= 1
                                         continue
-                                    gm_dirty_f[m] = False
-                                if gm_dirty_g[m]:
-                                    hb = gm_hi_blk[m]
+                                    fl = np.uint8(fl ^ _GM_DIRTY_F)
+                                    gm_flags[m] = fl
+                                if (fl & _GM_DIRTY_G) != 0:
+                                    hb = gm_i64[m, _GM_HI_BLK]
                                     if hb < frontier:
                                         if not (chain.ok and chain.start <= hb <= chain.end):
-                                            gm_valid[m] = False
+                                            gm_flags[m] = np.uint8(0)
+                                            gm_meta[_GM_ACTIVE] -= 1
                                             continue
                                         gd1, gd2 = _digest_2d_pair(
                                             chain.values[hb - chain.start], chain.counts[hb - chain.start]
                                         )
-                                        if gd1 != gm_g_d1[m] or gd2 != gm_g_d2[m]:
-                                            gm_valid[m] = False
+                                        if gd1 != gm_u64[m, _GM_GD1] or gd2 != gm_u64[m, _GM_GD2]:
+                                            gm_flags[m] = np.uint8(0)
+                                            gm_meta[_GM_ACTIVE] -= 1
                                             continue
-                                    gm_dirty_g[m] = False
-                            hit_m = m
-                            break
+                                    fl = np.uint8(fl ^ _GM_DIRTY_G)
+                                    gm_flags[m] = fl
+                                hit_m = m
+                                break
                         if hit_m >= 0:
                             shared = gm_shared[hit_m]
+                            lo_blk = np.int64(-1)
+                            hi_blk = np.int64(-1)
+                            site_lo = np.int64(0)
+                            site_hi = np.int64(0)
                         else:
-                            shared, chain, old_chain, ahead, lo_blk, hi_blk, site_lo, site_hi = _uncredited_switches_impl(
+                            (
+                                shared,
+                                chain,
+                                old_chain,
+                                ahead,
+                                lo_blk,
+                                hi_blk,
+                                site_lo,
+                                site_hi,
+                                cbuf,
+                            ) = _uncredited_switches_impl(
                                 haps,
                                 leaves,
                                 win,
@@ -3086,7 +3665,7 @@ def _pass_chunk_impl(
                                 stored,
                                 stored_cnt,
                                 gperm,
-                                permuted,
+                                np.bool_(permuted),
                                 f,
                                 fcnt,
                                 first,
@@ -3101,70 +3680,77 @@ def _pass_chunk_impl(
                                 suf_active,
                                 state_perm,
                                 state_perm_inv,
+                                dirty_epoch,
+                                epoch,
+                                cbuf,
+                                _GUARD_MAX_WIDTH,
+                                np.bool_(False),
                             )
                         if not gain - shared > TOL:
-                            if hit_m < 0 and lo_blk >= 0:
+                            if hit_m < 0 and lo_blk >= 0 and gm_cap > 0:
                                 ms = -1
-                                for m in range(gm_count):
-                                    if not gm_valid[m]:
+                                g_cnt = gm_meta[_GM_COUNT]
+                                for m in range(g_cnt):
+                                    if (gm_flags[m] & _GM_VALID) == 0:
                                         ms = m
                                         break
-                                if ms < 0 and gm_count < gm_cap:
-                                    ms = gm_count
-                                    gm_count += 1
-                                if ms >= 0:
-                                    fd1 = np.uint64(0)
-                                    fd2 = np.uint64(0)
-                                    gd1 = np.uint64(0)
-                                    gd2 = np.uint64(0)
-                                    gs1 = np.uint64(0)
-                                    gs2 = np.uint64(0)
-                                    can_left = lo_blk > p and site_lo > offsets[p]
-                                    if can_left:
-                                        if ahead.ok and ahead.start <= lo_blk <= ahead.valid:
-                                            fd1, fd2 = _digest_2d_pair(
-                                                ahead.values[lo_blk - ahead.start], ahead.counts[lo_blk - ahead.start]
+                                if ms < 0 and g_cnt < gm_cap:
+                                    ms = g_cnt
+                                    gm_meta[_GM_COUNT] = g_cnt + 1
+                                if ms < 0:
+                                    ms = gm_meta[_GM_CURSOR]
+                                    gm_meta[_GM_CURSOR] = (ms + 1) % gm_cap
+                                fd1 = np.uint64(0)
+                                fd2 = np.uint64(0)
+                                gd1 = np.uint64(0)
+                                gd2 = np.uint64(0)
+                                if not have_gs:
+                                    cur_gs1, cur_gs2 = _digest_1d_pair(act_gains_s[i], act_switches_s[i])
+                                flags_new = _GM_VALID
+                                if lo_blk > p and site_lo > offsets[p]:
+                                    if ahead.ok and ahead.start <= lo_blk <= ahead.valid:
+                                        fd1, fd2 = _digest_2d_pair(
+                                            ahead.values[lo_blk - ahead.start], ahead.counts[lo_blk - ahead.start]
+                                        )
+                                        flags_new = np.uint8(flags_new | _GM_HAS_F)
+                                    else:
+                                        site_lo = offsets[p]
+                                if hi_blk < blocks and site_hi < total_sites:
+                                    if hi_blk < frontier:
+                                        if chain.ok and chain.start <= hi_blk <= chain.end:
+                                            gd1, gd2 = _digest_2d_pair(
+                                                chain.values[hi_blk - chain.start],
+                                                chain.counts[hi_blk - chain.start],
                                             )
+                                            flags_new = np.uint8(flags_new | _GM_HAS_G)
                                         else:
-                                            site_lo = offsets[p]
-                                            can_left = False
-                                    can_right = hi_blk < blocks and site_hi < total_sites
-                                    if can_right:
-                                        if hi_blk < frontier:
-                                            if chain.ok and chain.start <= hi_blk <= chain.end:
-                                                gd1, gd2 = _digest_2d_pair(
-                                                    chain.values[hi_blk - chain.start],
-                                                    chain.counts[hi_blk - chain.start],
-                                                )
-                                            else:
-                                                site_hi = total_sites
-                                                can_right = False
-                                        else:
-                                            g_chk, gc_chk = read_checkpoint(stored, hi_blk)
-                                            if permuted:
-                                                g_chk = _permute_2d(g_chk, gperm)
-                                                gc_chk = _permute_2d(gc_chk, gperm)
-                                            gd1, gd2 = _digest_2d_pair(g_chk, gc_chk)
-                                    if can_left or can_right:
-                                        gs1, gs2 = _digest_1d_pair(act_gains_s[i], act_switches_s[i])
-                                    gm_valid[ms] = True
-                                    gm_dirty_f[ms] = False
-                                    gm_dirty_g[ms] = False
-                                    gm_k[ms] = ci_k
-                                    gm_p1[ms] = ci_p1
-                                    gm_p2[ms] = ci_p2
-                                    gm_rs[ms] = ci_rs
-                                    gm_lo_blk[ms] = lo_blk
-                                    gm_hi_blk[ms] = hi_blk
-                                    gm_site_lo[ms] = site_lo
-                                    gm_site_hi[ms] = site_hi
-                                    gm_shared[ms] = shared
-                                    gm_f_d1[ms] = fd1
-                                    gm_f_d2[ms] = fd2
-                                    gm_g_d1[ms] = gd1
-                                    gm_g_d2[ms] = gd2
-                                    gm_gs_d1[ms] = gs1
-                                    gm_gs_d2[ms] = gs2
+                                            site_hi = total_sites
+                                    else:
+                                        g_chk, gc_chk = read_checkpoint(stored, hi_blk)
+                                        if permuted:
+                                            g_chk = _permute_2d(g_chk, gperm)
+                                            gc_chk = _permute_2d(gc_chk, gperm)
+                                        gd1, gd2 = _digest_2d_pair(g_chk, gc_chk)
+                                        flags_new = np.uint8(flags_new | _GM_HAS_G)
+                                if (gm_flags[ms] & _GM_VALID) == 0:
+                                    gm_meta[_GM_ACTIVE] += 1
+                                gm_flags[ms] = flags_new
+                                gm_i64[ms, _GM_K] = ci_k
+                                gm_i64[ms, _GM_P1] = ci_p1
+                                gm_i64[ms, _GM_P2] = ci_p2
+                                gm_i64[ms, _GM_RS] = ci_rs
+                                gm_i64[ms, _GM_LO_BLK] = lo_blk
+                                gm_i64[ms, _GM_HI_BLK] = hi_blk
+                                gm_i64[ms, _GM_SITE_LO] = site_lo
+                                gm_i64[ms, _GM_SITE_HI] = site_hi
+                                gm_shared[ms] = shared
+                                gm_u64[ms, _GM_HASH] = ci_h
+                                gm_u64[ms, _GM_FD1] = fd1
+                                gm_u64[ms, _GM_FD2] = fd2
+                                gm_u64[ms, _GM_GD1] = gd1
+                                gm_u64[ms, _GM_GD2] = gd2
+                                gm_u64[ms, _GM_GSD1] = cur_gs1
+                                gm_u64[ms, _GM_GSD2] = cur_gs2
                             acc[_A_GUARD_SWITCHES] += shared
                             acc[_A_GUARD_REJECTED] += 1
                             continue
@@ -3184,15 +3770,25 @@ def _pass_chunk_impl(
                 k, p1, p2 = it_k[i], it_p1[i], it_p2[i]
                 if not old_chain.ok and chain.ok:
                     old_chain = chain
-                    for x in range(chain.start, chain.end):
-                        chain_clean[x] = True
+                    cbuf_meta = cbuf[3]
+                    cbuf_meta[1] = -1
+                    cbuf = (np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)), cbuf_meta)
+                    if use_epoch:
+                        epoch += 1
+                        state_i64[1] = epoch
+                    else:
+                        for x in range(chain.start, chain.end):
+                            chain_clean[x] = True
                 pk = suf_perm[k] if suf_active else k
                 for x in range(p1, p2):
                     nv = cand_rows[it_rs[i] + x - p1]
                     if X[pk, x] != nv:
                         X[pk, x] = nv
                         _set_rows(haps, leaves, offsets, pk, x, cand_rows, it_rs[i] + x - p1, it_rs[i] + x - p1 + 1)
-                        chain_clean[x] = False
+                        if use_epoch:
+                            dirty_epoch[x] = epoch
+                        else:
+                            chain_clean[x] = False
                         if tree_ready:
                             _diff_tree_update_row(diff_tree, tree_p, X, pk, x)
                 if p2 <= frontier:
@@ -3200,31 +3796,35 @@ def _pass_chunk_impl(
                 else:
                     frontier = p2
                     chain = Chain(False, chain.start, chain.end, chain.values, chain.counts, chain.scales)
+                    cbuf_meta = cbuf[3]
+                    cbuf_meta[1] = -1
+                    cbuf = (np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)), cbuf_meta)
                 ahead = _truncate_ahead(ahead, p1)
-                if guarded and gm_count > 0:
+                if guarded and gm_meta[_GM_ACTIVE] > 0:
                     e_lo = offsets[p1]
                     e_hi = offsets[p2]
-                    for m in range(gm_count):
-                        if not gm_valid[m]:
+                    g_cnt = gm_meta[_GM_COUNT]
+                    for m in range(g_cnt):
+                        fl = gm_flags[m]
+                        if (fl & _GM_VALID) == 0:
                             continue
-                        if (e_lo < gm_site_hi[m] and e_hi > gm_site_lo[m]) or (p1 < gm_hi_blk[m] and p2 > gm_lo_blk[m]):
-                            gm_valid[m] = False
-                        elif (
-                            p2 <= gm_lo_blk[m]
-                            and e_hi <= gm_site_lo[m]
-                            and gm_lo_blk[m] > p
-                            and gm_site_lo[m] > offsets[p]
-                        ):
-                            gm_dirty_f[m] = True
-                        elif (
-                            p1 >= gm_hi_blk[m]
-                            and e_lo >= gm_site_hi[m]
-                            and gm_hi_blk[m] < blocks
-                            and gm_site_hi[m] < total_sites
-                        ):
-                            gm_dirty_g[m] = True
+                        mlo = gm_i64[m, _GM_LO_BLK]
+                        mhi = gm_i64[m, _GM_HI_BLK]
+                        mslo = gm_i64[m, _GM_SITE_LO]
+                        mshi = gm_i64[m, _GM_SITE_HI]
+                        if (e_lo < mshi and e_hi > mslo) or (p1 < mhi and p2 > mlo):
+                            gm_flags[m] = np.uint8(0)
+                            gm_meta[_GM_ACTIVE] -= 1
+                        elif p2 <= mlo and e_hi <= mslo and (fl & _GM_HAS_F) != 0:
+                            gm_flags[m] = np.uint8(fl | _GM_DIRTY_F)
+                        elif p1 >= mhi and e_lo >= mshi and (fl & _GM_HAS_G) != 0:
+                            gm_flags[m] = np.uint8(fl | _GM_DIRTY_G)
                         else:
-                            gm_valid[m] = False
+                            gm_flags[m] = np.uint8(0)
+                            gm_meta[_GM_ACTIVE] -= 1
+                    if gm_meta[_GM_ACTIVE] == 0:
+                        gm_meta[_GM_COUNT] = 0
+                        gm_meta[_GM_CURSOR] = 0
                 if it_kind[i] == MOVE_COARSE:
                     acc[_A_COARSE] += 1
                     acc[_A_COARSE_GAIN] += gain
@@ -3239,8 +3839,25 @@ def _pass_chunk_impl(
         # L-11: materialize block p once before advancing so [0, p + 1) stays physically aligned.
         if suf_active:
             _apply_block_perm(X, haps, offsets, p, suf_perm, tmp_x, tmp_h)
+            state_i64[0] = p + 1
             if tree_ready:
                 _diff_tree_update_col(diff_tree, tree_p, X, p)
+        else:
+            state_i64[0] = p + 1
+        # Expire persisted guard-memo entries that cannot match future junctions (p1 <= p) or have
+        # dirty left flanks at boundaries <= p no longer retained once the pass advances to p + 1.
+        if guarded and gm_meta[_GM_ACTIVE] > 0:
+            g_cnt = gm_meta[_GM_COUNT]
+            for m in range(g_cnt):
+                fl = gm_flags[m]
+                if (fl & _GM_VALID) == 0:
+                    continue
+                if gm_i64[m, _GM_P1] <= p or ((fl & _GM_DIRTY_F) != 0 and gm_i64[m, _GM_LO_BLK] <= p):
+                    gm_flags[m] = np.uint8(0)
+                    gm_meta[_GM_ACTIVE] -= 1
+            if gm_meta[_GM_ACTIVE] == 0:
+                gm_meta[_GM_COUNT] = 0
+                gm_meta[_GM_CURSOR] = 0
         if accepted_here:
             pristine = False
         if p + 1 < blocks:
@@ -3272,10 +3889,230 @@ def _pass_chunk_impl(
         tree_ready,
         tree_p,
         diff_tree,
+        cbuf,
     )
 
 
-@kernel(overloads=overloads_for(__name__, "pass_chunk"), cache=True, nogil=True)
+def _pass_chunk_run(
+    haps,
+    X,
+    leaves,
+    win,
+    offsets,
+    j0,
+    j1,
+    frontier0,
+    f0,
+    fcnt0,
+    local,
+    local_cnt,
+    stored,
+    stored_cnt,
+    stored_scale,
+    gperm0,
+    lab,
+    cand_start,
+    cand_kind,
+    cand_end,
+    cand_k0,
+    cand_row_start,
+    cand_rows,
+    pa,
+    pb,
+    guarded,
+    exchanges_parallel,
+    acc,
+    ahead0,
+    chain0,
+    old_chain0,
+    chain_clean,
+    start_fwd,
+    start_fcnt,
+    pristine0,
+    tie_q,
+    reverse,
+    optimistic,
+    reuse,
+    suf_perm,
+    tree_ready0,
+    tree_p0,
+    diff_tree0,
+    gm,
+    dirty_epoch,
+    state_i64,
+    cbuf0,
+):
+    """Python entry normalizing ``win``, ``offsets``, and ``stored`` to ``TUP5``/``i64[1]:ro``/``TUP8``."""
+    return _pass_chunk_run_kernel(
+        haps,
+        X,
+        leaves,
+        _ro_win(win),
+        ro_view(offsets),
+        j0,
+        j1,
+        frontier0,
+        f0,
+        fcnt0,
+        local,
+        local_cnt,
+        _ro_chk(stored),
+        stored_cnt,
+        stored_scale,
+        gperm0,
+        lab,
+        cand_start,
+        cand_kind,
+        cand_end,
+        cand_k0,
+        cand_row_start,
+        cand_rows,
+        pa,
+        pb,
+        bool(guarded),
+        bool(exchanges_parallel),
+        acc,
+        ahead0,
+        chain0,
+        old_chain0,
+        chain_clean,
+        start_fwd,
+        start_fcnt,
+        bool(pristine0),
+        tie_q,
+        bool(reverse),
+        bool(optimistic),
+        reuse,
+        suf_perm,
+        bool(tree_ready0),
+        tree_p0,
+        diff_tree0,
+        gm,
+        dirty_epoch,
+        state_i64,
+        cbuf0,
+    )
+
+
+_pass_chunk_run.kernel_declaration = _pass_chunk_run_kernel.kernel_declaration  # type: ignore[attr-defined]
+
+
+def _pass_chunk_impl(
+    haps,
+    X,
+    leaves,
+    win,
+    offsets,
+    j0,
+    j1,
+    frontier0,
+    f0,
+    fcnt0,
+    local,
+    local_cnt,
+    stored,
+    stored_cnt,
+    stored_scale,
+    gperm0,
+    lab,
+    cand_start,
+    cand_kind,
+    cand_end,
+    cand_k0,
+    cand_row_start,
+    cand_rows,
+    pa,
+    pb,
+    guarded,
+    exchanges_parallel,
+    acc,
+    ahead0,
+    chain0,
+    old_chain0,
+    chain_clean,
+    start_fwd,
+    start_fcnt,
+    pristine0,
+    tie_q,
+    reverse,
+    optimistic,
+    reuse,
+    suf_perm,
+    tree_ready0,
+    tree_p0,
+    diff_tree0,
+):
+    """Internal pass_chunk carrying lazy suffix permutation ``suf_perm`` (L-11), previous-chain
+    cache ``old_chain0`` (L-13), and packed XOR diff-tree ``diff_tree0`` (L-14) across chunks."""
+    founders = X.shape[0]
+    if guarded:
+        max_props = MAX_JUNCTION_PROPOSALS_PER_FOUNDER * (founders if founders > 1 else 1)
+        if max_props < MAX_JUNCTION_PROPOSALS_MIN:
+            max_props = MAX_JUNCTION_PROPOSALS_MIN
+        gm_cap = 2 * max_props
+    else:
+        gm_cap = 1
+    gm = (
+        np.zeros(gm_cap, np.uint8),
+        np.empty((gm_cap, 8), np.int64),
+        np.empty(gm_cap, np.float64),
+        np.empty((gm_cap, 7), np.uint64),
+        np.zeros(3, np.int64),
+    )
+    state_i64 = np.zeros(2, np.int64)
+    state_i64[0] = j0
+    res = _pass_chunk_run(
+        haps,
+        X,
+        leaves,
+        win,
+        offsets,
+        j0,
+        j1,
+        frontier0,
+        f0,
+        fcnt0,
+        local,
+        local_cnt,
+        stored,
+        stored_cnt,
+        stored_scale,
+        gperm0,
+        lab,
+        cand_start,
+        cand_kind,
+        cand_end,
+        cand_k0,
+        cand_row_start,
+        cand_rows,
+        pa,
+        pb,
+        guarded,
+        exchanges_parallel,
+        acc,
+        ahead0,
+        chain0,
+        old_chain0,
+        chain_clean,
+        start_fwd,
+        start_fcnt,
+        pristine0,
+        tie_q,
+        reverse,
+        optimistic,
+        reuse,
+        suf_perm,
+        tree_ready0,
+        tree_p0,
+        diff_tree0,
+        gm,
+        np.zeros(0, np.int64),
+        state_i64,
+        _py_empty_cbuf(),
+    )
+    return res[:13]
+
+
 def pass_chunk(
     haps,
     X,
@@ -3315,8 +4152,13 @@ def pass_chunk(
     optimistic,
     reuse,
 ):
-    """Junctions [j0, j1) of one acceptance pass (module docstring); haps, X and lab are modified in
-    place, acc (ACC_KEYS) accumulated; reuse: the pass's gain cache and exchange log (module notes at _mix64).
+    """Internal single-call wrapper over junctions [j0, j1) of one acceptance pass (not exported in ``__all__``).
+
+    Resets lazy ``suf_perm``, ``old_chain``, ``diff_tree``, and guard-memo state on every call and flushes
+    ``suf_perm`` on exit; multi-chunk callers must use ``accept_pass`` to retain ``O(L)`` scaling across a
+    full pass (ACT-55 / T2-65). Enforces the ``junction_proposal_limit(K)`` ``O(K)`` cap on every junction in
+    ``[j0, j1)``. haps, X and lab are modified in place, acc (ACC_KEYS) accumulated; reuse: the pass's gain
+    cache and exchange log (module notes at _mix64).
 
     State in: frontier0, the carried forward message f0 (counts fcnt0) at j0, gperm0 (current state
     -> stored state), lab (proposal founder label -> current row), the guard's sparse history `local` of
@@ -3336,6 +4178,15 @@ def pass_chunk(
     Returns (junction_gain, junction_pair of the best exchange at each junction (first look), gperm,
     the forward message and counts at j1, frontier, whether a move was accepted, ahead, chain)."""
     founders, blocks = X.shape
+    max_props = MAX_JUNCTION_PROPOSALS_PER_FOUNDER * (founders if founders > 1 else 1)
+    if max_props < MAX_JUNCTION_PROPOSALS_MIN:
+        max_props = MAX_JUNCTION_PROPOSALS_MIN
+    for p_chk in range(int(j0), int(j1)):
+        if cand_start[p_chk + 1] - cand_start[p_chk] > max_props:
+            raise InputError("pass_chunk junction proposal count exceeds O(K) bound")
+    win = _ro_win(win)
+    offsets = ro_view(offsets)
+    stored = _ro_chk(stored)
     suf_perm = np.arange(founders, dtype=np.int64)
     old_chain = Chain(False, np.int64(0), np.int64(0), np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), np.zeros((1, 1)))
     chain_clean = np.zeros(max(blocks, 1), np.bool_)
@@ -3384,12 +4235,10 @@ def pass_chunk(
         np.int64(0),
         np.zeros((1, 1), np.uint64),
     )
-    for k in range(founders):
-        if suf_perm[k] != k:
-            _flush_suffix_perm(
-                X, haps, offsets, j1, blocks, suf_perm, np.empty(founders, np.int64), np.empty((founders, 64), np.int16)
-            )
-            break
+    if np.any(suf_perm != np.arange(founders, dtype=np.int64)):
+        _flush_suffix_perm(
+            X, haps, offsets, j1, blocks, suf_perm, np.empty(founders, np.int64), np.empty((founders, 64), np.int16)
+        )
     return jg, jp, gperm, f, fcnt, frontier, accepted_any, ahead, chain
 
 
@@ -3509,7 +4358,7 @@ def accept_pass(
     )
     chain = Chain(False, 0, 0, np.zeros((1, 1, 1)), count3, np.zeros((1, 1)))
     old_chain = Chain(False, 0, 0, np.zeros((1, 1, 1)), count3, np.zeros((1, 1)))
-    chain_clean = np.zeros(max(blocks, 1), np.bool_)
+    chain_clean = np.zeros(1, np.bool_)
     tree_ready = False
     tree_p = np.int64(0)
     diff_tree = np.zeros((1, 1), np.uint64)
@@ -3524,17 +4373,47 @@ def accept_pass(
     log = np.zeros((EXCHANGE_ROUNDS * blocks + 1 if exchanges is not None else 1, 3), np.int64)
     reuse = (*(disabled_gain_cache() if gain_table is None else gain_table), log)
     frontier, p = 0, 0
-    while p < blocks:
-        stop = min(blocks, p + JUNCTION_BATCH)
-        team = sample_threads(samples, budget)
-        with budget.scope(team):
-            (jg, jp, gperm, f, fcnt, frontier, accepted, ahead, chain, old_chain, tree_ready, tree_p, diff_tree) = (
-                _pass_chunk_impl(
+    gm_cap = max(256, 8 * max_props) if guarded else 1
+    gm = (
+        np.zeros(gm_cap, np.uint8),
+        np.empty((gm_cap, 8), np.int64),
+        np.empty(gm_cap, np.float64),
+        np.empty((gm_cap, 7), np.uint64),
+        np.zeros(3, np.int64),
+    )
+    dirty_epoch = np.zeros(max(blocks, 1), np.int64)
+    state_i64 = np.zeros(2, np.int64)
+    cbuf = (count3, count3, np.zeros((1, 1)), np.array([0, -1], np.int64))
+    window = _ro_win(window)
+    offsets = ro_view(orientation.offsets)
+    stored = _ro_chk(stored)
+    ident_f = np.arange(founders, dtype=np.int64)
+    try:
+        while p < blocks:
+            stop = min(blocks, p + JUNCTION_BATCH)
+            team = sample_threads(samples, budget)
+            with budget.scope(team):
+                (
+                    jg,
+                    jp,
+                    gperm,
+                    f,
+                    fcnt,
+                    frontier,
+                    accepted,
+                    ahead,
+                    chain,
+                    old_chain,
+                    tree_ready,
+                    tree_p,
+                    diff_tree,
+                    cbuf,
+                ) = _pass_chunk_run_kernel(
                     haps,
                     X,
                     orientation.leaves,
                     window,
-                    orientation.offsets,
+                    offsets,
                     p,
                     stop,
                     frontier,
@@ -3568,14 +4447,32 @@ def accept_pass(
                     tree_ready,
                     tree_p,
                     diff_tree,
+                    gm,
+                    dirty_epoch,
+                    state_i64,
+                    cbuf,
                 )
-            )
-        pristine = pristine and not accepted
-        junction_gain[p:stop] = jg
-        junction_pair[p:stop] = jp
-        p = stop
-        if acc[_A_LEX_ABORT]:
-            break
+            pristine = pristine and not accepted
+            junction_gain[p:stop] = jg
+            junction_pair[p:stop] = jp
+            p = stop
+            if acc[_A_LEX_ABORT]:
+                break
+    finally:
+        # T2-63: materialize any pending lazy suffix permutation from the exact unmaterialized
+        # cursor `state_i64[0]` so unexpected exceptions never leave X[:, :mat_p] and X[:, mat_p:]
+        # in inconsistent founder-row orders (and never double-permute blocks already materialized).
+        mp = int(state_i64[0])
+        if mp < blocks and np.any(suf_perm != ident_f):
+            for b0 in range(mp, blocks, 4096):
+                b1 = min(blocks, b0 + 4096)
+                X[:, b0:b1] = X[suf_perm, b0:b1]
+            s_lo = int(orientation.offsets[mp])
+            s_hi = int(orientation.offsets[blocks])
+            for s0 in range(s_lo, s_hi, 65536):
+                s1 = min(s_hi, s0 + 65536)
+                haps[:, s0:s1] = haps[suf_perm, s0:s1]
+            suf_perm[:] = ident_f
     if exchanges is not None:
         exchanges.extend((int(q), int(a), int(b)) for q, a, b in log[1 : 1 + log[0, 0]])
     record = {
@@ -3585,31 +4482,59 @@ def accept_pass(
     return record, junction_gain, junction_pair
 
 
-def gain_cache(slots, samples):
-    """An empty standing-offer gain cache of `slots` entries (a power of two) for `samples` samples: one per
-    search and pass orientation; gain_cache_bytes(slots, samples) bytes."""
+# Per-orientation byte cap on the standing-offer gain cache (min 64 slots, power-of-two slot count).
+# Misses from tighter capacity recompute identically via the open-addressed key/flank checks.
+_GAIN_CACHE_MAX_BYTES = 256 << 20
+_GAIN_CACHE_FLOOR_SLOTS = 64
+
+
+def _bounded_gain_cache_slots(slots, samples, max_bytes=_GAIN_CACHE_MAX_BYTES):
+    """Clamp a requested gain-cache slot count to a power of two within ``max_bytes`` (min 64 slots)."""
+    req = max(1, int(slots))
+    cap = 1 << (req - 1).bit_length()
+    if max_bytes is None or max_bytes <= 0:
+        return cap
+    row_bytes = 24 + 16 * max(0, int(samples))
+    usable = int(max_bytes) - 16 * 8
+    if usable <= row_bytes * _GAIN_CACHE_FLOOR_SLOTS:
+        limit_slots = _GAIN_CACHE_FLOOR_SLOTS
+    else:
+        limit_slots = max(_GAIN_CACHE_FLOOR_SLOTS, 1 << ((usable // row_bytes).bit_length() - 1))
+    return min(cap, limit_slots)
+
+
+def gain_cache(slots, samples, *, max_bytes=_GAIN_CACHE_MAX_BYTES):
+    """An empty standing-offer gain cache of up to `slots` entries (clamped to a power of two fitting
+    ``max_bytes``, floor 64 slots) for `samples` samples: one per search and pass orientation;
+    ``gain_cache_bytes(slots, samples, max_bytes=max_bytes)`` bytes."""
+    bounded = _bounded_gain_cache_slots(slots, samples, max_bytes=max_bytes)
     stat = np.zeros(16, np.int64)
     stat[G_ENABLED] = 1
     return (
-        np.zeros(slots, np.uint64),
-        np.zeros(slots, np.uint64),
-        np.zeros(slots, np.int64),
-        np.zeros((slots, samples), np.uint64),
-        np.zeros((slots, samples)),
+        np.zeros(bounded, np.uint64),
+        np.zeros(bounded, np.uint64),
+        np.zeros(bounded, np.int64),
+        np.zeros((bounded, samples), np.uint64),
+        np.zeros((bounded, samples)),
         stat,
     )
 
 
-def gain_cache_bytes(slots, samples):
-    """Bytes of gain_cache(slots, samples)."""
-    return int(slots) * (24 + 16 * int(samples)) + 16 * 8
+def gain_cache_bytes(slots, samples, *, max_bytes=_GAIN_CACHE_MAX_BYTES):
+    """Bytes of ``gain_cache(slots, samples, max_bytes=max_bytes)``."""
+    bounded = _bounded_gain_cache_slots(slots, samples, max_bytes=max_bytes)
+    return int(bounded) * (24 + 16 * int(samples)) + 16 * 8
 
 
-def gain_cache_slots(templates):
+def gain_cache_slots(templates, samples=None, *, max_bytes=_GAIN_CACHE_MAX_BYTES):
     """Slots of a search's gain table per pass orientation for `templates` window templates:
-    GAIN_CACHE_TEMPLATE_SLOTS per template, a power of two of at least GAIN_CACHE_MIN_SLOTS."""
+    GAIN_CACHE_TEMPLATE_SLOTS per template, a power of two of at least GAIN_CACHE_MIN_SLOTS
+    (clamped to fit ``max_bytes`` with floor 64 slots when ``samples`` is given)."""
     wanted = max(GAIN_CACHE_MIN_SLOTS, GAIN_CACHE_TEMPLATE_SLOTS * int(templates))
-    return 1 << int(wanted - 1).bit_length()
+    raw = 1 << int(wanted - 1).bit_length()
+    if samples is None:
+        return raw
+    return _bounded_gain_cache_slots(raw, samples, max_bytes=max_bytes)
 
 
 def disabled_gain_cache():
@@ -3625,7 +4550,6 @@ def disabled_gain_cache():
 
 
 __all__ = [
-    "pass_chunk",
     "candidate_arrays",
     "accept_pass",
     "gain_cache",

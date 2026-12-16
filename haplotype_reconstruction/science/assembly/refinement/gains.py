@@ -21,9 +21,9 @@ from __future__ import annotations
 import numpy as np
 from numba import prange
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 
-from .messages import segments
+from .messages import DOSAGE_BYTES, segments
 from .objective import (
     centred,
     forward_sites,
@@ -37,7 +37,7 @@ from .objective import (
 )
 from .overloads import overloads_for
 from .parameters import GAIN_CARRY_BYTES, GAIN_PATCH_BYTES
-from .window import capacity, cover, locate, samples_of, site_cost, site_logs
+from .window import _ro_win, capacity, cover, locate, samples_of, site_cost, site_logs
 
 
 @kernel(overloads=overloads_for(__name__, "pair_index"), cache=True, nogil=True)
@@ -173,7 +173,7 @@ def _exchange_sample(f, g, s, first, second, index, founders, per):
 def _exchange_samples(f, g, first, second, index, founders, per):
     """Every sample's row of exchange_gains in one parallel region on the caller's team."""
     for s in prange(f.shape[0]):
-        _exchange_sample(f, g, s, first, second, index, founders, per)
+        _exchange_sample(f, g, np.int64(s), first, second, index, founders, per)
 
 
 @kernel(overloads=overloads_for(__name__, "exchange_gains"), cache=True, nogil=True)
@@ -192,7 +192,7 @@ def exchange_gains(f, g, parallel):
     scan, so the gains equal the O(S K^4) scan's; per-sample differences are summed in sample
     order."""
     samples, states = f.shape
-    founders = 1
+    founders = np.int64(1)
     while founders * (founders + 1) // 2 < states:
         founders += 1
     npairs = founders * (founders - 1) // 2
@@ -548,7 +548,7 @@ def _dense_blocks_lex_focal(
     return scale
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
+@kernel(overloads=(), cache=True, nogil=True)
 def _plan_segments(first_block, end_block, any_dirty, use_dirty, blocks, states, offsets, win_cap):
     """Partition blocks touched by active candidates into segments; return ``(seg_lo, seg_hi, cand_seg_lo, cand_seg_hi)``.
 
@@ -676,25 +676,126 @@ def _build_cand_patch(
 
 
 def _gain_carry_limits(founders: int, samples: int, n_cross: int, use_lex: bool, carry_bytes: int = GAIN_CARRY_BYTES):
-    """Return ``(alloc_cross, sample_step, carry_nbytes)`` bounding ``row_all``/``cnt_all``/``scale_all``."""
+    """Return ``(alloc_cross, sample_step, carry_nbytes)`` bounding ``row_all``/``cnt_all``/``scale_all``.
+
+    Fits as many simultaneously live crossing candidates as possible into ``carry_bytes`` first (up to
+    ``n_cross``) and then chooses the largest sample chunk ``sample_step`` within the remaining budget so
+    streaming ``cover()`` sweeps each segment once per sample chunk instead of repeating across waves.
+    """
     states = int(founders) * (int(founders) + 1) // 2
     if n_cross <= 0 or samples <= 0 or states <= 0:
         return 0, max(0, int(samples)), 0
     bytes_per_sample = ((2 if use_lex else 1) * states + 1) * 8
-    s_step = min(int(samples), max(1, int(carry_bytes) // bytes_per_sample))
-    cross_cap = max(1, int(carry_bytes) // (bytes_per_sample * s_step))
+    cross_cap = max(1, int(carry_bytes) // bytes_per_sample)
     alloc_cross = min(int(n_cross), cross_cap)
+    s_step = min(int(samples), max(1, int(carry_bytes) // (alloc_cross * bytes_per_sample)))
     return alloc_cross, s_step, alloc_cross * s_step * bytes_per_sample
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True)
+def _eval_gain_task(
+    t_i,
+    p0,
+    s_lo,
+    s_span,
+    founders,
+    use_lex,
+    use_dirty,
+    task_a,
+    task_s,
+    act_idx,
+    act_b0,
+    act_b1,
+    patch_off,
+    focal,
+    first_block,
+    end_block,
+    f_idx,
+    gs_idx,
+    ge_idx,
+    cross_slot,
+    base_dos,
+    base_dos_lo,
+    cand_patch,
+    win,
+    offsets,
+    f_pool,
+    fc_pool,
+    gs_pool,
+    gcs_pool,
+    ge_pool,
+    gce_pool,
+    row_all,
+    cnt_all,
+    scale_all,
+    scale_sum,
+    gains,
+    switches,
+):
+    """Evaluate one flattened ``(candidate, sample)`` task inside ``_eval_gain_segment``."""
+    if use_dirty:
+        a_idx = task_a[t_i]
+        s = task_s[t_i]
+    else:
+        a_idx = t_i // s_span
+        s = s_lo + (t_i % s_span)
+    g_a = p0 + a_idx
+    i = act_idx[g_a]
+    cb0 = act_b0[g_a]
+    cb1 = act_b1[g_a]
+    patch_base = patch_off[a_idx]
+    k = focal[i]
+    fi = f_idx[i]
+    sl = cross_slot[i]
+    R = np.empty(founders)
+    Rc = np.empty(founders if use_lex else 0)
+    e = np.empty(7)
+    if sl < 0:
+        row = f_pool[fi, s].copy()
+        cnt = fc_pool[fi, s].copy() if use_lex else np.empty(0)
+        scale = 0.0
+    else:
+        s_rel = s - s_lo
+        row = row_all[sl, s_rel]
+        cnt = cnt_all[sl, s_rel] if use_lex else np.empty(0)
+        if cb0 == first_block[i]:
+            row[:] = f_pool[fi, s]
+            if use_lex:
+                cnt[:] = fc_pool[fi, s]
+            scale = 0.0
+        else:
+            scale = scale_all[sl, s_rel]
+    if use_lex:
+        scale = _dense_blocks_lex_focal(
+            base_dos, base_dos_lo, cand_patch, patch_base, k, win, offsets, row, cnt, R, Rc, e, cb0, cb1, s, scale
+        )
+    else:
+        scale = _dense_blocks_focal(
+            base_dos, base_dos_lo, cand_patch, patch_base, k, win, offsets, row, R, e, cb0, cb1, s, scale
+        )
+    if sl >= 0:
+        scale_all[sl, s - s_lo] = scale
+    if sl < 0 or cb1 == end_block[i]:
+        gsi = gs_idx[i]
+        gei = ge_idx[i]
+        if use_lex:
+            old, old_cnt = lex_close(f_pool[fi, s], fc_pool[fi, s], gs_pool[gsi, s], gcs_pool[gsi, s])
+            best, best_cnt = lex_close(row, cnt, ge_pool[gei, s], gce_pool[gei, s])
+            gains[i, s] = best + scale - old - scale_sum[i, s]
+            switches[i, s] = best_cnt - old_cnt
+        else:
+            old = max_close(f_pool[fi, s], gs_pool[gsi, s])
+            gains[i, s] = max_close(row, ge_pool[gei, s]) + scale - old - scale_sum[i, s]
+
+
+@kernel(overloads=overloads_for(__name__, "_eval_gain_segment"), cache=True, parallel=True, nogil=True)
 def _eval_gain_segment(
     haps,
     leaves,
     win,
     offsets,
-    first,
-    second,
+    base_dos,
+    base_dos_lo,
     f_pool,
     fc_pool,
     f_idx,
@@ -728,8 +829,8 @@ def _eval_gain_segment(
     gains,
     switches,
 ):
-    """Evaluate active candidates on one segment slice, sub-batching ``_build_cand_patch`` to ``patch_site_cap``."""
-    founders = len(haps)
+    """Evaluate active candidates on one segment slice using a hoisted ``base_dos`` slab starting at ``base_dos_lo``."""
+    founders = np.int64(len(haps))
     min_b = act_b0[0]
     max_b = act_b1[0]
     for a_idx in range(1, n_act):
@@ -739,13 +840,12 @@ def _eval_gain_segment(
             max_b = act_b1[a_idx]
     seg_lo = offsets[min_b]
     seg_hi = offsets[max_b]
-    cover(win, seg_lo, seg_hi, s_lo, s_hi, False)
-    base_dos = pair_dosages(haps, first, second, seg_lo, seg_hi)
+    cover(win, seg_lo, seg_hi, s_lo, s_hi, np.bool_(False))
     s_span = s_hi - s_lo
     p0 = 0
     while p0 < n_act:
         p1 = p0
-        sub_sites = 0
+        sub_sites = np.int64(0)
         while p1 < n_act:
             c_sites = offsets[act_b1[p1]] - offsets[act_b0[p1]]
             if p1 > p0 and sub_sites + c_sites > patch_site_cap:
@@ -783,60 +883,47 @@ def _eval_gain_segment(
             haps, leaves, offsets, focal, first_block, rows, row_offsets,
             act_idx[p0:p1], act_b0[p0:p1], act_b1[p0:p1], n_sub, sub_sites,
         )
+        p0_i = np.int64(p0)
         for t_i in prange(n_tasks):
-            if use_dirty:
-                a_idx = task_a[t_i]
-                s = task_s[t_i]
-            else:
-                a_idx = t_i // s_span
-                s = s_lo + (t_i % s_span)
-            g_a = p0 + a_idx
-            i = act_idx[g_a]
-            cb0 = act_b0[g_a]
-            cb1 = act_b1[g_a]
-            patch_base = patch_off[a_idx]
-            k = focal[i]
-            fi = f_idx[i]
-            sl = cross_slot[i]
-            R = np.empty(founders)
-            Rc = np.empty(founders if use_lex else 0)
-            e = np.empty(7)
-            if sl < 0:
-                row = f_pool[fi, s].copy()
-                cnt = fc_pool[fi, s].copy() if use_lex else np.empty(0)
-                scale = 0.0
-            else:
-                s_rel = s - s_lo
-                row = row_all[sl, s_rel]
-                cnt = cnt_all[sl, s_rel] if use_lex else np.empty(0)
-                if cb0 == first_block[i]:
-                    row[:] = f_pool[fi, s]
-                    if use_lex:
-                        cnt[:] = fc_pool[fi, s]
-                    scale = 0.0
-                else:
-                    scale = scale_all[sl, s_rel]
-            if use_lex:
-                scale = _dense_blocks_lex_focal(
-                    base_dos, seg_lo, cand_patch, patch_base, k, win, offsets, row, cnt, R, Rc, e, cb0, cb1, s, scale
-                )
-            else:
-                scale = _dense_blocks_focal(
-                    base_dos, seg_lo, cand_patch, patch_base, k, win, offsets, row, R, e, cb0, cb1, s, scale
-                )
-            if sl >= 0:
-                scale_all[sl, s - s_lo] = scale
-            if sl < 0 or cb1 == end_block[i]:
-                gsi = gs_idx[i]
-                gei = ge_idx[i]
-                if use_lex:
-                    old, old_cnt = lex_close(f_pool[fi, s], fc_pool[fi, s], gs_pool[gsi, s], gcs_pool[gsi, s])
-                    best, best_cnt = lex_close(row, cnt, ge_pool[gei, s], gce_pool[gei, s])
-                    gains[i, s] = best + scale - old - scale_sum[i, s]
-                    switches[i, s] = best_cnt - old_cnt
-                else:
-                    old = max_close(f_pool[fi, s], gs_pool[gsi, s])
-                    gains[i, s] = max_close(row, ge_pool[gei, s]) + scale - old - scale_sum[i, s]
+            _eval_gain_task(
+                np.int64(t_i),
+                p0_i,
+                s_lo,
+                s_span,
+                founders,
+                use_lex,
+                use_dirty,
+                task_a,
+                task_s,
+                act_idx,
+                act_b0,
+                act_b1,
+                patch_off,
+                focal,
+                first_block,
+                end_block,
+                f_idx,
+                gs_idx,
+                ge_idx,
+                cross_slot,
+                base_dos,
+                base_dos_lo,
+                cand_patch,
+                win,
+                offsets,
+                f_pool,
+                fc_pool,
+                gs_pool,
+                gcs_pool,
+                ge_pool,
+                gce_pool,
+                row_all,
+                cnt_all,
+                scale_all,
+                scale_sum,
+                gains,
+                switches,
+            )
         p0 = p1
 
 
@@ -940,23 +1027,15 @@ def _candidate_gains_core(
         for pos in range(n_cross):
             cross_sorted[pos] = cross_idx[c_ord[pos]]
         cross_idx = cross_sorted
-    bytes_per_sample = ((2 if use_lex else 1) * states + 1) * 8
-    s_step = max(1, carry_bytes // bytes_per_sample)
-    if s_step > samples:
-        s_step = samples
-    cross_cap = max(1, carry_bytes // (bytes_per_sample * s_step))
-    alloc_cross = n_cross if n_cross < cross_cap else cross_cap
-    row_all = np.empty((alloc_cross, s_step, states)) if alloc_cross > 0 else np.empty((0, 0, 0))
-    cnt_all = np.empty((alloc_cross, s_step, states)) if (use_lex and alloc_cross > 0) else np.empty((0, 0, 0))
-    scale_all = np.empty((alloc_cross, s_step)) if alloc_cross > 0 else np.empty((0, 0))
     cross_slot = np.full(count, -1, np.int64)
     act_idx = np.empty(count, np.int64)
     act_b0 = np.empty(count, np.int64)
     act_b1 = np.empty(count, np.int64)
     patch_off = np.empty(count + 1, np.int64)
-    # Process single-segment candidates alone when there are no crossing candidates or when crossing waves sample-chunk.
-    singles_pending = n_single > 0
-    if singles_pending and (n_cross == 0 or s_step < samples):
+    if n_cross == 0:
+        row_all = np.empty((0, 0, 0))
+        cnt_all = np.empty((0, 0, 0))
+        scale_all = np.empty((0, 0))
         for seg_i in range(n_segs):
             k0 = seg_s_off[seg_i]
             k1 = seg_s_off[seg_i + 1]
@@ -968,87 +1047,224 @@ def _candidate_gains_core(
                 act_idx[a_idx] = i
                 act_b0[a_idx] = first_block[i]
                 act_b1[a_idx] = end_block[i]
+            dos_lo = np.int64(offsets[seg_lo_list[seg_i]])
+            dos_hi = np.int64(offsets[seg_hi_list[seg_i]])
+            base_dos = pair_dosages(haps, first, second, dos_lo, dos_hi)
             _eval_gain_segment(
-                haps, leaves, win, offsets, first, second, f_pool, fc_pool, f_idx, gs_pool, gcs_pool, gs_idx,
+                haps, leaves, win, offsets, base_dos, dos_lo, f_pool, fc_pool, f_idx, gs_pool, gcs_pool, gs_idx,
                 ge_pool, gce_pool, ge_idx, focal, first_block, end_block, rows, row_offsets, scale_sum,
-                use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1, patch_off, n_act, 0, samples,
-                patch_site_cap, cross_slot, row_all, cnt_all, scale_all, gains, switches,
+                use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1, patch_off, n_act,
+                np.int64(0), np.int64(samples), patch_site_cap, cross_slot, row_all, cnt_all, scale_all,
+                gains, switches,
             )
-        singles_pending = False
-    if n_cross == 0:
         return
+    # Compute per-segment active crossing counts and inter-segment edge counts so crossing segments partition
+    # into disjoint components and carry slots fit all live crossing candidates whenever carry_bytes permits.
+    live_diff = np.zeros(n_segs + 1, np.int64)
+    edge_diff = np.zeros(n_segs + 1, np.int64)
+    for pos in range(n_cross):
+        i = cross_idx[pos]
+        lo_s = cand_seg_lo[i]
+        hi_s = cand_seg_hi[i]
+        live_diff[lo_s] += 1
+        live_diff[hi_s] -= 1
+        edge_diff[lo_s] += 1
+        edge_diff[hi_s - 1] -= 1
+    live = np.empty(n_segs, np.int64)
+    edge_live = np.empty(n_segs, np.int64)
+    cur_live = np.int64(0)
+    cur_edge = np.int64(0)
+    max_live_cross = np.int64(0)
+    for seg_i in range(n_segs):
+        cur_live += live_diff[seg_i]
+        cur_edge += edge_diff[seg_i]
+        live[seg_i] = cur_live
+        edge_live[seg_i] = cur_edge
+        if cur_live > max_live_cross:
+            max_live_cross = cur_live
+    bytes_per_sample = ((2 if use_lex else 1) * states + 1) * 8
+    cross_cap = max(1, carry_bytes // bytes_per_sample)
+    alloc_cross = max_live_cross if max_live_cross < cross_cap else cross_cap
+    s_step = max(1, carry_bytes // (alloc_cross * bytes_per_sample))
+    if s_step > samples:
+        s_step = samples
+    row_all = np.empty((alloc_cross, s_step, states))
+    cnt_all = np.empty((alloc_cross, s_step, states)) if use_lex else np.empty((0, 0, 0))
+    scale_all = np.empty((alloc_cross, s_step))
     seg_c_cnt = np.zeros(n_segs, np.int64)
     seg_c_off = np.zeros(n_segs + 1, np.int64)
-    w0 = 0
-    while w0 < n_cross:
-        w1 = w0 + alloc_cross if w0 + alloc_cross < n_cross else n_cross
-        min_seg = cand_seg_lo[cross_idx[w0]]
-        max_seg = cand_seg_hi[cross_idx[w0]]
-        total_pairs = 0
-        for w in range(w0, w1):
-            i = cross_idx[w]
-            cross_slot[i] = w - w0
-            lo_s = cand_seg_lo[i]
-            hi_s = cand_seg_hi[i]
-            if lo_s < min_seg:
-                min_seg = lo_s
-            if hi_s > max_seg:
-                max_seg = hi_s
-            total_pairs += hi_s - lo_s
-            for seg_i in range(lo_s, hi_s):
-                seg_c_cnt[seg_i] += 1
-        span_segs = max_seg - min_seg
-        seg_c_off[0] = 0
-        for u in range(span_segs):
-            seg_i = min_seg + u
-            seg_c_off[u + 1] = seg_c_off[u] + seg_c_cnt[seg_i]
-            seg_c_cnt[seg_i] = seg_c_off[u]
-        seg_c_ids = np.empty(total_pairs, np.int64)
-        for w in range(w0, w1):
-            i = cross_idx[w]
-            for seg_i in range(cand_seg_lo[i], cand_seg_hi[i]):
-                seg_c_ids[seg_c_cnt[seg_i]] = i
-                seg_c_cnt[seg_i] += 1
-        for seg_i in range(min_seg, max_seg):
-            seg_c_cnt[seg_i] = 0
-        include_singles = singles_pending
-        singles_pending = False
-        iter_lo = 0 if include_singles else min_seg
-        iter_hi = n_segs if include_singles else max_seg
-        s_lo = 0
-        while s_lo < samples:
-            s_hi = s_lo + s_step if s_lo + s_step < samples else samples
-            for seg_i in range(iter_lo, iter_hi):
-                seg_b0 = seg_lo_list[seg_i]
-                seg_b1 = seg_hi_list[seg_i]
-                n_act = 0
-                if include_singles:
-                    k0 = seg_s_off[seg_i]
-                    k1 = seg_s_off[seg_i + 1]
-                    for pos in range(k0, k1):
-                        i = seg_s_ids[pos]
-                        act_idx[n_act] = i
-                        act_b0[n_act] = first_block[i]
-                        act_b1[n_act] = end_block[i]
-                        n_act += 1
-                if min_seg <= seg_i < max_seg:
-                    u = seg_i - min_seg
-                    for pos in range(seg_c_off[u], seg_c_off[u + 1]):
-                        i = seg_c_ids[pos]
-                        act_idx[n_act] = i
-                        act_b0[n_act] = first_block[i] if first_block[i] > seg_b0 else seg_b0
-                        act_b1[n_act] = end_block[i] if end_block[i] < seg_b1 else seg_b1
-                        n_act += 1
-                if n_act == 0:
-                    continue
+    rem_buf = np.empty(n_cross, np.int64)
+    next_rem_buf = np.empty(n_cross, np.int64)
+    wave_buf = np.empty(n_cross, np.int64)
+    free_stack = np.empty(alloc_cross, np.int64)
+    end_head = np.full(n_segs + 1, -1, np.int64)
+    end_next = np.full(count, -1, np.int64)
+    empty_dos = np.empty((0, 0), np.int8)
+    cp0 = np.int64(0)
+    seg_cur = np.int64(0)
+    while seg_cur < n_segs:
+        if live[seg_cur] == 0:
+            k0 = seg_s_off[seg_cur]
+            k1 = seg_s_off[seg_cur + 1]
+            n_act = k1 - k0
+            if n_act > 0:
+                for a_idx in range(n_act):
+                    i = seg_s_ids[k0 + a_idx]
+                    act_idx[a_idx] = i
+                    act_b0[a_idx] = first_block[i]
+                    act_b1[a_idx] = end_block[i]
+                dos_lo = np.int64(offsets[seg_lo_list[seg_cur]])
+                dos_hi = np.int64(offsets[seg_hi_list[seg_cur]])
+                base_dos = pair_dosages(haps, first, second, dos_lo, dos_hi)
                 _eval_gain_segment(
-                    haps, leaves, win, offsets, first, second, f_pool, fc_pool, f_idx, gs_pool, gcs_pool, gs_idx,
+                    haps, leaves, win, offsets, base_dos, dos_lo, f_pool, fc_pool, f_idx, gs_pool, gcs_pool, gs_idx,
                     ge_pool, gce_pool, ge_idx, focal, first_block, end_block, rows, row_offsets, scale_sum,
-                    use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1, patch_off, n_act, s_lo, s_hi,
-                    patch_site_cap, cross_slot, row_all, cnt_all, scale_all, gains, switches,
+                    use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1, patch_off, n_act,
+                    np.int64(0), np.int64(samples), patch_site_cap, cross_slot, row_all, cnt_all, scale_all,
+                    gains, switches,
                 )
-            s_lo = s_hi
-        w0 = w1
+            seg_cur += 1
+            continue
+        c_lo = seg_cur
+        c_hi = seg_cur + 1
+        while c_hi < n_segs and edge_live[c_hi - 1] > 0:
+            c_hi += 1
+        cp1 = cp0
+        while cp1 < n_cross and cand_seg_lo[cross_idx[cp1]] < c_hi:
+            cp1 += 1
+        n_rem = cp1 - cp0
+        for u in range(n_rem):
+            rem_buf[u] = cross_idx[cp0 + u]
+        comp_segs = c_hi - c_lo
+        # Cache each segment's pair_dosages across sample chunks and overlapping waves of [c_lo, c_hi),
+        # capped at DOSAGE_BYTES so long crossing components stay bounded in RAM.
+        comp_dos = [empty_dos for _ in range(comp_segs)]
+        comp_dos_ready = np.zeros(comp_segs, np.bool_)
+        comp_dos_bytes = np.int64(0)
+        dosage_cap = np.int64(DOSAGE_BYTES)
+        comp_singles_pending = True
+        evicted_up_to = c_lo
+        while n_rem > 0:
+            min_seg = cand_seg_lo[rem_buf[0]]
+            max_seg = min_seg
+            free_top = alloc_cross
+            for sl in range(alloc_cross):
+                free_stack[sl] = alloc_cross - 1 - sl
+            r_pos = np.int64(0)
+            n_wave = np.int64(0)
+            n_next = np.int64(0)
+            total_pairs = np.int64(0)
+            for seg_i in range(min_seg, c_hi):
+                rel = seg_i - c_lo
+                h_i = end_head[rel]
+                end_head[rel] = -1
+                while h_i >= 0:
+                    free_stack[free_top] = cross_slot[h_i]
+                    free_top += 1
+                    h_i = end_next[h_i]
+                while r_pos < n_rem and cand_seg_lo[rem_buf[r_pos]] == seg_i:
+                    i = rem_buf[r_pos]
+                    r_pos += 1
+                    if free_top > 0:
+                        free_top -= 1
+                        cross_slot[i] = free_stack[free_top]
+                        wave_buf[n_wave] = i
+                        n_wave += 1
+                        hi_s = cand_seg_hi[i]
+                        if hi_s > max_seg:
+                            max_seg = hi_s
+                        total_pairs += hi_s - seg_i
+                        for s_idx in range(seg_i, hi_s):
+                            seg_c_cnt[s_idx] += 1
+                        eh_idx = hi_s - c_lo
+                        end_next[i] = end_head[eh_idx]
+                        end_head[eh_idx] = i
+                    else:
+                        next_rem_buf[n_next] = i
+                        n_next += 1
+            end_head[comp_segs] = -1
+            span_segs = max_seg - min_seg
+            seg_c_off[0] = 0
+            for u in range(span_segs):
+                seg_i = min_seg + u
+                seg_c_off[u + 1] = seg_c_off[u] + seg_c_cnt[seg_i]
+                seg_c_cnt[seg_i] = seg_c_off[u]
+            seg_c_ids = np.empty(total_pairs, np.int64)
+            for w in range(n_wave):
+                i = wave_buf[w]
+                for seg_i in range(cand_seg_lo[i], cand_seg_hi[i]):
+                    seg_c_ids[seg_c_cnt[seg_i]] = i
+                    seg_c_cnt[seg_i] += 1
+            for seg_i in range(min_seg, max_seg):
+                seg_c_cnt[seg_i] = 0
+            include_singles = comp_singles_pending
+            comp_singles_pending = False
+            iter_lo = c_lo if include_singles else min_seg
+            iter_hi = c_hi if include_singles else max_seg
+            next_min_seg = cand_seg_lo[next_rem_buf[0]] if n_next > 0 else c_hi
+            s_lo = np.int64(0)
+            while s_lo < samples:
+                s_hi = s_lo + s_step if s_lo + s_step < samples else np.int64(samples)
+                is_last_chunk = s_hi == samples
+                for seg_i in range(iter_lo, iter_hi):
+                    seg_b0 = seg_lo_list[seg_i]
+                    seg_b1 = seg_hi_list[seg_i]
+                    n_act = np.int64(0)
+                    if include_singles:
+                        k0 = seg_s_off[seg_i]
+                        k1 = seg_s_off[seg_i + 1]
+                        for pos in range(k0, k1):
+                            i = seg_s_ids[pos]
+                            act_idx[n_act] = i
+                            act_b0[n_act] = first_block[i]
+                            act_b1[n_act] = end_block[i]
+                            n_act += 1
+                    if min_seg <= seg_i < max_seg:
+                        u = seg_i - min_seg
+                        for pos in range(seg_c_off[u], seg_c_off[u + 1]):
+                            i = seg_c_ids[pos]
+                            act_idx[n_act] = i
+                            act_b0[n_act] = first_block[i] if first_block[i] > seg_b0 else seg_b0
+                            act_b1[n_act] = end_block[i] if end_block[i] < seg_b1 else seg_b1
+                            n_act += 1
+                    if n_act == 0:
+                        continue
+                    d_idx = seg_i - c_lo
+                    dos_lo = np.int64(offsets[seg_b0])
+                    if comp_dos_ready[d_idx]:
+                        seg_dos = comp_dos[d_idx]
+                    else:
+                        seg_dos = pair_dosages(haps, first, second, dos_lo, np.int64(offsets[seg_b1]))
+                        if (
+                            (not is_last_chunk or seg_i >= next_min_seg)
+                            and comp_dos_bytes + seg_dos.nbytes <= dosage_cap
+                        ):
+                            comp_dos[d_idx] = seg_dos
+                            comp_dos_ready[d_idx] = True
+                            comp_dos_bytes += seg_dos.nbytes
+                    _eval_gain_segment(
+                        haps, leaves, win, offsets, seg_dos, dos_lo, f_pool, fc_pool, f_idx,
+                        gs_pool, gcs_pool, gs_idx, ge_pool, gce_pool, ge_idx, focal, first_block, end_block,
+                        rows, row_offsets, scale_sum, use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1,
+                        patch_off, n_act, s_lo, s_hi, patch_site_cap, cross_slot, row_all, cnt_all, scale_all,
+                        gains, switches,
+                    )
+                    if is_last_chunk and seg_i < next_min_seg and comp_dos_ready[d_idx]:
+                        comp_dos_bytes -= comp_dos[d_idx].nbytes
+                        comp_dos[d_idx] = empty_dos
+                        comp_dos_ready[d_idx] = False
+                s_lo = s_hi
+            while evicted_up_to < next_min_seg:
+                e_idx = evicted_up_to - c_lo
+                if comp_dos_ready[e_idx]:
+                    comp_dos_bytes -= comp_dos[e_idx].nbytes
+                    comp_dos[e_idx] = empty_dos
+                    comp_dos_ready[e_idx] = False
+                evicted_up_to += 1
+            rem_buf, next_rem_buf = next_rem_buf, rem_buf
+            n_rem = n_next
+        cp0 = cp1
+        seg_cur = c_hi
 
 
 @kernel(overloads=overloads_for(__name__, "candidate_gains"), cache=True, nogil=True)
@@ -1061,10 +1277,28 @@ def candidate_gains(
     empty3 = np.empty((0, 0, 0))
     _candidate_gains_core(
         haps, leaves, win, offsets, f_start, empty3, ident, g_start, empty3, ident, g_end, empty3, ident,
-        focal, first_block, end_block, rows, row_offsets, scale_sum, False, False, np.empty((0, 0), np.bool_),
-        gains, np.empty((0, 0)), GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, np.bool_(False), np.bool_(False),
+        np.empty((0, 0), np.bool_), gains, np.empty((0, 0)), np.int64(GAIN_CARRY_BYTES), np.int64(GAIN_PATCH_BYTES),
     )
     return gains
+
+
+_candidate_gains_kernel = candidate_gains
+
+
+def candidate_gains(
+    haps, leaves, win, offsets, f_start, g_start, focal, first_block, end_block, rows, row_offsets, g_end, scale_sum
+):
+    """Python boundary normalising ``win`` and ``offsets`` to zero-copy read-only views."""
+    return _candidate_gains_kernel(
+        haps, leaves, _ro_win(win), ro_view(offsets), f_start, g_start, focal, first_block, end_block,
+        rows, row_offsets, g_end, scale_sum,
+    )
+
+
+candidate_gains.__doc__ = _candidate_gains_kernel.__doc__
+candidate_gains.kernel_declaration = _candidate_gains_kernel.kernel_declaration  # type: ignore[attr-defined]
+candidate_gains.overloads = _candidate_gains_kernel.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "candidate_gains_lex"), cache=True, nogil=True)
@@ -1094,10 +1328,43 @@ def candidate_gains_lex(
     switches = np.zeros((len(focal), samples))
     _candidate_gains_core(
         haps, leaves, win, offsets, f_start, fcnt_start, ident, g_start, gcnt_start, ident, g_end, gcnt_end, ident,
-        focal, first_block, end_block, rows, row_offsets, scale_sum, True, False, np.empty((0, 0), np.bool_),
-        gains, switches, GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, np.bool_(True), np.bool_(False),
+        np.empty((0, 0), np.bool_), gains, switches, np.int64(GAIN_CARRY_BYTES), np.int64(GAIN_PATCH_BYTES),
     )
     return gains, switches
+
+
+_candidate_gains_lex_kernel = candidate_gains_lex
+
+
+def candidate_gains_lex(
+    haps,
+    leaves,
+    win,
+    offsets,
+    f_start,
+    fcnt_start,
+    g_start,
+    gcnt_start,
+    focal,
+    first_block,
+    end_block,
+    rows,
+    row_offsets,
+    g_end,
+    gcnt_end,
+    scale_sum,
+):
+    """Python boundary normalising ``win`` and ``offsets`` to zero-copy read-only views."""
+    return _candidate_gains_lex_kernel(
+        haps, leaves, _ro_win(win), ro_view(offsets), f_start, fcnt_start, g_start, gcnt_start,
+        focal, first_block, end_block, rows, row_offsets, g_end, gcnt_end, scale_sum,
+    )
+
+
+candidate_gains_lex.__doc__ = _candidate_gains_lex_kernel.__doc__
+candidate_gains_lex.kernel_declaration = _candidate_gains_lex_kernel.kernel_declaration  # type: ignore[attr-defined]
+candidate_gains_lex.overloads = _candidate_gains_lex_kernel.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "candidate_gains_indexed"), cache=True, nogil=True)
@@ -1110,8 +1377,8 @@ def candidate_gains_indexed(
     empty3 = np.empty((0, 0, 0))
     _candidate_gains_core(
         haps, leaves, win, offsets, f_pool, empty3, f_idx, g_pool, empty3, gs_idx, g_pool, empty3, ge_idx,
-        focal, first_block, end_block, rows, row_offsets, scale_sum, False, False, np.empty((0, 0), np.bool_),
-        gains, np.empty((0, 0)), GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, np.bool_(False), np.bool_(False),
+        np.empty((0, 0), np.bool_), gains, np.empty((0, 0)), np.int64(GAIN_CARRY_BYTES), np.int64(GAIN_PATCH_BYTES),
     )
     return gains
 
@@ -1127,8 +1394,8 @@ def candidate_gains_lex_indexed(
     switches = np.zeros((len(focal), samples))
     _candidate_gains_core(
         haps, leaves, win, offsets, f_pool, fc_pool, f_idx, g_pool, gc_pool, gs_idx, g_pool, gc_pool, ge_idx,
-        focal, first_block, end_block, rows, row_offsets, scale_sum, True, False, np.empty((0, 0), np.bool_),
-        gains, switches, GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, np.bool_(True), np.bool_(False),
+        np.empty((0, 0), np.bool_), gains, switches, np.int64(GAIN_CARRY_BYTES), np.int64(GAIN_PATCH_BYTES),
     )
     return gains, switches
 
@@ -1145,8 +1412,8 @@ def candidate_gains_indexed_dirty(
     empty3 = np.empty((0, 0, 0))
     _candidate_gains_core(
         haps, leaves, win, offsets, f_pool, empty3, f_idx, g_pool, empty3, gs_idx, g_pool, empty3, ge_idx,
-        focal, first_block, end_block, rows, row_offsets, scale_sum, False, True, dirty_mask, gains, np.empty((0, 0)),
-        GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, np.bool_(False), np.bool_(True),
+        dirty_mask, gains, np.empty((0, 0)), np.int64(GAIN_CARRY_BYTES), np.int64(GAIN_PATCH_BYTES),
     )
 
 

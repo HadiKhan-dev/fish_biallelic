@@ -313,77 +313,86 @@ RELEASED_RESULT = object()
 def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
     memo: dict[int, tuple[Any, bool, Any]] = {}
 
-    def walk(item: Any) -> tuple[bool, Any]:
+    def walk(item: Any) -> tuple[bool, Any, bool]:
         kind = type(item)
         if kind in _RESOLVE_ATOMIC or kind is PackedCall:
-            return False, item
+            return False, item, False
         if kind is ResultRef or isinstance(item, ResultRef):
             result = results[item.task]
             if result is RELEASED_RESULT:
                 raise SettingsError(f"{item.task}: expansion-local result already consumed; use retain_intermediates=True")
-            return True, result
+            return True, result, False
         item_id = id(item)
         cached = memo.get(item_id)
         if cached is not None and cached[0] is item:
-            c_changed, c_resolved = cached[1], cached[2]
-            if isinstance(c_resolved, (list, dict)):
-                return c_changed, c_resolved.copy()
-            return c_changed, c_resolved
+            return cached[1], cached[2], False
         if isinstance(item, tuple):
             changed = False
             same_objs = True
+            has_mutable = False
             parts = []
             for element in item:
-                el_changed, el_resolved = walk(element)
+                el_changed, el_resolved, el_mut = walk(element)
                 if el_changed:
                     changed = True
+                if el_mut:
+                    has_mutable = True
                 if el_resolved is not element:
                     same_objs = False
                 parts.append(el_resolved)
             is_named = hasattr(kind, "_fields") and hasattr(kind, "_make")
             if not changed and same_objs and (kind is tuple or is_named):
-                out = (False, item)
+                out = (False, item, has_mutable)
             else:
                 resolved = tuple(parts)
                 if is_named:
                     resolved = kind._make(resolved)
-                out = (changed, resolved)
-            memo[item_id] = (item, out[0], out[1])
+                out = (changed, resolved, has_mutable)
+            if not has_mutable:
+                memo[item_id] = (item, out[0], out[1])
             return out
         if isinstance(item, list):
             changed = False
             parts = []
             for element in item:
-                el_changed, el_resolved = walk(element)
+                el_changed, el_resolved, _ = walk(element)
                 if el_changed:
                     changed = True
                 parts.append(el_resolved)
-            out = (changed, parts)
-            memo[item_id] = (item, out[0], out[1])
-            return out
+            return changed, parts, True
         if _field_names(item) is not None:
             changed = False
+            has_mutable = False
             updates: dict[str, Any] = {}
+            mut_updates: dict[str, Any] = {}
             for name in _INIT_FIELD_NAMES[kind]:
                 field_val = getattr(item, name)
-                f_changed, f_resolved = walk(field_val)
+                f_changed, f_resolved, f_mut = walk(field_val)
                 if f_changed:
                     changed = True
                     updates[name] = f_resolved
-            out = (True, replace(item, **updates)) if changed else (False, item)
-            memo[item_id] = (item, out[0], out[1])
+                elif f_mut:
+                    mut_updates[name] = f_resolved
+                if f_mut:
+                    has_mutable = True
+            if changed:
+                if mut_updates:
+                    updates.update(mut_updates)
+                out = (True, replace(item, **updates), has_mutable)
+            else:
+                out = (False, item, False)
+            if not out[2]:
+                memo[item_id] = (item, out[0], out[1])
             return out
         if isinstance(item, Mapping):
             changed = False
             rebuilt: dict[Any, Any] = {}
             for key, element in item.items():
-                el_changed, el_resolved = walk(element)
+                el_changed, el_resolved, _ = walk(element)
                 if el_changed:
                     changed = True
                 rebuilt[key] = el_resolved
-            out = (changed, rebuilt)
-            memo[item_id] = (item, out[0], out[1])
-            return out
-        return False, item
+            return changed, rebuilt, True
+        return False, item, False
 
     return walk(value)[1]

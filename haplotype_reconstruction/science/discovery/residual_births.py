@@ -774,6 +774,104 @@ def _residual_records(
     )
 
 
+@kernel(
+    overloads="f64[2], i64[1], i64[1], i64, f64[3]:ro, b[2]:ro, i64[2]:ro, f64*4",
+    cache=True,
+    nogil=True,
+)
+def _residual_records_compact(
+    responsibility,
+    pair_i,
+    pair_j,
+    n_rows,
+    likelihood,
+    observed,
+    haplotypes,
+    call_probability,
+    minimum_responsibility,
+    partner_band,
+    mass_band,
+):
+    """Same outputs as ``_residual_records`` without allocating the unused ``soft_alt`` float64[R, L] array."""
+    n_samples, n_states = responsibility.shape
+    n_sites = haplotypes.shape[1]
+    maximum_records = n_samples * n_rows
+    sample_indices = np.empty(maximum_records, dtype=np.int64)
+    subtracted = np.empty(maximum_records, dtype=np.int64)
+    partner_membership = np.zeros((maximum_records, n_rows), dtype=np.uint8)
+    weights = np.empty(maximum_records, dtype=np.float64)
+    copy_mass = np.zeros(n_rows, dtype=np.float64)
+    partner_mass = np.zeros((n_rows, n_rows), dtype=np.float64)
+    count = 0
+    for sample in range(n_samples):
+        copy_mass.fill(0.0)
+        partner_mass.fill(0.0)
+        for state in range(n_states):
+            first = pair_i[state]
+            second = pair_j[state]
+            mass = responsibility[sample, state]
+            if first == second:
+                copy_mass[first] += 2.0 * mass
+                partner_mass[first, first] += 2.0 * mass
+            else:
+                copy_mass[first] += mass
+                copy_mass[second] += mass
+                partner_mass[first, second] += mass
+                partner_mass[second, first] += mass
+        for row in range(n_rows):
+            expected = copy_mass[row]
+            weight = min(1.0, expected)
+            if weight + mass_band < minimum_responsibility:
+                continue
+            best = np.max(partner_mass[row])
+            band = partner_band * max(1.0, best)
+            for other in range(n_rows):
+                if best - partner_mass[row, other] <= band:
+                    partner_membership[count, other] = 1
+            sample_indices[count] = sample
+            subtracted[count] = row
+            weights[count] = weight
+            count += 1
+    hard_calls = np.full((count, n_sites), _UNCALLED, dtype=np.int8)
+    compatible = np.zeros((count, n_sites), dtype=np.bool_)
+    log_odds = np.zeros((count, n_sites), dtype=np.float64)
+    for record in range(count):
+        sample = sample_indices[record]
+        row = subtracted[record]
+        for site in range(n_sites):
+            q = float(haplotypes[row, site])
+            residual_zero = (1.0 - q) * likelihood[sample, site, 0] + q * likelihood[sample, site, 1]
+            residual_one = (1.0 - q) * likelihood[sample, site, 1] + q * likelihood[sample, site, 2]
+            denominator = residual_zero + residual_one
+            if observed[sample, site] and denominator > 0.0:
+                compatible[record, site] = True
+                if residual_zero <= 0.0:
+                    odds = _LOG_ODDS_MAX
+                elif residual_one <= 0.0:
+                    odds = _LOG_ODDS_MIN
+                else:
+                    odds = math.log(residual_one) - math.log(residual_zero)
+                    if odds > _LOG_ODDS_MAX:
+                        odds = _LOG_ODDS_MAX
+                    elif odds < _LOG_ODDS_MIN:
+                        odds = _LOG_ODDS_MIN
+                log_odds[record, site] = odds
+                threshold = call_probability * denominator
+                if residual_one >= threshold and residual_one > residual_zero:
+                    hard_calls[record, site] = 1
+                elif residual_zero >= threshold and residual_zero > residual_one:
+                    hard_calls[record, site] = 0
+    return (
+        sample_indices[:count],
+        subtracted[:count],
+        weights[:count],
+        hard_calls,
+        compatible,
+        log_odds,
+        partner_membership[:count],
+    )
+
+
 @kernel(overloads="u64", cache=True, inline="always", nogil=True)
 def _popcount(value):
     """64-bit population count (SWAR reduction)."""
@@ -1127,6 +1225,21 @@ def _has_near_duplicate(
     )
 
 
+# Soft-candidate consensus cache budget per active support class (bytes of float64[L_b] rows; AUDIT-04:187).
+_MAX_CONSENSUS_CACHE_BYTES = 32 << 20
+
+
+def _packed_hardened_key(candidate: np.ndarray, fallback: np.ndarray) -> bytes:
+    """Bit-packed 0/1 emission-order key (exact lexicographic order of ``_hardened_key``, 8x smaller)."""
+    bits = np.ascontiguousarray(half_band_rows(candidate, fallback), dtype=np.uint8)
+    return np.packbits(bits).tobytes() if bits.size else b""
+
+
+def _candidate_digest(candidate: np.ndarray) -> bytes:
+    """Compact 32-byte BLAKE2b digest of a contiguous float64 candidate row."""
+    return blake2b(np.ascontiguousarray(candidate, dtype=np.float64).view(np.uint8), digest_size=32).digest()
+
+
 def _hardened_key(candidate, fallback) -> bytes:
     """The emission-order key of a soft candidate: its hardened 0/1 row as bytes (> 1/2 is ALT;
     within the probability quantum of 1/2 the ``fallback`` row decides, as moves.half_band_rows)."""
@@ -1269,8 +1382,8 @@ def soft_candidates(
         pair_j,
         workspace=inputs.workspace,
     )
-    (sample_indices, subtracted, weights, soft_alt, hard_calls, compatible, log_odds, partner_membership) = (
-        _residual_records(
+    (sample_indices, subtracted, weights, hard_calls, compatible, log_odds, partner_membership) = (
+        _residual_records_compact(
             responsibility,
             pair_i,
             pair_j,
@@ -1284,6 +1397,7 @@ def soft_candidates(
             float(MASS_BAND),
         )
     )
+    del responsibility
     n_records = len(sample_indices)
     # Sources: global clusters, then clusters within each (subtracted row, partner) route.
     sources = []
@@ -1323,50 +1437,55 @@ def soft_candidates(
             counter.note("discovery.residual.group_overflow", inside_tie=overflow)
         for local in local_groups:
             sources.append(tuple(pool[index] for index in local))
+    del hard_calls, partner_membership, grouped, routes, sizes
     if not sources:
         return np.empty((0, n_sites), dtype=np.float64)
     fallback = hardening_fallback(inputs.likelihood, reverse=inputs.reverse, keep=inputs.keep)
     log_odds = np.ascontiguousarray(log_odds)
-    # One consensus per distinct member set, in emission order (more distinct supporting samples,
-    # hardened row, source order).
-    prepared = []
-    consensus_by_members: dict[tuple, tuple] = {}
     # Members ordered by (sample, subtracted row, record index): the rank of every record in that total order,
     # computed once (the same order as sorting each source by that key).
     record_rank = np.empty(n_records, dtype=np.int64)
     record_rank[np.lexsort((np.arange(n_records), subtracted, sample_indices))] = np.arange(n_records)
+    min_unique = int(config.min_unique_sample_support)
+    min_eff = float(config.min_effective_sample_support)
+    min_kf = float(config.min_candidate_known_fraction)
+    known_prob = float(config.candidate_call_probability)
+    # Group distinct ordered member sets by distinct-sample support BEFORE materializing float64[L_b]
+    # consensus rows (AUDIT-04:187), dropping below-support groups immediately (still noting half_band
+    # when ``counter`` is supplied).
+    seen_members: dict[tuple[int, ...], tuple[int, list[int] | None]] = {}
+    by_support: dict[int, list[tuple[tuple[int, ...], list[int]]]] = {}
+    support_totals: dict[int, int] = {}
     for source_index, members in enumerate(sources):
         member_array = np.asarray(members, dtype=np.int64)
         ordered_array = member_array[np.argsort(record_rank[member_array], kind="stable")]
         ordered = tuple(ordered_array.tolist())
-        cached = consensus_by_members.get(ordered)
-        if cached is None:
-            n_samples, support = _sample_support(ordered_array, sample_indices, weights)
-            candidate, known_fraction = _consensus(
-                ordered_array, sample_indices, weights, compatible, log_odds, float(config.candidate_call_probability)
-            )
-            cached = consensus_by_members[ordered] = (
-                _hardened_key(candidate, fallback),
-                n_samples,
-                math.fsum(support[:n_samples].tolist()),
-                candidate,
-                known_fraction,
-            )
-            note_band(counter, "discovery.residual.half_band", candidate, 0.5, HALF_BAND)
-            note_band(
-                counter,
-                "discovery.residual.mass_band",
-                [cached[2]],
-                float(config.min_effective_sample_support),
-                MASS_BAND,
-            )
-        prepared.append((cached, source_index))
-    prepared.sort(key=lambda item: (-item[0][1], conv_key((item[0][0], item[1]), reverse=inputs.reverse)))
+        entry = seen_members.get(ordered)
+        if entry is None:
+            n_samples_u, support_vec = _sample_support(ordered_array, sample_indices, weights)
+            n_samples_i = int(n_samples_u)
+            eff_support = math.fsum(support_vec[:n_samples_i].tolist())
+            note_band(counter, "discovery.residual.mass_band", [eff_support], min_eff, MASS_BAND)
+            if n_samples_i >= min_unique and eff_support + MASS_BAND >= min_eff:
+                src_list: list[int] | None = [source_index]
+                seen_members[ordered] = (n_samples_i, src_list)
+                by_support.setdefault(n_samples_i, []).append((ordered, src_list))
+            else:
+                seen_members[ordered] = (n_samples_i, None)
+                if counter is not None:
+                    cand_tmp, _ = _consensus(ordered_array, sample_indices, weights, compatible, log_odds, known_prob)
+                    note_band(counter, "discovery.residual.half_band", cand_tmp, 0.5, HALF_BAND)
+            support_totals[n_samples_i] = support_totals.get(n_samples_i, 0) + 1
+        else:
+            n_samples_i, src_list = entry
+            support_totals[n_samples_i] += 1
+            if src_list is not None:
+                src_list.append(source_index)
+    del seen_members, sources, record_rank
     # Support classes are processed most supported first. A candidate is a near-duplicate only of a panel row
     # or a MORE supported candidate class; equally supported near-duplicates all remain, and exact duplicates
     # are one candidate. A straddling class fits through 2*limit; larger classes are omitted whole. Lower
     # support classes are counted as ranked truncation, separately from tie-class omissions.
-    known_prob = float(config.candidate_call_probability)
     lower_bound = 1.0 - known_prob + RESIDUAL_GEOMETRY_SLACK
     upper_bound = known_prob - RESIDUAL_GEOMETRY_SLACK
     panel_known = np.ones((k, n_sites), dtype=np.bool_)
@@ -1380,40 +1499,49 @@ def soft_candidates(
     minimum_dedup_joint = max(1, int(math.ceil(config.min_dedup_joint_known_fraction * n_sites)))
     overflow = False
     stopped = False
-    index = 0
-    while index < len(prepared):
-        support = prepared[index][0][1]
-        stop = index
-        while stop < len(prepared) and prepared[stop][0][1] == support:
-            stop += 1
-        if support < config.min_unique_sample_support:
-            break
+    max_cached = max(1, _MAX_CONSENSUS_CACHE_BYTES // max(1, n_sites * 8))
+    for support in sorted(by_support, reverse=True):
+        groups_in_class = by_support.pop(support)
         if limit is not None and (stopped or (len(emitted) > 0 and len(emitted) >= int(limit))):
-            if omissions is not None:
-                rem = index
-                while rem < len(prepared) and prepared[rem][0][1] >= config.min_unique_sample_support:
-                    rem_sup = prepared[rem][0][1]
-                    rem_stop = rem + 1
-                    while rem_stop < len(prepared) and prepared[rem_stop][0][1] == rem_sup:
-                        rem_stop += 1
-                    eligible_rem = sum(
-                        1
-                        for (_d, _u, eff, _cand, kf), _ in prepared[rem:rem_stop]
-                        if eff + MASS_BAND >= config.min_effective_sample_support
-                        and kf >= config.min_candidate_known_fraction
+            if counter is None and omissions is None:
+                break
+            eligible_rem = 0
+            for ordered, src_list in groups_in_class:
+                cand_tmp, kf = _consensus(
+                    np.asarray(ordered, dtype=np.int64), sample_indices, weights, compatible, log_odds, known_prob
+                )
+                note_band(counter, "discovery.residual.half_band", cand_tmp, 0.5, HALF_BAND)
+                if kf >= min_kf:
+                    eligible_rem += len(src_list)
+            if omissions is not None and eligible_rem > 0:
+                omissions.append(
+                    dict(
+                        cause="soft_residual_proposal_ranked_truncation",
+                        kind="ranked_truncation",
+                        count=eligible_rem,
+                        scope=f"residual support={support} class",
+                        count_kind="upper_bound",
                     )
-                    if eligible_rem > 0:
-                        omissions.append(
-                            dict(
-                                cause="soft_residual_proposal_ranked_truncation",
-                                kind="ranked_truncation",
-                                count=eligible_rem,
-                                scope=f"residual support={rem_sup} class",
-                                count_kind="upper_bound",
-                            )
-                        )
-                    rem = rem_stop
-            break
+                )
+            continue
+        eligible_groups: list[tuple[tuple[int, ...], np.ndarray | None]] = []
+        class_items: list[tuple[bytes, int, int]] = []
+        for ordered, src_list in groups_in_class:
+            cand, kf = _consensus(
+                np.asarray(ordered, dtype=np.int64), sample_indices, weights, compatible, log_odds, known_prob
+            )
+            note_band(counter, "discovery.residual.half_band", cand, 0.5, HALF_BAND)
+            if kf < min_kf:
+                continue
+            pkey = _packed_hardened_key(cand, fallback)
+            gid = len(eligible_groups)
+            eligible_groups.append((ordered, cand if gid < max_cached else None))
+            for src_idx in src_list:
+                class_items.append((pkey, src_idx, gid))
+        del groups_in_class
+        if not class_items:
+            continue
+        class_items.sort(key=lambda item: conv_key((item[0], item[1]), reverse=inputs.reverse))
         if emitted:
             ref_known = np.ascontiguousarray(np.vstack([panel_known, np.stack(emitted_known)]), dtype=np.bool_)
             ref_calls = np.ascontiguousarray(np.vstack([panel_calls, np.stack(emitted_calls)]), dtype=np.int8)
@@ -1429,23 +1557,31 @@ def soft_candidates(
         accepted_bytes: set[bytes] = set()
         extra_dropped = 0
         early_broke = False
-        allow_early = limit is not None and (stop - index) > max(64, 16 * max(1, int(limit)))
-        for pos in range(index, stop):
-            (_digest, _unique_support, effective_support, candidate, known_fraction), _ = prepared[pos]
-            if effective_support + MASS_BAND < config.min_effective_sample_support:
-                continue
-            if known_fraction < config.min_candidate_known_fraction:
-                continue
+        allow_early = limit is not None and support_totals[support] > max(64, 16 * max(1, int(limit)))
+        last_gid = -1
+        last_cand: np.ndarray | None = None
+        for pos, (_pkey, _src_idx, gid) in enumerate(class_items):
             if allow_early and len(emitted) + len(accepted) > 2 * int(limit):  # type: ignore[arg-type]
                 early_broke = True
-                extra_dropped = sum(
-                    1
-                    for (_d, _u, eff, _cand, kf), _ in prepared[pos:stop]
-                    if eff + MASS_BAND >= config.min_effective_sample_support
-                    and kf >= config.min_candidate_known_fraction
-                )
+                extra_dropped = len(class_items) - pos
                 break
-            exact = np.ascontiguousarray(candidate).tobytes()
+            if gid == last_gid and last_cand is not None:
+                candidate = last_cand
+            else:
+                ordered_g, cand_g = eligible_groups[gid]
+                if cand_g is None:
+                    cand_g, _ = _consensus(
+                        np.asarray(ordered_g, dtype=np.int64),
+                        sample_indices,
+                        weights,
+                        compatible,
+                        log_odds,
+                        known_prob,
+                    )
+                candidate = cand_g
+                last_gid = gid
+                last_cand = cand_g
+            exact = _candidate_digest(candidate)
             if exact in emitted_bytes or exact in accepted_bytes:
                 continue
             cand_known = np.ascontiguousarray((candidate <= lower_bound) | (candidate >= upper_bound), dtype=np.bool_)
@@ -1468,6 +1604,7 @@ def soft_candidates(
             accepted_calls.append(cand_calls)
             accepted_n_known.append(n_cand_known)
             accepted_bytes.add(exact)
+        del eligible_groups, class_items, last_cand
         if limit is not None and len(emitted) + len(accepted) > 2 * int(limit):
             overflow = True
             stopped = True
@@ -1478,7 +1615,7 @@ def soft_candidates(
                 emitted_known.extend(accepted_known[:cap])
                 emitted_calls.extend(accepted_calls[:cap])
                 emitted_n_known.extend(accepted_n_known[:cap])
-                emitted_bytes.update(np.ascontiguousarray(cand).tobytes() for cand in admitted)
+                emitted_bytes.update(_candidate_digest(cand) for cand in admitted)
                 dropped = len(accepted) - len(admitted) + extra_dropped
             else:
                 dropped = len(accepted) + extra_dropped
@@ -1492,14 +1629,12 @@ def soft_candidates(
                         count_kind="upper_bound" if early_broke else "exact",
                     )
                 )
-            index = stop
             continue
         emitted.extend(accepted)
         emitted_known.extend(accepted_known)
         emitted_calls.extend(accepted_calls)
         emitted_n_known.extend(accepted_n_known)
         emitted_bytes |= accepted_bytes
-        index = stop
     if counter is not None and limit is not None:
         counter.note("discovery.residual.emission_overflow", inside_tie=overflow)
     if not emitted:

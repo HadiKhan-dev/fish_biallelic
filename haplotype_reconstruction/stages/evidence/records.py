@@ -23,11 +23,13 @@ from ...core.errors import InputError
 from ...core.ties import TieCount, TieCounts
 from ...science.evidence.parameters import EvidenceParameters
 from ...science.evidence.run import PreparedEvidence
+from ...store import identity as source_identity
 from ...store.container import CheckpointFile, RecordInfo
+from ...store.identity import code_dependency_identity
 from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.protocol import open_windows as record_windows
 from ...store.store import CheckpointStore
-from ..record_support import manifest_policy_and_ties, stage_derivation
+from ..record_support import DerivationCache, has_contig, manifest_policy_and_ties, stage_derivation
 
 __all__ = [
     "EVIDENCE",
@@ -447,21 +449,74 @@ class LikelihoodWindows:
         self.reader = arrays["gl_dense"].reader
         self.shape = (len(self.widths), self.sites, 3)
         self.dtype = np.dtype(np.float64)
+        self._cached_tables: tuple[int, int, np.ndarray, np.ndarray] | None = None
 
     def gather(self, samples: slice, columns: Any) -> np.ndarray:
         if self.reader.closed:
             raise ValueError("window reader is closed")
         return gather_coded(self, samples, columns)
 
+    def table_bytes(self, samples: slice = slice(None)) -> int:
+        """Bytes of the ``(pairs, values)`` dictionaries for ``samples`` (32 bytes a row)."""
+        first, stop = _contiguous_sample_range(samples, len(self.widths))
+        return 32 * (int(self.offsets[stop]) - int(self.offsets[first]))
+
+    def read_tables(self, samples: slice = slice(None)) -> tuple[np.ndarray, np.ndarray]:
+        """Read contiguous read-only ``(pairs, values)`` dictionary rows for ``samples``."""
+        if self.reader.closed:
+            raise ValueError("window reader is closed")
+        first, stop = _contiguous_sample_range(samples, len(self.widths))
+        low, high = int(self.offsets[first]), int(self.offsets[stop])
+        cached = self._cached_tables
+        if cached is not None and cached[0] <= low and high <= cached[1]:
+            start = low - cached[0]
+            end = high - cached[0]
+            return cached[2][start:end], cached[3][start:end]
+        pairs = self.pairs.read_span(low, high)
+        values = self.values.read_span(low, high)
+        pairs.flags.writeable = False
+        values.flags.writeable = False
+        return pairs, values
+
+    @contextmanager
+    def pin_tables(self, samples: slice = slice(None)) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Read ``(pairs, values)`` once and share read-only slices across nested ``resident_columns`` calls."""
+        if self.reader.closed:
+            raise ValueError("window reader is closed")
+        first, stop = _contiguous_sample_range(samples, len(self.widths))
+        low, high = int(self.offsets[first]), int(self.offsets[stop])
+        previous = self._cached_tables
+        if previous is not None and previous[0] <= low and high <= previous[1]:
+            start = low - previous[0]
+            end = high - previous[0]
+            yield previous[2][start:end], previous[3][start:end]
+            return
+        pairs, values = self.read_tables(samples)
+        self._cached_tables = (low, high, pairs, values)
+        try:
+            yield pairs, values
+        finally:
+            self._cached_tables = previous
+
     def resident_bytes(self, n_columns: int, samples: slice = slice(None)) -> int:
         """Bytes of resident_columns over ``n_columns`` sites for ``samples``: their dictionaries (pairs and values,
-        32 bytes a row), each coded sample's codes (1, 2 or 4 bytes a site) and each dense sample's rows (24 bytes)."""
+        32 bytes a row, omitted while already pinned), each coded sample's codes (1, 2 or 4 bytes a site) and each
+        dense sample's rows (24 bytes)."""
         first, stop = _contiguous_sample_range(samples, len(self.widths))
         widths = np.asarray(self.widths[first:stop], dtype=np.int64)
-        rows = int(self.offsets[stop]) - int(self.offsets[first])
+        low, high = int(self.offsets[first]), int(self.offsets[stop])
+        cached = self._cached_tables
+        rows = 0 if (cached is not None and cached[0] <= low and high <= cached[1]) else (high - low)
         return 32 * rows + int(n_columns) * (int(np.sum(widths)) + 24 * int(np.sum(widths == 0)))
 
-    def resident_columns(self, columns: np.ndarray, samples: slice = slice(None)) -> CodedLikelihoods:
+    def resident_columns(
+        self,
+        columns: np.ndarray,
+        samples: slice = slice(None),
+        *,
+        pairs: np.ndarray | None = None,
+        values: np.ndarray | None = None,
+    ) -> CodedLikelihoods:
         """The evidence of ``samples`` (a contiguous range) at ``columns`` (strictly increasing site indices) as a
         resident CodedLikelihoods: each sample's own dictionary rows, and its codes or dense rows at those sites only
         (a component's selected evidence, read once, so that repeated emission builds gather in
@@ -480,13 +535,28 @@ class LikelihoodWindows:
             arrays[name] = _window_rows(getattr(self, name), source_rows[members], columns)
         offsets = np.array(self.offsets[first : stop + 1], dtype=np.int64)
         low, high = int(offsets[0]), int(offsets[-1])
+        span = high - low
+        if (pairs is None) != (values is None):
+            raise ValueError("pairs and values must be supplied together")
+        if pairs is not None:
+            assert values is not None
+            if len(pairs) != span or len(values) != span:
+                raise ValueError(f"preloaded dictionary tables must have length {span}")
+            use_pairs, use_values = pairs, values
+        elif (cached := self._cached_tables) is not None and cached[0] <= low and high <= cached[1]:
+            start = low - cached[0]
+            end = high - cached[0]
+            use_pairs, use_values = cached[2][start:end], cached[3][start:end]
+        else:
+            use_pairs = self.pairs.read_span(low, high)
+            use_values = self.values.read_span(low, high)
         return CodedLikelihoods(
             sites=len(columns),
             widths=widths,
             rows=rows,
             offsets=offsets - low,
-            pairs=self.pairs.read_span(low, high),
-            values=self.values.read_span(low, high),
+            pairs=use_pairs,
+            values=use_values,
             **arrays,
         )
 
@@ -668,6 +738,9 @@ class Reader:
         return from_payload(EvidenceDecisions, payload["decisions"])
 
 
+_EXPECTED: DerivationCache[str] = DerivationCache(require_fixed=False, maxsize=4096)
+
+
 def expected(
     store: CheckpointStore,
     manifest: Mapping[str, Any],
@@ -683,26 +756,50 @@ def expected(
     """
     if product not in ("evidence", "summary", "diagnostics") or contig is None:
         raise InputError("invalid evidence reader request")
-    if contig not in manifest["contigs"]:
+    if not has_contig(manifest, contig):
         raise InputError(f"{contig}: contig is absent from the bound run manifest")
     file = store.contig(contig)
-    consumed = bound_payload_identity(file)
-    parameters = from_payload(EvidenceParameters, manifest["parameters"]["evidence"])
-    policy, ties = manifest_policy_and_ties(manifest)
-    derivation = identity(
-        parameters,
-        consumed,
-        tuple(manifest["sample_ids"]),
-        reverse=ties.reverse,
-        numerical_policy=policy,
-    )
+
+    def _derive() -> str:
+        consumed = bound_payload_identity(file)
+        parameters = from_payload(EvidenceParameters, manifest["parameters"]["evidence"])
+        policy, ties = manifest_policy_and_ties(manifest)
+        return identity(
+            parameters,
+            consumed,
+            tuple(manifest["sample_ids"]),
+            reverse=ties.reverse,
+            numerical_policy=policy,
+        )
+
+    if hasattr(store, "root") and getattr(file, "path", None) is not None:
+        extra: tuple[Any, ...] = (
+            () if source_identity._SOURCES_FIXED else (code_dependency_identity(_CODE_ROOTS).digest,)
+        )
+        derivation = _EXPECTED.get_or_compute(
+            store,
+            manifest,
+            ("expected", contig),
+            _derive,
+            contig=contig,
+            contig_keys=("input/payload",),
+            include_run=False,
+            extra=extra,
+        )
+        assert derivation is not None
+    else:
+        derivation = _derive()
     return Reader(derivation, product, counts)
 
 
 def result_reader(store, manifest, *, product, contig=None, counts=False):
     """Read the same expected request, adding the published array layout."""
-    if contig is None or not store.contig(contig).has(EVIDENCE):
+    if contig is None:
+        return None
+    file = store.contig(contig)
+    if not file.has(EVIDENCE):
         return None
     request = expected(store, manifest, product=product, contig=contig, counts=counts)
-    version, encoding = _layout(store.contig(contig), request.identity)
+    assert request is not None
+    version, encoding = _layout(file, request.identity)
     return replace(request, schema=version, encoding=encoding)

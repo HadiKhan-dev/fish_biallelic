@@ -656,14 +656,187 @@ def compile_kernel(name: tuple[str, str], signatures: bytes, declared: bytes) ->
     return name, compiled, time.perf_counter() - started
 
 
+def estimate_compile_plan(
+    entries: Iterable[Any],
+) -> tuple[dict[tuple[str, str], set[tuple[str, str]]], dict[tuple[str, str], float], dict[tuple[str, str], int]]:
+    """Estimate a bottom-up compile DAG, upward LPT priority, and topological depth for ``entries``.
+
+    Inspects each kernel's ``py_func.__code__`` (including nested code objects) and ``__globals__`` /
+    ``__closure__`` for referenced ``@kernel`` dispatchers (directly or via module attributes under
+    ``_PACKAGE``), propagating transitively through ``overloads=()`` or non-cacheable helpers. Any
+    cycle is broken deterministically via sorted iterative DFS back-edge removal. Does not import Numba.
+    """
+    from types import CodeType, ModuleType
+
+    all_entries = tuple(entries)
+    by_key: dict[tuple[str, str], Any] = {}
+    cacheable: set[tuple[str, str]] = set()
+    for entry in all_entries:
+        key = (entry.module, entry.function)
+        by_key[key] = entry
+        if entry.cache and entry.overloads:
+            cacheable.add(key)
+
+    if not cacheable:
+        return {}, {}, {}
+
+    pkg_prefix = f"{_PACKAGE}."
+    direct: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    raw_weight: dict[tuple[str, str], float] = {}
+
+    for key, entry in by_key.items():
+        dispatcher = entry.dispatcher
+        py_func = getattr(dispatcher, "py_func", None)
+        code = getattr(py_func, "__code__", None) if py_func is not None else None
+        opts = getattr(dispatcher, "targetoptions", None)
+        is_parallel = bool(opts.get("parallel", False)) if isinstance(opts, Mapping) else False
+        raw_weight[key] = float(len(code.co_code)) * (4.0 if is_parallel else 1.0) if code is not None else 0.0
+        callees: set[tuple[str, str]] = set()
+        if code is not None:
+            names: set[str] = set()
+            stack = [code]
+            while stack:
+                cur = stack.pop()
+                names.update(cur.co_names)
+                for const in cur.co_consts:
+                    if isinstance(const, CodeType):
+                        stack.append(const)
+            ns = getattr(py_func, "__globals__", None)
+            modules: list[ModuleType] = []
+            if isinstance(ns, Mapping):
+                for name in names:
+                    obj = ns.get(name)
+                    if obj is None:
+                        continue
+                    decl = getattr(obj, "kernel_declaration", None)
+                    if decl is not None:
+                        ckey = (decl.module, decl.function)
+                        if ckey != key and ckey in by_key:
+                            callees.add(ckey)
+                    elif isinstance(obj, ModuleType) and getattr(obj, "__name__", "").startswith(pkg_prefix):
+                        modules.append(obj)
+            for mod in modules:
+                mod_ns = mod.__dict__
+                for name in names:
+                    obj = mod_ns.get(name)
+                    if obj is None:
+                        continue
+                    decl = getattr(obj, "kernel_declaration", None)
+                    if decl is not None:
+                        ckey = (decl.module, decl.function)
+                        if ckey != key and ckey in by_key:
+                            callees.add(ckey)
+            closure = getattr(py_func, "__closure__", None)
+            if closure:
+                for cell in closure:
+                    try:
+                        obj = cell.cell_contents
+                    except ValueError:
+                        continue
+                    decl = getattr(obj, "kernel_declaration", None)
+                    if decl is not None:
+                        ckey = (decl.module, decl.function)
+                        if ckey != key and ckey in by_key:
+                            callees.add(ckey)
+        direct[key] = callees
+
+    # Propagate transitively through overloads=() / non-cacheable helpers to direct cacheable callees.
+    deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    self_weight: dict[tuple[str, str], float] = {}
+    for key in cacheable:
+        cdeps: set[tuple[str, str]] = set()
+        seen_helpers: set[tuple[str, str]] = set()
+        work = list(direct.get(key, ()))
+        while work:
+            cur = work.pop()
+            if cur == key:
+                continue
+            if cur in cacheable:
+                cdeps.add(cur)
+            elif cur not in seen_helpers:
+                seen_helpers.add(cur)
+                work.extend(direct.get(cur, ()))
+        deps[key] = cdeps
+        helper_weight = sum(raw_weight.get(h, 0.0) for h in seen_helpers)
+        max_arity = max((len(sig) for sig in by_key[key].overloads), default=0)
+        self_weight[key] = raw_weight[key] + helper_weight + 2.0 * float(max_arity)
+
+    # Break any cycle deterministically via sorted iterative DFS back-edge removal.
+    visit_state: dict[tuple[str, str], int] = {}
+    back_edges: list[tuple[tuple[str, str], tuple[str, str]]] = []
+    sorted_keys = sorted(cacheable)
+    for start in sorted_keys:
+        if visit_state.get(start, 0) != 0:
+            continue
+        visit_state[start] = 1
+        dfs_stack = [(start, iter(sorted(deps[start])))]
+        while dfs_stack:
+            node, it = dfs_stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                visit_state[node] = 2
+                dfs_stack.pop()
+                continue
+            st = visit_state.get(nxt, 0)
+            if st == 1:
+                back_edges.append((node, nxt))
+            elif st == 0:
+                visit_state[nxt] = 1
+                dfs_stack.append((nxt, iter(sorted(deps[nxt]))))
+    for src, dst in back_edges:
+        deps[src].discard(dst)
+
+    # Topological order (leaves first) via Kahn's algorithm, then depth and upward priority.
+    parents: dict[tuple[str, str], list[tuple[str, str]]] = {key: [] for key in sorted_keys}
+    in_deg: dict[tuple[str, str], int] = {}
+    for key in sorted_keys:
+        in_deg[key] = len(deps[key])
+        for dep in deps[key]:
+            parents[dep].append(key)
+    for key in sorted_keys:
+        parents[key].sort()
+
+    ready = [key for key in sorted_keys if in_deg[key] == 0]
+    topo: list[tuple[str, str]] = []
+    topo_depth: dict[tuple[str, str], int] = {}
+    head = 0
+    while head < len(ready):
+        node = ready[head]
+        head += 1
+        topo.append(node)
+        cdeps = deps[node]
+        topo_depth[node] = 0 if not cdeps else 1 + max(topo_depth[d] for d in cdeps)
+        for parent in parents[node]:
+            in_deg[parent] -= 1
+            if in_deg[parent] == 0:
+                ready.append(parent)
+
+    upward_priority: dict[tuple[str, str], float] = {}
+    for node in reversed(topo):
+        upward_priority[node] = min(
+            1.0e100, self_weight[node] + sum(upward_priority[parent] for parent in parents[node])
+        )
+    return deps, upward_priority, topo_depth
+
+
 def _compile_requests(state: CacheState, requests: Mapping, cores: int) -> tuple[int, dict]:
     """Run the same overload tasks as deferred warm-up in a fresh worker group."""
+    from ..core.kernels import declarations
     from .graph import run_graph
 
-    tasks = sorted(
-        compile_tasks(replace(state, missing=requests)),
-        key=lambda task: (-state.seconds.get(task.args[0], 0.0), -len(requests[task.args[0]]), task.args[0]),
-    )
+    tasks = compile_tasks(replace(state, missing=requests))
+    if tasks:
+        _, upward_priority, topo_depth = estimate_compile_plan(declarations())
+        tasks = sorted(
+            tasks,
+            key=lambda task: (
+                topo_depth.get(task.args[0], 0),
+                -state.seconds.get(task.args[0], 0.0),
+                -upward_priority.get(task.args[0], 0.0),
+                -len(requests[task.args[0]]),
+                task.args[0],
+            ),
+        )
     count, timings = 0, {}
     if tasks:
         values = run_graph(

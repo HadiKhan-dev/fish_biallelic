@@ -175,12 +175,17 @@ def run(
                 from ...science.assembly.prepared import prepare_panels
                 from ..assembly.read_memory import open_read_memory, source_identity
 
-                read_source = source_identity(store, reader.manifest)
+                read_source = (
+                    capability.read_memory
+                    if capability.read_memory is not None
+                    else source_identity(store, reader.manifest)
+                )
                 # Build prepared panels once and pass through AssemblyInputs so complete_stage reuses them.
                 prepared_panels = prepare_panels(tuple(selected), release_level)
                 memory = open_read_memory(
                     root, contig, resolved.parameters.painting, prepared_panels,
                     len(source.positions), evidence=evidence, label="" if context is None else f" context {context}",
+                    reader=reader, store=store,
                 )
             pressure = memory_pressure()
             depth_budget = (

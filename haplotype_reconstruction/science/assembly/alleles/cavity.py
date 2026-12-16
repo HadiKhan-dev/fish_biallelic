@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 from numba import get_num_threads, prange
 
-from ....core.kernels import kernel
+from ....core.kernels import kernel, ro_view
 from ....core.numerics import log_add
 from ...shared.copying_model import (
     redraw_backward_2d_inplace as _redraw_backward_inplace,
@@ -198,7 +198,7 @@ def _code_probability(code, uncalled, unexplained):
     return unexplained if code == 3 else (uncalled if code == 2 else float(code))
 
 
-@kernel(overloads="f64[1]:?, f64*4, f64[1]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[1], f64*4, f64[1]", cache=True, inline="always", nogil=True)
 def _fill_site_terms(e, q0, q2, uncalled, tiny, out):
     """Fill the 13 log-emission terms for one observed informative cell (strictly REF/ALT symmetric)."""
     total = (e[0] + e[2]) + e[1]
@@ -220,7 +220,7 @@ def _fill_site_terms(e, q0, q2, uncalled, tiny, out):
         out[term] = np.log(tiny if likelihood < tiny else likelihood)
 
 
-@kernel(overloads="i8[2]:?, i64, i64", cache=True, inline="always", nogil=True)
+@kernel(overloads="i8[2]:ro, i64, i64", cache=True, inline="always", nogil=True)
 def _panel_site_freq(h, site, k):
     """Return Laplace-smoothed panel ALT frequency and informative flag (called > 0) for one site."""
     called = 0
@@ -232,7 +232,7 @@ def _panel_site_freq(h, site, k):
     return (1.0 + alt) / (2.0 + called), called > 0
 
 
-@kernel(overloads="i8[2]:?", cache=True, inline="always", nogil=True)
+@kernel(overloads="i8[2]:?", cache=True, nogil=True)
 def _prepare_panel_codes(h):
     """Precompute per-site panel ALT frequency ``background``, ``informative`` flag, and int8 ``code`` (0/1/2)."""
     k, length = h.shape
@@ -284,6 +284,71 @@ def _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emissi
 
 @kernel(
     overloads=(
+        "i64*4, f64[3], b[2], f64[3], i64[1], i64[1], b, f64[1], b[1], i8[2], i8[1], i8, f64, f64[4], f64[3], f64[2]*2",
+        "i64*4, f64[3], b[2], f64[3], i64[1]:ro, i64[1]:ro, b, f64[1], b[1], i8[2], i8[1], i8, f64, f64[4], f64[3], f64[2]*2",
+    ),
+    cache=True, nogil=True,
+)
+def _emission_grid_sample(
+    sample, bins, k, tile, gl, observed, cohort, starts, stops, want_code2,
+    background, informative, code, pair_term, bg_unc_term, tiny, emission, em_unc, em_self_c2, em_c2_c2,
+):
+    """Fill one sample's tiled bin log emissions (outlined from ``_emission_grid_core`` ``prange``)."""
+    terms = np.empty((tile, _EMISSION_TERMS))
+    active_sites = np.empty(tile, dtype=np.int64)
+    active_code = np.empty((k, tile), dtype=np.int8)
+    for b in range(bins):
+        start, stop = starts[b], stops[b]
+        self_val = 0.0
+        c2_pair_val = 0.0
+        n_active = 0
+        for site in range(start, stop):
+            if not observed[sample, site] or not informative[site]:
+                continue
+            _fill_site_terms(gl[sample, site], cohort[sample, site, 0], cohort[sample, site, 1], background[site], tiny, terms[n_active])
+            if want_code2:
+                self_val += terms[n_active, _SELF_UNCALLED_TERM]
+                c2_pair_val += terms[n_active, _CODE2_PAIR_TERM]
+            active_sites[n_active] = site
+            n_active += 1
+            if n_active == tile:
+                for i in range(k):
+                    for m_idx in range(n_active):
+                        active_code[i, m_idx] = code[i, active_sites[m_idx]]
+                if want_code2:
+                    for j in range(k):
+                        uval = 0.0
+                        for m_idx in range(n_active):
+                            uval += terms[m_idx, pair_term[8 + active_code[j, m_idx]]]
+                        em_unc[sample, b, j] += uval
+                    uval = 0.0
+                    for m_idx in range(n_active):
+                        uval += terms[m_idx, bg_unc_term]
+                    em_unc[sample, b, k] += uval
+                _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
+                n_active = 0
+        if n_active > 0:
+            for i in range(k):
+                for m_idx in range(n_active):
+                    active_code[i, m_idx] = code[i, active_sites[m_idx]]
+            if want_code2:
+                for j in range(k):
+                    uval = 0.0
+                    for m_idx in range(n_active):
+                        uval += terms[m_idx, pair_term[8 + active_code[j, m_idx]]]
+                    em_unc[sample, b, j] += uval
+                uval = 0.0
+                for m_idx in range(n_active):
+                    uval += terms[m_idx, bg_unc_term]
+                em_unc[sample, b, k] += uval
+            _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
+        if want_code2:
+            em_self_c2[sample, b] = self_val
+            em_c2_c2[sample, b] = c2_pair_val
+
+
+@kernel(
+    overloads=(
         "i8[2]:?, f64[3], b[2], f64[3], i64[1], i64[1], b",
         "i8[2]:?, f64[3], b[2], f64[3], i64[1]:ro, i64[1]:ro, b",
     ),
@@ -308,57 +373,11 @@ def _emission_grid_core(h, gl, observed, cohort, starts, stops, want_code2):
     bg_unc_term = pair_term[11]
     tiny = TINY_LIKELIHOOD
     for sample in prange(n):
-        terms = np.empty((tile, _EMISSION_TERMS))
-        active_sites = np.empty(tile, dtype=np.int64)
-        active_code = np.empty((k, tile), dtype=np.int8)
-        for b in range(bins):
-            start, stop = starts[b], stops[b]
-            self_val = 0.0
-            c2_pair_val = 0.0
-            n_active = 0
-            for site in range(start, stop):
-                if not observed[sample, site] or not informative[site]:
-                    continue
-                _fill_site_terms(gl[sample, site], cohort[sample, site, 0], cohort[sample, site, 1], background[site], tiny, terms[n_active])
-                if want_code2:
-                    self_val += terms[n_active, _SELF_UNCALLED_TERM]
-                    c2_pair_val += terms[n_active, _CODE2_PAIR_TERM]
-                active_sites[n_active] = site
-                n_active += 1
-                if n_active == tile:
-                    for i in range(k):
-                        for m_idx in range(n_active):
-                            active_code[i, m_idx] = code[i, active_sites[m_idx]]
-                    if want_code2:
-                        for j in range(k):
-                            uval = 0.0
-                            for m_idx in range(n_active):
-                                uval += terms[m_idx, pair_term[8 + active_code[j, m_idx]]]
-                            em_unc[sample, b, j] += uval
-                        uval = 0.0
-                        for m_idx in range(n_active):
-                            uval += terms[m_idx, bg_unc_term]
-                        em_unc[sample, b, k] += uval
-                    _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
-                    n_active = 0
-            if n_active > 0:
-                for i in range(k):
-                    for m_idx in range(n_active):
-                        active_code[i, m_idx] = code[i, active_sites[m_idx]]
-                if want_code2:
-                    for j in range(k):
-                        uval = 0.0
-                        for m_idx in range(n_active):
-                            uval += terms[m_idx, pair_term[8 + active_code[j, m_idx]]]
-                        em_unc[sample, b, j] += uval
-                    uval = 0.0
-                    for m_idx in range(n_active):
-                        uval += terms[m_idx, bg_unc_term]
-                    em_unc[sample, b, k] += uval
-                _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
-            if want_code2:
-                em_self_c2[sample, b] = self_val
-                em_c2_c2[sample, b] = c2_pair_val
+        _emission_grid_sample(
+            np.int64(sample), np.int64(bins), np.int64(k), np.int64(tile),
+            gl, observed, cohort, starts, stops, np.bool_(want_code2),
+            background, informative, code, pair_term, bg_unc_term, tiny, emission, em_unc, em_self_c2, em_c2_c2,
+        )
     return emission, background, em_unc, em_self_c2, em_c2_c2
 
 
@@ -388,23 +407,60 @@ def _emission_grid_with_code2(h, gl, observed, cohort, starts, stops):
     return emission, em_unc, em_self_c2
 
 
-@kernel(
-    overloads=(
-        "i8[2]:?, f64[3], b[2], f64[3], i64[1], i64[1]",
-        "i8[2]:?, f64[3], b[2], f64[3], i64[1]:ro, i64[1]:ro",
-    ),
-    cache=True, nogil=True,
-)
 def _emission_grid_with_code2_pair(h, gl, observed, cohort, starts, stops):
     """Single-pass baseline emission grid plus code=2 unary, self, and independent-pair ``em_c2_c2`` (A15-03)."""
-    emission, _, em_unc, em_self_c2, em_c2_c2 = _emission_grid_core(h, gl, observed, cohort, starts, stops, np.bool_(True))
+    emission, _, em_unc, em_self_c2, em_c2_c2 = _emission_grid_core(
+        ro_view(h), gl, observed, cohort, ro_view(starts), ro_view(stops), np.bool_(True)
+    )
     return emission, em_unc, em_self_c2, em_c2_c2
 
 
 @kernel(
+    overloads="i64*5, f64[3], b[2], f64[3], i64[1]*3, f64[1], b[1], i8[2], i8[1], f64, f64[4]",
+    cache=True, nogil=True,
+)
+def _emission_grid_blocks_sample(
+    sample, m, k, s, tile, gl, observed, cohort, blocks, block_starts, offsets,
+    background, informative, code, pair_term, tiny, emission,
+):
+    """Overwrite one sample's ``emission[sample, b]`` across ``blocks`` (outlined from ``_emission_grid_blocks``)."""
+    terms = np.empty((tile, _EMISSION_TERMS))
+    active_pos = np.empty(tile, dtype=np.int64)
+    active_code = np.empty((k, tile), dtype=np.int8)
+    for idx in range(m):
+        b = blocks[idx]
+        start = block_starts[idx]
+        base_off = offsets[idx]
+        span = offsets[idx + 1] - base_off
+        for i in range(s):
+            for j in range(s):
+                emission[sample, b, i, j] = 0.0
+        n_active = 0
+        for off in range(span):
+            pos = base_off + off
+            site = start + off
+            if not observed[sample, site] or not informative[pos]:
+                continue
+            _fill_site_terms(gl[sample, site], cohort[sample, site, 0], cohort[sample, site, 1], background[pos], tiny, terms[n_active])
+            active_pos[n_active] = pos
+            n_active += 1
+            if n_active == tile:
+                for i in range(k):
+                    for m_idx in range(n_active):
+                        active_code[i, m_idx] = code[i, active_pos[m_idx]]
+                _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
+                n_active = 0
+        if n_active > 0:
+            for i in range(k):
+                for m_idx in range(n_active):
+                    active_code[i, m_idx] = code[i, active_pos[m_idx]]
+            _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
+
+
+@kernel(
     overloads=(
-        "i8[2], f64[3], b[2], f64[3], i64[1]*3, f64[4]",
-        "i8[2], f64[3], b[2], f64[3], i64[1]:ro, i64[1]:ro, i64[1], f64[4]",
+        "i8[2]:?, f64[3], b[2], f64[3], i64[1]*3, f64[4]",
+        "i8[2]:?, f64[3], b[2], f64[3], i64[1]:ro, i64[1]:ro, i64[1], f64[4]",
     ),
     cache=True, parallel=True, nogil=True,
 )
@@ -417,12 +473,15 @@ def _emission_grid_blocks(h, gl, observed, cohort, starts, stops, blocks, emissi
     if m == 0:
         return
     offsets = np.empty(m + 1, dtype=np.int64)
+    block_starts = np.empty(m, dtype=np.int64)
     offsets[0] = 0
     total_sites = 0
     width = 0
     for idx in range(m):
         b = blocks[idx]
-        span = stops[b] - starts[b]
+        start_b = starts[b]
+        block_starts[idx] = start_b
+        span = stops[b] - start_b
         if span < 0:
             span = 0
         if span > width:
@@ -433,8 +492,7 @@ def _emission_grid_blocks(h, gl, observed, cohort, starts, stops, blocks, emissi
     informative = np.empty(total_sites, dtype=np.bool_)
     code = np.empty((k, total_sites), dtype=np.int8)
     for idx in range(m):
-        b = blocks[idx]
-        start = starts[b]
+        start = block_starts[idx]
         base_off = offsets[idx]
         span = offsets[idx + 1] - base_off
         for off in range(span):
@@ -455,37 +513,11 @@ def _emission_grid_blocks(h, gl, observed, cohort, starts, stops, blocks, emissi
     pair_term = np.array(_CODE_PAIR_TERM, dtype=np.int8)
     tiny = TINY_LIKELIHOOD
     for sample in prange(n):
-        terms = np.empty((tile, _EMISSION_TERMS))
-        active_pos = np.empty(tile, dtype=np.int64)
-        active_code = np.empty((k, tile), dtype=np.int8)
-        for idx in range(m):
-            b = blocks[idx]
-            start = starts[b]
-            base_off = offsets[idx]
-            span = offsets[idx + 1] - base_off
-            for i in range(s):
-                for j in range(s):
-                    emission[sample, b, i, j] = 0.0
-            n_active = 0
-            for off in range(span):
-                pos = base_off + off
-                site = start + off
-                if not observed[sample, site] or not informative[pos]:
-                    continue
-                _fill_site_terms(gl[sample, site], cohort[sample, site, 0], cohort[sample, site, 1], background[pos], tiny, terms[n_active])
-                active_pos[n_active] = pos
-                n_active += 1
-                if n_active == tile:
-                    for i in range(k):
-                        for m_idx in range(n_active):
-                            active_code[i, m_idx] = code[i, active_pos[m_idx]]
-                    _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
-                    n_active = 0
-            if n_active > 0:
-                for i in range(k):
-                    for m_idx in range(n_active):
-                        active_code[i, m_idx] = code[i, active_pos[m_idx]]
-                _accum_bin_pair_emissions(terms, active_code, pair_term, n_active, k, emission, sample, b)
+        _emission_grid_blocks_sample(
+            np.int64(sample), np.int64(m), np.int64(k), np.int64(s), np.int64(tile),
+            gl, observed, cohort, blocks, block_starts, offsets,
+            background, informative, code, pair_term, tiny, emission,
+        )
 
 
 @kernel(overloads="f64[4], f64[4], i64[1]", cache=True, parallel=True, nogil=True)
@@ -505,7 +537,7 @@ def _copy_blocks(src, dst, blocks):
 def _redraw_forward(x, pi, r):
     s = len(pi)
     out = np.empty_like(x)
-    _redraw_forward_inplace(x, pi, r, np.empty(s), np.empty(s), False, out)
+    _redraw_forward_inplace(x, pi, r, np.empty(s), np.empty(s), np.bool_(False), out)
     return out
 
 
@@ -513,7 +545,7 @@ def _redraw_forward(x, pi, r):
 def _redraw_backward(x, pi, r):
     s = len(pi)
     out = np.empty_like(x)
-    _redraw_backward_inplace(x, pi, r, np.empty(s), np.empty(s), False, out)
+    _redraw_backward_inplace(x, pi, r, np.empty(s), np.empty(s), np.bool_(False), out)
     return out
 
 
@@ -620,7 +652,7 @@ def _redraw_backward_log(log_y, log_pi, u):
     return out
 
 
-@kernel(overloads="i64, f64, f64[1]:?, i64, f64", cache=True, inline="always", nogil=True)
+@kernel(overloads="i64, f64, f64[1]:ro, i64, f64", cache=True, nogil=True)
 def _prepare_hmm_params(s, background_mass, intervals_morgans, bins, rate):
     """Build stationary prior ``pi``, ``log_pi``, ``pi_outer``, hoisted redraw array ``r_arr``, and ``has_tiny_edge``."""
     if s == 1:
@@ -631,30 +663,30 @@ def _prepare_hmm_params(s, background_mass, intervals_morgans, bins, rate):
     pi_outer = np.outer(pi, pi)
     log_pi = np.empty(s, dtype=np.float64)
     min_pos_pi = 1.0
-    has_pos_pi = False
-    all_pos_pi = True
+    has_pos_pi = np.bool_(False)
+    all_pos_pi = np.bool_(True)
     for i in range(s):
         if pi[i] > 0.0:
             log_pi[i] = math.log(pi[i])
             if not has_pos_pi or pi[i] < min_pos_pi:
                 min_pos_pi = pi[i]
-                has_pos_pi = True
+                has_pos_pi = np.bool_(True)
         else:
             log_pi[i] = -np.inf
-            all_pos_pi = False
+            all_pos_pi = np.bool_(False)
     if not has_pos_pi:
         min_pos_pi = 0.0
     r_arr = np.empty(bins, dtype=np.float64)
     if bins > 0:
         r_arr[0] = 0.0
-    has_tiny_edge = (not has_pos_pi) or (min_pos_pi < _MIN_EDGE_FLOOR)
+    has_tiny_edge = np.bool_((not has_pos_pi) or (min_pos_pi < _MIN_EDGE_FLOOR))
     for b in range(1, bins):
         u = rate * intervals_morgans[b - 1]
         rv = -math.expm1(-u) if u > 0.0 else 0.0
         r_arr[b] = rv
         if not has_tiny_edge and not (u > 0.0 and rv * min_pos_pi >= _MIN_EDGE_FLOOR):
-            has_tiny_edge = True
-    return pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi
+            has_tiny_edge = np.bool_(True)
+    return pi, log_pi, pi_outer, r_arr, np.bool_(has_tiny_edge), np.bool_(all_pos_pi)
 
 
 @kernel(overloads="f64[4], i64", cache=True, inline="always", nogil=True)
@@ -693,7 +725,7 @@ def _normalize_inplace(mat):
     return True
 
 
-@kernel(overloads="f64[4], i64, i64, f64[1], b, b, f64[2]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[4], i64, i64, f64[1], b, b, f64[2]", cache=True, nogil=True)
 def _extract_linear_e(log_em, sample, b, pi, sym, all_pos_pi, e_out):
     """Exponentiate max-shifted reachable log emissions into ``e_out`` (halves exp calls when ``sym`` is True)."""
     s = len(pi)
@@ -737,7 +769,7 @@ def _extract_linear_e(log_em, sample, b, pi, sym, all_pos_pi, e_out):
     return True
 
 
-@kernel(overloads="f64[4], i64, i64, f64[1], f64[2]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[4], i64, i64, f64[1], f64[2]", cache=True, nogil=True)
 def _extract_log_e(log_em, sample, b, pi, log_e_out):
     """Max-shift reachable log emissions into ``log_e_out``, masking zero-prior states to -inf."""
     s = len(pi)
@@ -759,7 +791,7 @@ def _extract_log_e(log_em, sample, b, pi, log_e_out):
                 log_e_out[i, j] = -np.inf
 
 
-@kernel(overloads="f64[2], f64[2], b", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64[2], b", cache=True, nogil=True)
 def _lin_fwd_update(x, e_b, sym):
     """Multiply ``x`` by ``e_b`` and normalize in-place; returns False on underflow."""
     s = len(x)
@@ -796,7 +828,7 @@ def _lin_fwd_update(x, e_b, sym):
 
 @kernel(
     overloads="f64[2], f64[2], f64[1], f64, f64[1], f64[1], b, f64[2], f64[2]",
-    cache=True, inline="always", nogil=True,
+    cache=True, nogil=True,
 )
 def _lin_bwd_step(beta, e_b, pi, r, row, col, sym, x_tmp, beta_next):
     """Apply emission ``e_b`` and backward redraw transition into ``beta``; False on underflow."""
@@ -839,7 +871,7 @@ def _lin_bwd_step(beta, e_b, pi, r, row, col, sym, x_tmp, beta_next):
     return True
 
 
-@kernel(overloads="f64[2], f64[2], f64[1]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64[2], f64[1]", cache=True, nogil=True)
 def _log_fwd_update(x, log_e, log_pi):
     """Add ``log_e`` to log-space ``x`` and log-normalize (resetting to ``log_pi`` outer sum if -inf)."""
     s = len(log_pi)
@@ -864,7 +896,7 @@ def _symmetrize_inplace(mat):
             mat[j, i] = avg
 
 
-@kernel(overloads="f64[2], f64[2]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64[2]", cache=True, nogil=True)
 def _normalise_log_bwd(src, dst):
     """Shift log-backward matrix ``src`` by its 2D logsumexp into ``dst`` (0.0 when non-finite)."""
     s = len(src)
@@ -875,7 +907,7 @@ def _normalise_log_bwd(src, dst):
             dst[i, j] = (src[i, j] - lse) if is_fin else 0.0
 
 
-@kernel(overloads="f64[2], f64[2], b", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64[2], b", cache=True, nogil=True)
 def _normalise_log_density_inplace(mat, pi_outer, symmetrize):
     """Exponentiate and normalize a 2D log-density in place (falling back to ``pi_outer`` if non-finite)."""
     s = len(mat)
@@ -888,7 +920,7 @@ def _normalise_log_density_inplace(mat, pi_outer, symmetrize):
         _symmetrize_inplace(mat)
 
 
-@kernel(overloads="f64[2], f64[2], f64[1], f64, f64[2]", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64[2], f64[1], f64, f64[2]", cache=True, nogil=True)
 def _log_bwd_step(beta, log_e, log_pi, u, tmp):
     """Apply ``log_e`` and exact log-space backward redraw into ``beta``."""
     s = len(log_pi)
@@ -913,8 +945,169 @@ def _bg_count_from_post(post, best, count_band, s):
     return count
 
 
-@kernel(overloads="f64[4], f64[1]:?, f64*3, i64", cache=True, parallel=True, nogil=True)
-def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes):
+@kernel(
+    overloads="i64*5, f64[4], f64[1]:ro, f64*2, f64[1]*2, f64[2], f64[1], b*2, i8[2], b[1], b",
+    cache=True, nogil=True,
+)
+def _carrier_weights_lane(
+    lane, active, n, bins, s, weights, intervals_morgans, rate, count_band,
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, slots, is_log_out, write_is_log,
+):
+    """Run one sample lane of ``_carrier_weights_kernel`` (outlined from ``prange``)."""
+    predicted = np.empty((bins, s, s), dtype=np.float64)
+    e_all = np.empty((bins, s, s), dtype=np.float64)
+    x = np.empty((s, s), dtype=np.float64)
+    x_next = np.empty((s, s), dtype=np.float64)
+    beta = np.empty((s, s), dtype=np.float64)
+    beta_next = np.empty((s, s), dtype=np.float64)
+    row = np.empty(s, dtype=np.float64)
+    col = np.empty(s, dtype=np.float64)
+    log_e = np.empty((s, s), dtype=np.float64)
+    log_w = np.empty((s, s), dtype=np.float64)
+    log_post = np.empty((s, s), dtype=np.float64)
+    for sample in range(lane, n, active):
+        ok = not has_tiny_edge
+        sym = _is_sample_sym(weights, sample) if ok else False
+        if ok:
+            _copy_2d(pi_outer, x)
+            for b in range(bins):
+                if b:
+                    _redraw_forward_inplace(x, pi, r_arr[b], row, col, sym, x_next)
+                    x, x_next = x_next, x
+                if sym and all_pos_pi:
+                    m_e = -np.inf
+                    for i in range(s):
+                        for j in range(i, s):
+                            v = weights[sample, b, i, j]
+                            if not (v <= m_e):
+                                if math.isnan(v) or v == np.inf:
+                                    ok = False
+                                    break
+                                m_e = v
+                        if not ok:
+                            break
+                    if not ok or not math.isfinite(m_e):
+                        ok = False
+                        break
+                    tot = 0.0
+                    for i in range(s):
+                        for j in range(i, s):
+                            px = x[i, j]
+                            predicted[b, i, j] = px
+                            predicted[b, j, i] = px
+                            ev = math.exp(weights[sample, b, i, j] - m_e)
+                            e_all[b, i, j] = ev
+                            e_all[b, j, i] = ev
+                            xv = px * ev
+                            x[i, j] = xv
+                            x[j, i] = xv
+                            tot += xv if i == j else 2.0 * xv
+                    if not (tot > _MIN_NORMAL and math.isfinite(tot)):
+                        ok = False
+                        break
+                    inv_tot = 1.0 / tot
+                    for i in range(s):
+                        for j in range(i, s):
+                            xv = x[i, j] * inv_tot
+                            x[i, j] = xv
+                            x[j, i] = xv
+                else:
+                    _copy_2d(x, predicted[b])
+                    if not _extract_linear_e(weights, sample, b, pi, sym, all_pos_pi, e_all[b]) or not _lin_fwd_update(x, e_all[b], sym):
+                        ok = False
+                        break
+        if ok:
+            beta[:, :] = 1.0
+            for b in range(bins - 1, -1, -1):
+                tot_w = 0.0
+                tot_p = 0.0
+                best = -1.0
+                if sym:
+                    for i in range(s):
+                        for j in range(i, s):
+                            wv = predicted[b, i, j] * beta[i, j]
+                            predicted[b, i, j] = wv
+                            tot_w += wv if i == j else 2.0 * wv
+                            pv = wv * e_all[b, i, j]
+                            x_next[i, j] = pv
+                            x_next[j, i] = pv
+                            tot_p += pv if i == j else 2.0 * pv
+                            if pv > best:
+                                best = pv
+                    if not (tot_w > _MIN_NORMAL and math.isfinite(tot_w) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
+                        ok = False
+                        break
+                    inv_w = 1.0 / tot_w
+                    for i in range(s):
+                        for j in range(i, s):
+                            wv = predicted[b, i, j] * inv_w
+                            predicted[b, i, j] = wv
+                            predicted[b, j, i] = wv
+                else:
+                    for i in range(s):
+                        for j in range(s):
+                            wv = predicted[b, i, j] * beta[i, j]
+                            predicted[b, i, j] = wv
+                            pv = wv * e_all[b, i, j]
+                            x_next[i, j] = pv
+                            tot_p += pv
+                            if pv > best:
+                                best = pv
+                    if not (_normalize_inplace(predicted[b]) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
+                        ok = False
+                        break
+                slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                if b and not _lin_bwd_step(beta, e_all[b], pi, r_arr[b], row, col, sym, x, beta_next):
+                    ok = False
+                    break
+        if write_is_log:
+            is_log_out[sample] = not ok
+        if ok:
+            weights[sample] = predicted
+        else:
+            for i in range(s):
+                for j in range(s):
+                    x[i, j] = log_pi[i] + log_pi[j]
+            for b in range(bins):
+                if b:
+                    x = _redraw_forward_log(x, log_pi, rate * intervals_morgans[b - 1])
+                _copy_2d(x, predicted[b])
+                _extract_log_e(weights, sample, b, pi, log_e)
+                _log_fwd_update(x, log_e, log_pi)
+            beta[:, :] = 0.0
+            for b in range(bins - 1, -1, -1):
+                _extract_log_e(weights, sample, b, pi, log_e)
+                for i in range(s):
+                    for j in range(s):
+                        lw = predicted[b, i, j] + beta[i, j]
+                        log_w[i, j] = lw
+                        log_post[i, j] = lw + log_e[i, j]
+                lse_w = _lse_2d(log_w)
+                w_fin = math.isfinite(lse_w)
+                for i in range(s):
+                    for j in range(s):
+                        weights[sample, b, i, j] = math.exp(log_w[i, j] - lse_w) if w_fin else pi_outer[i, j]
+                lse_post = _lse_2d(log_post)
+                if math.isfinite(lse_post):
+                    best = -1.0
+                    for i in range(s):
+                        for j in range(s):
+                            v = math.exp(log_post[i, j] - lse_post)
+                            x_next[i, j] = v
+                            if v > best:
+                                best = v
+                    slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
+                else:
+                    slots[sample, b] = 0
+                if b:
+                    _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[b - 1], log_post)
+
+
+@kernel(
+    overloads="f64[4], f64[1]:ro, f64*3, i64, b[1], b",
+    cache=True, parallel=True, nogil=True,
+)
+def _carrier_weights_kernel(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out, write_is_log):
     """Overwrite ``weights`` (log emissions on entry) with normalised cavity weights; return MAP background slots."""
     n, bins, s, _ = weights.shape
     if s <= 0:
@@ -923,157 +1116,235 @@ def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, co
     pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params(s, background_mass, intervals_morgans, bins, rate)
     active = min(n, max(1, lanes))
     for lane in prange(active):
-        predicted = np.empty((bins, s, s), dtype=np.float64)
-        e_all = np.empty((bins, s, s), dtype=np.float64)
-        x = np.empty((s, s), dtype=np.float64)
-        x_next = np.empty((s, s), dtype=np.float64)
-        beta = np.empty((s, s), dtype=np.float64)
-        beta_next = np.empty((s, s), dtype=np.float64)
-        row = np.empty(s, dtype=np.float64)
-        col = np.empty(s, dtype=np.float64)
-        log_e = np.empty((s, s), dtype=np.float64)
-        log_w = np.empty((s, s), dtype=np.float64)
-        log_post = np.empty((s, s), dtype=np.float64)
-        for sample in range(lane, n, active):
-            ok = not has_tiny_edge
-            sym = _is_sample_sym(weights, sample) if ok else False
-            if ok:
-                _copy_2d(pi_outer, x)
-                for b in range(bins):
-                    if b:
-                        _redraw_forward_inplace(x, pi, r_arr[b], row, col, sym, x_next)
-                        x, x_next = x_next, x
-                    if sym and all_pos_pi:
-                        m_e = -np.inf
-                        for i in range(s):
-                            for j in range(i, s):
-                                v = weights[sample, b, i, j]
-                                if not (v <= m_e):
-                                    if math.isnan(v) or v == np.inf:
-                                        ok = False
-                                        break
-                                    m_e = v
-                            if not ok:
-                                break
-                        if not ok or not math.isfinite(m_e):
-                            ok = False
-                            break
-                        tot = 0.0
-                        for i in range(s):
-                            for j in range(i, s):
-                                px = x[i, j]
-                                predicted[b, i, j] = px
-                                predicted[b, j, i] = px
-                                ev = math.exp(weights[sample, b, i, j] - m_e)
-                                e_all[b, i, j] = ev
-                                e_all[b, j, i] = ev
-                                xv = px * ev
-                                x[i, j] = xv
-                                x[j, i] = xv
-                                tot += xv if i == j else 2.0 * xv
-                        if not (tot > _MIN_NORMAL and math.isfinite(tot)):
-                            ok = False
-                            break
-                        inv_tot = 1.0 / tot
-                        for i in range(s):
-                            for j in range(i, s):
-                                xv = x[i, j] * inv_tot
-                                x[i, j] = xv
-                                x[j, i] = xv
-                    else:
-                        _copy_2d(x, predicted[b])
-                        if not _extract_linear_e(weights, sample, b, pi, sym, all_pos_pi, e_all[b]) or not _lin_fwd_update(x, e_all[b], sym):
-                            ok = False
-                            break
-            if ok:
-                beta[:, :] = 1.0
-                for b in range(bins - 1, -1, -1):
-                    tot_w = 0.0
-                    tot_p = 0.0
-                    best = -1.0
-                    if sym:
-                        for i in range(s):
-                            for j in range(i, s):
-                                wv = predicted[b, i, j] * beta[i, j]
-                                predicted[b, i, j] = wv
-                                tot_w += wv if i == j else 2.0 * wv
-                                pv = wv * e_all[b, i, j]
-                                x_next[i, j] = pv
-                                x_next[j, i] = pv
-                                tot_p += pv if i == j else 2.0 * pv
-                                if pv > best:
-                                    best = pv
-                        if not (tot_w > _MIN_NORMAL and math.isfinite(tot_w) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
-                            ok = False
-                            break
-                        inv_w = 1.0 / tot_w
-                        for i in range(s):
-                            for j in range(i, s):
-                                wv = predicted[b, i, j] * inv_w
-                                predicted[b, i, j] = wv
-                                predicted[b, j, i] = wv
-                    else:
-                        for i in range(s):
-                            for j in range(s):
-                                wv = predicted[b, i, j] * beta[i, j]
-                                predicted[b, i, j] = wv
-                                pv = wv * e_all[b, i, j]
-                                x_next[i, j] = pv
-                                tot_p += pv
-                                if pv > best:
-                                    best = pv
-                        if not (_normalize_inplace(predicted[b]) and tot_p > _MIN_NORMAL and math.isfinite(tot_p)):
-                            ok = False
-                            break
-                    slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
-                    if b and not _lin_bwd_step(beta, e_all[b], pi, r_arr[b], row, col, sym, x, beta_next):
-                        ok = False
-                        break
-            if ok:
-                weights[sample] = predicted
-            else:
-                for i in range(s):
-                    for j in range(s):
-                        x[i, j] = log_pi[i] + log_pi[j]
-                for b in range(bins):
-                    if b:
-                        x = _redraw_forward_log(x, log_pi, rate * intervals_morgans[b - 1])
-                    _copy_2d(x, predicted[b])
-                    _extract_log_e(weights, sample, b, pi, log_e)
-                    _log_fwd_update(x, log_e, log_pi)
-                beta[:, :] = 0.0
-                for b in range(bins - 1, -1, -1):
-                    _extract_log_e(weights, sample, b, pi, log_e)
-                    for i in range(s):
-                        for j in range(s):
-                            lw = predicted[b, i, j] + beta[i, j]
-                            log_w[i, j] = lw
-                            log_post[i, j] = lw + log_e[i, j]
-                    lse_w = _lse_2d(log_w)
-                    w_fin = math.isfinite(lse_w)
-                    for i in range(s):
-                        for j in range(s):
-                            weights[sample, b, i, j] = math.exp(log_w[i, j] - lse_w) if w_fin else pi_outer[i, j]
-                    lse_post = _lse_2d(log_post)
-                    if math.isfinite(lse_post):
-                        best = -1.0
-                        for i in range(s):
-                            for j in range(s):
-                                v = math.exp(log_post[i, j] - lse_post)
-                                x_next[i, j] = v
-                                if v > best:
-                                    best = v
-                        slots[sample, b] = _bg_count_from_post(x_next, best, count_band, s)
-                    else:
-                        slots[sample, b] = 0
-                    if b:
-                        _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[b - 1], log_post)
+        _carrier_weights_lane(
+            np.int64(lane), np.int64(active), np.int64(n), np.int64(bins), np.int64(s),
+            weights, intervals_morgans, rate, count_band,
+            pi, log_pi, pi_outer, r_arr, np.bool_(has_tiny_edge), np.bool_(all_pos_pi),
+            slots, is_log_out, np.bool_(write_is_log),
+        )
     return slots
 
 
-def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band):
+def _carrier_weights_lanes_py(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None):
+    """Pure-Python entry point mirroring ``_carrier_weights_lanes`` for callers invoking ``.py_func``."""
+    n, bins, s, _ = weights.shape
+    if s <= 0:
+        return np.zeros((n, bins), dtype=np.int8)
+    slots = np.empty((n, bins), dtype=np.int8)
+    iv_ro = ro_view(intervals_morgans)
+    write_is_log = is_log_out is not None
+    log_buf = is_log_out if write_is_log else np.empty(0, dtype=np.bool_)
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params.py_func(
+        s, float(background_mass), iv_ro, bins, float(rate)
+    )
+    active = min(n, max(1, int(lanes)))
+    for lane in range(active):
+        _carrier_weights_lane.py_func(
+            lane, active, n, bins, s, weights, iv_ro, float(rate), float(count_band),
+            pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi, slots, log_buf, write_is_log,
+        )
+    return slots
+
+
+def _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out=None):
+    """Overwrite ``weights`` (log emissions on entry) with normalised cavity weights; return MAP background slots."""
+    write_is_log = is_log_out is not None
+    log_buf = is_log_out if write_is_log else np.empty(0, dtype=np.bool_)
+    return _carrier_weights_kernel(
+        weights, ro_view(intervals_morgans), float(rate), float(background_mass), float(count_band),
+        int(lanes), log_buf, write_is_log,
+    )
+
+
+_carrier_weights_lanes.kernel_declaration = _carrier_weights_kernel.kernel_declaration  # type: ignore[attr-defined]
+_carrier_weights_lanes.overloads = _carrier_weights_kernel.overloads  # type: ignore[attr-defined]
+_carrier_weights_lanes.signatures = _carrier_weights_kernel.overloads.keys()  # type: ignore[attr-defined]
+_carrier_weights_lanes.py_func = _carrier_weights_lanes_py  # type: ignore[attr-defined]
+
+
+def _carrier_weights(weights, intervals_morgans, rate, background_mass, count_band, is_log_out=None):
     lanes = min(int(weights.shape[0]), max(1, int(get_num_threads())))
-    return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes)
+    return _carrier_weights_lanes(weights, intervals_morgans, rate, background_mass, count_band, lanes, is_log_out)
+
+
+@kernel(
+    overloads="i64*11, f64[4], f64[1]:ro, f64, b[1], f64[3]*2, i64[1], f64[3], f64[4], i64, f64[1]*2, f64[2], f64[1], b*2",
+    cache=True, nogil=True,
+)
+def _cavity_span_lane(
+    lane, active, n, span, s, lo, hi, n_sub, keep_span, keep_s, m_sel,
+    log_em, intervals_morgans, rate, is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, mode,
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi,
+):
+    """Run one sample lane of ``_cavity_span_kernel`` (outlined from ``prange``)."""
+    predicted = np.empty((keep_span, keep_s, keep_s), dtype=np.float64)
+    e_all = np.empty((keep_span, keep_s, keep_s), dtype=np.float64)
+    x = np.empty((s, s), dtype=np.float64)
+    x_next = np.empty((s, s), dtype=np.float64)
+    beta = np.empty((s, s), dtype=np.float64)
+    beta_next = np.empty((s, s), dtype=np.float64)
+    e_b = np.empty((s, s), dtype=np.float64)
+    row = np.empty(s, dtype=np.float64)
+    col = np.empty(s, dtype=np.float64)
+    log_e = np.empty((s, s), dtype=np.float64)
+    log_w = np.empty((s, s), dtype=np.float64)
+    log_post = np.empty((s, s), dtype=np.float64)
+    for sample in range(lane, n, active):
+        use_log = bool(is_log[sample]) or has_tiny_edge
+        if not use_log:
+            sym = _is_sample_sym(log_em, sample)
+            if sym and (mode == 0 or mode == 2) and lo > 0:
+                for i in range(s):
+                    for j in range(i + 1, s):
+                        if fwd_in[sample, i, j] != fwd_in[sample, j, i]:
+                            sym = False
+                            break
+                    if not sym:
+                        break
+            if sym and (mode == 1 or mode == 2) and hi < n_sub:
+                for i in range(s):
+                    for j in range(i + 1, s):
+                        if bwd_in[sample, i, j] != bwd_in[sample, j, i]:
+                            sym = False
+                            break
+                    if not sym:
+                        break
+            if mode == 0 or mode == 2:
+                if lo == 0:
+                    _copy_2d(pi_outer, x)
+                else:
+                    _copy_2d(fwd_in[sample], x)
+                for off in range(span):
+                    b = lo + off
+                    if b > 0:
+                        _redraw_forward_inplace(x, pi, r_arr[b], row, col, sym, x_next)
+                        x, x_next = x_next, x
+                    if mode == 2:
+                        _copy_2d(x, predicted[off])
+                        _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_all[off])
+                        _lin_fwd_update(x, e_all[off], sym)
+                    else:
+                        _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
+                        _lin_fwd_update(x, e_b, sym)
+                if mode == 0:
+                    _copy_2d(x, out_state[sample])
+            if mode == 1 or mode == 2:
+                if hi == n_sub:
+                    beta[:, :] = 1.0
+                else:
+                    _copy_2d(bwd_in[sample], beta)
+                sel_ptr = m_sel - 1
+                for off in range(span - 1, -1, -1):
+                    b = lo + off
+                    if mode == 2 and sel_ptr >= 0 and off == sel_offs[sel_ptr]:
+                        for i in range(s):
+                            for j in range(s):
+                                out_cav[sample, sel_ptr, i, j] = predicted[off, i, j] * beta[i, j]
+                        if not _normalize_inplace(out_cav[sample, sel_ptr]):
+                            _copy_2d(pi_outer, out_cav[sample, sel_ptr])
+                        sel_ptr -= 1
+                        if sel_ptr < 0:
+                            break
+                    if (mode == 1 and b > 0) or (mode == 2 and off > 0):
+                        if mode == 2:
+                            _lin_bwd_step(beta, e_all[off], pi, r_arr[b], row, col, sym, x, beta_next)
+                        else:
+                            _extract_linear_e(log_em, sample, off, pi, sym, all_pos_pi, e_b)
+                            _lin_bwd_step(beta, e_b, pi, r_arr[b], row, col, sym, x, beta_next)
+                if mode == 1:
+                    _copy_2d(beta, out_state[sample])
+        else:
+            if mode == 0 or mode == 2:
+                if lo == 0:
+                    for i in range(s):
+                        for j in range(s):
+                            x[i, j] = log_pi[i] + log_pi[j]
+                else:
+                    _copy_2d(fwd_in[sample], x)
+                for off in range(span):
+                    b = lo + off
+                    if b > 0:
+                        x = _redraw_forward_log(x, log_pi, rate * intervals_morgans[b - 1])
+                    if mode == 2:
+                        _copy_2d(x, predicted[off])
+                    _extract_log_e(log_em, sample, off, pi, log_e)
+                    _log_fwd_update(x, log_e, log_pi)
+                if mode == 0:
+                    _copy_2d(x, out_state[sample])
+            if mode == 1 or mode == 2:
+                if hi == n_sub:
+                    beta[:, :] = 0.0
+                else:
+                    _copy_2d(bwd_in[sample], beta)
+                sel_ptr = m_sel - 1
+                for off in range(span - 1, -1, -1):
+                    b = lo + off
+                    if mode == 2 and sel_ptr >= 0 and off == sel_offs[sel_ptr]:
+                        for i in range(s):
+                            for j in range(s):
+                                log_w[i, j] = predicted[off, i, j] + beta[i, j]
+                        lse_w = _lse_2d(log_w)
+                        w_fin = math.isfinite(lse_w)
+                        for i in range(s):
+                            for j in range(s):
+                                out_cav[sample, sel_ptr, i, j] = math.exp(log_w[i, j] - lse_w) if w_fin else pi_outer[i, j]
+                        sel_ptr -= 1
+                        if sel_ptr < 0:
+                            break
+                    if (mode == 1 and b > 0) or (mode == 2 and off > 0):
+                        _extract_log_e(log_em, sample, off, pi, log_e)
+                        _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[b - 1], log_post)
+                if mode == 1:
+                    _copy_2d(beta, out_state[sample])
+
+
+@kernel(
+    overloads="f64[4], f64[1]:ro, i64*3, f64*2, b[1], f64[3]*2, i64[1], f64[3], f64[4], i64*2",
+    cache=True, parallel=True, nogil=True,
+)
+def _cavity_span_kernel(
+    log_em, intervals_morgans, lo, hi, n_sub, rate, background_mass,
+    is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, mode, lanes,
+):
+    """Exact linear/log diploid redraw continuation over sub-bins ``[lo, hi)`` (``log_em`` has shape ``[N, hi-lo, S, S]``)."""
+    n, span, s, _ = log_em.shape
+    if n <= 0 or s <= 0:
+        return
+    pi, log_pi, pi_outer, r_arr, has_tiny_edge, all_pos_pi = _prepare_hmm_params(
+        s, background_mass, intervals_morgans, n_sub, rate
+    )
+    active = min(n, max(1, lanes))
+    keep_span = span if (mode == 2 and span > 0) else 1
+    keep_s = s if (mode == 2 and span > 0) else 1
+    m_sel = len(sel_offs)
+    for lane in prange(active):
+        _cavity_span_lane(
+            np.int64(lane), np.int64(active), np.int64(n), np.int64(span), np.int64(s),
+            np.int64(lo), np.int64(hi), np.int64(n_sub), np.int64(keep_span), np.int64(keep_s), np.int64(m_sel),
+            log_em, intervals_morgans, rate, is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, np.int64(mode),
+            pi, log_pi, pi_outer, r_arr, np.bool_(has_tiny_edge), np.bool_(all_pos_pi),
+        )
+
+
+def _cavity_span_lanes(
+    log_em, intervals_morgans, lo, hi, n_sub, rate, background_mass,
+    is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, mode, lanes,
+):
+    """Exact linear/log diploid redraw continuation over sub-bins ``[lo, hi)`` (``log_em`` has shape ``[N, hi-lo, S, S]``).
+
+    ``mode == 0`` propagates ``fwd_in`` (filtered state after ``lo - 1``; ignored if ``lo == 0``) forward to ``out_state``.
+    ``mode == 1`` propagates ``bwd_in`` (beta after stepping back from ``hi``; ignored if ``hi == n_sub``) backward to ``out_state``.
+    ``mode == 2`` computes normalised cavity weights at sorted offsets ``sel_offs`` into ``out_cav``.
+    """
+    return _cavity_span_kernel(
+        log_em, ro_view(intervals_morgans), int(lo), int(hi), int(n_sub), float(rate), float(background_mass),
+        is_log, fwd_in, bwd_in, sel_offs, out_state, out_cav, int(mode), int(lanes),
+    )
+
+
+_cavity_span_lanes.kernel_declaration = _cavity_span_kernel.kernel_declaration  # type: ignore[attr-defined]
+_cavity_span_lanes.overloads = _cavity_span_kernel.overloads  # type: ignore[attr-defined]
+_cavity_span_lanes.signatures = _cavity_span_kernel.overloads.keys()  # type: ignore[attr-defined]
 
 
 def block_recombination_probability(
@@ -1108,13 +1379,12 @@ def _mix_log_bf(delta, log_stay, log_switch):
 
 
 @kernel(
-    overloads=(
-        "f64[2], f64[4], f64[3], f64[2], none, none, i64*5, f64, f64",
-        "f64[2], f64[4], f64[3], f64[2], b[2]:?, f64[2]:?, i64*5, f64, f64",
-    ),
-    cache=True, inline="always", nogil=True,
+    overloads="f64[2], f64[4], f64[3], f64[2], b[2]:ro, f64[2]:ro, b, i64*5, f64, f64",
+    cache=True, nogil=True,
 )
-def _founder_bin_delta(c_mat, em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c2, sample, u, r, k, s, ls, lsw):
+def _founder_bin_delta(
+    c_mat, em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c2, apply_partner_mask, sample, u, r, k, s, ls, lsw
+):
     """Accumulate (mass, delta_own, delta_mix) for one (sample, sub-bin u, founder r) under cavity ``c_mat``."""
     mass = 0.0
     delta = 0.0
@@ -1130,7 +1400,7 @@ def _founder_bin_delta(c_mat, em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c
             continue
         w_rj = c_mat[r, j] + c_mat[j, r]
         if w_rj > 0.0:
-            if unmasked_sub is not None and em_c2_c2 is not None and j < k and unmasked_sub[j, u]:
+            if apply_partner_mask and j < k and unmasked_sub[j, u]:
                 d_rj = em_unc[sample, u, r] - em_c2_c2[sample, u]
             else:
                 d_rj = em_full[sample, u, r, j] - em_unc[sample, u, j]
@@ -1141,14 +1411,41 @@ def _founder_bin_delta(c_mat, em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c
 
 
 @kernel(
-    overloads=(
-        "f64[4], f64[4], f64[3], f64[2], f64[1], omit(None), omit(None)",
-        "f64[4], f64[4], f64[3], f64[2], f64[1], none, none",
-        "f64[4], f64[4], f64[3], f64[2], f64[1], b[2]:?, f64[2]:?",
-    ),
+    overloads="i64*4, f64[4]*2, f64[3], f64[2], f64[1], b[2]:ro, f64[2]:ro, b, f64[2]*3",
+    cache=True, nogil=True,
+)
+def _cavity_block_stats_bin(
+    b, n, k, s, cavity, em_full, em_unc, em_self_c2, block_recomb, unmasked_sub, em_c2_c2, apply_partner_mask,
+    car_mass, delta_own, delta_mix,
+):
+    """Stream per-founder stats for one bin ``b`` (outlined from ``_cavity_block_stats_kernel`` ``prange``)."""
+    rho = block_recomb[b]
+    ls = np.log1p(-rho)
+    lsw = np.log(rho)
+    for r in range(k):
+        mass = 0.0
+        delta = 0.0
+        mix = 0.0
+        for sample in range(n):
+            m_u, do_u, dm_u = _founder_bin_delta(
+                cavity[sample, b], em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c2,
+                apply_partner_mask, sample, b, r, k, s, ls, lsw,
+            )
+            mass += m_u
+            delta += do_u
+            mix += dm_u
+        car_mass[r, b] = mass
+        delta_own[r, b] = delta
+        delta_mix[r, b] = mix
+
+
+@kernel(
+    overloads="f64[4]*2, f64[3], f64[2], f64[1], b[2]:ro, f64[2]:ro, b",
     cache=True, parallel=True, nogil=True,
 )
-def _cavity_block_stats(cavity, em_full, em_unc, em_self_c2, block_recomb, unmasked_sub=None, em_c2_c2=None):
+def _cavity_block_stats_kernel(
+    cavity, em_full, em_unc, em_self_c2, block_recomb, unmasked_sub, em_c2_c2, apply_partner_mask
+):
     """Stream per-(founder, bin) expected carrier mass, raw delta_own, and recombinant-aware delta_mix (A15-03)."""
     n, bins, s, _ = cavity.shape
     k = s - 1
@@ -1156,27 +1453,29 @@ def _cavity_block_stats(cavity, em_full, em_unc, em_self_c2, block_recomb, unmas
     delta_own = np.zeros((k, bins))
     delta_mix = np.zeros((k, bins))
     for b in prange(bins):
-        rho = block_recomb[b]
-        ls = np.log1p(-rho)
-        lsw = np.log(rho)
-        for r in range(k):
-            mass = 0.0
-            delta = 0.0
-            mix = 0.0
-            for sample in range(n):
-                m_u, do_u, dm_u = _founder_bin_delta(
-                    cavity[sample, b], em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c2, sample, b, r, k, s, ls, lsw
-                )
-                mass += m_u
-                delta += do_u
-                mix += dm_u
-            car_mass[r, b] = mass
-            delta_own[r, b] = delta
-            delta_mix[r, b] = mix
+        _cavity_block_stats_bin(
+            np.int64(b), n, k, s, cavity, em_full, em_unc, em_self_c2, block_recomb,
+            unmasked_sub, em_c2_c2, apply_partner_mask, car_mass, delta_own, delta_mix,
+        )
     return car_mass, delta_own, delta_mix
 
 
-@kernel(overloads="b, f64[2]*4", cache=True, inline="always", nogil=True)
+def _cavity_block_stats(cavity, em_full, em_unc, em_self_c2, block_recomb, unmasked_sub=None, em_c2_c2=None):
+    """Stream per-(founder, bin) expected carrier mass, raw delta_own, and recombinant-aware delta_mix (A15-03)."""
+    apply_pm = unmasked_sub is not None and em_c2_c2 is not None
+    pm_arr = ro_view(unmasked_sub) if apply_pm else ro_view(np.empty((0, 0), dtype=np.bool_))
+    c2_arr = ro_view(em_c2_c2) if apply_pm else ro_view(np.empty((0, 0), dtype=np.float64))
+    return _cavity_block_stats_kernel(
+        cavity, em_full, em_unc, em_self_c2, block_recomb, pm_arr, c2_arr, apply_pm
+    )
+
+
+_cavity_block_stats.kernel_declaration = _cavity_block_stats_kernel.kernel_declaration  # type: ignore[attr-defined]
+_cavity_block_stats.overloads = _cavity_block_stats_kernel.overloads  # type: ignore[attr-defined]
+_cavity_block_stats.signatures = _cavity_block_stats_kernel.overloads.keys()  # type: ignore[attr-defined]
+
+
+@kernel(overloads="b, f64[2]*4", cache=True, nogil=True)
 def _prepare_pair_density(ok_linear, fwd, bwd, pi_outer, out_c):
     """Combine forward/backward messages into a normalized, symmetrized density in ``out_c``."""
     s = len(pi_outer)
@@ -1191,11 +1490,11 @@ def _prepare_pair_density(ok_linear, fwd, bwd, pi_outer, out_c):
     for i in range(s):
         for j in range(s):
             out_c[i, j] = fwd[i, j] + bwd[i, j]
-    _normalise_log_density_inplace(out_c, pi_outer, True)
+    _normalise_log_density_inplace(out_c, pi_outer, np.bool_(True))
     return True
 
 
-@kernel(overloads="b, f64[2]*3, f64[1], f64[2]*2", cache=True, inline="always", nogil=True)
+@kernel(overloads="b, f64[2]*3, f64[1], f64[2]*2", cache=True, nogil=True)
 def _prepare_lr_density(ok_linear, pred_s0, beta_s1, pi_outer, log_pi, l_mat, r_mat):
     """Populate normalized, symmetrized strictly-left ``l_mat`` and strictly-right ``r_mat`` densities."""
     s = len(pi_outer)
@@ -1213,33 +1512,33 @@ def _prepare_lr_density(ok_linear, pred_s0, beta_s1, pi_outer, log_pi, l_mat, r_
         for j in range(s):
             l_mat[i, j] = pred_s0[i, j]
             r_mat[i, j] = beta_s1[i, j] + (log_pi[i] + log_pi[j])
-    _normalise_log_density_inplace(l_mat, pi_outer, True)
-    _normalise_log_density_inplace(r_mat, pi_outer, True)
+    _normalise_log_density_inplace(l_mat, pi_outer, np.bool_(True))
+    _normalise_log_density_inplace(r_mat, pi_outer, np.bool_(True))
     return True
 
 
 @kernel(
     overloads="b, f64[2], f64[2], f64[1], f64[1], f64[2], f64*3, f64[2], f64[2], f64[1], f64[1], f64[2]",
-    cache=True, inline="always", nogil=True,
+    cache=True, nogil=True,
 )
 def _combine_span_cavity(ok_linear, pred_s0, beta_s1, pi, log_pi, pi_outer, rate, d_left, d_right, fwd_u, bwd_u, row_tmp, col_tmp, out_c):
     """Exact whole-block cavity at internal offset ``(d_left, d_right)`` via Li-Stephens semigroup (A15-02)."""
     if ok_linear:
         if d_left > 0.0:
-            _redraw_forward_inplace(pred_s0, pi, -math.expm1(-(rate * d_left)), row_tmp, col_tmp, False, fwd_u)
+            _redraw_forward_inplace(pred_s0, pi, -math.expm1(-(rate * d_left)), row_tmp, col_tmp, np.bool_(False), fwd_u)
         else:
             _copy_2d(pred_s0, fwd_u)
         if d_right > 0.0:
-            _redraw_backward_inplace(beta_s1, pi, -math.expm1(-(rate * d_right)), row_tmp, col_tmp, False, bwd_u)
+            _redraw_backward_inplace(beta_s1, pi, -math.expm1(-(rate * d_right)), row_tmp, col_tmp, np.bool_(False), bwd_u)
         else:
             _copy_2d(beta_s1, bwd_u)
-        return _prepare_pair_density(True, fwd_u, bwd_u, pi_outer, out_c)
+        return _prepare_pair_density(np.bool_(True), fwd_u, bwd_u, pi_outer, out_c)
     lf = _redraw_forward_log(pred_s0, log_pi, rate * d_left)
     lb = _redraw_backward_log(beta_s1, log_pi, rate * d_right)
-    return _prepare_pair_density(False, lf, lb, pi_outer, out_c)
+    return _prepare_pair_density(np.bool_(False), lf, lb, pi_outer, out_c)
 
 
-@kernel(overloads="f64[2], i64[1], i64*3, f64, f64[3], i64, i64", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], i64[1], i64*3, f64, f64[3], i64, i64", cache=True, nogil=True)
 def _accum_excess_mass(mat, cls_members, m0, m1, s, weight, buf, off, a_idx):
     """Accumulate O(|C| * S) weighted symmetrized excess carrier mass for twin class ``[m0, m1)`` on ``mat``."""
     d1, d2, d_arg = -1.0, -1.0, -1
@@ -1272,34 +1571,28 @@ def _accum_excess_mass(mat, cls_members, m0, m1, s, weight, buf, off, a_idx):
                 buf[off, r, a_idx] += weight * 2.0 * (mat[r, j] - other)
 
 
-@kernel(overloads="f64[2], f64[4], f64[3], f64[2], f64[2]:?, b[2]:?, b, i64*5, f64, f64", cache=True, inline="always", nogil=True)
+@kernel(overloads="f64[2], f64[4], f64[3], f64[2], f64[2]:ro, b[2]:ro, b, i64*5, f64, f64", cache=True, inline="always", nogil=True)
 def _partner_bin_delta(
     c_mat, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub, apply_partner_mask, sample, u, r, k, s, ls, lsw
 ):
     """Dispatch ``_founder_bin_delta`` with optional runtime A15-03 unmasked-partner code=2 masking."""
-    if apply_partner_mask:
-        return _founder_bin_delta(c_mat, em_full, em_unc, em_self_c2, partner_unmasked_sub, em_c2_c2, sample, u, r, k, s, ls, lsw)
-    return _founder_bin_delta(c_mat, em_full, em_unc, em_self_c2, None, None, sample, u, r, k, s, ls, lsw)
+    return _founder_bin_delta(
+        c_mat, em_full, em_unc, em_self_c2, partner_unmasked_sub, em_c2_c2, apply_partner_mask, sample, u, r, k, s, ls, lsw
+    )
 
 
 @kernel(
     overloads=(
-        (
-            "i64*7, b, f64[2], f64[2], f64[1], f64[2], f64[1], f64[1]:?, f64, i64[1]*3, f64[4], f64[3], f64[2], "
-            "none, none, f64[1], f64[1], f64[2]*6, f64[1], f64[1], f64[3]*5"
-        ),
-        (
-            "i64*7, b, f64[2], f64[2], f64[1], f64[2], f64[1], f64[1]:?, f64, i64[1]*3, f64[4], f64[3], f64[2], "
-            "b[2]:?, f64[2]:?, f64[1], f64[1], f64[2]*6, f64[1], f64[1], f64[3]*5"
-        ),
+        "i64*7, b, f64[2], f64[2], f64[1], f64[2], f64[1], f64[1]:ro, f64, i64[1]*3, f64[4], f64[3], f64[2], "
+        "b[2]:ro, f64[2]:ro, b, f64[1], f64[1], f64[2]*6, f64[1], f64[1], f64[3]*5"
     ),
     cache=True, nogil=True,
 )
 def _accum_block_rescue(
     sample, off, a_idx, s0, s1, k, s, ok_linear, pred_s0, beta_s1, pi, pi_outer, log_pi,
     intervals_morgans, rate, cls_offsets, mem_offsets, cls_members, em_full, em_unc, em_self_c2,
-    unmasked_sub, em_c2_c2, log_stay, log_switch, l_mat, r_mat, c_mat, fwd_u, bwd_u, c_u, row_tmp, col_tmp,
-    l_buf, r_buf, c_buf, do_buf, dm_buf,
+    unmasked_sub, em_c2_c2, apply_partner_mask, log_stay, log_switch, l_mat, r_mat, c_mat, fwd_u, bwd_u, c_u,
+    row_tmp, col_tmp, l_buf, r_buf, c_buf, do_buf, dm_buf,
 ):
     """Evaluate strictly-left L, strictly-right R, and midpoint whole-block cavity C excess masses plus
     whole-block delta_own / delta_mix for one sample and active block ``b = [s0, s1)`` (A15-02, A15-03)."""
@@ -1351,7 +1644,8 @@ def _accum_block_rescue(
             for idx_m in range(mem_offsets[cls_i], mem_offsets[cls_i + 1]):
                 r = cls_members[idx_m]
                 _, do_u, dm_u = _founder_bin_delta(
-                    c_use, em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c2, sample, u, r, k, s, ls_u, lsw_u
+                    c_use, em_full, em_unc, em_self_c2, unmasked_sub, em_c2_c2, apply_partner_mask,
+                    sample, u, r, k, s, ls_u, lsw_u,
                 )
                 do_buf[off, r, a_idx] += do_u
                 dm_buf[off, r, a_idx] += dm_u
@@ -1431,7 +1725,7 @@ def _rescue_chunk_plan(n, n_sub, s, lanes, per_lane_pred, per_sample_buf):
 
 @kernel(
     overloads="f64[4], i64, f64[1], f64[2], f64[1], b, b, i64[1], f64[3], f64[2]*3, f64[1]*2",
-    cache=True, inline="always", nogil=True,
+    cache=True, nogil=True,
 )
 def _forward_active_linear(log_em, sample, pi, pi_outer, r_arr, sym, all_pos_pi, start_sub_to_active, predicted, x, x_next, e_b, row, col):
     """Linear-space forward sweep storing predicted densities at ``start_sub_to_active`` boundaries."""
@@ -1450,7 +1744,7 @@ def _forward_active_linear(log_em, sample, pi, pi_outer, r_arr, sym, all_pos_pi,
 
 
 @kernel(
-    overloads="f64[4], i64, f64[1], f64[1], f64[1]:?, f64, i64[1], f64[3], f64[2]*2",
+    overloads="f64[4], i64, f64[1], f64[1], f64[1]:ro, f64, i64[1], f64[3], f64[2]*2",
     cache=True, nogil=True,
 )
 def _forward_active_log(log_em, sample, pi, log_pi, intervals_morgans, rate, start_sub_to_active, predicted, x, log_e):
@@ -1470,7 +1764,7 @@ def _forward_active_log(log_em, sample, pi, log_pi, intervals_morgans, rate, sta
 
 
 @kernel(
-    overloads="b, b, i64*2, f64[2]*2, f64[1]*2, f64[1]:?, f64, f64[1]*3, f64[3]*2",
+    overloads="b, b, i64*2, f64[2]*2, f64[1]*2, f64[1]:ro, f64, f64[1]*3, f64[3]*2",
     cache=True, nogil=True,
 )
 def _propagate_span_cavity(is_lin, sym, s0, span, pred_s0, beta_s1, pi, r_arr, intervals_morgans, rate, log_pi, row, col, fwd_sub, bwd_sub):
@@ -1493,8 +1787,8 @@ def _propagate_span_cavity(is_lin, sym, s0, span, pred_s0, beta_s1, pi, r_arr, i
 
 
 @kernel(
-    overloads="f64[2], f64[4], f64[3], f64[2], f64[2]:?, b[2]:?, b, i64*2, f64*3, b, i64[1]*3, i64*4, f64[3]*4",
-    cache=True, inline="always", nogil=True,
+    overloads="f64[2], f64[4], f64[3], f64[2], f64[2]:ro, b[2]:ro, b, i64*2, f64*3, b, i64[1]*3, i64*4, f64[3]*4",
+    cache=True, nogil=True,
 )
 def _wb_accum_c_stats(
     c_mat, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub, apply_partner_mask,
@@ -1524,7 +1818,7 @@ def _wb_accum_c_stats(
 
 
 @kernel(
-    overloads="f64[2], i8[2], f64[3], b[2], f64[3], f64[1], b[1], b[2]:?, b, i8[1], f64, i64*8, i64[2], b[1], f64[1], i64, f64[2]",
+    overloads="f64[2], i8[2]:ro, f64[3], b[2], f64[3], f64[1], b[1], b[2]:ro, b, i8[1], f64, i64*8, i64[2], b[1], f64[1], i64, f64[2]",
     cache=True, nogil=True,
 )
 def _wb_accum_site_flip(
@@ -1580,25 +1874,155 @@ def _wb_accum_site_flip(
 
 @kernel(
     overloads=(
-        "f64[4], f64[4], f64[3], f64[2], f64[2]:?, b[2]:?, b, f64[1]*2, f64[1]:?, f64*2, i64[1]*2, "
-        "b[1], i64[2], b, b, i8[2], f64[3], b[2], f64[3], i64[1]*2, b[2], f64, i64"
+        "i64*10, b*5, f64*2, f64[4]*2, f64[3], f64[2], f64[2]:ro, b[2]:ro, f64[1], f64[1]:ro, "
+        "i64[1]*2, i64[1]*6, i64[2], b[1], f64[1], b[1], i8[1], i8[2]:ro, f64[3], b[2], f64[3], "
+        "i64[1]*2, f64[1]*2, f64[2], f64[1]*3, f64[4], f64[3]*6, f64[2]"
+    ),
+    cache=True, nogil=True,
+)
+def _wb_rescue_engine_lane(
+    lane, base, count, lane_count, n_sub, k, s, n_active, n_flip_sites_total, span_alloc,
+    apply_partner_mask, eval_all_rows, midpoint_c, has_tiny_edge, all_pos_pi,
+    rate, tiny,
+    log_em, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+    sub_weights, intervals_morgans, blk_sub_starts, blk_sub_stops,
+    active_idx, start_sub_to_active, end_sub_to_active, cls_offsets, mem_offsets, cls_members,
+    cell_site_off, blk_has_flip, background, informative, pair_term,
+    h, gl, obs, law, sub_starts, sub_stops,
+    pi, log_pi, pi_outer, r_arr, log_stay, log_switch,
+    predicted_all, l_buf, r_buf, c_buf, cm_buf, do_buf, dm_buf, flip_buf,
+):
+    """Run one sample lane of ``_wb_rescue_engine_kernel`` (outlined from ``prange`` to bypass Parfor overhead)."""
+    predicted = predicted_all[lane]
+    fwd_sub = np.empty((span_alloc, s, s), dtype=np.float64)
+    bwd_sub = np.empty((span_alloc, s, s), dtype=np.float64)
+    x = np.empty((s, s), dtype=np.float64)
+    x_next = np.empty((s, s), dtype=np.float64)
+    beta = np.empty((s, s), dtype=np.float64)
+    beta_next = np.empty((s, s), dtype=np.float64)
+    e_b = np.empty((s, s), dtype=np.float64)
+    l_mat = np.empty((s, s), dtype=np.float64)
+    r_mat = np.empty((s, s), dtype=np.float64)
+    c_mat = np.empty((s, s), dtype=np.float64)
+    log_e = np.empty((s, s), dtype=np.float64)
+    log_post = np.empty((s, s), dtype=np.float64)
+    row = np.empty(s, dtype=np.float64)
+    col = np.empty(s, dtype=np.float64)
+    terms = np.empty(_EMISSION_TERMS, dtype=np.float64)
+    row_w_active = np.empty(k, dtype=np.bool_)
+    for off in range(lane, count, lane_count):
+        sample = base + off
+        ok = not has_tiny_edge
+        sym = _is_sample_sym(log_em, sample) if ok else False
+        if ok:
+            ok = _forward_active_linear(
+                log_em, sample, pi, pi_outer, r_arr, sym, all_pos_pi, start_sub_to_active, predicted, x, x_next, e_b, row, col
+            )
+        for pass_mode in range(2):
+            if (pass_mode == 0 and not ok) or (pass_mode == 1 and ok):
+                continue
+            is_lin = pass_mode == 0
+            for a_i in range(n_active):
+                for r in range(k):
+                    l_buf[off, r, a_i] = 0.0
+                    r_buf[off, r, a_i] = 0.0
+                    c_buf[off, r, a_i] = 0.0
+                    do_buf[off, r, a_i] = 0.0
+                    dm_buf[off, r, a_i] = 0.0
+                    if not midpoint_c:
+                        cm_buf[off, r, a_i] = 0.0
+            if n_flip_sites_total > 0:
+                for idx_f in range(n_flip_sites_total):
+                    flip_buf[off, idx_f] = 0.0
+            if is_lin:
+                beta[:, :] = 1.0
+            else:
+                _forward_active_log(log_em, sample, pi, log_pi, intervals_morgans, rate, start_sub_to_active, predicted, x, log_e)
+                beta[:, :] = 0.0
+            for u in range(n_sub - 1, -1, -1):
+                a_hit = end_sub_to_active[u]
+                if a_hit >= 0:
+                    b_hit = active_idx[a_hit]
+                    s0, s1 = blk_sub_starts[b_hit], blk_sub_stops[b_hit]
+                    if midpoint_c:
+                        step_ok = _accum_block_rescue(
+                            sample, off, a_hit, s0, s1, k, s, is_lin, predicted[a_hit], beta, pi, pi_outer,
+                            log_pi, intervals_morgans, rate, cls_offsets, mem_offsets, cls_members, em_full,
+                            em_unc, em_self_c2, partner_unmasked_sub, em_c2_c2, apply_partner_mask,
+                            log_stay, log_switch, l_mat, r_mat, c_mat, fwd_sub[0], bwd_sub[0], log_e,
+                            row, col, l_buf, r_buf, c_buf, do_buf, dm_buf,
+                        )
+                        if is_lin and not step_ok:
+                            ok = False
+                            break
+                    else:
+                        span = s1 - s0
+                        if not _propagate_span_cavity(
+                            is_lin, sym, s0, span, predicted[a_hit], beta, pi, r_arr, intervals_morgans, rate, log_pi, row, col, fwd_sub, bwd_sub
+                        ):
+                            ok = False
+                            break
+                        if not eval_all_rows:
+                            if not _prepare_lr_density(is_lin, fwd_sub[0], bwd_sub[span - 1], pi_outer, log_pi, l_mat, r_mat):
+                                ok = False
+                                break
+                            for cls_i in range(cls_offsets[a_hit], cls_offsets[a_hit + 1]):
+                                m0, m1 = mem_offsets[cls_i], mem_offsets[cls_i + 1]
+                                _accum_excess_mass(l_mat, cls_members, m0, m1, s, 1.0, l_buf, off, a_hit)
+                                _accum_excess_mass(r_mat, cls_members, m0, m1, s, 1.0, r_buf, off, a_hit)
+                        w_tot = 0.0
+                        for m_i in range(span):
+                            w_tot += sub_weights[s0 + m_i]
+                        if w_tot <= 0.0:
+                            w_tot = 1.0
+                        blk_f0 = sub_starts[s0] if blk_has_flip[a_hit] else 0
+                        for m_i in range(span):
+                            u_sub = s0 + m_i
+                            if not _prepare_pair_density(is_lin, fwd_sub[m_i], bwd_sub[m_i], pi_outer, c_mat):
+                                ok = False
+                                break
+                            _wb_accum_c_stats(
+                                c_mat, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+                                apply_partner_mask, sample, u_sub, log_stay[u_sub], log_switch[u_sub],
+                                sub_weights[u_sub] / w_tot, eval_all_rows, cls_offsets, mem_offsets,
+                                cls_members, a_hit, s, k, off, c_buf, cm_buf, do_buf, dm_buf,
+                            )
+                            if blk_has_flip[a_hit]:
+                                _wb_accum_site_flip(
+                                    c_mat, h, gl, obs, law, background, informative, partner_unmasked_sub,
+                                    apply_partner_mask, pair_term, tiny, sample, u_sub, sub_starts[u_sub],
+                                    sub_stops[u_sub], blk_f0, a_hit, s, k, cell_site_off, row_w_active,
+                                    terms, off, flip_buf,
+                                )
+                        if is_lin and not ok:
+                            break
+                if u:
+                    if is_lin:
+                        if (
+                            not _extract_linear_e(log_em, sample, u, pi, sym, all_pos_pi, e_b)
+                            or not _lin_bwd_step(beta, e_b, pi, r_arr[u], row, col, sym, x, beta_next)
+                        ):
+                            ok = False
+                            break
+                    else:
+                        _extract_log_e(log_em, sample, u, pi, log_e)
+                        _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[u - 1], log_post)
+
+
+@kernel(
+    overloads=(
+        "f64[4], f64[4], f64[3], f64[2], f64[2]:ro, b[2]:ro, b, f64[1]*2, f64[1]:ro, f64*2, i64[1]*2, "
+        "b[1], i64[2], b, b, i8[2]:ro, f64[3], b[2], f64[3], i64[1]*2, b[2], f64, i64, f64[1], b"
     ),
     cache=True, parallel=True, nogil=True,
 )
-def _wb_rescue_engine_lanes(
+def _wb_rescue_engine_kernel(
     log_em, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub, apply_partner_mask,
     sub_recomb, sub_weights, intervals_morgans, rate, background_mass, blk_sub_starts, blk_sub_stops,
     active_blocks, class_id, eval_all_rows, midpoint_c, h, gl, obs, law, sub_starts, sub_stops,
-    eval_flip_mask, site_flip_floor, lanes,
+    eval_flip_mask, site_flip_floor, lanes, ext_flip_acc, use_ext_flip,
 ):
-    """Unified streaming whole-block cavity rescue and relapse engine (zero third 4D tensor).
-
-    Runs per-thread sample lanes with shared upper-triangle linear/log diploid redraw sweeps and reduces
-    chunk buffers in strictly ascending sample order. ``midpoint_c=True`` computes excess ``C`` at the
-    block midpoint (legacy ``_cavity_block_rescue_lanes`` contract); ``midpoint_c=False`` computes
-    ``sub_weights``-weighted per-sub-bin ``C``, optional all-row relapse ``cm_wb``, and optional fused
-    site-flip opposition ``pos_flip_excess`` (v4.45 M-B06).
-    """
+    """Unified streaming whole-block cavity rescue and relapse engine (single canonical overload)."""
     n, n_sub, s, _ = log_em.shape
     k = s - 1 if s > 1 else 0
     n_blk = len(blk_sub_starts)
@@ -1620,7 +2044,7 @@ def _wb_rescue_engine_lanes(
 
     cell_site_off = np.full((k, n_active), -1, dtype=np.int64)
     blk_has_flip = np.zeros(n_active, dtype=np.bool_)
-    n_flip_sites_total = 0
+    n_flip_sites_total = np.int64(0)
     if not midpoint_c:
         for a_idx in range(n_active):
             b = active_idx[a_idx]
@@ -1631,7 +2055,7 @@ def _wb_rescue_engine_lanes(
                 if eval_flip_mask[r, b]:
                     blk_has_flip[a_idx] = True
                     cell_site_off[r, a_idx] = n_flip_sites_total
-                    n_flip_sites_total += blk_len
+                    n_flip_sites_total = np.int64(n_flip_sites_total + blk_len)
 
     if n_flip_sites_total > 0:
         length = h.shape[1]
@@ -1645,7 +2069,7 @@ def _wb_rescue_engine_lanes(
                 bg_s, inf_s = _panel_site_freq(h, site, k)
                 background[site] = bg_s
                 informative[site] = inf_s
-        site_flip_acc = np.zeros(n_flip_sites_total, dtype=np.float64)
+        site_flip_acc = np.zeros(1 if use_ext_flip else n_flip_sites_total, dtype=np.float64)
     else:
         background = np.zeros(1, dtype=np.float64)
         informative = np.zeros(1, dtype=np.bool_)
@@ -1678,125 +2102,21 @@ def _wb_rescue_engine_lanes(
         count = min(n, base + chunk) - base
         lane_count = min(count, lane_cap)
         for lane in prange(lane_count):
-            predicted = predicted_all[lane]
-            fwd_sub = np.empty((span_alloc, s, s), dtype=np.float64)
-            bwd_sub = np.empty((span_alloc, s, s), dtype=np.float64)
-            x = np.empty((s, s), dtype=np.float64)
-            x_next = np.empty((s, s), dtype=np.float64)
-            beta = np.empty((s, s), dtype=np.float64)
-            beta_next = np.empty((s, s), dtype=np.float64)
-            e_b = np.empty((s, s), dtype=np.float64)
-            l_mat = np.empty((s, s), dtype=np.float64)
-            r_mat = np.empty((s, s), dtype=np.float64)
-            c_mat = np.empty((s, s), dtype=np.float64)
-            log_e = np.empty((s, s), dtype=np.float64)
-            log_post = np.empty((s, s), dtype=np.float64)
-            row = np.empty(s, dtype=np.float64)
-            col = np.empty(s, dtype=np.float64)
-            terms = np.empty(_EMISSION_TERMS, dtype=np.float64)
-            row_w_active = np.empty(k, dtype=np.bool_)
-            for off in range(lane, count, lane_count):
-                sample = base + off
-                ok = not has_tiny_edge
-                sym = _is_sample_sym(log_em, sample) if ok else False
-                if ok:
-                    ok = _forward_active_linear(log_em, sample, pi, pi_outer, r_arr, sym, all_pos_pi, start_sub_to_active, predicted, x, x_next, e_b, row, col)
-                for pass_mode in range(2):
-                    if (pass_mode == 0 and not ok) or (pass_mode == 1 and ok):
-                        continue
-                    is_lin = pass_mode == 0
-                    for a_i in range(n_active):
-                        for r in range(k):
-                            l_buf[off, r, a_i] = 0.0
-                            r_buf[off, r, a_i] = 0.0
-                            c_buf[off, r, a_i] = 0.0
-                            do_buf[off, r, a_i] = 0.0
-                            dm_buf[off, r, a_i] = 0.0
-                            if not midpoint_c:
-                                cm_buf[off, r, a_i] = 0.0
-                    if n_flip_sites_total > 0:
-                        for idx_f in range(n_flip_sites_total):
-                            flip_buf[off, idx_f] = 0.0
-                    if is_lin:
-                        beta[:, :] = 1.0
-                    else:
-                        _forward_active_log(log_em, sample, pi, log_pi, intervals_morgans, rate, start_sub_to_active, predicted, x, log_e)
-                        beta[:, :] = 0.0
-                    for u in range(n_sub - 1, -1, -1):
-                        a_hit = end_sub_to_active[u]
-                        if a_hit >= 0:
-                            b_hit = active_idx[a_hit]
-                            s0, s1 = blk_sub_starts[b_hit], blk_sub_stops[b_hit]
-                            if midpoint_c:
-                                if apply_partner_mask:
-                                    step_ok = _accum_block_rescue(
-                                        sample, off, a_hit, s0, s1, k, s, is_lin, predicted[a_hit], beta, pi, pi_outer,
-                                        log_pi, intervals_morgans, rate, cls_offsets, mem_offsets, cls_members, em_full,
-                                        em_unc, em_self_c2, partner_unmasked_sub, em_c2_c2, log_stay, log_switch, l_mat,
-                                        r_mat, c_mat, fwd_sub[0], bwd_sub[0], log_e, row, col, l_buf, r_buf, c_buf, do_buf, dm_buf,
-                                    )
-                                else:
-                                    step_ok = _accum_block_rescue(
-                                        sample, off, a_hit, s0, s1, k, s, is_lin, predicted[a_hit], beta, pi, pi_outer,
-                                        log_pi, intervals_morgans, rate, cls_offsets, mem_offsets, cls_members, em_full,
-                                        em_unc, em_self_c2, None, None, log_stay, log_switch, l_mat, r_mat, c_mat,
-                                        fwd_sub[0], bwd_sub[0], log_e, row, col, l_buf, r_buf, c_buf, do_buf, dm_buf,
-                                    )
-                                if is_lin and not step_ok:
-                                    ok = False
-                                    break
-                            else:
-                                span = s1 - s0
-                                if not _propagate_span_cavity(
-                                    is_lin, sym, s0, span, predicted[a_hit], beta, pi, r_arr, intervals_morgans, rate, log_pi, row, col, fwd_sub, bwd_sub
-                                ):
-                                    ok = False
-                                    break
-                                if not eval_all_rows:
-                                    if not _prepare_lr_density(is_lin, fwd_sub[0], bwd_sub[span - 1], pi_outer, log_pi, l_mat, r_mat):
-                                        ok = False
-                                        break
-                                    for cls_i in range(cls_offsets[a_hit], cls_offsets[a_hit + 1]):
-                                        m0, m1 = mem_offsets[cls_i], mem_offsets[cls_i + 1]
-                                        _accum_excess_mass(l_mat, cls_members, m0, m1, s, 1.0, l_buf, off, a_hit)
-                                        _accum_excess_mass(r_mat, cls_members, m0, m1, s, 1.0, r_buf, off, a_hit)
-                                w_tot = 0.0
-                                for m_i in range(span):
-                                    w_tot += sub_weights[s0 + m_i]
-                                if w_tot <= 0.0:
-                                    w_tot = 1.0
-                                blk_f0 = sub_starts[s0] if blk_has_flip[a_hit] else 0
-                                for m_i in range(span):
-                                    u_sub = s0 + m_i
-                                    if not _prepare_pair_density(is_lin, fwd_sub[m_i], bwd_sub[m_i], pi_outer, c_mat):
-                                        ok = False
-                                        break
-                                    _wb_accum_c_stats(
-                                        c_mat, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
-                                        apply_partner_mask, sample, u_sub, log_stay[u_sub], log_switch[u_sub],
-                                        sub_weights[u_sub] / w_tot, eval_all_rows, cls_offsets, mem_offsets,
-                                        cls_members, a_hit, s, k, off, c_buf, cm_buf, do_buf, dm_buf,
-                                    )
-                                    if blk_has_flip[a_hit]:
-                                        _wb_accum_site_flip(
-                                            c_mat, h, gl, obs, law, background, informative, partner_unmasked_sub,
-                                            apply_partner_mask, pair_term, tiny, sample, u_sub, sub_starts[u_sub],
-                                            sub_stops[u_sub], blk_f0, a_hit, s, k, cell_site_off, row_w_active,
-                                            terms, off, flip_buf,
-                                        )
-                                if is_lin and not ok:
-                                    break
-                        if u:
-                            if is_lin:
-                                if (
-                                    not _extract_linear_e(log_em, sample, u, pi, sym, all_pos_pi, e_b)
-                                    or not _lin_bwd_step(beta, e_b, pi, r_arr[u], row, col, sym, x, beta_next)
-                                ):
-                                    ok = False
-                                    break
-                            else:
-                                _extract_log_e(log_em, sample, u, pi, log_e)
-                                _log_bwd_step(beta, log_e, log_pi, rate * intervals_morgans[u - 1], log_post)
+            _wb_rescue_engine_lane(
+                np.int64(lane), np.int64(base), np.int64(count), np.int64(lane_count),
+                np.int64(n_sub), np.int64(k), np.int64(s), np.int64(n_active),
+                np.int64(n_flip_sites_total), np.int64(span_alloc),
+                np.bool_(apply_partner_mask), np.bool_(eval_all_rows), np.bool_(midpoint_c),
+                np.bool_(has_tiny_edge), np.bool_(all_pos_pi),
+                rate, tiny,
+                log_em, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub,
+                sub_weights, intervals_morgans, blk_sub_starts, blk_sub_stops,
+                active_idx, start_sub_to_active, end_sub_to_active, cls_offsets, mem_offsets, cls_members,
+                cell_site_off, blk_has_flip, background, informative, pair_term,
+                h, gl, obs, law, sub_starts, sub_stops,
+                pi, log_pi, pi_outer, r_arr, log_stay, log_switch,
+                predicted_all, l_buf, r_buf, c_buf, cm_buf, do_buf, dm_buf, flip_buf,
+            )
         for off in range(count):
             for a_idx in range(n_active):
                 b = active_idx[a_idx]
@@ -1809,10 +2129,14 @@ def _wb_rescue_engine_lanes(
                     out_do[r, b] += do_buf[off, r, a_idx]
                     out_dm[r, b] += dm_buf[off, r, a_idx]
             if n_flip_sites_total > 0:
-                for idx_f in range(n_flip_sites_total):
-                    site_flip_acc[idx_f] += flip_buf[off, idx_f]
+                if use_ext_flip:
+                    for idx_f in range(n_flip_sites_total):
+                        ext_flip_acc[idx_f] += flip_buf[off, idx_f]
+                else:
+                    for idx_f in range(n_flip_sites_total):
+                        site_flip_acc[idx_f] += flip_buf[off, idx_f]
 
-    if n_flip_sites_total > 0:
+    if n_flip_sites_total > 0 and not use_ext_flip:
         for a_idx in range(n_active):
             if not blk_has_flip[a_idx]:
                 continue
@@ -1831,20 +2155,37 @@ def _wb_rescue_engine_lanes(
     return out_l, out_r, out_c, out_cm, out_do, out_dm, out_pos_flip
 
 
-@kernel(
-    overloads=(
-        (
-            "f64[4], f64[4], f64[3], f64[2], f64[1], f64[1]:?, f64, f64, i64[1], i64[1], b[1], i64[2], i64, "
-            "omit(None), omit(None)"
-        ),
-        "f64[4], f64[4], f64[3], f64[2], f64[1], f64[1]:?, f64, f64, i64[1], i64[1], b[1], i64[2], i64, none, none",
-        (
-            "f64[4], f64[4], f64[3], f64[2], f64[1], f64[1]:?, f64, f64, i64[1], i64[1], b[1], i64[2], i64, "
-            "b[2]:?, f64[2]:?"
-        ),
-    ),
-    cache=True, nogil=True,
-)
+def _wb_rescue_engine_lanes(
+    log_em, em_full, em_unc, em_self_c2, em_c2_c2, partner_unmasked_sub, apply_partner_mask,
+    sub_recomb, sub_weights, intervals_morgans, rate, background_mass, blk_sub_starts, blk_sub_stops,
+    active_blocks, class_id, eval_all_rows, midpoint_c, h, gl, obs, law, sub_starts, sub_stops,
+    eval_flip_mask, site_flip_floor, lanes, ext_flip_acc=None,
+):
+    """Unified streaming whole-block cavity rescue and relapse engine (zero third 4D tensor).
+
+    Runs per-thread sample lanes with shared upper-triangle linear/log diploid redraw sweeps and reduces
+    chunk buffers in strictly ascending sample order. ``midpoint_c=True`` computes excess ``C`` at the
+    block midpoint (legacy ``_cavity_block_rescue_lanes`` contract); ``midpoint_c=False`` computes
+    ``sub_weights``-weighted per-sub-bin ``C``, optional all-row relapse ``cm_wb``, and optional fused
+    site-flip opposition ``pos_flip_excess`` (v4.45 M-B06).
+    """
+    use_ext_flip = ext_flip_acc is not None
+    ext_arr = ext_flip_acc if use_ext_flip else np.empty(0, dtype=np.float64)
+    return _wb_rescue_engine_kernel(
+        log_em, em_full, em_unc, em_self_c2, ro_view(em_c2_c2), ro_view(partner_unmasked_sub),
+        bool(apply_partner_mask), sub_recomb, sub_weights, ro_view(intervals_morgans),
+        float(rate), float(background_mass), blk_sub_starts, blk_sub_stops,
+        active_blocks, class_id, bool(eval_all_rows), bool(midpoint_c),
+        ro_view(h), gl, obs, law, sub_starts, sub_stops,
+        eval_flip_mask, float(site_flip_floor), int(lanes), ext_arr, use_ext_flip,
+    )
+
+
+_wb_rescue_engine_lanes.kernel_declaration = _wb_rescue_engine_kernel.kernel_declaration  # type: ignore[attr-defined]
+_wb_rescue_engine_lanes.overloads = _wb_rescue_engine_kernel.overloads  # type: ignore[attr-defined]
+_wb_rescue_engine_lanes.signatures = _wb_rescue_engine_kernel.overloads.keys()  # type: ignore[attr-defined]
+
+
 def _cavity_block_rescue_lanes(
     log_em, em_full, em_unc, em_self_c2, sub_recomb, intervals_morgans, rate, background_mass,
     blk_sub_starts, blk_sub_stops, active_blocks, class_id, lanes, unmasked_sub=None, em_c2_c2=None,
@@ -1856,19 +2197,20 @@ def _cavity_block_rescue_lanes(
     ef3 = np.empty((0, 0, 0), dtype=np.float64)
     eb2 = np.empty((0, 0), dtype=np.bool_)
     ei1 = np.empty(0, dtype=np.int64)
-    if unmasked_sub is not None and em_c2_c2 is not None:
-        out_l, out_r, out_c, _, out_do, out_dm, _ = _wb_rescue_engine_lanes(
-            log_em, em_full, em_unc, em_self_c2, em_c2_c2, unmasked_sub, np.bool_(True), sub_recomb, ef1,
-            intervals_morgans, rate, background_mass, blk_sub_starts, blk_sub_stops, active_blocks,
-            class_id, np.bool_(False), np.bool_(True), eh, ef3, eb2, ef3, ei1, ei1, eb2, 0.0, lanes,
-        )
-        return out_l, out_r, out_c, out_do, out_dm
+    apply_pm = unmasked_sub is not None and em_c2_c2 is not None
+    c2_arr = em_c2_c2 if apply_pm else np.empty((0, 0), dtype=np.float64)
+    pm_arr = unmasked_sub if apply_pm else eb2
     out_l, out_r, out_c, _, out_do, out_dm, _ = _wb_rescue_engine_lanes(
-        log_em, em_full, em_unc, em_self_c2, np.empty((0, 0), dtype=np.float64), eb2, np.bool_(False), sub_recomb, ef1,
+        log_em, em_full, em_unc, em_self_c2, c2_arr, pm_arr, apply_pm, sub_recomb, ef1,
         intervals_morgans, rate, background_mass, blk_sub_starts, blk_sub_stops, active_blocks,
-        class_id, np.bool_(False), np.bool_(True), eh, ef3, eb2, ef3, ei1, ei1, eb2, 0.0, lanes,
+        class_id, False, True, eh, ef3, eb2, ef3, ei1, ei1, eb2, 0.0, lanes,
     )
     return out_l, out_r, out_c, out_do, out_dm
+
+
+_cavity_block_rescue_lanes.kernel_declaration = _wb_rescue_engine_kernel.kernel_declaration  # type: ignore[attr-defined]
+_cavity_block_rescue_lanes.overloads = _wb_rescue_engine_kernel.overloads  # type: ignore[attr-defined]
+_cavity_block_rescue_lanes.signatures = _wb_rescue_engine_kernel.overloads.keys()  # type: ignore[attr-defined]
 
 
 def _cavity_block_rescue(
@@ -1890,26 +2232,30 @@ def _cavity_block_rescue(
     """Compute per-(founder, block) strictly-left, strictly-right, and whole-block cavity excess masses
     plus whole-block ``delta_own`` and ``delta_mix``."""
     lanes = min(int(log_em.shape[0]), max(1, int(get_num_threads())))
-    ef1 = np.empty(0, dtype=np.float64)
-    eh = np.empty((0, 0), dtype=np.int8)
-    ef3 = np.empty((0, 0, 0), dtype=np.float64)
-    eb2 = np.empty((0, 0), dtype=np.bool_)
-    ei1 = np.empty(0, dtype=np.int64)
-    apply_pm = unmasked_sub is not None and em_c2_c2 is not None
-    c2_arr = em_c2_c2 if apply_pm else np.empty((0, 0), dtype=np.float64)
-    pm_arr = unmasked_sub if apply_pm else eb2
-    out_l, out_r, out_c, _, out_do, out_dm, _ = _wb_rescue_engine_lanes(
-        log_em, em_full, em_unc, em_self_c2, c2_arr, pm_arr, apply_pm, sub_recomb, ef1,
-        intervals_morgans, float(rate), float(background_mass), blk_sub_starts, blk_sub_stops,
-        active_blocks, class_id, False, True, eh, ef3, eb2, ef3, ei1, ei1, eb2, 0.0, lanes,
+    return _cavity_block_rescue_lanes(
+        log_em, em_full, em_unc, em_self_c2, sub_recomb, intervals_morgans, rate, background_mass,
+        blk_sub_starts, blk_sub_stops, active_blocks, class_id, lanes, unmasked_sub, em_c2_c2,
     )
-    return out_l, out_r, out_c, out_do, out_dm
 
 
 def cavity_workspace_bytes(samples: int, sites: int, blocks: int, founders: int, threads: int = 1) -> int:
-    """Peak additional bytes of the cavity-zipper HMM: GL, float64[N, L, 2] cohort law and mask slices,
-    em_full and cav (two N x B_sub x S x S arrays, zero third 4D tensor), em_unc, thread forward buffers
-    and refit outputs."""
+    """Pinned legacy upper-bound workspace estimate for the cavity-zipper HMM (in bytes).
+
+    Accounts for GL + cohort-law + mask slices, two ``(N, B_sub, S, S)`` 4D grids (``em_full`` and ``cav``),
+    ``em_unc`` + ``em_self_c2`` (``s + 1``), one ``(B_sub, S, S)`` buffer per active thread, and refit outputs.
+
+    Note (AUDIT-02:155): the exact formula below is pinned by
+    ``test_b171_cavity_workspace_bytes_includes_cohort_law_and_b_sub`` and
+    ``test_b172_cavity_workspace_bytes_preserved`` and is intentionally preserved verbatim for compatibility.
+    Relative to the legacy unchunked peak it omits ``em_c2_c2`` (``s + 1`` vs ``s + 2``), the second per-lane
+    scratch buffer (``predicted`` + ``e_all`` in ``_carrier_weights_lanes``, ``1x`` vs ``2x``), and concurrent
+    ``site_posterior`` scratch (``~21 MB/thread``, ``~1.6 GB`` at ``T=76, N=2500, K=30`` after v4.47.0
+    factorization; ``~13.3 GB`` combined unchunked gap prior to v4.47.0). In v4.47.0 both ``gap_refit``
+    (``I47-12b``) and ``context_refit`` (``I47-13f``) stream 4D cavity grids in sample chunks bounded by
+    ``256 MiB``, cutting actual 4D grid RAM from ``153.8 GB`` / ``76.9 GB`` to ``<= 256 MiB`` and
+    ``_carrier_weights_lanes`` peak scratch at ``B_sub=4000, K=30, T=76`` from ``4.67 GB`` to ``~234.6 MiB``
+    (``include_em_full=True``, ``c_s=4``) or ``~469.2 MiB`` (``include_em_full=False``, ``c_s=8``).
+    """
     s = int(founders) + 1
     active = min(int(samples), max(1, int(threads)))
     slices = int(samples) * int(sites) * (3 * 8 + 2 * 8 + 1)

@@ -56,8 +56,13 @@ loses a whole switch, so the ratio rule keeps such a crossover in the rows even
 when the recombinant lineage is the majority (one unsequenced F1 can parent
 half of an F2 cohort). Score changes are not used to classify samples. The
 first acceptable candidate is applied, every message is recomputed, and the
-search repeats until no candidate is acceptable; each accepted move lowers the
-painted switch total, so the search terminates. When another acceptable candidate
+search repeats until no candidate is acceptable or
+``label_continuity_max_moves`` (default 256) moves have been accepted; each
+accepted move lowers the painted switch total, so the search terminates. At
+the move cap, one screen pass checks whether any candidate still reaches the
+label-level screen threshold and, if so, records
+``painting.relabel_move_budget`` without setting ``check_budget_reached`` (a
+screen-level check, distinct from full-model acceptance). When another acceptable candidate
 of the same tie class would relabel differently (a competing repair the gains
 cannot order), neither is applied and the search goes on with the next class. Only singleton, anchored
 trajectory classes move; pooled duplicate rows and BACKGROUND keep their
@@ -79,6 +84,7 @@ batches rebuild their part emissions in each pass.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Callable
 
 import numpy as np
@@ -96,6 +102,8 @@ from .parameters import PaintingParameters
 from .states import build_bins, build_states
 from .transitions import copying_transitions, edge_morgans
 from ..shared.observation import coded_source
+
+_TRIAL_MAPS_BUDGET_BYTES = 256 << 20
 
 # Supported layouts for typed stage routes.
 _OVERLOADS = overload_table(
@@ -1170,7 +1178,26 @@ def _relabel_linked(
     def decoded_changes(trials, current):
         """Painted-switch changes of every trial labelling against ``current``; each batch's part emissions are
         obtained once for all of them."""
-        trial_maps = [_state_maps(trial, n_states) for trial in trials]
+        if not trials:
+            return []
+        map_bytes = (len(links) + 1) * (n_states * n_states) * np.dtype(np.int64).itemsize
+        map_cap = max(1, _TRIAL_MAPS_BUDGET_BYTES // max(1, map_bytes)) if map_bytes else len(trials)
+        trial_maps = [_state_maps(trial, n_states) for trial in trials] if len(trials) <= map_cap else None
+        trial_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+
+        def _get_trial_map(idx: int) -> np.ndarray:
+            if trial_maps is not None:
+                return trial_maps[idx]
+            hit = trial_cache.get(idx)
+            if hit is not None:
+                trial_cache.move_to_end(idx)
+                return hit
+            built = _state_maps(trials[idx], n_states)
+            trial_cache[idx] = built
+            if len(trial_cache) > map_cap:
+                trial_cache.popitem(last=False)
+            return built
+
         changes = [np.zeros_like(current) for _ in trials]
         # Several candidates of a batch are decoded in one call (their relabelled emissions stacked along the sample
         # axis), as many as the budget the kept emissions leave can hold beyond the one-candidate working set
@@ -1179,22 +1206,27 @@ def _relabel_linked(
         for start, stop, parts in samples.units(decode_width):
             rows = np.arange(stop - start, dtype=np.int64)
             count = stop - start
-            group = max(1, min(len(trials), 1 + samples.spare_bytes // max(1, count * stacked_bytes)))
+            group = max(1, min(len(trials), map_cap, 1 + samples.spare_bytes // max(1, count * stacked_bytes)))
             for first in range(0, len(trials), group):
-                chunk = trial_maps[first : first + group]
-                if len(chunk) == 1:
+                chunk = [_get_trial_map(idx) for idx in range(first, min(len(trials), first + group))]
+                n_chunk = len(chunk)
+                if n_chunk == 1:
                     changes[first][start:stop] = switches(start, stop, rows, chunk[0], parts) - current[start:stop]
+                    del chunk
                     continue
                 emissions = _stacked_relabelled_emissions(
                     parts, rows, part_bin, part_segment, np.ascontiguousarray(np.stack(chunk)), n_bins
                 )
+                del chunk
                 stacked = fidelity.painted_switches(
-                    emissions, model, capable, np.tile(eligible[start:stop], len(chunk)), tie=config.viterbi_tie
+                    emissions, model, capable, np.tile(eligible[start:stop], n_chunk),
+                    tie=config.viterbi_tie,
                 )
                 del emissions
-                for offset, change in enumerate(changes[first : first + len(chunk)]):
+                for offset, change in enumerate(changes[first : first + n_chunk]):
                     change[start:stop] = stacked[offset * count : (offset + 1) * count] - current[start:stop]
             del parts
+        trial_cache.clear()
         return changes
 
     perms = np.tile(np.arange(n_states, dtype=np.int64), (len(links) + 1, 1))

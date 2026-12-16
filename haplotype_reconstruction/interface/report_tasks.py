@@ -74,10 +74,13 @@ def _ingest_task_log(tasks_path: Path, start_offset: int, by_stage: dict[str, di
     return consumed
 
 
-def _record_complete_seconds(path: Path) -> tuple[frozenset[str], dict[str, dict[str, float]]]:
+def _record_complete_seconds(
+    path: Path, *, cache_limit: int = _RECORD_FILE_CACHE_MAX
+) -> tuple[frozenset[str], dict[str, dict[str, float]]]:
     """Parse completed per-contig task wall_seconds from one invocation record, cached as an incremental LRU (L-32)."""
     from ..engine.records import _require_schema, task_log_path
 
+    limit = max(_RECORD_FILE_CACHE_MAX, cache_limit)
     st = path.stat()
     json_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     tasks_path = task_log_path(path)
@@ -110,7 +113,7 @@ def _record_complete_seconds(path: Path) -> tuple[frozenset[str], dict[str, dict
             with _RECORD_FILE_CACHE_LOCK:
                 _RECORD_FILE_CACHE[path_key] = (json_sig, tasks_sig, consumed, cached[3], by_stage)
                 _RECORD_FILE_CACHE.move_to_end(path_key)
-                while len(_RECORD_FILE_CACHE) > _RECORD_FILE_CACHE_MAX:
+                while len(_RECORD_FILE_CACHE) > limit:
                     _RECORD_FILE_CACHE.popitem(last=False)
             return cached[3], by_stage
     record = _require_schema(json.loads(path.read_text()), path)
@@ -125,7 +128,7 @@ def _record_complete_seconds(path: Path) -> tuple[frozenset[str], dict[str, dict
     with _RECORD_FILE_CACHE_LOCK:
         _RECORD_FILE_CACHE[path_key] = (json_sig, tasks_sig, consumed, excluded, by_stage)
         _RECORD_FILE_CACHE.move_to_end(path_key)
-        while len(_RECORD_FILE_CACHE) > _RECORD_FILE_CACHE_MAX:
+        while len(_RECORD_FILE_CACHE) > limit:
             _RECORD_FILE_CACHE.popitem(last=False)
     return excluded, by_stage
 
@@ -134,13 +137,25 @@ def _task_seconds(reader: Results, stage: str) -> dict[str, float]:
     """Read the latest completed contig timings from invocations for the reader's analysis selection."""
     seconds: dict[str, float] = {}
     excluded = frozenset(reader.analysis.excluded)
-    for path in sorted((reader.root / "run_records").glob("*.json")):
-        rec_excluded, by_stage = _record_complete_seconds(path)
+    paths = sorted((reader.root / "run_records").glob("*.json"), reverse=True)
+    if not paths:
+        return seconds
+    cache_limit = max(_RECORD_FILE_CACHE_MAX, len(paths))
+    target = getattr(reader, "contigs", None)
+    remaining: set[str] | None = set(target) if target else None
+    for path in paths:
+        rec_excluded, by_stage = _record_complete_seconds(path, cache_limit=cache_limit)
         if rec_excluded != excluded:
             continue
         stage_seconds = by_stage.get(stage)
         if stage_seconds:
-            seconds.update(stage_seconds)
+            for contig, value in stage_seconds.items():
+                if contig not in seconds:
+                    seconds[contig] = value
+                    if remaining is not None:
+                        remaining.discard(contig)
+            if remaining is not None and not remaining:
+                break
     return seconds
 
 
@@ -158,6 +173,14 @@ def _recombination_contig(
     if lookup_elapsed:
         elapsed_seconds = _task_seconds(reader, "recombination").get(contig)
     return contig_recombination(output, reader, contig, elapsed_seconds=elapsed_seconds)
+
+
+def _recombination_report(output: Path, parts, *, reader: Results) -> list[Path]:
+    """Publish recombination tables and attach latest contig elapsed_seconds once at gather time."""
+    from ..outputs.reports.recombination import write_recombination
+
+    elapsed = _task_seconds(reader, "recombination") if parts else None
+    return write_recombination(output, parts, elapsed_seconds=elapsed)
 
 
 def _phase_report(output: Path, reader: Results) -> Path:

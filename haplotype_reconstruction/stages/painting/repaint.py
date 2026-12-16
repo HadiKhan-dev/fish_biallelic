@@ -26,12 +26,13 @@ from ...core.errors import InvariantError
 from ...core.ties import TieSettings
 from ...science.painting.diagnostics import summarise
 from ...store.protocol import mark_complete
-from ..framework import RecordKey, ResourceRequest, Task, claim_and_publish, contig_cores, record_keys
+from ..framework import RecordKey, ResourceRequest, Task, claim_and_publish, has_matching_record, record_keys
+from ..record_support import stamp_scope
 from . import records
 from .compute import paint_chromosome
 from .evidence_windows import WindowEvidence, _Progress, read_evidence
 from .repaint_records import REFIT_REFERENCE, SCHEMA, derivation, expected, result_reader
-from .tasks import build_emission_builder
+from .tasks import build_emission_builder, evidence_cache_working_set_bytes, load_calibration_scalars
 
 if TYPE_CHECKING:
     from ...contracts.genetic_map import GeneticMapSet
@@ -58,44 +59,48 @@ def run(
     from ..evidence import records as evidence_records
     from ..inputs.products import required_product, task_inputs
     from ..refit import records as refit_records
-    from ..relatedness.working_map import working_maps
+    from ..relatedness.working_map import working_map
     from . import calibration_records
     from . import contamination as contamination_stage
     from .read_state import effective_painting
 
     reader, store = task_inputs(root)
     file = store.contig(contig)
-    identity = expected(store, reader.manifest, product="refit_reference", contig=contig).identity
-    refit_request = reader.request(refit_records, "refit", contig, panels=False)
-    reader.require_receipt(refit_request, contig)
+    with stamp_scope():
+        identity = expected(store, reader.manifest, product="refit_reference", contig=contig).identity
+        refit_request = reader.request(refit_records, "refit", contig, panels=False)
+        reader.require_receipt(refit_request, contig)
     complete = {name: identity for name in _OUTPUTS}
     progress = _Progress(file, identity, tag="repaint")
     del cores
 
     def _build() -> tuple[Painting, str]:
-        refit = required_product(reader, refit_records, "refit", contig)
-        fine = records.expected(store, reader.manifest, product="painting", contig=contig)
-        # A23-P3: skip loading genotype_laws (~200-500 MiB) — missed_evidence never reads them.
-        painted = records.load(file, fine.identity, emissions=False, genotypes=False)
-        if painted is None:
-            raise InvariantError("the refit painting requires the contig's painting")
-        evidence_identity = evidence_records.expected(
-            store, reader.manifest, product="evidence", contig=contig
-        ).identity
-        payload_identity = bound_payload_identity(file)
-        calibration = required_product(reader, calibration_records, "calibration", None)
-        base = effective_painting(resolved.parameters.painting, calibration)
-        parameters = replace(base, reference_grid=True)
-        genetic_map = working_maps(store, reader.manifest, maps).for_contig(contig)
-        continuity = tuple(replace(outcome, accepted=False, row_maps=None) for outcome in painted.label_continuity)
-        panels = refit.panels
-        del refit
-        # A36-10: size batches to granted team (not cores) to save 6-17 GiB/contig on concurrent lanes.
-        batch = max(1, team)
-        read_setup = (
-            calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
-        )
-        copy_mass = discovery_records.copy_mass(store, reader.manifest, contig).mass
+        with stamp_scope():
+            refit = required_product(reader, refit_records, "refit", contig)
+            fine = records.expected(store, reader.manifest, product="painting", contig=contig)
+            # A23-P3: skip loading genotype_laws (~200-500 MiB) — missed_evidence never reads them.
+            painted = records.load(file, fine.identity, emissions=False, genotypes=False)
+            if painted is None:
+                raise InvariantError("the refit painting requires the contig's painting")
+            evidence_identity = evidence_records.expected(
+                store, reader.manifest, product="evidence", contig=contig
+            ).identity
+            payload_identity = bound_payload_identity(file)
+            _, calibration = load_calibration_scalars(
+                reader, store, read_classes=resolved.parameters.painting.read_classes
+            )
+            base = effective_painting(resolved.parameters.painting, calibration)
+            parameters = replace(base, reference_grid=True)
+            genetic_map = working_map(store, reader.manifest, maps, contig)
+            continuity = tuple(replace(outcome, accepted=False, row_maps=None) for outcome in painted.label_continuity)
+            panels = refit.panels
+            del refit
+            # A36-10: size batches to granted team (not cores) to save 6-17 GiB/contig on concurrent lanes.
+            batch = max(1, team)
+            read_setup = (
+                calibration_records.read_setup(store, reader.manifest, contig) if parameters.read_classes > 1 else None
+            )
+            copy_mass = discovery_records.copy_mass(store, reader.manifest, contig).mass
 
         def compute(source: ContigEvidence | WindowEvidence, corrected_rows: tuple[int, ...] = ()) -> Painting:
             nonlocal painted
@@ -156,12 +161,16 @@ def run(
 
 def task(key: Any, context: StageRun) -> Task:
     """Declare the second reference decode of one contig."""
-    max_cores = contig_cores(
+    existing = has_matching_record(
         context, key.scope, REFIT_REFERENCE, _OUTPUTS,
         lambda store, manifest: expected(store, manifest, product="refit_reference", contig=key.scope),
     )
+    max_cores = 1 if existing else max(1, int(context.cores))
     return Task(
         key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
         kwargs={"cores": max_cores}, outputs=record_keys(key.scope, _OUTPUTS),
-        resources=ResourceRequest(1, max_cores), thread_argument="team",
+        resources=ResourceRequest(
+            1, max_cores, working_set_bytes=evidence_cache_working_set_bytes(context, key.scope, existing=existing)
+        ),
+        thread_argument="team",
     )

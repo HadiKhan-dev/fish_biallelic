@@ -139,6 +139,10 @@ def expand_level(
     prepared_digests: Mapping[int, Mapping[str, object]] | None = None,
 ) -> T | Expansion:
     """Create one engine task per missing join, preserving input-order gathering."""
+    # Clamp min_informative to >= 1 so zero-overlap boundaries become phase breaks instead of allowing
+    # single-pair-per-level merges (H_lvl = O(B)) (plan_level already refuses to join batches with 0 samples).
+    requested_min = int(min_informative)
+    effective_min = max(1, requested_min)
     with thread_team(default=cores):
         planned = plan_level(
             components,
@@ -146,8 +150,16 @@ def expand_level(
             evidence,
             settings,
             batch_size=batch_size,
-            min_informative=min_informative,
+            min_informative=effective_min,
             release_alternatives=release_alternatives,
+        )
+    if requested_min <= 0 and planned.partition.joint.size and bool(np.any(planned.partition.joint == 0)):
+        from haplotype_reconstruction.engine.records import record_diagnostic
+
+        zero_bounds = int(np.count_nonzero(planned.partition.joint == 0))
+        record_diagnostic(
+            f"{parent.scope}: min_boundary_informative_samples={requested_min} clamped to 1 at "
+            f"{zero_bounds} zero-overlap boundaries to bound hierarchy depth"
         )
     code = join_code()
     if objective is None and evidence.corrected and evidence.scoring_identity is not None:
@@ -182,9 +194,9 @@ def expand_level(
         records.save("plan", dict(schema=1, batches=plan))
     cached, missing = {}, []
     if records is not None and planned.tasks:
-        with records.file.batch():
+        with records.file.batch() as reader:
             for item in planned.tasks:
-                stored = load_join(records.file, identities[item.index], index=item.index)
+                stored = load_join(records.file, identities[item.index], index=item.index, reader=reader)
                 if stored is not None:
                     cached[item.index] = stored
                 else:

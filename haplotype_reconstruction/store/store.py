@@ -60,6 +60,7 @@ class CheckpointStore:
                 MARKER_DIRECTORY,
                 CODE_DIRECTORY,
                 f".{RUN_FILE}.progress",
+                f".{RUN_FILE}.gc",
             ):
                 raise unsupported_release(f"{self.root} (checkpoint layout {entry.name}/)")
 

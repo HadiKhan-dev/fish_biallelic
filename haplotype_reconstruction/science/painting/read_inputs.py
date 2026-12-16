@@ -59,6 +59,9 @@ if TYPE_CHECKING:
 
 __all__ = ["split_minor", "design_weights", "ReadEmissionBuilder", "UNIT_MINOR"]
 
+# Bound the derived _deep_rows cache (AUDIT-06:163); misses recompute identically from self.counts.
+_DEEP_CACHE_BYTES = 16 << 20
+
 # The split-class parameter of a batch carried with one class (2 minor + 3 = 1): read_factor.swap_classes(-1) is the
 # identity on that class.
 UNIT_MINOR = -1
@@ -289,7 +292,9 @@ class ReadEmissionBuilder:
         self._site_entries: dict[str, OrderedDict[tuple[str, str], int]] = {}
         self._site_heap: list[tuple[int, str]] = []
         self._last = None                       # (key, parts) of the latest computed batch
-        self._deep = {}                         # (rows, first, last) -> bool[n]
+        self._last_build_at = None              # bounded single-entry cache for repeated build_at bin slices
+        self._deep: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()  # (rows_digest, first, last) -> bool[n]
+        self._deep_bytes = 0
         self._statistics = dict(hits=0, misses=0, stored=0, evicted=0, uncached=0)
         # Independent table builds use the caller's ordered work map. Site kernels use its ambient Numba team.
         self.map_work = map_work
@@ -310,6 +315,7 @@ class ReadEmissionBuilder:
         values = np.asarray(share, dtype=np.float64)
         self.sample_read_share = np.broadcast_to(values, (self.counts.shape[0],))
         self._foreign_active = bool(np.any(self.sample_read_share))
+        self._last_build_at = None
 
     def cache_statistics(self) -> dict:
         """Counters of the parts cache (diagnostic): hits, misses, stored, evicted, uncached inserts, bytes held."""
@@ -344,11 +350,24 @@ class ReadEmissionBuilder:
         tracks = 2 * n_labels - 1
         history_rows = 2 if search else 1
         # Strengths share the raw tape (or coherent site tables); tempering happens per bin with zero full copy.
-        # One set of D5P rows may be live during a build, and the checkpointed/uint16 decode history
-        # is allocated afterwards per active thread.
-        tape_bytes = len(sites) * max(ALLELE_FACTOR_ROWS * width, 4 * classes + 9) * 8
+        # Include gamma_site when any non-corrected library has carry length above SHORT_READ_CARRY_REF_BP.
+        n_total = self.counts.shape[0]
+        has_gamma = n_total > 0 and bool(
+            np.any((~self.corrected) & (self._sample_carry_bp(np.arange(n_total, dtype=np.int64)) > SHORT_READ_CARRY_REF_BP))
+        )
+        gamma_bytes = 8 * len(sites) if has_gamma else 0
+        tape_bytes = len(sites) * max(ALLELE_FACTOR_ROWS * width, 4 * classes + 9) * 8 + gamma_bytes
         matrices = (1 + int(confidence)) * pairs * n_bins * (4 * width * width + 16)
-        correction = 8 * pairs * n_bins * (width + 2)
+        if self.foreign_read_share:
+            # _plan_coherent_runs / _fill_coherent_runs: at most ceil(L_b / 2) unobserved runs per bin, each
+            # allocating run_chain, run_for, run_fa, run_fv, run_ff, plus bin_k0/k1 and sched_site/run.
+            max_runs = min(len(sites), (len(sites) + n_bins) // 2)
+            run_bytes = (width * width + 3 + 2 * classes * classes + classes) * 8
+            correction = max_runs * run_bytes + 16 * (len(sites) + n_bins)
+        else:
+            # _correction_rows: rows + cols (each 8 * U * B * W), logs + col_logs (each 8 * U * B),
+            # plus law_entry and law_exit (each 8 * B * W).
+            correction = 16 * pairs * n_bins * (width + 1) + 16 * n_bins * width
         history = history_rows * working_set_bytes(tracks, n_bins, width, search=search)
         return int(part_bytes + max(transient, matrices + max(tape_bytes + correction, history)))
 
@@ -533,27 +552,47 @@ class ReadEmissionBuilder:
         )
         return emissions, flags, informative
 
+    @staticmethod
+    def _match_array_keys(arrays: tuple, prev_entries: list | None) -> tuple[bool, list[tuple[np.ndarray | None, str | None]]]:
+        """Match key arrays in O(1) via identity for owned read-only arrays, else by content digest."""
+        matched = prev_entries is not None and len(prev_entries) == len(arrays)
+        entries: list[tuple[np.ndarray | None, str | None]] = []
+        for idx, raw_arr in enumerate(arrays):
+            arr = raw_arr if isinstance(raw_arr, np.ndarray) else np.asarray(raw_arr)
+            owned_ro = isinstance(arr, np.ndarray) and (not arr.flags.writeable) and (arr.base is None)
+            prev = prev_entries[idx] if matched else None
+            if prev is not None and owned_ro and prev[0] is arr:
+                entries.append(prev)
+                continue
+            if prev is not None:
+                sig = array_digest(arr)
+                prev_sig = prev[1]
+                if prev_sig is None and prev[0] is not None:
+                    prev_sig = array_digest(prev[0])
+                    prev_entries[idx] = (prev[0], prev_sig)
+                if sig == prev_sig:
+                    entries.append((arr if owned_ro else None, sig))
+                    continue
+                matched = False
+                entries.append((arr, None) if owned_ro else (None, sig))
+            else:
+                entries.append((arr, None) if owned_ro else (None, array_digest(arr)))
+        return matched, entries
+
     def build_at(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
                  bin_stops, config, *, robustness_epsilon, site_correlation, bins, columns=None, window_index=None):
         """The batch of a build (__call__) at the bins ``bins`` only (int64 indices into ``bin_starts``, ascending,
         unique): (ReadEmissions whose raw, read and read_log hold those bins in that order (axis 2: position k is bin
-        bins[k]), flags, informative of every bin). Each read matrix is built from its bin's sites and tempering
-        weight. The log scale also uses the pair's class law carried through all previous bins. The builder
-        computes the read matrices and scales through the last requested bin, then selects the requested bins.
-        They match the full build bit for bit. The cached label-independent parts (the class operators and laws
-        returned by site_parts) still cover every selected site. No deferred confidence matrices (a consumer at
-        the path strength)."""
-        w_idx = (
-            np.arange(len(bin_starts), dtype=np.int64)
-            if window_index is None
-            else np.asarray(window_index, dtype=np.int64)
-        )
-        raw_untemp, flags, informative = self.base(
-            likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
-            config, robustness_epsilon=robustness_epsilon, site_correlation=0.0,
-            window_index=w_idx,
-            **({} if columns is None else {"columns": columns}),
-        )
+        bins[k]), flags, informative of every bin).
+
+        With ``foreign_read_share=True``, the coherent chain is forward-only and is computed through the requested
+        prefix (doubling the prefix when consecutive cached queries advance so sequential per-bin calls amortize to
+        O(N K^2 L)). With ``foreign_read_share=False``, mirror-symmetric carry correction uses all bins so results
+        match ``__call__`` bit for bit. When ``cache_bytes > 0`` and the cached build fits, repeated queries on the
+        same inputs slice a single cached entry in O(N K^2 |bins|) instead of rebuilding all ``L`` sites; like
+        ``SharedEmissions``, ``likelihoods``, ``observed`` and ``self.counts`` are assumed immutable between calls.
+        For full-contig multi-bin consumers prefer ``__call__``. No deferred confidence matrices.
+        """
         bins = np.asarray(bins, dtype=np.int64)
         bin_starts = np.asarray(bin_starts, dtype=np.int64)
         bin_stops = np.asarray(bin_stops, dtype=np.int64)
@@ -564,46 +603,188 @@ class ReadEmissionBuilder:
             raise IndexError(f"build_at bin index out of bounds for {n_bins} bins")
         if len(bins) > 1 and np.any(np.diff(bins) <= 0):
             raise ValueError("build_at needs ascending, unique bins")
+        w_idx = (
+            np.arange(n_bins, dtype=np.int64)
+            if window_index is None
+            else np.asarray(window_index, dtype=np.int64)
+        )
         sites = np.asarray(sites, dtype=np.int64)
         contig = contig_columns(sites, columns)
         start, stop, _ = samples.indices(self.counts.shape[0])
         rows = np.arange(start, stop, dtype=np.int64)
-        if len(sites) == 0 or len(bin_starts) == 0:
+        if len(sites) == 0 or n_bins == 0:
+            raw_untemp, flags, informative = self.base(
+                likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
+                config, robustness_epsilon=robustness_epsilon, site_correlation=0.0,
+                window_index=w_idx,
+                **({} if columns is None else {"columns": columns}),
+            )
             raw_arr = np.asarray(raw_untemp)
             raw = np.ascontiguousarray(raw_arr[:, :, bins]) if raw_arr.size else raw_untemp
             return _unit_read_emissions(raw, len(alt_probability), len(rows), len(bins)), flags, informative
-        carry_bp = self._sample_carry_bp(rows)
-        de_cur = read_design_effect(
-            self.positions[contig], informative, bin_starts, bin_stops, w_idx, site_correlation, carry_bp,
+
+        can_cache = self.cache_bytes > 0
+        need_prefix = int(bins.max(initial=0)) + 1 if self.foreign_read_share else n_bins
+        meta_key = (
+            start,
+            stop,
+            float(robustness_epsilon) + 0.0,
+            float(site_correlation) + 0.0,
+            float(config.emission_log_floor) + 0.0,
+            bool(self.foreign_read_share),
+            float(self.het_inverse) + 0.0,
+            bool(self.unit_batches),
         )
-        raw_arr = np.asarray(raw_untemp)
-        raw = np.ascontiguousarray(raw_arr[:, :, bins]) / de_cur[:, None, bins] if raw_arr.size else raw_untemp
-        if self._unit_batch(rows, contig):
-            return _unit_read_emissions(raw, len(alt_probability), len(rows), len(bins)), flags, informative
-        full_weight = np.ascontiguousarray(1.0 / de_cur, dtype=np.float64)
+        if not can_cache:
+            self._last_build_at = None
+        cached = self._last_build_at if can_cache else None
+        same_key = False
+        arr_entries: list[tuple[np.ndarray | None, str | None]] | None = None
+        if can_cache:
+            prev_entries = (
+                cached["entries"]
+                if (
+                    cached is not None
+                    and cached["meta"] == meta_key
+                    and cached["likelihoods"] is likelihoods
+                    and cached["observed"] is observed
+                )
+                else None
+            )
+            same_key, arr_entries = self._match_array_keys(
+                (
+                    sites, contig, alt_probability, background_frequency,
+                    bin_starts, bin_stops, w_idx, self.sample_read_share, self.heterozygote,
+                ),
+                prev_entries,
+            )
+            prev_entries = None
+        if same_key and cached is not None and cached["prefix"] >= need_prefix:
+            full_raw = cached["raw"]
+            raw = np.ascontiguousarray(full_raw[:, :, bins]) if full_raw.size else full_raw
+            if cached["is_unit"]:
+                return (
+                    _unit_read_emissions(raw, cached["n_named"], len(rows), len(bins)),
+                    cached["flags"],
+                    cached["informative"],
+                )
+            return (
+                ReadEmissions(
+                    raw,
+                    np.ascontiguousarray(cached["matrices"][:, :, bins]),
+                    np.ascontiguousarray(cached["log_scale"][:, :, bins]),
+                    cached["initial"].copy(),
+                    self.minor,
+                    bypass=cached["bypass"].copy(),
+                ),
+                cached["flags"],
+                cached["informative"],
+            )
+
+        if same_key and cached is not None:
+            full_raw = cached["raw"]
+            flags = cached["flags"]
+            informative = cached["informative"]
+            full_weight = cached["full_weight"]
+            prev_prefix = int(cached["prefix"])
+            initial_bytes = int(cached["initial"].nbytes)
+            bypass_bytes = int(cached["bypass"].nbytes)
+            width = int(cached["initial"].shape[1])
+            cached = None
+            self._last_build_at = None
+            ro_bytes = (
+                sum(int(ref.nbytes) for ref, _ in arr_entries if ref is not None)
+                if arr_entries is not None
+                else 0
+            )
+            fixed_bytes = int(
+                full_raw.nbytes + full_weight.nbytes + initial_bytes + bypass_bytes
+                + flags.nbytes + informative.nbytes + ro_bytes
+            )
+            n_pairs = (len(alt_probability) + 1) * (len(alt_probability) + 2) // 2
+            per_bin = len(rows) * n_pairs * (4 * width * width + 8)
+            budget_left = max(0, self.cache_bytes - self._parts_bytes - fixed_bytes)
+            max_fit = (
+                (n_bins if self.cache_bytes - self._parts_bytes >= fixed_bytes else 0)
+                if per_bin == 0
+                else budget_left // per_bin
+            )
+            use_prefix = min(n_bins, max(need_prefix, min(2 * prev_prefix, max_fit)))
+        else:
+            cached = None
+            self._last_build_at = None
+            raw_untemp, flags, informative = self.base(
+                likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
+                config, robustness_epsilon=robustness_epsilon, site_correlation=0.0,
+                window_index=w_idx,
+                **({} if columns is None else {"columns": columns}),
+            )
+            carry_bp = self._sample_carry_bp(rows)
+            de_cur = read_design_effect(
+                self.positions[contig], informative, bin_starts, bin_stops, w_idx, site_correlation, carry_bp,
+            )
+            raw_arr = np.asarray(raw_untemp)
+            if self._unit_batch(rows, contig):
+                full_raw = raw_arr / de_cur[:, None, :] if raw_arr.size else raw_arr
+                raw = np.ascontiguousarray(full_raw[:, :, bins]) if full_raw.size else raw_untemp
+                if can_cache and arr_entries is not None:
+                    ro_bytes = sum(int(ref.nbytes) for ref, _ in arr_entries if ref is not None)
+                    entry_bytes = int(full_raw.nbytes + flags.nbytes + informative.nbytes + ro_bytes)
+                    if entry_bytes <= max(0, self.cache_bytes - self._parts_bytes):
+                        self._last_build_at = dict(
+                            meta=meta_key, entries=arr_entries, likelihoods=likelihoods, observed=observed,
+                            raw=full_raw, flags=flags, informative=informative, is_unit=True,
+                            n_named=len(alt_probability), prefix=n_bins,
+                        )
+                return _unit_read_emissions(raw, len(alt_probability), len(rows), len(bins)), flags, informative
+            full_raw = raw_arr / de_cur[:, None, :] if raw_arr.size else raw_arr
+            full_weight = np.ascontiguousarray(1.0 / de_cur, dtype=np.float64)
+            use_prefix = need_prefix
+
         gl, seen, miss, homozygote_factor, is_override, alt_rows = _gather_site_inputs(
             likelihoods, observed, sites, samples, flags, alt_probability, background_frequency,
         )
         if self.foreign_read_share:
-            # Coherent pass is forward-only; keep at least bin 0 for empty requests so carry initializes cleanly.
-            prefix_stop = bins.max(initial=0) + 1
-            use_starts = bin_starts[:prefix_stop]
-            use_stops = bin_stops[:prefix_stop]
-            weight = np.ascontiguousarray(full_weight[:, :prefix_stop])
+            use_starts = bin_starts[:use_prefix]
+            use_stops = bin_stops[:use_prefix]
+            weight = np.ascontiguousarray(full_weight[:, :use_prefix])
         else:
             # Mirror-symmetric carry_correction uses all bins so build_at matches __call__ identically.
             use_starts = bin_starts
             use_stops = bin_stops
             weight = full_weight
-        matrices, log_scale, initial = self.own_blocks(
-            rows, contig, gl, seen, alt_rows, robustness_epsilon, use_starts, use_stops,
-            weight, bins=bins, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
-        )
         bypass = (
             self._bypassed(rows, int(contig[0]), int(contig[-1]) + 1)
             if len(rows) > 0
             else np.zeros(0, dtype=np.bool_)
         )
+        if can_cache and arr_entries is not None:
+            full_matrices, full_log_scale, initial = self.own_blocks(
+                rows, contig, gl, seen, alt_rows, robustness_epsilon, use_starts, use_stops,
+                weight, bins=None, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
+            )
+            ro_bytes = sum(int(ref.nbytes) for ref, _ in arr_entries if ref is not None)
+            entry_bytes = int(
+                full_raw.nbytes + full_weight.nbytes + full_matrices.nbytes + full_log_scale.nbytes
+                + initial.nbytes + bypass.nbytes + flags.nbytes + informative.nbytes + ro_bytes
+            )
+            if entry_bytes <= max(0, self.cache_bytes - self._parts_bytes):
+                self._last_build_at = dict(
+                    meta=meta_key, entries=arr_entries, likelihoods=likelihoods, observed=observed,
+                    raw=full_raw, full_weight=full_weight, matrices=full_matrices, log_scale=full_log_scale,
+                    initial=initial, bypass=bypass, flags=flags, informative=informative, is_unit=False,
+                    n_named=len(alt_probability), prefix=use_prefix,
+                )
+            raw = np.ascontiguousarray(full_raw[:, :, bins]) if full_raw.size else full_raw
+            matrices = np.ascontiguousarray(full_matrices[:, :, bins])
+            log_scale = np.ascontiguousarray(full_log_scale[:, :, bins])
+            return ReadEmissions(raw, matrices, log_scale, initial.copy(), self.minor, bypass=bypass.copy()), flags, informative
+
+        matrices, log_scale, initial = self.own_blocks(
+            rows, contig, gl, seen, alt_rows, robustness_epsilon, use_starts, use_stops,
+            weight, bins=bins, miss=miss, homozygote_factor=homozygote_factor, is_override=is_override,
+        )
+        raw = np.ascontiguousarray(full_raw[:, :, bins]) if full_raw.size else full_raw
         return ReadEmissions(raw, matrices, log_scale, initial, self.minor, bypass=bypass), flags, informative
 
     def own_blocks(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, weight, *, bins=None,
@@ -835,11 +1016,19 @@ class ReadEmissionBuilder:
         return self._deep_rows(rows, first, last)
 
     def _deep_rows(self, rows, first, last):
-        key = (rows.tobytes(), first, last)
+        key = (array_digest(rows), int(first), int(last))
         deep = self._deep.get(key)
-        if deep is None:
-            deep = reads.deep_count_rows(self.counts, rows, first, last, self.minor, self.parameters.deep_tail)
+        if deep is not None:
+            self._deep.move_to_end(key)
+            return deep
+        deep = reads.deep_count_rows(self.counts, rows, first, last, self.minor, self.parameters.deep_tail)
+        nbytes = int(deep.nbytes)
+        if nbytes <= _DEEP_CACHE_BYTES:
+            while self._deep and self._deep_bytes + nbytes > _DEEP_CACHE_BYTES:
+                _, evicted = self._deep.popitem(last=False)
+                self._deep_bytes -= int(evicted.nbytes)
             self._deep[key] = deep
+            self._deep_bytes += nbytes
         return deep
 
     def _label_independent(self, rows, sites, survival):

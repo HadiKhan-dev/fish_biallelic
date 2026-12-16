@@ -235,7 +235,9 @@ def test_work_limit_dead_methods_removed_and_none_safe():
 
 def test_refinement_ahead_has_five_fields_and_matching_overloads():
     assert acceptance.Ahead._fields == ("ok", "start", "valid", "values", "counts")
-    for name in ("_forward_to", "_truncate_ahead", "_score_items", "_uncredited_switches", "pass_chunk"):
+    for name in ("_forward_to", "_score_items", "_uncredited_switches", "pass_chunk"):
+        assert callable(getattr(acceptance, name)), name
+    for name in ("_truncate_ahead", "_pass_chunk_run"):
         fn = getattr(acceptance, name)
         overloads = fn.kernel_declaration.overloads
         assert overloads, name

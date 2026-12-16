@@ -32,12 +32,16 @@ import math
 import numpy as np
 from numba import prange
 
-from ...core.kernels import kernel, overload_table
+from ...core.kernels import kernel, overload_table, ro_view
 from .parameters import IMPOSSIBLE_LOG_WEIGHT
 
 NEG = IMPOSSIBLE_LOG_WEIGHT
 _NEG_E_THRESHOLD = -1e29
 _NEG_E_F32 = np.float32(-1e30)
+_EMPTY_F64_1 = ro_view(np.empty(0, dtype=np.float64))
+# Switch block_viterbi backpointers and pairing_child_scores fwd_pred to exact O(sqrt(B)) checkpointing above 4 MiB
+# (cuts 41.5 MiB -> 1.71 MiB and 66.5 MiB -> 2.12 MiB per worker at B=4000, K=30, G=2; zero overhead on small runs).
+_VITERBI_ARG_BUDGET_BYTES = 4 << 20
 
 
 # Declared kernel signatures; all calls remain lazily compiled.
@@ -47,7 +51,7 @@ _OVERLOADS = overload_table(
         "unpack_emissions_f32": "f64[3], i64",
         "subtree_terms": "i64*3, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i8[1], f64[1]*2, f64[2]",
         "slot_label": "i64*3, i64[3], i64",
-        "slot_log_transition": "lit(1)|i64, i64*3, f64[2]*2, f64[1]*6, omit(None)|none|f64[1]",
+        "_slot_log_transition_kernel": "i64*4, f64[2]*2, f64[1]*6, f64[1]:ro, b",
         "slot_init": "i64*2, f64*2, f64[1]",
         "gauge_children_terms": "i64*3, i8[3], i64[1], f64[1]*2",
         "_pick2": "i64, f64, i64, f64, i64, f64",
@@ -57,9 +61,14 @@ _OVERLOADS = overload_table(
             "f64[1], f64[1], i16[1], i64*4, f64[2]*2, f64[1], f64*5, i32, f64*3, b*3",
             "f64[1]:A, f64[1]:A, i16[1]:A, i64*4, f64[2]*2, f64[1], f64*5, i32, f64*3, b*3",
         ),
-        "block_viterbi": (
+        "_viterbi_step": (
+            "i64*10, b, i64, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], "
+            "f64[2]*2, f64[1]*5, f64[1], f64[1]:ro, b, i32*2, f64*4, b, "
+            "i64[1]*2, f64[1]*2, f64[2]*3, f64[3], b[1], f64[2], f64[3]*4, i16[4]*2, i8[4]"
+        ),
+        "_block_viterbi_core_kernel": (
             "i64, i64[1]*2, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
-            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64, b, omit(None)|none|f64[1]"
+            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64, b, f64[1]:ro, b, i64"
         ),
         "_gadd": "f64*3",
         "_max_slot_fwd_1d": (
@@ -70,12 +79,16 @@ _OVERLOADS = overload_table(
             "f64[1], f64[1], i64*4, f64[2]*2, f64[1], f64*6",
             "f64[1]:A, f64[1]:A, i64*4, f64[2]*2, f64[1], f64*6",
         ),
-        "pairing_child_scores": (
-            "i64, i64[1]*2, b*2, i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
-            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64[1]"
+        "_pairing_fwd_step": (
+            "i64*9, b, i64, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], "
+            "f64[2]*2, f64[1]*6, f64[1]:ro, f64*3, i64[1]*2, f64[1]*2, f64[2]*2, f64[3]*5"
         ),
-        "objective": "f32[4]|f64[4], i64[3], i8[3], i64[2], f64[2]*2, f64[1]*5, f64*2, f64[1], omit(None)|none|f64[1]",
-        "row_terms": "f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], f64[2]*2, f64[1]*5, f64*2, f64[1], omit(None)|none|f64[1]",
+        "_pairing_child_scores_core_kernel": (
+            "i64, i64[1]*2, b*2, i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
+            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64[1]:ro, i64"
+        ),
+        "_objective_kernel": "f32[4]|f64[4], i64[3], i8[3], i64[2], f64[2]*2, f64[1]*5, f64*2, f64[1], f64[1]:ro, b",
+        "_row_terms_kernel": "f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], f64[2]*2, f64[1]*5, f64*2, f64[1], f64[1]:ro, b",
         "evidence_terms": "i64[2]*2, i8[2], f64[3], f64[2]",
     }
 )
@@ -220,11 +233,9 @@ def slot_label(kind, p, s, X, b):
     return s
 
 
-@kernel(overloads=_OVERLOADS["slot_log_transition"], cache=True, nogil=True)
-def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay=None):
-    """log P(source s at bin b-1 -> t at bin b) for one homologue slot (b >= 1); ``lstay``, ``lmove`` [B-1, S] the
-    logs of a label staying and of moving into a label, ``ldest`` [S] the log destination law of the painting's
-    copying process (painting.transitions)."""
+@kernel(overloads=_OVERLOADS["_slot_log_transition_kernel"], cache=True, nogil=True)
+def _slot_log_transition_kernel(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay):
+    """log P(source s at bin b-1 -> t at bin b) for one homologue slot (b >= 1)."""
     if kind == 0:
         return lstay[b - 1, t] if s == t else lmove[b - 1, t]
     if s < 2 and t < 2:
@@ -234,13 +245,24 @@ def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, b
         # a block's change of a parent's labels never alters its descendants' transition terms)
         return ain[b - 1] + ldest[t - 2]
     if s >= 2 and t >= 2:
-        if bstay is not None:
+        if has_bstay:
             l_bstay = bstay[b - 1]
         else:
             exp_bout = math.exp(bout[b - 1])
             l_bstay = math.log1p(-exp_bout) if exp_bout < 1.0 else NEG
         return l_bstay + (lstay[b - 1, t - 2] if s == t else lmove[b - 1, t - 2])
     return bout[b - 1] + math.log(0.5)
+
+
+def slot_log_transition(kind, s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay=None):
+    """log P(source s at bin b-1 -> t at bin b) for one homologue slot (b >= 1); ``lstay``, ``lmove`` [B-1, S] the
+    logs of a label staying and of moving into a label, ``ldest`` [S] the log destination law of the painting's
+    copying process (painting.transitions)."""
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _slot_log_transition_kernel(
+        np.int64(kind), s, t, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay_arr, has_bstay
+    )
 
 
 @kernel(overloads=_OVERLOADS["slot_init"], cache=True, nogil=True)
@@ -477,7 +499,317 @@ def _contract_slot_1d(
                 arg_dst[s] = arg
 
 
-@kernel(overloads=_OVERLOADS["block_viterbi"], cache=True, nogil=True)
+@kernel(overloads=_OVERLOADS["_viterbi_step"], cache=True, nogil=True)
+def _viterbi_step(
+    n, b, slot, kind0, kind1, p0, p1, n0, n1, G, has_desc, S,
+    E, X, V, par, desc, child_tracks, mark,
+    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay,
+    c0, c1, tie, tie3, neg_guard, log_half, rev,
+    lab0, lab1, tmpF0, tmpF1, tmpP, F0, F1, Pm, hp, TG, em, score, A, Bm, argA, argB, argC,
+):
+    """Advance ``score`` in place from bin ``b - 1`` to bin ``b`` and store backpointers at ``slot``."""
+    z0 = np.int64(0)
+    z1 = np.int64(1)
+    for s0 in range(n0):
+        lab0[s0] = slot_label(kind0, p0, s0, X, b)
+    for s1 in range(n1):
+        lab1[s1] = slot_label(kind1, p1, s1, X, b)
+    if has_desc:
+        for g in range(G):
+            hp[g] = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+            for x in range(S):
+                F0[g, x] = tmpF0[x]
+                F1[g, x] = tmpF1[x]
+            if hp[g]:
+                for x0 in range(S):
+                    for x1 in range(S):
+                        Pm[g, x0, x1] = tmpP[x0, x1]
+        for g in range(G):
+            hpg = hp[g]
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                f0 = F0[g, l0]
+                for s1 in range(n1):
+                    l1 = lab1[s1]
+                    e = _read_E(E, n, l0, l1, b) + f0 + F1[g, l1]
+                    if hpg:
+                        e += Pm[g, l0, l1]
+                    em[g, s0, s1] = e
+    else:
+        for s0 in range(n0):
+            l0 = lab0[s0]
+            for s1 in range(n1):
+                em[0, s0, s1] = _read_E(E, n, l0, lab1[s1], b)
+    eb = b - 1
+    c_stay = astay[eb] + mstay[eb]
+    c_swap = astay[eb] + mmove[eb]
+    l_ain = ain[eb]
+    l_exit = bout[eb] + log_half
+    if has_bstay:
+        l_bstay = bstay[eb]
+    else:
+        exp_bout = math.exp(bout[eb])
+        l_bstay = math.log1p(-exp_bout) if exp_bout < 1.0 else NEG
+    monotone_stay = True
+    for l in range(S):
+        ls = lstay[eb, l]
+        lm = lmove[eb, l]
+        if not (math.isfinite(ls) and math.isfinite(lm) and ls >= lm and lm > -1.0e100):
+            monotone_stay = False
+            break
+    finite_linked = (
+        monotone_stay
+        and math.isfinite(c_stay)
+        and math.isfinite(c_swap)
+        and math.isfinite(l_ain)
+        and math.isfinite(l_exit)
+        and math.isfinite(l_bstay)
+        and l_bstay > -1.0e100
+    )
+    if G == 2:
+        for h in range(2):
+            for g in range(2):
+                TG[h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
+    for h in range(G):
+        for r1 in range(n1):
+            _contract_slot_1d(
+                score[h, :, r1], A[h, :, r1], argA[slot, h, :, r1],
+                kind0, n0, S, eb, lstay, lmove, ldest,
+                c_stay, c_swap, l_ain, l_exit, l_bstay,
+                c0, tie, tie3, neg_guard, monotone_stay, finite_linked, rev,
+            )
+    for h in range(G):
+        for s0 in range(n0):
+            _contract_slot_1d(
+                A[h, s0], Bm[h, s0], argB[slot, h, s0],
+                kind1, n1, S, eb, lstay, lmove, ldest,
+                c_stay, c_swap, l_ain, l_exit, l_bstay,
+                c1, tie, tie3, neg_guard, monotone_stay, finite_linked, rev,
+            )
+    if G == 1:
+        for s0 in range(n0):
+            for s1 in range(n1):
+                val = Bm[0, s0, s1]
+                score[0, s0, s1] = (val if val > NEG + tie else NEG) + em[0, s0, s1]
+    else:
+        t00, t01 = TG[0, 0], TG[0, 1]
+        t10, t11 = TG[1, 0], TG[1, 1]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                bm0 = Bm[0, s0, s1]
+                bm1 = Bm[1, s0, s1]
+                if not rev:
+                    b0, a0_g = _pick2(z0, bm0 + t00, z1, bm1 + t10, z0, tie)
+                    b1, a1_g = _pick2(z0, bm0 + t01, z1, bm1 + t11, z1, tie)
+                else:
+                    b0, a0_g = _pick2(z1, bm1 + t10, z0, bm0 + t00, z0, tie)
+                    b1, a1_g = _pick2(z1, bm1 + t11, z0, bm0 + t01, z1, tie)
+                score[0, s0, s1] = b0 + em[0, s0, s1]
+                score[1, s0, s1] = b1 + em[1, s0, s1]
+                argC[slot, s0, s1, 0] = a0_g
+                argC[slot, s0, s1, 1] = a1_g
+
+
+@kernel(overloads=_OVERLOADS["_block_viterbi_core_kernel"], cache=True, nogil=True)
+def _block_viterbi_core_kernel(
+    n,
+    kinds,
+    parents,
+    E,
+    X,
+    V,
+    par,
+    desc,
+    child_tracks,
+    mark,
+    S,
+    lstay,
+    lmove,
+    mstay,
+    mmove,
+    ain,
+    astay,
+    bout,
+    init_copy,
+    init_bottom,
+    ldest,
+    cur0,
+    cur1,
+    tie,
+    rev,
+    bstay,
+    has_bstay,
+    chk_budget,
+):
+    """Exact factorised max-product with optional ``O(sqrt(B))`` forward checkpointing when backpointers exceed ``chk_budget``."""
+    B = E.shape[3]
+    if B == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), NEG
+    n0 = S + 2 if kinds[0] == 1 else S
+    n1 = S + 2 if kinds[1] == 1 else S
+    G = 2 if len(child_tracks) > 0 else 1
+    has_desc = len(desc) > 0
+    per_bin_bytes = (4 * G + (2 if G == 2 else 0)) * n0 * n1
+    use_chk = B >= 4 and chk_budget > 0 and (B * per_bin_bytes > chk_budget)
+    stride = int(math.sqrt(float(B))) if use_chk else B
+    if use_chk and stride < 2:
+        stride = 2
+    n_chk = (B + stride - 1) // stride if use_chk else 0
+    # Store DP scratch in [G, n0, n1] layout so the innermost n1 axis is unit-stride (A29-P05).
+    score = np.full((G, n0, n1), NEG)
+    em = np.empty((G, n0, n1))
+    arg_rows = stride if use_chk else B
+    argA = np.empty((arg_rows, G, n0, n1), dtype=np.int16)
+    argB = np.empty((arg_rows, G, n0, n1), dtype=np.int16)
+    argC = np.empty((arg_rows, n0, n1, G), dtype=np.int8) if G == 2 else np.empty((1, 1, 1, 1), dtype=np.int8)
+    chk_score = np.empty((n_chk, G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0, 0), dtype=np.float64)
+    A = np.empty((G, n0, n1))
+    Bm = np.empty((G, n0, n1))
+    TG = np.zeros((2, 2))
+    F0 = np.zeros((2, S))
+    F1 = np.zeros((2, S))
+    Pm = np.zeros((2, S, S))
+    hp = np.zeros(2, dtype=np.bool_)
+    tmpF0 = np.zeros(S)
+    tmpF1 = np.zeros(S)
+    tmpP = np.zeros((S, S))
+    lab0 = np.empty(n0, dtype=np.int64)
+    lab1 = np.empty(n1, dtype=np.int64)
+    kind0 = kinds[0]
+    kind1 = kinds[1]
+    p0 = parents[0]
+    p1 = parents[1]
+    neg_guard = NEG * 0.5
+    tie3 = 3.0 * tie
+    log_half = math.log(0.5)
+
+    b0 = np.int64(0)
+    for s0 in range(n0):
+        lab0[s0] = slot_label(kind0, p0, s0, X, b0)
+    for s1 in range(n1):
+        lab1[s1] = slot_label(kind1, p1, s1, X, b0)
+    if has_desc:
+        hpg = subtree_terms(n, b0, b0, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+        for s0 in range(n0):
+            l0 = lab0[s0]
+            f0 = tmpF0[l0]
+            i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
+            for s1 in range(n1):
+                l1 = lab1[s1]
+                e = _read_E(E, n, l0, l1, b0) + f0 + tmpF1[l1]
+                if hpg:
+                    e += tmpP[l0, l1]
+                score[0, s0, s1] = e + i0 + slot_init(kind1, s1, init_copy, init_bottom, ldest)
+                if G == 2:
+                    score[1, s0, s1] = NEG
+    else:
+        for s0 in range(n0):
+            l0 = lab0[s0]
+            i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
+            for s1 in range(n1):
+                score[0, s0, s1] = _read_E(E, n, l0, lab1[s1], b0) + i0 + slot_init(kind1, s1, init_copy, init_bottom, ldest)
+                if G == 2:
+                    score[1, s0, s1] = NEG
+    if use_chk:
+        for gg in range(G):
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    chk_score[0, gg, s0, s1] = score[gg, s0, s1]
+    for b in range(1, B):
+        slot = 0 if use_chk else b
+        _viterbi_step(
+            n, b, slot, kind0, kind1, p0, p1, n0, n1, G, has_desc, S,
+            E, X, V, par, desc, child_tracks, mark,
+            lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay,
+            cur0[b - 1], cur1[b - 1], tie, tie3, neg_guard, log_half, rev,
+            lab0, lab1, tmpF0, tmpF1, tmpP, F0, F1, Pm, hp, TG, em, score, A, Bm, argA, argB, argC,
+        )
+        if use_chk and ((b + 1) % stride == 0) and (b + 1) < B:
+            ci = (b + 1) // stride
+            for gg in range(G):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        chk_score[ci, gg, s0, s1] = score[gg, s0, s1]
+
+    best = NEG
+    a0 = 0
+    a1 = 0
+    ag = 0
+    for i0 in range(n0):
+        s0 = n0 - 1 - i0 if rev else i0
+        for i1 in range(n1):
+            s1 = n1 - 1 - i1 if rev else i1
+            for ig in range(G):
+                g = G - 1 - ig if rev else ig
+                val = score[g, s0, s1]
+                keep = s0 == cur0[B - 1] and s1 == cur1[B - 1] and g == 0
+                if val > best + tie or (abs(val - best) <= tie and keep):
+                    best = val
+                    a0 = s0
+                    a1 = s1
+                    ag = g
+    path0 = np.empty(B, dtype=np.int32)
+    path1 = np.empty(B, dtype=np.int32)
+    gpath = np.empty(B, dtype=np.int32)
+    s0, s1, g = a0, a1, ag
+    if not use_chk:
+        for b in range(B - 1, -1, -1):
+            path0[b] = s0
+            path1[b] = s1
+            gpath[b] = g
+            if b == 0:
+                break
+            h = 0 if G == 1 else argC[b, s0, s1, g]
+            r1 = argB[b, h, s0, s1]
+            r0 = argA[b, h, s0, r1]
+            s0, s1, g = r0, r1, h
+    else:
+        for ci in range(n_chk - 1, -1, -1):
+            seg_lo = ci * stride
+            seg_hi = seg_lo + stride
+            if seg_hi > B:
+                seg_hi = B
+            for gg in range(G):
+                for i0 in range(n0):
+                    for i1 in range(n1):
+                        score[gg, i0, i1] = chk_score[ci, gg, i0, i1]
+            b_start = 1 if seg_lo == 0 else seg_lo
+            for b in range(b_start, seg_hi):
+                _viterbi_step(
+                    n, b, b - seg_lo, kind0, kind1, p0, p1, n0, n1, G, has_desc, S,
+                    E, X, V, par, desc, child_tracks, mark,
+                    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay,
+                    cur0[b - 1], cur1[b - 1], tie, tie3, neg_guard, log_half, rev,
+                    lab0, lab1, tmpF0, tmpF1, tmpP, F0, F1, Pm, hp, TG, em, score, A, Bm, argA, argB, argC,
+                )
+            for b in range(seg_hi - 1, seg_lo - 1, -1):
+                path0[b] = s0
+                path1[b] = s1
+                gpath[b] = g
+                if b == 0:
+                    break
+                off = b - seg_lo
+                h = 0 if G == 1 else argC[off, s0, s1, g]
+                r1 = argB[off, h, s0, s1]
+                r0 = argA[off, h, s0, r1]
+                s0, s1, g = r0, r1, h
+    return path0, path1, gpath, best
+
+
+def _block_viterbi_core(
+    n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+    cur0, cur1, tie, rev, bstay, chk_budget,
+):
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _block_viterbi_core_kernel(
+        n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        cur0, cur1, tie, rev, bstay_arr, has_bstay, chk_budget,
+    )
+
+
 def block_viterbi(
     n,
     kinds,
@@ -523,185 +855,13 @@ def block_viterbi(
     retained score; int16 source and int8 gauge back-pointers accommodate K30.
     This incumbent policy belongs here; quantised class policies are different.
     """
-    B = E.shape[3]
-    n0 = S + 2 if kinds[0] == 1 else S
-    n1 = S + 2 if kinds[1] == 1 else S
-    G = 2 if len(child_tracks) > 0 else 1
-    has_desc = len(desc) > 0
-    # Store DP scratch in [G, n0, n1] layout so the innermost n1 axis is unit-stride (A29-P05).
-    score = np.full((G, n0, n1), NEG)
-    em = np.empty((G, n0, n1))
-    argA = np.empty((B, G, n0, n1), dtype=np.int16)
-    argB = np.empty((B, G, n0, n1), dtype=np.int16)
-    argC = np.empty((B, n0, n1, G), dtype=np.int8) if G == 2 else np.empty((1, 1, 1, 1), dtype=np.int8)
-    A = np.empty((G, n0, n1))
-    Bm = np.empty((G, n0, n1))
-    TG = np.zeros((2, 2))
-    F0 = np.zeros((2, S))
-    F1 = np.zeros((2, S))
-    Pm = np.zeros((2, S, S))
-    hp = np.zeros(2, dtype=np.bool_)
-    tmpF0 = np.zeros(S)
-    tmpF1 = np.zeros(S)
-    tmpP = np.zeros((S, S))
-    lab0 = np.empty(n0, dtype=np.int64)
-    lab1 = np.empty(n1, dtype=np.int64)
-    kind0 = kinds[0]
-    kind1 = kinds[1]
-    neg_guard = NEG * 0.5
-    tie3 = 3.0 * tie
-    log_half = math.log(0.5)
-    z0 = np.int64(0)
-    z1 = np.int64(1)
-    for b in range(B):
-        for s0 in range(n0):
-            lab0[s0] = slot_label(kind0, parents[0], s0, X, b)
-        for s1 in range(n1):
-            lab1[s1] = slot_label(kind1, parents[1], s1, X, b)
-        if has_desc:
-            for g in range(G):
-                hp[g] = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
-                for x in range(S):
-                    F0[g, x] = tmpF0[x]
-                    F1[g, x] = tmpF1[x]
-                if hp[g]:
-                    for x0 in range(S):
-                        for x1 in range(S):
-                            Pm[g, x0, x1] = tmpP[x0, x1]
-            for g in range(G):
-                hpg = hp[g]
-                for s0 in range(n0):
-                    l0 = lab0[s0]
-                    f0 = F0[g, l0]
-                    for s1 in range(n1):
-                        l1 = lab1[s1]
-                        e = _read_E(E, n, l0, l1, b) + f0 + F1[g, l1]
-                        if hpg:
-                            e += Pm[g, l0, l1]
-                        em[g, s0, s1] = e
-        else:
-            for s0 in range(n0):
-                l0 = lab0[s0]
-                for s1 in range(n1):
-                    em[0, s0, s1] = _read_E(E, n, l0, lab1[s1], b)
-        if b == 0:
-            for s0 in range(n0):
-                i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
-                for s1 in range(n1):
-                    i1 = slot_init(kind1, s1, init_copy, init_bottom, ldest)
-                    score[0, s0, s1] = em[0, s0, s1] + i0 + i1
-                    if G == 2:
-                        score[1, s0, s1] = NEG
-            continue
-        eb = b - 1
-        c_stay = astay[eb] + mstay[eb]
-        c_swap = astay[eb] + mmove[eb]
-        l_ain = ain[eb]
-        l_exit = bout[eb] + log_half
-        if bstay is not None:
-            l_bstay = bstay[eb]
-        else:
-            exp_bout = math.exp(bout[eb])
-            l_bstay = math.log1p(-exp_bout) if exp_bout < 1.0 else NEG
-        monotone_stay = True
-        for l in range(S):
-            ls = lstay[eb, l]
-            lm = lmove[eb, l]
-            if not (math.isfinite(ls) and math.isfinite(lm) and ls >= lm and lm > -1.0e100):
-                monotone_stay = False
-                break
-        finite_linked = (
-            monotone_stay
-            and math.isfinite(c_stay)
-            and math.isfinite(c_swap)
-            and math.isfinite(l_ain)
-            and math.isfinite(l_exit)
-            and math.isfinite(l_bstay)
-            and l_bstay > -1.0e100
-        )
-        if G == 2:
-            for h in range(2):
-                for g in range(2):
-                    TG[h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
-        c0 = cur0[eb]
-        c1 = cur1[eb]
-
-        # stage 1: previous source 0 (shared 1-axis contraction helper, A29-S04)
-        for h in range(G):
-            for r1 in range(n1):
-                _contract_slot_1d(
-                    score[h, :, r1], A[h, :, r1], argA[b, h, :, r1],
-                    kind0, n0, S, eb, lstay, lmove, ldest,
-                    c_stay, c_swap, l_ain, l_exit, l_bstay,
-                    c0, tie, tie3, neg_guard, monotone_stay, finite_linked, rev,
-                )
-
-        # stage 2: previous source 1 (unit-stride over r1/s1; shared 1-axis contraction helper, A29-S04)
-        for h in range(G):
-            for s0 in range(n0):
-                _contract_slot_1d(
-                    A[h, s0], Bm[h, s0], argB[b, h, s0],
-                    kind1, n1, S, eb, lstay, lmove, ldest,
-                    c_stay, c_swap, l_ain, l_exit, l_bstay,
-                    c1, tie, tie3, neg_guard, monotone_stay, finite_linked, rev,
-                )
-
-        # stage 3: previous gauge (fast path skips argC and TG when G == 1)
-        if G == 1:
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    val = Bm[0, s0, s1]
-                    score[0, s0, s1] = (val if val > NEG + tie else NEG) + em[0, s0, s1]
-        else:
-            t00, t01 = TG[0, 0], TG[0, 1]
-            t10, t11 = TG[1, 0], TG[1, 1]
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    bm0 = Bm[0, s0, s1]
-                    bm1 = Bm[1, s0, s1]
-                    if not rev:
-                        b0, a0_g = _pick2(z0, bm0 + t00, z1, bm1 + t10, z0, tie)
-                        b1, a1_g = _pick2(z0, bm0 + t01, z1, bm1 + t11, z1, tie)
-                    else:
-                        b0, a0_g = _pick2(z1, bm1 + t10, z0, bm0 + t00, z0, tie)
-                        b1, a1_g = _pick2(z1, bm1 + t11, z0, bm0 + t01, z1, tie)
-                    score[0, s0, s1] = b0 + em[0, s0, s1]
-                    score[1, s0, s1] = b1 + em[1, s0, s1]
-                    argC[b, s0, s1, 0] = a0_g
-                    argC[b, s0, s1, 1] = a1_g
-
-    best = NEG
-    a0 = 0
-    a1 = 0
-    ag = 0
-    for i0 in range(n0):
-        s0 = n0 - 1 - i0 if rev else i0
-        for i1 in range(n1):
-            s1 = n1 - 1 - i1 if rev else i1
-            for ig in range(G):
-                g = G - 1 - ig if rev else ig
-                val = score[g, s0, s1]
-                keep = s0 == cur0[B - 1] and s1 == cur1[B - 1] and g == 0
-                if val > best + tie or (abs(val - best) <= tie and keep):
-                    best = val
-                    a0 = s0
-                    a1 = s1
-                    ag = g
-    path0 = np.empty(B, dtype=np.int32)
-    path1 = np.empty(B, dtype=np.int32)
-    gpath = np.empty(B, dtype=np.int32)
-    s0, s1, g = a0, a1, ag
-    for b in range(B - 1, -1, -1):
-        path0[b] = s0
-        path1[b] = s1
-        gpath[b] = g
-        if b == 0:
-            break
-        h = 0 if G == 1 else argC[b, s0, s1, g]
-        r1 = argB[b, h, s0, s1]
-        r0 = argA[b, h, s0, r1]
-        s0, s1, g = r0, r1, h
-    return path0, path1, gpath, best
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _block_viterbi_core_kernel(
+        n, kinds, parents, E, X, V, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        cur0, cur1, tie, rev, bstay_arr, has_bstay, np.int64(_VITERBI_ARG_BUDGET_BYTES),
+    )
 
 
 @kernel(overloads=_OVERLOADS["_gadd"], cache=True, inline="always", nogil=True)
@@ -825,8 +985,85 @@ def _max_slot_bwd_1d(src, dst, kind, n_st, S, eb, lstay, lmove, ldest, c_stay, c
             dst[2 + lab] = best if best >= vm else vm
 
 
-@kernel(overloads=_OVERLOADS["pairing_child_scores"], cache=True, nogil=True)
-def pairing_child_scores(
+@kernel(overloads=_OVERLOADS["_pairing_fwd_step"], cache=True, nogil=True)
+def _pairing_fwd_step(
+    n, b, kind0, kind1, p0, p1, n0, n1, G, has_desc, S,
+    E, X, V, par, desc, child_tracks, mark,
+    lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+    cs, neg_guard, log_half,
+    lab0, lab1, tmpF0, tmpF1, tmpP, TG, em, cur_score, A, Bm, out_pred,
+):
+    """Replay one validated forward max-product step at bin ``b >= 1``, writing ``out_pred`` and updating ``cur_score``."""
+    for s0 in range(n0):
+        lab0[s0] = slot_label(kind0, p0, s0, X, b)
+    for s1 in range(n1):
+        lab1[s1] = slot_label(kind1, p1, s1, X, b)
+    if has_desc:
+        for g in range(G):
+            hpg = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                f0 = tmpF0[l0]
+                for s1 in range(n1):
+                    l1 = lab1[s1]
+                    e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                    if hpg:
+                        e += tmpP[l0, l1]
+                    em[g, s0, s1] = e if e > neg_guard else NEG
+    else:
+        for s0 in range(n0):
+            l0 = lab0[s0]
+            for s1 in range(n1):
+                e = _read_E(E, n, l0, lab1[s1], b)
+                em[0, s0, s1] = e if e > neg_guard else NEG
+    eb = b - 1
+    c_stay = astay[eb] + mstay[eb]
+    c_swap = astay[eb] + mmove[eb]
+    l_ain = ain[eb]
+    l_exit = bout[eb] + log_half
+    l_bstay = bstay[eb]
+    for h in range(G):
+        for r1 in range(n1):
+            _max_slot_fwd_1d(
+                cur_score[h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+            )
+    for h in range(G):
+        for s0 in range(n0):
+            _max_slot_fwd_1d(
+                A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+            )
+    if G == 1:
+        for s0 in range(n0):
+            for s1 in range(n1):
+                pv = Bm[0, s0, s1]
+                out_pred[0, s0, s1] = pv
+                cur_score[0, s0, s1] = _gadd(pv, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+    else:
+        for h in range(2):
+            for g in range(2):
+                TG[h, g] = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
+        t00, t01 = TG[0, 0], TG[0, 1]
+        t10, t11 = TG[1, 0], TG[1, 1]
+        for s0 in range(n0):
+            for s1 in range(n1):
+                bm0 = Bm[0, s0, s1]
+                bm1 = Bm[1, s0, s1]
+                q0a = _gadd(bm0, t00, neg_guard)
+                q0b = _gadd(bm1, t10, neg_guard)
+                p_0 = q0a if q0a >= q0b else q0b
+                q1a = _gadd(bm0, t01, neg_guard)
+                q1b = _gadd(bm1, t11, neg_guard)
+                p_1 = q1a if q1a >= q1b else q1b
+                out_pred[0, s0, s1] = p_0
+                out_pred[1, s0, s1] = p_1
+                cur_score[0, s0, s1] = _gadd(p_0, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+                cur_score[1, s0, s1] = _gadd(p_1, _gadd(em[1, s0, s1], -cs, neg_guard), neg_guard)
+
+
+@kernel(overloads=_OVERLOADS["_pairing_child_scores_core_kernel"], cache=True, nogil=True)
+def _pairing_child_scores_core_kernel(
     n,
     kinds,
     parents,
@@ -854,14 +1091,9 @@ def pairing_child_scores(
     cur0,
     cur1,
     bstay,
+    chk_budget,
 ):
-    """Exact pure max-product score deltas of child ``n`` for all candidate parent suffix-swap edges ``cands``.
-
-    Exploits invariance of linked-slot transitions under swapping parental homologues 0 and 1 on the suffix ``b >= j``:
-    runs one forward pass and one backward pass in ``O(B G S^2)`` total (shifting each bin by ``cur_step[b]`` to avoid
-    catastrophic cancellation) and stitches ``fwd_pred[j]`` with ``beta_inc[j]`` across the swapped copy states in
-    ``O(G S^2)`` per candidate edge. Returns ``(deltas float64[C], valid bool[C])``.
-    """
+    """Exact pure max-product suffix-swap deltas with ``O(sqrt(B))`` forward checkpointing above ``chk_budget``."""
     n_cands = len(cands)
     deltas = np.zeros(n_cands, dtype=np.float64)
     valid = np.zeros(n_cands, dtype=np.bool_)
@@ -886,12 +1118,20 @@ def pairing_child_scores(
     neg_guard = NEG * 0.5
     fin_lim = 1.0e100
     log_half = math.log(0.5)
+    use_chk = last_cand >= 4 and chk_budget > 0 and (n_cands * G * n0 * n1 * 8 > chk_budget)
+    stride = int(math.sqrt(float(last_cand + 1))) if use_chk else 1
+    if use_chk and stride < 2:
+        stride = 2
+    n_chk = (last_cand + stride) // stride if use_chk else 0
     score = np.full((G, n0, n1), NEG, dtype=np.float64)
     pred = np.full((G, n0, n1), NEG, dtype=np.float64)
     em = np.empty((G, n0, n1), dtype=np.float64)
     A = np.empty((G, n0, n1), dtype=np.float64)
     Bm = np.empty((G, n0, n1), dtype=np.float64)
-    fwd_pred = np.empty((n_cands, G, n0, n1), dtype=np.float64)
+    fwd_pred = np.empty((1, 1, 1, 1), dtype=np.float64) if use_chk else np.empty((n_cands, G, n0, n1), dtype=np.float64)
+    chk_score = np.empty((n_chk, G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0, 0), dtype=np.float64)
+    seg_pred = np.empty((stride, G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0, 0), dtype=np.float64)
+    f_score = np.empty((G, n0, n1), dtype=np.float64) if use_chk else np.empty((0, 0, 0), dtype=np.float64)
     cur_step = np.zeros(B, dtype=np.float64)
     TG = np.zeros((2, 2), dtype=np.float64)
     tmpF0 = np.zeros(S, dtype=np.float64)
@@ -900,7 +1140,7 @@ def pairing_child_scores(
     lab0 = np.empty(n0, dtype=np.int64)
     lab1 = np.empty(n1, dtype=np.int64)
     ci = np.int64(0)
-    # Forward pass (0 .. B - 1): populates fwd_pred at cands and cur_step across all bins.
+    # Forward pass (0 .. B - 1): populates fwd_pred (or chk_score) and cur_step across all bins.
     for b in range(B):
         for s0 in range(n0):
             lab0[s0] = slot_label(kind0, p0, s0, X, b)
@@ -930,8 +1170,8 @@ def pairing_child_scores(
                             return deltas, valid
                         em[0, s0, s1] = e if e > neg_guard else NEG
         if b == 0:
-            i0c = slot_init(kind0, cur0[0], init_copy, init_bottom, ldest)
-            i1c = slot_init(kind1, cur1[0], init_copy, init_bottom, ldest)
+            i0c = slot_init(kind0, np.int64(cur0[0]), init_copy, init_bottom, ldest)
+            i1c = slot_init(kind1, np.int64(cur1[0]), init_copy, init_bottom, ldest)
             cs = _gadd(_gadd(i0c, i1c, neg_guard), em[0, cur0[0], cur1[0]], neg_guard)
             if not math.isfinite(cs) or abs(cs) >= fin_lim:
                 return deltas, valid
@@ -945,6 +1185,11 @@ def pairing_child_scores(
                     )
                     if G == 2:
                         score[1, s0, s1] = NEG
+            if use_chk:
+                for gg in range(G):
+                    for s0 in range(n0):
+                        for s1 in range(n1):
+                            chk_score[0, gg, s0, s1] = score[gg, s0, s1]
             continue
         eb = b - 1
         c_stay = astay[eb] + mstay[eb]
@@ -959,8 +1204,14 @@ def pairing_child_scores(
                     if math.isnan(tv) or math.isinf(tv):
                         return deltas, valid
                     TG[h, g] = tv
-        t0c = slot_log_transition(kind0, cur0[eb], cur0[b], b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
-        t1c = slot_log_transition(kind1, cur1[eb], cur1[b], b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
+        t0c = _slot_log_transition_kernel(
+            kind0, np.int64(cur0[eb]), np.int64(cur0[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest,
+            bstay, np.bool_(True),
+        )
+        t1c = _slot_log_transition_kernel(
+            kind1, np.int64(cur1[eb]), np.int64(cur1[b]), b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest,
+            bstay, np.bool_(True),
+        )
         if b <= last_cand:
             ec = em[0, cur0[b], cur1[b]]
         else:
@@ -968,7 +1219,7 @@ def pairing_child_scores(
             l1c = lab1[cur1[b]]
             ec = _read_E(E, n, l0c, l1c, b)
             if has_desc:
-                hpg = subtree_terms(n, b, 0, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+                hpg = subtree_terms(n, b, np.int64(0), E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
                 ec += tmpF0[l0c] + tmpF1[l1c]
                 if hpg:
                     ec += tmpP[l0c, l1c]
@@ -1017,12 +1268,18 @@ def pairing_child_scores(
                     pred[1, s0, s1] = p_1
                     score[0, s0, s1] = _gadd(p_0, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
                     score[1, s0, s1] = _gadd(p_1, _gadd(em[1, s0, s1], -cs, neg_guard), neg_guard)
-        if ci < n_cands and b == cands[ci]:
+        if not use_chk and ci < n_cands and b == cands[ci]:
             for g in range(G):
                 for s0 in range(n0):
                     for s1 in range(n1):
                         fwd_pred[ci, g, s0, s1] = pred[g, s0, s1]
             ci += 1
+        elif use_chk and ((b + 1) % stride == 0) and (b + 1) <= last_cand:
+            c_idx = (b + 1) // stride
+            for gg in range(G):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        chk_score[c_idx, gg, s0, s1] = score[gg, s0, s1]
 
     # Backward pass (B - 1 .. first_cand): reuses score as beta and pred as beta_inc.
     for g in range(G):
@@ -1030,6 +1287,7 @@ def pairing_child_scores(
             for s1 in range(n1):
                 score[g, s0, s1] = 0.0
     ci = n_cands - 1
+    cur_seg_ci = np.int64(-1)
     for b in range(B - 1, first_cand - 1, -1):
         for s0 in range(n0):
             lab0[s0] = slot_label(kind0, p0, s0, X, b)
@@ -1061,13 +1319,37 @@ def pairing_child_scores(
                     ev = _gadd(e if e > neg_guard else NEG, -cs, neg_guard)
                     pred[0, s0, s1] = _gadd(score[0, s0, s1], ev, neg_guard)
         if ci >= 0 and b == cands[ci]:
+            if use_chk:
+                need_ci = b // stride
+                if need_ci != cur_seg_ci:
+                    seg_lo = need_ci * stride
+                    seg_hi = seg_lo + stride
+                    if seg_hi > last_cand + 1:
+                        seg_hi = last_cand + 1
+                    for gg in range(G):
+                        for i0 in range(n0):
+                            for i1 in range(n1):
+                                f_score[gg, i0, i1] = chk_score[need_ci, gg, i0, i1]
+                    bk_start = 1 if seg_lo == 0 else seg_lo
+                    for bk in range(bk_start, seg_hi):
+                        _pairing_fwd_step(
+                            n, bk, kind0, kind1, p0, p1, n0, n1, G, has_desc, S,
+                            E, X, V, par, desc, child_tracks, mark,
+                            lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay,
+                            cur_step[bk], neg_guard, log_half,
+                            lab0, lab1, tmpF0, tmpF1, tmpP, TG, em, f_score, A, Bm, seg_pred[bk - seg_lo],
+                        )
+                    cur_seg_ci = need_ci
+                fp_slice = seg_pred[b - cur_seg_ci * stride]
+            else:
+                fp_slice = fwd_pred[ci]
             best = NEG
             for g in range(G):
                 for s0 in range(n0):
                     t0 = (s0 ^ 1) if (swap0 and s0 < 2) else s0
                     for s1 in range(n1):
                         t1 = (s1 ^ 1) if (swap1 and s1 < 2) else s1
-                        val = _gadd(fwd_pred[ci, g, t0, t1], pred[g, s0, s1], neg_guard)
+                        val = _gadd(fp_slice[g, t0, t1], pred[g, s0, s1], neg_guard)
                         if val > best:
                             best = val
             if math.isfinite(best) and abs(best) < fin_lim:
@@ -1087,10 +1369,12 @@ def pairing_child_scores(
                 for s1 in range(n1):
                     Bm[0, s0, s1] = pred[0, s0, s1]
         else:
-            t00 = gauge_children_terms(b, 0, 0, V, child_tracks, mstay, mmove)
-            t01 = gauge_children_terms(b, 0, 1, V, child_tracks, mstay, mmove)
-            t10 = gauge_children_terms(b, 1, 0, V, child_tracks, mstay, mmove)
-            t11 = gauge_children_terms(b, 1, 1, V, child_tracks, mstay, mmove)
+            z0 = np.int64(0)
+            z1 = np.int64(1)
+            t00 = gauge_children_terms(b, z0, z0, V, child_tracks, mstay, mmove)
+            t01 = gauge_children_terms(b, z0, z1, V, child_tracks, mstay, mmove)
+            t10 = gauge_children_terms(b, z1, z0, V, child_tracks, mstay, mmove)
+            t11 = gauge_children_terms(b, z1, z1, V, child_tracks, mstay, mmove)
             for s0 in range(n0):
                 for s1 in range(n1):
                     bi0 = pred[0, s0, s1]
@@ -1116,10 +1400,65 @@ def pairing_child_scores(
     return deltas, valid
 
 
-@kernel(overloads=_OVERLOADS["objective"], cache=True, nogil=True)
-def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
-    """The joint log posterior (up to constants) of the current configuration: the sum of every sample's terms
-    (row_terms), O(N B). The ascent evaluates moves by row_terms of the samples they change; this is its reference."""
+def _pairing_child_scores_core(
+    n, kinds, parents, swap0, swap1, cands, E, X, V, par, desc, child_tracks, mark, S,
+    lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+    cur0, cur1, bstay, chk_budget,
+):
+    return _pairing_child_scores_core_kernel(
+        n, kinds, parents, swap0, swap1, cands, E, X, V, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        cur0, cur1, ro_view(bstay), chk_budget,
+    )
+
+
+def pairing_child_scores(
+    n,
+    kinds,
+    parents,
+    swap0,
+    swap1,
+    cands,
+    E,
+    X,
+    V,
+    par,
+    desc,
+    child_tracks,
+    mark,
+    S,
+    lstay,
+    lmove,
+    mstay,
+    mmove,
+    ain,
+    astay,
+    bout,
+    init_copy,
+    init_bottom,
+    ldest,
+    cur0,
+    cur1,
+    bstay,
+):
+    """Exact pure max-product score deltas of child ``n`` for all candidate parent suffix-swap edges ``cands``.
+
+    Exploits invariance of linked-slot transitions under swapping parental homologues 0 and 1 on the suffix ``b >= j``:
+    runs one forward pass and one backward pass in ``O(B G S^2)`` total (shifting each bin by ``cur_step[b]`` to avoid
+    catastrophic cancellation) and stitches ``fwd_pred[j]`` with ``beta_inc[j]`` across the swapped copy states in
+    ``O(G S^2)`` per candidate edge. Returns ``(deltas float64[C], valid bool[C])``.
+    """
+    return _pairing_child_scores_core_kernel(
+        n, kinds, parents, swap0, swap1, cands, E, X, V, par, desc, child_tracks, mark, S,
+        lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        cur0, cur1, ro_view(bstay), np.int64(_VITERBI_ARG_BUDGET_BYTES),
+    )
+
+
+@kernel(overloads=_OVERLOADS["_objective_kernel"], cache=True, nogil=True)
+def _objective_kernel(
+    E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay, has_bstay
+):
     N = X.shape[0]
     B = X.shape[2]
     total = 0.0
@@ -1140,18 +1479,26 @@ def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_c
                     t = V[n, k, b]
                     ss = s if s < 2 else 2 + X[n, k, b - 1]
                     tt = t if t < 2 else 2 + X[n, k, b]
-                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
+                    total += _slot_log_transition_kernel(
+                        np.int64(1), ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay
+                    )
     return total
 
 
-@kernel(overloads=_OVERLOADS["row_terms"], cache=True, nogil=True)
-def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
-    """float64 [R]: the objective's terms of samples ``rows`` [R] in the configuration X int64 [R, 2, B], V int8
-    [R, 2, B] (row i holds sample rows[i]): its emissions, its homologues' label or chain transitions and its linked
-    homologues' initial terms. A sample's terms read only its own labels and chains (a linked homologue's transitions
-    depend on its source states, not on the copied labels: ⊥ entry draws a uniform label), so J is the sum of every
-    sample's terms and a move changes J by the change in the terms of the samples whose labels or chains it alters.
-    O(R B)."""
+def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
+    """The joint log posterior (up to constants) of the current configuration: the sum of every sample's terms
+    (row_terms), O(N B). The ascent evaluates moves by row_terms of the samples they change; this is its reference."""
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _objective_kernel(
+        E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay_arr, has_bstay
+    )
+
+
+@kernel(overloads=_OVERLOADS["_row_terms_kernel"], cache=True, nogil=True)
+def _row_terms_kernel(
+    E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay, has_bstay
+):
     R = rows.shape[0]
     B = X.shape[2]
     out = np.zeros(R)
@@ -1174,9 +1521,26 @@ def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, 
                     t = V[i, k, b]
                     ss = s if s < 2 else 2 + X[i, k, b - 1]
                     tt = t if t < 2 else 2 + X[i, k, b]
-                    total += slot_log_transition(1, ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
+                    total += _slot_log_transition_kernel(
+                        np.int64(1), ss, tt, b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay, has_bstay
+                    )
         out[i] = total
     return out
+
+
+def row_terms(E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
+    """float64 [R]: the objective's terms of samples ``rows`` [R] in the configuration X int64 [R, 2, B], V int8
+    [R, 2, B] (row i holds sample rows[i]): its emissions, its homologues' label or chain transitions and its linked
+    homologues' initial terms. A sample's terms read only its own labels and chains (a linked homologue's transitions
+    depend on its source states, not on the copied labels: ⊥ entry draws a uniform label), so J is the sum of every
+    sample's terms and a move changes J by the change in the terms of the samples whose labels or chains it alters.
+    O(R B)."""
+    has_bstay = np.bool_(bstay is not None)
+    bstay_arr = _EMPTY_F64_1 if bstay is None else ro_view(bstay)
+    return _row_terms_kernel(
+        E, X, V, par, rows, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest,
+        bstay_arr, has_bstay,
+    )
 
 
 __all__ = [

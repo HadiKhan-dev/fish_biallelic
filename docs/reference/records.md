@@ -215,6 +215,7 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `count_unverified` | `bool &#124; None` | diagnostic | 1 | True | `None` |
 | `cause` | `str &#124; None` | state | 1 | True | `None` |
 | `domain_size` | `int &#124; None` | state | 1 | True | `None` |
+| `combinations_capped` | `bool &#124; None` | diagnostic | 1 | True | `None` |
 | `evaluated` | `int &#124; None` | state | 1 | True | `None` |
 | `scope` | `Any` | state | 1 | True | `None` |
 | `source_count_key` | `Any` | state | 1 | True | `None` |
@@ -326,6 +327,9 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `called_alleles` | `int` | report | 1 | True | `required` |
 | `missing_alleles` | `int` | report | 1 | True | `required` |
 | `withheld_unobserved_alleles` | `int` | report | 1 | True | `required` |
+| `ambiguity_indices` | `tuple[int, ...]` | call | 1 | True | `()` |
+| `continuation_unverified_indices` | `tuple[int, ...]` | call | 1 | True | `()` |
+| `count_unverified_indices` | `tuple[int, ...]` | diagnostic | 1 | True | `()` |
 
 ## assembly.FounderIdentityFlag
 
@@ -368,6 +372,9 @@ Source: [haplotype_reconstruction/contracts/assembly.py](../../haplotype_reconst
 | `refit_ambiguous_alleles` | `int` | report | 1 | True | `0` |
 | `work_counters` | `Mapping[str, int]` | diagnostic | 1 | True | `dict()` |
 | `status` | `str` | call | 1 | True | `'recorded'` |
+| `ambiguity_records` | `tuple[Mapping[str, Any], ...]` | call | 1 | True | `()` |
+| `continuation_unverified_records` | `tuple[Mapping[str, Any], ...]` | call | 1 | True | `()` |
+| `count_unverified_records` | `tuple[Mapping[str, Any], ...]` | diagnostic | 1 | True | `()` |
 | `schema` | `int` | diagnostic | 1 | True | `1` |
 
 ## assembly.CompletionProduct

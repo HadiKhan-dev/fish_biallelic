@@ -1078,7 +1078,9 @@ def _task_peak_threads() -> int:
     return 1 if seat is None else max(1, int(seat.peak))
 
 
-def perform_task(task: Task, token: tuple[int, int], budget: CpuBudget, *, keep_gathers: bool = False) -> WorkerReply:
+def perform_task(
+    task: Task, token: tuple[int, int] | tuple[int, int, int], budget: CpuBudget, *, keep_gathers: bool = False
+) -> WorkerReply:
     global _ACTIVE_AFFINITY
     from ..store.protocol import ClaimBusy
     from .cooperation import Deferred
@@ -1086,7 +1088,7 @@ def perform_task(task: Task, token: tuple[int, int], budget: CpuBudget, *, keep_
 
     task_boundary()
     governor = memory_governor()
-    governor.start(token[0])
+    governor.start(token[0], slot=token[2] if len(token) >= 3 else -1)
     _ACTIVE_AFFINITY = task.affinity
     start, cpu, peak = (time.perf_counter(), time.process_time(), task_peak_start())
     try:
@@ -2200,7 +2202,9 @@ class WorkerGroup:
             raise InvariantError("worker already has a task or has not initialized")
         handle.busy = key
 
-    def send(self, index: int, task: Task, token: tuple[int, int], *, lane: int = 0) -> None:
+    def send(
+        self, index: int, task: Task, token: tuple[int, int] | tuple[int, int, int], *, lane: int = 0
+    ) -> None:
         handle = self.handles[index]
         if handle.busy != task.key:
             raise InvariantError("a task is sent only to the worker claimed for it")

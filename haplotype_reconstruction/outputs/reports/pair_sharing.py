@@ -28,7 +28,7 @@ from ...results.pair_sharing import painting_calls, verified_working_map
 from .tables import stream_concat_csv, write_frame
 
 if TYPE_CHECKING:
-    from ...contracts.genetic_map import GeneticMapSet
+    from ...contracts.genetic_map import ChromosomeGeneticMap, GeneticMapSet
     from ...results.reader import Results
 
 __all__ = ["pair_frame", "contig_pair_sharing", "write_pair_sharing", "PAIR_SHARING_COLUMNS", "CHROMOSOME_COLUMNS"]
@@ -42,24 +42,37 @@ def pair_frame(sharing: PairSharing, input_ids: Sequence[str] | None = None):
     import pandas as pd
 
     names = np.asarray(sharing.sample_ids, dtype=object)
-    position = np.arange(len(names))
+    n = len(names)
+    position = np.arange(n, dtype=np.int64)
     if input_ids is not None:
         rank = {str(name): index for index, name in enumerate(input_ids)}
-        position = np.asarray([rank.get(str(name), len(rank) + index) for index, name in enumerate(names)])
-    pairs = sharing.pairs()
-    swap = position[pairs[:, 0]] > position[pairs[:, 1]]
-    first = np.where(swap, pairs[:, 1], pairs[:, 0])
-    second = np.where(swap, pairs[:, 0], pairs[:, 1])
-    order = np.lexsort((position[second], position[first]))
-    shares, coverage = sharing.shares()[order], sharing.coverage()[order]
+        position = np.asarray([rank.get(str(name), len(rank) + index) for index, name in enumerate(names)], dtype=np.int64)
+    if n <= 1 or bool(np.all(position[:-1] < position[1:])):
+        first_out, second_out = np.triu_indices(n, 1)
+        shares = sharing.shares()
+        coverage = sharing.coverage()
+        named = sharing.named_morgans()
+    else:
+        # Invert the sample permutation in O(N log N) and map ordered upper-triangle pairs
+        # directly to PairSharing's row-major (lo < hi) index in O(N^2) without sorting P pairs.
+        inv = np.argsort(position, kind="stable").astype(np.int64, copy=False)
+        a, b = np.triu_indices(n, 1)
+        first_out = inv[a]
+        second_out = inv[b]
+        lo = np.minimum(first_out, second_out)
+        hi = np.maximum(first_out, second_out)
+        order = lo * (np.int64(2 * n - 1) - lo) // 2 + (hi - lo - 1)
+        shares = sharing.shares()[order]
+        coverage = sharing.coverage()[order]
+        named = sharing.named_morgans()[order]
     return pd.DataFrame(
         dict(
-            SampleA=names[first[order]],
-            SampleB=names[second[order]],
+            SampleA=names[first_out],
+            SampleB=names[second_out],
             IBD0=shares[:, 0],
             IBD1=shares[:, 1],
             IBD2=shares[:, 2],
-            NamedMorgans=sharing.named_morgans()[order],
+            NamedMorgans=named,
             Coverage=coverage[:, 0],
             Candidates=coverage[:, 1],
             Unidentified=coverage[:, 2],
@@ -70,7 +83,7 @@ def pair_frame(sharing: PairSharing, input_ids: Sequence[str] | None = None):
 
 
 def contig_pair_sharing(
-    output: str | Path, results: Results, contig: str, *, genetic_maps: GeneticMapSet
+    output: str | Path, results: Results, contig: str, *, genetic_maps: GeneticMapSet | ChromosomeGeneticMap
 ) -> tuple[str, dict[str, Path]]:
     """Publish one contig's private parts: its rows and its per-pair lengths on the run's working map (from the
     configured ``genetic_maps`` and, with rate_estimate = adopt, the relatedness decision the contig's painting waited

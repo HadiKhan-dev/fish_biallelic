@@ -136,6 +136,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
@@ -375,8 +376,8 @@ def read_inputs(
     exogenous = None
     if model.exogenous_read_share:
         # Drawn after every other draw of this stream, so a configuration without exogenous reads is unchanged.
-        windows, inverse = np.unique(positions // model.exogenous_window_bp, return_inverse=True)
-        conserved = rng.random(len(windows)) < model.exogenous_window_fraction
+        n_windows, inverse = _sorted_window_inverse(positions, model.exogenous_window_bp)
+        conserved = rng.random(n_windows) < model.exogenous_window_fraction
         base = (rng.random(sites) < model.exogenous_alt_probability).astype(np.int8)
         exogenous = np.ascontiguousarray(np.where(conserved[inverse], base, -1).astype(np.int8))
     return ReadInputs(
@@ -495,6 +496,96 @@ def _expand_intervals(first: np.ndarray, size: np.ndarray) -> tuple[np.ndarray, 
     return np.repeat(first, size) + offsets, np.repeat(np.arange(len(size), dtype=np.int64), size)
 
 
+def _clone_rng(g: np.random.Generator) -> np.random.Generator:
+    """Clone a Generator (including its BitGenerator state) so sub-batched passes keep exact draw order."""
+    return np.random.Generator(copy.deepcopy(g.bit_generator))
+
+
+def _advance_uniform(g: np.random.Generator, count: int) -> None:
+    """Advance ``g`` by ``count`` uniform float64 draws in bounded 512 KiB chunks."""
+    for lo in range(0, count, 65_536):
+        g.random(min(65_536, count - lo))
+
+
+def _advance_integers(g: np.random.Generator, high: int, count: int) -> None:
+    """Advance ``g`` by ``count`` ``integers(0, high)`` draws in bounded 512 KiB chunks."""
+    for lo in range(0, count, 65_536):
+        g.integers(0, high, size=min(65_536, count - lo))
+
+
+def _iter_interval_chunks(keep_idx: np.ndarray, first_k: np.ndarray, size_k: np.ndarray, max_inc: int):
+    """Yield ``(site, src_idx)`` pairs of length ``<= max_inc`` covering positive intervals ``[first_k, first_k + size_k)``."""
+    cap = max(1, int(max_inc))
+    cs = np.cumsum(size_k, dtype=np.int64)
+    j_lo = 0
+    n_k = len(keep_idx)
+    while j_lo < n_k:
+        sz_lo = int(size_k[j_lo])
+        if sz_lo > cap:
+            r_one = int(keep_idx[j_lo])
+            a_one = int(first_k[j_lo])
+            b_one = a_one + sz_lo
+            for p_lo in range(a_one, b_one, cap):
+                p_hi = min(b_one, p_lo + cap)
+                yield np.arange(p_lo, p_hi, dtype=np.int64), np.full(p_hi - p_lo, r_one, dtype=np.int64)
+            j_lo += 1
+        else:
+            base = int(cs[j_lo - 1]) if j_lo > 0 else 0
+            j_hi = max(j_lo + 1, int(np.searchsorted(cs, base + cap, side="right")))
+            hits, src = _expand_intervals(first_k[j_lo:j_hi], size_k[j_lo:j_hi])
+            yield hits, keep_idx[j_lo:j_hi][src]
+            j_lo = j_hi
+
+
+@kernel(overloads="i64[1], i64[1]:?", cache=True, nogil=True)
+def _scatter_add_one_kernel(dest, site):
+    for i in range(len(site)):
+        dest[site[i]] += 1
+
+
+@kernel(overloads="i64[1], i64[1]:?, i64[1]:?", cache=True, nogil=True)
+def _scatter_add_weights_kernel(dest, site, weights):
+    for i in range(len(site)):
+        dest[site[i]] += weights[i]
+
+
+def _accumulate_counts(
+    dest: NDArray[np.int64],
+    site: NDArray[np.integer],
+    weights: NDArray[np.integer] | None = None,
+) -> None:
+    """Accumulate unit or integer-weighted hits at ``site`` into ``dest`` in O(len(site)) time."""
+    n = len(site)
+    if n == 0:
+        return
+    lo_s = int(site.min())
+    hi_s = int(site.max())
+    if lo_s < 0 or hi_s >= len(dest):
+        raise IndexError("site index out of bounds for count accumulator")
+    span_s = hi_s - lo_s + 1
+    dense = span_s <= 2 * n
+    if weights is None:
+        if dense:
+            idx = site if lo_s == 0 else site - lo_s
+            dest[lo_s : hi_s + 1] += np.bincount(idx, minlength=span_s).astype(np.int64, copy=False)
+        else:
+            _scatter_add_one_kernel(dest, np.ascontiguousarray(site, dtype=np.int64))
+        return
+    w = np.ascontiguousarray(weights, dtype=np.int64)
+    if len(w) != n:
+        raise ValueError("weights and site must have the same length")
+    if dense:
+        # np.bincount(weights=...) sums in float64; keep it only when the worst-case sum is exact in float64 (<= 2**53).
+        max_abs = max(abs(int(w.min())), abs(int(w.max())))
+        if max_abs == 0:
+            return
+        if n * max_abs <= (1 << 53):
+            idx = site if lo_s == 0 else site - lo_s
+            dest[lo_s : hi_s + 1] += np.bincount(idx, weights=w, minlength=span_s).astype(np.int64)
+            return
+    _scatter_add_weights_kernel(dest, np.ascontiguousarray(site, dtype=np.int64), w)
+
+
 def _window_candidates(positions, target, lo: int, span: int, f_max: int, rate: float, rng):
     """Build candidate read count ``n`` and window dict (empty when ``target is None``)."""
     if target is None:
@@ -509,6 +600,7 @@ def _window_candidates(positions, target, lo: int, span: int, f_max: int, rate: 
         window_ends=np.cumsum(per_window),
         win_first=win_first,
         win_stop=win_stop,
+        cum_weight=np.cumsum(local * widths),
     )
 
 
@@ -582,7 +674,10 @@ def _place_reads(g, k, lo, span, windows):
     target windows a window chosen in proportion to its envelope x width, uniform within it, with its envelope."""
     if not windows:
         return lo + g.integers(0, span, size=k), None
-    weight = np.cumsum(windows["local"] * windows["widths"])
+    weight = windows.get("cum_weight")
+    if weight is None:
+        weight = np.cumsum(windows["local"] * windows["widths"])
+        windows["cum_weight"] = weight
     w = np.minimum(np.searchsorted(weight, g.random(k) * weight[-1], side="right"), len(weight) - 1)
     return windows["edges"][w] + np.floor(g.random(k) * windows["widths"][w]).astype(np.int64), windows["local"][w]
 
@@ -739,8 +834,8 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
         and n_sequenced > 1
     ):
         collapsed_totals = inputs.collapsed_copies.sum(axis=0, dtype=np.float64)
-    donor_alt_cache: tuple[dict[tuple[int, int], NDArray[np.integer]], dict[tuple[int, int], int]] | None = (
-        ({}, {})
+    donor_alt_cache: tuple[OrderedDict[tuple[int, int], NDArray[np.integer]], dict[tuple[int, int], int]] | None = (
+        (OrderedDict(), {})
         if (
             inputs.cohort_window_alt is None
             and bias_bounds is not None
@@ -749,6 +844,21 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
         )
         else None
     )
+    peak_window_sites: int | None = None
+    if sites > 0 and (inputs.model.long_read_mean_bp or inputs.model.read_length_bp):
+        if inputs.model.long_read_mean_bp:
+            covered_block = _long_read_lengths(inputs.model)[4]
+        else:
+            covered_block = _paired_covered_bases(
+                int(inputs.model.read_length_bp),
+                float(inputs.model.fragment_mean_bp),
+                float(inputs.model.fragment_sd_bp),
+            )[2]
+        peak_window_sites = int(
+            _max_sites_in_window(
+                np.ascontiguousarray(inputs.positions, dtype=np.int64), max(1, int(math.ceil(covered_block)))
+            )
+        )
     for row, i in enumerate(range(first, stop)):
         rng = stream("simulation.sample_reads", seed=inputs.seed, index=i)
         model = inputs.model
@@ -813,13 +923,14 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                 batch_key=(inputs.seed, i), bias_bounds=bias_bounds, sample_state=sample_state,
                 cohort_present=cohort_present if foreign_has_del else None, lib_present=lib_present,
                 cohort_window_alt=inputs.cohort_window_alt, donor_alt_cache=donor_alt_cache,
+                peak_window_sites=peak_window_sites,
             )
         elif model.read_length_bp:
             counts = sample(
                 *args, target, rng, cohort=cohort, contamination=contamination, duplicate=duplicate,
                 present=present if own_has_del else None, batch_key=(inputs.seed, i),
                 sample_state=sample_state, cohort_present=cohort_present if foreign_has_del else None,
-                lib_present=lib_present,
+                lib_present=lib_present, peak_window_sites=peak_window_sites,
             )
         else:
             counts = sample(*args, target, rng, sample_state=sample_state)
@@ -903,6 +1014,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                     inputs.positions, inputs.collapsed_allele, inputs.collapsed_start, inputs.collapsed_end,
                     inputs.collapsed_copies[i], inputs.depth * float(inputs.factor[i]) / 2 * own_col_scale, model,
                     sv_stream("simulation.sv.collapsed", inputs.seed, "reads", i), target, duplicate=duplicate,
+                    bias_bounds=bias_bounds,
                 )
         if collapsed_totals is not None and share < 1.0:
             foreign_col = (collapsed_totals - inputs.collapsed_copies[i]) / (n_sequenced - 1)
@@ -911,6 +1023,7 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                     inputs.positions, inputs.collapsed_allele, inputs.collapsed_start, inputs.collapsed_end,
                     foreign_col, inputs.depth * float(inputs.factor[i]) / 2 * (1.0 - share) * foreign_share, model,
                     sv_stream("simulation.sv.collapsed", inputs.seed, "foreign-reads", i), target, duplicate=duplicate,
+                    bias_bounds=bias_bounds,
                 )
         if contamination is not None and inputs.collapsed_copies is not None:
             # The donor's own collapsed copies, at the share of the library that is the donor's.
@@ -922,11 +1035,19 @@ def read_rows(inputs: ReadInputs, first: int, stop: int, out: NDArray[np.integer
                     inputs.positions, inputs.collapsed_allele, inputs.collapsed_start, inputs.collapsed_end,
                     donor_copies, inputs.depth * float(inputs.factor[i]) / 2 * share, model,
                     sv_stream("simulation.sv.collapsed", inputs.seed, "donor-reads", i), target, duplicate=duplicate,
+                    bias_bounds=bias_bounds,
                 )
         if model.uncalled_base_probability:
             counts -= rng.binomial(counts, model.uncalled_base_probability)
         out[row] = counts
     return out
+
+
+# Hard per-batch ceilings for _exogenous_counts / _collapsed_counts (~80 MiB read arrays + ~72 MiB expanded incidences).
+_COLLAPSED_MAX_READS = 1 << 19
+_COLLAPSED_MAX_INCIDENCES = 1 << 20
+# Per-block LRU byte ceiling for _donor_window_alt full-contig prefix sums (AUDIT-11:164).
+DONOR_ALT_CACHE_BYTES = 256 << 20
 
 
 def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0, *, precomputed_windows=None):
@@ -961,10 +1082,24 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
     n = int(rng.poisson(exo_depth * len(windows) * (width + f_max) / covered))
     if n == 0:
         return out
+    win_lo = windows * width
+    win_n_sites = np.maximum(
+        np.searchsorted(positions, win_lo + width) - np.searchsorted(positions, win_lo), 0
+    ).astype(np.float64)
+    total_win_sites = float(win_n_sites.sum())
+    if total_win_sites == 0.0:
+        return out
+    # Bound read arrays by min(READ_BATCH_READS, _COLLAPSED_MAX_READS) and span expansions by
+    # min(READ_BATCH_INCIDENCES, _COLLAPSED_MAX_INCIDENCES) (AUDIT-11:161, matching _collapsed_counts).
+    # Because no RNG draws happen inside the span loop, every run with n <= batch_reads (including
+    # incidence-sub-batched spans and multi-batch runs at READ_BATCH_READS <= _COLLAPSED_MAX_READS)
+    # executes the exact pre-4.47 RNG sequence.
+    batch_reads = max(1, min(int(READ_BATCH_READS), _COLLAPSED_MAX_READS))
+    max_inc = max(1, min(int(READ_BATCH_INCIDENCES), _COLLAPSED_MAX_INCIDENCES))
     depth_counts = np.zeros(sites, dtype=np.int64)
     dup_lam = duplicate / (1.0 - duplicate) if duplicate else 0.0
-    for start_idx in range(0, n, READ_BATCH_READS):
-        m = min(READ_BATCH_READS, n - start_idx)
+    for start_idx in range(0, n, batch_reads):
+        m = min(batch_reads, n - start_idx)
         lo = windows[rng.integers(0, len(windows), size=m)] * width
         start = lo - f_max + rng.integers(0, width + f_max, size=m)
         hi = lo + width
@@ -979,21 +1114,45 @@ def _exogenous_counts(positions, allele, depth, share, model, rng, duplicate=0.0
         copies = rng.poisson(dup_lam, size=m) if dup_lam else None
         for a, b in spans:
             first, stop = np.searchsorted(positions, a), np.searchsorted(positions, b)
-            size = np.maximum(stop - first, 0)
-            keep = size > 0
-            if not np.any(keep):
+            keep_idx = np.flatnonzero(stop > first)
+            if not len(keep_idx):
                 continue
-            hits, src = _expand_intervals(first[keep], size[keep])
-            if copies is not None:
-                depth_counts += np.bincount(hits, weights=1 + copies[keep][src], minlength=sites).astype(np.int64)
-            else:
-                depth_counts += np.bincount(hits, minlength=sites).astype(np.int64)
+            f_k = first[keep_idx]
+            sz = stop[keep_idx] - f_k
+            if int(sz.sum()) <= max_inc:
+                hits, src = _expand_intervals(f_k, sz)
+                if copies is not None:
+                    _accumulate_counts(depth_counts, hits, 1 + copies[keep_idx[src]])
+                else:
+                    _accumulate_counts(depth_counts, hits)
+                continue
+            cs = np.cumsum(sz, dtype=np.int64)
+            j_lo = 0
+            n_k = len(keep_idx)
+            while j_lo < n_k:
+                sz_lo = int(sz[j_lo])
+                if sz_lo > max_inc:
+                    a_one = int(f_k[j_lo])
+                    w_one = int(1 + copies[int(keep_idx[j_lo])]) if copies is not None else 1
+                    depth_counts[a_one : a_one + sz_lo] += w_one
+                    j_lo += 1
+                else:
+                    base = int(cs[j_lo - 1]) if j_lo > 0 else 0
+                    j_hi = max(j_lo + 1, int(np.searchsorted(cs, base + max_inc, side="right")))
+                    hits, src = _expand_intervals(f_k[j_lo:j_hi], sz[j_lo:j_hi])
+                    if copies is not None:
+                        _accumulate_counts(depth_counts, hits, 1 + copies[keep_idx[j_lo:j_hi][src]])
+                    else:
+                        _accumulate_counts(depth_counts, hits)
+                    j_lo = j_hi
     out[:, 1] = np.where(allele == 1, depth_counts, 0)
     out[:, 0] = depth_counts - out[:, 1]
     return out
 
 
-def _collapsed_counts(positions, allele, start, end, copies, homologue_depth, model, rng, target=None, duplicate=0.0):
+def _collapsed_counts(
+    positions, allele, start, end, copies, homologue_depth, model, rng, target=None, duplicate=0.0, *, bias_bounds=None
+):
     """REF/ALT counts int64[L, 2] of one sample's reads from collapsed-paralog copies (structure.py), from its own
     stream. Each carried copy of a segment adds one homologue's depth of reads lying inside the segment, with the
     sampler's read geometry (independent sites, paired mates or long reads) and the copy's base at every site.
@@ -1005,9 +1164,18 @@ def _collapsed_counts(positions, allele, start, end, copies, homologue_depth, mo
     construction. The read-level mapping loss applies as to own reads (module docstring), with k the copy's ALT
     alleles under the mate (paired) or within reference_bias_window_bp of the site (long reads). duplicate: the
     library's PCR duplicate rate (paired-end); each kept copy read has Poisson(d / (1 - d)) duplicates repeating its
-    hits (copy reads carry no error), drawn after its other draws."""
+    hits (copy reads carry no error), drawn after its other draws.
+
+    Reads are processed in bounded batches (at most ``min(READ_BATCH_READS, _COLLAPSED_MAX_READS)`` reads and
+    ``min(READ_BATCH_INCIDENCES, _COLLAPSED_MAX_INCIDENCES)`` expanded incidences per sub-batch, accumulating via
+    ``_accumulate_counts``) so scratch memory stays bounded at any depth, read length or site clustering. Inputs that
+    fit in a single batch execute the exact single-batch draw sequence; larger inputs preserve the identical joint
+    distribution deterministically while interleaving RNG draws per batch (matching ``_exogenous_counts``).
+    """
     sites = len(positions)
     out = np.zeros((sites, 2), dtype=np.int64)
+    if sites == 0 or len(start) == 0:
+        return out
     segment = np.searchsorted(start, positions, side="right") - 1
     inside = (segment >= 0) & (positions < end[np.maximum(segment, 0)])
     if not model.read_length_bp and not model.long_read_mean_bp:
@@ -1035,61 +1203,163 @@ def _collapsed_counts(positions, allele, start, end, copies, homologue_depth, mo
     total = int(n.sum())
     if total == 0:
         return out
-    which = np.repeat(np.arange(len(start)), n)
-    lo, hi = start[which], end[which]
-    first_start = lo - f_max + np.floor(rng.random(total) * (hi - lo + f_max)).astype(np.int64)
-    copy_alt = allele == 1
-    if model.long_read_mean_bp:
-        length = np.clip(np.rint(np.exp(rng.normal(mu, sigma, size=total))), f_min, f_max).astype(np.int64)
-        a = np.searchsorted(positions, np.clip(first_start, lo, hi))
-        b = np.searchsorted(positions, np.clip(first_start + length, lo, hi))
-        spans = [(a, b)]
-    else:
-        length = np.clip(np.rint(rng.normal(mean, sd, size=total)), MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
-        first_end = first_start + np.minimum(length, r)
-        second_from = np.maximum(first_start + length - r, first_end)
-        a1 = np.searchsorted(positions, np.clip(first_start, lo, hi))
-        b1 = np.searchsorted(positions, np.clip(first_end, lo, hi))
-        a2 = np.searchsorted(positions, np.clip(second_from, lo, hi))
-        b2 = np.searchsorted(positions, np.clip(first_start + length, lo, hi))
-        if model.reference_bias:
-            # The paired-end mapping loss of own reads (_mate_mapping_loss), on the copy's alleles.
-            prefix = np.r_[0, np.cumsum(copy_alt, dtype=np.int64)]
-            second_full = np.searchsorted(positions, np.clip(np.maximum(first_start + length - r, first_start), lo, hi))
-            k = np.stack((prefix[b1] - prefix[a1], prefix[b2] - prefix[second_full]), axis=1).astype(np.float64)
-            lost = rng.random(k.shape) < -np.expm1(-model.reference_bias * k**model.reference_bias_power)
-            a2 = np.where(lost[:, 0], second_full, a2)
-            b1 = np.where(lost[:, 0], a1, b1)
-            b2 = np.where(lost[:, 1], a2, b2)
-        spans = [(a1, b1), (a2, b2)]
-    site_parts, read_parts = [], []
-    for first, stop in spans:
-        size = np.maximum(stop - first, 0)
-        keep = size > 0
-        if not np.any(keep):
-            continue
-        hits, src = _expand_intervals(first[keep], size[keep])
-        site_parts.append(hits)
-        read_parts.append(np.flatnonzero(keep)[src])
-    if not site_parts:
+    active = np.flatnonzero(n > 0)
+    n_act = n[active]
+    seg_n_sites = np.maximum(
+        np.searchsorted(positions, end[active]) - np.searchsorted(positions, start[active]), 0
+    ).astype(np.float64)
+    exp_hits = float((seg_n_sites * np.minimum(covered / np.maximum(widths[active], 1.0), 1.0) * n_act).sum())
+    if exp_hits == 0.0:
         return out
-    site, read = np.concatenate(site_parts), np.concatenate(read_parts)
-    if target is not None:
-        mark = rng.random(total)
-        keep = mark[read] < target[site] / peak[which[read]]
-        site, read = site[keep], read[keep]
-    if model.long_read_mean_bp and model.reference_bias:
-        # The long-read local loss of own reads: a base is lost with 1 - exp(-b k^p), k the copy's ALT alleles within
-        # reference_bias_window_bp of the site.
-        k = _window_alt_counts(copy_alt.astype(np.int8), positions, int(model.reference_bias_window_bp))[site]
-        hazard = -np.expm1(-model.reference_bias * k.astype(np.float64) ** model.reference_bias_power)
-        kept = rng.random(len(site)) >= hazard
-        site, read = site[kept], read[kept]
-    if duplicate:
-        dup_copies = rng.poisson(duplicate / (1.0 - duplicate), size=total)
-        depth_counts = np.bincount(site, weights=1 + dup_copies[read], minlength=sites).astype(np.int64)
-    else:
-        depth_counts = np.bincount(site, minlength=sites).astype(np.int64)
+    seg_ends = np.cumsum(n_act, dtype=np.int64)
+    max_reads = max(1, min(int(READ_BATCH_READS), _COLLAPSED_MAX_READS))
+    max_inc = max(1, min(int(READ_BATCH_INCIDENCES), _COLLAPSED_MAX_INCIDENCES))
+    per_read = max(exp_hits / total, 1.0)
+    batch_reads = int(max(1, min(max_reads, max_inc // per_read)))
+    copy_alt = allele == 1
+    depth_counts = np.zeros(sites, dtype=np.int64)
+    prefix = (
+        np.r_[0, np.cumsum(copy_alt, dtype=np.int64)]
+        if (not model.long_read_mean_bp and model.reference_bias)
+        else None
+    )
+    win_alt = None
+    dup_lam = duplicate / (1.0 - duplicate) if duplicate else 0.0
+    long_bias = bool(model.long_read_mean_bp and model.reference_bias)
+    if long_bias:
+        bias_coeff = -float(model.reference_bias)
+        bias_pow = float(model.reference_bias_power)
+
+    def _get_win_alt():
+        nonlocal win_alt
+        if win_alt is None:
+            win_alt = _window_alt_counts(
+                copy_alt.astype(np.int8), positions, int(model.reference_bias_window_bp), bounds=bias_bounds
+            )
+        return win_alt
+
+    def _emit_hits(hits: np.ndarray, r_idx: np.ndarray | int, which_b: np.ndarray, mark_b, dup_b) -> None:
+        if not len(hits):
+            return
+        if mark_b is not None:
+            assert target is not None
+            keep_h = mark_b[r_idx] < target[hits] / peak[which_b[r_idx]]
+            hits = hits[keep_h]
+            if not isinstance(r_idx, int):
+                r_idx = r_idx[keep_h]
+            if not len(hits):
+                return
+        if long_bias:
+            wa = _get_win_alt()
+            hazard = -np.expm1(bias_coeff * wa[hits].astype(np.float64) ** bias_pow)
+            kept_h = rng.random(len(hits)) >= hazard
+            hits = hits[kept_h]
+            if not isinstance(r_idx, int):
+                r_idx = r_idx[kept_h]
+            if not len(hits):
+                return
+        if dup_b is not None:
+            if isinstance(r_idx, int):
+                _accumulate_counts(depth_counts, hits, np.full(len(hits), int(1 + dup_b[r_idx]), dtype=np.int64))
+            else:
+                _accumulate_counts(depth_counts, hits, 1 + dup_b[r_idx])
+        else:
+            _accumulate_counts(depth_counts, hits)
+
+    for b_lo in range(0, total, batch_reads):
+        b_hi = min(total, b_lo + batch_reads)
+        m = b_hi - b_lo
+        s0 = int(np.searchsorted(seg_ends, b_lo, side="right"))
+        s1 = int(np.searchsorted(seg_ends, b_hi - 1, side="right"))
+        seg_cnt = n_act[s0 : s1 + 1].copy()
+        prev_end = int(seg_ends[s0 - 1]) if s0 > 0 else 0
+        seg_cnt[0] -= b_lo - prev_end
+        seg_cnt[-1] -= int(seg_ends[s1]) - b_hi
+        which = np.repeat(active[s0 : s1 + 1], seg_cnt)
+        lo, hi = start[which], end[which]
+        first_start = lo - f_max + np.floor(rng.random(m) * (hi - lo + f_max)).astype(np.int64)
+        if model.long_read_mean_bp:
+            length = np.clip(np.rint(np.exp(rng.normal(mu, sigma, size=m))), f_min, f_max).astype(np.int64)
+            a = np.searchsorted(positions, np.clip(first_start, lo, hi))
+            b = np.searchsorted(positions, np.clip(first_start + length, lo, hi))
+            spans = [(a, b)]
+        else:
+            length = np.clip(np.rint(rng.normal(mean, sd, size=m)), MINIMUM_FRAGMENT_BP, f_max).astype(np.int64)
+            first_end = first_start + np.minimum(length, r)
+            second_from = np.maximum(first_start + length - r, first_end)
+            a1 = np.searchsorted(positions, np.clip(first_start, lo, hi))
+            b1 = np.searchsorted(positions, np.clip(first_end, lo, hi))
+            a2 = np.searchsorted(positions, np.clip(second_from, lo, hi))
+            b2 = np.searchsorted(positions, np.clip(first_start + length, lo, hi))
+            if prefix is not None:
+                # The paired-end mapping loss of own reads (_mate_mapping_loss), on the copy's alleles.
+                second_full = np.searchsorted(
+                    positions, np.clip(np.maximum(first_start + length - r, first_start), lo, hi)
+                )
+                k = np.stack((prefix[b1] - prefix[a1], prefix[b2] - prefix[second_full]), axis=1).astype(np.float64)
+                lost = rng.random(k.shape) < -np.expm1(-model.reference_bias * k**model.reference_bias_power)
+                a2 = np.where(lost[:, 0], second_full, a2)
+                b1 = np.where(lost[:, 0], a1, b1)
+                b2 = np.where(lost[:, 1], a2, b2)
+            spans = [(a1, b1), (a2, b2)]
+        total_hits = sum(int(np.maximum(stop - first, 0).sum()) for first, stop in spans)
+        if total_hits == 0:
+            continue
+        if total_hits <= max_inc:
+            site_parts, read_parts = [], []
+            for first, stop in spans:
+                size = np.maximum(stop - first, 0)
+                keep = size > 0
+                if not np.any(keep):
+                    continue
+                hits, src = _expand_intervals(first[keep], size[keep])
+                site_parts.append(hits)
+                read_parts.append(np.flatnonzero(keep)[src])
+            site = site_parts[0] if len(site_parts) == 1 else np.concatenate(site_parts)
+            read = read_parts[0] if len(read_parts) == 1 else np.concatenate(read_parts)
+            if target is not None:
+                mark = rng.random(m)
+                keep_h = mark[read] < target[site] / peak[which[read]]
+                site, read = site[keep_h], read[keep_h]
+            if long_bias:
+                wa = _get_win_alt()
+                hazard = -np.expm1(bias_coeff * wa[site].astype(np.float64) ** bias_pow)
+                kept_h = rng.random(len(site)) >= hazard
+                site, read = site[kept_h], read[kept_h]
+            if duplicate:
+                dup_copies = rng.poisson(dup_lam, size=m)
+                _accumulate_counts(depth_counts, site, 1 + dup_copies[read])
+            else:
+                _accumulate_counts(depth_counts, site)
+        else:
+            mark = rng.random(m) if target is not None else None
+            dup_copies = rng.poisson(dup_lam, size=m) if duplicate else None
+            for first, stop in spans:
+                keep_idx = np.flatnonzero(stop > first)
+                if not len(keep_idx):
+                    continue
+                f_k = first[keep_idx]
+                sz = stop[keep_idx] - f_k
+                cs = np.cumsum(sz, dtype=np.int64)
+                j_lo = 0
+                n_k = len(keep_idx)
+                while j_lo < n_k:
+                    if int(sz[j_lo]) > max_inc:
+                        r_one = int(keep_idx[j_lo])
+                        a_one = int(f_k[j_lo])
+                        b_one = a_one + int(sz[j_lo])
+                        for p_lo in range(a_one, b_one, max_inc):
+                            p_hi = min(b_one, p_lo + max_inc)
+                            _emit_hits(np.arange(p_lo, p_hi, dtype=np.int64), r_one, which, mark, dup_copies)
+                        j_lo += 1
+                    else:
+                        base = int(cs[j_lo - 1]) if j_lo > 0 else 0
+                        j_hi = int(np.searchsorted(cs, base + max_inc, side="right"))
+                        if j_hi <= j_lo:
+                            j_hi = j_lo + 1
+                        hits, src = _expand_intervals(f_k[j_lo:j_hi], sz[j_lo:j_hi])
+                        _emit_hits(hits, keep_idx[j_lo:j_hi][src], which, mark, dup_copies)
+                        j_lo = j_hi
     out[:, 1] = np.where(allele == 1, depth_counts, 0)
     out[:, 0] = depth_counts - out[:, 1]
     return out
@@ -1243,11 +1513,38 @@ def _split_site_contamination(counts, contamination, model, rng, *, donor_presen
     return own, donor
 
 
-def _batch_size(bases_per_read, sites, span):
+@kernel(overloads="i64[1]:?, i64", cache=True, nogil=True)
+def _max_sites_in_window(positions, window_bp):
+    """Maximum site count in any half-open ``window_bp``-wide interval of sorted ``positions`` (O(L) time, O(1) RAM)."""
+    n = len(positions)
+    best = 0
+    j = 0
+    for i in range(n):
+        pi = positions[i]
+        while j < n and positions[j] - pi < window_bp:
+            j += 1
+        cnt = j - i
+        if cnt > best:
+            best = cnt
+    return best
+
+
+def _batch_size(bases_per_read, sites, span, *, positions=None, peak_window_sites=None):
     """Reads per batch of one sample (module docstring, Batches): at most READ_BATCH_READS, and READ_BATCH_INCIDENCES
-    read-site incidences at the expected sites per read (covered bases per read x the contig's site density). Fixed by
-    the read model and the contig, never by depth or the sample's draws."""
+    read-site incidences at the expected sites per read (covered bases per read x the contig's site density), guarded
+    against sharply clustered sites whose peak ``bases_per_read`` window exceeds 4x the mean density (AUDIT-11:162).
+    Fixed by the read model and the contig, never by depth or the sample's draws."""
     per_read = max(float(bases_per_read) * sites / max(span, 1), 1.0)
+    if sites > 0:
+        peak = peak_window_sites
+        if peak is None and positions is not None:
+            peak = int(
+                _max_sites_in_window(
+                    np.ascontiguousarray(positions, dtype=np.int64), max(1, int(math.ceil(float(bases_per_read))))
+                )
+            )
+        if peak is not None and float(peak) > 4.0 * per_read + 32.0:
+            per_read = float(peak)
     return int(max(1, min(READ_BATCH_READS, READ_BATCH_INCIDENCES // per_read)))
 
 
@@ -1629,7 +1926,7 @@ def _fragment_intervals_kernel(positions, win_first, win_stop, w_arr, start, len
 
 def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, *, batch_key, cohort=None,
                      contamination=None, duplicate=0.0, present=None, sample_state=None, cohort_present=None,
-                     lib_present=None):
+                     lib_present=None, peak_window_sites=None):
     """REF/ALT counts int64[L, 2] of one sample under the paired-end fragment sampler, from its own stream (later
     read batches from their own: module docstring, Batches). cohort = (hap0 [N, L], hap1 [N, L], this sample's row)
     and contamination = (share, donor row) or None: a foreign fragment is drawn whole, both mates, from the donor's
@@ -1668,7 +1965,7 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
         (model.foreign_read_share and cohort is not None and len(cohort[0]) > 1)
         or (contamination is not None and contamination[0] > 0)
     )
-    size_b = _batch_size(covered_per_fragment, sites, span)
+    size_b = _batch_size(covered_per_fragment, sites, span, positions=pos_c, peak_window_sites=peak_window_sites)
     if not has_donor:
         h0_bias = (
             np.ascontiguousarray(np.where(present[0], h0_c, np.int8(0)), dtype=np.int8)
@@ -1736,60 +2033,111 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
                     donor=donor_h, cohort=cohort, contamination=contamination,
                     second_full=s2_full, cohort_present=cohort_present, lib_present=lib_present,
                 )
-            site_parts, hap_parts, fragment_parts = [], [], []
-            for first, stop in intervals:
-                size = stop - first
-                keep = size > 0
-                if not np.any(keep):
-                    continue
-                hits, src = _expand_intervals(first[keep], size[keep])
-                active = np.flatnonzero(keep)
-                site_parts.append(hits)
-                hap_parts.append(which_h[active][src])
-                fragment_parts.append(active[src])
-            if not site_parts:
+            max_inc = max(1, int(READ_BATCH_INCIDENCES))
+            total_hits = sum(int(np.maximum(stop - first, 0).sum()) for first, stop in intervals)
+            if total_hits == 0:
                 continue
-            site = np.concatenate(site_parts)
-            owner = np.concatenate(hap_parts)
-            fragment = np.concatenate(fragment_parts)
-            del site_parts, hap_parts, fragment_parts
-            if target is not None:
-                mark = g.random(len(frag_idx))
-                keep = mark[fragment] < target[site] / env_h[fragment]
-                site, owner, fragment = site[keep], owner[keep], fragment[keep]
-                del keep
-            donor_at_hit = None if donor_h is None else donor_h[fragment]
-            here = _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib_present)
-            if here is not None:
-                site, owner, fragment = site[here], owner[here], fragment[here]
-                del here
-            if not len(site):
-                continue
-            allele = np.where(owner == 0, h0_c[site], h1_c[site]).astype(np.int64)
-            het = h0_c[site] != h1_c[site]
-            if present is not None:
-                het &= present[0, site] & present[1, site]
-            if donor_h is not None:
-                outside = donor_h[fragment] != OWN
-                if outside.any():
-                    allele[outside], het[outside] = _donor_alleles(
-                        donor_h[fragment][outside], site[outside], owner[outside], cohort, contamination,
-                        cohort_present=cohort_present, lib_present=lib_present,
-                    )
-            allele ^= (~het) & (g.random(len(site)) < model.error_rate)
-            counts += np.bincount(site, minlength=sites).astype(np.int64)
-            alt += np.bincount(site, weights=allele, minlength=sites).astype(np.int64)
-            if duplicate:
-                copies = g.poisson(duplicate / (1.0 - duplicate), size=len(frag_idx))[fragment]
-                if copies.any():
-                    counts += np.bincount(site, weights=copies, minlength=sites).astype(np.int64)
-                    alt_dup = np.where(het, copies * allele, 0)
-                    hom = (~het) & (copies > 0)
-                    if hom.any():
-                        flips = g.binomial(copies[hom], model.error_rate)
-                        alt_dup[hom] = np.where(allele[hom] == 1, copies[hom] - flips, flips)
-                    alt += np.bincount(site, weights=alt_dup, minlength=sites).astype(np.int64)
-            del fragment
+
+            def _emit_frag_hits(site, owner, fragment, mark_arr, dup_per_frag, *, draw_dup: bool, err_rng=None) -> None:
+                if mark_arr is not None:
+                    keep_t = mark_arr[fragment] < target[site] / env_h[fragment]
+                    site, owner, fragment = site[keep_t], owner[keep_t], fragment[keep_t]
+                    del keep_t
+                donor_at_hit = None if donor_h is None else donor_h[fragment]
+                here = _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib_present)
+                if here is not None:
+                    site, owner, fragment = site[here], owner[here], fragment[here]
+                    del here
+                if not len(site):
+                    return
+                allele = np.where(owner == 0, h0_c[site], h1_c[site]).astype(np.int64)
+                het = h0_c[site] != h1_c[site]
+                if present is not None:
+                    het &= present[0, site] & present[1, site]
+                if donor_h is not None:
+                    outside = donor_h[fragment] != OWN
+                    if outside.any():
+                        allele[outside], het[outside] = _donor_alleles(
+                            donor_h[fragment][outside], site[outside], owner[outside], cohort, contamination,
+                            cohort_present=cohort_present, lib_present=lib_present,
+                        )
+                g_e = g if err_rng is None else err_rng
+                allele ^= (~het) & (g_e.random(len(site)) < model.error_rate)
+                _accumulate_counts(counts, site)
+                _accumulate_counts(alt, site, allele)
+                if duplicate:
+                    if draw_dup:
+                        copies = g.poisson(duplicate / (1.0 - duplicate), size=len(frag_idx))[fragment]
+                    else:
+                        assert dup_per_frag is not None
+                        copies = dup_per_frag[fragment]
+                    if copies.any():
+                        _accumulate_counts(counts, site, copies)
+                        alt_dup = np.where(het, copies * allele, 0)
+                        hom = (~het) & (copies > 0)
+                        if hom.any():
+                            flips = g.binomial(copies[hom], model.error_rate)
+                            alt_dup[hom] = np.where(allele[hom] == 1, copies[hom] - flips, flips)
+                        _accumulate_counts(alt, site, alt_dup)
+
+            if total_hits <= max_inc:
+                site_parts, hap_parts, fragment_parts = [], [], []
+                for first, stop in intervals:
+                    size = stop - first
+                    keep = size > 0
+                    if not np.any(keep):
+                        continue
+                    hits, src = _expand_intervals(first[keep], size[keep])
+                    active = np.flatnonzero(keep)
+                    site_parts.append(hits)
+                    hap_parts.append(which_h[active][src])
+                    fragment_parts.append(active[src])
+                site = np.concatenate(site_parts)
+                owner = np.concatenate(hap_parts)
+                fragment = np.concatenate(fragment_parts)
+                del site_parts, hap_parts, fragment_parts
+                mark = g.random(len(frag_idx)) if target is not None else None
+                _emit_frag_hits(site, owner, fragment, mark, None, draw_dup=True)
+                del site, owner, fragment
+            else:
+                mark = g.random(len(frag_idx)) if target is not None else None
+                if duplicate:
+                    # Preserve exact un-sub-batched RNG draw order: parent error uniforms, then dup_per_frag, then dup flips.
+                    err_rng = _clone_rng(g)
+                    total_kept = 0
+                    for first, stop in intervals:
+                        keep_idx = np.flatnonzero(stop > first)
+                        if not len(keep_idx):
+                            continue
+                        f_k = first[keep_idx]
+                        for site, frag_sub in _iter_interval_chunks(keep_idx, f_k, stop[keep_idx] - f_k, max_inc):
+                            owner = which_h[frag_sub]
+                            if mark is not None:
+                                keep_t = mark[frag_sub] < target[site] / env_h[frag_sub]
+                                site, owner, frag_sub = site[keep_t], owner[keep_t], frag_sub[keep_t]
+                            donor_at_hit = None if donor_h is None else donor_h[frag_sub]
+                            here = _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib_present)
+                            if here is not None:
+                                site = site[here]
+                            n_kept = len(site)
+                            if n_kept:
+                                total_kept += n_kept
+                                _advance_uniform(g, n_kept)
+                    if total_kept == 0:
+                        continue
+                    dup_per_frag = g.poisson(duplicate / (1.0 - duplicate), size=len(frag_idx))
+                else:
+                    err_rng = None
+                    dup_per_frag = None
+                for first, stop in intervals:
+                    keep_idx = np.flatnonzero(stop > first)
+                    if not len(keep_idx):
+                        continue
+                    f_k = first[keep_idx]
+                    for site, frag_sub in _iter_interval_chunks(keep_idx, f_k, stop[keep_idx] - f_k, max_inc):
+                        _emit_frag_hits(
+                            site, which_h[frag_sub], frag_sub, mark, dup_per_frag, draw_dup=False, err_rng=err_rng
+                        )
     _apply_dropout(counts, alt, width, rng, sample_state, disp)
     return np.stack((counts - alt, alt), axis=-1).astype(np.int64, copy=False)
 
@@ -1797,16 +2145,53 @@ def _fragment_sample(hap0, hap1, positions, depth, model, factor, site_factor, r
 def _donor_alt_counts(lo, hi, rows, which, cohort, *, cohort_present=None):
     """int64 [n]: ALT alleles of donor homologue (rows, which) over the site intervals [lo, hi)."""
     size = np.maximum(hi - lo, 0)
-    keep = size > 0
-    if not np.any(keep):
-        return np.zeros(len(lo), dtype=np.int64)
-    site, src = _expand_intervals(lo[keep], size[keep])
-    active = np.flatnonzero(keep)
-    row, side = rows[active][src], which[active][src]
-    values = np.where(side == 0, cohort[0][row, site], cohort[1][row, site])
-    if cohort_present is not None:
-        values = np.where(cohort_present[row, side, site], values, 0)
-    return np.bincount(active[src], weights=values, minlength=len(lo)).astype(np.int64)
+    keep_idx = np.flatnonzero(size > 0)
+    out = np.zeros(len(lo), dtype=np.int64)
+    if not len(keep_idx):
+        return out
+    f_k = lo[keep_idx]
+    sz = size[keep_idx]
+    cap = max(1, int(READ_BATCH_INCIDENCES))
+    if int(sz.sum()) <= cap:
+        site, src = _expand_intervals(f_k, sz)
+        row, side = rows[keep_idx][src], which[keep_idx][src]
+        values = np.where(side == 0, cohort[0][row, site], cohort[1][row, site])
+        if cohort_present is not None:
+            values = np.where(cohort_present[row, side, site], values, 0)
+        return np.bincount(keep_idx[src], weights=values, minlength=len(lo)).astype(np.int64)
+    cs = np.cumsum(sz, dtype=np.int64)
+    j_lo = 0
+    n_k = len(keep_idx)
+    while j_lo < n_k:
+        sz_lo = int(sz[j_lo])
+        if sz_lo > cap:
+            r_one = int(keep_idx[j_lo])
+            d_row = int(rows[r_one])
+            d_side = int(which[r_one])
+            a_one = int(f_k[j_lo])
+            b_one = a_one + sz_lo
+            hap_row = cohort[0][d_row] if d_side == 0 else cohort[1][d_row]
+            acc = 0
+            for p_lo in range(a_one, b_one, cap):
+                p_hi = min(b_one, p_lo + cap)
+                vals = hap_row[p_lo:p_hi]
+                if cohort_present is not None:
+                    vals = np.where(cohort_present[d_row, d_side, p_lo:p_hi], vals, 0)
+                acc += int(vals.sum(dtype=np.int64))
+            out[r_one] = acc
+            j_lo += 1
+        else:
+            base = int(cs[j_lo - 1]) if j_lo > 0 else 0
+            j_hi = max(j_lo + 1, int(np.searchsorted(cs, base + cap, side="right")))
+            sub_idx = keep_idx[j_lo:j_hi]
+            site, src = _expand_intervals(f_k[j_lo:j_hi], sz[j_lo:j_hi])
+            row, side = rows[sub_idx][src], which[sub_idx][src]
+            values = np.where(side == 0, cohort[0][row, site], cohort[1][row, site])
+            if cohort_present is not None:
+                values = np.where(cohort_present[row, side, site], values, 0)
+            out[sub_idx] = np.bincount(src, weights=values, minlength=len(sub_idx)).astype(np.int64)
+            j_lo = j_hi
+    return out
 
 
 def _mate_mapping_loss(intervals, positions, start, length, r, which, alt_prefix, model, g, donor=None, cohort=None,
@@ -1923,8 +2308,13 @@ def _donor_window_alt(
         hi_g = s_hi[g_start:g_stop]
         key = (row, homologue)
         if donor_alt_cache is not None:
-            cached = donor_alt_cache[0].get(key)
+            entries = donor_alt_cache[0]
+            cached = entries.get(key)
             if cached is not None:
+                if isinstance(entries, OrderedDict):
+                    entries.move_to_end(key)
+                else:
+                    entries[key] = entries.pop(key)
                 out_sorted[g_start:g_stop] = (cached[hi_g] - cached[lo_g]).astype(np.int64, copy=False)
                 continue
         run_max_hi = np.maximum.accumulate(hi_g)
@@ -1934,19 +2324,30 @@ def _donor_window_alt(
         r_los = lo_g[r_starts]
         r_his = run_max_hi[r_stops - 1]
         if donor_alt_cache is not None:
+            entries, seen_map = donor_alt_cache
             span_sum = int((r_his - r_los).sum())
-            seen = donor_alt_cache[1].get(key, 0) + span_sum
-            donor_alt_cache[1][key] = seen
+            seen = seen_map.get(key, 0) + span_sum
+            seen_map[key] = seen
             n_sites = cohort[homologue].shape[1]
-            if seen >= n_sites and n_sites > 0:
+            p_dtype = np.int32 if n_sites <= 2_147_483_647 else np.int64
+            entry_bytes = np.dtype(p_dtype).itemsize * (n_sites + 1)
+            cache_budget = int(DONOR_ALT_CACHE_BYTES)
+            max_entries = cache_budget // entry_bytes if cache_budget > 0 and n_sites > 0 else 0
+            if max_entries > 0 and seen >= n_sites and n_sites > 0:
+                while len(entries) >= max_entries:
+                    if isinstance(entries, OrderedDict):
+                        evicted_key, _ = entries.popitem(last=False)
+                    else:
+                        evicted_key = next(iter(entries))
+                        del entries[evicted_key]
+                    seen_map.pop(evicted_key, None)
                 alleles_full = cohort[homologue][row]
                 if cohort_present is not None:
                     alleles_full = np.where(cohort_present[row, homologue], alleles_full, 0)
-                p_dtype = np.int32 if n_sites <= 2_147_483_647 else np.int64
                 prefix_full = np.empty(n_sites + 1, dtype=p_dtype)
                 prefix_full[0] = 0
                 np.cumsum(alleles_full, dtype=p_dtype, out=prefix_full[1:])
-                donor_alt_cache[0][key] = prefix_full
+                entries[key] = prefix_full
                 out_sorted[g_start:g_stop] = (prefix_full[hi_g] - prefix_full[lo_g]).astype(np.int64, copy=False)
                 continue
         for rs, re, r_lo, r_hi in zip(r_starts.tolist(), r_stops.tolist(), r_los.tolist(), r_his.tolist(), strict=True):
@@ -1956,10 +2357,13 @@ def _donor_window_alt(
             alleles_g = cohort[homologue][row, r_lo:r_hi]
             if cohort_present is not None:
                 alleles_g = np.where(cohort_present[row, homologue, r_lo:r_hi], alleles_g, 0)
-            prefix = np.empty(r_hi - r_lo + 1, dtype=np.int64)
+            s_dtype = np.int32 if (r_hi - r_lo) <= 2_147_483_647 else np.int64
+            prefix = np.empty(r_hi - r_lo + 1, dtype=s_dtype)
             prefix[0] = 0
-            np.cumsum(alleles_g, dtype=np.int64, out=prefix[1:])
-            out_sorted[g_start + rs : g_start + re] = prefix[hi_g[rs:re] - r_lo] - prefix[lo_g[rs:re] - r_lo]
+            np.cumsum(alleles_g, dtype=s_dtype, out=prefix[1:])
+            out_sorted[g_start + rs : g_start + re] = (
+                prefix[hi_g[rs:re] - r_lo] - prefix[lo_g[rs:re] - r_lo]
+            ).astype(np.int64, copy=False)
     k[f_idx[order]] = out_sorted
     return k
 
@@ -1982,7 +2386,8 @@ def _window_alt_counts(haplotype, positions, window, *, bounds=None):
 
 def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, rng, context, present=None,
                       cohort=None, *, batch_key, contamination=None, bias_bounds=None, sample_state=None,
-                      cohort_present=None, lib_present=None, cohort_window_alt=None, donor_alt_cache=None):
+                      cohort_present=None, lib_present=None, cohort_window_alt=None, donor_alt_cache=None,
+                      peak_window_sites=None):
     """REF/ALT counts int64[L, 2] of one sample under the long-read sampler (module docstring), from its own stream
     (later read batches from their own: module docstring, Batches).
 
@@ -2026,8 +2431,8 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
                 _window_alt_counts(d1_bias, positions, window, bounds=bounds),
             )
     if donor_alt_cache is None and cohort_window_alt is None and window_alt is not None and model.foreign_read_share:
-        donor_alt_cache = ({}, {})
-    size_b = _batch_size(covered_per_read, sites, span)
+        donor_alt_cache = (OrderedDict(), {})
+    size_b = _batch_size(covered_per_read, sites, span, positions=positions, peak_window_sites=peak_window_sites)
     for g, m, start, envelope in _batches(rng, n, size_b, batch_key, **windows):
         if start is None:
             start = lo + g.integers(0, span, size=m)
@@ -2046,77 +2451,111 @@ def _long_read_sample(hap0, hap1, positions, depth, model, factor, site_factor, 
             m = len(start)
         first = np.searchsorted(positions, start)
         stop = np.searchsorted(positions, start + length)
-        size = stop - first
-        keep = size > 0
-        if not np.any(keep):
+        keep_idx = np.flatnonzero(stop > first)
+        if not len(keep_idx):
             continue
-        site, src = _expand_intervals(first[keep], size[keep])
-        read = np.flatnonzero(keep)[src]
-        if target is not None:
-            mark = g.random(m)
-            retained = mark[read] < target[site] / envelope[read]
-            site, read = site[retained], read[retained]
-            del retained
-        owner = which[read]
-        donor_at_hit = None if donor is None else donor[read]
-        here = _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib_present)
-        if here is not None:
-            site, read, owner = site[here], read[here], owner[here]
-            del here
-        if not len(site):
-            continue
-        allele = np.where(owner == 0, hap0[site], hap1[site]).astype(np.int64)
-        foreign = None
-        if donor is not None:
-            foreign = donor[read] != OWN
-            if foreign.any():
-                allele[foreign] = _donor_alleles(
-                    donor[read][foreign], site[foreign], owner[foreign], cohort, contamination,
-                    cohort_present=cohort_present, lib_present=lib_present,
-                )[0]
-        if mismapped is not None and mismapped.any():
-            # A mismapped chimeric segment reports its own locus' alleles at the partner's sites: unrelated to the
-            # local genotype, drawn as its source homologue's allele (its own, or its donor's) at a uniform other site.
-            moved = mismapped[read]
-            other = g.integers(0, sites, size=int(moved.sum()))
-            allele[moved] = np.where(owner[moved] == 0, hap0[other], hap1[other])
-            if foreign is not None and (moved & foreign).any():
-                both = moved & foreign
-                allele[both] = _donor_alleles(
-                    donor[read][both], other[foreign[moved]], owner[both], cohort, contamination,
-                    cohort_present=cohort_present, lib_present=lib_present,
-                )[0]
-        donor_hits = None if foreign is None else (donor[read][foreign], foreign)
-        e = error[read]
-        del read
+        f_k = first[keep_idx]
+        sz_k = stop[keep_idx] - f_k
+        mark = g.random(m) if target is not None else None
+        max_inc = max(1, int(READ_BATCH_INCIDENCES))
+        has_mismap = bool(mismapped is not None and mismapped.any())
         substitution = model.substitution_share
-        lost = 1 - (1 - e * (1 - substitution) / 2) * (1 - e * substitution * 2 / 3)
-        other = e * substitution / 3
-        if model.reference_pull:
-            pull = np.minimum(1.0, model.reference_pull * e / mean_err)
-            other = np.where(allele == 1, 1 - (1 - other) * (1 - pull), other)
-        if window_alt is not None:
-            k = np.where(owner == 0, window_alt[0][site], window_alt[1][site])
-            if donor_hits is not None and donor_hits[1].any():
-                k = k.copy()
-                k[donor_hits[1]] = _donor_window_alt(
-                    donor_hits[0], site[donor_hits[1]], owner[donor_hits[1]],
-                    cohort, library_alt, bounds, cohort_present=cohort_present,
-                    cohort_window_alt=cohort_window_alt, donor_alt_cache=donor_alt_cache,
-                )
-            lost = 1 - (1 - lost) * np.exp(-model.reference_bias * k.astype(np.float64) ** model.reference_bias_power)
-        if context is not None:
-            extending, strength = context
-            at = (extending[site] >= 0) & (allele == extending[site])
-            indel = np.where(at, np.minimum(1.0, e * (1 - substitution) * model.context_factor * strength[site]), 0.0)
-            lost = 1 - (1 - lost) * (1 - indel * (1 - model.context_convert))
-            other = 1 - (1 - other) * (1 - indel * model.context_convert)
-        u = g.random(len(site))
-        dropped = u < lost
-        flipped = ~dropped & (u < lost + (1 - lost) * other)
-        allele[flipped] ^= 1
-        site, allele = site[~dropped], allele[~dropped]
-        counts += np.bincount(site, minlength=sites).astype(np.int64)
-        alt += np.bincount(site, weights=allele, minlength=sites).astype(np.int64)
+
+        def _emit_lr_hits(site, read, *, mismap_rng=None) -> None:
+            if mark is not None:
+                retained = mark[read] < target[site] / envelope[read]
+                site, read = site[retained], read[retained]
+                del retained
+            owner = which[read]
+            donor_at_hit = None if donor is None else donor[read]
+            here = _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib_present)
+            if here is not None:
+                site, read, owner = site[here], read[here], owner[here]
+                del here
+            if not len(site):
+                return
+            allele = np.where(owner == 0, hap0[site], hap1[site]).astype(np.int64)
+            foreign = None
+            if donor is not None:
+                foreign = donor[read] != OWN
+                if foreign.any():
+                    allele[foreign] = _donor_alleles(
+                        donor[read][foreign], site[foreign], owner[foreign], cohort, contamination,
+                        cohort_present=cohort_present, lib_present=lib_present,
+                    )[0]
+            if has_mismap:
+                # A mismapped chimeric segment reports its own locus' alleles at the partner's sites: unrelated to the
+                # local genotype, drawn as its source homologue's allele (its own, or its donor's) at a uniform other site.
+                moved = mismapped[read]
+                g_m = g if mismap_rng is None else mismap_rng
+                other_s = g_m.integers(0, sites, size=int(moved.sum()))
+                allele[moved] = np.where(owner[moved] == 0, hap0[other_s], hap1[other_s])
+                if foreign is not None and (moved & foreign).any():
+                    both = moved & foreign
+                    allele[both] = _donor_alleles(
+                        donor[read][both], other_s[foreign[moved]], owner[both], cohort, contamination,
+                        cohort_present=cohort_present, lib_present=lib_present,
+                    )[0]
+            donor_hits = None if foreign is None else (donor[read][foreign], foreign)
+            e = error[read]
+            del read
+            lost = 1 - (1 - e * (1 - substitution) / 2) * (1 - e * substitution * 2 / 3)
+            other = e * substitution / 3
+            if model.reference_pull:
+                pull = np.minimum(1.0, model.reference_pull * e / mean_err)
+                other = np.where(allele == 1, 1 - (1 - other) * (1 - pull), other)
+            if window_alt is not None:
+                k = np.where(owner == 0, window_alt[0][site], window_alt[1][site])
+                if donor_hits is not None and donor_hits[1].any():
+                    k = k.copy()
+                    k[donor_hits[1]] = _donor_window_alt(
+                        donor_hits[0], site[donor_hits[1]], owner[donor_hits[1]],
+                        cohort, library_alt, bounds, cohort_present=cohort_present,
+                        cohort_window_alt=cohort_window_alt, donor_alt_cache=donor_alt_cache,
+                    )
+                lost = 1 - (1 - lost) * np.exp(-model.reference_bias * k.astype(np.float64) ** model.reference_bias_power)
+            if context is not None:
+                extending, strength = context
+                at = (extending[site] >= 0) & (allele == extending[site])
+                indel = np.where(at, np.minimum(1.0, e * (1 - substitution) * model.context_factor * strength[site]), 0.0)
+                lost = 1 - (1 - lost) * (1 - indel * (1 - model.context_convert))
+                other = 1 - (1 - other) * (1 - indel * model.context_convert)
+            u = g.random(len(site))
+            dropped = u < lost
+            flipped = ~dropped & (u < lost + (1 - lost) * other)
+            allele[flipped] ^= 1
+            site, allele = site[~dropped], allele[~dropped]
+            _accumulate_counts(counts, site)
+            _accumulate_counts(alt, site, allele)
+
+        if int(sz_k.sum()) <= max_inc:
+            site, src = _expand_intervals(f_k, sz_k)
+            _emit_lr_hits(site, keep_idx[src])
+            del site, src
+        else:
+            if has_mismap:
+                # Preserve exact un-sub-batched RNG draw order: all mismapped site draws before base-call uniforms.
+                mismap_rng = _clone_rng(g)
+                total_kept = 0
+                for site, read_sub in _iter_interval_chunks(keep_idx, f_k, sz_k, max_inc):
+                    if mark is not None:
+                        retained = mark[read_sub] < target[site] / envelope[read_sub]
+                        site, read_sub = site[retained], read_sub[retained]
+                    owner = which[read_sub]
+                    donor_at_hit = None if donor is None else donor[read_sub]
+                    here = _filter_present_hits(site, owner, donor_at_hit, present, cohort_present, lib_present)
+                    if here is not None:
+                        read_sub = read_sub[here]
+                    if len(read_sub):
+                        total_kept += len(read_sub)
+                        n_mov = int(mismapped[read_sub].sum())
+                        if n_mov:
+                            _advance_integers(g, sites, n_mov)
+                if total_kept == 0:
+                    continue
+            else:
+                mismap_rng = None
+            for site, read_sub in _iter_interval_chunks(keep_idx, f_k, sz_k, max_inc):
+                _emit_lr_hits(site, read_sub, mismap_rng=mismap_rng)
     _apply_dropout(counts, alt, width, rng, sample_state, disp)
     return np.stack((counts - alt, alt), axis=-1).astype(np.int64, copy=False)

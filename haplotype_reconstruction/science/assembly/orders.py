@@ -164,10 +164,11 @@ def path_codes(paths) -> np.ndarray | None:
     low = paths.min(axis=0)
     ranges = paths.max(axis=0) - low + 1
     total = 1
+    limit = 1 << 62
     for value in ranges.tolist():
         total *= int(value)
-    if total >= 1 << 62:
-        return None
+        if total >= limit:
+            return None
     codes = np.zeros(paths.shape[0], dtype=np.int64)
     for column in range(paths.shape[1]):
         codes *= ranges[column]

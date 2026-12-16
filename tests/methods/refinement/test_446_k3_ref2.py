@@ -431,10 +431,14 @@ def test_r_new_1_intermediate_fixing_probe_cap_and_store_isolation(monkeypatch):
         stub, geom, X12, founder_code([K0, K0]), CountRuleParameters(bootstrap_resamples=32),
         team, ("fix-cap-check", 1), record_hidden_failures=False,
     )
-    step1_or_start = [cap for lbl, cap, _ in recorded if lbl == "start" or ("_" not in lbl.split(".del")[-1])]
-    step2_plus = [cap for lbl, cap, _ in recorded if ".del" in lbl and "_" in lbl.split(".del")[-1]]
+    step1_or_start = [
+        cap for lbl, cap, _ in recorded if lbl == "start" or (".guard." not in lbl and "_" not in lbl.split(".del")[-1])
+    ]
+    step2_or_guard = [
+        cap for lbl, cap, _ in recorded if ".guard." in lbl or (".del" in lbl and "_" in lbl.split(".del")[-1])
+    ]
     assert step1_or_start and all(c == 0 for c in step1_or_start)
-    assert step2_plus and all(c == INTERMEDIATE_FIXING_PROBE_CAP for c in step2_plus)
+    assert step2_or_guard and all(c == INTERMEDIATE_FIXING_PROBE_CAP for c in step2_or_guard)
     _assert_zero_undeclared(proposals)
 
 
@@ -737,11 +741,7 @@ def test_r_new_2_r1_cut_class_2c_cap_and_symmetry():
     kept_m = count._screen_deletion_candidates(eng, Xm, 1000.0, list(range(10)), 3, team)
     assert {tuple(Xm[d][::-1].tolist()) for d in kept_m} == kept_set
 
-    # Cached self-gate tie class is also capped to 2 * c = 6.
-    class TiedGate:
-        def cached_self_evidence(self, rows, thr):
-            return np.full(len(rows), -5.0, np.float64), {}
-
+    # Explicit round-local self-gate tie class is also capped to 2 * c = 6.
     drop_vals = {tuple(raw_rows[i]): 1000.0 - 50.0 * i for i in range(10)}
 
     def distinct_score(p):
@@ -751,7 +751,14 @@ def test_r_new_2_r1_cut_class_2c_cap_and_symmetry():
 
     eng_d = _StubEngine(distinct_score, samples=8, blocks=3, rows_per_block=6)
     kept_g = count._screen_deletion_candidates(
-        eng_d, X, 1000.0, list(range(10)), 3, team, gate=TiedGate(), threshold=10.0
+        eng_d,
+        X,
+        1000.0,
+        list(range(10)),
+        3,
+        team,
+        gate_evidence=(np.full(len(X), -5.0, np.float64), {}),
+        threshold=10.0,
     )
     # Top 3 + at most 6 gated tie-class entries <= 9 < 10.
     assert 6 <= len(kept_g) <= 9

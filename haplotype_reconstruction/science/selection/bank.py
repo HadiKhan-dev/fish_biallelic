@@ -19,6 +19,7 @@ import math
 import warnings
 from collections import deque
 from dataclasses import dataclass, replace
+from hashlib import blake2b
 
 import numpy as np
 
@@ -53,8 +54,6 @@ from .fit import canonical as canonical_start
 from .fit import unique_rows as unique_integer_rows
 from .parameters import (
     BANK_COMPLETION_ROW_FACTOR,
-    BANK_FIT_K_EXTRA,
-    BANK_FIT_K_FACTOR,
     BANK_MAX_ROWS_FACTOR,
     BANK_MAX_ROWS_FLOOR,
     BANK_MAX_SOURCES,
@@ -65,6 +64,7 @@ from .parameters import (
     CandidateBankParameters,
     race_keep,
     race_min_starts,
+    search_peak_founders,
 )
 
 __all__ = ["complete_proposals", "nested_tie_set", "candidate_bank"]
@@ -154,12 +154,41 @@ def _cap_bank_rows(
     return _unique_binary_rows(np.vstack((prio, extra[novel_idx]))), capped
 
 
+def _cap_bank_sources(sources: tuple[np.ndarray, ...], cap: int, *, reverse: bool) -> tuple[tuple[np.ndarray, ...], bool]:
+    """Keep ``sources[0]`` and trim ``sources[1:]`` to ``cap - 1`` in ascending ``len(p)`` order,
+    reversing only the content-byte tie-break slice within the straddling ``len(p)`` bucket."""
+    if len(sources) <= cap:
+        return sources, False
+    head = sources[0]
+    room = max(0, int(cap) - 1)
+    if room == 0:
+        return (head,), True
+    buckets: dict[int, list[tuple[bytes, np.ndarray]]] = {}
+    for panel in sources[1:]:
+        buckets.setdefault(len(panel), []).append((_unique_binary_rows(panel).astype(np.int8).tobytes(), panel))
+    rev = reverse_conventions(reverse)
+    kept_rest: list[np.ndarray] = []
+    for k_len in sorted(buckets):
+        bucket = sorted(buckets[k_len], key=lambda item: item[0])
+        need = room - len(kept_rest)
+        if need <= 0:
+            break
+        if len(bucket) <= need:
+            kept_rest.extend(item[1] for item in bucket)
+        else:
+            chosen = bucket[-need:] if rev else bucket[:need]
+            kept_rest.extend(item[1] for item in chosen)
+            break
+    return (head, *kept_rest), True
+
+
 def complete_proposals(
     original_latent,
     proposal_panels,
     variant_cap: int = CandidateBankParameters.completion_variant_cap,
     *,
     reverse: bool = False,
+    overflow_flags: dict[str, bool] | None = None,
 ):
     """(sources, bank rows, missing cells, overflow): the latent panel and each proposal panel's
     completed rows as search sources, and every distinct completion as a bank row (capped at O(K)).
@@ -267,6 +296,9 @@ def complete_proposals(
     if kept_alts:
         extra.append(np.asarray(kept_alts, dtype=np.int64))
     bank_panel, bank_capped = _cap_bank_rows([original], extra, bank_cap, length, reverse=reverse)
+    if overflow_flags is not None:
+        overflow_flags["completion"] = bool(panel_overflowed)
+        overflow_flags["rows"] = bool(bank_capped)
     overflow = len(panel_overflowed) + (1 if bank_capped and not panel_overflowed else 0)
     return tuple(sources), bank_panel, missing, overflow
 
@@ -423,6 +455,122 @@ def _neighbours(panel, bank):
     return proposals
 
 
+# Total RAM budget for retaining full FixedKSolution objects of near-tie non-selected bank endpoints (AUDIT-04:189).
+_FULL_SOLUTION_CACHE_BYTES = 64 << 20
+
+
+def _compact_panel_key(key: bytes) -> bytes:
+    """32-byte BLAKE2b digest for long panel keys, avoiding retaining 24 KB bytes per cached endpoint."""
+    return blake2b(key, digest_size=32).digest() if len(key) > 32 else key
+
+
+def _solution_bytes(solution: object) -> int:
+    """Approximate array + key byte footprint of a fitted endpoint."""
+    total = 0
+    for attr in ("haplotypes", "assignments", "per_sample_cost", "unknown_slots", "tie_offsets", "tie_states"):
+        arr = getattr(solution, attr, None)
+        if isinstance(arr, np.ndarray):
+            total += int(arr.nbytes)
+    rle = getattr(solution, "bin_assignments", None)
+    if rle is not None:
+        for attr in ("seg_offsets", "seg_bstart", "seg_bstop", "seg_a", "seg_b", "tie_offsets", "tie_states"):
+            arr = getattr(rle, attr, None)
+            if isinstance(arr, np.ndarray):
+                total += int(arr.nbytes)
+    raw_key = getattr(solution, "key", None)
+    if isinstance(raw_key, bytes):
+        total += len(raw_key)
+    return total
+
+
+@dataclass(frozen=True, slots=True)
+class _TrimmedSolution:
+    """Scored endpoint with per-sample arrays released once scored (AUDIT-04:189).
+
+    Binary 0/1 panels keep bit-packed bytes (8x smaller than ``int8`` keys, 64x smaller than ``int64``
+    arrays) and reconstruct ``key`` / ``haplotypes`` lazily. Endpoints strictly below the winning
+    ``WIDE_CLASS_QUANTA`` tie band drop the packed panel too, since ``nested_tie_set`` cannot select them.
+    """
+
+    k: int
+    sites: int
+    nll: float
+    _raw_key: bytes | None
+    _packed: bytes | None = None
+    _hap: np.ndarray | None = None
+
+    @property
+    def key(self) -> bytes:
+        if self._raw_key is not None:
+            return self._raw_key
+        if self._packed is not None:
+            n_bits = self.k * self.sites
+            if n_bits == 0:
+                return b""
+            return np.unpackbits(np.frombuffer(self._packed, dtype=np.uint8), count=n_bits).view(np.int8).tobytes()
+        return b""
+
+    @property
+    def haplotypes(self) -> np.ndarray:
+        if self._hap is not None:
+            arr = self._hap.astype(np.int64, copy=True)
+            arr.flags.writeable = False
+            return arr
+        if self._packed is not None:
+            n_bits = self.k * self.sites
+            arr = (
+                np.unpackbits(np.frombuffer(self._packed, dtype=np.uint8), count=n_bits)
+                .reshape(self.k, self.sites)
+                .astype(np.int64)
+            )
+            arr.flags.writeable = False
+            return arr
+        if self._raw_key is not None and len(self._raw_key) == self.k * self.sites:
+            arr = np.frombuffer(self._raw_key, dtype=np.int8).reshape(self.k, self.sites).astype(np.int64)
+            arr.flags.writeable = False
+            return arr
+        return np.empty((self.k, self.sites), dtype=np.int64)
+
+
+def _trim_solution(solution: object, *, drop_panel: bool = False) -> _TrimmedSolution:
+    """Release per-sample arrays of ``solution`` once its marginal score has been cached."""
+    if isinstance(solution, _TrimmedSolution):
+        if drop_panel and (solution._raw_key is not None or solution._packed is not None or solution._hap is not None):
+            return _TrimmedSolution(solution.k, solution.sites, solution.nll, None)
+        return solution
+    k = int(solution.k)  # type: ignore[attr-defined]
+    hap = getattr(solution, "haplotypes", None)
+    sites = int(hap.shape[1]) if (hap is not None and np.ndim(hap) == 2) else int(getattr(solution, "sites", 0))
+    nll = float(solution.nll)  # type: ignore[attr-defined]
+    if drop_panel:
+        return _TrimmedSolution(k, sites, nll, None)
+    raw_key: bytes = solution.key  # type: ignore[attr-defined]
+    if hap is not None:
+        hap_arr = np.asarray(hap)
+        if (
+            hap_arr.shape == (k, sites)
+            and k * sites > 0
+            and len(raw_key) == k * sites
+            and int(hap_arr.min()) >= 0
+            and int(hap_arr.max()) <= 1
+            and hap_arr.astype(np.int8, copy=False).tobytes() == raw_key
+        ):
+            packed = np.packbits(hap_arr.ravel().astype(np.uint8, copy=False)).tobytes()
+            return _TrimmedSolution(k, sites, nll, None, _packed=packed)
+        if hap_arr.size > 0 and int(hap_arr.min()) >= -128 and int(hap_arr.max()) <= 127:
+            return _TrimmedSolution(k, sites, nll, raw_key, _hap=np.ascontiguousarray(hap_arr, dtype=np.int8))
+        return _TrimmedSolution(k, sites, nll, raw_key, _hap=np.ascontiguousarray(hap_arr))
+    return _TrimmedSolution(k, sites, nll, raw_key)
+
+
+@dataclass(frozen=True, slots=True)
+class _ScoredEntry:
+    """Cached marginal log-score paired with a (possibly trimmed) endpoint."""
+
+    log_score: float
+    solution: object
+
+
 @dataclass(frozen=True)
 class _Deferred:
     """An admitted panel whose score is computed when a selection reads it (bank search)."""
@@ -552,21 +700,25 @@ def _bank_search(
     observed = np.ascontiguousarray(observed, dtype=np.bool_)
     active = observed.any(axis=1)
     likelihood[~observed] = 1.0 / 3.0
+    overflow_flags: dict[str, bool] = {}
     sources, bank, _missing, overflow = complete_proposals(
-        original_latent, proposal_panels, bank_config.completion_variant_cap, reverse=reverse
+        original_latent,
+        proposal_panels,
+        bank_config.completion_variant_cap,
+        reverse=reverse,
+        overflow_flags=overflow_flags,
     )
-    sources_capped = False
-    if len(sources) > BANK_MAX_SOURCES:
-        sources_capped = True
-        head = sources[0]
-        rest = sorted(sources[1:], key=lambda p: (len(p), _unique_binary_rows(p).astype(np.int8).tobytes()))
-        room_src = BANK_MAX_SOURCES - 1
-        kept_rest = rest[-room_src:] if reverse_conventions(reverse) else rest[:room_src]
-        sources = (head, *kept_rest)
-        if ties is not None:
-            ties.note("ls.bank.source.overflow", inside_tie=True)
+    complete_rows_capped = bool(overflow_flags.get("rows", False))
+    complete_alt_capped = bool(overflow_flags["completion"]) if "completion" in overflow_flags else (overflow > 0)
+    sources, sources_capped = _cap_bank_sources(sources, BANK_MAX_SOURCES, reverse=reverse)
+    if sources_capped and ties is not None:
+        ties.note("ls.bank.source.overflow", inside_tie=True)
     if ties is not None:
-        ties.note("ls.bank.completion.overflow", inside_tie=overflow > 0)
+        ties.note("ls.bank.completion.overflow", inside_tie=complete_alt_capped)
+        if complete_rows_capped:
+            ties.note("ls.bank.rows.overflow", inside_tie=True)
+    k_src = max((len(panel) for panel in sources), default=0)
+    k_peak = search_peak_founders(k_src)
     workspace = prepare_workspace(
         likelihood,
         observed,
@@ -631,7 +783,7 @@ def _bank_search(
             threads=threads,
             map_work=threaded_each if map_work is None else map_work,
         )
-    scored: dict = {}
+    scored: dict[bytes, _ScoredEntry | _Deferred] = {}
     row_ids: dict[bytes, int] = {}
 
     def _intern(key: bytes) -> int:
@@ -652,8 +804,9 @@ def _bank_search(
     endpoint_keys: dict[tuple[int, ...], tuple[bytes, ...]] = {}
     bank_packed_info = _pack_binary_rows(bank)
     bank_ids = [_intern(b"b" + key) for key in bank_packed_info[1]] if bank_packed_info is not None else []
-    state = dict(budget_bound=bool(sources_capped), selected=None)
-    marginal: dict = {}
+    state = dict(budget_bound=bool(sources_capped or overflow > 0 or complete_rows_capped), selected=None)
+    # Cache only scalar float log_score keyed by compact 32-byte digest (never full PanelScore/FixedKSolution).
+    marginal: dict[bytes, float] = {}
 
     def _mark_budget_bound() -> None:
         state["budget_bound"] = True
@@ -663,42 +816,86 @@ def _bank_search(
         unscored = []
         seen_keys: set[bytes] = set()
         for solution in solutions:
-            key = solution.key
-            if key not in marginal and key not in seen_keys:
-                seen_keys.add(key)
+            ck = _compact_panel_key(solution.key)
+            if ck not in marginal and ck not in seen_keys:
+                seen_keys.add(ck)
                 unscored.append(solution)
         if unscored:
             for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
-                marginal[solution.key] = value
+                marginal[_compact_panel_key(solution.key)] = float(value.log_score)
 
-    def panel_score(solution):
-        """The panel's marginal-likelihood score (PanelScore), computed once per panel key."""
-        value = marginal.get(solution.key)
+    def panel_score(solution) -> float:
+        """The panel's scalar marginal-likelihood log_score, computed once per panel key."""
+        ck = _compact_panel_key(solution.key)
+        value = marginal.get(ck)
         if value is None:
-            value = marginal[solution.key] = score_solutions(scorer, [solution], active)[0]
+            value = marginal[ck] = float(score_solutions(scorer, [solution], active)[0].log_score)
         return value
 
     def selection_score(entry) -> float:
-        return panel_score(entry.solution).log_score
+        if isinstance(entry, _ScoredEntry):
+            return entry.log_score
+        return panel_score(entry.solution)
+
+    def _trim_scored(protected_ck: set[bytes], *, allow_drop_panel: bool, on_trim=None) -> None:
+        """Trim already-scored endpoints so peak retained FixedKSolution RAM stays bounded (AUDIT-04:189)."""
+        if not scored:
+            return
+        best = max((entry.log_score for entry in scored.values() if isinstance(entry, _ScoredEntry)), default=-np.inf)
+        cutoff = best - (WIDE_CLASS_QUANTA + 1.0) * float(quanta.nll) if math.isfinite(best) else -np.inf
+        keep_full: list[tuple[float, float, int, bytes, bytes]] = []
+        used_full = 0
+        for ck, entry in list(scored.items()):
+            if not isinstance(entry, _ScoredEntry):
+                continue
+            sol = entry.solution
+            if isinstance(sol, _TrimmedSolution):
+                if allow_drop_panel and ck not in protected_ck and entry.log_score < cutoff:
+                    scored[ck] = _ScoredEntry(entry.log_score, _trim_solution(sol, drop_panel=True))
+                continue
+            if ck in protected_ck:
+                used_full += _solution_bytes(sol)
+                continue
+            if allow_drop_panel and entry.log_score < cutoff:
+                if on_trim is not None:
+                    on_trim(ck, entry)
+                scored[ck] = _ScoredEntry(entry.log_score, _trim_solution(sol, drop_panel=True))
+            else:
+                keep_full.append((-entry.log_score, float(sol.nll), int(sol.k), sol.key, ck))
+        if keep_full:
+            keep_full.sort(key=lambda item: item[:4])
+            for _, _, _, _, ck in keep_full:
+                entry = scored[ck]
+                sz = _solution_bytes(entry.solution)
+                if used_full + sz <= _FULL_SOLUTION_CACHE_BYTES:
+                    used_full += sz
+                else:
+                    if on_trim is not None:
+                        on_trim(ck, entry)
+                    scored[ck] = _ScoredEntry(entry.log_score, _trim_solution(entry.solution, drop_panel=False))
 
     def select(round_label):
         """The best-scored tie set over everything admitted: the best class of -selection_score,
         inside it the best class of the NLL, then the prior fewer founders; retain every member."""
-        entries = list(scored.values())
-        if not entries:
+        if not scored:
             return ()
-        ensure_scored(entry.solution for entry in entries)
+        deferred_items = [(ck, entry) for ck, entry in scored.items() if isinstance(entry, _Deferred)]
+        if deferred_items:
+            ensure_scored(entry.solution for _, entry in deferred_items)
+            for ck, entry in deferred_items:
+                scored[ck] = _ScoredEntry(marginal[ck], entry.solution)
+        entries = list(scored.values())
         if collect:
             census(
                 "ls.bank.marginal",
                 f"{census_key}/bank/{round_label}",
-                sorted(-selection_score(entry) for entry in entries)[:8],
+                sorted(-entry.log_score for entry in entries)[:8],
                 sink=census_sink,
             )
-        return nested_tie_set(
+        chosen = nested_tie_set(
             entries,
             (
-                (lambda entry: -selection_score(entry), quanta.nll, motion),
+                (lambda entry: -entry.log_score, quanta.nll, motion),
                 (lambda entry: entry.solution.nll, quanta.nll, motion),
             ),
             counter=ties,
@@ -706,6 +903,8 @@ def _bank_search(
             reverse=reverse,
             on_cap=_mark_budget_bound,
         )
+        _trim_scored({_compact_panel_key(entry.solution.key) for entry in chosen}, allow_drop_panel=True)
+        return chosen
 
     def best_score(tied) -> float:
         return max(selection_score(entry) for entry in tied)
@@ -722,9 +921,9 @@ def _bank_search(
                 unscored = []
                 seen_keys: set[bytes] = set()
                 for solution in solutions:
-                    key = solution.key
-                    if key not in marginal and key not in seen_keys:
-                        seen_keys.add(key)
+                    ck = _compact_panel_key(solution.key)
+                    if ck not in marginal and ck not in seen_keys:
+                        seen_keys.add(ck)
                         unscored.append(solution)
                 if not unscored:
                     return
@@ -743,11 +942,11 @@ def _bank_search(
                     )
                     unscored = [unscored[int(idx)] for idx in classes.order[:room_probe]]
                 for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
-                    marginal[solution.key] = value
+                    marginal[_compact_panel_key(solution.key)] = float(value.log_score)
 
             def _raced_selection_score(entry) -> float:
-                cached = marginal.get(entry.solution.key)
-                return -np.inf if cached is None else cached.log_score
+                cached = marginal.get(_compact_panel_key(entry.solution.key))
+                return -np.inf if cached is None else cached
 
             def _on_race_cap() -> None:
                 state["budget_bound"] = True
@@ -766,22 +965,33 @@ def _bank_search(
             )
         synchronized, refitted, families = fit_panels(workspace, novel, model.max_iterations, with_families=True)
         unique = deduplicate((*synchronized, *refitted), reverse=reverse)
+        ck_of = {solution.key: _compact_panel_key(solution.key) for solution in unique}
         if len(novel) == 1:
-            endpoint_keys[_panel_sig(novel[0])] = tuple(solution.key for solution in unique)
+            endpoint_keys[_panel_sig(novel[0])] = tuple(ck_of[solution.key] for solution in unique)
         room = max(0, bank_config.score_backstop(k) - len(scored))
-        pending, bounded = _admit_endpoint_families(unique, families, set(scored), room, quanta, reverse=reverse)
+        existing_raw = {solution.key for solution in unique if ck_of[solution.key] in scored}
+        pending, bounded = _admit_endpoint_families(unique, families, existing_raw, room, quanta, reverse=reverse)
         state["budget_bound"] |= bounded
         if reverse:
             # Keep-first per key (a convention): the last admitted fit of a key replaces it.
-            pending += [solution for solution in unique if solution.key in scored]
+            pending += [solution for solution in unique if ck_of[solution.key] in scored]
         if require_score:
             ensure_scored(pending)
             for solution in pending:
-                scored[solution.key] = panel_score(solution)
+                ck = ck_of[solution.key]
+                scored[ck] = _ScoredEntry(marginal[ck], solution)
         else:
             for solution in pending:
-                scored[solution.key] = _Deferred(solution)
-        return tuple(scored[solution.key] for solution in unique if solution.key in scored)
+                scored[ck_of[solution.key]] = _Deferred(solution)
+        if require_score:
+            return tuple(
+                _ScoredEntry(scored[ck_of[solution.key]].log_score, solution)  # type: ignore[union-attr]
+                if isinstance(scored[ck_of[solution.key]].solution, _TrimmedSolution)
+                else scored[ck_of[solution.key]]
+                for solution in unique
+                if ck_of[solution.key] in scored
+            )
+        return tuple(scored[ck_of[solution.key]] for solution in unique if ck_of[solution.key] in scored)
 
     def fit_and_score(panels, require_score=False):
         selected = state["selected"]
@@ -820,15 +1030,23 @@ def _bank_search(
             for sig in all_sigs:
                 keys.update(endpoint_keys.get(sig, ()))
             # Canonical key order (a set's iteration order depends on the hash seed).
-            return tuple(scored[key] for key in sorted(keys) if key in scored)
+            present_entries = [scored[ck] for ck in keys if ck in scored]
+            present_entries.sort(key=lambda entry: entry.solution.key)
+            return tuple(present_entries)
         novel_pairs = [(sig, _unique_binary_rows(panel)) for sig, panel in chosen]
         return _run_novel(novel_pairs, k, require_score)
 
     def _fit_and_score_neighbours(selected_entries):
+        def _filter_k_peak(panels):
+            kept = [cand for cand in panels if len(cand) <= k_peak]
+            if len(kept) < len(panels):
+                state["budget_bound"] = True
+            return kept
+
         if bank_packed_info is None:
             neighbours = []
             for entry in selected_entries:
-                neighbours.extend(_neighbours(entry.solution.haplotypes, bank))
+                neighbours.extend(_filter_k_peak(_neighbours(entry.solution.haplotypes, bank)))
             fit_and_score(neighbours)
             return
         k = selected_entries[0].solution.k
@@ -845,7 +1063,7 @@ def _bank_search(
             if p_info is None:
                 neighbours = []
                 for item in selected_entries:
-                    neighbours.extend(_neighbours(item.solution.haplotypes, bank))
+                    neighbours.extend(_filter_k_peak(_neighbours(item.solution.haplotypes, bank)))
                 fit_and_score(neighbours)
                 return
             p_pack, p_keys = p_info
@@ -859,6 +1077,9 @@ def _bank_search(
                     rp = row_pos[i]
                     sig = sorted_ids[:rp] + sorted_ids[rp + 1 :]
                 elif kind == 1:
+                    if len(p) >= k_peak:
+                        state["budget_bound"] = True
+                        continue
                     eid = bank_ids[e]
                     ins = bisect.bisect_left(sorted_ids, eid)
                     sig = sorted_ids[:ins] + (eid,) + sorted_ids[ins:]
@@ -904,95 +1125,17 @@ def _bank_search(
             novel_pairs.append((sig, np.ascontiguousarray(mat, dtype=np.int64)))
         _run_novel(novel_pairs, k, False)
 
-    # Each source separately first: fair source-only refits that protect every input basin. The
-    # candidate starts are every source's best-scored tie set (a set of panels: neither the source
-    # order nor a key order decides; the path objective chooses among them, rounds.py).
-    starts_by_key = {}
-    for index, panel in enumerate(sources):
-        values = fit_and_score([panel], require_score=True)
-        if not values and len(panel):
-            key = panel_key(panel)
-            values = (scored[key],) if key in scored else ()
-        if values and collect:
-            census(
-                "ls.bank.source",
-                f"{census_key}/bank/source{index}",
-                sorted(-score.log_score for score in values)[:8],
-                sink=census_sink,
-            )
-        if values:
-            for score in nested_tie_set(
-                values,
-                (
-                    (lambda score: -score.log_score, quanta.nll, motion),
-                    (lambda score: score.solution.nll, quanta.nll, motion),
-                ),
-                counter=ties,
-                kind="ls.bank.source",
-                reverse=reverse,
-                on_cap=_mark_budget_bound,
-            ):
-                starts_by_key[score.solution.key] = score
-    start_keys = sorted(starts_by_key)
-    if len(start_keys) > BANK_TIE_SET_CAP:
-        state["budget_bound"] = True
-        start_keys = start_keys[-BANK_TIE_SET_CAP:] if reverse_conventions(reverse) else start_keys[:BANK_TIE_SET_CAP]
-        if ties is not None:
-            ties.note("ls.bank.start.overflow", inside_tie=True)
-    start_set = [starts_by_key[key] for key in start_keys]
-    k_src = max((len(panel) for panel in sources), default=0)
-    n_active = int(active.sum())
-    n_sites = int(likelihood.shape[1])
-    sample_ceiling = 2 * n_active
-    k_ceiling = min(sample_ceiling, 1 << n_sites) if n_sites < sample_ceiling.bit_length() else sample_ceiling
-    bank_fit_cap = min(BANK_FIT_K_FACTOR * k_src + BANK_FIT_K_EXTRA, k_ceiling)
-    if len(bank) <= bank_fit_cap:
-        fit_and_score([bank])
-    else:
-        state["budget_bound"] = True
-        if ties is not None:
-            ties.note("ls.bank.joint_fit.overflow", inside_tie=True)
-    selected = state["selected"] = select("r0")
-    if not selected:
-        # A wholly omitted initial family supplies no selected panel. The public bank
-        # caller retains its existing original_latent incumbent and raw start.
-        summary = BankSummary(
-            bank_rows=len(bank),
-            fitted_starts=len(fitted_starts),
-            scored=0,
-            selected_k=0,
-            rounds=0,
-            budget_bound=True,
-            selected_tied=0,
-            starts=0,
-        )
-        return (), (), summary
-    rounds = 0
-    while True:
-        if rounds >= bank_config.round_backstop(selected[0].solution.k):
-            state["budget_bound"] = True
-            break
-        before = best_score(selected)
-        _fit_and_score_neighbours(selected)
-        selected = state["selected"] = select(f"r{rounds + 1}")
-        rounds += 1
-        if collect:
-            census(
-                "ls.bank.stop", f"{census_key}/bank/stop{rounds}", (-best_score(selected), -before), sink=census_sink
-            )
-        if not improves(best_score(selected), before, quanta.improvement):
-            break
-        if len(scored) >= bank_config.score_backstop(selected[0].solution.k):
-            state["budget_bound"] = True
-            break
     releases = {}
+    trimmed_releases: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
 
     def released(score):
         """(released calls, latent rows) of a scored endpoint (raw-discovery rule)."""
         if score is None:
             return None
         solution = score.solution
-        rle = solution.bin_assignments
+        if isinstance(solution, _TrimmedSolution):
+            return trimmed_releases[_compact_panel_key(solution.key)]
+        rle = getattr(solution, "bin_assignments", None)
         if rle is not None:
             key = (
                 solution.key,
@@ -1032,6 +1175,120 @@ def _bank_search(
             releases[key] = calls
         return releases[key], solution.haplotypes
 
+    # Each source separately first: fair source-only refits that protect every input basin. The
+    # candidate starts are every source's best-scored tie set (a set of panels: neither the source
+    # order nor a key order decides; the path objective chooses among them, rounds.py).
+    starts_by_key: dict[bytes, _ScoredEntry | _Deferred] = {}
+    starts_overflow = False
+    rev_conv = reverse_conventions(reverse)
+    remaining_src: dict[bytes, int] = {}
+    for panel in sources:
+        if len(panel):
+            pck = _compact_panel_key(panel_key(panel))
+            remaining_src[pck] = remaining_src.get(pck, 0) + 1
+
+    def _save_trimmed_release(ck: bytes, entry: _ScoredEntry) -> None:
+        if remaining_src.get(ck, 0) > 0:
+            trimmed_releases[ck] = released(entry)
+
+    for index, panel in enumerate(sources):
+        values = fit_and_score([panel], require_score=True)
+        if not values and len(panel):
+            ck = _compact_panel_key(panel_key(panel))
+            values = (scored[ck],) if ck in scored else ()
+        if values and collect:
+            census(
+                "ls.bank.source",
+                f"{census_key}/bank/source{index}",
+                sorted(-score.log_score for score in values)[:8],
+                sink=census_sink,
+            )
+        if values:
+            for score in nested_tie_set(
+                values,
+                (
+                    (lambda score: -score.log_score, quanta.nll, motion),
+                    (lambda score: score.solution.nll, quanta.nll, motion),
+                ),
+                counter=ties,
+                kind="ls.bank.source",
+                reverse=reverse,
+                on_cap=_mark_budget_bound,
+            ):
+                skey = score.solution.key
+                if not isinstance(score.solution, _TrimmedSolution) or skey not in starts_by_key:
+                    starts_by_key[skey] = score
+            if len(starts_by_key) > BANK_TIE_SET_CAP:
+                starts_overflow = True
+                kept_sk = sorted(starts_by_key)
+                kept_sk = kept_sk[-BANK_TIE_SET_CAP:] if rev_conv else kept_sk[:BANK_TIE_SET_CAP]
+                starts_by_key = {k_s: starts_by_key[k_s] for k_s in kept_sk}
+        if len(panel):
+            pck = _compact_panel_key(panel_key(panel))
+            rem = remaining_src.get(pck, 0) - 1
+            if rem > 0:
+                remaining_src[pck] = rem
+            else:
+                remaining_src.pop(pck, None)
+        _trim_scored(
+            {_compact_panel_key(k_s) for k_s in starts_by_key},
+            allow_drop_panel=False,
+            on_trim=_save_trimmed_release,
+        )
+    if starts_overflow:
+        state["budget_bound"] = True
+        if ties is not None:
+            ties.note("ls.bank.start.overflow", inside_tie=True)
+    start_keys = sorted(starts_by_key)
+    released_starts = tuple(released(starts_by_key[key]) for key in start_keys)
+    n_starts = len(released_starts)
+    starts_by_key.clear()
+    releases.clear()
+    trimmed_releases.clear()
+    n_active = int(active.sum())
+    n_sites = int(likelihood.shape[1])
+    sample_ceiling = 2 * n_active
+    k_ceiling = min(sample_ceiling, 1 << n_sites) if n_sites < sample_ceiling.bit_length() else sample_ceiling
+    bank_fit_cap = min(k_peak, k_ceiling)
+    if len(bank) <= bank_fit_cap:
+        fit_and_score([bank])
+    else:
+        state["budget_bound"] = True
+        if ties is not None:
+            ties.note("ls.bank.joint_fit.overflow", inside_tie=True)
+    selected = state["selected"] = select("r0")
+    if not selected:
+        # A wholly omitted initial family supplies no selected panel. The public bank
+        # caller retains its existing original_latent incumbent and raw start.
+        summary = BankSummary(
+            bank_rows=len(bank),
+            fitted_starts=len(fitted_starts),
+            scored=0,
+            selected_k=0,
+            rounds=0,
+            budget_bound=True,
+            selected_tied=0,
+            starts=0,
+        )
+        return (), (), summary
+    rounds = 0
+    while True:
+        if rounds >= bank_config.round_backstop(selected[0].solution.k):
+            state["budget_bound"] = True
+            break
+        before = best_score(selected)
+        _fit_and_score_neighbours(selected)
+        selected = state["selected"] = select(f"r{rounds + 1}")
+        rounds += 1
+        if collect:
+            census(
+                "ls.bank.stop", f"{census_key}/bank/stop{rounds}", (-best_score(selected), -before), sink=census_sink
+            )
+        if not improves(best_score(selected), before, quanta.improvement):
+            break
+        if len(scored) >= bank_config.score_backstop(selected[0].solution.k):
+            state["budget_bound"] = True
+            break
     summary = BankSummary(
         bank_rows=len(bank),
         fitted_starts=len(fitted_starts),
@@ -1040,9 +1297,9 @@ def _bank_search(
         rounds=rounds,
         budget_bound=bool(state["budget_bound"]),
         selected_tied=len(selected),
-        starts=len(start_set),
+        starts=n_starts,
     )
-    return (tuple(entry.solution for entry in selected), tuple(released(score) for score in start_set), summary)
+    return (tuple(entry.solution for entry in selected), released_starts, summary)
 
 
 def candidate_bank(
@@ -1092,8 +1349,11 @@ def candidate_bank(
     original_latent = np.asarray(original_latent, dtype=np.int64)
     proposal_panels = list(proposal_panels)
     summary = None
+    bank_capped = False
+    rows_capped_any = False
     alternatives = [np.asarray(panel, dtype=np.int64) for panel in alternatives if len(panel)]
     if len(alternatives) > BANK_TIE_SET_CAP:
+        bank_capped = True
         keyed_alts = []
         for panel in alternatives:
             rows, mass = canonical_start(panel)
@@ -1109,8 +1369,6 @@ def candidate_bank(
         priority_panels.append(np.asarray(incumbent_panel, dtype=np.int64))
     k_ref = max((len(p) for p in priority_panels), default=0)
     bank_cap = max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, k_ref))
-    bank_capped = False
-    rows_capped_any = False
     if proposal_panels:
         selected, released_starts, summary = _bank_search(
             likelihoods,

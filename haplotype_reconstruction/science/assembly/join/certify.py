@@ -36,6 +36,7 @@ Hot compiled loops remain whole to preserve the recurrence and its arithmetic up
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 import numba
 import numpy as np
@@ -274,6 +275,88 @@ def _two_region(
     return max_range(values_buffer, 0, count, a_value) if t > 0 else -np.inf
 
 
+@kernel(
+    overloads=(
+        "i64, f64[1], i64[1]*3, i64[2], f64[1], i64, f64[2], i64[2], f64[2], b[3], b[3], i64[2], i64*5, i64[1], f64[1]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _move_bounds_sample(
+    position,
+    flat,
+    block_start,
+    block_haps,
+    block_bins,
+    rows,
+    penalties,
+    total_bins,
+    forward_values,
+    index,
+    excluded,
+    second,
+    pairs,
+    new_rows,
+    a,
+    b,
+    second_new,
+    k,
+    widest,
+    sample_ids,
+    result,
+):
+    """Compute one sample's two-region move bound (outlined from move_bounds)."""
+    sample = sample_ids[position]
+    values_buffer = np.empty(2 * k + 3)
+    gathered = np.empty((widest, 2 * k + 3))
+    source, slot = region_source(index, second, pairs, sample, a, b, k)
+    if source == 1:
+        region = excluded[slot]
+    elif source == 2:
+        region = np.empty(total_bins)
+        allowed = np.ones(k, np.bool_)
+        allowed[a] = False
+        allowed[b] = False
+        first, other = pair_lists(allowed)
+        forward(
+            flat,
+            block_start,
+            block_haps,
+            block_bins,
+            rows,
+            first,
+            other,
+            penalties,
+            sample,
+            region,
+            np.zeros(1, np.bool_),
+            np.zeros((1, 1), np.bool_),
+            False,
+            False,
+            np.empty((widest, len(first))),
+        )
+    else:
+        region = forward_values[sample]
+    result[position] = _two_region(
+        flat,
+        block_start,
+        block_haps,
+        block_bins,
+        rows,
+        penalties,
+        sample,
+        region,
+        source != 3,
+        a,
+        b,
+        new_rows,
+        0,
+        second_new,
+        values_buffer,
+        gathered,
+    )
+
+
 @kernel(overloads=overloads_for(__name__, "move_bounds"), cache=True, parallel=True, nogil=True)
 def move_bounds(
     flat,
@@ -305,54 +388,28 @@ def move_bounds(
     result = np.empty(len(sample_ids))
     widest = widest_block(block_bins)
     for position in prange(len(sample_ids)):
-        sample = sample_ids[position]
-        values_buffer = np.empty(2 * k + 3)
-        gathered = np.empty((widest, 2 * k + 3))
-        source, slot = region_source(index, second, pairs, sample, a, b, k)
-        if source == 1:
-            region = excluded[slot]
-        elif source == 2:
-            region = np.empty(total_bins)
-            allowed = np.ones(k, np.bool_)
-            allowed[a] = False
-            allowed[b] = False
-            first, other = pair_lists(allowed)
-            forward(
-                flat,
-                block_start,
-                block_haps,
-                block_bins,
-                rows,
-                first,
-                other,
-                penalties,
-                sample,
-                region,
-                np.zeros(1, np.bool_),
-                np.zeros((1, 1), np.bool_),
-                False,
-                False,
-                np.empty((widest, len(first))),
-            )
-        else:
-            region = forward_values[sample]
-        result[position] = _two_region(
+        _move_bounds_sample(
+            np.int64(position),
             flat,
             block_start,
             block_haps,
             block_bins,
             rows,
             penalties,
-            sample,
-            region,
-            source != 3,
+            total_bins,
+            forward_values,
+            index,
+            excluded,
+            second,
+            pairs,
+            new_rows,
             a,
             b,
-            new_rows,
-            0,
             second_new,
-            values_buffer,
-            gathered,
+            k,
+            widest,
+            sample_ids,
+            result,
         )
     return result
 
@@ -985,6 +1042,59 @@ def _structural_bounds_sample(
                             result[sample, col] = best
 
 
+@kernel(overloads="i64[1], i64[3], i64[3], i64[2], i64, i64", cache=True, nogil=True)
+def _structural_bounds_prep(block_haps, onesided_table, splice_table, local_moves, k, blocks):
+    """Build onesided/splice activity flags and 2D counting-sorted local moves (outlined from structural_bounds)."""
+    onesided_any = np.zeros((k, k), np.bool_)
+    splice_wanted = np.zeros(k, np.bool_)
+    has_onesided = False
+    has_splice = False
+    for f in range(k):
+        for g in range(k):
+            for t in range(blocks):
+                if onesided_table[f, g, t] >= 0:
+                    onesided_any[f, g] = True
+                    has_onesided = True
+                if splice_table[f, g, t] >= 0:
+                    has_splice = True
+                    splice_wanted[f] = True
+                    splice_wanted[g] = True
+
+    n_local = local_moves.shape[0]
+    has_local_or_os = n_local > 0 or has_onesided
+    local_block_off = np.zeros(blocks + 1, np.int64)
+    local_sorted = np.empty((n_local, 4), np.int64)
+    if n_local > 0:
+        # Stable single-pass 2D counting sort over (block, row) in O(B + sum_b K_b + n_local) = O(B K^2),
+        # preserving original order within identical (block, row) keys (replaces Theta(B K^4) insertion sort).
+        hap_off = np.empty(blocks + 1, np.int64)
+        hap_off[0] = 0
+        for b in range(blocks):
+            hap_off[b + 1] = hap_off[b] + block_haps[b]
+        total_haps = hap_off[blocks]
+        cursor = np.zeros(total_haps, np.int64)
+        for i in range(n_local):
+            cursor[hap_off[local_moves[i, 2]] + local_moves[i, 3]] += 1
+        acc = 0
+        for b in range(blocks):
+            local_block_off[b] = acc
+            for slot in range(hap_off[b], hap_off[b + 1]):
+                cnt = cursor[slot]
+                cursor[slot] = acc
+                acc += cnt
+        local_block_off[blocks] = acc
+        for i in range(n_local):
+            b = local_moves[i, 2]
+            r = local_moves[i, 3]
+            pos = cursor[hap_off[b] + r]
+            cursor[hap_off[b] + r] = pos + 1
+            local_sorted[pos, 0] = local_moves[i, 0]
+            local_sorted[pos, 1] = local_moves[i, 1]
+            local_sorted[pos, 2] = b
+            local_sorted[pos, 3] = r
+    return onesided_any, splice_wanted, has_local_or_os, has_splice, local_block_off, local_sorted
+
+
 @kernel(overloads=overloads_for(__name__, "structural_bounds"), cache=True, parallel=True, nogil=True)
 def structural_bounds(
     flat,
@@ -1029,55 +1139,10 @@ def structural_bounds(
             for col in range(columns):
                 result[s, col] = -np.inf
         return result
-    onesided_any = np.zeros((k, k), np.bool_)
-    splice_wanted = np.zeros(k, np.bool_)
-    has_onesided = False
-    has_splice = False
-    for f in range(k):
-        for g in range(k):
-            for t in range(blocks):
-                if onesided_table[f, g, t] >= 0:
-                    onesided_any[f, g] = True
-                    has_onesided = True
-                if splice_table[f, g, t] >= 0:
-                    has_splice = True
-                    splice_wanted[f] = True
-                    splice_wanted[g] = True
-
-    n_local = local_moves.shape[0]
-    has_local_or_os = n_local > 0 or has_onesided
+    onesided_any, splice_wanted, has_local_or_os, has_splice, local_block_off, local_sorted = _structural_bounds_prep(
+        block_haps, onesided_table, splice_table, local_moves, k, blocks
+    )
     p_first, p_second, touch, qa, qb = _splice_pair_tables(k)
-
-    local_block_off = np.zeros(blocks + 1, np.int64)
-    local_sorted = np.empty((n_local, 4), np.int64)
-    if n_local > 0:
-        # Stable single-pass 2D counting sort over (block, row) in O(B + sum_b K_b + n_local) = O(B K^2),
-        # preserving original order within identical (block, row) keys (replaces Theta(B K^4) insertion sort).
-        hap_off = np.empty(blocks + 1, np.int64)
-        hap_off[0] = 0
-        for b in range(blocks):
-            hap_off[b + 1] = hap_off[b] + block_haps[b]
-        total_haps = hap_off[blocks]
-        cursor = np.zeros(total_haps, np.int64)
-        for i in range(n_local):
-            cursor[hap_off[local_moves[i, 2]] + local_moves[i, 3]] += 1
-        acc = 0
-        for b in range(blocks):
-            local_block_off[b] = acc
-            for slot in range(hap_off[b], hap_off[b + 1]):
-                cnt = cursor[slot]
-                cursor[slot] = acc
-                acc += cnt
-        local_block_off[blocks] = acc
-        for i in range(n_local):
-            b = local_moves[i, 2]
-            r = local_moves[i, 3]
-            pos = cursor[hap_off[b] + r]
-            cursor[hap_off[b] + r] = pos + 1
-            local_sorted[pos, 0] = local_moves[i, 0]
-            local_sorted[pos, 1] = local_moves[i, 1]
-            local_sorted[pos, 2] = b
-            local_sorted[pos, 3] = r
 
     widest = widest_block(block_bins)
     for sample in prange(samples):
@@ -1132,7 +1197,7 @@ def structural_bounds(
     return result
 
 
-@kernel(overloads=overloads_for(__name__, "_region_block"), cache=True, nogil=True)
+@kernel(overloads="f64[2], i64, i64, b, f64[1], i64, f64[1], f64, f64[1]", cache=True, nogil=True)
 def _region_block(gathered, bins, removed, has_region, region, t0, penalties, a_value, state):
     """Advance one single-path two-region DP over the bins of one block.
 
@@ -1226,7 +1291,9 @@ def birth_bounds(
                     a_value = prefix_a[block]
                     for z in range(k + 1):
                         buffer[z] = prefix_v[block, z]
-                a_value = _region_block(gathered, bins, -1, True, region, offsets[block], penalties, a_value, buffer)
+                a_value = _region_block(
+                    gathered, bins, np.int64(-1), np.bool_(True), region, offsets[block], penalties, a_value, buffer
+                )
                 prefix_a[block + 1] = a_value
                 for z in range(k + 1):
                     prefix_v[block + 1, z] = buffer[z]
@@ -1258,6 +1325,172 @@ def _region_retreat(gathered, bins, removed, has_region, region, t0, penalties, 
         for z in range(width):
             value = work[z]
             beta[1 + z] = value if value > carry else carry
+
+
+@kernel(
+    overloads=(
+        "i64, f64[1], i64[1]*3, i64[2], f64[1], i64[2], f64[2], i64[1], i64, i64[2], i64[1]*2,"
+        " i64[2], i64[1]*2, b[1], i64*4, b, i64*3, b, i64*3, i64[1]*2, f64[3]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _replace_bounds_sample(
+    sample,
+    flat,
+    block_start,
+    block_haps,
+    block_bins,
+    rows,
+    penalties,
+    index,
+    excluded,
+    offsets,
+    split,
+    prefixes,
+    prefix_common,
+    prefix_of,
+    suffixes,
+    suffix_common,
+    suffix_of,
+    wanted,
+    k,
+    blocks,
+    count,
+    widest,
+    has_region,
+    size,
+    n_p,
+    n_q,
+    store_backward,
+    n_store,
+    total_bins,
+    prefix_bins,
+    item_off,
+    items,
+    out,
+):
+    """Compute one sample's two-region replacement bounds (outlined from replace_bounds)."""
+    regions = np.empty(k, np.int64)
+    columns = np.empty(k, np.int64)
+    nreg = 0
+    column = 0
+    for founder in range(k):
+        if index[sample, founder] >= 0:
+            if wanted[founder]:
+                regions[nreg] = founder
+                columns[nreg] = column
+                nreg += 1
+            else:
+                for i in range(count):
+                    out[sample, i, column] = -np.inf
+            column += 1
+    if nreg == 0:
+        return
+    if total_bins == 0:
+        for rg in range(nreg):
+            col = columns[rg]
+            for i in range(count):
+                out[sample, i, col] = -np.inf
+        return
+    gathered = np.empty((widest, k + 1))
+    work = np.empty(k + 1)
+    after = np.empty((blocks - split + 1, nreg, size))
+    for rg in range(nreg):
+        after[blocks - split, rg, 0] = 0.0 if has_region else -np.inf
+        for z in range(k + 1):
+            after[blocks - split, rg, 1 + z] = 0.0
+    stack = np.empty((split + 1, nreg, size))
+    stored = np.empty((n_store, nreg, size))
+
+    for phase in range(2):
+        run_prefix = (phase == 1) if store_backward else (phase == 0)
+        if run_prefix:
+            for p in range(n_p):
+                shared = 0 if p == 0 else prefix_common[p]
+                for block in range(shared, split):
+                    haps, bins = block_haps[block], block_bins[block]
+                    _gather_flat(
+                        flat,
+                        block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                        haps,
+                        bins,
+                        prefixes[p, block],
+                        rows,
+                        block,
+                        gathered,
+                    )
+                    for rg in range(nreg):
+                        region = excluded[index[sample, regions[rg]]]
+                        if block == 0:
+                            a_value = -np.inf
+                            for z in range(k + 1):
+                                stack[1, rg, 1 + z] = -np.inf
+                        else:
+                            a_value = stack[block, rg, 0]
+                            for z in range(k + 1):
+                                stack[block + 1, rg, 1 + z] = stack[block, rg, 1 + z]
+                        a_value = _region_block(
+                            gathered,
+                            bins,
+                            regions[rg],
+                            has_region,
+                            region,
+                            offsets[block],
+                            penalties,
+                            a_value,
+                            stack[block + 1, rg, 1:],
+                        )
+                        stack[block + 1, rg, 0] = a_value
+                if prefix_bins == 0:
+                    for rg in range(nreg):
+                        stack[split, rg, 0] = 0.0
+                        for z in range(k + 1):
+                            stack[split, rg, 1 + z] = -np.inf
+                _store_or_meet(
+                    not store_backward, stack[split], p, stored, item_off, items, suffix_of,
+                    columns, out, sample, nreg, size,
+                )
+        else:
+            for q in range(n_q):
+                shared = 0 if q == 0 else suffix_common[q]
+                for block in range(blocks - 1 - shared, split - 1, -1):
+                    haps, bins = block_haps[block], block_bins[block]
+                    _gather_flat(
+                        flat,
+                        block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
+                        haps,
+                        bins,
+                        suffixes[q, block - split],
+                        rows,
+                        block,
+                        gathered,
+                    )
+                    b_idx = block - split
+                    t0 = offsets[block]
+                    for rg in range(nreg):
+                        region = excluded[index[sample, regions[rg]]]
+                        for z in range(size):
+                            after[b_idx, rg, z] = after[b_idx + 1, rg, z]
+                        _region_retreat(
+                            gathered, bins, regions[rg], has_region, region, t0, penalties, after[b_idx, rg], work
+                        )
+                        if t0 == 0 and bins > 0:
+                            removed_r = regions[rg]
+                            b0_best = (region[0] + after[b_idx, rg, 0]) if has_region else -np.inf
+                            for z in range(k + 1):
+                                if z == removed_r:
+                                    continue
+                                v0 = gathered[0, z] + after[b_idx, rg, 1 + z]
+                                if v0 > b0_best:
+                                    b0_best = v0
+                            after[b_idx, rg, 0] = b0_best
+                            for z in range(k + 1):
+                                after[b_idx, rg, 1 + z] = -np.inf
+                _store_or_meet(
+                    store_backward, after[0], q, stored, item_off, items, prefix_of,
+                    columns, out, sample, nreg, size,
+                )
 
 
 @kernel(overloads=overloads_for(__name__, "replace_bounds"), cache=True, parallel=True, nogil=True)
@@ -1352,127 +1585,41 @@ def replace_bounds(
         if s1 > samples:
             s1 = samples
         for local_s in prange(s1 - s0):
-            sample = s0 + local_s
-            regions = np.empty(k, np.int64)
-            columns = np.empty(k, np.int64)
-            nreg = 0
-            column = 0
-            for founder in range(k):
-                if index[sample, founder] >= 0:
-                    if wanted[founder]:
-                        regions[nreg] = founder
-                        columns[nreg] = column
-                        nreg += 1
-                    else:
-                        for i in range(count):
-                            out[sample, i, column] = -np.inf
-                    column += 1
-            if nreg == 0:
-                continue
-            if total_bins == 0:
-                for rg in range(nreg):
-                    col = columns[rg]
-                    for i in range(count):
-                        out[sample, i, col] = -np.inf
-                continue
-            gathered = np.empty((widest, k + 1))
-            work = np.empty(k + 1)
-            after = np.empty((blocks - split + 1, nreg, size))
-            for rg in range(nreg):
-                after[blocks - split, rg, 0] = 0.0 if has_region else -np.inf
-                for z in range(k + 1):
-                    after[blocks - split, rg, 1 + z] = 0.0
-            stack = np.empty((split + 1, nreg, size))
-            stored = np.empty((n_store, nreg, size))
-
-            for phase in range(2):
-                run_prefix = (phase == 1) if store_backward else (phase == 0)
-                if run_prefix:
-                    for p in range(n_p):
-                        shared = 0 if p == 0 else prefix_common[p]
-                        for block in range(shared, split):
-                            haps, bins = block_haps[block], block_bins[block]
-                            _gather_flat(
-                                flat,
-                                block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
-                                haps,
-                                bins,
-                                prefixes[p, block],
-                                rows,
-                                block,
-                                gathered,
-                            )
-                            for rg in range(nreg):
-                                region = excluded[index[sample, regions[rg]]]
-                                if block == 0:
-                                    a_value = -np.inf
-                                    for z in range(k + 1):
-                                        stack[1, rg, 1 + z] = -np.inf
-                                else:
-                                    a_value = stack[block, rg, 0]
-                                    for z in range(k + 1):
-                                        stack[block + 1, rg, 1 + z] = stack[block, rg, 1 + z]
-                                a_value = _region_block(
-                                    gathered,
-                                    bins,
-                                    regions[rg],
-                                    has_region,
-                                    region,
-                                    offsets[block],
-                                    penalties,
-                                    a_value,
-                                    stack[block + 1, rg, 1:],
-                                )
-                                stack[block + 1, rg, 0] = a_value
-                        if prefix_bins == 0:
-                            for rg in range(nreg):
-                                stack[split, rg, 0] = 0.0
-                                for z in range(k + 1):
-                                    stack[split, rg, 1 + z] = -np.inf
-                        _store_or_meet(
-                            not store_backward, stack[split], p, stored, item_off, items, suffix_of,
-                            columns, out, sample, nreg, size,
-                        )
-                else:
-                    for q in range(n_q):
-                        shared = 0 if q == 0 else suffix_common[q]
-                        for block in range(blocks - 1 - shared, split - 1, -1):
-                            haps, bins = block_haps[block], block_bins[block]
-                            _gather_flat(
-                                flat,
-                                block_start[block] + sample * (haps * (haps + 1) // 2) * bins,
-                                haps,
-                                bins,
-                                suffixes[q, block - split],
-                                rows,
-                                block,
-                                gathered,
-                            )
-                            b_idx = block - split
-                            t0 = offsets[block]
-                            for rg in range(nreg):
-                                region = excluded[index[sample, regions[rg]]]
-                                for z in range(size):
-                                    after[b_idx, rg, z] = after[b_idx + 1, rg, z]
-                                _region_retreat(
-                                    gathered, bins, regions[rg], has_region, region, t0, penalties, after[b_idx, rg], work
-                                )
-                                if t0 == 0 and bins > 0:
-                                    removed_r = regions[rg]
-                                    b0_best = (region[0] + after[b_idx, rg, 0]) if has_region else -np.inf
-                                    for z in range(k + 1):
-                                        if z == removed_r:
-                                            continue
-                                        v0 = gathered[0, z] + after[b_idx, rg, 1 + z]
-                                        if v0 > b0_best:
-                                            b0_best = v0
-                                    after[b_idx, rg, 0] = b0_best
-                                    for z in range(k + 1):
-                                        after[b_idx, rg, 1 + z] = -np.inf
-                        _store_or_meet(
-                            store_backward, after[0], q, stored, item_off, items, prefix_of,
-                            columns, out, sample, nreg, size,
-                        )
+            _replace_bounds_sample(
+                np.int64(s0) + np.int64(local_s),
+                flat,
+                block_start,
+                block_haps,
+                block_bins,
+                rows,
+                penalties,
+                index,
+                excluded,
+                offsets,
+                split,
+                prefixes,
+                prefix_common,
+                prefix_of,
+                suffixes,
+                suffix_common,
+                suffix_of,
+                wanted,
+                k,
+                blocks,
+                count,
+                widest,
+                has_region,
+                size,
+                n_p,
+                n_q,
+                store_backward,
+                n_store,
+                total_bins,
+                prefix_bins,
+                item_off,
+                items,
+                out,
+            )
     return out
 
 
@@ -1828,7 +1975,16 @@ class PanelForwards:
             out[:, dst_idx] = out[:, src_idx]
         return out
 
-    def pool_bounds(self, paths, offsets, keep, replaced=None, *, max_kept_bytes: int = _KEPT_BOUNDS_BYTES):
+    def pool_bounds(
+        self,
+        paths,
+        offsets,
+        keep,
+        replaced=None,
+        *,
+        max_kept_bytes: int = _KEPT_BOUNDS_BYTES,
+        max_birth_bytes: int | None = None,
+    ):
         """Summed bounds of [birth(c), replace(0, c) .. replace(k-1, c)] per pool path (rows of
         paths), as one (len(paths), k + 1) array, and the per-sample bounds of the replacements
         whose sum keep(sums) retains ({(path, column): vector}), capped at ``max_kept_bytes``
@@ -1905,7 +2061,12 @@ class PanelForwards:
                     width,
                     wanted,
                 )
-            part = np.ascontiguousarray(self.birth_values(group, offsets), dtype=np.float64)
+            raw_births = (
+                self.birth_values(group, offsets)
+                if max_birth_bytes is None
+                else self.birth_values(group, offsets, max_cache_bytes=max_birth_bytes)
+            )
+            part = np.ascontiguousarray(raw_births, dtype=np.float64)
             sums = pool_sums(out, part, self.index)
             result[start : start + len(group)] = sums
             for path, column in zip(*np.nonzero(keep(sums)), strict=False):
@@ -1967,6 +2128,59 @@ class PanelForwards:
                     *self.layout.arrays(), np.ascontiguousarray(trial_rows, dtype=np.int64), self.penalty, need
                 )
         return values, len(need)
+
+
+def forwards_entry_bytes(entry: Any) -> int:
+    """Estimated retained array bytes of a cached ``PanelForwards`` entry (0 for array-less test stubs)."""
+    total = 0
+    for name in ("forward", "excluded", "index", "_singles", "pairs", "second"):
+        arr = getattr(entry, name, None)
+        if isinstance(arr, np.ndarray):
+            total += int(arr.nbytes)
+    return total
+
+
+def forwards_budget_bytes(search: Any, default_kept: int = 3) -> int:
+    """Byte budget for ``forwards_cache`` matching ``hierarchy/costs.py``'s ``FORWARDS_KEPT`` debit."""
+    override = getattr(search, "forwards_cache_bytes", None)
+    if override is not None:
+        return max(0, int(override))
+    layout = getattr(search, "layout", None)
+    samples = int(getattr(search, "samples", getattr(layout, "samples", 0) if layout is not None else 0))
+    total_bins = int(getattr(search, "total_bins", getattr(layout, "total_bins", 0) if layout is not None else 0))
+    sizes = getattr(search, "block_sizes", getattr(layout, "founders", ()) if layout is not None else ())
+    max_k = max((int(x) for x in sizes), default=1)
+    kept = max(1, int(default_kept))
+    return kept * (8 * samples * total_bins * (max_k + 2) + samples * max_k * (9 + 2 * max_k))
+
+
+def trim_forwards_cache(search: Any, *, max_entries: int | None = None, default_kept: int = 3) -> None:
+    """Evict oldest ``forwards_cache`` entries to enforce both entry count and byte budget.
+
+    Caller must hold ``search._cache_lock`` when concurrent readers/writers access ``forwards_cache``.
+    Retains the single most-recent entry when ``limit >= 1`` even if one panel exceeds the nominal
+    ``max_k`` budget after births.
+    """
+    cache = getattr(search, "forwards_cache", None)
+    if not cache:
+        return
+    limit = (
+        max(int(default_kept), int(getattr(search, "forwards_kept", default_kept)))
+        if max_entries is None
+        else max(0, int(max_entries))
+    )
+    while len(cache) > limit:
+        cache.pop(next(iter(cache)))
+    if len(cache) <= 1:
+        return
+    budget = forwards_budget_bytes(search, default_kept=default_kept)
+    sizes = [forwards_entry_bytes(entry) for entry in cache.values()]
+    total = sum(sizes)
+    idx = 0
+    while len(cache) > 1 and total > budget:
+        cache.pop(next(iter(cache)))
+        total -= sizes[idx]
+        idx += 1
 
 
 __all__ = [

@@ -739,6 +739,97 @@ def _genotype_expectations_counts(
     return values
 
 
+# Sparse integer histogram RAM budget in _peak_core: keep_idx + counts + smooth + centres = 32 B/bin (AUDIT-05:155).
+_PEAK_CORE_SPARSE_MAX_BINS = (128 << 20) // 32
+
+
+def _merge_half_open_intervals(starts: np.ndarray, stops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return disjoint sorted half-open intervals [m_starts[i], m_stops[i]) covering all [starts, stops)."""
+    nonempty = stops > starts
+    starts = starts[nonempty]
+    stops = stops[nonempty]
+    if len(starts) == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    order = np.argsort(starts, kind="stable")
+    starts = starts[order]
+    stops = stops[order]
+    cum_max = np.maximum.accumulate(stops)
+    is_new = np.empty(len(starts), dtype=np.bool_)
+    is_new[0] = True
+    is_new[1:] = starts[1:] > cum_max[:-1]
+    starts_idx = np.flatnonzero(is_new)
+    ends_idx = np.empty_like(starts_idx)
+    ends_idx[:-1] = starts_idx[1:] - 1
+    ends_idx[-1] = len(starts) - 1
+    return starts[starts_idx], cum_max[ends_idx]
+
+
+def _expand_intervals(m_starts: np.ndarray, m_stops: np.ndarray, total: int, chunk_bins: int = 1 << 20) -> np.ndarray:
+    """Materialize sorted unique indices from disjoint merged half-open intervals with bounded scratch."""
+    out = np.empty(total, dtype=np.int64)
+    lengths = m_stops - m_starts
+    n_iv = len(lengths)
+    pos = 0
+    i = 0
+    while i < n_iv:
+        if int(lengths[i]) >= chunk_bins:
+            s = int(m_starts[i])
+            e = int(m_stops[i])
+            while s < e:
+                s1 = min(s + chunk_bins, e)
+                ln = s1 - s
+                out[pos : pos + ln] = np.arange(s, s1, dtype=np.int64)
+                pos += ln
+                s = s1
+            i += 1
+            continue
+        j = i
+        seg = 0
+        while j < n_iv and seg + int(lengths[j]) <= chunk_bins:
+            seg += int(lengths[j])
+            j += 1
+        lens = lengths[i:j]
+        cum = np.empty(j - i, dtype=np.int64)
+        cum[0] = 0
+        if j - i > 1:
+            np.cumsum(lens[:-1], out=cum[1:])
+        out[pos : pos + seg] = np.arange(seg, dtype=np.int64) + np.repeat(m_starts[i:j] - cum, lens)
+        pos += seg
+        i = j
+    return out
+
+
+def _boxcar_runs(
+    uniq: np.ndarray, ucnt: np.ndarray, nb: int, smooth: int, start: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact piecewise-constant runs [r_lo, r_hi) covering [0, nb) with integer boxcar sum ``r_num``."""
+    if len(uniq) == 0:
+        return np.array([0], dtype=np.int64), np.array([nb], dtype=np.int64), np.array([0], dtype=np.int64)
+    ucnt_i = np.asarray(ucnt, dtype=np.int64)
+    ev_pos = np.concatenate((np.maximum(0, uniq - start), np.minimum(nb, uniq + (smooth - start))))
+    ev_delta = np.concatenate((ucnt_i, -ucnt_i))
+    inside = ev_pos < nb
+    ev_pos = ev_pos[inside]
+    ev_delta = ev_delta[inside]
+    u_pos, inv = np.unique(ev_pos, return_inverse=True)
+    deltas = np.zeros(len(u_pos), dtype=np.int64)
+    np.add.at(deltas, inv, ev_delta)
+    vals = np.cumsum(deltas)
+    if u_pos[0] > 0:
+        u_pos = np.concatenate((np.array([0], dtype=np.int64), u_pos))
+        vals = np.concatenate((np.array([0], dtype=np.int64), vals))
+    keep = np.empty(len(vals), dtype=np.bool_)
+    keep[0] = True
+    keep[1:] = vals[1:] != vals[:-1]
+    r_lo = u_pos[keep]
+    r_num = vals[keep]
+    r_hi = np.empty_like(r_lo)
+    r_hi[:-1] = r_lo[1:]
+    r_hi[-1] = nb
+    return r_lo, r_hi, r_num
+
+
 def _peak_core(x, smooth, integer=False, *, reverse=False):
     """Mode and left/right Gaussian-equivalent sds from the half-maximum crossings of a smoothed histogram over the
     core percentile range; the observed values are kept for the window walk's extension beyond that range."""
@@ -783,20 +874,97 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         hi = lo + nb * width
     if integer and nb > _WALK_MAXIMUM_BINS:
         # Exact sparse histogram over occupied bins, their smoothing support (+ 1 zero neighbour for
-        # half-maximum interpolation), and both core endpoints (for _walk_beyond). Omitted bins have
-        # smoothed density 0 and therefore local posterior 1.0, leaving _bounds unchanged.
+        # half-maximum interpolation), and both core endpoints (for _walk_beyond). Merge sorted intervals
+        # directly in O(U log U) instead of broadcasting uniq + offsets in O(U * smooth) (AUDIT-05:155).
         start = (smooth - 1) // 2
         in_core = x[(x >= lo) & (x <= hi)]
         idx = np.clip(np.floor((in_core - lo) / width).astype(np.int64), 0, nb - 1)
         uniq, ucnt = np.unique(idx, return_counts=True)
-        offsets = np.arange(-start - 1, smooth - start + 1, dtype=np.int64)
-        parts = [
-            np.arange(0, min(smooth, nb), dtype=np.int64),
-            np.arange(max(0, nb - smooth), nb, dtype=np.int64),
-        ]
+        iv_lo = [np.array([0, max(0, nb - smooth)], dtype=np.int64)]
+        iv_hi = [np.array([min(smooth, nb), nb], dtype=np.int64)]
         if len(uniq):
-            parts.append(np.clip((uniq[:, None] + offsets[None, :]).ravel(), 0, nb - 1))
-        keep_idx = np.unique(np.concatenate(parts))
+            iv_lo.append(np.maximum(0, uniq - (start + 1)))
+            iv_hi.append(np.minimum(nb, uniq + (smooth - start + 1)))
+        m_starts, m_stops = _merge_half_open_intervals(np.concatenate(iv_lo), np.concatenate(iv_hi))
+        total_keep = int((m_stops - m_starts).sum())
+        bin_width = float(width)
+        if total_keep > _PEAK_CORE_SPARSE_MAX_BINS:
+            # Disjoint intervals exceed the 128 MiB dense-sparse cap: evaluate mode, half-maximum
+            # crossings, and _bounds exactly on the <= 2*U piecewise-constant boxcar runs.
+            r_lo, r_hi, r_num = _boxcar_runs(uniq, ucnt, nb, smooth, start)
+            max_num = int(r_num.max())
+            top = max_num / float(smooth)
+            max_runs = np.flatnonzero(r_num == max_num)
+            if ties.reverse_conventions(reverse):
+                p_run = int(max_runs[-1])
+                p_bin = int(r_hi[p_run] - 1)
+            else:
+                p_run = int(max_runs[0])
+                p_bin = int(r_lo[p_run])
+            mode = float(lo + (p_bin + 0.5) * bin_width)
+            half = top / 2.0
+            t = p_run
+            while t > 0 and (r_num[t] / float(smooth)) > half:
+                t -= 1
+            si = r_num[t] / float(smooth)
+            if si > half:
+                left = lo + 0.5 * bin_width
+            elif t == p_run:
+                left = mode
+            else:
+                sj = r_num[t + 1] / float(smooth)
+                ci = lo + (int(r_hi[t]) - 1 + 0.5) * bin_width
+                cj = lo + (int(r_hi[t]) + 0.5) * bin_width
+                left = ci if sj == si else cj + (half - sj) * (ci - cj) / (si - sj)
+            t = p_run
+            while t + 1 < len(r_num) and (r_num[t] / float(smooth)) > half:
+                t += 1
+            si = r_num[t] / float(smooth)
+            if si > half:
+                right = lo + (nb - 1 + 0.5) * bin_width
+            elif t == p_run:
+                right = mode
+            else:
+                sj = r_num[t - 1] / float(smooth)
+                ci = lo + (int(r_lo[t]) + 0.5) * bin_width
+                cj = lo + (int(r_lo[t]) - 1 + 0.5) * bin_width
+                right = ci if sj == si else cj + (half - sj) * (ci - cj) / (si - sj)
+            f = np.sqrt(2 * np.log(2))
+            density = top / (len(x) * bin_width)
+            sd_left, sd_right = ((mode - left) / f, (right - mode) / f)
+            tied_mode = bool((nb > 1) if max_num == 0 else int((r_hi[max_runs] - r_lo[max_runs]).sum()) > 1)
+            # Retain only the two core-edge strips (<= 2 * smooth bins) required by _walk_beyond.
+            e_starts, e_stops = _merge_half_open_intervals(iv_lo[0], iv_hi[0])
+            edge_idx = _expand_intervals(e_starts, e_stops, int((e_stops - e_starts).sum()))
+            edge_counts = np.zeros(len(edge_idx), dtype=int)
+            if len(uniq):
+                e_pos = np.searchsorted(edge_idx, uniq)
+                hit = (e_pos < len(edge_idx)) & (edge_idx[np.minimum(e_pos, len(edge_idx) - 1)] == uniq)
+                edge_counts[e_pos[hit]] = ucnt[hit]
+                pref = np.concatenate(([0], np.cumsum(ucnt)))
+                r_pos = np.searchsorted(uniq, edge_idx + start, side="right")
+                l_pos = np.searchsorted(uniq, edge_idx - (smooth - 1 - start), side="left")
+                edge_smooth = (pref[r_pos] - pref[l_pos]) / float(smooth)
+            else:
+                edge_smooth = np.zeros(len(edge_idx), dtype=float)
+            return dict(
+                mode=mode,
+                sd_left=float(sd_left),
+                sd_right=float(sd_right),
+                peak_density=float(density),
+                tied_mode=tied_mode,
+                core_weight=float(density * np.sqrt(2 * np.pi) * 0.5 * (sd_left + sd_right)),
+                bins=nb,
+                centres=lo + (edge_idx + 0.5) * bin_width,
+                smooth=edge_smooth,
+                counts=edge_counts,
+                kernel=kernel,
+                values=x,
+                n=len(x),
+                width=bin_width,
+                _runs=(r_lo, r_hi, r_num, float(lo), nb, p_bin, p_run),
+            )
+        keep_idx = _expand_intervals(m_starts, m_stops, total_keep)
         counts = np.zeros(len(keep_idx), dtype=int)
         if len(uniq):
             counts[np.searchsorted(keep_idx, uniq)] = ucnt
@@ -807,7 +975,6 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         else:
             smoothed = np.zeros(len(keep_idx), dtype=float)
         centres = lo + (keep_idx + 0.5) * width
-        bin_width = float(width)
     else:
         counts, edges = np.histogram(x, bins=nb, range=(lo, hi))
         centres = 0.5 * (edges[1:] + edges[:-1])
@@ -899,6 +1066,58 @@ def _bounds(core, level):
     range the bound is unchanged."""
     if core["sd_left"] == 0.0 and core["sd_right"] == 0.0:
         return (-np.inf, np.inf)
+    runs = core.get("_runs")
+    if runs is not None:
+        r_lo, r_hi, r_num, lo_edge, nb, p_bin, p_run = runs
+        width = float(core["width"])
+        smooth_f = float(len(core["kernel"]))
+
+        def _post_at(bin_idx: int, s_val: float) -> float:
+            return float(_core_posterior(core, lo_edge + (bin_idx + 0.5) * width, s_val))
+
+        left_stop = 0
+        reached_left = True
+        for t in range(p_run, -1, -1):
+            hi_b = min(int(r_hi[t]) - 1, p_bin - 1)
+            lo_b = int(r_lo[t])
+            if lo_b > hi_b:
+                continue
+            s_val = int(r_num[t]) / smooth_f
+            if _post_at(lo_b, s_val) >= level:
+                continue
+            a, b = lo_b, hi_b
+            while a < b:
+                mid = (a + b + 1) // 2
+                if _post_at(mid, s_val) < level:
+                    a = mid
+                else:
+                    b = mid - 1
+            left_stop = a + 1
+            reached_left = False
+            break
+        right_stop = nb - 1
+        reached_right = True
+        for t in range(p_run, len(r_num)):
+            lo_b = max(int(r_lo[t]), p_bin + 1)
+            hi_b = int(r_hi[t]) - 1
+            if lo_b > hi_b:
+                continue
+            s_val = int(r_num[t]) / smooth_f
+            if _post_at(hi_b, s_val) >= level:
+                continue
+            a, b = lo_b, hi_b
+            while a < b:
+                mid = (a + b) // 2
+                if _post_at(mid, s_val) < level:
+                    b = mid
+                else:
+                    a = mid + 1
+            right_stop = a - 1
+            reached_right = False
+            break
+        lo_out = _walk_beyond(core, level, -1) if reached_left else (lo_edge + (left_stop + 0.5) * width) - 0.5 * width
+        hi_out = _walk_beyond(core, level, +1) if reached_right else (lo_edge + (right_stop + 0.5) * width) + 0.5 * width
+        return (float(lo_out), float(hi_out))
     c = core["centres"]
     posterior = _core_posterior(core, c, core["smooth"])
     p = int(np.argmin(np.abs(c - core["mode"])))

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ...contracts.contigs import AnalysisContigs
+from ..inputs.protocol import analysis_contigs
 from ...contracts.genetic_map import GeneticMapSet
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest
@@ -119,7 +119,7 @@ def pipeline_start(
 
     parameters = run_parameters(manifest)
     numerical_policy = NumericalPolicy(**manifest["numerical_policy"])
-    contigs = AnalysisContigs.from_manifest(manifest).included
+    contigs = analysis_contigs(manifest).included
     precheck(len(manifest["sample_ids"]), basis="configured")
     maps = working_maps(store, manifest, maps)  # the preparation and descriptive map summary read this map
     if any(json_digest(maps.identity(c)) != map_identity(store, manifest, c) for c in contigs):

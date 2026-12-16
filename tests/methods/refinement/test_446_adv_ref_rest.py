@@ -223,24 +223,35 @@ def test_p1_2_and_p1_3_overshoot_guard_dilution_reuse_unmixed_record_and_flags(m
     r_k5_labels = [lbl for lbl, arr in eng.converge_calls if len(arr) == 5 and ".guard." not in lbl]
     assert guard_del_labels and not r_k5_labels, f"Expected step-1 K=5 probe to reuse guard fits, got {r_k5_labels}"
 
-    # P1 #3 tie_decisions / flags preservation when a multi-member tie class triggers the overshoot guard.
+    # P1 #3 / T2-58: overshoot guard resets superseded K -> target ambiguity/prior/unresolved_panels
+    # so a multi-panel family cannot leak into CountPass.unresolved_alternatives.
     orig_shadow_flags = count._shadow_flags
 
     def inject_shadow_flag(flags, details, refits, X_cur):
         out = orig_shadow_flags(flags, details, refits, X_cur)
-        if len(X_cur) == 6:
-            return dict(out, ambiguous_k=True, prior="test_prior", unresolved_panels=(tie_rules.panel_key(X_cur),))
+        if len(X_cur) == 6 and len(refits[0].rows) == 4:
+            return dict(
+                out,
+                ambiguous_k=True,
+                prior="test_prior",
+                unresolved_panels=(tie_rules.panel_key(refits[0].rows), tie_rules.panel_key(X_cur)),
+            )
         return out
 
     monkeypatch.setattr(count, "_shadow_flags", inject_shadow_flag)
     eng2 = _StubEngine(diluted_score, samples=samples, blocks=2, rows_per_block=k0, screen_cap=6, gallop_start=2)
     res2 = count.count_pass(eng2, geom, X, cost, rule, B.team(1), ("dilution-flags", 2), record_hidden_failures=False)
     gd2 = next(d for d in res2.decisions if any(sa.get("overshoot_guarded") for sa in (d.shadow_alternatives or ())))
-    assert gd2.ambiguous_k is True
-    assert gd2.prior == "test_prior"
-    assert len(gd2.unresolved_panels) == 1
+    assert gd2.ambiguous_k is False
+    assert gd2.ambiguous is False
+    assert gd2.prior is None
+    assert gd2.unresolved_panels == ()
     assert gd2.alternatives == ()
-    # Also verify tie_decisions and tie_decisions_agree update when >= 2 batch refits tie on F at K = 6.
+    assert res2.ambiguous is False
+    assert all(fam.get("source_count_key") is not None for fam in res2.unresolved_alternatives)
+    assert all(fam.get("source_decision") != gd2.round for fam in res2.unresolved_alternatives)
+    assert all(fam.get("status") != "ambiguous_k" for fam in res2.unresolved_alternatives)
+    # Also verify tie_decisions stays on the K -> target scale (guard outcome attached separately, never mixed).
     def tie_score(panel):
         present = {tie_rules.path_key(r) for r in panel}
         base = 5000.0 * min(4, len(present & true4)) if len(panel) != 4 else 20000.0
@@ -254,8 +265,11 @@ def test_p1_2_and_p1_3_overshoot_guard_dilution_reuse_unmixed_record_and_flags(m
     gd3 = next(d for d in res3.decisions if any(sa.get("overshoot_guarded") for sa in (d.shadow_alternatives or ())))
     assert gd3.tie_decisions is not None and len(gd3.tie_decisions) >= 2
     sel_tie = next(t for t in gd3.tie_decisions if t["candidate"] == gd3.selected)
-    assert sel_tie["accept_larger"] is True
-    assert_allclose(sel_tie["margin"], gd3.margin, rtol=_RTOL, atol=_ATOL)
+    assert sel_tie["accept_larger"] is False
+    assert sel_tie["overshoot_guarded"] is True
+    assert sel_tie["guard_founders"] == 5
+    assert sel_tie["guard_accept_larger"] is True
+    assert_allclose(sel_tie["guard_margin"], gd3.margin, rtol=_RTOL, atol=_ATOL)
     assert gd3.tie_decisions_agree == (len({t["accept_larger"] for t in gd3.tie_decisions}) == 1)
 
 

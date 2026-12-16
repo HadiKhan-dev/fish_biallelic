@@ -74,7 +74,7 @@ from ..count_rule.geometry import shadow_choices
 from ..count_rule.parameters import BIRTH_SETS
 from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 from ..parameters import SPARSE_RELATIVE
-from .certify import _BIRTH_CACHE_BYTES, _BIRTH_CHUNK, PanelForwards
+from .certify import _BIRTH_CACHE_BYTES, _BIRTH_CHUNK, PanelForwards, forwards_budget_bytes, trim_forwards_cache
 from .diagnostics import ordered_refit_events, record_family
 from .emissions import as_penalties
 from .moves import improves as _improves
@@ -141,8 +141,10 @@ def _unconditionally_pure(panel, novel: np.ndarray, pure: np.ndarray) -> list[in
 def _safe_pure_drop_plan(
     panel, ordered: list[int], step: int, class_of: Mapping[int, int] | None = None
 ) -> tuple[list[int], list[int]]:
-    """Select up to ``step`` rows from ``ordered`` preserving every covered cell without splitting a
-    still-pure multi-member tie class past ``ordered[0]``; also return valid whole-class prefix lengths."""
+    """Select up to ``step`` rows from ``ordered`` preserving every covered cell; when ``class_of``
+    is provided, stop before any still-pure multi-member tie class past ``ordered[0]`` so the next
+    round's ``_order_deaths`` resolves it with ``linkage`` and ``choose_panel``. Also return valid
+    prefix lengths."""
     max_drop = min(int(step), len(panel) - 1)
     if max_drop <= 0 or not ordered:
         return [], []
@@ -197,18 +199,16 @@ def _safe_pure_drop_plan(
             if rest and len(drop) < max_drop:
                 still = [f for f in rest if all(counts[b][int(panel[f][b])] >= 2 for b in range(blocks))]
                 if still:
-                    if _can_drop_group(still):
-                        _commit(still)
-                    else:
+                    if (class_of is not None and len(still) >= 2) or not _can_drop_group(still):
                         break
+                    _commit(still)
         else:
             still = [f for f in grp if all(counts[b][int(panel[f][b])] >= 2 for b in range(blocks))]
             if not still:
                 continue
-            if _can_drop_group(still):
-                _commit(still)
-            else:
+            if (class_of is not None and len(still) >= 2) or not _can_drop_group(still):
                 break
+            _commit(still)
     return drop, boundaries
 
 
@@ -724,6 +724,7 @@ class CountStep:
                     unresolved_search=True,
                     cause="nearest_shadow_budget",
                     domain_size=details["combinations"],
+                    combinations_capped=bool(details.get("combinations_capped", False)),
                     evaluated=details["evaluated"],
                     scope="join_count_candidate",
                     representative_prior=None,
@@ -1063,15 +1064,16 @@ class CountStep:
         best-F candidate must pass the death test. Returns (panel, scores, record, survives)."""
         removed = 0
         panel = list(panel)
-        census = self.label is not None and ties.census_enabled(sink=self.tie_settings.census)
 
         def _forwards(rows_panel, wanted=None):
             if panel_forwards is not None:
                 return panel_forwards(rows_panel, wanted=wanted)
             return PanelForwards(self.layout, self.rows(rows_panel), self.penalty, self.total_bins, wanted=wanted)
-        if not census and len(panel) > 1:
+
+        if len(panel) > 1:
             # Exact duplicate rows leave V_s(panel), cell cover, and every downstream deletion
-            # order unchanged; collapse to one copy per distinct path without re-scoring.
+            # order unchanged; collapse to one copy per distinct path without re-scoring (kept
+            # outside the census gate so --tie-census stays strictly observational and O(K^3 log K)).
             unique = list(dict.fromkeys(map(tuple, panel)))
             if len(unique) < len(panel):
                 removed += len(panel) - len(unique)
@@ -1103,7 +1105,7 @@ class CountStep:
                 continue
             uncond = _unconditionally_pure(panel, novel, pure)
             all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
-            if all_uncond and not census:
+            if all_uncond:
                 # Every pure mosaic is covered by novel (core) rows alone, so every deletion
                 # order removes all of them and leaves the exact same surviving core panel.
                 drop_set = set(uncond)
@@ -1121,9 +1123,7 @@ class CountStep:
             )
             covered_pure = int(np.count_nonzero(np.any(forwards.index[:, pure] >= 0, axis=0)))
             joint_scores = None
-            if (census and all_uncond) or covered_pure <= 2:
-                # Census logs every step of the provably order-invariant all_uncond case; otherwise keep
-                # galloping strictly independent of census so census remains purely observational.
+            if covered_pure <= 2:
                 drop = [ordered[0]]
             else:
                 allow_approx = pure_rounds >= max_exact_rounds
@@ -1228,7 +1228,9 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
     candidates = search.candidates
 
     tie_settings = getattr(search, "tie_settings", DEFAULT_TIE_SETTINGS)
-    dedup_ok = not ties.census_enabled(sink=tie_settings.census)
+    counter = getattr(search, "counter", None)
+    census_label = getattr(counter, "label", None) if hasattr(counter, "label") else getattr(search, "label", None)
+    dedup_ok = not (census_label is not None and ties.census_enabled(sink=tie_settings.census))
     step = search.count_steps
     round_locals: dict[int, _LayeredRefitScores] = {}
 
@@ -1262,6 +1264,9 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
         )[:2]
 
     saved_forwards = getattr(search, "forwards_kept", 3)
+    has_birth_bytes = hasattr(search, "birth_cache_bytes")
+    saved_birth_bytes = getattr(search, "birth_cache_bytes", None)
+    cache_lock = getattr(search, "_cache_lock", nullcontext())
     refit_limit = min(
         int(search.sweep_backstop),
         _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(selected)))),
@@ -1314,25 +1319,45 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                     path = pkey[int(slot)]
                     if counts_here[path] == 1:
                         mask[pos_of[path]] = True
-            search.birth_sets = max(BIRTH_SETS, len(wanted_by_set))
-            search.forwards_kept = max(saved_forwards, len(wanted_by_set))
             n_samples = len(search.baseline_scores)
-            max_birth_entries = (_BIRTH_CACHE_BYTES // (8 * n_samples)) if n_samples > 0 else 0
-            warm_chunk = max(1, min(_BIRTH_CHUNK, _BIRTH_CACHE_BYTES // (8 * max(1, n_samples))))
+            birth_budget = _BIRTH_CACHE_BYTES // max(1, len(wanted_by_set))
+            max_birth_entries = (birth_budget // (8 * n_samples)) if n_samples > 0 else 0
+            with cache_lock:
+                births_sets = getattr(search, "births_by_set", None)
+                if births_sets is not None:
+                    for stale in [key for key in births_sets if key not in wanted_by_set]:
+                        births_sets.pop(stale, None)
+                    for bcache in births_sets.values():
+                        while len(bcache) > max_birth_entries:
+                            bcache.pop(next(iter(bcache)))
+                search.birth_sets = max(BIRTH_SETS, len(wanted_by_set))
+                search.birth_cache_bytes = birth_budget
+                # panel_forwards enforces the FORWARDS_KEPT full-panel byte budget alongside this entry count,
+                # allowing up to len(wanted_by_set) sparse |wanted| <= 2 entries only while their total bytes fit.
+                search.forwards_kept = max(saved_forwards, len(wanted_by_set))
+            warm_chunk = max(1, min(_BIRTH_CHUNK, birth_budget // (8 * max(1, n_samples))))
             for path_set, canon_wanted in wanted_by_set.items():
                 members = set(path_set)
                 outside = [path for path in candidates if path not in members]
                 forwards = search.panel_forwards(list(path_set), wanted=canon_wanted)
+                births_cache = getattr(forwards, "births", None)
+                if births_cache is not None and len(births_cache) > max_birth_entries:
+                    with getattr(forwards, "_births_lock", cache_lock):
+                        while len(births_cache) > max_birth_entries:
+                            births_cache.pop(next(iter(births_cache)))
                 if outside:
                     outside_rows = search.rows(outside)
-                    births_cache = getattr(forwards, "births", None)
                     if births_cache is not None and len(outside_rows) > warm_chunk and outside_rows.ndim == 2 and outside_rows.shape[1]:
                         outside_rows = outside_rows[np.lexsort(outside_rows.T[::-1])]
                     search.claim()
                     for start in range(0, len(outside_rows), warm_chunk):
                         if births_cache is not None and len(births_cache) >= max_birth_entries:
                             break
-                        forwards.birth_values(outside_rows[start : start + warm_chunk], search.block_offsets)
+                        forwards.birth_values(
+                            outside_rows[start : start + warm_chunk],
+                            search.block_offsets,
+                            max_cache_bytes=birth_budget,
+                        )
             moved = []
             # Each concurrent seed reads a zero-copy read-only view of completed rounds and writes only to its
             # own local buffer, then merges into refit_scores in deterministic active-seed order (capped).
@@ -1355,6 +1380,8 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                     exact=record["exact_scores"],
                     change=record["accepted_likelihood_change"],
                 )
+                if record.get("survivor_cap_reached"):
+                    pass_entry["survivor_cap_reached"] = True
                 state = states[index]
                 cast("list[dict[str, Any]]", state[4]).append(pass_entry)
                 if best_move is not None:
@@ -1367,17 +1394,28 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
                         fstate[0], fstate[2], fstate[1], fstate[3] = (list(state[0]), state[2], state[1], state[3])
                         moved.append(follower)
             active = sorted(moved)
+        if active:
+            for index in active:
+                passes = cast("list[dict[str, Any]]", states[index][4])
+                if passes:
+                    passes[-1]["refit_limit_reached"] = True
+                else:
+                    passes.append(
+                        dict(accepted=None, survivors=0, exact=0, change=None, refit_limit_reached=True)
+                    )
     finally:
-        search.birth_sets = BIRTH_SETS
-        search.forwards_kept = saved_forwards
-        cache = getattr(search, "forwards_cache", None)
-        if cache is not None:
-            while len(cache) > saved_forwards:
-                cache.pop(next(iter(cache)))
-        births_sets = getattr(search, "births_by_set", None)
-        if births_sets is not None:
-            while len(births_sets) > BIRTH_SETS:
-                births_sets.pop(next(iter(births_sets)))
+        with cache_lock:
+            search.birth_sets = BIRTH_SETS
+            search.forwards_kept = saved_forwards
+            if has_birth_bytes:
+                search.birth_cache_bytes = saved_birth_bytes
+            elif hasattr(search, "birth_cache_bytes"):
+                delattr(search, "birth_cache_bytes")
+            trim_forwards_cache(search, max_entries=int(saved_forwards), default_kept=3)
+            births_sets = getattr(search, "births_by_set", None)
+            if births_sets is not None:
+                while len(births_sets) > BIRTH_SETS:
+                    births_sets.pop(next(iter(births_sets)))
     return [(state[0], state[1], state[2], state[4]) for state in states]
 
 
@@ -1394,7 +1432,6 @@ def deaths(search: SearchState, forwards) -> bool:
     deleting a path without sequence of its own is not a decision)."""
     count = search.count
     counter = search.counter
-    census = counter.label is not None and ties.census_enabled(sink=counter.tie_settings.census)
     changed = False
     deaths = 0
     cur_forwards = forwards
@@ -1449,9 +1486,9 @@ def deaths(search: SearchState, forwards) -> bool:
                 all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
                 covered_pure = int(np.count_nonzero(np.any(cur_forwards.index[:, pure] >= 0, axis=0)))
                 joint_scores = None
-                if all_uncond and not census:
+                if all_uncond:
                     drop = ordered
-                elif (all_uncond and census) or covered_pure <= 2:
+                elif covered_pure <= 2:
                     drop = [ordered[0]]
                 else:
                     allow_approx = pure_rounds >= max_exact_rounds
@@ -1553,13 +1590,26 @@ def _run_seed_births(search: SearchState):
     tie_settings = getattr(search, "tie_settings", DEFAULT_TIE_SETTINGS)
     has_cache = hasattr(search, "forwards_cache")
     saved_forwards = getattr(search, "forwards_kept", None)
-    if has_cache and saved_forwards is not None:
-        # Keep forwards_cache alive across refit_seeds -> settle so settle extends cached canonical forwards
-        # instead of rebuilding PanelForwards from scratch after premature eviction.
-        search.forwards_kept = max(int(saved_forwards), len(chosen) + 1)
+    cache_lock = getattr(search, "_cache_lock", nullcontext())
     settle_fn = getattr(search.counter, "settle", None)
     get_pf = getattr(search, "panel_forwards", None)
     pass_pf = settle_fn is not None and get_pf is not None and getattr(settle_fn, "__func__", None) is CountStep.settle
+
+    def _trim_before_settle(keep_panels, *, keep_selected: bool = True):
+        # Restore forwards_kept and drop unneeded PanelForwards before settle() begins so
+        # full-K settle exclusions stay within the FORWARDS_KEPT byte budget instead of retaining K + 1 entries.
+        if not (has_cache and saved_forwards is not None):
+            return
+        keep_sets = {tuple(sorted(set(map(tuple, panel)))) for panel in keep_panels}
+        if keep_selected:
+            keep_sets.add(tuple(sorted(set(map(tuple, search.selected)))))
+        with cache_lock:
+            search.forwards_kept = saved_forwards
+            cache = getattr(search, "forwards_cache", None)
+            if cache is not None:
+                for stale in [key for key in cache if key not in keep_sets]:
+                    cache.pop(stale, None)
+            trim_forwards_cache(search, max_entries=int(saved_forwards), default_kept=3)
 
     def _call_settle(panel, scores, key):
         if pass_pf:
@@ -1570,9 +1620,10 @@ def _run_seed_births(search: SearchState):
         with ordered_refit_events(search, chosen):
             refits = refit_seeds(search, chosen, {})
             step = search.count_steps
-            if len(chosen) > 1 and not ties.census_enabled(sink=tie_settings.census):
+            if len(chosen) > 1:
                 # settle() ignores movable slots and depends only on canonical panel multiplicity and per-sample scores;
-                # settle each distinct (panel_key, scores) once in canonical panel order and reuse across converged seeds.
+                # deduplicate and apply _SETTLE_ENDPOINT_CAP independently of --tie-census so census remains strictly
+                # observational and cannot restore O(N m K^4)-O(N m K^5) settle cost.
                 settle_groups: dict[tuple[PanelKey, bytes], list[int]] = {}
                 for idx, (panel, scores, _, _) in enumerate(refits):
                     skey = (tie_rules.panel_key(panel), np.asarray(scores, np.float64).tobytes())
@@ -1639,14 +1690,41 @@ def _run_seed_births(search: SearchState):
                             picked = cls0[:half] + cls0[len(cls0) - half :]
                     picked_set = set(picked)
                     selected_g = [gi for gi in range(len(group_list)) if gi in picked_set]
-                rep_results = search.concurrent(
-                    lambda item: _call_settle(
-                        tie_rules.sort_panel(refits[item[0]][0]) if item[1] else refits[item[0]][0],
-                        refits[item[0]][1],
-                        f"c{step}/seed{chosen[item[0]]}",
-                    ),
-                    [rep_items[gi] for gi in selected_g],
-                )
+                if saved_forwards is not None:
+                    settle_batch = max(1, int(saved_forwards))
+                    if has_cache and selected_g:
+                        layout = getattr(search, "layout", None)
+                        n_samples = int(
+                            getattr(search, "samples", getattr(layout, "samples", 0) if layout is not None else 0)
+                        )
+                        total_bins = int(
+                            getattr(search, "total_bins", getattr(layout, "total_bins", 0) if layout is not None else 0)
+                        )
+                        max_k = max(len(set(map(tuple, refits[rep_items[gi][0]][0]))) for gi in selected_g)
+                        if n_samples > 0 and max_k > 0:
+                            full_entry_bytes = (
+                                8 * n_samples * total_bins * (max_k + 1) + n_samples * max_k * (9 + 2 * max_k)
+                            )
+                            budget = forwards_budget_bytes(search, default_kept=settle_batch)
+                            settle_batch = min(settle_batch, max(1, budget // max(1, full_entry_bytes)))
+                else:
+                    settle_batch = max(1, len(selected_g))
+                rep_results: list[Any] = []
+                if not selected_g:
+                    _trim_before_settle(())
+                for start in range(0, len(selected_g), settle_batch):
+                    batch_g = selected_g[start : start + settle_batch]
+                    _trim_before_settle((refits[rep_items[gi][0]][0] for gi in batch_g), keep_selected=False)
+                    rep_results.extend(
+                        search.concurrent(
+                            lambda item: _call_settle(
+                                tie_rules.sort_panel(refits[item[0]][0]) if item[1] else refits[item[0]][0],
+                                refits[item[0]][1],
+                                f"c{step}/seed{chosen[item[0]]}",
+                            ),
+                            [rep_items[gi] for gi in batch_g],
+                        )
+                    )
                 result_by_g = dict(zip(selected_g, rep_results, strict=True))
                 settles: list[Any] = [None] * len(chosen)
                 for gi, (group, (rep, _)) in enumerate(zip(group_list, rep_items, strict=True)):
@@ -1672,17 +1750,16 @@ def _run_seed_births(search: SearchState):
                                 survives,
                             )
             else:
+                _trim_before_settle(panel for panel, _, _, _ in refits)
                 settles = search.concurrent(
                     lambda item: _call_settle(item[1][0], item[1][1], f"c{step}/seed{item[0]}"),
                     list(zip(chosen, refits, strict=False)),
                 )
     finally:
         if has_cache and saved_forwards is not None:
-            search.forwards_kept = saved_forwards
-            cache = getattr(search, "forwards_cache", None)
-            if cache is not None:
-                while len(cache) > int(saved_forwards):
-                    cache.pop(next(iter(cache)))
+            with cache_lock:
+                search.forwards_kept = saved_forwards
+                trim_forwards_cache(search, max_entries=int(saved_forwards), default_kept=3)
     candidates = []
     for seed, (_, _, _, used), (settled, settled_scores, settle_record, survives) in zip(
         chosen, refits, settles, strict=False
@@ -1701,6 +1778,10 @@ def _run_seed_births(search: SearchState):
             ambiguous=bool(decided.get("ambiguous")) if isinstance(decided, dict) else False,
             settle=settle_record,
         )
+        if any(isinstance(entry, Mapping) and entry.get("survivor_cap_reached") for entry in used):
+            seed_record["survivor_cap_reached"] = True
+        if any(isinstance(entry, Mapping) and entry.get("refit_limit_reached") for entry in used):
+            seed_record["refit_limit_reached"] = True
         search.events.append(dict(stage="count_seed", **seed_record))
         if survives and len(settled) >= len(search.selected) and _improves(settled_ll, search.likelihood):
             candidates.append((settled_ll, settled, settled_scores, seed_record, "seed"))

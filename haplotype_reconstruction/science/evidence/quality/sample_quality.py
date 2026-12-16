@@ -343,25 +343,34 @@ class _Collector:
         self.entries = sum(len(code) for code in self.codes)
         self.pending_entries = 0
 
-    def _weigh(self, sample, position, orientation, d, k, neighbours):
+    def _weigh(self, sample, position, orientation, d, k, neighbours, *, presorted: bool = False):
         """Histogram eligible cells, each weighing 1 / (1 + sum of phi over its library's other cells within reach),
         the other cells being ``neighbours`` (sample, position: every eligible cell within reach of these)."""
         if not len(sample):
             return
         region = np.searchsorted(self.bounds, position, side="right").astype(np.int64)
         if self.reach > 0:
-            all_sample = np.concatenate((neighbours[0], sample))
-            all_position = np.concatenate((neighbours[1], position))
-            order = np.lexsort((all_position, all_sample))
-            sums = np.zeros(len(order))
-            sorted_position = np.ascontiguousarray(all_position[order])
-            sorted_position.flags.writeable = False
-            blocks = _sum_blocks(all_sample[order], get_num_threads())
-            with bounded_team(len(blocks[0])):
-                _binned_sums(sorted_position, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums)
-            shared = np.empty(len(order))
-            shared[order] = sums
-            weight = 1.0 / (1.0 + shared[len(neighbours[0]):])
+            if presorted and not len(neighbours[0]):
+                sums = np.zeros(len(sample))
+                sorted_position = np.ascontiguousarray(position)
+                sorted_position.flags.writeable = False
+                blocks = _sum_blocks(sample, get_num_threads())
+                with bounded_team(len(blocks[0])):
+                    _binned_sums(sorted_position, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums)
+                weight = 1.0 / (1.0 + sums)
+            else:
+                all_sample = np.concatenate((neighbours[0], sample))
+                all_position = np.concatenate((neighbours[1], position))
+                order = np.lexsort((all_position, all_sample))
+                sums = np.zeros(len(order))
+                sorted_position = np.ascontiguousarray(all_position[order])
+                sorted_position.flags.writeable = False
+                blocks = _sum_blocks(all_sample[order], get_num_threads())
+                with bounded_team(len(blocks[0])):
+                    _binned_sums(sorted_position, *blocks, self.bin_lower, self.bin_upper, self.bin_weight, sums)
+                shared = np.empty(len(order))
+                shared[order] = sums
+                weight = 1.0 / (1.0 + shared[len(neighbours[0]):])
         else:
             weight = np.ones(len(sample))
         code = (((sample * self.regions + region) * 2 + orientation) * _CODE + d) * _CODE + k
@@ -374,12 +383,19 @@ class _Collector:
         if self.pending_entries > max(_REDUCE_ENTRIES, base):
             self._reduce()
 
-    def add(self, alt, dep, positions):
-        """alt, dep: int64 (sites, samples) of consecutive passing sites; positions: int64[sites], increasing."""
+    def add(self, alt, dep, positions, *, record_open: bool = True):
+        """alt, dep: int64 (sites, samples) of consecutive passing sites; positions: int64[sites], increasing.
+
+        When ``record_open=False``, updates cohort counters and near-private carrier records without buffering
+        eligible cells into ``self.open``, returning ``(minor_is_alt, sole_carrier)`` for a second sample-strip pass.
+        """
         n = self.n
         self.passing_sites += len(positions)
         if not len(positions):
-            return
+            if not record_open:
+                sc_dtype = np.int64 if n >= 2**31 else np.int32
+                return np.zeros(0, dtype=np.bool_), np.empty(0, dtype=sc_dtype)
+            return None
         deepest = int(dep.max())
         if deepest >= len(self.table):
             self.table = carrier_thresholds(max(deepest, 2 * len(self.table)), self.error_rate, self.level)
@@ -395,63 +411,80 @@ class _Collector:
         carrier = observed & has_minor[:, None] & (minor >= threshold)
         carriers = carrier.sum(axis=1)
         eligible = observed & has_minor[:, None] & (carriers[:, None] - carrier == 0)
-        site, sample = np.nonzero(eligible)
-        d, k = dep[site, sample], minor[site, sample]
-        self.eligible += np.bincount(sample, minlength=n)
-        self.minor_cells += np.bincount(sample[k > 0], minlength=n)
-        # Composite weights need every cell within reach on both sides: cells within reach of the tile's last site
-        # stay open until the next tile, and the last weighed cells within reach are kept as left context.
-        cells = (
-            sample.astype(np.int64),
-            positions[site].astype(np.int64),
-            minor_is_alt[site].astype(np.int64),
-            d.astype(np.int64),
-            k.astype(np.int64),
-        )
-        # Cells arrive in position order, so the complete cells are a prefix of the open ones. They are weighed once
-        # they outnumber the cells they must be weighed against (the left context and the rest of the open cells):
-        # each weighing then sorts at most about twice its own cells, so a long read-sharing reach costs no more
-        # than a short one per cell (4.22 EVQ). A cell's weight does not depend on when it is weighed.
-        if len(cells[0]):
-            self.open.append(cells)
-            self.open_cells += len(cells[0])
-        if self.reach > 0:
-            boundary = int(positions[-1]) - self.reach
-            if self._ready_boundary is not None and boundary < self._ready_boundary:
+        if record_open:
+            site, sample = np.nonzero(eligible)
+            d, k = dep[site, sample], minor[site, sample]
+            self.eligible += np.bincount(sample, minlength=n)
+            self.minor_cells += np.bincount(sample[k > 0], minlength=n)
+            # Composite weights need every cell within reach on both sides: cells within reach of the tile's last site
+            # stay open until the next tile, and the last weighed cells within reach are kept as left context.
+            cells = (
+                sample.astype(np.int64),
+                positions[site].astype(np.int64),
+                minor_is_alt[site].astype(np.int64),
+                d.astype(np.int64),
+                k.astype(np.int64),
+            )
+            # Cells arrive in position order, so the complete cells are a prefix of the open ones. They are weighed once
+            # they outnumber the cells they must be weighed against (the left context and the rest of the open cells):
+            # each weighing then sorts at most about twice its own cells, so a long read-sharing reach costs no more
+            # than a short one per cell (4.22 EVQ). A cell's weight does not depend on when it is weighed.
+            if len(cells[0]):
+                self.open.append(cells)
+                self.open_cells += len(cells[0])
+            if self.reach > 0:
+                boundary = int(positions[-1]) - self.reach
+                if self._ready_boundary is not None and boundary < self._ready_boundary:
+                    self._ready_chunk = self._ready_pos = self._ready_cells = 0
+                self._ready_boundary = boundary
+                while self._ready_chunk < len(self.open):
+                    pos = self.open[self._ready_chunk][1]
+                    n_pos = len(pos)
+                    if self._ready_pos < n_pos:
+                        if int(pos[-1]) < boundary:
+                            self._ready_cells += n_pos - self._ready_pos
+                        else:
+                            step = int(np.searchsorted(pos[self._ready_pos :], boundary, side="left"))
+                            self._ready_pos += step
+                            self._ready_cells += step
+                            break
+                    self._ready_chunk += 1
+                    self._ready_pos = 0
+                ready = self._ready_cells
+            else:
+                ready = self.open_cells
+            if ready and ready >= len(self.context[0]) + self.open_cells - ready:
+                cells = tuple(np.concatenate(columns) for columns in zip(*self.open, strict=True))
+                complete = np.zeros(len(cells[0]), bool)
+                complete[:ready] = True
+                self._weigh(*(column[:ready] for column in cells), self._neighbours(cells, complete))
+                rest = tuple(column[ready:].copy() for column in cells)  # a copy frees the weighed cells' buffer
+                self.open = [rest] if len(rest[0]) else []
+                self.open_cells = len(rest[0])
                 self._ready_chunk = self._ready_pos = self._ready_cells = 0
-            self._ready_boundary = boundary
-            while self._ready_chunk < len(self.open):
-                pos = self.open[self._ready_chunk][1]
-                n_pos = len(pos)
-                if self._ready_pos < n_pos:
-                    if int(pos[-1]) < boundary:
-                        self._ready_cells += n_pos - self._ready_pos
-                    else:
-                        step = int(np.searchsorted(pos[self._ready_pos :], boundary, side="left"))
-                        self._ready_pos += step
-                        self._ready_cells += step
-                        break
-                self._ready_chunk += 1
-                self._ready_pos = 0
-            ready = self._ready_cells
+            minor_elig_site = None
+            sole_carrier = None
         else:
-            ready = self.open_cells
-        if ready and ready >= len(self.context[0]) + self.open_cells - ready:
-            cells = tuple(np.concatenate(columns) for columns in zip(*self.open, strict=True))
-            complete = np.zeros(len(cells[0]), bool)
-            complete[:ready] = True
-            self._weigh(*(column[:ready] for column in cells), self._neighbours(cells, complete))
-            rest = tuple(column[ready:].copy() for column in cells)  # a copy frees the weighed cells' buffer
-            self.open = [rest] if len(rest[0]) else []
-            self.open_cells = len(rest[0])
-            self._ready_chunk = self._ready_pos = self._ready_cells = 0
+            minor_elig = eligible & (minor > 0)
+            self.eligible += eligible.sum(axis=0)
+            self.minor_cells += minor_elig.sum(axis=0)
+            minor_elig_site = minor_elig.any(axis=1)
+            sc_dtype = np.int64 if n >= 2**31 else np.int32
+            sole_carrier = np.full(len(positions), -2, dtype=sc_dtype)
+            sole_carrier[has_minor & (carriers == 0)] = -1
+            one = np.flatnonzero(has_minor & (carriers == 1))
+            if len(one):
+                sole_carrier[one] = np.argmax(carrier[one], axis=1)
 
         # Near-private carriers (at most two per site) for the inherited-segment report.
         near = np.flatnonzero((carriers >= 1) & (carriers <= 2))
         # At equal totals either allele could have been chosen: count the tie whenever one of them gives cells.
         has_cells = np.zeros(len(positions), bool)
         has_cells[near] = True
-        has_cells[site[k > 0]] = True
+        if minor_elig_site is None:
+            has_cells[site[k > 0]] = True
+        else:
+            has_cells[minor_elig_site] = True
         equal = (alt_total == ref_total) & (alt_total > 0)
         alt_carriers = (observed & (alt >= threshold)).sum(axis=1)
         ref_carriers = (observed & (dep - alt >= threshold)).sum(axis=1)
@@ -481,6 +514,9 @@ class _Collector:
         )
         for column, value in zip(self.columns, values, strict=False):
             column.append(value)
+        if not record_open:
+            return minor_is_alt, sole_carrier
+        return None
 
     def _neighbours(self, cells, complete):
         """The other cells a complete cell can reach: the left context and the open (not yet complete) cells. The next
@@ -1175,7 +1211,7 @@ def _detection_limits(
         n_regions = len(starts) - 1
         # Merge regions sharing an identical null artefact share pi (identical cell law; sums weights exactly).
         pi_vals = region_share[lib, :n_regions]
-        pi_order = np.argsort(pi_vals)
+        pi_order = np.argsort(pi_vals, kind="mergesort")
         unique_pi = np.empty(n_regions, np.float64)
         region_bucket = np.empty(n_regions, np.int64)
         n_pi = 0
@@ -1405,6 +1441,10 @@ def _segments(n_samples, cells, flagged, config, reach_bp):
 # ---------------------------------------------------------------------------------------------
 
 
+_SAMPLE_STRIP_TRIGGER = 4_000_000
+_SAMPLE_STRIP_BUDGET = 2_000_000
+
+
 def assess_counts(
     counts,
     positions,
@@ -1431,17 +1471,84 @@ def assess_counts(
     """
     selected = np.flatnonzero(passing)
     passing_positions = np.asarray(positions[selected], np.int64)
+    n_samples = int(counts.shape[0])
+    n_sel = len(selected)
+    level = config.carrier_tail_level / max(n_samples - 1, 1)
+    bounds = _region_bounds(passing_positions, config.artefact_regions)
+    collector = _Collector(
+        n_samples, error_rate, level, heterozygote_balance, read_sharing, bounds, reverse=reverse
+    )
+    is_sorted = n_sel <= 1 or bool(np.all(passing_positions[1:] >= passing_positions[:-1]))
+    use_strips = False
+    if collector.reach > 0 and n_samples > 1 and n_sel > 0 and is_sorted:
+        span = int(passing_positions[-1]) - int(passing_positions[0]) + 1
+        if n_sel <= 1 or collector.reach >= span:
+            max_window = n_sel
+        else:
+            left = np.searchsorted(passing_positions, passing_positions - collector.reach, side="left")
+            max_window = int((np.arange(n_sel, dtype=np.int64) - left + 1).max())
+        use_strips = n_samples * max_window > _SAMPLE_STRIP_TRIGGER
+    if use_strips:
+        # Exact two-pass sample-strip collection bounds open-cell scratch to O(L + _SAMPLE_STRIP_BUDGET) when
+        # unresolved or contig-wide read-sharing reach would otherwise retain O(N L) cells (AUDIT-05 §3.4).
+        minor_is_alt_all = np.zeros(n_sel, dtype=np.bool_)
+        sc_dtype = np.int64 if n_samples >= 2**31 else np.int32
+        sole_carrier = np.full(n_sel, -2, dtype=sc_dtype)
+        for start in range(0, n_sel, chunk_sites):
+            stop = min(n_sel, start + chunk_sites)
+            columns = selected[start:stop]
+            alt = np.asarray(counts[:, columns, 1].T, np.int64)
+            dep = np.asarray(counts[:, columns, :].sum(axis=2, dtype=np.int64).T, np.int64)
+            mia, sc = collector.add(alt, dep, passing_positions[start:stop], record_open=False)
+            minor_is_alt_all[start:stop] = mia
+            sole_carrier[start:stop] = sc
+        full_sites = n_sel == counts.shape[1]
+        strip = max(1, _SAMPLE_STRIP_BUDGET // max(1, n_sel))
+        empty_nbr = (np.zeros(0, np.int64), np.zeros(0, np.int64))
+        no_carrier = sole_carrier == -1
+        for s_lo in range(0, n_samples, strip):
+            s_hi = min(n_samples, s_lo + strip)
+            sub = counts[s_lo:s_hi] if full_sites else counts[s_lo:s_hi, selected]
+            ref_s = np.asarray(sub[..., 0], dtype=np.int64)
+            alt_s = np.asarray(sub[..., 1], dtype=np.int64)
+            dep_s = ref_s + alt_s
+            s_ids = np.arange(s_lo, s_hi, dtype=sc_dtype)[:, None]
+            elig = (dep_s > 0) & (no_carrier[None, :] | (sole_carrier[None, :] == s_ids))
+            s_off, site_idx = np.nonzero(elig)
+            if len(s_off):
+                samp = np.ascontiguousarray(s_off + s_lo, dtype=np.int64)
+                pos = np.ascontiguousarray(passing_positions[site_idx], dtype=np.int64)
+                mia_c = minor_is_alt_all[site_idx]
+                orient = mia_c.astype(np.int64)
+                d_c = dep_s[s_off, site_idx]
+                k_c = np.where(mia_c, alt_s[s_off, site_idx], ref_s[s_off, site_idx])
+                collector._weigh(samp, pos, orient, d_c, k_c, empty_nbr, presorted=True)
+        return _assess(
+            n_samples,
+            (),
+            passing_positions,
+            heterozygote_balance,
+            error_rate,
+            config,
+            balance_interval,
+            balance_reason,
+            read_sharing=read_sharing,
+            reverse=reverse,
+            collector=collector,
+        )
 
     def tiles():
-        for start in range(0, len(selected), chunk_sites):
+        for start in range(0, n_sel, chunk_sites):
             columns = selected[start : start + chunk_sites]
             alt = np.asarray(counts[:, columns, 1].T, np.int64)
             dep = np.asarray(counts[:, columns, :].sum(axis=2, dtype=np.int64).T, np.int64)
             yield alt, dep, passing_positions[start : start + chunk_sites]
 
+    for alt, dep, pos_tile in tiles():
+        collector.add(alt, dep, pos_tile)
     return _assess(
-        counts.shape[0],
-        tiles(),
+        n_samples,
+        (),
         passing_positions,
         heterozygote_balance,
         error_rate,
@@ -1450,6 +1557,7 @@ def assess_counts(
         balance_reason,
         read_sharing=read_sharing,
         reverse=reverse,
+        collector=collector,
     )
 
 
@@ -1501,6 +1609,7 @@ def _assess(
     *,
     read_sharing,
     reverse=False,
+    collector=None,
 ):
     interval = (
         tuple(float(h) for h in balance_interval)
@@ -1508,12 +1617,13 @@ def _assess(
         else (float(heterozygote_balance), float(heterozygote_balance))
     )
     level = config.carrier_tail_level / max(n_samples - 1, 1)
-    bounds = _region_bounds(passing_positions, config.artefact_regions)
-    collector = _Collector(
-        n_samples, error_rate, level, heterozygote_balance, read_sharing, bounds, reverse=reverse
-    )
-    for alt, dep, positions in tiles:
-        collector.add(alt, dep, positions)
+    if collector is None:
+        bounds = _region_bounds(passing_positions, config.artefact_regions)
+        collector = _Collector(
+            n_samples, error_rate, level, heterozygote_balance, read_sharing, bounds, reverse=reverse
+        )
+        for alt, dep, positions in tiles:
+            collector.add(alt, dep, positions)
     (sample, region, orientation, depth, minor, weight), cells, minor_allele = collector.finish()
     nan = np.full(n_samples, np.nan)
     (lrt, fraction, share, balance_fit, dispersion, error_fit, artefact, peak) = (

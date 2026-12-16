@@ -94,6 +94,140 @@ def _read_masks(likelihoods, observed, sites, samples, *_args, cohort, robustnes
     return np.empty(0), flags, informative_sites(mixed, flags)
 
 
+_PHASE_DEPTH_CHUNK_BYTES = 64 << 20
+
+
+class _PairCountsAdapter:
+    """Zero-copy wrapper around a resident ``PairArray`` so ``counts[np.ix_(rows, sites)]`` avoids 2D argsort."""
+
+    __slots__ = ("_src", "shape", "dtype", "ndim")
+
+    def __init__(self, source: Any) -> None:
+        self._src = source
+        self.shape = tuple(source.shape)
+        self.dtype = source.dtype
+        self.ndim = len(self.shape)
+
+    def gather(self, samples: Any, columns: Any) -> np.ndarray:
+        return self._src.gather(samples, columns)
+
+    def __getitem__(self, selection: Any) -> np.ndarray:
+        if (
+            isinstance(selection, tuple)
+            and len(selection) == 2
+            and isinstance(selection[0], np.ndarray)
+            and isinstance(selection[1], np.ndarray)
+            and selection[0].ndim == 2
+            and selection[0].shape[1] == 1
+            and selection[1].ndim == 2
+            and selection[1].shape[0] == 1
+        ):
+            return self._src.gather(selection[0][:, 0], selection[1][0, :])
+        return self._src[selection]
+
+
+def _build_read_state_from_counts(
+    base: Callable,
+    file: CheckpointFile,
+    evidence_identity: str,
+    counts_src: Any,
+    positions: np.ndarray,
+    cohort: Any,
+    parameters: PaintingParameters,
+    setup: Mapping[str, Any],
+    *,
+    corrected_rows: tuple[int, ...] = (),
+    allele_misread: float = 0.0,
+) -> ReadEmissionBuilder:
+    """Build ``ReadEmissionBuilder`` directly from already-resident ``evidence.counts`` and ``read_setup``."""
+    from ...contracts.evidence import EvidenceDecisions
+    from ...contracts.observations import PairArray
+    from ...contracts.payload import from_payload
+    from ...core.errors import InvariantError
+    from ...engine.records import record_diagnostic
+    from ...science.painting.read_inputs import ReadEmissionBuilder, split_minor
+    from ...science.shared import reads
+    from ...store.protocol import read_items
+    from ..painting.read_state import _manifest_fixed_error
+
+    found = read_items(file, "evidence", evidence_identity, ("schema", "contig", "decisions"))
+    if found is None:
+        raise InvariantError("the painting's read state requires the evidence decisions")
+    info = found.payload
+    settings = parameters.read_state
+    minor = split_minor(parameters.read_classes)
+    survival = reads.ReadSurvival(**setup["survival"])
+    library, splits = setup["library"], setup["splits"]
+    survivals = [None if law is None else reads.ReadSurvival(**law) for law in setup["survivals"]]
+    laws = [survival if law is None else law for law in survivals]
+    n_samples, n_sites = int(counts_src.shape[0]), int(counts_src.shape[1])
+    model = from_payload(EvidenceDecisions, info["decisions"]).read_model
+    if not model.applied or model.selected is None:
+        resolved_error = _manifest_fixed_error(file)
+        if resolved_error is None:
+            resolved_error = settings.fallback_error
+        error_rate = np.full(n_samples, float(resolved_error))
+        heterozygote = np.full(n_samples, 0.5, dtype=np.float64)
+        het_inverse = 0.0
+    else:
+        fit = model.candidates[model.selected]
+        error_rate, heterozygote = fit.error_and_heterozygote()
+        het_inverse = float(fit.heterozygote_inverse_concentration)
+    lib_arr = np.asarray(library, dtype=np.intp)
+    if len(survivals) > 1 and len(lib_arr):
+        losses = np.array([law.loss for law in laws], dtype=np.float64)
+        loss = losses[lib_arr]
+    else:
+        loss = np.full(n_samples, survival.loss)
+    if n_sites == 0 or n_samples == 0:
+        covering = np.zeros(n_samples, dtype=np.float64)
+        deep_count = int(reads.deep_rows(np.zeros((n_samples, 0), dtype=np.int32), minor, settings.deep_tail).sum())
+    else:
+        # Compute per-sample mean depth and deep-row count in bounded slabs to avoid a full int32[N, L] depth array.
+        row_step = max(1, min(n_samples, _PHASE_DEPTH_CHUNK_BYTES // max(1, n_sites * 12)))
+        mean_depth = np.empty(n_samples, dtype=np.float64)
+        deep_count = 0
+        for r0 in range(0, n_samples, row_step):
+            r1 = min(n_samples, r0 + row_step)
+            blk = (
+                counts_src.gather(slice(r0, r1), slice(None))
+                if hasattr(counts_src, "gather")
+                else np.asarray(counts_src[r0:r1])
+            )
+            d_blk = blk.sum(axis=2, dtype=np.int32)
+            del blk
+            mean_depth[r0:r1] = d_blk.mean(axis=1, dtype=np.float64)
+            deep_count += int(reads.deep_rows(d_blk, minor, settings.deep_tail).sum())
+            del d_blk
+        covering = mean_depth / 2.0 / np.maximum(1.0 - loss, 1.0 - settings.maximum_loss)
+    z_text = f"{settings.detection_z:.3f}" if settings.detection_z is not None else "none"
+    lib_counts = (
+        np.bincount(lib_arr, minlength=len(survivals)) if len(lib_arr) else np.zeros(len(survivals), dtype=np.int64)
+    )
+    record_diagnostic(
+        f"{info['contig']}: painting read state, {parameters.read_classes} classes; libraries "
+        f"{[int(lib_counts[k]) for k in range(len(survivals))]} (candidate splits {splits}); "
+        f"{deep_count} of {n_samples} samples deep at every site; "
+        f"{int(sum(int(lib_counts[k]) for k, law in enumerate(laws) if law.status != 'fitted'))} samples in "
+        f"libraries without read sharing (survival zero, same chain; detection z* {z_text}); "
+        f"covering depth per homologue median "
+        f"{float(np.median(covering)) if len(covering) else 0.0:.2f}; "
+        f"foreign share {parameters.foreign_read_share:g}"
+        + (
+            f" (none for the {len(corrected_rows)} QC A-corrected samples {list(corrected_rows)})"
+            if corrected_rows and parameters.foreign_read_share
+            else ""
+        )
+    )
+    builder_counts: Any = _PairCountsAdapter(counts_src) if isinstance(counts_src, PairArray) else counts_src
+    return ReadEmissionBuilder(
+        base, builder_counts, np.asarray(positions), survival, error_rate, covering, cohort, minor, settings,
+        None, library, survivals, map_work=threaded_each, unit_batches=True, label_correlation=None,
+        foreign_read_share=parameters.foreign_read_share, corrected_rows=corrected_rows,
+        allele_misread=allele_misread, heterozygote=heterozygote, het_inverse=het_inverse,
+    )
+
+
 def read_state_builder(
     painting: Painting,
     evidence: ContigEvidence,
@@ -110,17 +244,31 @@ def read_state_builder(
 
     @cache
     def build() -> ReadEmissionBuilder:
-        from ..painting.read_state import stage_builder
-
+        from ...contracts.observations import PairArray
         from ...science.shared.cohort import painting_cohort
+        from ..painting.read_state import stage_builder
 
         cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
         base = partial(_read_masks, cohort=cohort, allele_misread=painting.allele_misread)
-        builder = stage_builder(
-            base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
-            read_setup=None if read_setup is None else read_setup(), corrected_rows=corrected_rows,
-            allele_misread=painting.allele_misread,
-        )
+        setup = None if read_setup is None else read_setup()
+        counts_src = evidence.counts
+        if (
+            setup is not None
+            and isinstance(counts_src, (np.ndarray, PairArray))
+            and counts_src.shape[:2] == (len(evidence.sample_ids), len(evidence.positions))
+            and len(counts_src.shape) == 3
+            and counts_src.shape[2] == 2
+        ):
+            builder = _build_read_state_from_counts(
+                base, file, evidence_identity, counts_src, evidence.positions, cohort,
+                painting.parameters, setup, corrected_rows=corrected_rows, allele_misread=painting.allele_misread,
+            )
+        else:
+            builder = stage_builder(
+                base, file, evidence_identity, cohort, None, painting.parameters, unit_batches=True,
+                read_setup=setup, corrected_rows=corrected_rows,
+                allele_misread=painting.allele_misread,
+            )
         # The native kernels run one sample-parallel batch and write the parts once. This saves CPU by
         # removing per-sample Python dispatch and the copy into a second batch.
         builder.map_work = None
@@ -142,16 +290,80 @@ def _calibrated_read_setup(store, manifest, contig):
     return None if payload is None else payload.get("read_setup")
 
 
-def _calibrated_reference(store, manifest, contig) -> CalibrationReference | None:
-    """Read the painting calibration's saved per-contig reference cell tape (gracefully None if absent)."""
+class _ShardedCalibrationReference:
+    """Lazy streamed handle for a sharded ``painting/calibration/reference`` record (O(shard_bytes + N) RAM)."""
+
+    __slots__ = ("offsets", "min_marker", "max_marker", "_file", "_request", "_header")
+
+    def __init__(self, file: Any, request: Any, header: Mapping[str, Any], offsets: np.ndarray) -> None:
+        self.offsets = offsets
+        self.min_marker = None if header.get("min_marker") is None else int(header["min_marker"])
+        self.max_marker = None if header.get("max_marker") is None else int(header["max_marker"])
+        self._file = file
+        self._request = request
+        self._header = header
+
+    def iter_shards(self):
+        from ..painting import calibration_records
+
+        return calibration_records.iter_reference_shards(
+            self._file,
+            self._request.key,
+            self._request.identity,
+            fields=("coefficients", "markers"),
+            header=self._header,
+            schema=self._request.schema,
+        )
+
+    def _load_field(self, field: str) -> np.ndarray:
+        from ..painting import calibration_records
+
+        payload = calibration_records.load_reference_cells(
+            self._file,
+            self._request.key,
+            self._request.identity,
+            fields=(field,),
+            schema=self._request.schema,
+        )
+        assert payload is not None
+        return payload[field]
+
+    @property
+    def coefficients(self) -> np.ndarray:
+        return self._load_field("coefficients")
+
+    @property
+    def markers(self) -> np.ndarray:
+        return self._load_field("markers")
+
+
+def _calibrated_reference(store, manifest, contig) -> CalibrationReference | _ShardedCalibrationReference | None:
+    """Read the painting calibration's saved per-contig reference cell tape (streamed when sharded; None if absent)."""
+    from ...contracts.roles import require_schema
+    from ...core.errors import InvariantError
+    from ...store.protocol import read_items
     from ..painting import calibration_records
 
     file = store.contig(contig)
     if not file.has(calibration_records.KEYS["reference"]):
         return None
     request = calibration_records.expected(store, manifest, product="reference", contig=contig)
-    payload = read_matching_header(
-        file, request.key, request.identity, ("coefficients", "offsets", "markers"), schemas=request.schema
+    want = tuple(dict.fromkeys((*calibration_records.REFERENCE_META_FIELDS, "offsets")))
+    saved = read_items(file, request.key, request.identity, want)
+    if saved is None:
+        return None
+    hdr = saved.payload
+    require_schema(hdr, request.schema)
+    if calibration_records.is_sharded_reference(hdr):
+        offsets = np.asarray(hdr["offsets"], dtype=np.int64)
+        total = int(offsets[-1]) if len(offsets) else 0
+        if "total_cells" in hdr and int(hdr["total_cells"]) != total:
+            raise InvariantError(
+                f"sharded calibration reference total_cells {hdr['total_cells']} disagrees with offsets {total}"
+            )
+        return _ShardedCalibrationReference(file, request, hdr, offsets)
+    payload = calibration_records.load_reference_cells(
+        file, request.key, request.identity, fields=("coefficients", "offsets", "markers"), schema=request.schema,
     )
     if payload is None:
         return None
@@ -161,13 +373,13 @@ def _calibrated_reference(store, manifest, contig) -> CalibrationReference | Non
 class _CalibrationReferenceLoader:
     """Lazy, bounded-lifetime loader for painting/calibration/reference (never pinned past its last component)."""
 
-    def __init__(self, load: Callable[[], CalibrationReference | None], max_uses: int) -> None:
+    def __init__(self, load: Callable[[], Any], max_uses: int) -> None:
         self._load = load
         self._max_uses = max(1, int(max_uses))
         self._uses = 0
-        self._cached: tuple[CalibrationReference | None] | None = None
+        self._cached: tuple[Any] | None = None
 
-    def __call__(self) -> CalibrationReference | None:
+    def __call__(self) -> Any:
         if self._max_uses <= 1:
             return self._load()
         if self._cached is None:
@@ -416,11 +628,12 @@ def execute_contig(
     read_model: ReadModelFit | None = None,
     read_carry_bp: np.ndarray | None = None,
     calibration_reference: CalibrationReference | Callable[[], CalibrationReference | None] | None = None,
+    validated: bool = False,
 ) -> PhasedSamples:
     """Check canonical boundaries, then compute every component and assemble a complete contig."""
     from ...core.errors import InvariantError
     from ...engine.cpu import claim_threads, current_budget
-    from ...science.phase.component import phase_contig
+    from ...science.phase.component import _EMISSION_ALLOC_BYTES, phase_contig
     from ...science.phase.site_error import adjust_likelihoods, fit_site_error
     from ...science.shared.observation import MissedLikelihoods, miss_likelihoods, miss_rates
     from ...science.shared.yield_loss import PhaseYieldContext, build_state_yield_table
@@ -430,10 +643,24 @@ def execute_contig(
     from .parameters import PHASE_RELEASE_BATCH
     from .records import canonical_component_inputs, validate_canonical_inputs
 
-    validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
-    windowed = use_windows(len(evidence.sample_ids), len(evidence.positions), storage)
-    if windowed and root is None:
-        raise InvariantError("windowed phase requires a task-owned scratch root")
+    if not validated:
+        validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
+    n_samples_ev = len(evidence.sample_ids)
+    windowed = use_windows(n_samples_ev, len(evidence.positions), storage)
+    max_comp_emissions = max(
+        (
+            4 * n_samples_ev * int(c.states.n_states) ** 2 * int(getattr(getattr(c, "bins", None), "n_bins", 0))
+            for c in painting.components
+        ),
+        default=0,
+    )
+    use_allocate = windowed or (storage == "auto" and max_comp_emissions > _EMISSION_ALLOC_BYTES)
+    if use_allocate and root is None:
+        raise InvariantError(
+            "windowed phase requires a task-owned scratch root"
+            if windowed
+            else "file-backed phase emissions require a task-owned scratch root"
+        )
     cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
     prior_counts = chromosome_prior_counts([c.inference for c in refit.components])
     components = tuple(
@@ -453,7 +680,7 @@ def execute_contig(
         for index in range(len(painting.components))
     )
 
-    def allocate(shape: tuple[int, ...], fill: int, *, dtype: Any) -> np.ndarray:
+    def allocate(shape: tuple[int, ...], fill: Any, *, dtype: Any) -> np.ndarray:
         return mapped_array(shape, dtype, fill, root=root)
 
     budget = current_budget()
@@ -489,11 +716,14 @@ def execute_contig(
             if isinstance(evidence.likelihoods, MissedLikelihoods)
             else None
         )
-        override_sorted = (
-            override_sites is not None
-            and len(override_sites) > 0
-            and bool(np.all(override_sites[1:] >= override_sites[:-1]))
-        )
+        override_mask: np.ndarray | None = None
+        if override_sites is not None and len(override_sites) > 0:
+            n_sites = len(evidence.positions)
+            sites_arr = np.asarray(override_sites, dtype=np.int64)
+            valid = sites_arr[(sites_arr >= 0) & (sites_arr < n_sites)]
+            if len(valid) > 0:
+                override_mask = np.zeros(n_sites, dtype=np.bool_)
+                override_mask[valid] = True
         yield_comp_count = sum(1 for c in refit.components if c.yield_sites is not None and len(c.yield_sites) > 0)
         yield_lock = threading.Lock()
         yield_union: tuple[np.ndarray, np.ndarray] | None = None
@@ -520,14 +750,8 @@ def execute_contig(
             exclude_mask |= site_error.direction[abs_cols] >= 0
         if site_miss is not None and np.any(site_miss[abs_cols] != 0.0):
             exclude_mask |= site_miss[abs_cols] != 0.0
-        if override_sites is not None and len(override_sites):
-            if override_sorted:
-                pos = np.searchsorted(override_sites, abs_cols)
-                exclude_mask |= (pos < len(override_sites)) & (
-                    override_sites[np.minimum(pos, len(override_sites) - 1)] == abs_cols
-                )
-            else:
-                exclude_mask |= np.isin(abs_cols, override_sites)
+        if override_mask is not None:
+            exclude_mask |= override_mask[abs_cols]
         states = painting.components[component].states
         table = build_state_yield_table(
             comp_refit.yield_sites,
@@ -710,8 +934,9 @@ def execute_contig(
             read_carry_bp=read_carry_bp,
             calibration_reference=calibration_reference,
             prepare_yield=prepare_yield if has_any_yield else None,
+            discard_pages=discard_pages if use_allocate else None,
         ),
-        allocate=allocate if windowed else None,
+        allocate=allocate if use_allocate else None,
     )
 
 
@@ -750,10 +975,14 @@ def publish_contig(
         code=expected.code,
         policy=expected.numerical_policy,
         included_contigs=expected.parameters.get("included_contigs", ()),
+        included_contigs_digest=expected.parameters.get("included_contigs_digest"),
     )
     if actual.identity != expected.identity:
         raise InvariantError("phase task inputs differ from its supplied derivation")
     memo = records.PhaseMemo(file, expected, skip_final_component=len(painting.components) <= 1)
+    # Keep skip_final_component=False for multi-component contigs because PhaseMemo.save drops (0, "component")
+    # unconditionally; phase_contig skips only index == len(inputs) - 1 when _skip_last_component is set.
+    setattr(memo, "_skip_last_component", True)
     saved = records.load(file, expected)
     if saved is not None:
         mark_complete(file, records.KEY, {records.KEY: expected.identity})
@@ -763,7 +992,7 @@ def publish_contig(
     product = execute_contig(
         evidence, painting, refit, edges, genetic_map, parameters, identities, storage=storage, root=root, memo=memo,
         read_builder=read_builder, corrected_rows=corrected_rows, read_model=read_model,
-        read_carry_bp=read_carry_bp, calibration_reference=calibration_reference,
+        read_carry_bp=read_carry_bp, calibration_reference=calibration_reference, validated=True,
     )
     records.write(file, expected, product)
     # Header + schema readability check without re-decoding full PhasedSamples arrays into RAM (B-225)
@@ -794,24 +1023,6 @@ def _load_phase_inputs(loaders):
     return threaded_each(lambda load: load(), loaders)
 
 
-def _load_pedigree_edges(reader, store) -> ParentEdges:
-    """Selectively decode only ParentEdges from the checked pedigree publication (R-08)."""
-    from ...contracts.payload import from_payload
-    from ...core.errors import InvariantError, SettingsError
-    from ..pedigree import records as pedigree_records
-
-    request = reader.request(pedigree_records, "pedigree", None)
-    payload = None if request is None else read_matching_header(
-        store.run, request.key, request.identity, ("edges",), schemas=request.schema
-    )
-    if payload is None or "edges" not in payload:
-        raise SettingsError("None: required publication is missing")
-    edges = from_payload(ParentEdges, payload["edges"])
-    if not isinstance(edges, ParentEdges):
-        raise InvariantError("phase upstream reader did not return the parent-edges contract")
-    return edges
-
-
 def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMapSet, scratch: str | None) -> str:
     """Bind the canonical typed upstream products to family phase's complete-contig publisher."""
     from ...contracts.phase import PhaseInputIdentities
@@ -824,7 +1035,7 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
     from . import records
 
     reader, store = task_inputs(root)
-    expected = records.expected(store, reader.manifest, product="phase", contig=contig)
+    expected, bound = records.expected_with_inputs(store, reader.manifest, product="phase", contig=contig)
     file = store.contig(contig)
     # Resume before decoding any input: a current saved record needs none of them. Decoding first cost ~2 min per
     # TroMau contig on the final run of a scattered workflow (4.22 release validation). Same branch as publish_contig.
@@ -839,13 +1050,15 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
         records.PhaseMemo(file, expected).remove()
         record_diagnostic(f"{contig}: family phase reused 0 intermediate units; final record resumed")
         return expected.identity
-    # Decode painting once (attaching it to refit) and read only ParentEdges from pedigree (R-08).
-    (evidence, read_model), painting, refit_request, edges = _load_phase_inputs((
+    # Reuse the already-verified refit request and ParentEdges from expected_with_inputs; decode painting once (R-08).
+    (evidence, read_model), painting = _load_phase_inputs((
         partial(_phase_evidence, reader, contig),
         partial(required_product, reader, painting_records, "painting", contig),
-        partial(reader.request, refit_records, "refit", contig, panels=False),
-        partial(_load_pedigree_edges, reader, store),
     ))
+    refit_request = bound["refit"]
+    edges = bound["edges"]
+    if refit_request is None:
+        refit_request = reader.request(refit_records, "refit", contig, panels=False)
     if refit_request is None:
         raise SettingsError(f"{contig}: required publication is missing")
     refit = reader.require(replace(refit_request, painting=painting), contig)
@@ -906,16 +1119,25 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
 
 
 def phase_working_set_bytes(file: CheckpointFile, context: StageRun) -> int:
-    """Estimate resident working-set bytes for one contig phase task from O(1) metadata."""
+    """Estimate resident working-set bytes for one contig phase task from checkpoint metadata."""
+    from ..painting import calibration_records
     from .records import KEY
 
     if file.has(KEY):
         return 0
     upstream = 0
-    for name in ("evidence", "painting", "founder_refit", "painting/calibration/reference"):
+    for name in ("evidence", "painting", "founder_refit"):
         info = file.info(name)
         if info is not None:
             upstream += int(info.decoded_bytes)
+    ref_key = calibration_records.KEYS["reference"]
+    ref_info = file.info(ref_key)
+    if ref_info is not None:
+        upstream += int(ref_info.decoded_bytes)
+        shard_infos = file.infos(f"{ref_key}/shard/")
+        if shard_infos:
+            # interior_release_epsilon streams one reference shard at a time via iter_reference_shards.
+            upstream += max(int(si.decoded_bytes) for si in shard_infos)
     manifest = getattr(context, "manifest", None)
     n_samples = len(manifest.get("sample_ids", ())) if isinstance(manifest, Mapping) else 0
     cores = max(1, int(getattr(context, "cores", 1)))

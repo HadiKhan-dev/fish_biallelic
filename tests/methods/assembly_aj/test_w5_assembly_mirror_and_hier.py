@@ -330,7 +330,7 @@ def test_b042_open_read_memory_requests_laws_true(monkeypatch):
                 np.broadcast_to(np.array([0.5, 0.25, 0.25]), (len(columns), n, 3)).copy(),
             )
 
-    monkeypatch.setattr(rm_stage, "open_builder", lambda source, evidence=None: (FakeBuilder(),))
+    monkeypatch.setattr(rm_stage, "open_builder", lambda source, evidence=None, **_kwargs: (FakeBuilder(),))
     panel = PreparedPanel(
         block=0,
         site_start=0,
@@ -1088,8 +1088,9 @@ def test_5r4_sf3_and_nit2_founder_gate_leaves_validation_working_bytes_and_reado
     states = k * (k + 1) // 2
     chk_step = max(fg_mod.CHECKPOINT_STEP, math.isqrt(n_sites))
     n_chk = max(1, (n_sites + chk_step - 1) // chk_step)
-    # ADV_ASM_JOIN #5: account for int16 seg_back, 14*L site_viterbi scratch, adj_step_cost (8*L),
-    # int64 site_lat_start (+4*L -> 30 + 2k), and retained/in-flight RLE budget (2 * _PI_RLE_BUDGET_BYTES).
+    # ADV_ASM_JOIN #5 + v4.47: account for int16 seg_back, 14*L site_viterbi scratch, adj_step_cost (8*L),
+    # int64 site_lat_start (+4*L -> 30 + 2k), retained/in-flight RLE budget (2 * _PI_RLE_BUDGET_BYTES),
+    # and bounded FounderGate LRU caches (_step_c_cache + 5 result dicts).
     per_worker = 8 * n_chk * states + 4 * n_chk + (chk_step + 1) * (2 * states + k + 6) + 14 * n_sites
     row_bytes_max = max(1, n_sites * (36 + 8 * k))
     accum_ub = min(k * row_bytes_max, max(row_bytes_max, fg_mod._ACCUM_BUDGET_BYTES))
@@ -1102,6 +1103,7 @@ def test_5r4_sf3_and_nit2_founder_gate_leaves_validation_working_bytes_and_reado
         + 4 * k * n_sites
         + (30 + 2 * k) * n_sites
         + 2 * fg_mod._PI_RLE_BUDGET_BYTES
+        + fg_mod._gate_cache_bytes(n_sites, k, None)
     )
     assert wb_small - other == dual_batch_buf
     # ADV_ASM_JOIN #5: ~1.60 GiB at L=1M, K=31, w=76 (preserves batch_cap=41 parallelism).

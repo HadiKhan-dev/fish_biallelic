@@ -13,10 +13,13 @@ are read-only until the next sweep, after all readers have finished.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
+
 import numpy as np
 from numba import prange
 
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 
 from . import messages as M
 from .objective import (
@@ -29,7 +32,7 @@ from .objective import (
     unordered_pairs,
 )
 from .overloads import overloads_for
-from .window import capacity, cover, stretch, stretch_back
+from .window import _ro_win, capacity, cover, stretch, stretch_back
 
 # Fixed storage policy: sparse boundaries trade message storage for reconstruction work.
 CHECKPOINT_BLOCKS = 16
@@ -39,10 +42,73 @@ CACHE_SEGMENTS = 2
 # for recomputation. The length allowance keeps long, modest-N searches fast.
 MESSAGE_BYTES = 512 << 20
 MESSAGE_BOUNDARY_BYTES = 1 << 20
+# Per-direction LRU cap for checkpointed proposal flanks (512 MiB across fwd + bwd),
+# avoiding O(B N Q) full-boundary dict materialisation when step == CHECKPOINT_BLOCKS.
+FLANK_CACHE_BYTES = 256 << 20
+
+
+class _LazyFlanks:
+    """Thread-safe bounded-LRU boundary view over a checkpointed ``BoundaryMessages`` instance."""
+
+    def __init__(self, messages: BoundaryMessages, *, max_bytes: int = FLANK_CACHE_BYTES) -> None:
+        self._messages = messages
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        per_boundary = max(1, 8 * int(messages.shape[1]) * int(messages.shape[2]))
+        self._max_entries = max(2, int(max_bytes) // per_boundary)
+        self._source = None
+        self.shape = messages.shape
+
+    def __getitem__(self, index: int) -> np.ndarray:
+        idx = int(index)
+        if idx < 0:
+            idx += self.shape[0]
+        if idx < 0 or idx >= self.shape[0]:
+            raise IndexError(index)
+        with self._lock:
+            cached = self._cache.get(idx)
+            if cached is not None:
+                self._cache.move_to_end(idx)
+                return cached
+            if self._source is None:
+                self._source = self._messages.source(private_view=True)
+            arr = read(self._source, idx)[0].copy()
+            self._cache[idx] = arr
+            while len(self._cache) > self._max_entries:
+                self._cache.popitem(last=False)
+            return arr
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._source = None
 
 
 def boundaries(blocks, step=CHECKPOINT_BLOCKS):
     return np.asarray([*range(0, blocks, step), blocks], np.int64)
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _update_stretch_sample(s, s0, b0, b1, lo, founders, forward, lex, dirty, edited, carry, carry_cnt, dos, win, offsets, scales):
+    """Advance one sample's carried checkpoint message across blocks ``[b0, b1)``."""
+    if not (dirty[s - s0] or edited):
+        return
+    row = carry[s - s0]
+    cnt = carry_cnt[s - s0] if lex else carry_cnt[0]
+    R, Rc, e = np.empty(founders), np.empty(founders if lex else 0), np.empty(7)
+    for j in range(b1 - b0):
+        b = b0 + j if forward else b1 - 1 - j
+        if forward:
+            if lex:
+                forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+            else:
+                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+        else:
+            if lex:
+                backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+            else:
+                backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+        scales[b, s] = normalise(row)
 
 
 @kernel(overloads=overloads_for(__name__, "update"), cache=True, parallel=True, nogil=True)
@@ -76,27 +142,12 @@ def update(haps, win, offsets, bounds, changed, data, counts, scales, known, for
                 b1 = edge
                 b0 = stretch_back(offsets, a, b1, min(capacity(win), M.DOSAGE_BYTES // max(1, states)))
             lo = offsets[b0]
-            cover(win, lo, offsets[b1], s0, s1, not forward)
+            cover(win, lo, offsets[b1], s0, s1, np.bool_(not forward))
             dos = pair_dosages(haps, first, second, lo, offsets[b1])
             for s in prange(s0, s1):
-                if not (dirty[s - s0] or edited):
-                    continue
-                row = carry[s - s0]
-                cnt = carry_cnt[s - s0] if lex else carry_cnt[0]
-                R, Rc, e = np.empty(founders), np.empty(founders), np.empty(7)
-                for j in range(b1 - b0):
-                    b = b0 + j if forward else b1 - 1 - j
-                    if forward:
-                        if lex:
-                            forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                        else:
-                            forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                    else:
-                        if lex:
-                            backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                        else:
-                            backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                    scales[b, s] = normalise(row)
+                _update_stretch_sample(
+                    np.int64(s), s0, b0, b1, lo, founders, forward, lex, dirty, edited, carry, carry_cnt, dos, win, offsets, scales
+                )
             edge = b1 if forward else b0
         for s in prange(s0, s1):
             if not (dirty[s - s0] or edited):
@@ -109,6 +160,20 @@ def update(haps, win, offsets, bounds, changed, data, counts, scales, known, for
                     same = same and carry_cnt[s - s0, q] == counts[target, s, q]
                     counts[target, s, q] = carry_cnt[s - s0, q]
             dirty[s - s0] = not same
+
+
+_update_kernel = update
+
+
+def update(haps, win, offsets, bounds, changed, data, counts, scales, known, forward, lex, s0, s1):
+    """Update one direction, comparing only checkpoint ends, over samples [s0, s1)."""
+    return _update_kernel(
+        haps, _ro_win(win), ro_view(offsets), bounds, changed, data, counts, scales, known, forward, lex, s0, s1
+    )
+
+
+update.kernel_declaration = _update_kernel.kernel_declaration  # type: ignore[attr-defined]
+update.overloads = _update_kernel.overloads  # type: ignore[attr-defined]
 
 
 @kernel(overloads=overloads_for(__name__, "read"), cache=True, nogil=True)
@@ -194,7 +259,7 @@ class BoundaryMessages:
             self.bounds,
             self.haps,
             win,
-            self.orientation.offsets,
+            ro_view(self.orientation.offsets),
             self.forward,
             self.reverse,
             self.entering if self.entering is not None else np.zeros((1, 1)),
@@ -222,6 +287,12 @@ class BoundaryMessages:
         result = {int(i): self[int(i)] for i in sorted(set(indices))}
         self.clear()
         return result
+
+    def lazy_flanks(self, *, max_bytes: int = FLANK_CACHE_BYTES):
+        """Return ``self.data`` when dense, else a thread-safe bounded-LRU ``_LazyFlanks`` view."""
+        if self.dense:
+            return self.data
+        return _LazyFlanks(self, max_bytes=max_bytes)
 
     def reversed(self, entering):
         if self.dense:

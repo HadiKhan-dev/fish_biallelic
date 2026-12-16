@@ -89,6 +89,7 @@ __all__ = [
     "sample_team",
     "sigs",
     "overload_table",
+    "ro_view",
     "kernel",
     "install_signature_guard",
     "install_compile_lock",
@@ -347,6 +348,19 @@ def _activate_dispatcher_cache(dispatcher: Any) -> bool:
             return False
         _CACHED_DISPATCHERS.add(dispatcher)
         return True
+
+
+def ro_view(array: Any) -> Any:
+    """Return a zero-copy read-only view of ``array`` (or ``array`` unchanged if already read-only).
+
+    Used at Python-to-Numba boundaries so kernels compile a single ``:ro`` overload instead of a
+    Cartesian product of ``:rw`` and ``:ro`` variants without copying data or mutating caller flags.
+    """
+    if getattr(getattr(array, "flags", None), "writeable", False):
+        view = array.view()
+        view.flags.writeable = False
+        return view
+    return array
 
 
 def kernel(*, overloads: str | Iterable[str | tuple[Any, ...]], **options: Any) -> Callable:

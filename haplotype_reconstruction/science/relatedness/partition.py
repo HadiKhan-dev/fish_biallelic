@@ -9,6 +9,8 @@ import numpy as np
 from numba.typed import List
 
 from ...core.concurrency import ThreadSource
+from . import parameters as _rel_params
+from .ancestry import DenseAncestryChild
 from .class_kernels import (
     FAMILY,
     FAMILY_FAMILY,
@@ -33,7 +35,7 @@ from .family_kernels import (
     slot_screen,
 )
 from .keys import _evidence_ranks, _top_keyed
-from .parameters import FamilyParameters
+from .parameters import LOG_ZERO, FamilyParameters
 
 _DEFAULT_FAMILY = FamilyParameters()
 
@@ -56,6 +58,11 @@ class _Partition:
         # over the configurations [K, M, G]. A latent slot is then the marginal over the classes (class_kernels) and
         # every gain is exact: no screen runs. None: one source, the Hardy-Weinberg law logpi and the screened kernels.
         self.class_prior = class_prior
+        self._child_source = None
+        self._post_source = None
+        self._chunked_class = False
+        self._map_mask: np.ndarray | None = None
+        self._map_idx: np.ndarray | None = None
         if class_prior is not None:
             self.laws = np.ascontiguousarray(np.exp(class_prior))
             self.logw = np.full(class_prior.shape[0], -np.log(class_prior.shape[0]))
@@ -66,6 +73,19 @@ class _Partition:
                 self.composition, self.class_type, self.sample_type = composition
             self.span = {(0, C.shape[1]): 0, **{(int(lo), int(hi)): 1 + r for r, (lo, hi) in enumerate(ranges)}}
             self.span[(0, C.shape[1])] = 0  # a single unit that covers the genome is the genome
+            if getattr(C, "is_lazy_ancestry", False):
+                self._child_source = C
+                self._chunked_class = True
+            elif (
+                not C.flags.writeable
+                or int(C.nbytes) > int(_rel_params.ANCESTRY_CHILD_CACHE_BYTES)
+                or getattr(logpost, "is_lazy_ancestry", False)
+                or (not logpost.flags.writeable and int(logpost.nbytes) > int(_rel_params.ANCESTRY_CHILD_CACHE_BYTES))
+            ):
+                self._child_source = DenseAncestryChild(C)
+                self._chunked_class = True
+            if getattr(logpost, "is_lazy_ancestry", False):
+                self._post_source = logpost
         # Read this caller-owned source at batch/sweep boundaries. A live source
         # refreshes the ambient kernel team as siblings return their CPUs.
         self.threads = threads
@@ -109,6 +129,8 @@ class _Partition:
         self._children: dict[int, list[int]] = {}
         self._posterior = None  # float32 genotype posteriors for the slot screen
         self._samples_screen = None  # samples' linear-domain terms for the join screen
+        self._held_mask: np.ndarray | None = None
+        self._held_buf: np.ndarray | None = None
         self.estimate = np.zeros((capacity, self.N))  # the join screen's estimates of join, per row version
         self.estimate_at = np.full(capacity, -1, dtype=np.int64)
         self.screen_margin = self.parameters.screen_margin + self.parameters.screen_margin_per_site * self.M
@@ -118,53 +140,350 @@ class _Partition:
 
     # --- ancestry classes (rl21) ---------------------------------------------------------------------------------
 
+    def _class_batch(self, per_task_entries: int) -> int:
+        # Bound per-call tables to both parameters.pair_batch and ~128 MiB even at the maximum 10 ancestry classes.
+        byte_cap = max(1, (128 * 1024 * 1024) // max(1, per_task_entries * 8))
+        return max(1, min(int(self.parameters.pair_batch), byte_cap))
+
+    def _held_scratch(self, table: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        cap = len(self.members)
+        shape = (cap,) + table.shape[1:]
+        if self._held_mask is None or len(self._held_mask) != cap:
+            self._held_mask = np.zeros(cap, dtype=np.bool_)
+        if self._held_buf is None or self._held_buf.shape != shape or self._held_buf.dtype != table.dtype:
+            self._held_buf = np.empty(shape, dtype=table.dtype)
+        return self._held_mask, self._held_buf
+
+    def _prepare_held_buf(self, table: np.ndarray, family: np.ndarray, other: np.ndarray | None = None) -> np.ndarray:
+        """Populate reusable [capacity, types, types] sums for families appearing in ``family`` (and ``other``)."""
+        mask, buf = self._held_scratch(table)
+        mask[family] = True
+        if other is not None:
+            mask[other] = True
+        present = np.flatnonzero(mask)
+        mask[present] = False
+        for f in present.tolist():
+            buf[f] = table[self.members[f]].sum(axis=0)
+        return buf
+
+    def _compact_nonneg(self, *arrays: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+        """Map non-negative indices in ``[0, N)`` to ``0..U-1`` in O(len) / O(N + len), preserving ``< 0``."""
+        total_len = sum(len(a) for a in arrays)
+        if total_len == 0:
+            return np.empty(0, dtype=np.int64), [np.empty(0, dtype=np.int64) for _ in arrays]
+        if total_len <= 16:
+            seen: dict[int, int] = {}
+            uniq_list: list[int] = []
+            mapped: list[np.ndarray] = []
+            for arr in arrays:
+                out_a = np.empty(len(arr), dtype=np.int64)
+                for i, val in enumerate(arr.tolist()):
+                    if val < 0:
+                        out_a[i] = val
+                    else:
+                        loc = seen.get(val)
+                        if loc is None:
+                            loc = len(uniq_list)
+                            seen[val] = loc
+                            uniq_list.append(val)
+                        out_a[i] = loc
+                mapped.append(out_a)
+            return np.asarray(uniq_list, dtype=np.int64), mapped
+        cap = max(self.N, len(self.members))
+        if self._map_mask is None or len(self._map_mask) != cap:
+            self._map_mask = np.zeros(cap, dtype=np.bool_)
+            self._map_idx = np.empty(cap, dtype=np.int64)
+        mask = self._map_mask
+        idx_map = self._map_idx
+        assert idx_map is not None
+        for arr in arrays:
+            if not len(arr):
+                continue
+            if int(arr.min()) >= 0:
+                mask[arr] = True
+            else:
+                mask[arr[arr >= 0]] = True
+        uniq = np.flatnonzero(mask)
+        if not len(uniq):
+            return uniq, [np.require(arr, dtype=np.int64, requirements=("C", "W")) for arr in arrays]
+        mask[uniq] = False
+        idx_map[uniq] = np.arange(len(uniq), dtype=np.int64)
+        mapped = []
+        for arr in arrays:
+            if not len(arr):
+                mapped.append(np.empty(0, dtype=np.int64))
+            elif int(arr.min()) >= 0:
+                mapped.append(np.require(idx_map[arr], dtype=np.int64, requirements=("C", "W")))
+            else:
+                mapped.append(
+                    np.require(np.where(arr >= 0, idx_map[np.maximum(arr, 0)], arr), dtype=np.int64, requirements=("C", "W"))
+                )
+        return uniq, mapped
+
+    def _member_csr(self, fam_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        member_off = np.empty(len(fam_ids) + 1, dtype=np.int64)
+        member_off[0] = 0
+        parts: list[list[int]] = []
+        pos = 0
+        for i, fi in enumerate(fam_ids.tolist()):
+            mem = self.members[fi]
+            parts.append(mem)
+            pos += len(mem)
+            member_off[i + 1] = pos
+        member_ids = np.asarray([c for mem in parts for c in mem], dtype=np.int64)
+        return member_off, member_ids
+
+    @staticmethod
+    def _class_site_step(n_sites: int, n_fams: int, n_samps: int, n_slots: int, classes: int, g_len: int, width: int) -> int:
+        if n_sites <= 0:
+            return 1
+        per_site = max(1, (n_fams + n_samps) * width * 8 + (n_slots + classes) * g_len * 8)
+        return min(n_sites, max(1, min(16_384, int(_rel_params.ANCESTRY_CHUNK_BYTES) // per_site)))
+
+    def _fill_slot_chunk(self, slot_ids: np.ndarray, c_lo: int, c_hi: int, slot_buf: np.ndarray) -> None:
+        if not len(slot_ids):
+            return
+        if self._post_source is not None:
+            self._post_source.fill_samples(slot_ids, c_lo, c_hi, slot_buf)
+        else:
+            slot_buf[:, : c_hi - c_lo, :] = self.logpost[slot_ids, c_lo:c_hi]
+
+    def _class_values_chunked(
+        self, kind, kind_arr, f_chunk, o_chunk, sign_arr, su, sv, sl_chunk, lo: int, hi_idx: int,
+        tab: np.ndarray, tab_tmp: np.ndarray | None,
+    ) -> np.ndarray | None:
+        assert self._child_source is not None
+        classes, _, g_len = self.laws.shape
+        width = int(self._child_source.width)
+        n_sites = hi_idx - lo
+        if n_sites <= 0:
+            tab.fill(0.0)
+            tab[sl_chunk[:, 0] >= 0, 1:, :] = LOG_ZERO
+            tab[sl_chunk[:, 1] >= 0, :, 1:] = LOG_ZERO
+            return tab_tmp
+        empty_ids = np.empty(0, dtype=np.int64)
+        if kind == SAMPLE:
+            fam_ids = empty_ids
+            samp_ids, (local_f,) = self._compact_nonneg(f_chunk)
+            local_o = o_chunk
+        elif kind == FAMILY:
+            fam_ids, (local_f,) = self._compact_nonneg(f_chunk)
+            samp_ids = empty_ids
+            local_o = o_chunk
+        elif kind == FAMILY_SAMPLE:
+            fam_ids, (local_f,) = self._compact_nonneg(f_chunk)
+            samp_ids, (local_o,) = self._compact_nonneg(o_chunk)
+        else:
+            fam_ids, (local_f, local_o) = self._compact_nonneg(f_chunk, o_chunk)
+            samp_ids = empty_ids
+        slot_ids, (local_u, local_v) = self._compact_nonneg(su, sv)
+        n_fams, n_samps, n_slots = len(fam_ids), len(samp_ids), len(slot_ids)
+        site_step = self._class_site_step(n_sites, n_fams, n_samps, n_slots, classes, g_len, width)
+        if n_fams:
+            member_off, member_ids = self._member_csr(fam_ids)
+            s_buf = np.empty((n_fams, site_step, width), dtype=np.float64)
+            s_list = List([s_buf[i] for i in range(n_fams)])
+        else:
+            member_off = member_ids = empty_ids
+            s_buf = None
+            s_list = List([self.empty_sum])
+        if n_samps:
+            samp_off = np.arange(n_samps + 1, dtype=np.int64)
+            c_buf = np.empty((n_samps, site_step, width), dtype=np.float64)
+        else:
+            samp_off = empty_ids
+            c_buf = np.empty((0, 0, width), dtype=np.float64)
+        slot_buf = np.empty((n_slots, site_step, g_len), dtype=np.float64) if n_slots else np.empty((0, 0, g_len), dtype=np.float64)
+        laws_buf = np.empty((classes, site_step, g_len), dtype=np.float64)
+        multi = n_sites > site_step
+        if multi and tab_tmp is None:
+            tab_tmp = np.empty(tab.shape, dtype=np.float64)
+        for c_lo in range(lo, hi_idx, site_step):
+            c_hi = min(hi_idx, c_lo + site_step)
+            w = c_hi - c_lo
+            if s_buf is not None:
+                self._child_source.fill_family_sums(member_off, member_ids, c_lo, c_hi, s_buf)
+            if n_samps:
+                self._child_source.fill_family_sums(samp_off, samp_ids, c_lo, c_hi, c_buf)
+            self._fill_slot_chunk(slot_ids, c_lo, c_hi, slot_buf)
+            laws_buf[:, :w, :] = self.laws[:, c_lo:c_hi, :]
+            if c_lo == lo:
+                class_family_tasks(
+                    s_list, c_buf, kind_arr, local_f, local_o, sign_arr, local_u, local_v, laws_buf, slot_buf, 0, w, tab
+                )
+            else:
+                assert tab_tmp is not None
+                dst = tab_tmp[: tab.shape[0]]
+                class_family_tasks(
+                    s_list, c_buf, kind_arr, local_f, local_o, sign_arr, local_u, local_v, laws_buf, slot_buf, 0, w, dst
+                )
+                with np.errstate(over="ignore"):
+                    tab += dst
+        if multi:
+            tab[sl_chunk[:, 0] >= 0, 1:, :] = LOG_ZERO
+            tab[sl_chunk[:, 1] >= 0, :, 1:] = LOG_ZERO
+        return tab_tmp
+
+    def _class_half_sib_chunked(
+        self, f_chunk: np.ndarray, s_chunk: np.ndarray, tab: np.ndarray, tab_tmp: np.ndarray | None
+    ) -> np.ndarray | None:
+        assert self._child_source is not None
+        classes, m_sites, g_len = self.laws.shape
+        width = int(self._child_source.width)
+        if m_sites <= 0:
+            tab.fill(0.0)
+            return tab_tmp
+        fam_ids, (local_f, local_s) = self._compact_nonneg(f_chunk, s_chunk)
+        n_fams = len(fam_ids)
+        site_step = self._class_site_step(m_sites, n_fams, 0, 0, classes, g_len, width)
+        member_off, member_ids = self._member_csr(fam_ids)
+        s_buf = np.empty((n_fams, site_step, width), dtype=np.float64)
+        s_list = List([s_buf[i] for i in range(n_fams)])
+        laws_buf = np.empty((classes, site_step, g_len), dtype=np.float64)
+        if m_sites > site_step and tab_tmp is None:
+            tab_tmp = np.empty(tab.shape, dtype=np.float64)
+        for c_lo in range(0, m_sites, site_step):
+            c_hi = min(m_sites, c_lo + site_step)
+            w = c_hi - c_lo
+            self._child_source.fill_family_sums(member_off, member_ids, c_lo, c_hi, s_buf)
+            laws_buf[:, :w, :] = self.laws[:, c_lo:c_hi, :]
+            if c_lo == 0:
+                class_half_sib_tasks(s_list, local_f, local_s, laws_buf, 0, w, tab)
+            else:
+                assert tab_tmp is not None
+                dst = tab_tmp[: tab.shape[0]]
+                class_half_sib_tasks(s_list, local_f, local_s, laws_buf, 0, w, dst)
+                tab += dst
+        return tab_tmp
+
+    def _class_family_table_chunked(self, f: int, u: int, v: int, table: np.ndarray) -> None:
+        assert self._child_source is not None
+        classes, m_sites, g_len = self.laws.shape
+        width = int(self._child_source.width)
+        table.fill(0.0)
+        if m_sites <= 0:
+            return
+        slot_list: list[int] = []
+        lu = -1
+        lv = -1
+        if u >= 0:
+            lu = 0
+            slot_list.append(u)
+        if v >= 0:
+            lv = 0 if v == u else len(slot_list)
+            if v != u:
+                slot_list.append(v)
+        slot_ids = np.asarray(slot_list, dtype=np.int64)
+        site_step = self._class_site_step(m_sites, 1, 0, len(slot_ids), classes, g_len, width)
+        member_off, member_ids = self._member_csr(np.array([f], dtype=np.int64))
+        s_buf = np.empty((1, site_step, width), dtype=np.float64)
+        slot_buf = np.empty((len(slot_ids), site_step, g_len), dtype=np.float64) if len(slot_ids) else np.empty((0, 0, g_len), dtype=np.float64)
+        laws_buf = np.empty((classes, site_step, g_len), dtype=np.float64)
+        chunk_tab = np.empty_like(table)
+        for c_lo in range(0, m_sites, site_step):
+            c_hi = min(m_sites, c_lo + site_step)
+            w = c_hi - c_lo
+            self._child_source.fill_family_sums(member_off, member_ids, c_lo, c_hi, s_buf)
+            self._fill_slot_chunk(slot_ids, c_lo, c_hi, slot_buf)
+            laws_buf[:, :w, :] = self.laws[:, c_lo:c_hi, :]
+            class_family_table(s_buf[0], s_buf[0], 0.0, lu, lv, laws_buf, slot_buf, 0, w, chunk_tab)
+            table += chunk_tab
+
     def class_values(self, kind, family, other=None, sign=1.0, slots=None, lo=0, hi=None):
         """float64 [T]: class-marginal family log-likelihoods of a batch (class_kernels.class_family_tasks) over
         sites [lo, hi): ``kind`` with families (or samples) ``family`` [T], ``other`` [T] where the kind reads it,
         ``sign`` of a sample's terms and ``slots`` [T, 2] (default: both latent). A latent slot is summed over the
-        classes with their prior weights; a sequenced slot is its sample's one law."""
-        family = np.array(family, dtype=np.int64).reshape(-1)
+        classes with their prior weights; a sequenced slot is its sample's one law. Evaluated in bounded batches
+        (storage only; every task is independent and bit-identical to unbatched evaluation)."""
+        family = np.asarray(family, dtype=np.int64).reshape(-1)
         n = len(family)
         if n == 0:
             return np.empty(0)
-        other = np.zeros(n, dtype=np.int64) if other is None else np.array(other, dtype=np.int64).reshape(-1)
-        slots = (
-            np.full((n, 2), -1, dtype=np.int64) if slots is None
-            else np.array(np.broadcast_to(np.asarray(slots, dtype=np.int64), (n, 2)))
-        )
+        other_arr = None if other is None else np.asarray(other, dtype=np.int64).reshape(-1)
+        slots_arr = None if slots is None else np.broadcast_to(np.asarray(slots, dtype=np.int64), (n, 2))
         classes = self.laws.shape[0]
-        tables = np.empty((n, classes, classes))
-        class_family_tasks(
-            self.S, self.C, np.full(n, kind, dtype=np.int64), family, other, np.full(n, float(sign)),
-            np.ascontiguousarray(slots[:, 0]), np.ascontiguousarray(slots[:, 1]), self.laws, self.logpost,
-            lo, self.M if hi is None else hi, tables,
-        )
-        tables += np.where(slots[:, 0, None, None] < 0, self.logw[None, :, None], 0.0)
-        tables += np.where(slots[:, 1, None, None] < 0, self.logw[None, None, :], 0.0)
-        if self.composition is not None:
-            tables += self._composition(kind, family, other, sign, slots, lo, self.M if hi is None else hi)
-        tables = tables.reshape(n, -1)  # unused entries are LOG_ZERO: no weight
-        top = tables.max(axis=1)
-        return top + np.log(np.exp(tables - top[:, None]).sum(axis=1))
+        hi_idx = self.M if hi is None else hi
+        step = min(n, self._class_batch((2 if self._chunked_class else 1) * classes * classes))
+        tables = np.empty((step, classes, classes))
+        tab_tmp: np.ndarray | None = None
+        kind_arr = np.full(step, kind, dtype=np.int64)
+        sign_arr = np.full(step, float(sign))
+        zero_other = np.zeros(step, dtype=np.int64) if other_arr is None else None
+        default_slots = np.full((step, 2), -1, dtype=np.int64) if slots_arr is None else None
+        default_col = np.full(step, -1, dtype=np.int64) if slots_arr is None else None
+        fam_buf = None
+        if n > step and self.composition is not None and kind != SAMPLE:
+            row_idx = self.span[(int(lo), int(hi_idx))]
+            fam_buf = self._prepare_held_buf(self.composition[row_idx], family, other_arr if kind == FAMILY_FAMILY else None)
+        out = np.empty(n, dtype=np.float64)
+        for b_lo in range(0, n, step):
+            b_hi = min(n, b_lo + step)
+            m = b_hi - b_lo
+            f_chunk = np.require(family[b_lo:b_hi], dtype=np.int64, requirements=("C", "W"))
+            o_chunk = (
+                zero_other[:m]
+                if other_arr is None
+                else np.require(other_arr[b_lo:b_hi], dtype=np.int64, requirements=("C", "W"))
+            )
+            if slots_arr is None:
+                assert default_slots is not None and default_col is not None
+                sl_chunk = default_slots[:m]
+                su = default_col[:m]
+                sv = default_col[:m]
+            else:
+                sl_chunk = np.array(slots_arr[b_lo:b_hi], dtype=np.int64, copy=True)
+                su = np.ascontiguousarray(sl_chunk[:, 0])
+                sv = np.ascontiguousarray(sl_chunk[:, 1])
+            tab = tables[:m]
+            if self._chunked_class:
+                tab_tmp = self._class_values_chunked(
+                    kind, kind_arr[:m], f_chunk, o_chunk, sign_arr[:m], su, sv, sl_chunk, int(lo), int(hi_idx),
+                    tab, tab_tmp,
+                )
+            else:
+                class_family_tasks(
+                    self.S, self.C, kind_arr[:m], f_chunk, o_chunk, sign_arr[:m],
+                    su, sv, self.laws, self.logpost, lo, hi_idx, tab,
+                )
+            tab += np.where(sl_chunk[:, 0, None, None] < 0, self.logw[None, :, None], 0.0)
+            tab += np.where(sl_chunk[:, 1, None, None] < 0, self.logw[None, None, :], 0.0)
+            if self.composition is not None:
+                tab += self._composition(kind, f_chunk, o_chunk, sign, sl_chunk, lo, hi_idx, fam_buf=fam_buf)
+            flat = tab.reshape(m, -1)  # unused entries are LOG_ZERO: no weight
+            top = flat.max(axis=1)
+            out[b_lo:b_hi] = top + np.log(np.exp(flat - top[:, None]).sum(axis=1))
+        return out
 
-    def _held(self, kind, family, other, sign, row):
+    def _held(self, kind, family, other, sign, row, *, fam_buf: np.ndarray | None = None):
         """float64 [T, types, types]: each task's sum over the samples it holds of their composition tables."""
         table = self.composition[row]
         if kind == SAMPLE:
             return table[family]
-        families, index = np.unique(family, return_inverse=True)
-        out = np.stack([table[self.members[f]].sum(axis=0) for f in families])[index.reshape(-1)]
+        family = np.asarray(family, dtype=np.int64).reshape(-1)
+        n_idx = len(family)
+        if n_idx == 0:
+            return np.empty((0,) + table.shape[1:], dtype=table.dtype)
+        if fam_buf is None:
+            if n_idx == 1 and kind != FAMILY_FAMILY:
+                out = table[self.members[int(family[0])]].sum(axis=0)[None]
+                if kind == FAMILY_SAMPLE:
+                    out = out + sign * table[other]
+                return out
+            other_idx = np.asarray(other, dtype=np.int64).reshape(-1) if kind == FAMILY_FAMILY else None
+            buf = self._prepare_held_buf(table, family, other_idx)
+        else:
+            buf = fam_buf
+        out = buf[family]
         if kind == FAMILY_SAMPLE:
             out = out + sign * table[other]
         elif kind == FAMILY_FAMILY:
-            families, index = np.unique(other, return_inverse=True)
-            out = out + np.stack([table[self.members[g]].sum(axis=0) for g in families])[index.reshape(-1)]
+            out = out + buf[other]
         return out
 
-    def _composition(self, kind, family, other, sign, slots, lo, hi):
+    def _composition(self, kind, family, other, sign, slots, lo, hi, *, fam_buf: np.ndarray | None = None):
         """float64 [T, K, K]: what the held samples' ancestry along the map says about each class pair of the
         task's slots (a latent slot: each class's transmitted share; a sequenced slot: its sample's)."""
-        held = self._held(kind, family, other, sign, self.span[(int(lo), int(hi))])
+        held = self._held(kind, family, other, sign, self.span[(int(lo), int(hi))], fam_buf=fam_buf)
         u = np.where(slots[:, 0, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 0], 0)][:, None])
         v = np.where(slots[:, 1, None] < 0, self.class_type[None, :], self.sample_type[np.maximum(slots[:, 1], 0)][:, None])
         return held[np.arange(len(family))[:, None, None], u[:, :, None], v[:, None, :]]
@@ -172,20 +491,41 @@ class _Partition:
     def class_half_sib_gains(self, first, second):
         """float64 [T]: the half-sib link gains of latent families first[t], second[t] (one shared latent parent,
         each of the three parents marginal over its own class), over all sites."""
-        first, second = np.array(first, dtype=np.int64).reshape(-1), np.array(second, dtype=np.int64).reshape(-1)
-        if not len(first):
+        first = np.asarray(first, dtype=np.int64).reshape(-1)
+        second = np.asarray(second, dtype=np.int64).reshape(-1)
+        n = len(first)
+        if not n:
             return np.empty(0)
         classes = self.laws.shape[0]
-        tables = np.empty((len(first), classes, classes, classes))
-        class_half_sib_tasks(self.S, first, second, self.laws, 0, self.M, tables)
-        tables += (self.logw[:, None, None] + self.logw[None, :, None] + self.logw[None, None, :])[None]
-        if self.composition is not None:
-            latent = np.full((len(first), 2), -1, dtype=np.int64)
-            tables += self._composition(FAMILY, first, first, 1.0, latent, 0, self.M)[:, :, :, None]
-            tables += self._composition(FAMILY, second, second, 1.0, latent, 0, self.M)[:, :, None, :]
-        tables = tables.reshape(len(first), -1)
-        top = tables.max(axis=1)
-        return top + np.log(np.exp(tables - top[:, None]).sum(axis=1)) - self.ll[first] - self.ll[second]
+        step = min(n, self._class_batch((2 if self._chunked_class else 1) * classes * classes * classes))
+        tables = np.empty((step, classes, classes, classes))
+        tab_tmp: np.ndarray | None = None
+        prior3 = (self.logw[:, None, None] + self.logw[None, :, None] + self.logw[None, None, :])[None]
+        latent = np.full((step, 2), -1, dtype=np.int64) if self.composition is not None else None
+        fam_buf = None
+        if n > step and self.composition is not None:
+            fam_buf = self._prepare_held_buf(self.composition[self.span[(0, self.M)]], first, second)
+        out = np.empty(n, dtype=np.float64)
+        for b_lo in range(0, n, step):
+            b_hi = min(n, b_lo + step)
+            m = b_hi - b_lo
+            f_chunk = np.require(first[b_lo:b_hi], dtype=np.int64, requirements=("C", "W"))
+            s_chunk = np.require(second[b_lo:b_hi], dtype=np.int64, requirements=("C", "W"))
+            tab = tables[:m]
+            if self._chunked_class:
+                tab_tmp = self._class_half_sib_chunked(f_chunk, s_chunk, tab, tab_tmp)
+            else:
+                class_half_sib_tasks(self.S, f_chunk, s_chunk, self.laws, 0, self.M, tab)
+            tab += prior3
+            if self.composition is not None:
+                assert latent is not None
+                lat = latent[:m]
+                tab += self._composition(FAMILY, f_chunk, f_chunk, 1.0, lat, 0, self.M, fam_buf=fam_buf)[:, :, :, None]
+                tab += self._composition(FAMILY, s_chunk, s_chunk, 1.0, lat, 0, self.M, fam_buf=fam_buf)[:, :, None, :]
+            flat = tab.reshape(m, -1)
+            top = flat.max(axis=1)
+            out[b_lo:b_hi] = top + np.log(np.exp(flat - top[:, None]).sum(axis=1)) - self.ll[f_chunk] - self.ll[s_chunk]
+        return out
 
     def class_pair_entries(self, first, second):
         """float64 [T]: the latent full-sib merge gain of each family pair when positive and above its half-sib link
@@ -210,7 +550,10 @@ class _Partition:
             if u >= 0 and v >= 0:
                 continue
             table = np.empty((classes if u < 0 else 1, classes if v < 0 else 1))
-            class_family_table(self.S[f], self.S[f], 0.0, u, v, self.laws, self.logpost, 0, self.M, table)
+            if self._chunked_class:
+                self._class_family_table_chunked(int(f), u, v, table)
+            else:
+                class_family_table(self.S[f], self.S[f], 0.0, u, v, self.laws, self.logpost, 0, self.M, table)
             if self.composition is not None:
                 table += self._composition(
                     FAMILY, np.asarray([f]), np.asarray([f]), 1.0, np.asarray([[u, v]]), 0, self.M
@@ -281,6 +624,8 @@ class _Partition:
 
     def own_sum(self, f):
         """Detach child terms or a saved start sum before an in-place update."""
+        if self._chunked_class:
+            return
         if self.shared_sum[f]:
             self.S[f] = self.S[f].copy()
             self.shared_sum[f] = False
@@ -291,6 +636,8 @@ class _Partition:
         A singleton's child terms already are its sum (family_terms emits +0 at neutral cells). Borrow that row;
         multi-member rows are owned. Slice only the non-reduced site axis so NumPy adds members in the same order.
         """
+        if self._chunked_class:
+            return
         members = self.members[f]
         if len(members) == 1:
             self.S[f] = self.C[members[0]]
@@ -324,8 +671,9 @@ class _Partition:
             f = self.free.pop()
             self.members[f] = [c]
             self.slots[f] = -1
-            self.S[f] = self.C[c]
-            self.shared_sum[f] = True
+            if not self._chunked_class:
+                self.S[f] = self.C[c]
+                self.shared_sum[f] = True
             self.of[c] = f
             self.ll[f] = self.solo[c]
             self.touch(f)
@@ -351,8 +699,9 @@ class _Partition:
         f = int(self.of[c])
         self.members[f].remove(c)
         if self.members[f]:
-            self.own_sum(f)
-            self.S[f] -= self.C[c]
+            if not self._chunked_class:
+                self.own_sum(f)
+                self.S[f] -= self.C[c]
             self.ll[f] = self.score(f)
             self.touch(f)
         else:
@@ -361,8 +710,9 @@ class _Partition:
             return self.new_family([c])
         self.members[g].append(c)
         self.members[g].sort(key=lambda c: -self.evidence_rank[c])
-        self.own_sum(g)
-        self.S[g] += self.C[c]
+        if not self._chunked_class:
+            self.own_sum(g)
+            self.S[g] += self.C[c]
         self.of[c] = g
         self.ll[g] = self.score(g)
         self.touch(g)
@@ -372,8 +722,9 @@ class _Partition:
         for c in self.members[g]:
             self.of[c] = f
         self.members[f] = sorted(self.members[f] + self.members[g], key=lambda c: -self.evidence_rank[c])
-        self.own_sum(f)
-        self.S[f] += self.S[g]
+        if not self._chunked_class:
+            self.own_sum(f)
+            self.S[f] += self.S[g]
         self._release(g)
         self.slots[f] = parents
         self.ll[f] = self.score(f)
@@ -385,9 +736,16 @@ class _Partition:
         kept = None
         if keep:
             live = self.live()
-            self.shared_sum[live] = True
+            if self._chunked_class:
+                saved_s = {
+                    int(f): (tuple(self.members[f]), (int(self.slots[f, 0]), int(self.slots[f, 1])))
+                    for f in live
+                }
+            else:
+                self.shared_sum[live] = True
+                saved_s = {int(f): self.S[f] for f in live}
             kept = dict(
-                S={int(f): self.S[f] for f in live},
+                S=saved_s,
                 version=self.version.copy(),
                 join={int(f): self.join[f].copy() for f in live},
                 join_at={int(f): self.join_at[f].copy() for f in live},
@@ -421,7 +779,12 @@ class _Partition:
         self.ll[live] = scores
         for f in live:
             saved = kept["S"].get(int(f)) if kept is not None else None
-            if saved is not None and np.array_equal(saved.view(np.int64), self.S[f].view(np.int64)):
+            same = (
+                saved == (tuple(self.members[f]), (int(self.slots[f, 0]), int(self.slots[f, 1])))
+                if self._chunked_class
+                else (saved is not None and np.array_equal(saved.view(np.int64), self.S[f].view(np.int64)))
+            )
+            if same:
                 # the same members, slots and sums as at the snapshot: what was kept for that version still holds
                 self.version[f] = kept["version"][f]
                 self.join[f] = kept["join"][f]
@@ -563,29 +926,89 @@ class _Partition:
         if not len(rows):
             return
         if self.class_prior is not None:
-            # rl21: no screen; the estimates are the exact join gains of every sample, kept as such
+            # rl21: no screen; the estimates are the exact join gains of every sample, kept as such.
+            # Chunk rows so temporary repeat/tile/slots arrays stay bounded alongside class_values' table batching.
+            row_step = max(1, self._class_batch(self.laws.shape[0] ** 2) // max(1, self.N))
+            for r_lo in range(0, len(rows), row_step):
+                r_chunk = rows[r_lo : r_lo + row_step]
+                families = np.repeat(r_chunk, self.N)
+                exact = self.class_values(
+                    FAMILY_SAMPLE, families, np.tile(self.everyone, len(r_chunk)), 1.0, self.slots[families]
+                ).reshape(len(r_chunk), self.N) - self.ll[r_chunk][:, None]
+                self.estimate[r_chunk] = exact
+                self.estimate_at[r_chunk] = self.version[r_chunk]
+                self.join[r_chunk] = exact
+                self.join_at[r_chunk] = self.version[r_chunk][:, None]
+            return
+        budget = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES))
+        if self._samples_screen is not None or self.N * self.M * 44 <= budget:
+            if self._samples_screen is None:
+                n, G = np.empty((self.N, self.M)), np.empty((self.N, self.M, 9), dtype=np.float32)
+                sample_screen(self.C, n, G)
+                self._samples_screen = (n, G, n.sum(axis=1))
+            n, G, nsum = self._samples_screen
+            h, H = np.empty(self.M), np.empty((self.M, 9))
+            for g in rows:
+                u, v = self.slots[g]
+                family_screen(self.S[g], self.law(u), self.law(v), h, H)
+                join_screen(
+                    self.S[g], self.law(u), self.law(v), h, H, h.sum() - self.ll[g], self.C, n, G, nsum, self.estimate[g]
+                )
+                self.estimate_at[g] = self.version[g]
+            return
+        # AUDIT-05:153: avoid retaining persistent 44 N M sample screen arrays (n, G) above ANCESTRY_CHUNK_BYTES.
+        # Deduplicate so duplicate stale family IDs cannot double-accumulate chunked tails below.
+        rows = np.unique(rows)
+        # For 1-2 dirty rows, evaluate exact join_entries directly (no C_chunk copy, zero screen RAM, exact cache hit).
+        if len(rows) <= 2:
             families = np.repeat(rows, self.N)
-            exact = self.class_values(
-                FAMILY_SAMPLE, families, np.tile(self.everyone, len(rows)), 1.0, self.slots[families]
-            ).reshape(len(rows), self.N) - self.ll[rows][:, None]
+            samples = np.tile(self.everyone, len(rows))
+            exact_flat = np.empty(len(families), dtype=np.float64)
+            join_entries(self.S, self.C, self.slots, self.ll, self.logpi, self.logpost, families, samples, exact_flat)
+            exact = exact_flat.reshape(len(rows), self.N)
             self.estimate[rows] = exact
             self.estimate_at[rows] = self.version[rows]
             self.join[rows] = exact
             self.join_at[rows] = self.version[rows][:, None]
             return
-        if self._samples_screen is None:
-            n, G = np.empty((self.N, self.M)), np.empty((self.N, self.M, 9), dtype=np.float32)
-            sample_screen(self.C, n, G)
-            self._samples_screen = (n, G, n.sum(axis=1))
-        n, G, nsum = self._samples_screen
-        h, H = np.empty(self.M), np.empty((self.M, 9))
-        for g in rows:
-            u, v = self.slots[g]
-            family_screen(self.S[g], self.law(u), self.law(v), h, H)
-            join_screen(
-                self.S[g], self.law(u), self.law(v), h, H, h.sum() - self.ll[g], self.C, n, G, nsum, self.estimate[g]
-            )
-            self.estimate_at[g] = self.version[g]
+        # For >= 3 rows, chunk over sites so sample_screen is amortized across all rows in <= ANCESTRY_CHUNK_BYTES
+        # (C_chunk 72 + n_chunk 8 + G_chunk 36 = 116 B/cell).
+        step = max(1, min(self.M, budget // max(1, self.N * 116)))
+        c_buf = np.empty((self.N, step, 9), dtype=np.float64)
+        n_buf = np.empty((self.N, step), dtype=np.float64)
+        g_buf = np.empty((self.N, step, 9), dtype=np.float32)
+        h_buf = np.empty(step, dtype=np.float64)
+        H_buf = np.empty((step, 9), dtype=np.float64)
+        est_buf = np.empty(self.N, dtype=np.float64) if self.M > step else None
+        row_list = rows.tolist()
+        for lo in range(0, self.M, step):
+            hi = min(self.M, lo + step)
+            w = hi - lo
+            if w == step:
+                c_w, n_w, g_w, h_w, H_w = c_buf, n_buf, g_buf, h_buf, H_buf
+            else:
+                c_w = c_buf.ravel()[: self.N * w * 9].reshape(self.N, w, 9)
+                n_w = n_buf.ravel()[: self.N * w].reshape(self.N, w)
+                g_w = g_buf.ravel()[: self.N * w * 9].reshape(self.N, w, 9)
+                h_w = h_buf[:w]
+                H_w = H_buf[:w]
+            np.copyto(c_w, self.C[:, lo:hi])
+            sample_screen(c_w, n_w, g_w)
+            nsum_w = n_w.sum(axis=1)
+            for g in row_list:
+                u, v = self.slots[g]
+                s_w = np.ascontiguousarray(self.S[g][lo:hi])
+                au_w = np.ascontiguousarray(self.law(u)[lo:hi])
+                av_w = np.ascontiguousarray(self.law(v)[lo:hi])
+                family_screen(s_w, au_w, av_w, h_w, H_w)
+                base_w = float(h_w.sum()) - (float(self.ll[g]) if lo == 0 else 0.0)
+                if lo == 0:
+                    join_screen(s_w, au_w, av_w, h_w, H_w, base_w, c_w, n_w, g_w, nsum_w, self.estimate[g])
+                else:
+                    assert est_buf is not None
+                    join_screen(s_w, au_w, av_w, h_w, H_w, base_w, c_w, n_w, g_w, nsum_w, est_buf)
+                    self.estimate[g] += est_buf
+        self.estimate_at[rows] = self.version[rows]
 
     def sync_leave(self, samples):
         samples = np.asarray(samples, dtype=np.int64)
@@ -684,7 +1107,7 @@ class _Partition:
             if (key[0], key[1]) in current and (key[2], key[3]) in current
         }
 
-    def targets(self, c, exclude=()):
+    def targets(self, c, exclude=(), *, blocked_included: bool = False):
         """The live families sample c may move to: not its own, not ``exclude``, none it is a parent of or blocked
         from (best_placement's candidates, in family order)."""
         live = self.live()
@@ -698,8 +1121,9 @@ class _Partition:
             gi = int(g)
             if 0 <= gi < len(drop):
                 drop[gi] = True
-        for g in self.blocked_for(c):
-            drop[g] = True
+        if not blocked_included:
+            for g in self.blocked_for(c):
+                drop[g] = True
         keep = ~drop[live] & (self.slots[live, 0] != c) & (self.slots[live, 1] != c)
         return live[keep]
 
@@ -739,12 +1163,12 @@ class _Partition:
         if families:
             self.sync_pairs(np.concatenate(families), np.concatenate(columns))
 
-    def best_placement(self, c, exclude=()):
+    def best_placement(self, c, exclude=(), *, blocked_included: bool = False):
         """(gain, target) of moving c out of its family to its best valid other family or a new one (target -1): the
         change of the objective. A target whose sequenced parents descend from c is not valid. Join gains are
         evaluated exactly near the best only (the others cannot tie with it or exceed it; NaN here)."""
         leave = self.leave_gain(c)
-        targets = self.targets(c, exclude)
+        targets = self.targets(c, exclude, blocked_included=blocked_included)
         self.sync_estimates(targets)
         near = self.near_best(c, targets)
         self.sync_pairs(targets[near], np.full(int(near.sum()), c, dtype=np.int64))

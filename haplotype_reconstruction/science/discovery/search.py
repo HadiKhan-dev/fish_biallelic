@@ -69,7 +69,7 @@ from .parameters import (
     SearchParameters,
 )
 from .residual_births import ResidualInputs
-from .shadows import merge_dropout_shadows, shadow_drop_candidates
+from .shadows import _score_key_digest, merge_dropout_shadows, shadow_drop_candidates
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -618,6 +618,7 @@ class SearchState:
     archive: _Archive
     beam_width: int
     exact_scores: int
+    seen_scored_keys: set[bytes]
     cache_hits: int
     residual_calls: int
     residual_rows: int
@@ -705,6 +706,7 @@ class SearchState:
         self.score_cache: _BoundedLRUCache = _BoundedLRUCache(
             SEARCH_CACHE_MAX_ENTRIES, SEARCH_SCORE_CACHE_BYTES, _panel_score_bytes
         )
+        self.seen_scored_keys: set[bytes] = set()
         self.scores: dict[int, PanelScore] = {}
         self.class_scores: dict[int, tuple[PanelScore, ...]] = {}
         self.scored_class_keys: dict[int, tuple[bytes, ...]] = {}
@@ -759,26 +761,32 @@ class SearchState:
                 continue
             group_scores: dict[bytes, PanelScore] = {}
             novel = []
+            novel_keys: set[bytes] = set()
+            unseen_count = 0
             for panel in group:
-                if panel.key in group_scores:
+                if panel.key in group_scores or panel.key in novel_keys:
                     continue
                 cached = self.score_cache.get(panel.key)
                 if cached is not None:
                     group_scores[panel.key] = cached
+                    self.seen_scored_keys.add(_score_key_digest(panel.key))
                 else:
                     novel.append(panel)
-            if novel and (stopped or (self.exact_scores >= backstop and self.exact_scores > 0)):
+                    novel_keys.add(panel.key)
+                    if _score_key_digest(panel.key) not in self.seen_scored_keys:
+                        unseen_count += 1
+            if unseen_count and (stopped or (self.exact_scores >= backstop and self.exact_scores > 0)):
                 self.omit(
                     "exact_score_ranked_truncation",
-                    len(novel),
+                    unseen_count,
                     f"K={k} leading NLL class",
                     token=keys,
                     kind="backstop",
                 )
                 stopped = True
                 continue
-            if self.exact_scores + len(novel) > 2 * backstop:
-                self.omit("exact_score_tie_class_at_budget", len(novel), f"K={k} leading NLL class", token=keys)
+            if self.exact_scores + unseen_count > 2 * backstop:
+                self.omit("exact_score_tie_class_at_budget", unseen_count, f"K={k} leading NLL class", token=keys)
                 omitted = stopped = True
                 continue
             self.cache_hits += len(group) - len(novel)
@@ -787,7 +795,8 @@ class SearchState:
             for score in scored:
                 group_scores[score.solution.key] = score
                 self.score_cache[score.solution.key] = score
-            self.exact_scores += len(novel)
+                self.seen_scored_keys.add(_score_key_digest(score.solution.key))
+            self.exact_scores += unseen_count
             values = tuple(group_scores[panel.key] for panel in group)
             finite_values = tuple(score for score in values if math.isfinite(score.log_score))
             if not finite_values:
@@ -1039,7 +1048,7 @@ class SearchState:
         tie decisions; only the diagnostic fit-schedule counts then count the refits too)."""
         return dict(
             state={
-                name: (value.copy() if isinstance(value, _BoundedLRUCache) else value)
+                name: (value.copy() if (isinstance(value, _BoundedLRUCache) or name == "seen_scored_keys") else value)
                 for name, value in vars(self).items()
                 if name not in _UNSAVED
             },
@@ -1061,7 +1070,11 @@ class SearchState:
             if name in cache_specs:
                 max_entries, max_bytes, sizer = cache_specs[name]
                 value = _BoundedLRUCache(max_entries, max_bytes, sizer, value)
+            elif name == "seen_scored_keys":
+                value = set(value)
             setattr(self, name, value)
+        if "seen_scored_keys" not in saved["state"]:
+            self.seen_scored_keys = {_score_key_digest(key) for key in self.score_cache}
         for name, value in saved["archive"].items():
             if name not in _ARCHIVE_UNSAVED:
                 setattr(self.archive, name, value)
@@ -1219,6 +1232,7 @@ def _search(
             screen_width=config.search.death_screen_width,
             exact_budget=max(24, config.search.exact_score_backstop(pre_merge_k)),
             omissions=shadow_omissions,
+            seen_scored_keys=forward.seen_scored_keys,
         )
         if shadow_omissions:
             omissions.extend(cast(list[Omission], shadow_omissions))

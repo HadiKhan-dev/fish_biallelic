@@ -6,6 +6,7 @@ no files, runtime configuration, clocks or live resource admission occur here.
 
 from __future__ import annotations
 
+import os
 import threading
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
@@ -95,6 +96,18 @@ def clear_macro_context_cache() -> None:
         _MACRO_CONTEXT_USED = 0
 
 
+def _reset_macro_context_after_fork() -> None:
+    """Reset the cache and lock in a forked child so a lock held in the parent cannot deadlock."""
+    global _MACRO_CONTEXT_LOCK, _MACRO_CONTEXT_CACHE, _MACRO_CONTEXT_USED
+    _MACRO_CONTEXT_LOCK = threading.Lock()
+    _MACRO_CONTEXT_CACHE = OrderedDict()
+    _MACRO_CONTEXT_USED = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_macro_context_after_fork)
+
+
 def _macro_context_index(l1_context: tuple[Any, ...]) -> tuple[list[int], list[Any], int]:
     """Return cached ``(starts, items, max_back)`` for an immutable ``l1_context`` tuple (GC-reuse-safe)."""
     global _MACRO_CONTEXT_USED
@@ -128,8 +141,13 @@ def _macro_context_index(l1_context: tuple[Any, ...]) -> tuple[list[int], list[A
 def macro_context(component, l1_context):
     """(groups, paths) of the component's L1 spans, or None: groups[u] = (first, end) component-local
     blocks of L1 span u (only fully contained spans; uncovered edges are allowed); paths[u] = the distinct L1 row
-    paths on that
-    span (stable order: refined L1 paths first). None at level 1 or when every span is one block."""
+    paths on that span (stable order: refined L1 paths first). None at level 1 or when every span is one block.
+
+    Pass an immutable ``tuple`` when querying many components against one shared context so the sorted
+    start-index cache serves each lookup in ``O(log |l1| + k)`` via ``bisect``. Mutable sequences (e.g.
+    ``list``, such as per-component pre-bucketed slices) are scanned linearly in ``O(|l1|)`` so in-place
+    mutations are never masked by stale cache entries.
+    """
     if l1_context is None:
         return None
     if isinstance(l1_context, tuple):
@@ -393,10 +411,11 @@ class _AttemptRecords:
     sequential driver would have) nor saved again (identical content is already stored); records from an
     earlier process are read as usual."""
 
-    def __init__(self, inner, scope="", saved=None, hidden=frozenset()):
+    def __init__(self, inner, scope="", saved=None, hidden=frozenset(), lock=None):
         self.inner, self.scope = inner, scope
         self.saved = set() if saved is None else saved
         self.hidden = hidden
+        self._lock = threading.Lock() if lock is None else lock
 
     def load(self, name):
         return None if (self.scope, name) in self.hidden else self.inner.load(name)
@@ -404,16 +423,19 @@ class _AttemptRecords:
     def save(self, name, payload):
         if (self.scope, name) in self.hidden:
             return None
-        self.saved.add((self.scope, name))
+        with self._lock:
+            self.saved.add((self.scope, name))
         return self.inner.save(name, payload)
 
     def scoped(self, sub, *, nthreads=None):
         return _AttemptRecords(
-            self.inner.scoped(sub, nthreads=nthreads), f"{self.scope}/{sub}", self.saved, self.hidden
+            self.inner.scoped(sub, nthreads=nthreads), f"{self.scope}/{sub}", self.saved, self.hidden, self._lock
         )
 
     def hiding(self):
-        return _AttemptRecords(self.inner, self.scope, set(), frozenset(self.saved))
+        with self._lock:
+            snapshot = frozenset(self.saved)
+        return _AttemptRecords(self.inner, self.scope, set(), snapshot)
 
 
 def _count_call(refinement: ComponentRefinement) -> CountCall:
@@ -651,6 +673,8 @@ def refine_component(
 
 def summarise(level, min_sites_per_bin, refinements, elapsed_seconds) -> LevelSummary:
     """The level census from its components' refinements."""
+    # All components of this level have completed; release strong references to l1_context tuples (T2-64).
+    clear_macro_context_cache()
     fits = nonconverged = replacements = 0
     without_sequence = sequence_rejected = hidden = weak = fallbacks = 0
     sweeps, frontiers, ambiguous = [], [], []

@@ -32,6 +32,10 @@ def rate_grid(low: float, high: float, points: int) -> np.ndarray:
     return np.exp(np.linspace(math.log(low), math.log(high), int(points)))
 
 
+# Cap per-thread (p0, diff) float64 cache at 32,768 units (512 KiB/thread, ~38 MiB at T=76; AUDIT-05:157).
+_UNIT_CACHE_LIMIT = 32_768
+
+
 @kernel(
     overloads="f64[2]:ro, i64[1]:ro*2, f64[1]*2",
     cache=True,
@@ -41,71 +45,135 @@ def rate_grid(low: float, high: float, points: int) -> np.ndarray:
 def _scan_pairs(units, first, second, log_likelihood, share):
     """For each grid pair (first[k] < second[k]): the maximised two-level log likelihood and its share pi.
 
-    Precomputes ``p0[u] = exp(-max(t, 0))``, ``diff[u] = exp(min(t, 0)) - p0[u]``, and ``m_base[u] = max(ui, uj)``
-    once per pair (overflow-safe and cancellation-free via ``expm1``), solves the strictly concave 1D root via
-    safeguarded Newton-bisection, and evaluates the final log-likelihood without extra ``exp()`` calls.
+    When ``n_units <= _UNIT_CACHE_LIMIT``, caches ``p0[u] = exp(-max(t, 0))`` and
+    ``diff[u] = exp(min(t, 0)) - p0[u]`` (omitting ``m_base``, recomputed inline in the final sum).
+    Above the limit, streams directly from ``units`` in O(1) per-thread scratch with identical arithmetic
+    and summation order (overflow-safe and cancellation-free via ``expm1``).
     """
     n_units = units.shape[0]
+    cache_ratios = n_units <= _UNIT_CACHE_LIMIT
     for k in prange(first.shape[0]):
         i = first[k]
         j = second[k]
         low = 1e-12
         high = 1.0 - 1e-12
-        p0 = np.empty(n_units, dtype=np.float64)
-        diff = np.empty(n_units, dtype=np.float64)
-        m_base = np.empty(n_units, dtype=np.float64)
         d_low = 0.0
         d_high = 0.0
-        for u in range(n_units):
-            ui = units[u, i]
-            uj = units[u, j]
-            t = uj - ui
-            if t > 0.0:
-                a0 = math.exp(-t)
-                df = -math.expm1(-t)
-                m_base[u] = uj
-            else:
-                a0 = 1.0
-                df = math.expm1(t)
-                m_base[u] = ui
-            p0[u] = a0
-            diff[u] = df
-            d_low += df / (a0 + low * df)
-            d_high += df / (a0 + high * df)
-        if d_low <= 0.0:
-            pi = low
-        elif d_high >= 0.0:
-            pi = high
-        else:
-            pi = 0.5 * (low + high)
-            for _ in range(60):
-                g = 0.0
-                h = 0.0
-                for u in range(n_units):
-                    q = diff[u] / (p0[u] + pi * diff[u])
-                    g += q
-                    h -= q * q
-                if g > 0.0:
-                    low = pi
-                elif g < 0.0:
-                    high = pi
+        if cache_ratios:
+            p0 = np.empty(n_units, dtype=np.float64)
+            diff = np.empty(n_units, dtype=np.float64)
+            for u in range(n_units):
+                t = units[u, j] - units[u, i]
+                if t > 0.0:
+                    a0 = math.exp(-t)
+                    df = -math.expm1(-t)
                 else:
-                    break
-                if high - low <= 1e-15:
-                    pi = 0.5 * (low + high)
-                    break
-                if h < 0.0:
-                    cand = pi - g / h
-                    if cand > low and cand < high:
-                        if abs(cand - pi) <= 1e-15:
-                            pi = cand
-                            break
-                        pi = cand
-                        continue
+                    a0 = 1.0
+                    df = math.expm1(t)
+                p0[u] = a0
+                diff[u] = df
+                d_low += df / (a0 + low * df)
+                d_high += df / (a0 + high * df)
+            if d_low <= 0.0:
+                pi = low
+            elif d_high >= 0.0:
+                pi = high
+            else:
                 pi = 0.5 * (low + high)
-        total = 0.0
-        for u in range(n_units):
-            total += m_base[u] + math.log(p0[u] + pi * diff[u])
+                for _ in range(60):
+                    g = 0.0
+                    h = 0.0
+                    for u in range(n_units):
+                        q = diff[u] / (p0[u] + pi * diff[u])
+                        g += q
+                        h -= q * q
+                    if g > 0.0:
+                        low = pi
+                    elif g < 0.0:
+                        high = pi
+                    else:
+                        break
+                    if high - low <= 1e-15:
+                        pi = 0.5 * (low + high)
+                        break
+                    if h < 0.0:
+                        cand = pi - g / h
+                        if cand > low and cand < high:
+                            if abs(cand - pi) <= 1e-15:
+                                pi = cand
+                                break
+                            pi = cand
+                            continue
+                    pi = 0.5 * (low + high)
+            total = 0.0
+            for u in range(n_units):
+                ui = units[u, i]
+                uj = units[u, j]
+                m_u = uj if uj > ui else ui
+                total += m_u + math.log(p0[u] + pi * diff[u])
+        else:
+            for u in range(n_units):
+                t = units[u, j] - units[u, i]
+                if t > 0.0:
+                    a0 = math.exp(-t)
+                    df = -math.expm1(-t)
+                else:
+                    a0 = 1.0
+                    df = math.expm1(t)
+                d_low += df / (a0 + low * df)
+                d_high += df / (a0 + high * df)
+            if d_low <= 0.0:
+                pi = low
+            elif d_high >= 0.0:
+                pi = high
+            else:
+                pi = 0.5 * (low + high)
+                for _ in range(60):
+                    g = 0.0
+                    h = 0.0
+                    for u in range(n_units):
+                        t = units[u, j] - units[u, i]
+                        if t > 0.0:
+                            a0 = math.exp(-t)
+                            df = -math.expm1(-t)
+                        else:
+                            a0 = 1.0
+                            df = math.expm1(t)
+                        q = df / (a0 + pi * df)
+                        g += q
+                        h -= q * q
+                    if g > 0.0:
+                        low = pi
+                    elif g < 0.0:
+                        high = pi
+                    else:
+                        break
+                    if high - low <= 1e-15:
+                        pi = 0.5 * (low + high)
+                        break
+                    if h < 0.0:
+                        cand = pi - g / h
+                        if cand > low and cand < high:
+                            if abs(cand - pi) <= 1e-15:
+                                pi = cand
+                                break
+                            pi = cand
+                            continue
+                    pi = 0.5 * (low + high)
+            total = 0.0
+            for u in range(n_units):
+                ui = units[u, i]
+                uj = units[u, j]
+                t = uj - ui
+                if t > 0.0:
+                    a0 = math.exp(-t)
+                    df = -math.expm1(-t)
+                    m_u = uj
+                else:
+                    a0 = 1.0
+                    df = math.expm1(t)
+                    m_u = ui
+                total += m_u + math.log(a0 + pi * df)
         log_likelihood[k] = total
         share[k] = pi
 
@@ -150,7 +218,7 @@ def two_level_rate(units: np.ndarray, cells: int, grid: np.ndarray, fallback: fl
     else:
         log_likelihood = np.empty(len(first))
         share = np.empty(len(first))
-        frozen = units.copy()
+        frozen = units.view()
         frozen.flags.writeable = False
         first.flags.writeable = False
         second.flags.writeable = False

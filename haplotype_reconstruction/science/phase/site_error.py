@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from heapq import heappop, heappush
 import math
 from dataclasses import dataclass
 
@@ -48,24 +49,18 @@ class SiteErrorFit:
     gain: float
 
 
-def _project(painting, positions, *, components=None):
-    """(weights float64 [N, L, 3], redraw float): each cell's painted dosage masses (dosage 0, 1, 2) and the
-    uniform redraw weight ``painting.robustness_epsilon`` of a painted genotype (4.36).
+# Bound per-worker _project / _score sample scratch (~3.9 MiB/worker at SITE_ERROR_BATCH=384, P=4 vs ~146 MiB).
+_SITE_ERROR_SAMPLE_CHUNK = 64
 
-    The painting's label posterior, not its release: at the site's bin each stored top faithful pair {x, y}
-    (pair_states / pair_masses) whose two states have known alleles on the original panel (the common allele of each
-    state's rows; BACKGROUND unknown) is painted dosage a(x) + a(y), and ``weights`` sums the masses painted 0, 1 and
-    2. The rest of the bin's posterior, 1 - weights.sum(-1) (pairs with an unknown allele, and the remainder 1 - the
-    stored top masses: other pairs and every panel-error state), has an unknown painted dosage (_score). A painted
-    genotype departs to the cohort law with the painting's outlier rate (redraw = eps).
-    """
-    shape = (len(painting.sample_ids), len(positions))
-    weights = np.zeros((*shape, 3))
+
+def _project_hits(painting, positions, *, components=None):
+    """Precompute ``(component, bins, sites, state_alleles)`` overlap tuples once per site block."""
     n_pos = len(positions)
     if not n_pos:
-        return weights, float(painting.robustness_epsilon)
+        return []
     pos_lo = positions[0]
     pos_hi = positions[-1]
+    hits = []
     for component in painting.components if components is None else components:
         if not component.bins.n_bins:
             continue
@@ -93,16 +88,53 @@ def _project(painting, positions, *, components=None):
         bins = np.searchsorted(component.bins.edges, positions[sites], side="right") - 1
         inside = (bins >= 0) & (bins < component.bins.n_bins)
         bins, sites, columns = bins[inside], sites[inside], columns[inside] + left
+        if not len(sites):
+            continue
         state_alleles = _state_alleles(component.states, panel.released[:, columns], component.states.n_states)
-        pairs = np.asarray(component.pair_states[:, bins], dtype=np.int64)
-        masses = np.where(np.asarray(component.eligible, dtype=bool)[:, None, None],
-                          np.asarray(component.pair_masses[:, bins], dtype=np.float64), 0.0)
+        hits.append((component, bins, sites, state_alleles))
+    return hits
+
+
+def _fill_projected_weights(hits, weights, s0: int, s1: int, dst_offset: int) -> None:
+    """Populate ``weights[dst_offset : dst_offset + (s1 - s0)]`` for sample slice ``[s0, s1)``."""
+    sl = slice(s0, s1)
+    dst = slice(dst_offset, dst_offset + (s1 - s0))
+    for component, bins, sites, state_alleles in hits:
+        elig_c = np.asarray(component.eligible[sl], dtype=bool)
+        if not np.any(elig_c):
+            weights[dst, sites, :] = 0.0
+            continue
+        pairs = np.asarray(component.pair_states[sl, bins])
+        masses = np.where(elig_c[:, None, None], np.asarray(component.pair_masses[sl, bins], dtype=np.float64), 0.0)
         site = np.arange(len(sites))[None, :, None]
         first, second = state_alleles[pairs[..., 0], site], state_alleles[pairs[..., 1], site]
         dosage = np.where((first >= 0) & (second >= 0), first + second, -1)
         for value in range(3):
-            weights[:, sites, value] = np.where(dosage == value, masses, 0.0).sum(axis=2)
+            weights[dst, sites, value] = np.where(dosage == value, masses, 0.0).sum(axis=2)
+
+
+def _project(painting, positions, *, components=None):
+    """(weights float64 [N, L, 3], redraw float): each cell's painted dosage masses (dosage 0, 1, 2) and the
+    uniform redraw weight ``painting.robustness_epsilon`` of a painted genotype (4.36).
+
+    The painting's label posterior, not its release: at the site's bin each stored top faithful pair {x, y}
+    (pair_states / pair_masses) whose two states have known alleles on the original panel (the common allele of each
+    state's rows; BACKGROUND unknown) is painted dosage a(x) + a(y), and ``weights`` sums the masses painted 0, 1 and
+    2. The rest of the bin's posterior, 1 - weights.sum(-1) (pairs with an unknown allele, and the remainder 1 - the
+    stored top masses: other pairs and every panel-error state), has an unknown painted dosage (_score). A painted
+    genotype departs to the cohort law with the painting's outlier rate (redraw = eps).
+    """
+    n_samples = len(painting.sample_ids)
+    weights = np.zeros((n_samples, len(positions), 3))
+    hits = _project_hits(painting, positions, components=components)
+    if hits and n_samples > 0:
+        step = max(1, int(_SITE_ERROR_SAMPLE_CHUNK))
+        for s0 in range(0, n_samples, step):
+            _fill_projected_weights(hits, weights, s0, min(n_samples, s0 + step), s0)
     return weights, float(painting.robustness_epsilon)
+
+
+_DEFAULT_PROJECT = _project
 
 
 @kernel(overloads=_OVERLOADS["_lse3"], cache=True, inline="always", nogil=True)
@@ -402,29 +434,53 @@ def _score(ref, alt, error, balance, inverse, weights, redraw, cohort, eligible,
     reads. A cell painted homozygote d with mass 1 has the ratio L1_d / L0_d exactly; a cell without painted
     homozygote mass is skipped. ``miss`` [L]: the sites' allele-loss rates (refit fr09; None or 0: the clean law),
     applied to both hypotheses."""
-    ref_a = np.ascontiguousarray(ref, dtype=np.int64)
-    alt_a = np.ascontiguousarray(alt, dtype=np.int64)
+    ref_raw = np.asarray(ref)
+    alt_raw = np.asarray(alt)
+    n_samples, n_sites = int(ref_raw.shape[0]), int(ref_raw.shape[1])
     err_a = np.ascontiguousarray(error, dtype=np.float64)
     bal_a = np.ascontiguousarray(balance, dtype=np.float64)
-    w_a = np.ascontiguousarray(weights, dtype=np.float64)
     rd_raw = np.asarray(redraw, dtype=np.float64)
-    rd_a = (
-        np.ascontiguousarray(rd_raw.reshape(1, 1), dtype=np.float64)
-        if rd_raw.ndim == 0
-        else np.ascontiguousarray(rd_raw, dtype=np.float64)
+    rd_scalar = np.ascontiguousarray(rd_raw.reshape(1, 1), dtype=np.float64) if rd_raw.ndim == 0 else None
+    rd_b = (
+        None
+        if rd_scalar is not None
+        else (rd_raw if rd_raw.shape == (n_samples, n_sites) else np.broadcast_to(rd_raw, (n_samples, n_sites)))
     )
-    coh_a = np.ascontiguousarray(np.broadcast_to(cohort, (*ref_a.shape, 3)), dtype=np.float64)
+    coh_b = np.broadcast_to(np.asarray(cohort, dtype=np.float64), (n_samples, n_sites, 3))
     el_a = np.ascontiguousarray(eligible, dtype=np.bool_)
     rates_a = np.ascontiguousarray(rates, dtype=np.float64)
     miss_a = (
-        np.zeros(ref_a.shape[1], dtype=np.float64)
+        np.zeros(n_sites, dtype=np.float64)
         if miss is None
         else np.ascontiguousarray(miss, dtype=np.float64)
     )
-    return _score_kernel(
-        ref_a, alt_a, err_a, bal_a, float(inverse), w_a, rd_a, coh_a, el_a, rates_a,
-        float(allele_misread), miss_a, float(homozygote_factor),
-    )
+    step = max(1, int(_SITE_ERROR_SAMPLE_CHUNK))
+    if n_samples <= step:
+        return _score_kernel(
+            np.ascontiguousarray(ref_raw, dtype=np.int64),
+            np.ascontiguousarray(alt_raw, dtype=np.int64),
+            err_a, bal_a, float(inverse),
+            np.ascontiguousarray(weights, dtype=np.float64),
+            rd_scalar if rd_scalar is not None else np.require(rd_b, dtype=np.float64, requirements=("C", "W")),
+            np.ascontiguousarray(coh_b, dtype=np.float64),
+            el_a, rates_a, float(allele_misread), miss_a, float(homozygote_factor),
+        )
+    out = np.zeros((n_sites, 2, int(rates_a.shape[0])), dtype=np.float64)
+    for s0 in range(0, n_samples, step):
+        s1 = min(n_samples, s0 + step)
+        el_s = el_a[s0:s1]
+        if not np.any(el_s):
+            continue
+        out += _score_kernel(
+            np.ascontiguousarray(ref_raw[s0:s1], dtype=np.int64),
+            np.ascontiguousarray(alt_raw[s0:s1], dtype=np.int64),
+            err_a[s0:s1], bal_a[s0:s1], float(inverse),
+            np.ascontiguousarray(weights[s0:s1], dtype=np.float64),
+            rd_scalar if rd_scalar is not None else np.require(rd_b[s0:s1], dtype=np.float64, requirements=("C", "W")),
+            np.ascontiguousarray(coh_b[s0:s1], dtype=np.float64),
+            el_s, rates_a, float(allele_misread), miss_a, float(homozygote_factor),
+        )
+    return out
 
 
 @kernel(overloads=_OVERLOADS["_solve_mode_and_prep"], cache=True, nogil=True)
@@ -917,23 +973,77 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
         key=lambda item: (item[0], item[1], item[2]),
     )
     comp_disjoint = all(indexed[i][0] > indexed[i - 1][1] for i in range(1, len(indexed)))
+    block_comps = None
     if comp_disjoint:
         comp_starts = [item[0] for item in indexed]
         comp_ends = [item[1] for item in indexed]
         comp_objs = [item[3] for item in indexed]
+    else:
+        # Single sweep-line pass over ascending block intervals preserving original component index order.
+        block_comps = []
+        active = []
+        cur = 0
+        n_comp = len(indexed)
+        for block in blocks:
+            b_lo = int(positions[block.start])
+            b_hi = int(positions[block.stop - 1])
+            while cur < n_comp and indexed[cur][0] <= b_hi:
+                _, c_end, c_idx, comp = indexed[cur]
+                cur += 1
+                if c_end >= b_lo:
+                    heappush(active, (c_end, c_idx, comp))
+            while active and active[0][0] < b_lo:
+                heappop(active)
+            if len(active) <= 1:
+                block_comps.append(tuple(item[2] for item in active))
+            else:
+                block_comps.append(tuple(item[2] for item in sorted(active, key=lambda item: item[1])))
+    miss_arr = None if miss is None else np.asarray(miss)
+    n_samples = len(painting.sample_ids)
+    elig_arr = np.asarray(eligible, dtype=bool)
+    redraw_val = float(painting.robustness_epsilon)
+    broadcast_cohort = isinstance(cohort, np.ndarray) and cohort.ndim == 3 and cohort.shape[0] == 1 and n_samples > 1
+    sample_step = max(1, int(_SITE_ERROR_SAMPLE_CHUNK))
 
     def score(block):
+        pos_b = positions[block]
         if comp_disjoint:
-            c_lo = bisect_left(comp_ends, int(positions[block.start]))
-            c_hi = bisect_right(comp_starts, int(positions[block.stop - 1]), c_lo)
-            weights, redraw = _project(painting, positions[block], components=comp_objs[c_lo:c_hi])
+            c_lo = bisect_left(comp_ends, int(pos_b[0]))
+            c_hi = bisect_right(comp_starts, int(pos_b[-1]), c_lo)
+            comps_b = comp_objs[c_lo:c_hi]
         else:
-            weights, redraw = _project(painting, positions[block])
-        ref, alt = counts[:, block].transpose(2, 0, 1)
+            assert block_comps is not None
+            comps_b = block_comps[block.start // SITE_ERROR_BATCH]
+        if n_samples <= sample_step or _project is not _DEFAULT_PROJECT:
+            weights_full, redraw_b = _project(painting, pos_b, components=comps_b)
+            hits = ()
+        else:
+            weights_full, redraw_b = None, redraw_val
+            hits = _project_hits(painting, pos_b, components=comps_b)
         columns = np.arange(block.start, block.stop, dtype=np.int64)
-        law = dosage_frequencies(gather_laws(cohort, columns))
-        scores = _score(ref, alt, error, balance, inverse, weights, redraw, law, eligible, rates, painting.allele_misread,
-                        None if miss is None else np.asarray(miss)[block], homozygote_factor)
+        miss_b = None if miss_arr is None else miss_arr[block]
+        law_shared = dosage_frequencies(gather_laws(cohort, columns, samples=slice(0, 1))) if broadcast_cohort else None
+        scores = np.zeros((len(pos_b), 2, len(rates)), dtype=np.float64)
+        rd_arr = np.asarray(redraw_b) if (weights_full is not None and not np.isscalar(redraw_b)) else None
+        for s0 in range(0, n_samples, sample_step):
+            s1 = min(n_samples, s0 + sample_step)
+            elig_s = elig_arr[s0:s1]
+            if not np.any(elig_s):
+                continue
+            sl = slice(s0, s1)
+            if weights_full is not None:
+                w_s = weights_full[sl]
+            else:
+                w_s = np.zeros((s1 - s0, len(pos_b), 3), dtype=np.float64)
+                if hits:
+                    _fill_projected_weights(hits, w_s, s0, s1, 0)
+            ref_s, alt_s = counts[sl, block].transpose(2, 0, 1)
+            law_s = law_shared if law_shared is not None else dosage_frequencies(gather_laws(cohort, columns, samples=sl))
+            rd_s = rd_arr[sl] if (rd_arr is not None and rd_arr.ndim >= 2 and rd_arr.shape[0] == n_samples) else redraw_b
+            scores += _score(
+                ref_s, alt_s, error[sl], balance[sl], inverse, w_s, rd_s, law_s, elig_s, rates,
+                painting.allele_misread, miss_b, homozygote_factor,
+            )
         norm = logsumexp(scores, axis=(1, 2))
         log_bayes[block] = norm - np.log(2 * len(rates))
         conditional = np.exp(scores - norm[:, None, None])

@@ -10,8 +10,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ...contracts.contigs import AnalysisContigs
-from ...core.concurrency import threaded_each
 from ...core.errors import InputError, InvariantError
 from ...science.painting.parameters import (
     CONTAMINATION_ALPHA_FLOOR,
@@ -26,9 +24,13 @@ from ..record_support import (
     DerivationCache,
     RecordReader,
     dict_reader,
+    has_contig,
     included_contigs,
     result_reader_if_present,
+    scoped_map,
     stage_derivation,
+    stamp_contigs,
+    stamp_scope,
     validated_contig,
 )
 
@@ -89,6 +91,8 @@ def Reader(identity: str, product: str, key: str, schema: int = SCHEMA) -> Recor
 
 
 _EXPECTED: DerivationCache[RecordReader[dict[str, Any]]] = DerivationCache()
+_RUN_KEYS = ("observation", "relatedness/families", "painting/calibration")
+_CONTIG_KEYS = ("input/payload", "evidence", "assembly/final", "painting")
 
 
 def expected(
@@ -96,14 +100,19 @@ def expected(
 ) -> RecordReader[dict[str, Any]]:
     """Rebuild the identity from the checked published painting and evidence requests (cells) or every analysed
     contig's cells (the decision); never read it from the product's own envelope."""
-    bound_contig = contig if contig is not None and contig in manifest.get("contigs", ()) else None
+    from ..relatedness.working_map import infers_rate
+
+    bound_contig = contig if has_contig(manifest, contig) else None
+    stamped = stamp_contigs(manifest, include_excluded=infers_rate(manifest))
     found = _EXPECTED.get_or_compute(
         store,
         manifest,
         (product, contig),
         lambda: _derive_expected(store, manifest, product=product, contig=contig),
         contig=bound_contig,
-        contigs=included_contigs(manifest),
+        contigs=stamped,
+        run_keys=_RUN_KEYS,
+        contig_keys=_CONTIG_KEYS,
     )
     assert found is not None
     return found
@@ -119,16 +128,18 @@ def _derive_expected(
     policy = NumericalPolicy(**manifest["numerical_policy"])
     if product == "cells":
         contig = validated_contig(manifest, contig, "contamination")
-        painting = painting_records.result_reader(
-            store, manifest, product="painting", contig=contig, panels=False, emissions=False
-        )
-        evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+        with stamp_scope():
+            painting = painting_records.result_reader(
+                store, manifest, product="painting", contig=contig, panels=False, emissions=False
+            )
+            evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
         if painting is None or evidence is None:
             raise InvariantError(f"{contig}: contamination cells require the published painting and evidence")
         return Reader(cells_derivation(painting.identity, evidence.identity, numerical_policy=policy), product, CELLS)
     if product == "contamination":
-        contigs = AnalysisContigs.from_manifest(manifest).included
-        identities = threaded_each(lambda c: expected(store, manifest, product="cells", contig=c).identity, contigs)
+        contigs = included_contigs(manifest)
+        with stamp_scope():
+            identities = scoped_map(lambda c: expected(store, manifest, product="cells", contig=c).identity, contigs)
         return Reader(
             derivation(dict(zip(contigs, identities, strict=True)), numerical_policy=policy),
             product,

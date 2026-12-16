@@ -33,19 +33,38 @@ from ...contracts.selection import PackedFit, PackedPanel, RoundTrace, SearchOut
 from ...core.digest import array_digest, json_digest
 from ...core.errors import InvariantError
 from ...core.progress import Progress
-from ...core.ties import TieCounter, census, census_enabled, fixed_policy, improves, tie_classes
+from ...core.ties import (
+    BOUNDARY_GUARD,
+    WIDE_CLASS_QUANTA,
+    TieCounter,
+    census,
+    census_enabled,
+    fixed_policy,
+    improves,
+    reverse_conventions,
+    tie_classes,
+)
 from .diagnostics import CensusSink
 from .fit import PathFit, _batch_halve_size, canonical, fit_fixed, fit_posteriors, unique_rows
 from .objective import ContextFounders, ContextScreen, coded_regularizer, regularizer, selection_objective
 from .parameters import (
+    BANK_FIT_K_EXTRA,
+    BANK_FIT_K_FACTOR,
+    BATCH_SNAPS_MAX_CALLS,
+    BATCH_SNAPS_MAX_STEPS,
     BATCH_START_ROUND,
+    BATCH_TRIAL_MAX_STEPS,
     CONSENSUS_CENSUS_WINDOW,
     CONSENSUS_TIE,
     DECISION_MOTION,
     KIND_ORDER,
     MERGE_EXACT_CODES_PER_ROUND,
     PROPOSAL_FREQUENCY_TIE,
+    SNAP_MAX_ITERATIONS,
+    TIED_MOVE_MAX_CANDIDATES,
+    TRAJECTORY_SELECTION_CAP,
     PathSearchParameters,
+    search_peak_founders,
 )
 from ..shared.copying_model import FLIPS, PathWorkspace, PreparedBlock, WorkspaceBuffers, log_likelihood
 
@@ -610,58 +629,152 @@ def double_removal_merges(
     np.fill_diagonal(rows, np.iinfo(np.int64).max)
     distance = _binary_hamming_distances(consensus, panel)
 
-    merge_rank: list | None = None
+    n_merges = len(merges)
+    rep_reverse = fixed_policy("selection.search.merge_representative", tolerance, reverse=reverse).reverse
+    use_rev = reverse_conventions(rep_reverse)
+    quantum = float(tolerance)
+    guard = BOUNDARY_GUARD * float(DECISION_MOTION)
+    wide_limit = WIDE_CLASS_QUANTA * quantum
 
-    def representative(members):
-        nonlocal merge_rank
-        members = sorted(set(members))
-        if len(members) == 1:
-            return members[0]
-        if merge_rank is None:
-            pr = _merge_panel_ranks(panel, merges) if panel_rank is None else panel_rank
-            groups: dict[int, list[int]] = {}
-            for m_idx, r_val in enumerate(pr):
-                groups.setdefault(r_val, []).append(m_idx)
-            if len(groups) == len(merges):
-                merge_rank = pr
-            else:
-                # Only merges sharing identical panel bytes compare frequency bytes; MSD radix keeps O(K^3) total.
-                merge_rank = [(pr[m_idx], 0) for m_idx in range(len(merges))]
-                for group in groups.values():
-                    if len(group) > 1:
-                        gbytes = [merges[m_idx][1].tobytes() for m_idx in group]
-                        sub = (
-                            _msd_bytes_ranks(gbytes)
-                            if len({len(item) for item in gbytes}) == 1
-                            else _dense_ranks(gbytes)
-                        )
-                        for m_idx, sr in zip(group, sub, strict=True):
-                            merge_rank[m_idx] = (pr[m_idx], sr)
-        classes = tie_classes(
-            [bounds[m] for m in members],
-            tolerance,
-            content=[merge_rank[m] for m in members],
-            descending=True,
-            motion=DECISION_MOTION,
-            reverse=fixed_policy("selection.search.merge_representative", tolerance, reverse=reverse).reverse,
-        )
+    merge_rank: list | None = None
+    sx: list[float] | None = None
+    sorted_all: list[int] | None = None
+    has_nan = False
+
+    def _ensure_sorted() -> None:
+        nonlocal merge_rank, sx, sorted_all, has_nan
+        if sorted_all is not None:
+            return
+        if not math.isfinite(quantum) or quantum <= 0.0:
+            raise ValueError("the tie quantum must be positive and finite")
+        pr = _merge_panel_ranks(panel, merges) if panel_rank is None else panel_rank
+        groups: dict[int, list[int]] = {}
+        for m_idx, r_val in enumerate(pr):
+            groups.setdefault(r_val, []).append(m_idx)
+        if len(groups) == n_merges:
+            merge_rank = pr
+        else:
+            # Only merges sharing identical panel bytes compare frequency bytes; MSD radix keeps O(K^3) total.
+            merge_rank = [(pr[m_idx], 0) for m_idx in range(n_merges)]
+            for group in groups.values():
+                if len(group) > 1:
+                    gbytes = [merges[m_idx][1].tobytes() for m_idx in group]
+                    sub = (
+                        _msd_bytes_ranks(gbytes)
+                        if len({len(item) for item in gbytes}) == 1
+                        else _dense_ranks(gbytes)
+                    )
+                    for m_idx, sr in zip(group, sub, strict=True):
+                        merge_rank[m_idx] = (pr[m_idx], sr)
+        sx = [-1.0 * float(bounds[m_idx]) for m_idx in range(n_merges)]
+        has_nan = any(math.isnan(v) for v in sx)
+        if has_nan:
+            sorted_all = sorted(
+                range(n_merges),
+                key=lambda m_idx: (math.isnan(sx[m_idx]), 0.0 if math.isnan(sx[m_idx]) else sx[m_idx], merge_rank[m_idx]),
+            )
+        else:
+            sorted_all = sorted(range(n_merges), key=lambda m_idx: (sx[m_idx], merge_rank[m_idx]))
+
+    def _pick_from_exact_iter(it) -> int:
+        assert sx is not None and merge_rank is not None
+        current = -1
+        boundary_count = 0
+        wide_classes = 0
+        previous = 0.0
+        start_value = 0.0
+        class0_wide = False
+        class0_count = 0
+        pos = 0
+        best_nw_m = -1
+        best_nw_rk = None
+        best_w_m = -1
+        best_w_rk = None
+        for m in it:
+            value = sx[m]
+            if has_nan and math.isnan(value):
+                raise ValueError("tie classes of NaN are undefined")
+            if pos and value != previous:
+                gap = value - previous
+                if math.isfinite(gap) and abs(gap - quantum) <= guard:
+                    boundary_count += 1
+            if pos == 0 or (value != previous and not (value - previous <= quantum)):
+                if pos:
+                    span = 0.0 if previous == start_value else previous - start_value
+                    if span > wide_limit:
+                        wide_classes += 1
+                    if current == 0:
+                        class0_wide = span > wide_limit
+                        class0_count = pos
+                        if ties is None and not has_nan:
+                            break
+                current += 1
+                start_value = value
+            previous = value
+            if current == 0:
+                rk = merge_rank[m]
+                if best_nw_m < 0 or (
+                    (rk > best_nw_rk or (rk == best_nw_rk and m < best_nw_m))
+                    if use_rev
+                    else (rk < best_nw_rk or (rk == best_nw_rk and m < best_nw_m))
+                ):
+                    best_nw_m = m
+                    best_nw_rk = rk
+                if value == start_value and (
+                    best_w_m < 0
+                    or (
+                        (rk > best_w_rk or (rk == best_w_rk and m < best_w_m))
+                        if use_rev
+                        else (rk < best_w_rk or (rk == best_w_rk and m < best_w_m))
+                    )
+                ):
+                    best_w_m = m
+                    best_w_rk = rk
+            pos += 1
+        if pos and current == 0:
+            span = 0.0 if previous == start_value else previous - start_value
+            if span > wide_limit:
+                wide_classes += 1
+            class0_wide = span > wide_limit
+            class0_count = pos
+        elif pos and ties is not None:
+            span = 0.0 if previous == start_value else previous - start_value
+            if span > wide_limit:
+                wide_classes += 1
         if ties is not None:
-            ties.add("ls.rank.merge_representative", classes)
-        return members[int(classes.order[0])]
+            ties.add_counts("ls.rank.merge_representative", 1, int(class0_count > 1), wide_classes, boundary_count)
+        return best_w_m if class0_wide else best_nw_m
 
     chosen = set()
     for k in range(len(panel)):
-        nearest = [
-            order[(min(k, int(n)), max(k, int(n)))]
-            for n in np.flatnonzero(rows[k] == rows[k].min())
-            if (min(k, int(n)), max(k, int(n))) in order
-        ]
-        if nearest:
-            chosen.add(representative(nearest))
+        nearest = sorted(
+            {
+                order[(min(k, int(n)), max(k, int(n)))]
+                for n in np.flatnonzero(rows[k] == rows[k].min())
+                if (min(k, int(n)), max(k, int(n))) in order
+            }
+        )
+        if len(nearest) == 1:
+            chosen.add(nearest[0])
+        elif nearest:
+            _ensure_sorted()
+            assert sx is not None and merge_rank is not None
+            if has_nan and any(math.isnan(sx[m]) for m in nearest):
+                raise ValueError("tie classes of NaN are undefined")
+            nearest.sort(key=lambda m: (sx[m], merge_rank[m]))
+            chosen.add(_pick_from_exact_iter(nearest))
         valid = (pairs[:, 0] != k) & (pairs[:, 1] != k)
         if valid.any():
             minimum = distance[valid, k].min()
-            chosen.add(representative(np.flatnonzero(valid & (distance[:, k] == minimum)).tolist()))
+            hit = valid & (distance[:, k] == minimum)
+            hit_count = int(np.count_nonzero(hit))
+            if hit_count == 1:
+                chosen.add(int(np.argmax(hit)))
+            elif hit_count > 1:
+                _ensure_sorted()
+                assert sorted_all is not None
+                hit_list = hit.tolist()
+                chosen.add(_pick_from_exact_iter(m for m in sorted_all if hit_list[m]))
     return chosen
 
 
@@ -839,6 +952,9 @@ def context_digest(
     return (array_digest(c_founders), array_digest(c_called))
 
 
+SEARCH_INPUT_KEY_VERSION = "selection-search-v4"
+
+
 def search_input_key(
     start: np.ndarray,
     bank: np.ndarray,
@@ -846,16 +962,28 @@ def search_input_key(
     search_config: PathSearchParameters,
     founders: np.ndarray | ContextFounders | None,
     reverse: bool = False,
+    *,
+    max_founders: int | None = None,
 ) -> str:
     """Exact deterministic-search inputs: start, bank, data (including site_frequency), model and
     search settings, deduplicated canonical context founders, and the tie convention."""
     arrays = (start, bank, prepared.gl, prepared.observed, prepared.rates, prepared.site_frequency)
     return json_digest(
         {
-            # The allowance and convention affect the shortlist, so both belong to search identity.
+            # The allowance, scaling caps and convention affect the shortlist, so all belong to search identity.
             "version": "selection-search-v4",
             "merge_exact_codes_per_round": MERGE_EXACT_CODES_PER_ROUND,
             "batch_start_round": BATCH_START_ROUND,
+            "batch_trial_max_steps": BATCH_TRIAL_MAX_STEPS,
+            "batch_snaps_max_steps": BATCH_SNAPS_MAX_STEPS,
+            "batch_snaps_max_calls": BATCH_SNAPS_MAX_CALLS,
+            "tied_move_max_candidates": TIED_MOVE_MAX_CANDIDATES,
+            "snap_max_iterations": SNAP_MAX_ITERATIONS,
+            "trajectory_selection_cap": TRAJECTORY_SELECTION_CAP,
+            "bank_fit_k_factor": BANK_FIT_K_FACTOR,
+            "bank_fit_k_extra": BANK_FIT_K_EXTRA,
+            "round_backstop_mode": "bounded_by_start_k",
+            "max_founders": None if max_founders is None else int(max_founders),
             "reverse": bool(reverse),
             "arrays": tuple(array_digest(value) for value in arrays),
             "context": context_digest(founders, prepared.site_frequency),
@@ -1068,6 +1196,27 @@ def _apply_batch(fit: PathFit, kind: str, subset: list) -> tuple[np.ndarray, np.
     return canonical(rows, np.concatenate((kept_freq, np.asarray(new_freqs, dtype=np.float64))))
 
 
+def _cap_add_batch_entries(
+    ordered: list[tuple[float, object]], max_add: int, tolerance: float
+) -> list[tuple[float, object]]:
+    """Return the longest prefix of whole descending tie classes (consecutive gap <= ``tolerance``) with
+    length ``<= max_add`` (never splitting a tie class; empty when ``max_add < 2`` or class 0 exceeds ``max_add``)."""
+    if max_add < 2:
+        return []
+    if len(ordered) <= max_add:
+        return ordered
+    kept = 0
+    n = len(ordered)
+    while kept < n:
+        end = kept + 1
+        while end < n and (ordered[end - 1][0] == ordered[end][0] or ordered[end - 1][0] - ordered[end][0] <= tolerance):
+            end += 1
+        if end > max_add:
+            break
+        kept = end
+    return ordered[:kept] if kept >= 2 else []
+
+
 def _batch_trial(
     fit: PathFit,
     kind: str,
@@ -1080,24 +1229,41 @@ def _batch_trial(
     seen_starts: set[tuple[bytes, bytes]],
     start_rank: int,
     winner_reverse: bool,
+    *,
+    k_peak_cap: int | None = None,
+    max_steps: int = BATCH_TRIAL_MAX_STEPS,
+    on_add_cap=None,
 ) -> tuple[PathFit, str, int, bytes] | None:
-    """Evaluate a batched-halving sequence of whole tie classes (size >= 2) and return the best improving batch."""
-    if len(entries) < 2:
+    """Evaluate a batched-halving sequence of whole tie classes (size >= 2) and return the best improving batch.
+
+    For ``kind == "add"``, ``ordered`` is trimmed along whole tie-class boundaries so
+    ``len(fit.panel) + len(subset) <= k_peak_cap`` (default ``search_peak_founders(len(fit.panel))``).
+    At most ``max_steps`` novel batch sizes invoke ``fit_panel``.
+    """
+    if len(entries) < 2 or max_steps <= 0:
         return None
     ordered = (
         _disjoint_merge_candidates(entries, tolerance)
         if kind == "merge"
         else sorted(entries, key=lambda item: -item[0])
     )
+    if kind == "add":
+        cap = search_peak_founders(len(fit.panel)) if k_peak_cap is None else max(len(fit.panel), int(k_peak_cap))
+        capped = _cap_add_batch_entries(ordered, cap - len(fit.panel), tolerance)
+        if len(capped) < len(ordered) and on_add_cap is not None:
+            on_add_cap()
+        ordered = capped
     evaluated: list[tuple[float, PathFit, int, bytes]] = []
     step = 0
-    while len(ordered) >= 2:
+    tested = 0
+    while len(ordered) >= 2 and tested < max_steps:
         built = _apply_batch(fit, kind, [origin for _val, origin in ordered])
         if built is not None:
             batch_panel, batch_freq = built
             key = (batch_panel.tobytes(), batch_freq.tobytes())
             if key not in seen_starts:
                 seen_starts.add(key)
+                tested += 1
                 trial = fit_panel(batch_panel, batch_freq)
                 val = objective(trial)
                 if improves(val, base_obj, tolerance):
@@ -1213,6 +1379,7 @@ def search_panel(
     reverse: bool,
     census_sink: CensusSink | None = None,
     progress: Progress | None = None,
+    max_founders: int | None = None,
 ) -> SearchOutcome:
     """Local search from ``start``, or from ``incumbent`` (a previous round's selected outcome of
     the same block) when the start's fit reaches the incumbent's panel or the incumbent scores
@@ -1237,7 +1404,9 @@ def search_panel(
         if founders is None
         else (founders if isinstance(founders, ContextFounders) else ContextFounders(founders, site_frequency=prepared.site_frequency))
     )
-    input_key = search_input_key(start, bank, prepared, search_config, context, reverse)
+    input_key = search_input_key(
+        start, bank, prepared, search_config, context, reverse, max_founders=max_founders
+    )
     if incumbent is not None and incumbent.input_key.partition("|")[0] == input_key:
         return replace(incumbent, input_key=input_key, search_start="reused", work=(("reused_previous_search", 1),))
     memo = LikelihoodMemo() if memo is None else memo
@@ -1313,11 +1482,18 @@ def search_panel(
             raise InvariantError("selection search progress belongs to another search")
         search_start, fit, trace = saved["search_start"], saved["fit"], list(saved["trace"])
         start_was_incumbent_panel, first_round = saved["start_was_incumbent_panel"], saved["round"]
+        base_k = int(saved.get("base_k", len(fit.panel)))
         work.update(saved["work"])
     else:
         search_start, fit, start_was_incumbent_panel, trace, first_round = _search_start(
             start, fit_panel, objective, incumbent_fit, tolerance, collect, census_key, census_sink
         )
+        base_k = len(fit.panel)
+    k_peak_cap = search_peak_founders(base_k) if max_founders is None else max(base_k, int(max_founders))
+
+    def _on_add_cap() -> None:
+        work["add_k_backstop"] = work.get("add_k_backstop", 0) + 1
+        ties.note("ls.search.add.overflow", inside_tie=True)
 
     def round_state():
         return dict(
@@ -1327,6 +1503,7 @@ def search_panel(
             fit=fit,
             trace=tuple(trace),
             start_was_incumbent_panel=start_was_incumbent_panel,
+            base_k=base_k,
             work=dict(work),
         )
 
@@ -1334,7 +1511,7 @@ def search_panel(
     for round_index in itertools.count(first_round):
         if progress is not None:
             progress.boundary("search", round_state)
-        if round_index >= search_config.round_backstop(len(fit.panel)):
+        if round_index >= search_config.round_backstop(min(len(fit.panel), base_k)):
             round_backstop = True
             break
         ranked: dict[str, list] = {}
@@ -1347,6 +1524,7 @@ def search_panel(
         # One matching pass supplies every drop/add code; merge requests share one round allowance.
         screen = ContextScreen(fit.panel, context) if context is not None and len(context) else None
         current_rows = {row.tobytes(): index for index, row in enumerate(fit.panel)}
+        add_capped_round = False
         for kind, panel, frequency, origin in proposals(
             fit,
             bank,
@@ -1355,6 +1533,9 @@ def search_panel(
             reverse=reverse,
             census_sink=census_sink,
         ):
+            if kind == "add" and len(fit.panel) >= k_peak_cap:
+                add_capped_round = True
+                continue
             if kind == "merge":
                 # Screened below by its EM lower bound, not an exact forward.
                 ranked.setdefault(kind, [])
@@ -1375,6 +1556,8 @@ def search_panel(
                 value = score(panel, frequency) + code
                 ranked.setdefault(kind, []).append((value, panel, frequency))
                 origins.setdefault(kind, []).append(added)
+        if add_capped_round:
+            _on_add_cap()
         drop_scores: dict[int, float] = {}
         if merges:
             # Key merge bounds by (panel, frequencies) AND the canonical merge list so a 1-ULP
@@ -1505,6 +1688,8 @@ def search_panel(
                     seen_starts,
                     take,
                     winner_reverse,
+                    k_peak_cap=k_peak_cap,
+                    on_add_cap=_on_add_cap if kind == "add" else None,
                 )
                 if batched is not None:
                     trials.append(batched)

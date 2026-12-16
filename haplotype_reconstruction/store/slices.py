@@ -16,10 +16,15 @@ import numpy as np
 
 from . import codec
 
-# At most one codec-sized chunk's worth of decoded data; one oversized chunk is allowed alone.
-# A miss additionally holds its compressed input while decoding, as the full codec reader does.
-
+# Default decoded-chunk budget per reader (one codec-sized chunk for a single opened array group);
+# when a reader opens multiple distinct buffer groups, the default scales to the sum of each group's
+# max raw chunk size (each clamped to codec._CHUNK_BYTES, across the top _MAX_CACHE_GROUPS groups) so
+# alternating gathers across arrays do not thrash a single slot without inflating for small groups.
+# During eviction under the default scaled budget, each group is also retained at most max(base, peak)
+# so a single sweeping group cannot hoard another group's slot.
+# One oversized chunk is allowed alone; compressed input is transient while decoding.
 CACHE_BYTES = codec._CHUNK_BYTES
+_MAX_CACHE_GROUPS = 8
 # Coalesce nearby requested columns across small gaps without reading/allocating whole chromosome spans.
 _COALESCE_GAP_BYTES = 4 << 10
 _MAX_COALESCED_RUN_BYTES = 256 << 10
@@ -115,7 +120,7 @@ class WindowArray:
             yield range(start, stop)
             return
         cache = self.reader.cache
-        if not cache:
+        if not cache or not self.reader._group_counts.get(self.group, 0):
             yield range(start, stop)
             return
         chunks, starts = self.reader.groups[self.group]
@@ -262,11 +267,29 @@ class ArrayReader:
     """
 
     def __init__(
-        self, handle, start, end, metadata_offset, expected_buffers, keys, nthreads, context, *, path=(), check=None
+        self,
+        handle,
+        start,
+        end,
+        metadata_offset,
+        expected_buffers,
+        keys,
+        nthreads,
+        context,
+        *,
+        path=(),
+        check=None,
+        cache_bytes: int | None = None,
     ):
         self.handle, self.context = handle, context
         self.closed = False
         self.groups, self.cache, self.cache_bytes = [], OrderedDict(), 0
+        self._cache_limit_override = None if cache_bytes is None else max(0, int(cache_bytes))
+        self._group_counts: dict[int, int] = {}
+        self._group_bytes: dict[int, int] = {}
+        self._group_tick: dict[int, int] = {}
+        self._last_key: tuple[int, int] | None = None
+        self._switch_tick = 0
         handle.seek(start)
         locations = []
         for descriptors, offsets, total, n_chunks in codec._buffer_group_headers(
@@ -300,6 +323,49 @@ class ArrayReader:
                 self.arrays[key] = WindowArray(self, array.shape, array.dtype, group, offset)
             else:
                 raise TypeError(f"{context}: window item {key!r} must be a C-contiguous numeric array with >=2 axes")
+        selected_groups = {w.group for w in self.arrays.values() if w.group is not None}
+        self._n_groups = len(selected_groups)
+        self._group_peaks: dict[int, int] = {
+            g: max((c[0] for c in self.groups[g][0]), default=0) for g in selected_groups
+        }
+        self._selected_group_peaks: tuple[int, ...] = tuple(
+            sorted((p for p in self._group_peaks.values() if p > 0), reverse=True)
+        )
+
+    def _effective_cache_bytes(self) -> int:
+        if self._cache_limit_override is not None:
+            return self._cache_limit_override
+        base = int(CACHE_BYTES)
+        chunk_cap = int(codec._CHUNK_BYTES)
+        if self._n_groups > 1 and chunk_cap > 0 and base >= chunk_cap:
+            return max(base, sum(min(chunk_cap, p) for p in self._selected_group_peaks[:_MAX_CACHE_GROUPS]))
+        return base
+
+    def _evict_key(self, victim: tuple[int, int]) -> None:
+        discarded = self.cache.pop(victim)
+        vg = victim[0]
+        rem = self._group_counts.get(vg, 0) - 1
+        if rem <= 0:
+            self._group_counts.pop(vg, None)
+            self._group_bytes.pop(vg, None)
+        else:
+            self._group_counts[vg] = rem
+            self._group_bytes[vg] = self._group_bytes.get(vg, 0) - discarded.nbytes
+        self.cache_bytes -= discarded.nbytes
+        del discarded
+
+    def set_cache_bytes(self, cache_bytes: int | None) -> None:
+        """Override (or restore, when ``None``) the decoded-chunk cache budget and evict excess entries."""
+        self._cache_limit_override = None if cache_bytes is None else max(0, int(cache_bytes))
+        limit = self._effective_cache_bytes()
+        base = int(CACHE_BYTES)
+        if self._cache_limit_override is None and limit > base:
+            for grp in list(self._group_bytes):
+                grp_limit = min(limit, max(base, self._group_peaks.get(grp, 0)))
+                while self._group_counts.get(grp, 0) > 1 and self._group_bytes.get(grp, 0) > grp_limit:
+                    self._evict_key(next(k for k in self.cache if k[0] == grp))
+        while self.cache and self.cache_bytes > limit:
+            self._evict_key(next(iter(self.cache)))
 
     def __getitem__(self, key):
         return self.arrays[key]
@@ -308,18 +374,45 @@ class ArrayReader:
         self.closed = True
         self.cache.clear()
         self.cache_bytes = 0
+        self._group_counts.clear()
+        self._group_bytes.clear()
+        self._group_tick.clear()
+        self._last_key = None
+        self._switch_tick = 0
 
     def _chunk(self, group, index):
         """Return owned decoded bytes, using only the codec's full-chunk primitive."""
         key = (group, index)
+        if key != self._last_key:
+            self._switch_tick += 1
+            self._last_key = key
+        self._group_tick[group] = self._switch_tick
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
         raw_size, compressed_size, checksum, payload_offset = self.groups[group][0][index]
-        while self.cache and self.cache_bytes + raw_size > CACHE_BYTES:
-            _, discarded = self.cache.popitem(last=False)
-            self.cache_bytes -= discarded.nbytes
-            del discarded
+        limit = self._effective_cache_bytes()
+        base = int(CACHE_BYTES)
+        if self._cache_limit_override is None and limit > base:
+            group_limit = min(limit, max(base, self._group_peaks.get(group, 0)))
+            while self._group_counts.get(group, 0) > 0 and self._group_bytes.get(group, 0) + raw_size > group_limit:
+                self._evict_key(next(k for k in self.cache if k[0] == group))
+        while self.cache and self.cache_bytes + raw_size > limit:
+            victim = None
+            if len(self._group_counts) > 1:
+                protect_window = max(4, 2 * len(self._group_counts))
+                for cand_key in self.cache:
+                    cand_group = cand_key[0]
+                    if (
+                        cand_group == group
+                        or self._group_counts.get(cand_group, 0) > 1
+                        or self._switch_tick - self._group_tick.get(cand_group, 0) > protect_window
+                    ):
+                        victim = cand_key
+                        break
+            if victim is None:
+                victim = next(iter(self.cache))
+            self._evict_key(victim)
         self.handle.seek(payload_offset)
         blob = codec._read_exact(self.handle, compressed_size, "window chunk")
         if zlib.crc32(blob) != checksum:
@@ -328,6 +421,8 @@ class ArrayReader:
         codec._decompress_into(blob, raw, 1, "window chunk", borrow=False)
         self.cache[key] = raw
         self.cache_bytes += raw.nbytes
+        self._group_counts[group] = self._group_counts.get(group, 0) + 1
+        self._group_bytes[group] = self._group_bytes.get(group, 0) + raw.nbytes
         return raw
 
     def read_range(self, group, start, stop, destination):

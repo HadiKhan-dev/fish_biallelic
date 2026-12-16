@@ -390,6 +390,8 @@ class ReadTables:
     stacked: tuple | None = None
     # Optional (n_depths, batch_depth_bins, slice_builder) when the full stacked batch exceeds budget.
     _stream: tuple | None = None
+    # Optional (n_survivals, batch_survival_bins, class_slice_builder) when a single depth bin exceeds budget.
+    _class_stream: tuple | None = None
 
 
 # Tables computed per item of build_tables' map (dimension-only: no effect on any value).
@@ -623,18 +625,42 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
         budget = min(budget, int(cache_bytes))
     total_bytes = table_batch_bytes(len(depth_values), len(order), nmax, minor)
     order_arr = np.array(order, dtype=np.int64)
-    if len(depth_values) > 1 and len(order) > 0 and total_bytes > budget:
+    if len(order) > 0 and (len(depth_values) > 1 or len(order) > 1) and total_bytes > budget:
         per_depth = table_batch_bytes(1, len(order), nmax, minor)
-        batch_d = max(1, budget // max(1, per_depth))
+        if per_depth > budget and len(order) > 1:
+            batch_d = 1
+            depth_only_bytes = len(order) * (int(nmax) + 1) ** 2 * 8
+            per_bin_bytes = table_batch_bytes(1, 1, nmax, minor)
+            batch_b = max(1, (budget - depth_only_bytes) // max(1, per_bin_bytes))
 
-        def build_slice(d0: int, d1: int, local_depth_index: np.ndarray) -> ReadTables:
-            bd, bc, dmap, cmap = _materialize_tables(
-                depth_values[d0:d1], order, nmax, minor, parameters, cache, cache_bytes, map_work, lock
-            )
-            return ReadTables(
-                survival_bin, local_depth_index, nmax, minor, dmap, cmap, int(parameters.offsets),
-                deep, float(parameters.maximum_loss), (order_arr, bd, bc),
-            )
+            def build_slice(d0: int, d1: int, local_depth_index: np.ndarray) -> ReadTables:
+                bd, _, dmap, _ = _materialize_tables(
+                    depth_values[d0:d1], order, nmax, minor, parameters, cache, cache_bytes, map_work, lock,
+                    need_classes=False,
+                )
+
+                def build_class_slice(b0: int, b1: int) -> np.ndarray:
+                    _, bc, _, _ = _materialize_tables(
+                        depth_values[d0:d1], order[b0:b1], nmax, minor, parameters, cache, cache_bytes, map_work, lock,
+                    )
+                    return bc
+
+                return ReadTables(
+                    survival_bin, local_depth_index, nmax, minor, dmap, {}, int(parameters.offsets),
+                    deep, float(parameters.maximum_loss), (order_arr, bd, None),
+                    _class_stream=(len(order), batch_b, build_class_slice),
+                )
+        else:
+            batch_d = max(1, budget // max(1, per_depth))
+
+            def build_slice(d0: int, d1: int, local_depth_index: np.ndarray) -> ReadTables:
+                bd, bc, dmap, cmap = _materialize_tables(
+                    depth_values[d0:d1], order, nmax, minor, parameters, cache, cache_bytes, map_work, lock
+                )
+                return ReadTables(
+                    survival_bin, local_depth_index, nmax, minor, dmap, cmap, int(parameters.offsets),
+                    deep, float(parameters.maximum_loss), (order_arr, bd, bc),
+                )
 
         depth_lazy = _LazyBinMap(
             order, lambda b: _materialize_tables(depth_values, [b], nmax, minor, parameters, cache, cache_bytes, map_work, lock, need_classes=False)[0][:, 0]
@@ -709,6 +735,7 @@ _OVERLOADS = overload_table(
         "_offset_messages": "f64[2], f64[3], i64[3], i64[1]*2, f64[4], i64[2], f64[3]*2",
         "_normalise_offset_product": "f64[1]*3, i64, f64[1]*2",
         "_offset_edges": "f64[3], i64[3], i64[1]*2, f64[4], i64[2], f64[3]*3, f64[4], f64[6], f64[2], f64[4]",
+        "_offset_operators_chunk": "f64[3], i64[3], i64[1]*2, f64[4], i64[2], f64[3]*3, i64[1], i64, f64[6], f64[2], f64[4]",
         "_site_laws_kernel": "f64[3], i64[3], i64[1], f64[2], f64[3]",
         "_offset_support": "f64[3], i64, f64, i64[2]",
         "_class_likelihood_slots": "i64[2]*3, i64",
@@ -894,7 +921,7 @@ def _stacked_tables(tables: ReadTables, depth: bool = True, classes: bool = True
     """(table index per site int64[L] (entry 0 unused), depth tables [D, B, N, N'], class tables [D, B, N, N', C, C]):
     the per-survival-bin tables as arrays for the kernels; only the requested ones are stacked (None otherwise: the
     class tables of a batch with many survival bins and depth values are gigabytes)."""
-    if tables._stream is not None:
+    if tables._stream is not None or (classes and tables._class_stream is not None):
         raise ValueError("cannot stack a streamed ReadTables; iterate tables._stream depth slices instead")
     keys = tables.stacked[0] if tables.stacked is not None else np.array(sorted(tables.depth), dtype=np.int64)
     index = np.clip(np.searchsorted(keys, tables.survival_bin), 0, max(len(keys) - 1, 0)).astype(np.int64)
@@ -1220,6 +1247,86 @@ def _offset_edges(called, cdepth, sindex, dbin, dtab, support, fwd, bwd, posteri
                                 law, flow, marg, targ, operators[l, s])
 
 
+@kernel(overloads=_OVERLOADS["_offset_operators_chunk"], cache=True, parallel=True, nogil=True)
+def _offset_operators_chunk(
+    called, cdepth, sindex, dbin, dtab, support, fwd, bwd, posterior, sites, b_offset, ctab, law, operators
+):
+    """Fill ``operators[l, s]`` for a subset of edge sites ``l >= 1`` whose survival bin lies in ``[b_offset, ...)``."""
+    n_samples, _, n_off = fwd.shape
+    n_chunk = sites.shape[0]
+    full = support.shape[0] == 0
+    n_classes = law.shape[1]
+    blocks = (n_chunk + SITE_BLOCK - 1) // SITE_BLOCK
+    for task in prange(n_samples * blocks):
+        s, block = task // blocks, task % blocks
+        d = dbin[s]
+        edge = np.empty((n_off, n_off))
+        log_vec = np.empty(n_off)
+        p_prev = np.empty(n_off)
+        flow = np.empty((n_classes, n_classes))
+        marg = np.empty((n_classes,))
+        targ = np.empty((n_classes,))
+        for idx in range(block * SITE_BLOCK, min(n_chunk, (block + 1) * SITE_BLOCK)):
+            l = sites[idx]
+            current = n_off if full else support[s, l]
+            previous = n_off if full else support[s, l - 1]
+            b = sindex[l]
+            trans = dtab[d, b]
+            total = 0.0
+            for o in range(previous):
+                for q in range(current):
+                    value = (fwd[s, l - 1, o] * trans[cdepth[s, l - 1, o], cdepth[s, l, q]]
+                             * called[s, l, q] * bwd[s, l, q])
+                    edge[o, q] = value
+                    total += value
+            if total >= _OFFSET_UNDERFLOW_GUARD:
+                for o in range(previous):
+                    for q in range(current):
+                        edge[o, q] /= total
+            else:
+                top = -np.inf
+                for o in range(previous):
+                    fp = fwd[s, l - 1, o]
+                    if fp <= 0.0:
+                        continue
+                    lfp = math.log(fp)
+                    n0 = cdepth[s, l - 1, o]
+                    for q in range(current):
+                        tv = trans[n0, cdepth[s, l, q]]
+                        cq = called[s, l, q]
+                        bq = bwd[s, l, q]
+                        if tv > 0.0 and cq > 0.0 and bq > 0.0:
+                            lv = lfp + math.log(tv) + math.log(cq) + math.log(bq)
+                            if lv > top:
+                                top = lv
+                if math.isfinite(top):
+                    total = 0.0
+                    for o in range(previous):
+                        fp = fwd[s, l - 1, o]
+                        lfp = math.log(fp) if fp > 0.0 else -np.inf
+                        n0 = cdepth[s, l - 1, o]
+                        for q in range(current):
+                            tv = trans[n0, cdepth[s, l, q]]
+                            cq = called[s, l, q]
+                            bq = bwd[s, l, q]
+                            if fp > 0.0 and tv > 0.0 and cq > 0.0 and bq > 0.0:
+                                v = math.exp(lfp + math.log(tv) + math.log(cq) + math.log(bq) - top)
+                            else:
+                                v = 0.0
+                            edge[o, q] = v
+                            total += v
+                    for o in range(previous):
+                        for q in range(current):
+                            edge[o, q] /= total
+                else:
+                    _normalise_offset_product(fwd[s, l - 1], bwd[s, l - 1], called[s, l - 1], previous, log_vec, p_prev)
+                    for o in range(previous):
+                        for q in range(current):
+                            edge[o, q] = p_prev[o] * posterior[l, s, q]
+            _class_flow(edge, cdepth[s, l - 1], cdepth[s, l], previous, current, ctab[d, b - b_offset],
+                        law, flow, marg, targ, operators[l, s])
+
+
 @kernel(overloads=_OVERLOADS["_offset_support"], cache=True, parallel=True, nogil=True)
 def _offset_support(posterior, minimum, span_tolerance, support):
     """Exclude a tail of at most span_tolerance / n_sites at each site of the pilot law."""
@@ -1263,33 +1370,72 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail):
     if tables._stream is not None:
         n_depths, batch_d, build_slice = tables._stream
         operators = np.empty((n_sites, n_samples, n_classes, n_classes), dtype=np.float64)
-        chunks = []
-        max_width = 0
+        # Pre-bucket sample indices by depth_bin once (O(N log N)) to avoid repeated O(N) flatnonzero scans,
+        # and scatter directly into output arrays without retaining all batch chunks simultaneously (AUDIT-03:162, 177).
+        dbin = np.asarray(tables.depth_bin, dtype=np.int64)
+        order_s = np.argsort(dbin, kind="stable")
+        offsets_d = np.searchsorted(dbin[order_s], np.arange(0, n_depths + 1, dtype=np.int64))
+        cap = int(tables.nmax - tables.offsets)
+        if not adaptive and n_samples > 0:
+            cur_width = int(tables.offsets)
+            posterior: np.ndarray | None = np.zeros((n_sites, n_samples, cur_width), dtype=np.float64)
+            covering_depth: np.ndarray | None = np.empty((n_samples, n_sites, cur_width), dtype=np.int64)
+        else:
+            cur_width = 0
+            posterior = None
+            covering_depth = None
+        filled = np.zeros(n_samples, dtype=np.bool_)
         for d0 in range(0, n_depths, batch_d):
             d1 = min(d0 + batch_d, n_depths)
-            sel = np.flatnonzero((tables.depth_bin >= d0) & (tables.depth_bin < d1))
-            if not len(sel):
+            lo, hi = int(offsets_d[d0]), int(offsets_d[d1])
+            if hi <= lo:
                 continue
-            sub_tables = build_slice(d0, d1, np.ascontiguousarray(tables.depth_bin[sel] - d0, dtype=np.int64))
+            sel = order_s[lo:hi]
+            if batch_d > 1 and hi - lo > 1:
+                sel = np.sort(sel)
+            sub_tables = build_slice(d0, d1, np.ascontiguousarray(dbin[sel] - d0, dtype=np.int64))
             sub_post, sub_ops, sub_cov = _fit_offsets(
                 depth[sel], covering[sel], loss, sub_tables, minimum_offsets, span_tail
             )
             operators[:, sel] = sub_ops
-            chunks.append((sel, sub_post, sub_cov))
-            max_width = max(max_width, sub_post.shape[2])
-        posterior = np.zeros((n_sites, n_samples, max_width), dtype=np.float64)
-        covering_depth = np.empty((n_samples, n_sites, max_width), dtype=np.int64)
-        cap = int(tables.nmax - tables.offsets)
-        for sel, sub_post, sub_cov in chunks:
-            w_sub = sub_post.shape[2]
+            del sub_ops, sub_tables
+            w_sub = int(sub_post.shape[2])
+            if posterior is None or covering_depth is None:
+                cur_width = w_sub
+                posterior = np.zeros((n_sites, n_samples, cur_width), dtype=np.float64)
+                covering_depth = np.empty((n_samples, n_sites, cur_width), dtype=np.int64)
+            elif w_sub > cur_width:
+                new_post = np.zeros((n_sites, n_samples, w_sub), dtype=np.float64)
+                new_post[:, :, :cur_width] = posterior
+                posterior = new_post
+                del new_post
+                new_cov = np.empty((n_samples, n_sites, w_sub), dtype=np.int64)
+                new_cov[:, :, :cur_width] = covering_depth
+                covering_depth = new_cov
+                del new_cov
+                prev = np.flatnonzero(filled)
+                if prev.size:
+                    clamped_prev = np.minimum(np.asarray(depth[prev], dtype=np.int64), cap)
+                    covering_depth[prev, :, cur_width:w_sub] = (
+                        clamped_prev[:, :, None] + np.arange(cur_width, w_sub, dtype=np.int64)
+                    )
+                cur_width = w_sub
             posterior[:, sel, :w_sub] = sub_post
             covering_depth[sel, :, :w_sub] = sub_cov
-            if w_sub < max_width:
+            del sub_post, sub_cov
+            if w_sub < cur_width:
                 clamped = np.minimum(np.asarray(depth[sel], dtype=np.int64), cap)
-                covering_depth[sel, :, w_sub:] = clamped[:, :, None] + np.arange(w_sub, max_width, dtype=np.int64)
+                covering_depth[sel, :, w_sub:cur_width] = (
+                    clamped[:, :, None] + np.arange(w_sub, cur_width, dtype=np.int64)
+                )
+            filled[sel] = True
+        if posterior is None or covering_depth is None:
+            posterior = np.zeros((n_sites, n_samples, 0), dtype=np.float64)
+            covering_depth = np.empty((n_samples, n_sites, 0), dtype=np.int64)
         return posterior, operators, covering_depth
     covering_depth, called, start = _offset_inputs(depth, covering, loss, tables)
-    sindex, dtab, ctab = _stacked_tables(tables, classes=True)
+    stream_classes = tables._class_stream is not None
+    sindex, dtab, ctab = _stacked_tables(tables, classes=not stream_classes)
     inputs = (np.ascontiguousarray(start), np.ascontiguousarray(called), np.ascontiguousarray(covering_depth),
               sindex, np.ascontiguousarray(tables.depth_bin, dtype=np.int64), dtab)
     support = np.empty((0, 0), dtype=np.int64)
@@ -1316,6 +1462,32 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail):
     operators = np.empty((n_sites, n_samples, n_classes, n_classes))
     # Depths still use the pilot's table clip. The subsequent kernels need only the retained offsets.
     width = int(support.max()) if adaptive else tables.offsets
+    if stream_classes:
+        fwd = np.empty((n_samples, n_sites, width))
+        bwd = np.empty_like(fwd)
+        posterior = np.empty((n_sites, n_samples, width))
+        with bounded_team(2 * n_samples):
+            _offset_messages(*inputs, support, fwd, bwd)
+        with bounded_team(n_samples * _site_blocks(n_sites)):
+            _offset_edges(*inputs[1:], support, fwd, bwd, posterior, no_edges, no_classes, no_law, no_edges)
+        operators[0] = np.eye(n_classes, dtype=np.float64)
+        n_bins, batch_b, build_class_slice = tables._class_stream  # type: ignore[misc]
+        edge_bins = sindex[1:]
+        site_order = np.argsort(edge_bins, kind="stable") + 1
+        b_offsets = np.searchsorted(edge_bins[site_order - 1], np.arange(0, n_bins + 1, dtype=np.int64))
+        for b0 in range(0, n_bins, batch_b):
+            b1 = min(b0 + batch_b, n_bins)
+            lo, hi = int(b_offsets[b0]), int(b_offsets[b1])
+            if hi <= lo:
+                continue
+            sites_chunk = np.ascontiguousarray(site_order[lo:hi], dtype=np.int64)
+            ctab_chunk = build_class_slice(b0, b1)
+            with bounded_team(n_samples * _site_blocks(len(sites_chunk))):
+                _offset_operators_chunk(
+                    *inputs[1:], support, fwd, bwd, posterior, sites_chunk, int(b0), ctab_chunk, law, operators
+                )
+            del ctab_chunk
+        return posterior, operators, covering_depth[:, :, :width]
     posterior = fit(support, width, no_edges, ctab, law, operators)
     return posterior, operators, covering_depth[:, :, :width]
 
@@ -1564,13 +1736,21 @@ def class_likelihoods_fast(ref, alt, error, posterior, tables, split=None):
 # ------------------------------------------------------------------------------------------------ libraries
 
 
-def _correlation_curves(depth, positions, lags, *, map_work=map):
+# Bound per-worker float64 lag-pair gather buffers in _correlation_curves (8 rows x 65536 x 8 B = 4 MiB per side).
+_CORRELATION_PAIR_CHUNK = 65536
+
+
+def _correlation_curves(depth, positions, lags, *, map_work=map, rows=None):
     """[S, lags] each sample's correlation of called depths (NaN if a lag has no pairs).
 
-    Pair indices are shared across the sample blocks. A block keeps the
-    sample-axis layout of the depth gathers and the reduction order along sites.
+    Keeps ``depth`` in its native dtype (avoiding a full-array int32 -> float64 copy) and optionally restricts to
+    row indices ``rows`` without copying ``depth[rows]``. Lag pairs are processed in bounded ``float64`` chunks via
+    Chan's parallel covariance merge so peak scratch is O(workers * _CORRELATION_PAIR_CHUNK) rather than O(N L).
     """
-    depth = np.asarray(depth, dtype=np.float64)
+    depth = np.asarray(depth)
+    row_idx = np.arange(len(depth), dtype=np.int64) if rows is None else np.asarray(rows, dtype=np.int64)
+    if len(row_idx) == 0:
+        return np.empty((0, len(lags)), dtype=np.float64)
 
     def paired_columns(lag):
         j_r = np.searchsorted(positions, positions + lag, side="left")
@@ -1582,23 +1762,60 @@ def _correlation_curves(depth, positions, lags, *, map_work=map):
         return left, right
 
     columns = list(map_work(paired_columns, lags))
+    pair_chunk = max(1, int(_CORRELATION_PAIR_CHUNK))
 
-    def correlate(block):
-        rows = len(block)
-        out = np.full((rows, len(columns)), np.nan)
+    def correlate(rb):
+        n_rows = len(rb)
+        out = np.full((n_rows, len(columns)), np.nan, dtype=np.float64)
+        if n_rows == 0:
+            return out
+        contiguous = bool(int(rb[0]) >= 0 and rb[-1] - rb[0] + 1 == n_rows and (n_rows == 1 or np.all(rb[1:] == rb[:-1] + 1)))
+        r_sel = slice(int(rb[0]), int(rb[-1]) + 1) if contiguous else rb[:, None]
         for k, (left, right) in enumerate(columns):
-            if left.size:
-                a, b = block[:, left], block[:, right]
-                a -= a.mean(axis=1, keepdims=True)
-                b -= b.mean(axis=1, keepdims=True)
-                out[:, k] = (a * b).mean(axis=1) / np.sqrt(
-                    (a * a).mean(axis=1) * (b * b).mean(axis=1) + 1e-300
-                )
+            n_pairs = int(left.size)
+            if not n_pairs:
+                continue
+            n_tot = 0
+            mean_a = mean_b = m2a = m2b = cab = None
+            for p0 in range(0, n_pairs, pair_chunk):
+                p1 = min(n_pairs, p0 + pair_chunk)
+                l_c = left[p0:p1]
+                r_c = right[p0:p1]
+                if contiguous:
+                    a = np.asarray(depth[r_sel, l_c], dtype=np.float64)
+                    b = np.asarray(depth[r_sel, r_c], dtype=np.float64)
+                else:
+                    a = np.asarray(depth[r_sel, l_c[None, :]], dtype=np.float64)
+                    b = np.asarray(depth[r_sel, r_c[None, :]], dtype=np.float64)
+                m_c = p1 - p0
+                ma = a.mean(axis=1)
+                mb = b.mean(axis=1)
+                a = a - ma[:, None]
+                b = b - mb[:, None]
+                vaa = (a * a).sum(axis=1)
+                vbb = (b * b).sum(axis=1)
+                vab = (a * b).sum(axis=1)
+                if n_tot == 0:
+                    n_tot = m_c
+                    mean_a, mean_b, m2a, m2b, cab = ma, mb, vaa, vbb, vab
+                else:
+                    new_n = n_tot + m_c
+                    da = ma - mean_a
+                    db = mb - mean_b
+                    scale = (float(n_tot) * float(m_c)) / float(new_n)
+                    w_c = float(m_c) / float(new_n)
+                    mean_a = mean_a + da * w_c
+                    mean_b = mean_b + db * w_c
+                    m2a = m2a + vaa + da * da * scale
+                    m2b = m2b + vbb + db * db * scale
+                    cab = cab + vab + da * db * scale
+                    n_tot = new_n
+            inv_n = 1.0 / float(n_tot)
+            out[:, k] = (cab * inv_n) / np.sqrt((m2a * inv_n) * (m2b * inv_n) + 1e-300)
         return out
 
-    # Bound the scratch per item with several rows per block. Evenly split
-    # blocks preserve the strided site reductions of a multi-row gather.
-    blocks = np.array_split(depth, max(1, (len(depth) + 7) // 8), axis=0)
+    # Bound the scratch per item with several rows per block without duplicating depth.
+    blocks = [rb for rb in np.array_split(row_idx, max(1, (len(row_idx) + 7) // 8)) if len(rb)]
     return np.concatenate(list(map_work(correlate, blocks)), axis=0)
 
 
@@ -1653,23 +1870,33 @@ def library_groups(depth, positions, contig: str, parameters: ReadStateParameter
     records every candidate split (level, sizes, contrast z, survival difference, accepted, each part's largest
     excess / SE and fit status); ``strengths`` each library's bin_summary of its own estimate (None for a single
     library: the caller's record)."""
-    depth = np.asarray(depth, dtype=np.float64)
+    # Keep native dtype (typically int32 from stages.painting.read_state) to avoid a full-array float64 upcast
+    # and let read_sharing use its native int32 path; _correlation_curves widens only bounded pair chunks.
+    depth = np.asarray(depth)
     positions = np.asarray(positions, dtype=np.int64)
     threshold = float(z)
     lags = tuple(int(lag) for lag in parameters.library_lags_bp)
     gaps = np.asarray(parameters.library_gaps_bp, dtype=np.float64)
     log = []
 
+    def _row_slice(indices: np.ndarray) -> np.ndarray:
+        if len(indices) and int(indices[0]) >= 0 and indices[-1] - indices[0] + 1 == len(indices) and (
+            len(indices) == 1 or bool(np.all(indices[1:] == indices[:-1] + 1))
+        ):
+            return depth[int(indices[0]):int(indices[-1]) + 1]
+        return depth[indices]
+
     def divide(members, level, estimate=None, fitted=None):
         leaf = (members, estimate, fitted)
         if level >= parameters.library_levels or len(members) < 2 * parameters.library_minimum_samples:
             return [leaf]
-        g = _two_means(_correlation_curves(depth[members], positions, lags, map_work=map_work), lags,
+        g = _two_means(_correlation_curves(depth, positions, lags, map_work=map_work, rows=members), lags,
                        int(parameters.library_seed_lag_bp), int(parameters.library_iterations))
         a, b = members[g == 0], members[g == 1]
         if min(len(a), len(b)) < parameters.library_minimum_samples:
             return [leaf]
-        sa, sb = estimator(depth[a], positions, contig), estimator(depth[b], positions, contig)
+        sa = estimator(_row_slice(a), positions, contig)
+        sb = estimator(_row_slice(b), positions, contig)
         ea, eb = np.asarray(sa.excess, float), np.asarray(sb.excess, float)
         va, vb = np.asarray(sa.standard_error, float), np.asarray(sb.standard_error, float)
         ok = np.isfinite(ea) & np.isfinite(eb) & np.isfinite(va) & np.isfinite(vb) & (va > 0.0) & (vb > 0.0)

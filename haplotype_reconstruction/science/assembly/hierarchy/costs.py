@@ -75,14 +75,30 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     proxy site; its concurrent gap fits keep forward and backward pair messages (2 x 8 S K_b^2 per
     block and gap). The search keeps float64 Morgan-binned emissions (S, K_b * (K_b + 1) // 2, m_b)
     with their static totals (counted 1.25 times: the batch's peak is close to it when it dominates),
-    an int32 painting (S, sum m_b), painting back pointers bounded by tensor_budget_mb, up to
-    FORWARDS_KEPT cached exclusion-forward entries (S, sum m_b) per excluded row (at most K + 1),
-    certify per-thread structural-bound scratch (prefix/suffix, B_os_cur, and bounded
-    exact-splice totals buffer/prefixes) plus bounded replace_bounds chunk/scratch, one chunk of per-sample bounds,
-    and move arrays and beam lists of O(B q K^2) entries up to the saturation ladder's normal top
-    (quota 16 x 2^4); a search whose ladder climbs on to the backstop, and its concurrent seed refits,
-    reserve their own bytes (join.search). The linker's concurrent steps reserve nothing beyond this
-    estimate. With equal-Morgan bins (no 2,000-bin coarsening cap), ``m_b`` scales linearly with each
+    an int32 painting (S, sum m_b), forward and reverse painting back pointers bounded by
+    2 x tensor_budget_mb (``objective.painting_both`` allocates both ``back_fwd`` and ``back_rev``), up to
+    FORWARDS_KEPT cached exclusion-forward entries (matching ``certify.forwards_budget_bytes``, including
+    per-entry metadata ``S * K * (9 + 2 * K)``), up to BIRTH_SETS cached birth-value tables of at most
+    ``certify._BIRTH_CACHE_BYTES`` each (during ``refit_seeds``, stale non-active ``births_by_set`` keys
+    are pruned and retained entries are trimmed to the partitioned budget before raising ``birth_sets``
+    so total retained ``births_by_set`` stays strictly ``<= _BIRTH_CACHE_BYTES = 64 MiB`` throughout
+    warmup and the pass), certify per-thread structural-bound scratch (prefix/suffix, B_os_cur, and
+    bounded exact-splice totals buffer/prefixes) plus per-worker bounded replace_bounds chunk/scratch,
+    per-worker kept-bound dicts (``2 * certify._KEPT_BOUNDS_BYTES`` across ``pool_bounds`` and
+    ``structural_move_bounds``), and per-worker structural-bound chunks
+    (``8 * S * moves.MOVES_PER_CHUNK``) across up to ``min(threads, K)`` concurrent ``refit_seeds``
+    workers (which share the batch's ``threads`` cores), one chunked ``candidate_novelty`` buffer
+    (in-place, capped at ``proposals._NOVELTY_CHUNK_BYTES = 64 MiB``), and move arrays and beam lists of
+    O(B q K^2) entries up to the saturation ladder's extended backstop (``POOL_EXTENDED_DOUBLINGS``,
+    ``q = 16 x 2^6 = 1024`` vs normal ``POOL_QUOTA_DOUBLINGS``, ``q = 16 x 2^4 = 256``).
+    Contract with join.search / join.count_step: neither makes dynamic memory-governor reservations, so
+    this estimate covers the extended backstop quota (``q = 1024``) and concurrent ``refit_seeds`` worker
+    scratch directly. ``certify.trim_forwards_cache`` keeps ``forwards_cache`` within the FORWARDS_KEPT
+    full-K byte budget (even while ``refit_seeds`` temporarily raises ``forwards_kept`` for sparse
+    ``|wanted| <= 2`` entries), and ``_run_seed_births`` batches ``selected_g`` into chunks of
+    ``<= saved_forwards`` fitting ``certify.forwards_budget_bytes`` (calling ``_trim_before_settle`` per
+    batch) so live concurrent full-K ``PanelForwards`` during ``settle()`` stay within the same budget.
+    The linker's concurrent steps reserve nothing beyond this estimate. With equal-Morgan bins (no 2,000-bin coarsening cap), ``m_b`` scales linearly with each
     component's genetic span (and collapses to 1 bin on 0 cM coldspots), keeping the memory governor
     accurate up to K = 30 on chromosome-scale batches (Wave 0B H8: 2.64 GB measured peak HWM at
     K = 30, S = 200, 1.5 M, 3,000 bins).
@@ -94,11 +110,13 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
             for branch in task.branches
         )
     from ..count_rule.founder_gate import working_bytes as founder_gate_bytes
+    from ..count_rule.parameters import BIRTH_SETS
     from ..join import certify as join_certify
     from ..join import moves as join_moves
+    from ..join import proposals as join_proposals
     from ..join import splice as join_splice
     from ..join.search import FORWARDS_KEPT
-    from ..parameters import POOL_QUOTA_DOUBLINGS
+    from ..parameters import POOL_EXTENDED_DOUBLINGS, POOL_QUOTA_DOUBLINGS
 
     samples = len(task.samples)
     config = task.settings.join
@@ -111,7 +129,8 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         founders.append(component.founders)
     bin_counts = _component_bins(task)
     span = sum(site_counts)
-    total = config.tensor_budget_mb * 1024**2 + 2 * 12 * samples * span
+    # objective.painting_both allocates both forward and reverse back-pointer tables (2 x tensor_budget_mb).
+    total = 2 * config.tensor_budget_mb * 1024**2 + 2 * 12 * samples * span
     total_bins = 0
     for sites, haps, bins in zip(site_counts, founders, bin_counts, strict=True):
         proxy_sites = min(sites, max_sites)
@@ -125,7 +144,10 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
             + 4 * samples * bins
         )
     rows = max(founders)
-    quota = config.paths_per_endpoint * 2**POOL_QUOTA_DOUBLINGS
+    # Normal ladder top is POOL_QUOTA_DOUBLINGS (q = 256); join.search climbs to POOL_EXTENDED_DOUBLINGS
+    # (q = 1024) without a separate governor reservation, so debit extended_quota for multi-block pools.
+    _normal_quota = config.paths_per_endpoint * 2**POOL_QUOTA_DOUBLINGS
+    extended_quota = max(_normal_quota, config.paths_per_endpoint * 2**POOL_EXTENDED_DOUBLINGS)
     blocks = len(task.components)
     fits = (blocks - 1) * 16 * samples * sum(k * k for k in founders)
     useful_threads = batch_threads(task)
@@ -152,23 +174,54 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     )
     certify_per_thread = dp_tables_bytes + splice_per_thread
     replace_chunk_bytes = (
-        min(8 * samples * quota * rows, join_certify._REPLACE_CHUNK_BYTES) if blocks > 1 else 0
-    )
-    bins_per_block = max(1, total_bins // max(1, blocks))
-    replace_scratch_bytes = (
-        min(threads * 8 * (blocks + 2) * (rows + 2) * bins_per_block, join_certify._REPLACE_SCRATCH_BYTES)
+        min(8 * samples * extended_quota * rows, max(8 * samples, join_certify._REPLACE_CHUNK_BYTES))
         if blocks > 1
         else 0
     )
-    certify_bytes = threads * certify_per_thread + splice_buf_bytes + replace_chunk_bytes + replace_scratch_bytes
+    bins_per_block = max(1, total_bins // max(1, blocks))
+    worker_replace_scratch = (
+        min(8 * (blocks + 2) * (rows + 2) * bins_per_block, join_certify._REPLACE_SCRATCH_BYTES)
+        if blocks > 1
+        else 0
+    )
+    # refit_seeds may launch up to min(threads, rows) concurrent certify_pass calls via search.concurrent;
+    # child teams share `threads` cores total, while each concurrent call may hold its own splice/replace
+    # buffers, up to 2 * _KEPT_BOUNDS_BYTES of kept-bound dicts (pool_bounds + structural_move_bounds),
+    # one structural-bound chunk (8 * samples * MOVES_PER_CHUNK), and up to _REPLACE_SCRATCH_BYTES of
+    # scratch (capped by total threads * worker_replace_scratch).
+    # _run_seed_births batches settle() endpoints and calls _trim_before_settle per batch so live
+    # concurrent full-K PanelForwards stay within the FORWARDS_KEPT byte budget.
+    refit_workers = min(threads, rows) if blocks > 1 else 1
+    replace_scratch_bytes = min(threads * worker_replace_scratch, refit_workers * join_certify._REPLACE_SCRATCH_BYTES)
+    kept_bounds_bytes = 2 * join_certify._KEPT_BOUNDS_BYTES if blocks > 1 and samples > 0 else 0
+    certify_bytes = (
+        threads * certify_per_thread
+        + refit_workers * (splice_buf_bytes + replace_chunk_bytes + kept_bounds_bytes)
+        + replace_scratch_bytes
+    )
+    # Matches certify.forwards_budget_bytes (including per-entry metadata samples * rows * (9 + 2 * rows)).
+    forwards_bytes = FORWARDS_KEPT * (8 * samples * total_bins * (rows + 2) + samples * rows * (9 + 2 * rows))
+    # candidate_novelty subtracts and clamps in place, holding 1 chunk <= _NOVELTY_CHUNK_BYTES (64 MiB).
+    novelty_chunk_bytes = (
+        min(32 * samples * blocks * rows * extended_quota, max(8 * samples, join_proposals._NOVELTY_CHUNK_BYTES))
+        if blocks > 1 and samples > 0
+        else 0
+    )
+    # Normal search keeps <= BIRTH_SETS birth-value caches of <= _BIRTH_CACHE_BYTES each; during refit_seeds,
+    # count_step prunes inactive sets, trims retained sets, and splits _BIRTH_CACHE_BYTES across active sets
+    # before raising birth_sets so total retained births_by_set stays strictly <= 64 MiB throughout warmup.
+    birth_cache_bytes = BIRTH_SETS * join_certify._BIRTH_CACHE_BYTES if blocks > 1 and samples > 0 else 0
+    pool_bytes = POOL_BYTES_PER_PATH_PAIR * blocks * extended_quota * rows * rows if blocks > 1 else 0
     total += (
-        FORWARDS_KEPT * 8 * samples * total_bins * (rows + 2)
+        forwards_bytes
         + certify_bytes
-        + 8 * samples * join_moves.MOVES_PER_CHUNK
-        + POOL_BYTES_PER_PATH_PAIR * blocks * quota * rows * rows
+        + novelty_chunk_bytes
+        + birth_cache_bytes
+        + refit_workers * 8 * samples * join_moves.MOVES_PER_CHUNK
+        + pool_bytes
         + fits
         # The count rule's founder gate: one max-path traceback over the span per batch thread for a panel of up to
-        # K + 1 rows (count_rule.founder_gate.working_bytes).
-        + founder_gate_bytes(span, rows + 1, threads)
+        # K + 1 rows, bounded to the batch's sample count so tiny spans omit the flat 256 MiB RLE floor.
+        + founder_gate_bytes(span, rows + 1, threads, samples=samples)
     )
     return int(total)

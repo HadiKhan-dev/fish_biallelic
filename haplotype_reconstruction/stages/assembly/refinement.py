@@ -159,8 +159,8 @@ def refine(
         alt_order = sorted(range(len(rel_alts)), key=lambda i: (alt_spans[i][0], i))
         alt_ptr = 0
         alt_active: list[int] = []
-    batch_ctx = records.file.batch() if (records is not None and components) else nullcontext()
-    with batch_ctx:
+    batch_ctx = records.file.batch() if (records is not None and components and hasattr(records.file, "batch")) else nullcontext()
+    with batch_ctx as reader:
         for number, (component, context) in enumerate(zip(components, contexts, strict=True)):
             name = f"{number:05d}"
             panels = tuple(state.prepared[component.start : component.stop])
@@ -192,7 +192,7 @@ def refine(
                     parameters_identity=params_id,
                 )
                 bound = RecordCapability(records.file, records.prefix, identity)
-                saved = bound.load(name)
+                saved = bound.load(name, reader=reader)
                 if saved is not None:
                     results.append(_decode_component(saved))
                     continue

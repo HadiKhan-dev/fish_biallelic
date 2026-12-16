@@ -903,8 +903,8 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
     return kind, edges, scores, risk, amb, original, details
 
 
-@kernel(overloads=OVERLOADS["graph_release.assessment"], cache=True, nogil=True)
 def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
+    """Evaluate and assemble calibrated pedigree assertions (Python wrapper delegating to cached 1-overload kernels)."""
     if shared is None:
         lp = paths(x, p)
         er = error_rates(raw, ends)
@@ -915,7 +915,6 @@ def assessment(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
     return _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, sig, exp)
 
 
-@kernel(overloads=OVERLOADS["graph_release.decide"], cache=True, nogil=True)
 def decide(x, p, d, h, b, f, r, co, raw, ends, curves, model, shared=None):
     """Single shared risk for the complete sampled-parent statement, calibrated on inheritance simulations."""
     kind, edges, scores, risk, amb, _original, _details = assessment(

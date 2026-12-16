@@ -191,12 +191,20 @@ class ChromosomeGeneticMap:
 
     def with_fallback_rate(self, rate_cm_per_mb: float) -> "ChromosomeGeneticMap":
         """The same knots with another fallback rate (the rate of map-free contigs and of stretches beyond knots)."""
-        return ChromosomeGeneticMap(
-            self.contig,
-            self.positions_bp if self.has_map else None,
-            self.map_cm if self.has_map else None,
-            default_rate_cm_per_mb=rate_cm_per_mb,
-        )
+        rate = float(rate_cm_per_mb)
+        if not np.isfinite(rate) or rate < 0:
+            raise ValueError("default_rate_cm_per_mb must be finite and nonnegative")
+        if rate == self.default_rate_cm_per_mb:
+            return self
+        clone = object.__new__(ChromosomeGeneticMap)
+        set_ = object.__setattr__
+        set_(clone, "contig", self.contig)
+        set_(clone, "positions_bp", self.positions_bp)
+        set_(clone, "map_cm", self.map_cm)
+        set_(clone, "default_rate_cm_per_mb", rate)
+        set_(clone, "_morgans", self._morgans)
+        set_(clone, "_digest", self._digest)
+        return clone
 
     def inverse_morgans(self, values: ArrayLike) -> NDArray[np.float64] | np.float64:
         """Physical positions of genetic coordinates (continuous-position simulation).

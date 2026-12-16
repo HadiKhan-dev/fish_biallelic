@@ -20,6 +20,7 @@ not change the chosen count.
 from __future__ import annotations
 
 import functools
+from hashlib import blake2b
 import math
 
 import numpy as np
@@ -94,6 +95,20 @@ def _free_dictionary(rows: int, ceiling: float) -> NDArray[np.float64]:
     return np.asarray([-math.lgamma(value + 1.0) for value in n]) - (rows - n) * float(ceiling)
 
 
+_DISTANCE_MEMO_ENTRIES = DESCRIPTION_MEMO_ENTRIES * 8
+
+
+def _int_array_digest(array: NDArray[np.int64]) -> bytes:
+    """Compact 32-byte BLAKE2b digest of a contiguous integer array (uses int8 when in range, tagged)."""
+    if array.size == 0:
+        return b""
+    if int(array.min()) >= -128 and int(array.max()) <= 127:
+        buf = np.ascontiguousarray(array, dtype=np.int8)
+        return blake2b(buf.view(np.uint8), digest_size=32, person=b"sel_i8").digest()
+    buf = np.ascontiguousarray(array, dtype=np.int64)
+    return blake2b(buf.view(np.uint8), digest_size=32, person=b"sel_i64").digest()
+
+
 class ContextFounders:
     """The assembled context's founders in one block, for the dictionary code.
 
@@ -149,7 +164,8 @@ class ContextFounders:
             array.flags.writeable = False
         self._distances: dict[bytes, np.ndarray] = {}
         # A panel's description is independent of frequencies and is reused by fits and snaps.
-        self._descriptions: dict[bytes, tuple[np.ndarray, int, float]] = {}
+        # Keys store (shape, 32-byte BLAKE2b digest) instead of int64 panel.tobytes() (AUDIT-04:191).
+        self._descriptions: dict[tuple[int, int, bytes], tuple[np.ndarray, int, float]] = {}
 
     def __len__(self) -> int:
         return len(self.founders)
@@ -157,9 +173,11 @@ class ContextFounders:
     def _columns(self, panel):
         columns = []
         for row in np.asarray(panel, dtype=np.int64):
-            key = row.tobytes()
+            key = _int_array_digest(row)
             value = self._distances.get(key)
             if value is None:
+                if len(self._distances) >= _DISTANCE_MEMO_ENTRIES:
+                    self._distances.clear()
                 value = self._distances[key] = ((self.founders != row[None, :]) & self.called).sum(axis=1)
             columns.append(value)
         return np.stack(columns, axis=1)
@@ -172,7 +190,7 @@ class ContextFounders:
         if not len(self.founders):
             return claimed, k, set_code(np.asarray(panel, dtype=np.int64), self.site_frequency)
         panel = np.ascontiguousarray(panel, dtype=np.int64)
-        key = repr(panel.shape).encode() + panel.tobytes()
+        key = (int(k), int(length), _int_array_digest(panel))
         known = self._descriptions.get(key)
         if known is None:
             if len(self._descriptions) >= DESCRIPTION_MEMO_ENTRIES:
@@ -372,6 +390,17 @@ def _matching_costs(cost):
     match_r = np.full(k, -1, dtype=np.int64)
     height = np.zeros(n)
     filled = 0
+    cost_scale = 1.0
+    for f in range(f_count):
+        for r in range(k):
+            c = cost[f, r]
+            if np.isfinite(c) and abs(c) > cost_scale:
+                cost_scale = abs(c)
+    for f in range(f_count):
+        for r in range(k):
+            c = cost[f, r]
+            if np.isfinite(c) and c < -1e-9 * cost_scale:
+                raise ValueError("matching costs must be non-negative")
     for step in range(steps):
         dist = np.full(n, np.inf)
         prev = np.full(n, -1, dtype=np.int64)
@@ -389,18 +418,44 @@ def _matching_costs(cost):
             done[u] = True
             if u == source:
                 for f in range(f_count):
-                    if match_f[f] < 0:
-                        value = dist[u] + height[u] - height[1 + f]
-                        if value < dist[1 + f] - MATCHING_SLACK:
-                            dist[1 + f] = value
-                            prev[1 + f] = u
+                    v = 1 + f
+                    if match_f[f] < 0 and not done[v]:
+                        reduced = height[u] - height[v]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = dist[u] + reduced
+                        scale = 1.0
+                        if abs(dist[u]) > scale:
+                            scale = abs(dist[u])
+                        if abs(height[u]) > scale:
+                            scale = abs(height[u])
+                        if abs(height[v]) > scale:
+                            scale = abs(height[v])
+                        if value < dist[v] - MATCHING_SLACK * scale:
+                            dist[v] = value
+                            prev[v] = u
             elif u <= f_count:
                 f = u - 1
                 for r in range(k):
-                    if match_f[f] != r:
-                        v = 1 + f_count + r
-                        value = dist[u] + cost[f, r] + height[u] - height[v]
-                        if value < dist[v] - MATCHING_SLACK:
+                    v = 1 + f_count + r
+                    if match_f[f] != r and not done[v]:
+                        edge_cost = cost[f, r]
+                        if not np.isfinite(edge_cost):
+                            continue
+                        reduced = edge_cost + height[u] - height[v]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = dist[u] + reduced
+                        scale = 1.0
+                        if abs(dist[u]) > scale:
+                            scale = abs(dist[u])
+                        if abs(edge_cost) > scale:
+                            scale = abs(edge_cost)
+                        if abs(height[u]) > scale:
+                            scale = abs(height[u])
+                        if abs(height[v]) > scale:
+                            scale = abs(height[v])
+                        if value < dist[v] - MATCHING_SLACK * scale:
                             dist[v] = value
                             prev[v] = u
             elif u < sink:
@@ -408,18 +463,36 @@ def _matching_costs(cost):
                 if match_r[r] >= 0:
                     g = match_r[r]
                     v = 1 + g
-                    value = dist[u] - cost[g, r] + height[u] - height[v]
+                    edge_cost = -cost[g, r]
                 else:
                     v = sink
-                    value = dist[u] + height[u] - height[v]
-                if value < dist[v] - MATCHING_SLACK:
-                    dist[v] = value
-                    prev[v] = u
+                    edge_cost = 0.0
+                if not done[v] and np.isfinite(edge_cost):
+                    reduced = edge_cost + height[u] - height[v]
+                    if reduced < 0.0:
+                        reduced = 0.0
+                    value = dist[u] + reduced
+                    scale = 1.0
+                    if abs(dist[u]) > scale:
+                        scale = abs(dist[u])
+                    if abs(edge_cost) > scale:
+                        scale = abs(edge_cost)
+                    if abs(height[u]) > scale:
+                        scale = abs(height[u])
+                    if abs(height[v]) > scale:
+                        scale = abs(height[v])
+                    if value < dist[v] - MATCHING_SLACK * scale:
+                        dist[v] = value
+                        prev[v] = u
         if not dist[sink] < np.inf:
             break
         # The path back from the sink alternates row, founder, row, ... ; each (founder, next row) pair matches.
         v = prev[sink]
+        hops = 0
         while v != source:
+            hops += 1
+            if hops > n or v < 0 or prev[v] < 0:
+                raise RuntimeError("matching backtrack exceeded graph size")
             r = v - 1 - f_count
             f = prev[v] - 1
             match_f[f] = r
@@ -464,6 +537,17 @@ def _matching_sensitivities(cost):
     filled = 0
     key = np.empty(n)
     done = np.zeros(n, dtype=np.bool_)
+    cost_scale = 1.0
+    for f in range(f_count):
+        for r in range(k):
+            c = cost[f, r]
+            if np.isfinite(c) and abs(c) > cost_scale:
+                cost_scale = abs(c)
+    for f in range(f_count):
+        for r in range(k):
+            c = cost[f, r]
+            if np.isfinite(c) and c < -1e-9 * cost_scale:
+                raise ValueError("matching costs must be non-negative")
     for step in range(steps):
         dist = np.full(n, np.inf)
         prev = np.full(n, -1, dtype=np.int64)
@@ -481,18 +565,44 @@ def _matching_sensitivities(cost):
             settled[u] = True
             if u == source:
                 for f in range(f_count):
-                    if match_f[f] < 0:
-                        value = dist[u] + height[u] - height[1 + f]
-                        if value < dist[1 + f] - MATCHING_SLACK:
-                            dist[1 + f] = value
-                            prev[1 + f] = u
+                    v = 1 + f
+                    if match_f[f] < 0 and not settled[v]:
+                        reduced = height[u] - height[v]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = dist[u] + reduced
+                        scale = 1.0
+                        if abs(dist[u]) > scale:
+                            scale = abs(dist[u])
+                        if abs(height[u]) > scale:
+                            scale = abs(height[u])
+                        if abs(height[v]) > scale:
+                            scale = abs(height[v])
+                        if value < dist[v] - MATCHING_SLACK * scale:
+                            dist[v] = value
+                            prev[v] = u
             elif u <= f_count:
                 f = u - 1
                 for r in range(k):
-                    if match_f[f] != r:
-                        v = 1 + f_count + r
-                        value = dist[u] + cost[f, r] + height[u] - height[v]
-                        if value < dist[v] - MATCHING_SLACK:
+                    v = 1 + f_count + r
+                    if match_f[f] != r and not settled[v]:
+                        edge_cost = cost[f, r]
+                        if not np.isfinite(edge_cost):
+                            continue
+                        reduced = edge_cost + height[u] - height[v]
+                        if reduced < 0.0:
+                            reduced = 0.0
+                        value = dist[u] + reduced
+                        scale = 1.0
+                        if abs(dist[u]) > scale:
+                            scale = abs(dist[u])
+                        if abs(edge_cost) > scale:
+                            scale = abs(edge_cost)
+                        if abs(height[u]) > scale:
+                            scale = abs(height[u])
+                        if abs(height[v]) > scale:
+                            scale = abs(height[v])
+                        if value < dist[v] - MATCHING_SLACK * scale:
                             dist[v] = value
                             prev[v] = u
             elif u < sink:
@@ -500,17 +610,35 @@ def _matching_sensitivities(cost):
                 if match_r[r] >= 0:
                     g = match_r[r]
                     v = 1 + g
-                    value = dist[u] - cost[g, r] + height[u] - height[v]
+                    edge_cost = -cost[g, r]
                 else:
                     v = sink
-                    value = dist[u] + height[u] - height[v]
-                if value < dist[v] - MATCHING_SLACK:
-                    dist[v] = value
-                    prev[v] = u
+                    edge_cost = 0.0
+                if not settled[v] and np.isfinite(edge_cost):
+                    reduced = edge_cost + height[u] - height[v]
+                    if reduced < 0.0:
+                        reduced = 0.0
+                    value = dist[u] + reduced
+                    scale = 1.0
+                    if abs(dist[u]) > scale:
+                        scale = abs(dist[u])
+                    if abs(edge_cost) > scale:
+                        scale = abs(edge_cost)
+                    if abs(height[u]) > scale:
+                        scale = abs(height[u])
+                    if abs(height[v]) > scale:
+                        scale = abs(height[v])
+                    if value < dist[v] - MATCHING_SLACK * scale:
+                        dist[v] = value
+                        prev[v] = u
         if not dist[sink] < np.inf:
             break
         v = prev[sink]
+        hops = 0
         while v != source:
+            hops += 1
+            if hops > n or v < 0 or prev[v] < 0:
+                raise RuntimeError("matching backtrack exceeded graph size")
             r = v - 1 - f_count
             f = prev[v] - 1
             match_f[f] = r
@@ -553,6 +681,8 @@ def _matching_sensitivities(cost):
                 r = u - 1 - f_count
                 for f in range(f_count):
                     if match_f[f] != r:
+                        if not np.isfinite(cost[f, r]):
+                            continue
                         w = 1 + f
                         value = key[u] + cost[f, r] + height[w] - height[u]
                         if not done[w] and value < key[w]:
@@ -611,6 +741,8 @@ def _matching_sensitivities(cost):
                 f = u - 1
                 for r in range(k):
                     if match_f[f] != r:
+                        if not np.isfinite(cost[f, r]):
+                            continue
                         w = 1 + f_count + r
                         value = key[u] + cost[f, r] + height[u] - height[w]
                         if not done[w] and value < key[w]:
@@ -657,6 +789,8 @@ def _matching_sensitivities(cost):
                 f = u - 1
                 for r in range(k):
                     if match_f[f] != r:
+                        if not np.isfinite(cost[f, r]):
+                            continue
                         w = 1 + f_count + r
                         value = key[u] + cost[f, r] + height[u] - height[w]
                         if not done[w] and value < key[w]:

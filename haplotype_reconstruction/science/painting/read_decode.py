@@ -156,8 +156,11 @@ class ReadEmissions:
     def chain_inputs(self):
         """(read matrices, log scales, entry class law, the class permutation exchanging the homologues): the foreign
         class, when carried, is the last class and is its own image."""
-        return self.read, self.read_log, np.ascontiguousarray(self.initial), full_swap_classes(
-            self.minor, self.initial.shape[1],
+        return (
+            np.require(self.read, dtype=np.float32, requirements=("C", "W")),
+            np.require(self.read_log, dtype=np.float64, requirements=("C", "W")),
+            np.require(self.initial, dtype=np.float64, requirements=("C", "W")),
+            full_swap_classes(self.minor, self.initial.shape[1]),
         )
 
 
@@ -169,17 +172,17 @@ def chain_statistics(emissions: ReadEmissions, tracks, capable, transition, fide
                      destination, *, want_masses=False, emission_masses=False, label_masses=False,
                      bin_likelihood=False, need_stats=True, stays=False, slice_major=False):
     """fidelity.chain_statistics with the read classes carried (same outputs); ``transition`` float64[B - 1, 2, S]."""
-    capable = np.ascontiguousarray(capable, dtype=np.int64)
+    capable = np.require(capable, dtype=np.int64, requirements=("C", "W"))
     unordered, swap = _maps(tracks, len(capable))
     read, logs, entry, perm = emissions.chain_inputs()
     result = read_chain_kernel(
-        np.ascontiguousarray(emissions.raw, dtype=np.float64),
+        np.require(emissions.raw, dtype=np.float64, requirements=("C", "W")),
         read, logs, unordered, swap, perm, entry,
         tracks.labels, tracks.fidelity, tracks.error_of, capable, initial_log(tracks, capable, share, destination),
         np.require(transition, dtype=np.float64, requirements=("C", "W")),
         np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")), float(share),
-        np.ascontiguousarray(eligible, dtype=np.bool_), bool(want_masses), bool(emission_masses), bool(label_masses),
-        bool(bin_likelihood), need_stats=bool(need_stats), slice_major=bool(slice_major),
+        np.require(eligible, dtype=np.bool_, requirements=("C", "W")), bool(want_masses), bool(emission_masses),
+        bool(label_masses), bool(bin_likelihood), need_stats=bool(need_stats), slice_major=bool(slice_major),
     )
     return slice_chain_outputs(result, result[10], bin_likelihood=bool(bin_likelihood), stays=bool(stays))
 
@@ -191,12 +194,12 @@ def label_paths(emissions: ReadEmissions, model: ChainModel, capable, *, reverse
 def _label_paths(emissions, model, capable, reverse, tie, *, both):
     """Decode with the retained-history path search and the read state summed along each retained path."""
     tracks = track_states(capable)
-    capable = np.ascontiguousarray(capable, dtype=np.int64)
+    capable = np.require(capable, dtype=np.int64, requirements=("C", "W"))
     unordered, swap = _maps(tracks, len(capable))
     # The read matrices and raw emissions stay in their own bin order (the kernel reads the mirrored bin).
     read, logs, entry, perm = emissions.chain_inputs()
     states = read_viterbi_kernel(
-        np.ascontiguousarray(emissions.raw, dtype=np.float64), np.ascontiguousarray(read), np.ascontiguousarray(logs),
+        np.require(emissions.raw, dtype=np.float64, requirements=("C", "W")), read, logs,
         unordered, swap, perm, entry, tracks.labels, tracks.fidelity,
         tracks.error_of, capable, initial_log(tracks, capable, model.share, model.destination),
         np.require(model.transition, dtype=np.float64, requirements=("C", "W")),

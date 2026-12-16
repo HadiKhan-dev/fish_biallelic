@@ -56,12 +56,28 @@ def _heavy(sample_id: str) -> bool:
 
 def ordered_law(hap0: NDArray[np.int8], hap1: NDArray[np.int8]) -> NDArray[np.float64]:
     """float64 [L, 4]: the cumulative ordered cohort law over (0, 0), (0, 1), (1, 0), (1, 1) at every site."""
-    dosage = hap0.astype(np.int64) + hap1.astype(np.int64)
-    n = max(dosage.shape[0], 1)
-    q0 = (dosage == 0).sum(axis=0) / n
-    q1 = (dosage == 1).sum(axis=0) / n
-    law = np.stack((q0, q0 + q1 / 2.0, q0 + q1, np.ones_like(q0)), axis=1)
-    return law
+    samples, sites = hap0.shape
+    c0 = np.zeros(sites, dtype=np.int64)
+    c1 = np.zeros(sites, dtype=np.int64)
+    if samples and sites:
+        # Accumulate in bounded contiguous row slabs to avoid allocating 3x int64[N, L] while staying overflow-free.
+        narrow = (
+            hap0.dtype.itemsize == 1
+            and hap1.dtype.itemsize == 1
+            and np.can_cast(hap0.dtype, np.int16)
+            and np.can_cast(hap1.dtype, np.int16)
+        )
+        sum_dtype = np.int16 if narrow else np.int64
+        step = max(1, min(samples, (1 << 22) // sites))
+        for start in range(0, samples, step):
+            stop = min(samples, start + step)
+            dosage = np.add(hap0[start:stop], hap1[start:stop], dtype=sum_dtype)
+            c0 += np.count_nonzero(dosage == 0, axis=0)
+            c1 += np.count_nonzero(dosage == 1, axis=0)
+    n = max(samples, 1)
+    q0 = c0 / n
+    q1 = c1 / n
+    return np.stack((q0, q0 + q1 / 2.0, q0 + q1, np.ones_like(q0)), axis=1)
 
 
 def inject(
@@ -82,9 +98,13 @@ def inject(
     mask = np.zeros((samples, sites), dtype=np.bool_)
     if rate <= 0 or sites == 0:
         return out0, out1, mask
-    law = ordered_law(hap0, hap1)
+    law = ordered_law(hap0, hap1) if pattern != "stretch" else None
     low = rate / HETEROGENEOUS_DIVISOR
-    alt_frequency = (hap0.astype(np.int64).sum(axis=0) + hap1.astype(np.int64).sum(axis=0)) / max(2 * samples, 1)
+    alt_frequency = (
+        (hap0.sum(axis=0, dtype=np.int64) + hap1.sum(axis=0, dtype=np.int64)) / max(2 * samples, 1)
+        if pattern == "stretch"
+        else None
+    )
     for n in range(samples):
         rng = stream("simulation.injected_outliers", seed=seed, index=n)
         if pattern == "stretch":

@@ -75,6 +75,8 @@ __all__ = [
 ]
 
 _INV_TOL = 1e-12
+_YIELD_CHUNK_TARGET_BYTES = 128 << 20
+_YIELD_REFIT_CHUNK_BYTES = 256 << 20
 
 
 def _frozen(array: np.ndarray, dtype) -> np.ndarray:
@@ -760,6 +762,182 @@ def _score_yield_site_slow(
 
 
 @kernel(
+    overloads=(
+        "i64, f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, b[1]:ro, i64*2, f64, b, i64,"
+        " i64[1]*3, f64[2], f64[1], i32[1]*2, f64[1], f64[2], b[2]"
+    ),
+    cache=True, nogil=True,
+)
+def _founder_yield_bin_iter(
+    ub, W_O, mu, W_C, x0, x1, excluded, K, em_iters, prior_alpha, compute_reg, max_het,
+    used_bins, ub_off, ub_sites, rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+):
+    n_samples = W_O.shape[0]
+    b = used_bins[ub]
+    raw_H = np.empty(K, dtype=np.float64)
+    active_flag = np.empty(K, dtype=np.bool_)
+    iso_bin = np.empty(K, dtype=np.bool_)
+    valid_n = np.empty(n_samples, dtype=np.int64)
+    valid_a = np.empty(n_samples, dtype=np.int64)
+    valid_c = np.empty(n_samples, dtype=np.int64)
+    valid_slot = np.empty(n_samples, dtype=np.int64)
+    het_map = np.empty(K * K, dtype=np.int64)
+    het_a = np.empty(max_het, dtype=np.int64)
+    het_c = np.empty(max_het, dtype=np.int64)
+    n_valid, n_het, tot_mu, min_mu, min_raw_H, rank = _build_bin_tables(
+        b, n_samples, K, mu, x0, x1, excluded,
+        raw_H, active_flag, iso_bin, valid_n, valid_a, valid_c, valid_slot, het_map, het_a, het_c,
+    )
+    H = np.empty(K, dtype=np.float64)
+    diag_O = np.empty(K, dtype=np.float64)
+    het_O = np.empty(max_het, dtype=np.float64)
+    r = np.empty(K, dtype=np.float64)
+    rr = np.empty(K, dtype=np.float64)
+    M = np.empty(K, dtype=np.float64)
+    exp_loc = np.empty(K, dtype=np.float64)
+    iso_loc = np.empty(K, dtype=np.bool_)
+    for idx in range(ub_off[ub], ub_off[ub + 1]):
+        s = ub_sites[idx]
+        wc = W_C[s]
+        if n_valid > 0 and min_mu * wc > 2e-12 and min_raw_H * wc > 2e-9:
+            f_val, df1, df2, phi, r_null = _score_site_fstat_fast(
+                s, wc, W_O, mu, K, em_iters,
+                n_valid, valid_n, valid_a, valid_c, valid_slot,
+                n_het, het_a, het_c, raw_H, tot_mu, rank,
+                H, diag_O, het_O, r, M,
+            )
+            if compute_reg:
+                for f in range(K):
+                    exp_hap[f, s] = H[f]
+                    iso_bip_pair[f, s] = iso_bin[f]
+                if df1 > 0:
+                    _run_poisson_em_pairs(
+                        K, n_het, em_iters, r_null, prior_alpha, H, diag_O, het_a, het_c, het_O, rr, M
+                    )
+                    inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
+                    for f in range(K):
+                        rho_reg[f, s] = rr[f] * inv_rn
+            if df1 > 0:
+                phi_out[s] = phi
+                df1_out[s] = df1
+                df2_out[s] = df2
+                f_stat[s] = f_val
+        else:
+            f_val, df1, df2, phi = _score_site_slow_core(
+                s, b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha, compute_reg,
+                rr, exp_loc, iso_loc,
+            )
+            if compute_reg:
+                for f in range(K):
+                    exp_hap[f, s] = exp_loc[f]
+                    iso_bip_pair[f, s] = iso_loc[f]
+                    rho_reg[f, s] = rr[f]
+            if df1 > 0:
+                phi_out[s] = phi
+                df1_out[s] = df1
+                df2_out[s] = df2
+                f_stat[s] = f_val
+
+@kernel(
+    overloads=(
+        "i64, f64[1]:ro, i64[2]:ro*2, b[1]:ro, i64, i64,"
+        " i64[1], f64[2], b[2], i64[2]*6, i64[1]*2, f64[1]*3, i64[1]"
+    ),
+    cache=True, nogil=True,
+)
+def _founder_yield_build_bin_iter(
+    ub, mu, x0, x1, excluded, n_samples, K,
+    used_bins, bin_raw_H, bin_iso, bin_valid_n, bin_valid_a, bin_valid_c, bin_valid_slot,
+    bin_het_a, bin_het_c, bin_n_valid, bin_n_het, bin_tot_mu, bin_min_mu, bin_min_raw_H, bin_rank,
+):
+    active_flag = np.empty(K, dtype=np.bool_)
+    het_map = np.empty(K * K, dtype=np.int64)
+    nv, nh, tmu, mmu, mrh, rnk = _build_bin_tables(
+        used_bins[ub], n_samples, K, mu, x0, x1, excluded,
+        bin_raw_H[ub], active_flag, bin_iso[ub],
+        bin_valid_n[ub], bin_valid_a[ub], bin_valid_c[ub], bin_valid_slot[ub],
+        het_map, bin_het_a[ub], bin_het_c[ub],
+    )
+    bin_n_valid[ub] = nv
+    bin_n_het[ub] = nh
+    bin_tot_mu[ub] = tmu
+    bin_min_mu[ub] = mmu
+    bin_min_raw_H[ub] = mrh
+    bin_rank[ub] = rnk
+
+@kernel(
+    overloads=(
+        "i64, f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, i64[1]:ro, b[1]:ro, i64*2, f64, b, i64*3,"
+        " i64[1], f64[2], b[2], i64[2]*6, i64[1]*2, f64[1]*3, i64[1],"
+        " f64[2], f64[1], i32[1]*2, f64[1], f64[2], b[2]"
+    ),
+    cache=True, nogil=True,
+)
+def _founder_yield_site_iter(
+    s, W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, prior_alpha, compute_reg, max_het, b_min, b_max,
+    bin_to_ub, bin_raw_H, bin_iso, bin_valid_n, bin_valid_a, bin_valid_c, bin_valid_slot,
+    bin_het_a, bin_het_c, bin_n_valid, bin_n_het, bin_tot_mu, bin_min_mu, bin_min_raw_H, bin_rank,
+    rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+):
+    b = site_bin[s]
+    wc = W_C[s]
+    if b < b_min or b > b_max or wc <= 0.0:
+        return
+    ub = bin_to_ub[b - b_min]
+    if ub < 0:
+        return
+    n_valid = bin_n_valid[ub]
+    if n_valid > 0 and bin_min_mu[ub] * wc > 2e-12 and bin_min_raw_H[ub] * wc > 2e-9:
+        H = np.empty(K, dtype=np.float64)
+        diag_O = np.empty(K, dtype=np.float64)
+        het_O = np.empty(max_het, dtype=np.float64)
+        r = np.empty(K, dtype=np.float64)
+        M = np.empty(K, dtype=np.float64)
+        f_val, df1, df2, phi, r_null = _score_site_fstat_fast(
+            np.int64(s), wc, W_O, mu, K, em_iters,
+            n_valid, bin_valid_n[ub], bin_valid_a[ub], bin_valid_c[ub], bin_valid_slot[ub],
+            bin_n_het[ub], bin_het_a[ub], bin_het_c[ub],
+            bin_raw_H[ub], bin_tot_mu[ub], bin_rank[ub],
+            H, diag_O, het_O, r, M,
+        )
+        if compute_reg:
+            for f in range(K):
+                exp_hap[f, s] = H[f]
+                iso_bip_pair[f, s] = bin_iso[ub, f]
+            if df1 > 0:
+                rr = np.empty(K, dtype=np.float64)
+                _run_poisson_em_pairs(
+                    K, bin_n_het[ub], em_iters, r_null, prior_alpha,
+                    H, diag_O, bin_het_a[ub], bin_het_c[ub], het_O, rr, M,
+                )
+                inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
+                for f in range(K):
+                    rho_reg[f, s] = rr[f] * inv_rn
+        if df1 > 0:
+            phi_out[s] = phi
+            df1_out[s] = df1
+            df2_out[s] = df2
+            f_stat[s] = f_val
+    else:
+        rr = np.empty(K, dtype=np.float64)
+        exp_loc = np.empty(K, dtype=np.float64)
+        iso_loc = np.empty(K, dtype=np.bool_)
+        f_val, df1, df2, phi = _score_site_slow_core(
+            np.int64(s), b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha, compute_reg,
+            rr, exp_loc, iso_loc,
+        )
+        if compute_reg:
+            for f in range(K):
+                exp_hap[f, s] = exp_loc[f]
+                iso_bip_pair[f, s] = iso_loc[f]
+                rho_reg[f, s] = rr[f]
+        if df1 > 0:
+            phi_out[s] = phi
+            df1_out[s] = df1
+            df2_out[s] = df2
+            f_stat[s] = f_val
+
+@kernel(
     overloads="f64[2]:ro, f64[1]:ro, f64[1]:ro, i64[2]:ro, i64[2]:ro, i64[1]:ro, b[1]:ro, i64, i64, f64, b",
     cache=True, parallel=True, nogil=True,
 )
@@ -832,70 +1010,10 @@ def _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, p
 
     if n_used >= 64:
         for ub in prange(n_used):
-            b = used_bins[ub]
-            raw_H = np.empty(K, dtype=np.float64)
-            active_flag = np.empty(K, dtype=np.bool_)
-            iso_bin = np.empty(K, dtype=np.bool_)
-            valid_n = np.empty(n_samples, dtype=np.int64)
-            valid_a = np.empty(n_samples, dtype=np.int64)
-            valid_c = np.empty(n_samples, dtype=np.int64)
-            valid_slot = np.empty(n_samples, dtype=np.int64)
-            het_map = np.empty(K * K, dtype=np.int64)
-            het_a = np.empty(max_het, dtype=np.int64)
-            het_c = np.empty(max_het, dtype=np.int64)
-            n_valid, n_het, tot_mu, min_mu, min_raw_H, rank = _build_bin_tables(
-                b, n_samples, K, mu, x0, x1, excluded,
-                raw_H, active_flag, iso_bin, valid_n, valid_a, valid_c, valid_slot, het_map, het_a, het_c,
+            _founder_yield_bin_iter(
+                np.int64(ub), W_O, mu, W_C, x0, x1, excluded, K, em_iters, prior_alpha, compute_reg, max_het,
+                used_bins, ub_off, ub_sites, rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
             )
-            H = np.empty(K, dtype=np.float64)
-            diag_O = np.empty(K, dtype=np.float64)
-            het_O = np.empty(max_het, dtype=np.float64)
-            r = np.empty(K, dtype=np.float64)
-            rr = np.empty(K, dtype=np.float64)
-            M = np.empty(K, dtype=np.float64)
-            exp_loc = np.empty(K, dtype=np.float64)
-            iso_loc = np.empty(K, dtype=np.bool_)
-            for idx in range(ub_off[ub], ub_off[ub + 1]):
-                s = ub_sites[idx]
-                wc = W_C[s]
-                if n_valid > 0 and min_mu * wc > 2e-12 and min_raw_H * wc > 2e-9:
-                    f_val, df1, df2, phi, r_null = _score_site_fstat_fast(
-                        s, wc, W_O, mu, K, em_iters,
-                        n_valid, valid_n, valid_a, valid_c, valid_slot,
-                        n_het, het_a, het_c, raw_H, tot_mu, rank,
-                        H, diag_O, het_O, r, M,
-                    )
-                    if compute_reg:
-                        for f in range(K):
-                            exp_hap[f, s] = H[f]
-                            iso_bip_pair[f, s] = iso_bin[f]
-                        if df1 > 0:
-                            _run_poisson_em_pairs(
-                                K, n_het, em_iters, r_null, prior_alpha, H, diag_O, het_a, het_c, het_O, rr, M
-                            )
-                            inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
-                            for f in range(K):
-                                rho_reg[f, s] = rr[f] * inv_rn
-                    if df1 > 0:
-                        phi_out[s] = phi
-                        df1_out[s] = df1
-                        df2_out[s] = df2
-                        f_stat[s] = f_val
-                else:
-                    f_val, df1, df2, phi = _score_site_slow_core(
-                        s, b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha, compute_reg,
-                        rr, exp_loc, iso_loc,
-                    )
-                    if compute_reg:
-                        for f in range(K):
-                            exp_hap[f, s] = exp_loc[f]
-                            iso_bip_pair[f, s] = iso_loc[f]
-                            rho_reg[f, s] = rr[f]
-                    if df1 > 0:
-                        phi_out[s] = phi
-                        df1_out[s] = df1
-                        df2_out[s] = df2
-                        f_stat[s] = f_val
     else:
         bin_raw_H = np.empty((n_used, K), dtype=np.float64)
         bin_iso = np.empty((n_used, K), dtype=np.bool_)
@@ -912,81 +1030,108 @@ def _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, p
         bin_min_raw_H = np.zeros(n_used, dtype=np.float64)
         bin_rank = np.zeros(n_used, dtype=np.int64)
         for ub in prange(n_used):
-            active_flag = np.empty(K, dtype=np.bool_)
-            het_map = np.empty(K * K, dtype=np.int64)
-            nv, nh, tmu, mmu, mrh, rnk = _build_bin_tables(
-                used_bins[ub], n_samples, K, mu, x0, x1, excluded,
-                bin_raw_H[ub], active_flag, bin_iso[ub],
-                bin_valid_n[ub], bin_valid_a[ub], bin_valid_c[ub], bin_valid_slot[ub],
-                het_map, bin_het_a[ub], bin_het_c[ub],
+            _founder_yield_build_bin_iter(
+                np.int64(ub), mu, x0, x1, excluded, np.int64(n_samples), K,
+                used_bins, bin_raw_H, bin_iso, bin_valid_n, bin_valid_a, bin_valid_c, bin_valid_slot,
+                bin_het_a, bin_het_c, bin_n_valid, bin_n_het, bin_tot_mu, bin_min_mu, bin_min_raw_H, bin_rank,
             )
-            bin_n_valid[ub] = nv
-            bin_n_het[ub] = nh
-            bin_tot_mu[ub] = tmu
-            bin_min_mu[ub] = mmu
-            bin_min_raw_H[ub] = mrh
-            bin_rank[ub] = rnk
         for s in prange(m):
-            b = site_bin[s]
-            wc = W_C[s]
-            if b < b_min or b > b_max or wc <= 0.0:
-                continue
-            ub = bin_to_ub[b - b_min]
-            if ub < 0:
-                continue
-            n_valid = bin_n_valid[ub]
-            if n_valid > 0 and bin_min_mu[ub] * wc > 2e-12 and bin_min_raw_H[ub] * wc > 2e-9:
-                H = np.empty(K, dtype=np.float64)
-                diag_O = np.empty(K, dtype=np.float64)
-                het_O = np.empty(max_het, dtype=np.float64)
-                r = np.empty(K, dtype=np.float64)
-                M = np.empty(K, dtype=np.float64)
-                f_val, df1, df2, phi, r_null = _score_site_fstat_fast(
-                    np.int64(s), wc, W_O, mu, K, em_iters,
-                    n_valid, bin_valid_n[ub], bin_valid_a[ub], bin_valid_c[ub], bin_valid_slot[ub],
-                    bin_n_het[ub], bin_het_a[ub], bin_het_c[ub],
-                    bin_raw_H[ub], bin_tot_mu[ub], bin_rank[ub],
-                    H, diag_O, het_O, r, M,
-                )
-                if compute_reg:
-                    for f in range(K):
-                        exp_hap[f, s] = H[f]
-                        iso_bip_pair[f, s] = bin_iso[ub, f]
-                    if df1 > 0:
-                        rr = np.empty(K, dtype=np.float64)
-                        _run_poisson_em_pairs(
-                            K, bin_n_het[ub], em_iters, r_null, prior_alpha,
-                            H, diag_O, bin_het_a[ub], bin_het_c[ub], het_O, rr, M,
-                        )
-                        inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
-                        for f in range(K):
-                            rho_reg[f, s] = rr[f] * inv_rn
-                if df1 > 0:
-                    phi_out[s] = phi
-                    df1_out[s] = df1
-                    df2_out[s] = df2
-                    f_stat[s] = f_val
-            else:
-                rr = np.empty(K, dtype=np.float64)
-                exp_loc = np.empty(K, dtype=np.float64)
-                iso_loc = np.empty(K, dtype=np.bool_)
-                f_val, df1, df2, phi = _score_site_slow_core(
-                    np.int64(s), b, wc, W_O, mu, x0, x1, excluded, K, em_iters, prior_alpha, compute_reg,
-                    rr, exp_loc, iso_loc,
-                )
-                if compute_reg:
-                    for f in range(K):
-                        exp_hap[f, s] = exp_loc[f]
-                        iso_bip_pair[f, s] = iso_loc[f]
-                        rho_reg[f, s] = rr[f]
-                if df1 > 0:
-                    phi_out[s] = phi
-                    df1_out[s] = df1
-                    df2_out[s] = df2
-                    f_stat[s] = f_val
+            _founder_yield_site_iter(
+                np.int64(s), W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, prior_alpha, compute_reg,
+                max_het, b_min, b_max,
+                bin_to_ub, bin_raw_H, bin_iso, bin_valid_n, bin_valid_a, bin_valid_c, bin_valid_slot,
+                bin_het_a, bin_het_c, bin_n_valid, bin_n_het, bin_tot_mu, bin_min_mu, bin_min_raw_H, bin_rank,
+                rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair,
+            )
 
     return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
 
+
+@kernel(
+    overloads=(
+        "i64, f64[2]:ro, f64[1]:ro*2, i64[2]:ro*2, i64[1]:ro, b[1]:ro, i64[1]:ro, i64*2, f64, i64,"
+        " f64[2]*2, b[2]"
+    ),
+    cache=True, nogil=True,
+)
+def _founder_yield_reg_site(
+    j, W_O, mu, W_C, x0, x1, site_bin, excluded, cols, K, em_iters, prior_alpha, max_het,
+    rho_reg, exp_hap, iso_bip,
+):
+    n_samples = W_O.shape[0]
+    n_bins = x0.shape[1]
+    s = cols[j]
+    b = site_bin[s]
+    wc = W_C[s]
+    if b < 0 or b >= n_bins or wc <= 0.0:
+        return
+    H = np.zeros(K, dtype=np.float64)
+    tot_O = 0.0
+    tot_E = 0.0
+    valid_a = np.empty(n_samples, dtype=np.int64)
+    valid_c = np.empty(n_samples, dtype=np.int64)
+    diag_O = np.zeros(K, dtype=np.float64)
+    het_map = np.full(K * K, -1, dtype=np.int64)
+    het_a = np.empty(max_het, dtype=np.int64)
+    het_c = np.empty(max_het, dtype=np.int64)
+    het_O = np.zeros(max_het, dtype=np.float64)
+    n_valid = np.int64(0)
+    n_het = np.int64(0)
+    for n in range(n_samples):
+        if excluded[n]:
+            continue
+        a = x0[n, b]
+        c = x1[n, b]
+        if a < 0 or a >= K or c < 0 or c >= K:
+            continue
+        e = mu[n] * wc
+        if e <= 1e-12:
+            continue
+        o = W_O[n, s]
+        tot_O += o
+        tot_E += e
+        H[a] += 0.5 * e
+        H[c] += 0.5 * e
+        valid_a[n_valid] = a
+        valid_c[n_valid] = c
+        if o > 0.0:
+            if a == c:
+                diag_O[a] += o
+            else:
+                lo_r = a if a < c else c
+                hi_r = c if a < c else a
+                key = lo_r * K + hi_r
+                pid = het_map[key]
+                if pid < 0:
+                    pid = n_het
+                    het_map[key] = pid
+                    het_a[pid] = lo_r
+                    het_c[pid] = hi_r
+                    n_het += 1
+                het_O[pid] += o
+        n_valid += 1
+    active_flag = np.zeros(K, dtype=np.bool_)
+    k_act = np.int64(0)
+    for f in range(K):
+        exp_hap[f, j] = H[f]
+        if H[f] > 1e-9:
+            active_flag[f] = True
+            k_act += 1
+    if k_act < 2:
+        return
+    iso_loc = np.empty(K, dtype=np.bool_)
+    rank = _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_loc)
+    for f in range(K):
+        iso_bip[f, j] = iso_loc[f]
+    if rank < 2 or n_valid <= rank or tot_O <= 0.0 or tot_E <= 0.0:
+        return
+    r_null = tot_O / tot_E
+    rr = np.empty(K, dtype=np.float64)
+    M = np.empty(K, dtype=np.float64)
+    _run_poisson_em_pairs(K, n_het, em_iters, r_null, prior_alpha, H, diag_O, het_a, het_c, het_O, rr, M)
+    inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
+    for f in range(K):
+        rho_reg[f, j] = rr[f] * inv_rn
 
 @kernel(
     overloads="f64[2]:ro, f64[1]:ro, f64[1]:ro, i64[2]:ro, i64[2]:ro, i64[1]:ro, b[1]:ro, i64[1]:ro, i64, i64, f64",
@@ -1004,78 +1149,10 @@ def _founder_yield_reg_at_sites(W_O, mu, W_C, x0, x1, site_bin, excluded, cols, 
         return rho_reg, exp_hap, iso_bip
     max_het = max(np.int64(1), min(np.int64(n_samples), K * (K - 1) // 2))
     for j in prange(n_sel):
-        s = cols[j]
-        b = site_bin[s]
-        wc = W_C[s]
-        if b < 0 or b >= n_bins or wc <= 0.0:
-            continue
-        H = np.zeros(K, dtype=np.float64)
-        tot_O = 0.0
-        tot_E = 0.0
-        valid_a = np.empty(n_samples, dtype=np.int64)
-        valid_c = np.empty(n_samples, dtype=np.int64)
-        diag_O = np.zeros(K, dtype=np.float64)
-        het_map = np.full(K * K, -1, dtype=np.int64)
-        het_a = np.empty(max_het, dtype=np.int64)
-        het_c = np.empty(max_het, dtype=np.int64)
-        het_O = np.zeros(max_het, dtype=np.float64)
-        n_valid = np.int64(0)
-        n_het = np.int64(0)
-        for n in range(n_samples):
-            if excluded[n]:
-                continue
-            a = x0[n, b]
-            c = x1[n, b]
-            if a < 0 or a >= K or c < 0 or c >= K:
-                continue
-            e = mu[n] * wc
-            if e <= 1e-12:
-                continue
-            o = W_O[n, s]
-            tot_O += o
-            tot_E += e
-            H[a] += 0.5 * e
-            H[c] += 0.5 * e
-            valid_a[n_valid] = a
-            valid_c[n_valid] = c
-            if o > 0.0:
-                if a == c:
-                    diag_O[a] += o
-                else:
-                    lo_r = a if a < c else c
-                    hi_r = c if a < c else a
-                    key = lo_r * K + hi_r
-                    pid = het_map[key]
-                    if pid < 0:
-                        pid = n_het
-                        het_map[key] = pid
-                        het_a[pid] = lo_r
-                        het_c[pid] = hi_r
-                        n_het += 1
-                    het_O[pid] += o
-            n_valid += 1
-        active_flag = np.zeros(K, dtype=np.bool_)
-        k_act = np.int64(0)
-        for f in range(K):
-            exp_hap[f, j] = H[f]
-            if H[f] > 1e-9:
-                active_flag[f] = True
-                k_act += 1
-        if k_act < 2:
-            continue
-        iso_loc = np.empty(K, dtype=np.bool_)
-        rank = _bin_dsu_rank(K, n_valid, valid_a, valid_c, active_flag, iso_loc)
-        for f in range(K):
-            iso_bip[f, j] = iso_loc[f]
-        if rank < 2 or n_valid <= rank or tot_O <= 0.0 or tot_E <= 0.0:
-            continue
-        r_null = tot_O / tot_E
-        rr = np.empty(K, dtype=np.float64)
-        M = np.empty(K, dtype=np.float64)
-        _run_poisson_em_pairs(K, n_het, em_iters, r_null, prior_alpha, H, diag_O, het_a, het_c, het_O, rr, M)
-        inv_rn = 1.0 / (r_null if r_null > 1e-12 else 1e-12)
-        for f in range(K):
-            rho_reg[f, j] = rr[f] * inv_rn
+        _founder_yield_reg_site(
+            np.int64(j), W_O, mu, W_C, x0, x1, site_bin, excluded, cols, K, em_iters, prior_alpha, max_het,
+            rho_reg, exp_hap, iso_bip,
+        )
     return rho_reg, exp_hap, iso_bip
 
 
@@ -1236,7 +1313,7 @@ def estimate_component_yields(
             best_f[gdcols] = f_stat[dcols]
 
     # Stream halo-padded site chunks when counts are lazy (PairArray) or W_O would exceed 128 MiB.
-    chunk_target_bytes = 128 << 20
+    chunk_target_bytes = max(1, int(_YIELD_CHUNK_TARGET_BYTES))
     has_depth = depth is not None and isinstance(depth, np.ndarray)
     need_chunk = ((not has_depth) and (not isinstance(counts, np.ndarray))) or (n_samples * m * 8 > chunk_target_bytes)
     if not need_chunk:
@@ -1260,10 +1337,112 @@ def estimate_component_yields(
     else:
         max_half_bp = max(windows)
         chunk_sites = max(1, chunk_target_bytes // max(1, n_samples * 16))
-        for c0 in range(0, m, chunk_sites):
+        inv_denom = 1.0 / float(denom)
+
+        def _read_dp_i64(p0: int, p1: int) -> np.ndarray:
+            ev = site_idx[p0:p1]
+            if has_depth:
+                return depth[:, ev].astype(np.int64, copy=False)
+            raw_c = counts[:, ev] if isinstance(counts, np.ndarray) else counts.gather(slice(None), ev)
+            out_dp = np.asarray(raw_c[:, :, 0], dtype=np.int64).copy()
+            out_dp += raw_c[:, :, 1]
+            return out_dp
+
+        def _sweep_prefix_at(
+            ptr: int, acc: np.ndarray, targets: np.ndarray, out: np.ndarray, sign: int, step_sites: int,
+        ) -> tuple[int, np.ndarray]:
+            bm = len(targets)
+            k = 0
+            if targets[0] == ptr:
+                k1 = int(np.searchsorted(targets, ptr, side="right"))
+                if sign < 0:
+                    out[:, :k1] = -acc[:, None]
+                else:
+                    out[:, :k1] += acc[:, None]
+                k = k1
+            last_t = int(targets[-1])
+            while k < bm:
+                p_end = min(last_t, ptr + step_sites)
+                k1 = int(np.searchsorted(targets, p_end, side="right"))
+                blk = _read_dp_i64(ptr, p_end)
+                if k1 == k:
+                    acc += blk.sum(axis=1, dtype=np.int64)
+                else:
+                    np.cumsum(blk, axis=1, out=blk)
+                    offsets = targets[k:k1] - (ptr + 1)
+                    if offsets[0] == offsets[-1]:
+                        col = acc + blk[:, int(offsets[0])]
+                        if sign < 0:
+                            out[:, k:k1] = -col[:, None]
+                        else:
+                            out[:, k:k1] += col[:, None]
+                    elif sign < 0:
+                        out[:, k:k1] = -acc[:, None]
+                        out[:, k:k1] -= blk[:, offsets]
+                    else:
+                        out[:, k:k1] += acc[:, None]
+                        out[:, k:k1] += blk[:, offsets]
+                    acc += blk[:, -1]
+                del blk
+                ptr = p_end
+                k = k1
+            return ptr, acc
+
+        c0 = 0
+        while c0 < m:
             c1 = min(m, c0 + chunk_sites)
             h0 = int(np.searchsorted(pos_a, pos_a[c0] - max_half_bp, side="left"))
             h1 = int(np.searchsorted(pos_a, pos_a[c1 - 1] + max_half_bp, side="right"))
+            if h1 - h0 > 2 * chunk_sites:
+                # Dense/colocated cluster or wide window: expand across the contiguous dense run and stream exact
+                # int64 two-pointer prefix sums in bounded sub-chunks (O(|W| N L) time, <= chunk_target_bytes RAM).
+                run_c1 = c1
+                run_h1 = h1
+                while run_c1 < m:
+                    next_c1 = min(m, run_c1 + chunk_sites)
+                    next_h0 = int(np.searchsorted(pos_a, pos_a[run_c1] - max_half_bp, side="left"))
+                    next_h1 = int(np.searchsorted(pos_a, pos_a[next_c1 - 1] + max_half_bp, side="right"))
+                    if next_h1 - next_h0 <= 2 * chunk_sites:
+                        break
+                    run_c1 = next_c1
+                    run_h1 = next_h1
+                sub_sites = max(1, chunk_target_bytes // max(1, n_samples * 32))
+                pref_c = np.empty((run_h1 - h0) + 1, dtype=np.int64)
+                pref_c[0] = 0
+                np.cumsum(site_dp_arr[site_idx[h0:run_h1]], dtype=np.int64, out=pref_c[1:])
+                pos_run = pos_a[h0:run_h1]
+                for half_bp in windows:
+                    hbp = int(half_bp)
+                    if hbp <= 0:
+                        for b0 in range(c0, run_c1, sub_sites):
+                            b1 = min(run_c1, b0 + sub_sites)
+                            w_o_i = _read_dp_i64(b0, b1)
+                            w_o_f = w_o_i.astype(np.float64)
+                            del w_o_i
+                            w_c_f = site_dp_arr[site_idx[b0:b1]].astype(np.float64) * inv_denom
+                            _apply_window(b0, b1, hbp, w_o_f, w_c_f)
+                            del w_o_f, w_c_f
+                        continue
+                    left_ptr = h0
+                    right_ptr = h0
+                    left_acc = np.zeros(n_samples, dtype=np.int64)
+                    right_acc = np.zeros(n_samples, dtype=np.int64)
+                    for b0 in range(c0, run_c1, sub_sites):
+                        b1 = min(run_c1, b0 + sub_sites)
+                        bp_sub = pos_a[b0:b1]
+                        lo = h0 + np.searchsorted(pos_run, bp_sub - hbp, side="left")
+                        hi = h0 + np.searchsorted(pos_run, bp_sub + hbp, side="right")
+                        w_o_i = np.empty((n_samples, b1 - b0), dtype=np.int64)
+                        left_ptr, left_acc = _sweep_prefix_at(left_ptr, left_acc, lo, w_o_i, -1, sub_sites)
+                        right_ptr, right_acc = _sweep_prefix_at(right_ptr, right_acc, hi, w_o_i, 1, sub_sites)
+                        w_o_f = w_o_i.astype(np.float64)
+                        del w_o_i
+                        w_c_f = (pref_c[hi - h0] - pref_c[lo - h0]).astype(np.float64) * inv_denom
+                        _apply_window(b0, b1, hbp, w_o_f, w_c_f)
+                        del w_o_f, w_c_f
+                del pref_c
+                c0 = run_c1
+                continue
             halo_ev = site_idx[h0:h1]
             local_idx_ro = _frozen(np.arange(h1 - h0, dtype=np.int64), np.int64)
             halo_dp_ro = _frozen(site_dp_arr[halo_ev], np.int64)
@@ -1292,6 +1471,7 @@ def estimate_component_yields(
                     _apply_window(c0, c1, int(half_bp), W_O_h[:, i0:i1], W_C_h[i0:i1])
                     del W_O_h, W_C_h
                 del halo_counts, halo_counts_ro
+            c0 = c1
 
     active_list = sorted(gc for gc, vec in loss_rho_map.items() if float(vec.min()) < 1.0 - 1e-12)
     active_cols = np.asarray(active_list, dtype=np.int64)
@@ -1319,17 +1499,44 @@ def estimate_component_yields(
 
 
 @kernel(
-    overloads="i64, i64[2]:ro, i64[2]:ro, b[2]:ro, f64[2]:ro, f64[2]:ro, f64[2], i8[1], i64, i64",
-    cache=True, inline="always", nogil=True,
+    overloads=(
+        "i64, i8[2]:ro, i64[2]:ro*2, f64[2]:ro*3, b[2]:ro, i32[3]:ro, f64[3]:ro, f64[2]:ro,"
+        " f64[1]:ro*5, f64*4, i64, f64, b, f64*2, i8[2]"
+    ),
+    cache=True, nogil=True,
 )
-def _yield_row_evidence(r, lab0, lab1, observed, mass_first, mass_second, lg, cur, j, K):
-    """(ev1, sup0 mass, sup1 mass, scoring carriers) of depressed founder r at active site j given the current calls
-    ``cur`` of its partners (a carrier whose partner is unknown is not scored)."""
+def _refit_yield_loss_site(
+    j, refit_base, lab0, lab1, pair_mass, mass_first, mass_second, observed, counts, laws, rho,
+    err, log_e, log_1me, b_alt, b_ref, inverse, eps, allele_misread, release_log_odds, min_supporters,
+    loss_threshold, use_bb, conc, lgamma_conc, out,
+):
+    K = refit_base.shape[0]
     N = lab0.shape[0]
-    e1 = 0.0
-    s0m = 0.0
-    s1m = 0.0
-    n_sc = np.int64(0)
+    cur = np.empty(K, dtype=np.int8)
+    dep = np.zeros(K, dtype=np.bool_)
+    n_dep = 0
+    for r in range(K):
+        cur[r] = refit_base[r, j]
+        if rho[r, j] < loss_threshold:
+            dep[r] = True
+            n_dep += 1
+    if n_dep == 0:
+        for r in range(K):
+            out[r, j] = cur[r]
+        return
+
+    # Accumulate exact pairwise sufficient statistics and co-carrier adjacency in one O(N) pass so
+    # coordinate ascent and tie-conflict checks run in O(K^3) per site (O(M (N + K^3)) total).
+    together = np.zeros((K, K), dtype=np.bool_)
+    hom_e = np.zeros(K, dtype=np.float64)
+    hom_s0 = np.zeros(K, dtype=np.float64)
+    hom_s1 = np.zeros(K, dtype=np.float64)
+    hom_n = np.zeros(K, dtype=np.int64)
+    pair_e = np.zeros((K, K, 2), dtype=np.float64)
+    pair_s0 = np.zeros((K, K, 2), dtype=np.float64)
+    pair_s1 = np.zeros((K, K, 2), dtype=np.float64)
+    pair_n = np.zeros((K, K), dtype=np.int64)
+    has_car = np.zeros(K, dtype=np.bool_)
     for n in range(N):
         if not observed[n, j]:
             continue
@@ -1337,29 +1544,183 @@ def _yield_row_evidence(r, lab0, lab1, observed, mass_first, mass_second, lg, cu
         c = lab1[n, j]
         if a < 0 or a >= K or c < 0 or c >= K:
             continue
-        if a == r and c == r:
-            diff = lg[n, 3] - lg[n, 0]
-            w_row = mass_first[n, j]
-        elif a == r:
-            ac = cur[c]
-            if ac < 0:
-                continue
-            diff = (lg[n, 3] - lg[n, 1]) if ac == 1 else (lg[n, 2] - lg[n, 0])
-            w_row = mass_first[n, j]
-        elif c == r:
-            aa = cur[a]
-            if aa < 0:
-                continue
-            diff = (lg[n, 3] - lg[n, 2]) if aa == 1 else (lg[n, 1] - lg[n, 0])
-            w_row = mass_second[n, j]
-        else:
+        da = dep[a]
+        dc = dep[c]
+        if not (da or dc):
             continue
-        e1 += diff
-        n_sc += 1
-        if diff > REFIT_TIE_QUANTUM:
-            s1m += w_row
-        elif diff < -REFIT_TIE_QUANTUM:
-            s0m += w_row
+        if da:
+            has_car[a] = True
+        if dc:
+            has_car[c] = True
+        ref = np.int64(counts[n, j, 0])
+        alt = np.int64(counts[n, j, 1])
+        dp = ref + alt
+        l00 = alt * log_e[n] + ref * log_1me[n]
+        l11 = ref * log_e[n] + alt * log_1me[n]
+        bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+        lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
+            ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
+            rho[a, j], rho[c, j], 0.0, 0.0, laws[n, j, 0], laws[n, j, 1], eps, allele_misread, pair_mass[n, j],
+        )
+        if a == c:
+            dh = lg11 - lg00
+            mf = mass_first[n, j]
+            hom_e[a] += dh
+            hom_n[a] += 1
+            if dh > REFIT_TIE_QUANTUM:
+                hom_s1[a] += mf
+            elif dh < -REFIT_TIE_QUANTUM:
+                hom_s0[a] += mf
+        else:
+            if da and dc:
+                together[a, c] = True
+                together[c, a] = True
+            if da:
+                mf = mass_first[n, j]
+                d0 = lg10 - lg00
+                d1 = lg11 - lg01
+                pair_e[a, c, 0] += d0
+                pair_e[a, c, 1] += d1
+                pair_n[a, c] += 1
+                if d0 > REFIT_TIE_QUANTUM:
+                    pair_s1[a, c, 0] += mf
+                elif d0 < -REFIT_TIE_QUANTUM:
+                    pair_s0[a, c, 0] += mf
+                if d1 > REFIT_TIE_QUANTUM:
+                    pair_s1[a, c, 1] += mf
+                elif d1 < -REFIT_TIE_QUANTUM:
+                    pair_s0[a, c, 1] += mf
+            if dc:
+                ms = mass_second[n, j]
+                d0 = lg01 - lg00
+                d1 = lg11 - lg10
+                pair_e[c, a, 0] += d0
+                pair_e[c, a, 1] += d1
+                pair_n[c, a] += 1
+                if d0 > REFIT_TIE_QUANTUM:
+                    pair_s1[c, a, 0] += ms
+                elif d0 < -REFIT_TIE_QUANTUM:
+                    pair_s0[c, a, 0] += ms
+                if d1 > REFIT_TIE_QUANTUM:
+                    pair_s1[c, a, 1] += ms
+                elif d1 < -REFIT_TIE_QUANTUM:
+                    pair_s0[c, a, 1] += ms
+
+    active = np.zeros(K, dtype=np.bool_)
+    n_act = 0
+    for r in range(K):
+        if dep[r] and has_car[r]:
+            active[r] = True
+            n_act += 1
+    if n_act == 0:
+        for r in range(K):
+            out[r, j] = cur[r]
+        return
+
+    frozen = np.zeros(K, dtype=np.bool_)
+    in_conflict = np.zeros(K, dtype=np.bool_)
+    gain = np.zeros(K, dtype=np.float64)
+    want = np.empty(K, dtype=np.int8)
+    tied = np.empty(K, dtype=np.int64)
+    for _ in range(2 * n_act + 2):
+        best_gain = 0.0
+        for r in range(K):
+            gain[r] = 0.0
+            want[r] = cur[r]
+            if not active[r] or frozen[r]:
+                continue
+            e1, s0m, s1m, _n_sc = _yield_row_evidence_stats(
+                r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K,
+            )
+            sup1 = np.int64(math.floor(s1m + 0.5))
+            sup0 = np.int64(math.floor(s0m + 0.5))
+            if cur[r] == 0:
+                if e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
+                    gain[r] = e1
+                    want[r] = 1
+            elif cur[r] == 1:
+                if -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
+                    gain[r] = -e1
+                    want[r] = 0
+            else:
+                if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
+                    gain[r] = e1
+                    want[r] = 1
+                elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
+                    gain[r] = -e1
+                    want[r] = 0
+            if gain[r] > best_gain:
+                best_gain = gain[r]
+        if best_gain <= REFIT_TIE_QUANTUM:
+            break
+        n_tied = 0
+        for r in range(K):
+            if active[r] and (not frozen[r]) and want[r] != cur[r] and (best_gain - gain[r]) <= REFIT_TIE_QUANTUM:
+                tied[n_tied] = r
+                n_tied += 1
+        if n_tied == 1:
+            cur[tied[0]] = want[tied[0]]
+            continue
+        for i in range(n_tied):
+            in_conflict[tied[i]] = False
+        for i in range(n_tied):
+            ri = tied[i]
+            for i2 in range(i + 1, n_tied):
+                rj = tied[i2]
+                if together[ri, rj]:
+                    in_conflict[ri] = True
+                    in_conflict[rj] = True
+        for i in range(n_tied):
+            r = tied[i]
+            if in_conflict[r]:
+                cur[r] = -1
+                frozen[r] = True
+            else:
+                cur[r] = want[r]
+
+    for r in range(K):
+        out[r, j] = cur[r]
+    for r in range(K):
+        if not active[r] or frozen[r]:
+            continue
+        e1, s0m, s1m, n_sc = _yield_row_evidence_stats(
+            r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K,
+        )
+        if n_sc == 0:
+            out[r, j] = -1
+            continue
+        sup1 = np.int64(math.floor(s1m + 0.5))
+        sup0 = np.int64(math.floor(s0m + 0.5))
+        if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
+            out[r, j] = 1
+        elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
+            out[r, j] = 0
+        else:
+            out[r, j] = -1
+
+@kernel(
+    overloads="i64, f64[1]*3, i64[1], f64[3]*3, i64[2], i8[1], i64",
+    cache=True, inline="always", nogil=True,
+)
+def _yield_row_evidence_stats(r, hom_e, hom_s0, hom_s1, hom_n, pair_e, pair_s0, pair_s1, pair_n, cur, K):
+    """(ev1, sup0 mass, sup1 mass, scoring carriers) of depressed founder r in O(K) from per-site sufficient stats."""
+    e1 = hom_e[r]
+    s0m = hom_s0[r]
+    s1m = hom_s1[r]
+    n_sc = hom_n[r]
+    for p in range(K):
+        if p == r:
+            continue
+        ap = cur[p]
+        if ap < 0:
+            continue
+        pn = pair_n[r, p]
+        if pn == 0:
+            continue
+        e1 += pair_e[r, p, ap]
+        s0m += pair_s0[r, p, ap]
+        s1m += pair_s1[r, p, ap]
+        n_sc += pn
     return e1, s0m, s1m, n_sc
 
 
@@ -1406,149 +1767,17 @@ def _refit_yield_loss_kernel(
     and 0/1 REF/ALT swap; parallel over active sites j with fixed 0..N-1 sample order.
     """
     K, M = refit_base.shape
-    N = lab0.shape[0]
     out = np.empty((K, M), dtype=np.int8)
     use_bb = inverse > _INV_TOL
     conc = 1.0 / inverse if use_bb else 0.0
     lgamma_conc = math.lgamma(conc) if use_bb else 0.0
 
     for j in prange(M):
-        cur = np.empty(K, dtype=np.int8)
-        dep = np.zeros(K, dtype=np.bool_)
-        n_dep = 0
-        for r in range(K):
-            cur[r] = refit_base[r, j]
-            if rho[r, j] < loss_threshold:
-                dep[r] = True
-                n_dep += 1
-        if n_dep == 0:
-            for r in range(K):
-                out[r, j] = cur[r]
-            continue
-
-        lg = np.zeros((N, 4), dtype=np.float64)
-        has_car = np.zeros(K, dtype=np.bool_)
-        for n in range(N):
-            if not observed[n, j]:
-                continue
-            a = lab0[n, j]
-            c = lab1[n, j]
-            if a < 0 or a >= K or c < 0 or c >= K:
-                continue
-            if not (dep[a] or dep[c]):
-                continue
-            if dep[a]:
-                has_car[a] = True
-            if dep[c]:
-                has_car[c] = True
-            ref = np.int64(counts[n, j, 0])
-            alt = np.int64(counts[n, j, 1])
-            dp = ref + alt
-            l00 = alt * log_e[n] + ref * log_1me[n]
-            l11 = ref * log_e[n] + alt * log_1me[n]
-            bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
-            lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
-                ref, alt, err[n], b_alt[n], b_ref[n], inverse, conc, l00, l11, bb_depth,
-                rho[a, j], rho[c, j], 0.0, 0.0, laws[n, j, 0], laws[n, j, 1], eps, allele_misread, pair_mass[n, j],
-            )
-            lg[n, 0] = lg00
-            lg[n, 1] = lg01
-            lg[n, 2] = lg10
-            lg[n, 3] = lg11
-
-        active = np.zeros(K, dtype=np.bool_)
-        n_act = 0
-        for r in range(K):
-            if dep[r] and has_car[r]:
-                active[r] = True
-                n_act += 1
-        if n_act == 0:
-            for r in range(K):
-                out[r, j] = cur[r]
-            continue
-
-        frozen = np.zeros(K, dtype=np.bool_)
-        in_conflict = np.zeros(K, dtype=np.bool_)
-        gain = np.zeros(K, dtype=np.float64)
-        want = np.empty(K, dtype=np.int8)
-        tied = np.empty(K, dtype=np.int64)
-        for _ in range(2 * n_act + 2):
-            best_gain = 0.0
-            for r in range(K):
-                gain[r] = 0.0
-                want[r] = cur[r]
-                if not active[r] or frozen[r]:
-                    continue
-                e1, s0m, s1m, _n_sc = _yield_row_evidence(r, lab0, lab1, observed, mass_first, mass_second, lg, cur, j, K)
-                sup1 = np.int64(math.floor(s1m + 0.5))
-                sup0 = np.int64(math.floor(s0m + 0.5))
-                if cur[r] == 0:
-                    if e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
-                        gain[r] = e1
-                        want[r] = 1
-                elif cur[r] == 1:
-                    if -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
-                        gain[r] = -e1
-                        want[r] = 0
-                else:
-                    if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
-                        gain[r] = e1
-                        want[r] = 1
-                    elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
-                        gain[r] = -e1
-                        want[r] = 0
-                if gain[r] > best_gain:
-                    best_gain = gain[r]
-            if best_gain <= REFIT_TIE_QUANTUM:
-                break
-            n_tied = 0
-            for r in range(K):
-                if active[r] and (not frozen[r]) and want[r] != cur[r] and (best_gain - gain[r]) <= REFIT_TIE_QUANTUM:
-                    tied[n_tied] = r
-                    n_tied += 1
-            if n_tied == 1:
-                cur[tied[0]] = want[tied[0]]
-                continue
-            for i in range(n_tied):
-                in_conflict[tied[i]] = False
-            for i in range(n_tied):
-                ri = tied[i]
-                for i2 in range(i + 1, n_tied):
-                    rj = tied[i2]
-                    for n in range(N):
-                        if not observed[n, j]:
-                            continue
-                        a = lab0[n, j]
-                        c = lab1[n, j]
-                        if (a == ri and c == rj) or (a == rj and c == ri):
-                            in_conflict[ri] = True
-                            in_conflict[rj] = True
-                            break
-            for i in range(n_tied):
-                r = tied[i]
-                if in_conflict[r]:
-                    cur[r] = -1
-                    frozen[r] = True
-                else:
-                    cur[r] = want[r]
-
-        for r in range(K):
-            out[r, j] = cur[r]
-        for r in range(K):
-            if not active[r] or frozen[r]:
-                continue
-            e1, s0m, s1m, n_sc = _yield_row_evidence(r, lab0, lab1, observed, mass_first, mass_second, lg, cur, j, K)
-            if n_sc == 0:
-                out[r, j] = -1
-                continue
-            sup1 = np.int64(math.floor(s1m + 0.5))
-            sup0 = np.int64(math.floor(s0m + 0.5))
-            if e1 >= release_log_odds and e1 > REFIT_TIE_QUANTUM and sup1 >= min_supporters:
-                out[r, j] = 1
-            elif -e1 >= release_log_odds and -e1 > REFIT_TIE_QUANTUM and sup0 >= min_supporters:
-                out[r, j] = 0
-            else:
-                out[r, j] = -1
+        _refit_yield_loss_site(
+            np.int64(j), refit_base, lab0, lab1, pair_mass, mass_first, mass_second, observed, counts, laws, rho,
+            err, log_e, log_1me, b_alt, b_ref, inverse, eps, allele_misread, release_log_odds, min_supporters,
+            loss_threshold, use_bb, conc, lgamma_conc, out,
+        )
     return out
 
 
@@ -1611,57 +1840,70 @@ def refit_yield_loss(
     # Support compact per-active-site sample arrays (shape [..., len(y_sites)]) alongside full [..., L] arrays.
     packed_active = observed.shape[1] == len(y_sites) and len(y_sites) < released_base.shape[1]
     sample_cols = eligible if packed_active else flag_cols
-    obs_sub = np.array(observed[:, sample_cols], dtype=np.bool_, copy=True)
     excl_arr = np.asarray(excluded_rows)
-    if excl_arr.size:
-        if excl_arr.dtype == np.bool_:
-            obs_sub[excl_arr.reshape(-1)] = False
-        else:
-            obs_sub[excl_arr.astype(np.int64).reshape(-1)] = False
+    excl_sel = (
+        excl_arr.reshape(-1)
+        if excl_arr.dtype == np.bool_
+        else excl_arr.astype(np.int64).reshape(-1)
+    ) if excl_arr.size else None
 
     mf_arr = pair_mass if mass_first is None else mass_first
     ms_arr = pair_mass if mass_second is None else mass_second
-
-    laws_sub = np.ascontiguousarray(gather_laws(cohort, flag_ev), dtype=np.float64)
-    cnt_sub = np.ascontiguousarray(
-        counts[:, flag_ev] if isinstance(counts, np.ndarray) else counts.gather(slice(None), flag_ev),
-        dtype=np.int32,
-    )
-    rho_sub = np.ascontiguousarray(y_rho[:, eligible], dtype=np.float64)
     err_f, log_e, log_1me, b_alt, b_ref = sample_read_scalars(error, het)
-
-    with bounded_team(len(flag_cols)):
-        new_sub = _refit_yield_loss_kernel(
-            _frozen(released_base[:, flag_cols], np.int8),
-            _frozen(labels[:, 0, sample_cols], np.int64),
-            _frozen(labels[:, 1, sample_cols], np.int64),
-            _frozen(pair_mass[:, sample_cols], np.float64),
-            _frozen(mf_arr[:, sample_cols], np.float64),
-            _frozen(ms_arr[:, sample_cols], np.float64),
-            _frozen(obs_sub, np.bool_),
-            _frozen(cnt_sub, np.int32),
-            _frozen(laws_sub, np.float64),
-            _frozen(rho_sub, np.float64),
-            err_f,
-            log_e,
-            log_1me,
-            b_alt,
-            b_ref,
-            float(inverse),
-            float(epsilon),
-            float(allele_misread),
-            float(RELEASE_LOG_ODDS),
-            int(min_supporters),
-            float(loss_threshold),
-        )
-
-    depressed = rho_sub < float(loss_threshold)
+    kept_arr = np.asarray(panel_kept, dtype=np.bool_)
     new_released = np.array(released_base, dtype=np.int8, copy=True)
     new_inference = np.array(inference_base, dtype=np.int8, copy=True)
-    released_sub = np.where(depressed, new_sub, released_base[:, flag_cols]).astype(np.int8)
-    new_released[:, flag_cols] = released_sub
-    kept_sub = np.asarray(panel_kept, dtype=np.bool_)[flag_cols]
-    new_inference[:, flag_cols] = np.where(kept_sub[None, :], released_sub, np.int8(-1)).astype(np.int8)
+    is_dense_counts = isinstance(counts, np.ndarray)
+    n_samples = observed.shape[0]
+    n_elig = len(flag_cols)
+    # Chunk over eligible active sites to keep obs/laws/counts + frozen carrier copies within _YIELD_REFIT_CHUNK_BYTES.
+    chunk_m = max(1, max(1, int(_YIELD_REFIT_CHUNK_BYTES)) // max(1, n_samples * 80))
+    thr = float(loss_threshold)
+    for s0 in range(0, n_elig, chunk_m):
+        s1 = min(n_elig, s0 + chunk_m)
+        fc = flag_cols[s0:s1]
+        fe = flag_ev[s0:s1]
+        sc = sample_cols[s0:s1]
+        el = eligible[s0:s1]
+        obs_sub = np.array(observed[:, sc], dtype=np.bool_, copy=True)
+        if excl_sel is not None:
+            obs_sub[excl_sel] = False
+        laws_sub = np.ascontiguousarray(gather_laws(cohort, fe), dtype=np.float64)
+        cnt_sub = np.ascontiguousarray(
+            counts[:, fe] if is_dense_counts else counts.gather(slice(None), fe),
+            dtype=np.int32,
+        )
+        rho_sub = np.ascontiguousarray(y_rho[:, el], dtype=np.float64)
+        base_sub = released_base[:, fc]
+        with bounded_team(s1 - s0):
+            new_sub = _refit_yield_loss_kernel(
+                _frozen(base_sub, np.int8),
+                _frozen(labels[:, 0, sc], np.int64),
+                _frozen(labels[:, 1, sc], np.int64),
+                _frozen(pair_mass[:, sc], np.float64),
+                _frozen(mf_arr[:, sc], np.float64),
+                _frozen(ms_arr[:, sc], np.float64),
+                _frozen(obs_sub, np.bool_),
+                _frozen(cnt_sub, np.int32),
+                _frozen(laws_sub, np.float64),
+                _frozen(rho_sub, np.float64),
+                err_f,
+                log_e,
+                log_1me,
+                b_alt,
+                b_ref,
+                float(inverse),
+                float(epsilon),
+                float(allele_misread),
+                float(RELEASE_LOG_ODDS),
+                int(min_supporters),
+                thr,
+            )
+        depressed = rho_sub < thr
+        released_sub = np.where(depressed, new_sub, base_sub).astype(np.int8)
+        new_released[:, fc] = released_sub
+        new_inference[:, fc] = np.where(kept_arr[fc][None, :], released_sub, np.int8(-1)).astype(np.int8)
+        del obs_sub, laws_sub, cnt_sub, rho_sub, new_sub, released_sub
     return new_released, new_inference
 
 
@@ -1717,6 +1959,155 @@ def _logaddexp(a, b):
 
 @kernel(
     overloads=(
+        "i64, i8[2]:ro, i64[2]:ro*2, i64[1]:ro, f64[2]:ro, i32[3]:ro, f64[3]:ro, i64[1]:ro,"
+        " f64[2]:ro, b[1]:ro, f64[2]:ro, f64*3, f64[2]:ro, f64[1]:ro, i64, b, f64*2,"
+        " b[2], f64[2]*5"
+    ),
+    cache=True, nogil=True,
+)
+def _artefact_withhold_site(
+    j, released, lab0, lab1, site_bin, pair_mass, counts, laws, gain_slot, gain_rho, excluded, scalars,
+    inverse, eps, allele_misread, grid, thresholds, min_supporters, use_bb, conc, lgamma_conc,
+    withheld, llr_a1, sup_a1, llr_par, sup_hom, sup_all,
+):
+    K = released.shape[0]
+    N, n_bins = lab0.shape
+    G1 = grid.shape[1]
+    carrier_llr = thresholds[0]
+    row_llr = thresholds[1]
+    site_row_floor = thresholds[2]
+    site_sum_llr = thresholds[3]
+    gain_rho_min = thresholds[4]
+    paralog_hom_llr = thresholds[5]
+    paralog_gain_llr = thresholds[6]
+    paralog_gain_min = thresholds[7]
+    b = site_bin[j]
+    if b < 0 or b >= n_bins:
+        return
+    any_called = False
+    for r in range(K):
+        if released[r, j] >= 0:
+            any_called = True
+            break
+    if not any_called:
+        return
+    a1_acc = np.zeros((K, G1), dtype=np.float64)
+    a1_sup = np.zeros((K, G1), dtype=np.float64)
+    par_acc = np.zeros(K, dtype=np.float64)
+    par_sh = np.zeros(K, dtype=np.float64)
+    par_sa = np.zeros(K, dtype=np.float64)
+    for n in range(N):
+        if excluded[n]:
+            continue
+        ref = np.int64(counts[n, j, 0])
+        alt = np.int64(counts[n, j, 1])
+        dp = ref + alt
+        if dp <= 0:
+            continue
+        a = lab0[n, b]
+        c = lab1[n, b]
+        if a < 0 or a >= K or c < 0 or c >= K:
+            continue
+        xa = released[a, j]
+        xc = released[c, j]
+        if xa < 0 or xc < 0:
+            continue
+        pm = pair_mass[n, b]
+        if pm <= 0.0:
+            continue
+        q0 = laws[n, j, 0]
+        q2 = laws[n, j, 1]
+        bb_d = (lgamma_conc - math.lgamma(dp + conc)) if use_bb else 0.0
+        lg0, lg1, lg2, l0, l1, l2 = _artefact_genotype_logs(
+            ref, alt, scalars[n, 2], scalars[n, 3], scalars[n, 0], scalars[n, 1],
+            inverse, conc, bb_d, q0, q2, eps, allele_misread,
+        )
+        g_base = xa + xc
+        lb = lg0 if g_base == 0 else (lg1 if g_base == 1 else lg2)
+        if a == c:
+            # H_A1 on a homozygous carrier: the flipped allele reads as genotype 2 (1 - x), the homozygote
+            # dropping back to 2 x at rate h = DROPOUT_HOM_FACTOR * m.
+            l_alt = lg2 if xa == 0 else lg0
+            for g in range(G1):
+                d = _logaddexp(grid[3, g] + l_alt, grid[2, g] + lb) - lb
+                a1_acc[a, g] += pm * d
+                if d > carrier_llr:
+                    a1_sup[a, g] += pm
+            # H_par on a homozygous carrier: allele fraction 1/2.
+            dpar = lg1 - lb
+            par_acc[a] += pm * dpar
+            if dpar > carrier_llr:
+                par_sh[a] += pm
+                par_sa[a] += pm
+            continue
+        lg_13 = _paralog_log(ref, alt, scalars[n, 4], scalars[n, 5], inverse, conc, bb_d, q0, q2, eps, l0, l1, l2)
+        lg_23 = _paralog_log(ref, alt, scalars[n, 6], scalars[n, 7], inverse, conc, bb_d, q0, q2, eps, l0, l1, l2)
+        for side in range(2):
+            r = a if side == 0 else c
+            xr = xa if side == 0 else xc
+            xp = xc if side == 0 else xa
+            if xr == xp:
+                # Predicted homozygote 2 x_p: the flip makes a heterozygote whose flipped allele drops out at m.
+                for g in range(G1):
+                    d = _logaddexp(grid[1, g] + lg1, grid[0, g] + lb) - lb
+                    a1_acc[r, g] += pm * d
+                    if d > carrier_llr:
+                        a1_sup[r, g] += pm
+            else:
+                # Predicted heterozygote: the flip makes the homozygote 2 x_p (a wrong-partner flip).
+                l_flip = lg0 if xp == 0 else lg2
+                d = l_flip - lb
+                for g in range(G1):
+                    a1_acc[r, g] += pm * d
+                    if d > carrier_llr:
+                        a1_sup[r, g] += pm
+            l_par = lg_13 if xp == 0 else lg_23
+            dpar = l_par - lb
+            par_acc[r] += pm * dpar
+            if dpar > carrier_llr:
+                par_sa[r] += pm
+                if xr == xp:
+                    par_sh[r] += pm
+
+    site_sum = 0.0
+    site_sup = 0.0
+    for r in range(K):
+        if released[r, j] < 0:
+            continue
+        best = 0.0
+        best_sup = 0.0
+        for g in range(G1):
+            if a1_acc[r, g] > best:
+                best = a1_acc[r, g]
+                best_sup = a1_sup[r, g]
+        llr_a1[r, j] = best
+        sup_a1[r, j] = math.floor(best_sup + 0.5)
+        llr_par[r, j] = par_acc[r]
+        sup_hom[r, j] = math.floor(par_sh[r] + 0.5)
+        sup_all[r, j] = math.floor(par_sa[r] + 0.5)
+        if llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0:
+            site_sum += llr_a1[r, j]
+            site_sup += sup_a1[r, j]
+    pooled = site_sum >= site_sum_llr and site_sup >= min_supporters
+    slot = gain_slot[j]
+    for r in range(K):
+        if released[r, j] < 0:
+            continue
+        arm_a = (llr_a1[r, j] >= row_llr and sup_a1[r, j] >= min_supporters) or (
+            pooled and llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0
+        )
+        arm_b1 = llr_par[r, j] >= paralog_hom_llr and sup_hom[r, j] >= min_supporters
+        arm_b2 = (
+            slot >= 0
+            and gain_rho[r, slot] >= gain_rho_min
+            and llr_par[r, j] >= paralog_gain_llr
+            and sup_all[r, j] >= paralog_gain_min
+        )
+        if arm_a or arm_b1 or arm_b2:
+            withheld[r, j] = True
+
+@kernel(
+    overloads=(
         "i8[2]:ro, i64[2]:ro, i64[2]:ro, i64[1]:ro, f64[2]:ro, i32[3]:ro, f64[3]:ro, i64[1]:ro, f64[2]:ro, "
         "b[1]:ro, f64[2]:ro, f64*3, f64[2]:ro, f64[1]:ro, i64"
     ),
@@ -1734,20 +2125,9 @@ def _artefact_withhold_kernel(
     COPY_GAIN_RHO_MIN, PARALOG_HOM_LLR, PARALOG_GAIN_LLR, PARALOG_GAIN_MIN_SUPPORTERS, unused.
     """
     K, T = released.shape
-    N = lab0.shape[0]
-    n_bins = lab0.shape[1]
-    G1 = grid.shape[1]
     use_bb = inverse > _INV_TOL
     conc = 1.0 / inverse if use_bb else 0.0
     lgamma_conc = math.lgamma(conc) if use_bb else 0.0
-    carrier_llr = thresholds[0]
-    row_llr = thresholds[1]
-    site_row_floor = thresholds[2]
-    site_sum_llr = thresholds[3]
-    gain_rho_min = thresholds[4]
-    paralog_hom_llr = thresholds[5]
-    paralog_gain_llr = thresholds[6]
-    paralog_gain_min = thresholds[7]
 
     withheld = np.zeros((K, T), dtype=np.bool_)
     llr_a1 = np.zeros((K, T), dtype=np.float64)
@@ -1757,130 +2137,11 @@ def _artefact_withhold_kernel(
     sup_all = np.zeros((K, T), dtype=np.float64)
 
     for j in prange(T):
-        b = site_bin[j]
-        if b < 0 or b >= n_bins:
-            continue
-        any_called = False
-        for r in range(K):
-            if released[r, j] >= 0:
-                any_called = True
-                break
-        if not any_called:
-            continue
-        a1_acc = np.zeros((K, G1), dtype=np.float64)
-        a1_sup = np.zeros((K, G1), dtype=np.float64)
-        par_acc = np.zeros(K, dtype=np.float64)
-        par_sh = np.zeros(K, dtype=np.float64)
-        par_sa = np.zeros(K, dtype=np.float64)
-        for n in range(N):
-            if excluded[n]:
-                continue
-            ref = np.int64(counts[n, j, 0])
-            alt = np.int64(counts[n, j, 1])
-            dp = ref + alt
-            if dp <= 0:
-                continue
-            a = lab0[n, b]
-            c = lab1[n, b]
-            if a < 0 or a >= K or c < 0 or c >= K:
-                continue
-            xa = released[a, j]
-            xc = released[c, j]
-            if xa < 0 or xc < 0:
-                continue
-            pm = pair_mass[n, b]
-            if pm <= 0.0:
-                continue
-            q0 = laws[n, j, 0]
-            q2 = laws[n, j, 1]
-            bb_d = (lgamma_conc - math.lgamma(dp + conc)) if use_bb else 0.0
-            lg0, lg1, lg2, l0, l1, l2 = _artefact_genotype_logs(
-                ref, alt, scalars[n, 2], scalars[n, 3], scalars[n, 0], scalars[n, 1],
-                inverse, conc, bb_d, q0, q2, eps, allele_misread,
-            )
-            g_base = xa + xc
-            lb = lg0 if g_base == 0 else (lg1 if g_base == 1 else lg2)
-            if a == c:
-                # H_A1 on a homozygous carrier: the flipped allele reads as genotype 2 (1 - x), the homozygote
-                # dropping back to 2 x at rate h = DROPOUT_HOM_FACTOR * m.
-                l_alt = lg2 if xa == 0 else lg0
-                for g in range(G1):
-                    d = _logaddexp(grid[3, g] + l_alt, grid[2, g] + lb) - lb
-                    a1_acc[a, g] += pm * d
-                    if d > carrier_llr:
-                        a1_sup[a, g] += pm
-                # H_par on a homozygous carrier: allele fraction 1/2.
-                dpar = lg1 - lb
-                par_acc[a] += pm * dpar
-                if dpar > carrier_llr:
-                    par_sh[a] += pm
-                    par_sa[a] += pm
-                continue
-            lg_13 = _paralog_log(ref, alt, scalars[n, 4], scalars[n, 5], inverse, conc, bb_d, q0, q2, eps, l0, l1, l2)
-            lg_23 = _paralog_log(ref, alt, scalars[n, 6], scalars[n, 7], inverse, conc, bb_d, q0, q2, eps, l0, l1, l2)
-            for side in range(2):
-                r = a if side == 0 else c
-                xr = xa if side == 0 else xc
-                xp = xc if side == 0 else xa
-                if xr == xp:
-                    # Predicted homozygote 2 x_p: the flip makes a heterozygote whose flipped allele drops out at m.
-                    for g in range(G1):
-                        d = _logaddexp(grid[1, g] + lg1, grid[0, g] + lb) - lb
-                        a1_acc[r, g] += pm * d
-                        if d > carrier_llr:
-                            a1_sup[r, g] += pm
-                else:
-                    # Predicted heterozygote: the flip makes the homozygote 2 x_p (a wrong-partner flip).
-                    l_flip = lg0 if xp == 0 else lg2
-                    d = l_flip - lb
-                    for g in range(G1):
-                        a1_acc[r, g] += pm * d
-                        if d > carrier_llr:
-                            a1_sup[r, g] += pm
-                l_par = lg_13 if xp == 0 else lg_23
-                dpar = l_par - lb
-                par_acc[r] += pm * dpar
-                if dpar > carrier_llr:
-                    par_sa[r] += pm
-                    if xr == xp:
-                        par_sh[r] += pm
-
-        site_sum = 0.0
-        site_sup = 0.0
-        for r in range(K):
-            if released[r, j] < 0:
-                continue
-            best = 0.0
-            best_sup = 0.0
-            for g in range(G1):
-                if a1_acc[r, g] > best:
-                    best = a1_acc[r, g]
-                    best_sup = a1_sup[r, g]
-            llr_a1[r, j] = best
-            sup_a1[r, j] = math.floor(best_sup + 0.5)
-            llr_par[r, j] = par_acc[r]
-            sup_hom[r, j] = math.floor(par_sh[r] + 0.5)
-            sup_all[r, j] = math.floor(par_sa[r] + 0.5)
-            if llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0:
-                site_sum += llr_a1[r, j]
-                site_sup += sup_a1[r, j]
-        pooled = site_sum >= site_sum_llr and site_sup >= min_supporters
-        slot = gain_slot[j]
-        for r in range(K):
-            if released[r, j] < 0:
-                continue
-            arm_a = (llr_a1[r, j] >= row_llr and sup_a1[r, j] >= min_supporters) or (
-                pooled and llr_a1[r, j] > site_row_floor and sup_a1[r, j] >= 1.0
-            )
-            arm_b1 = llr_par[r, j] >= paralog_hom_llr and sup_hom[r, j] >= min_supporters
-            arm_b2 = (
-                slot >= 0
-                and gain_rho[r, slot] >= gain_rho_min
-                and llr_par[r, j] >= paralog_gain_llr
-                and sup_all[r, j] >= paralog_gain_min
-            )
-            if arm_a or arm_b1 or arm_b2:
-                withheld[r, j] = True
+        _artefact_withhold_site(
+            np.int64(j), released, lab0, lab1, site_bin, pair_mass, counts, laws, gain_slot, gain_rho, excluded,
+            scalars, inverse, eps, allele_misread, grid, thresholds, min_supporters, use_bb, conc, lgamma_conc,
+            withheld, llr_a1, sup_a1, llr_par, sup_hom, sup_all,
+        )
     return withheld, llr_a1, sup_a1, llr_par, sup_hom, sup_all
 
 

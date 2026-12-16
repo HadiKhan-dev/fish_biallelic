@@ -641,7 +641,28 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
         all_derived[:, ~spurious] = derived
         derived = all_derived
     reference_derived = derived[-1].astype(bool)
-    ids = np.unique(np.concatenate([source_at(h, positions) for pair in founders for h in pair])).astype(np.int32)
+    seen = np.zeros(total, dtype=np.bool_)
+    n_pos = len(positions)
+    if n_pos:
+        pos_f: np.ndarray | None = None
+        for pair in founders:
+            for h in pair:
+                if len(h.starts) == 1:
+                    seen[h.source[0]] = True
+                elif len(h.starts) < n_pos:
+                    if pos_f is None:
+                        pos_f = positions.astype(np.float64, copy=False)
+                    edges = np.searchsorted(pos_f, h.starts, side="left")
+                    if edges[0] > 0:
+                        seen[h.source[-1]] = True
+                    used = np.empty(len(edges), dtype=np.bool_)
+                    np.greater(edges[1:], edges[:-1], out=used[:-1])
+                    used[-1] = n_pos > edges[-1]
+                    if used.any():
+                        seen[h.source[used]] = True
+                else:
+                    seen[source_at(h, positions)] = True
+    ids = np.flatnonzero(seen).astype(np.int32)
     coded = derived[ids] ^ derived[-1]
     return SourcePanel(positions, coded, ids, populations[ids], reference_derived, total, spurious), dropped
 
@@ -723,7 +744,20 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
     # Scalar clock origin and actual marker coordinates remain separate.
     cross_positions = panel.positions
     if config.source.kind == "coalescent":
-        cross_positions = _CrossSites(np.unique(np.r_[panel.positions, int(extent.end_bp)]), extent.start_bp)
+        end_bp = np.int64(int(extent.end_bp))
+        pos = panel.positions
+        if not len(pos):
+            sent = np.array([end_bp], dtype=np.int64)
+        elif pos[-1] < end_bp:
+            sent = np.empty(len(pos) + 1, dtype=np.int64)
+            sent[:-1] = pos
+            sent[-1] = end_bp
+        elif pos[-1] == end_bp:
+            sent = pos
+        else:
+            ins = int(np.searchsorted(pos, end_bp))
+            sent = pos if (ins < len(pos) and pos[ins] == end_bp) else np.insert(pos, ins, end_bp)
+        cross_positions = _CrossSites(sent, extent.start_bp)
     generated, observed, selected, simulated = streamed_cross(
         config, seed, maps, rows, len(founders), active=index, founders=founders, positions=cross_positions,
         structure=structure,

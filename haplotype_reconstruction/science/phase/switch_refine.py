@@ -21,7 +21,8 @@ Every reduction is strictly symmetric under 0/1 (REF/ALT) allele exchange and in
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -49,6 +50,8 @@ from .gauge_fb import (
     _NEG_GUARD,
     _is_flat_gl,
     site_em_tile_log,
+    site_zone_fb_bwd_chunk,
+    site_zone_fb_fwd_chunk,
     site_zone_fb_gauge,
     site_zone_fb_gauge_log,
 )
@@ -95,6 +98,18 @@ _EMPTY_I32_RO.setflags(write=False)
 _EMPTY_I32_2_RO = np.empty((0, 2), dtype=np.int32)
 _EMPTY_I32_2_RO.setflags(write=False)
 
+# Per-query step cap for two-sided sub-threshold half-mass search in _resolve_orient_distances.
+# Guarantees strict O((B + B_zone) S^2) worst-case time while staying exact on every segment <= 256 bins
+# and on arbitrarily distant sparse pairs (complement-skip jumps traverse zero/sub-complement runs in O(1)).
+_MAX_HALF_MASS_STEPS = 256
+# Upper site cap and target float64 byte budget for one materialised post_g[W, n0, n1, out_g] chunk (16 MiB).
+# Longer runs propagate exact log-space forward/backward boundary checkpoints at the resulting stride;
+# chk_alpha + chk_beta is ~2 MiB at W=1M, K=30, stride=16_384 (~9-36 MiB under the 16 MiB chunk cap), and
+# _ChunkedZoneRunner also retains per-zone site metadata vectors (temper_z, r_site, rho_site, d_site, sb_local,
+# tg_site, y_slot_z) plus child_em_site while the lazy zone posterior remains alive.
+_ZONE_CHUNK_SITES = 16_384
+_ZONE_CHUNK_BYTES = 16 << 20
+
 _OVERLOADS = overload_table(
     {
         "_cal_ref_sample_bounds": "i64[1]:ro, i32[1]:ro, i64, i64",
@@ -120,6 +135,19 @@ class CalibrationReference:
     coefficients: np.ndarray
     offsets: np.ndarray
     markers: np.ndarray
+
+
+@dataclass(frozen=True)
+class StreamedCalibrationReference:
+    """Lazy sample-slab-streamed calibration reference (O(shard_bytes + N) RAM)."""
+
+    offsets: np.ndarray
+    shard_iter: Callable[[], Iterator[tuple[int, int, np.ndarray, Mapping[str, np.ndarray]]]]
+    min_marker: int | None = None
+    max_marker: int | None = None
+
+    def iter_shards(self) -> Iterator[tuple[int, int, np.ndarray, Mapping[str, np.ndarray]]]:
+        return self.shard_iter()
 
 
 @dataclass(frozen=True)
@@ -447,7 +475,7 @@ def _readonly_contiguous(arr: np.ndarray, dtype) -> np.ndarray:
 
 
 def interior_release_epsilon(
-    cal_ref: CalibrationReference | None,
+    cal_ref: CalibrationReference | StreamedCalibrationReference | Any | None,
     abs_lo: int,
     obs_bins: np.ndarray,
     interior: np.ndarray,
@@ -461,8 +489,8 @@ def interior_release_epsilon(
 
     Falls back cleanly to ``saved_epsilon`` when ``cal_ref`` is absent, ``saved_epsilon`` is already at the floor,
     or fewer than ``min_cells`` valid interior cells exist. ``max_cells`` is retained for signature compatibility;
-    streaming in place uses zero copy RAM and is strictly invariant under chromosome mirror, sample permutation,
-    and 0/1 allele swap (M-H20 / A37-04).
+    streaming in place uses zero copy RAM (and ``O(shard_bytes + N)`` when ``cal_ref`` provides ``iter_shards()``)
+    and is strictly invariant under chromosome mirror, sample permutation, and 0/1 allele swap (M-H20 / A37-04).
     """
     _ = max_cells
     saved = float(saved_epsilon)
@@ -472,16 +500,86 @@ def interior_release_epsilon(
     n_samples = len(offsets) - 1
     if n_samples != interior.shape[0] or n_samples == 0:
         return saved
-    markers = _readonly_contiguous(cal_ref.markers, np.int32)
-    coefficients = _readonly_contiguous(cal_ref.coefficients, np.float64)
     obs_bins_w = np.require(obs_bins, dtype=np.int64, requirements=("C", "W"))
     interior_w = np.require(interior, dtype=np.bool_, requirements=("C", "W"))
     abs_lo_i = int(abs_lo)
     abs_hi_i = abs_lo_i + len(obs_bins_w)
     d = float(allele_misread)
+    min_c = int(min_cells)
+    iter_shards_fn = getattr(cal_ref, "iter_shards", None)
+    if callable(iter_shards_fn):
+        if int(offsets[-1]) < min_c:
+            return saved
+        min_marker = getattr(cal_ref, "min_marker", None)
+        max_marker = getattr(cal_ref, "max_marker", None)
+        if min_c > 0 and (
+            (min_marker is not None and int(min_marker) >= abs_hi_i)
+            or (max_marker is not None and int(max_marker) < abs_lo_i)
+        ):
+            return saved
+
+        def _stream_eval(eps_values: tuple[float, ...]) -> list[tuple[float, int]]:
+            k_eps = len(eps_values)
+            row_sums = [np.zeros(n_samples, dtype=np.float64) for _ in range(k_eps)]
+            counts = [0] * k_eps
+            eps_f = tuple(float(e) for e in eps_values)
+            for r0, r1, local_offsets, slab in iter_shards_fn():
+                r0_i, r1_i = int(r0), int(r1)
+                if r1_i <= r0_i:
+                    continue
+                if r0_i < 0 or r1_i > n_samples:
+                    from ...core.errors import InvariantError
+
+                    raise InvariantError(
+                        f"calibration reference shard slab ({r0_i}, {r1_i}) exceeds {n_samples} samples"
+                    )
+                inter_s = interior_w[r0_i:r1_i]
+                if not bool(inter_s.any()):
+                    continue
+                loc_off = _readonly_contiguous(local_offsets, np.int64)
+                if len(loc_off) != (r1_i - r0_i) + 1:
+                    from ...core.errors import InvariantError
+
+                    raise InvariantError(
+                        f"calibration reference shard ({r0_i}, {r1_i}) has invalid local offsets length {len(loc_off)}"
+                    )
+                if int(loc_off[-1]) == 0:
+                    continue
+                marks_s = _readonly_contiguous(slab["markers"], np.int32)
+                coeffs_s = _readonly_contiguous(slab["coefficients"], np.float64)
+                with bounded_team(r1_i - r0_i):
+                    st_s, sp_s = _cal_ref_sample_bounds(loc_off, marks_s, abs_lo_i, abs_hi_i)
+                    if int((sp_s - st_s).sum()) == 0:
+                        continue
+                    for j, ev in enumerate(eps_f):
+                        rows_s, vc_s = _interior_epsilon_score_stream(
+                            coeffs_s, st_s, sp_s, marks_s, abs_lo_i, obs_bins_w, inter_s, d, ev
+                        )
+                        row_sums[j][r0_i:r1_i] += rows_s
+                        counts[j] += int(vc_s.sum())
+            return [(float(np.sort(row_sums[j]).sum()), counts[j]) for j in range(k_eps)]
+
+        (s_lo, n_lo), (s_hi, n_hi) = _stream_eval((CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT))
+        if n_lo < min_c or not math.isfinite(s_lo):
+            return saved
+        if s_lo >= 0.0:
+            eps_int = CAL_REF_RATE_FLOOR
+        elif n_hi < min_c or not math.isfinite(s_hi):
+            return saved
+        elif s_hi <= 0.0:
+            eps_int = CAL_REF_RATE_LIMIT
+        else:
+            eps_int = float(
+                brentq(
+                    lambda e: _stream_eval((e,))[0][0], CAL_REF_RATE_FLOOR, CAL_REF_RATE_LIMIT, xtol=CAL_REF_RATE_FLOOR
+                )
+            )
+        return min(saved, eps_int)
+    markers = _readonly_contiguous(cal_ref.markers, np.int32)
+    coefficients = _readonly_contiguous(cal_ref.coefficients, np.float64)
     with bounded_team(n_samples):
         starts, stops = _cal_ref_sample_bounds(offsets, markers, abs_lo_i, abs_hi_i)
-    if int((stops - starts).sum()) < int(min_cells):
+    if int((stops - starts).sum()) < min_c:
         return saved
 
     def slope_and_count(eps: float) -> tuple[float, int]:
@@ -1388,15 +1486,17 @@ def _resolve_orient_distances(posts, breaks, q_bins, q_need):
                     qp += 1
                 if d_k > 1e-12:
                     last_pos = np.int32(k)
-                elif d_k > 4.99e-13:
+                elif d_k > 5e-13 - 1e-24:
                     s_half[n_half] = np.int32(k)
                     n_half += 1
                     if d_k > max_half:
                         max_half = d_k
-            # Exact two-sided resolution for sub-threshold bins in (4.99e-13, 1e-12]: precompute complement-skip
-            # jump tables only when half-mass bins can sum above 1e-12 (zero extra work/RAM otherwise), removing
-            # any fixed step truncation while skipping zero/sub-complement runs in O(1) per jump.
-            use_half = n_half > 0 and max_half > 5e-13 - 1e-24
+            # Two-sided resolution for sub-threshold bins where one side exceeds 5e-13 - 1e-24 (necessary for a
+            # pair to sum above 1e-12). Complement-skip jump tables traverse zero/sub-complement runs in O(1),
+            # and the per-query loop is bounded by _MAX_HALF_MASS_STEPS (256) so adversarial multi-level bands
+            # stay strictly O(seg_len) instead of Theta(seg_len^2) while keeping exact mirror symmetry and
+            # falling back to the exact nearest single-sided bin (> 1e-12) or -1 (0.5) if exhausted.
+            use_half = n_half > 0
             comp_floor = 0.0
             if use_half:
                 comp_floor = 1e-12 - max_half - 1e-24
@@ -1465,7 +1565,9 @@ def _resolve_orient_distances(posts, breaks, q_bins, q_need):
                                 max_d = k - seg_lo + 1
                             if seg_hi - k < max_d:
                                 max_d = seg_hi - k
-                            while lp >= 0 or rp < n_half:
+                            steps = 0
+                            while (lp >= 0 or rp < n_half) and steps < _MAX_HALF_MASS_STEPS:
+                                steps += 1
                                 dl = k - s_half[lp] if lp >= 0 else max_d + 1
                                 dr = s_half[rp] - k if rp < n_half else max_d + 1
                                 cand_d = dl if dl < dr else dr
@@ -1506,12 +1608,17 @@ def _resolve_orient_distances(posts, breaks, q_bins, q_need):
 
 
 def build_zone_orient_cache(
-    zones: Sequence[tuple[int, int, np.ndarray]],
+    zones: Sequence[tuple[int, int, Any]],
     posts: np.ndarray,
     site_bin: np.ndarray,
     set_breaks: Sequence[int],
 ) -> _ZoneOrientCache:
-    """Precompute nearest-present in-segment resolution distances across all zones in ``O((B + B_zone) S^2)``."""
+    """Precompute nearest-present in-segment resolution distances across all zones in strict ``O((B + B_zone) S^2)``.
+
+    Single-bin presence (``> 1e-12``) is exact across the full segment; two-sided sub-threshold half-mass search
+    (summing ``posts[b - d] + posts[b + d] > 1e-12``) is capped at ``_MAX_HALF_MASS_STEPS`` (256) iterations per
+    query bin after complement-skip jumps, falling back to the nearest single-bin match (or ``-1``) if exhausted.
+    """
     B, S, _ = posts.shape
     breaks = np.asarray(sorted({int(c) for c in set_breaks if 0 < c < B}), dtype=np.int64)
     u_off = S * (S - 1) // 2
@@ -1547,14 +1654,28 @@ def build_zone_orient_cache(
     for s_lo, s_hi, z_gp in zones:
         if s_hi <= s_lo:
             continue
-        if _mark_zone_unresolved(
-            _readonly_contiguous(z_gp, np.float64),
-            _readonly_contiguous(site_bin[s_lo:s_hi], np.int64),
-            posts_ro,
-            all_bins_w,
-            q_need,
-        ):
-            any_found = True
+        if isinstance(z_gp, np.ndarray):
+            if _mark_zone_unresolved(
+                _readonly_contiguous(z_gp, np.float64),
+                _readonly_contiguous(site_bin[s_lo:s_hi], np.int64),
+                posts_ro,
+                all_bins_w,
+                q_need,
+            ):
+                any_found = True
+        else:
+            w_z = s_hi - s_lo
+            step = max(1, int(z_gp.chunk_size))
+            for off in range(0, w_z, step):
+                off_hi = min(w_z, off + step)
+                if _mark_zone_unresolved(
+                    _readonly_contiguous(z_gp[off:off_hi], np.float64),
+                    _readonly_contiguous(site_bin[s_lo + off : s_lo + off_hi], np.int64),
+                    posts_ro,
+                    all_bins_w,
+                    q_need,
+                ):
+                    any_found = True
     if not any_found:
         return _ZoneOrientCache(breaks, np.empty(0, dtype=np.int64), np.empty((0, u_off), dtype=np.int32))
     row_has = q_need.any(axis=1)
@@ -1578,7 +1699,9 @@ def orient_zone_slice_from_posts(
     (``posts[b, u, v] + posts[b, v, u] > 1e-12``), preserving bin-local orientation and honest 50/50 unoriented bins.
     Any active unordered pair absent from ``posts[b]`` expands symmetrically outward ``d = 1, 2, ...`` across the
     same unbroken segment ``[seg_lo, seg_hi)`` (never crossing ``set_breaks``), summing ``posts[b - d] + posts[b + d]``
-    until resolved (defaulting to 0.5 only if absent from the entire segment). Unanchored partitions
+    until resolved (exact for single-bin presence ``> 1e-12`` across the full segment; two-sided sub-threshold
+    half-mass pairing is bounded by ``_MAX_HALF_MASS_STEPS = 256`` steps per query bin after complement-skip jumps,
+    falling back to the nearest single-bin match or 0.5). Unanchored partitions
     (``posts[b].sum() <= 0``) stay strictly zero. Depends only on bin ``b``, ``posts``, and ``set_breaks`` so
     ``windowed=True`` and ``windowed=False`` are identical; strictly symmetric under chromosome reversal and 0/1 swap.
     """
@@ -1641,6 +1764,301 @@ def orient_zone_slice_from_posts(
     return out
 
 
+def _fill_parent_slice(
+    kind: int,
+    state: ParentHomologues | None,
+    abs_lo: int,
+    abs_hi: int,
+    lo_b: int,
+    hi_b: int,
+    bin_first: np.ndarray,
+    bin_last: np.ndarray,
+    S: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Assemble contiguous ``[abs_hi - abs_lo, S]`` parent homologue marginals for one linked slot slice."""
+    if kind != 1 or state is None:
+        return _EMPTY_F2_W, _EMPTY_F2_W
+    w = abs_hi - abs_lo
+    h0 = np.empty((w, S), dtype=np.float64)
+    h1 = np.empty((w, S), dtype=np.float64)
+    b = max(lo_b, int(np.searchsorted(bin_last, abs_lo, side="right")))
+    while b <= hi_b:
+        bf = int(bin_first[b])
+        if bf >= abs_hi:
+            break
+        bl = int(bin_last[b])
+        ov0 = abs_lo if abs_lo > bf else bf
+        ov1 = abs_hi if abs_hi < bl else bl
+        if ov1 > ov0:
+            ph0, ph1, is_site = _parent_bin_slice(kind, state, b)
+            d0 = ov0 - abs_lo
+            d1 = ov1 - abs_lo
+            if is_site:
+                h0[d0:d1] = ph0[ov0 - bf : ov1 - bf]
+                h1[d0:d1] = ph1[ov0 - bf : ov1 - bf]
+            else:
+                h0[d0:d1] = ph0
+                h1[d0:d1] = ph1
+        b += 1
+    return h0, h1
+
+
+def _init_site_hom_bins(
+    my_site_hom: dict[int, tuple[np.ndarray, np.ndarray]],
+    lo_b: int,
+    hi_b: int,
+    bin_first: np.ndarray,
+    bin_last: np.ndarray,
+    S: int,
+) -> None:
+    """Pre-allocate per-bin ``my_site_hom`` arrays so chunked sweeps can populate them in place."""
+    for b in range(lo_b, hi_b + 1):
+        wb = int(bin_last[b] - bin_first[b])
+        if wb > 0:
+            my_site_hom[b] = (np.empty((wb, S), dtype=np.float64), np.empty((wb, S), dtype=np.float64))
+
+
+def _record_site_hom_slice(
+    my_site_hom: dict[int, tuple[np.ndarray, np.ndarray]],
+    h0: np.ndarray,
+    h1: np.ndarray,
+    abs_lo: int,
+    abs_hi: int,
+    lo_b: int,
+    hi_b: int,
+    bin_first: np.ndarray,
+    bin_last: np.ndarray,
+) -> None:
+    """Write one chunk ``[abs_lo, abs_hi)`` of parent homologue marginals into pre-allocated ``my_site_hom`` bins."""
+    b = max(lo_b, int(np.searchsorted(bin_last, abs_lo, side="right")))
+    while b <= hi_b:
+        bf = int(bin_first[b])
+        if bf >= abs_hi:
+            break
+        bl = int(bin_last[b])
+        ov0 = abs_lo if abs_lo > bf else bf
+        ov1 = abs_hi if abs_hi < bl else bl
+        if ov1 > ov0:
+            dst0, dst1 = my_site_hom[b]
+            dst0[ov0 - bf : ov1 - bf] = h0[ov0 - abs_lo : ov1 - abs_lo]
+            dst1[ov0 - bf : ov1 - bf] = h1[ov0 - abs_lo : ov1 - abs_lo]
+        b += 1
+
+
+def _collapse_post_g(post_g: np.ndarray, S: int) -> np.ndarray:
+    w = post_g.shape[0]
+    if post_g.shape[3] == 1:
+        return post_g.reshape(w, S, S)
+    return np.ascontiguousarray(post_g.sum(axis=3), dtype=np.float64)
+
+
+class _ChunkedZonePosterior:
+    """Thread-safe lazy ``[W, S, S]`` zone posterior evaluated in bounded ``chunk_size`` slices."""
+
+    __slots__ = ("length", "chunk_size", "S", "_eval_fn")
+
+    def __init__(self, length: int, chunk_size: int, S: int, eval_fn: Callable[[int, int], np.ndarray]) -> None:
+        self.length = int(length)
+        self.chunk_size = max(1, int(chunk_size))
+        self.S = int(S)
+        self._eval_fn = eval_fn
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.length, self.S, self.S)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, item: slice) -> np.ndarray:
+        if not isinstance(item, slice):
+            raise TypeError("_ChunkedZonePosterior supports slice indexing only")
+        start, stop, step = item.indices(self.length)
+        if step == 1:
+            if stop <= start:
+                return np.zeros((0, self.S, self.S), dtype=np.float64)
+            return self._eval_fn(start, stop)
+        if (step > 0 and stop <= start) or (step < 0 and start <= stop):
+            return np.zeros((0, self.S, self.S), dtype=np.float64)
+        lo = start if step > 0 else max(0, stop + 1)
+        hi = stop if step > 0 else min(self.length, start + 1)
+        arr = self._eval_fn(lo, hi)
+        return np.ascontiguousarray(arr[start - lo : (None if stop < lo else stop - lo) : step], dtype=np.float64)
+
+
+class _ChunkedZoneRunner:
+    """Exact checkpointed site-zone FB evaluator storing only ``[n_chk, n0, n1, G]`` boundary messages."""
+
+    def __init__(
+        self,
+        lo_b: int,
+        hi_b: int,
+        s_lo: int,
+        s_hi: int,
+        k0_z: int,
+        k1_z: int,
+        S: int,
+        collapse_gauge: bool,
+        chunk_w: int,
+        init_g: np.ndarray,
+        end_g: np.ndarray,
+        child_em_site: np.ndarray,
+        sb_local: np.ndarray,
+        tg_site: np.ndarray,
+        temper_z: np.ndarray,
+        r_site: np.ndarray,
+        rho_site: np.ndarray,
+        d_site: np.ndarray,
+        y_slot_z: np.ndarray,
+        p0_state: ParentHomologues | None,
+        p1_state: ParentHomologues | None,
+        bin_first: np.ndarray,
+        bin_last: np.ndarray,
+        site_alleles: np.ndarray,
+        flips_all: np.ndarray,
+        own_state_n: np.ndarray,
+        own_flip_n: np.ndarray,
+        site_gl: np.ndarray,
+        site_cohort: Any,
+        scalar_params: tuple[float, float, np.ndarray, float, float],
+        yield_tail: tuple[Any, ...],
+    ) -> None:
+        self.lo_b = lo_b
+        self.hi_b = hi_b
+        self.s_lo = s_lo
+        self.s_hi = s_hi
+        self.W = max(0, int(s_hi - s_lo))
+        self.k0_z = int(k0_z)
+        self.k1_z = int(k1_z)
+        self.S = int(S)
+        self.n0 = S + 2 if k0_z == 1 else S
+        self.n1 = S + 2 if k1_z == 1 else S
+        self.G = int(init_g.shape[2])
+        self.collapse_gauge = bool(collapse_gauge)
+        self.out_g = 1 if self.collapse_gauge else self.G
+        self.chunk_w = max(1, int(chunk_w))
+        self.child_em_site = child_em_site
+        self.sb_local = sb_local
+        self.tg_site = tg_site
+        self.temper_z = temper_z
+        self.r_site = r_site
+        self.rho_site = rho_site
+        self.d_site = d_site
+        self.y_slot_z = y_slot_z
+        self.p0_state = p0_state
+        self.p1_state = p1_state
+        self.bin_first = bin_first
+        self.bin_last = bin_last
+        self.site_alleles = site_alleles
+        self.flips_all = flips_all
+        self.own_state_n = own_state_n
+        self.own_flip_n = own_flip_n
+        self.site_gl = site_gl
+        self.site_cohort = site_cohort
+        self.scalar_params = scalar_params
+        self.yield_tail = yield_tail
+        init_g_w = np.require(init_g, dtype=np.float64, requirements=("C", "W"))
+        end_g_w = np.require(end_g, dtype=np.float64, requirements=("C", "W"))
+        self.n_chk = (self.W + self.chunk_w - 1) // self.chunk_w
+        if self.n_chk == 0:
+            self.chk_alpha = []
+            self.chk_beta = []
+            return
+        chk_alpha: list[np.ndarray] = [init_g_w]
+        for c in range(self.n_chk - 1):
+            i0 = c * self.chunk_w
+            i1 = i0 + self.chunk_w
+            chk_alpha.append(site_zone_fb_fwd_chunk(*self._bundle(i0, i1, i0, i1, chk_alpha[-1], end_g_w)))
+        chk_beta_opt: list[np.ndarray | None] = [None] * self.n_chk
+        chk_beta_opt[self.n_chk - 1] = end_g_w
+        for c in range(self.n_chk - 1, 0, -1):
+            i0 = c * self.chunk_w
+            i1 = min(self.W, i0 + self.chunk_w)
+            cur_b = chk_beta_opt[c]
+            assert cur_b is not None
+            chk_beta_opt[c - 1] = site_zone_fb_bwd_chunk(*self._bundle(i0, i1, i0 - 1, i1 - 1, init_g_w, cur_b))
+        self.chk_alpha = chk_alpha
+        self.chk_beta = [b for b in chk_beta_opt if b is not None]
+
+    def _bundle(
+        self, i0: int, i1: int, edge_lo: int, edge_hi: int, init_g_c: np.ndarray, end_g_c: np.ndarray
+    ) -> tuple[GaugeGrid, ParentZone, SiteEvidence, GaugeParams, YieldData]:
+        abs_lo = self.s_lo + i0
+        abs_hi = self.s_lo + i1
+        p0_h0, p0_h1 = _fill_parent_slice(
+            self.k0_z, self.p0_state, abs_lo, abs_hi, self.lo_b, self.hi_b, self.bin_first, self.bin_last, self.S
+        )
+        p1_h0, p1_h1 = _fill_parent_slice(
+            self.k1_z, self.p1_state, abs_lo, abs_hi, self.lo_b, self.hi_b, self.bin_first, self.bin_last, self.S
+        )
+        sb_c = (
+            np.require(self.sb_local[i0:i1], dtype=np.int64, requirements=("C", "W"))
+            if self.sb_local.shape[0] > 0
+            else _EMPTY_I1_W
+        )
+        tg_c = (
+            np.require(self.tg_site[edge_lo:edge_hi], dtype=np.float64, requirements=("C", "W"))
+            if self.tg_site.shape[0] > 0 and edge_hi > edge_lo
+            else _EMPTY_F3_W
+        )
+        r_c = np.require(self.r_site[edge_lo:edge_hi], dtype=np.float64, requirements=("C", "W"))
+        rho_c = np.require(self.rho_site[edge_lo:edge_hi], dtype=np.float64, requirements=("C", "W"))
+        d_c = np.require(self.d_site[edge_lo:edge_hi], dtype=np.float64, requirements=("C", "W"))
+        ev_c = SiteEvidence(
+            np.require(self.site_alleles[:, abs_lo:abs_hi], dtype=np.int8, requirements=("C", "W")),
+            np.require(self.flips_all[:, abs_lo:abs_hi], dtype=np.float64, requirements=("C", "W")),
+            np.require(self.own_state_n[:, abs_lo:abs_hi], dtype=np.int64, requirements=("C", "W")),
+            np.require(self.own_flip_n[:, abs_lo:abs_hi], dtype=np.float64, requirements=("C", "W")),
+            np.require(self.site_gl[abs_lo:abs_hi], dtype=np.float32, requirements=("C", "W")),
+            np.require(dosage_window(self.site_cohort, abs_lo, abs_hi), dtype=np.float64, requirements=("C", "W")),
+            np.require(self.temper_z[i0:i1], dtype=np.float64, requirements=("C", "W")),
+        )
+        ys_c = (
+            _readonly_contiguous(self.y_slot_z[i0:i1], np.int32)
+            if self.y_slot_z.shape[0] > 0 and bool(np.any(self.y_slot_z[i0:i1] >= 0))
+            else _EMPTY_I32_RO
+        )
+        f_rate, f_len, ldest_w, eps_em, allele_misread = self.scalar_params
+        return (
+            GaugeGrid(self.k0_z, self.k1_z, init_g_c, end_g_c, self.child_em_site, sb_c, tg_c),
+            ParentZone(p0_h0, p0_h1, p1_h0, p1_h1),
+            ev_c,
+            GaugeParams(r_c, rho_c, d_c, f_rate, f_len, ldest_w, eps_em, allele_misread),
+            YieldData(ys_c, *self.yield_tail),
+        )
+
+    def eval_chunk(self, c: int) -> np.ndarray:
+        i0 = c * self.chunk_w
+        i1 = min(self.W, i0 + self.chunk_w)
+        post_g, _ = site_zone_fb_gauge(
+            *self._bundle(i0, i1, i0, i1 - 1, self.chk_alpha[c], self.chk_beta[c]), self.collapse_gauge
+        )
+        return post_g
+
+    def eval_slice(self, a: int, b: int) -> np.ndarray:
+        a = max(0, int(a))
+        b = min(self.W, int(b))
+        if b <= a:
+            return np.zeros((0, self.n0, self.n1, self.out_g), dtype=np.float64)
+        c_lo = a // self.chunk_w
+        c_hi = (b - 1) // self.chunk_w
+        if c_lo == c_hi:
+            pc = self.eval_chunk(c_lo)
+            i0 = c_lo * self.chunk_w
+            if a == i0 and b == i0 + pc.shape[0]:
+                return pc
+            return np.ascontiguousarray(pc[a - i0 : b - i0], dtype=np.float64)
+        out = np.empty((b - a, self.n0, self.n1, self.out_g), dtype=np.float64)
+        for c in range(c_lo, c_hi + 1):
+            i0 = c * self.chunk_w
+            i1 = min(self.W, i0 + self.chunk_w)
+            pc = self.eval_chunk(c)
+            ov0 = a if a > i0 else i0
+            ov1 = b if b < i1 else i1
+            out[ov0 - a : ov1 - a] = pc[ov0 - i0 : ov1 - i0]
+        return out
+
+
 def refine_sample_posteriors(
     model,
     n: int,
@@ -1658,7 +2076,11 @@ def refine_sample_posteriors(
     allele_misread: float,
     refine: SwitchRefineContext,
     yield_ctx: PhaseYieldContext | None = None,
-) -> tuple[np.ndarray, list[tuple[int, int, np.ndarray]], ParentHomologues | None]:
+    *,
+    return_zones: bool = True,
+    lazy_zones: bool = False,
+    zone_chunk_sites: int | None = None,
+) -> tuple[np.ndarray, list[tuple[int, int, Any]], ParentHomologues | None]:
     """Run B1 bin propagation + exact cap-free O(W * n0 * n1 * G) site-level switch-zone HMM for one sample n.
 
     Returns:
@@ -1753,7 +2175,19 @@ def refine_sample_posteriors(
         y_b_alt = y_b_ref = 0.5
         y_inv = 0.0
 
-    def _run_site_zone(
+    if zone_chunk_sites is None:
+        n0_z = S + 2 if kind0 == 1 else S
+        n1_z = S + 2 if kind1 == 1 else S
+        out_g_z = G if need_gauge_cf else 1
+        chunk_limit = max(
+            1, min(int(_ZONE_CHUNK_SITES), int(_ZONE_CHUNK_BYTES) // max(1, n0_z * n1_z * out_g_z * 8))
+        )
+    else:
+        chunk_limit = max(1, int(zone_chunk_sites))
+    scalar_params = (f_rate, f_len, ldest_w, float(eps_em), float(allele_misread))
+    yield_tail = (y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv)
+
+    def _build_zone_meta(
         lo_b: int,
         hi_b: int,
         s_lo: int,
@@ -1761,11 +2195,7 @@ def refine_sample_posteriors(
         k0_z: int,
         k1_z: int,
         init_prior_z: np.ndarray | None,
-        p0_h0_z: np.ndarray,
-        p0_h1_z: np.ndarray,
-        p1_h0_z: np.ndarray,
-        p1_h1_z: np.ndarray,
-    ) -> np.ndarray:
+    ):
         sb_z = site_bin[s_lo:s_hi]
         b_first_z, b_last_z = int(sb_z[0]), int(sb_z[-1])
         init_g, end_g = _zone_gauge_boundaries(
@@ -1787,11 +2217,6 @@ def refine_sample_posteriors(
             child_em_site, sb_local, tg_site = _EMPTY_F4_W, _EMPTY_I1_W, _EMPTY_F3_W
         pos_z = np.require(refine.site_pos[s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
         gl_z = np.require(site_gl[s_lo:s_hi], dtype=np.float32, requirements=("C", "W"))
-        coh_z = np.require(dosage_window(site_cohort, s_lo, s_hi), dtype=np.float64, requirements=("C", "W"))
-        al_z = np.require(site_alleles[:, s_lo:s_hi], dtype=np.int8, requirements=("C", "W"))
-        fl_z = np.require(flips_all[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
-        os_z = np.require(own_state_n[:, s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
-        of_z = np.require(own_flip_n[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
         temper_z = _temper_vector(pos_z, gl_z, sb_z, refine.bin_de, refine.carry_bp)
         cum_m_z = refine.site_cum_morgans[s_lo:s_hi]
         r_site = _site_recomb_vector(pos_z, cum_m_z, refine.protected, prot_index)
@@ -1802,15 +2227,58 @@ def refine_sample_posteriors(
             if y_active and bool(np.any(y_slot_all[s_lo:s_hi] >= 0))
             else _EMPTY_I32_RO
         )
+        return init_g, end_g, child_em_site, sb_local, tg_site, gl_z, temper_z, r_site, rho_site, d_site, y_slot_z
+
+    def _run_site_zone(
+        lo_b: int,
+        hi_b: int,
+        s_lo: int,
+        s_hi: int,
+        k0_z: int,
+        k1_z: int,
+        init_prior_z: np.ndarray | None,
+        p0_h0_z: np.ndarray,
+        p0_h1_z: np.ndarray,
+        p1_h0_z: np.ndarray,
+        p1_h1_z: np.ndarray,
+    ) -> np.ndarray:
+        init_g, end_g, child_em_site, sb_local, tg_site, gl_z, temper_z, r_site, rho_site, d_site, y_slot_z = (
+            _build_zone_meta(lo_b, hi_b, s_lo, s_hi, k0_z, k1_z, init_prior_z)
+        )
+        coh_z = np.require(dosage_window(site_cohort, s_lo, s_hi), dtype=np.float64, requirements=("C", "W"))
+        al_z = np.require(site_alleles[:, s_lo:s_hi], dtype=np.int8, requirements=("C", "W"))
+        fl_z = np.require(flips_all[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
+        os_z = np.require(own_state_n[:, s_lo:s_hi], dtype=np.int64, requirements=("C", "W"))
+        of_z = np.require(own_flip_n[:, s_lo:s_hi], dtype=np.float64, requirements=("C", "W"))
         post_g, _ = site_zone_fb_gauge(
             GaugeGrid(int(k0_z), int(k1_z), init_g, end_g, child_em_site, sb_local, tg_site),
             ParentZone(p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z),
             SiteEvidence(al_z, fl_z, os_z, of_z, gl_z, coh_z, temper_z),
-            GaugeParams(r_site, rho_site, d_site, f_rate, f_len, ldest_w, float(eps_em), float(allele_misread)),
-            YieldData(y_slot_z, y_rho_ro, y_counts_ro, y_err, y_log_e, y_log_1me, y_b_alt, y_b_ref, y_inv),
+            GaugeParams(r_site, rho_site, d_site, *scalar_params),
+            YieldData(y_slot_z, *yield_tail),
             not need_gauge_cf,
         )
         return post_g
+
+    def _make_chunked_runner(
+        lo_b: int,
+        hi_b: int,
+        s_lo: int,
+        s_hi: int,
+        k0_z: int,
+        k1_z: int,
+        init_prior_z: np.ndarray | None,
+    ) -> _ChunkedZoneRunner:
+        init_g, end_g, child_em_site, sb_local, tg_site, _, temper_z, r_site, rho_site, d_site, y_slot_z = (
+            _build_zone_meta(lo_b, hi_b, s_lo, s_hi, k0_z, k1_z, init_prior_z)
+        )
+        return _ChunkedZoneRunner(
+            lo_b, hi_b, s_lo, s_hi, k0_z, k1_z, S, not need_gauge_cf, chunk_limit,
+            init_g, end_g, child_em_site, sb_local, tg_site, temper_z, r_site, rho_site, d_site, y_slot_z,
+            p0_state if k0_z == 1 else None, p1_state if k1_z == 1 else None,
+            bin_first, bin_last, site_alleles, flips_all, own_state_n, own_flip_n, site_gl, site_cohort,
+            scalar_params, yield_tail,
+        )
 
     if not linked:
         # Unlinked sample: trigger on MAP unordered switch or total-variation jump in symmetrised gposts
@@ -1831,7 +2299,7 @@ def refine_sample_posteriors(
             min_sites=SWITCH_ZONE_PAD_MIN_SITES,
             max_sites=SWITCH_ZONE_PAD_MAX_SITES,
         )
-        if in_zone.any():
+        if in_zone.any() and (return_zones or refine.return_parent_state):
             init_prior_u = None
             if in_zone[0]:
                 init_prior_u = np.ascontiguousarray(
@@ -1842,30 +2310,67 @@ def refine_sample_posteriors(
                     ),
                     dtype=np.float64,
                 )
-            for lo_b, hi_b_excl in _contiguous_runs(in_zone):
+            in_runs = _contiguous_runs(in_zone)
+            total_in_sites = sum(max(0, int(bin_last[hi - 1]) - int(bin_first[lo])) for lo, hi in in_runs)
+            for lo_b, hi_b_excl in in_runs:
                 hi_b = hi_b_excl - 1
                 s_lo, s_hi = int(bin_first[lo_b]), int(bin_last[hi_b])
                 W = s_hi - s_lo
                 if W <= 0:
                     continue
-                post_g = _run_site_zone(
-                    lo_b, hi_b, s_lo, s_hi, 0, 0, init_prior_u,
-                    _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
-                )
-                z_gp = (
-                    post_g.reshape(W, S, S)
-                    if post_g.shape[3] == 1
-                    else np.ascontiguousarray(post_g.sum(axis=3), dtype=np.float64)
-                )
-                zones.append((s_lo, s_hi, z_gp))
+                chunk_this = W > chunk_limit or (lazy_zones and total_in_sites > chunk_limit) or (not return_zones)
+                if not chunk_this:
+                    post_g = _run_site_zone(
+                        lo_b, hi_b, s_lo, s_hi, 0, 0, init_prior_u,
+                        _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W, _EMPTY_F2_W,
+                    )
+                    z_gp = _collapse_post_g(post_g, S)
+                    zones.append((s_lo, s_hi, z_gp))
+                    if refine.return_parent_state:
+                        if G == 2:
+                            h0 = post_g[:, :, :, 0].sum(axis=2) + post_g[:, :, :, 1].sum(axis=1)
+                            h1 = post_g[:, :, :, 0].sum(axis=1) + post_g[:, :, :, 1].sum(axis=2)
+                        else:
+                            h0 = z_gp.sum(axis=2)
+                            h1 = z_gp.sum(axis=1)
+                        _record_site_hom(my_site_hom, h0, h1, lo_b, hi_b, s_lo, bin_first, bin_last)
+                    continue
+                runner = _make_chunked_runner(lo_b, hi_b, s_lo, s_hi, 0, 0, init_prior_u)
+                need_eager_z = return_zones and not lazy_zones
+                z_full = np.empty((W, S, S), dtype=np.float64) if need_eager_z else None
                 if refine.return_parent_state:
-                    if G == 2:
-                        h0 = post_g[:, :, :, 0].sum(axis=2) + post_g[:, :, :, 1].sum(axis=1)
-                        h1 = post_g[:, :, :, 0].sum(axis=1) + post_g[:, :, :, 1].sum(axis=2)
+                    _init_site_hom_bins(my_site_hom, lo_b, hi_b, bin_first, bin_last, S)
+                if refine.return_parent_state or need_eager_z:
+                    for c_idx in range(runner.n_chk):
+                        i0 = c_idx * runner.chunk_w
+                        i1 = min(W, i0 + runner.chunk_w)
+                        pg_c = runner.eval_chunk(c_idx)
+                        if z_full is not None:
+                            z_full[i0:i1] = _collapse_post_g(pg_c, S)
+                        if refine.return_parent_state:
+                            if G == 2:
+                                h0_c = pg_c[:, :, :, 0].sum(axis=2) + pg_c[:, :, :, 1].sum(axis=1)
+                                h1_c = pg_c[:, :, :, 0].sum(axis=1) + pg_c[:, :, :, 1].sum(axis=2)
+                            else:
+                                z_c = pg_c.reshape(i1 - i0, S, S)
+                                h0_c = z_c.sum(axis=2)
+                                h1_c = z_c.sum(axis=1)
+                            _record_site_hom_slice(
+                                my_site_hom, h0_c, h1_c, s_lo + i0, s_lo + i1, lo_b, hi_b, bin_first, bin_last
+                            )
+                if return_zones:
+                    if z_full is not None:
+                        zones.append((s_lo, s_hi, z_full))
                     else:
-                        h0 = z_gp.sum(axis=2)
-                        h1 = z_gp.sum(axis=1)
-                    _record_site_hom(my_site_hom, h0, h1, lo_b, hi_b, s_lo, bin_first, bin_last)
+                        if need_gauge_cf:
+                            runner.collapse_gauge = True
+                            runner.out_g = 1
+                        zones.append((
+                            s_lo, s_hi,
+                            _ChunkedZonePosterior(
+                                W, chunk_limit, S, lambda a, b, _r=runner, _S=S: _collapse_post_g(_r.eval_slice(a, b), _S)
+                            ),
+                        ))
         parent_out = ParentHomologues(my_bin_h0, my_bin_h1, my_site_hom) if refine.return_parent_state else None
         return prop_bin, zones, parent_out
 
@@ -1895,12 +2400,15 @@ def refine_sample_posteriors(
         for b in p1_state.site_hom:
             par_zone[b] = True
     comb_zone = own_zone | par_zone
-    if not comb_zone.any():
+    if not comb_zone.any() or (not return_zones and not refine.return_parent_state):
         parent_out = ParentHomologues(my_bin_h0, my_bin_h1, my_site_hom) if refine.return_parent_state else None
         return prop_bin, zones, parent_out
 
     own_post_by_bin: dict[int, np.ndarray] = {}
     own_post_g_by_bin: dict[int, np.ndarray] = {}
+    own_runners: list[tuple[int, int, _ChunkedZoneRunner]] = []
+    own_runner_ends: list[int] = []
+    use_chunked_own = False
     if own_zone.any():
         init_prior_l = None
         if own_zone[0]:
@@ -1920,26 +2428,21 @@ def refine_sample_posteriors(
                 ),
                 dtype=np.float64,
             )
-        for lo_b, hi_b_excl in _contiguous_runs(own_zone):
+        own_runs = _contiguous_runs(own_zone)
+        total_own_sites = sum(max(0, int(bin_last[hi - 1]) - int(bin_first[lo])) for lo, hi in own_runs)
+        use_chunked_own = total_own_sites > chunk_limit
+        for lo_b, hi_b_excl in own_runs:
             hi_b = hi_b_excl - 1
             s_lo, s_hi = int(bin_first[lo_b]), int(bin_last[hi_b])
             W = s_hi - s_lo
             if W <= 0:
                 continue
-            p0_h0_z = np.empty((W, S), dtype=np.float64) if kind0 == 1 else _EMPTY_F2_W
-            p0_h1_z = np.empty((W, S), dtype=np.float64) if kind0 == 1 else _EMPTY_F2_W
-            p1_h0_z = np.empty((W, S), dtype=np.float64) if kind1 == 1 else _EMPTY_F2_W
-            p1_h1_z = np.empty((W, S), dtype=np.float64) if kind1 == 1 else _EMPTY_F2_W
-            for b in range(lo_b, hi_b + 1):
-                b_lo_i = int(bin_first[b]) - s_lo
-                b_hi_i = int(bin_last[b]) - s_lo
-                if b_hi_i <= b_lo_i:
-                    continue
-                if kind0 == 1:
-                    p0_h0_z[b_lo_i:b_hi_i], p0_h1_z[b_lo_i:b_hi_i], _ = _parent_bin_slice(kind0, p0_state, b)
-                if kind1 == 1:
-                    p1_h0_z[b_lo_i:b_hi_i], p1_h1_z[b_lo_i:b_hi_i], _ = _parent_bin_slice(kind1, p1_state, b)
-
+            if use_chunked_own:
+                own_runners.append((s_lo, s_hi, _make_chunked_runner(lo_b, hi_b, s_lo, s_hi, kind0, kind1, init_prior_l)))
+                own_runner_ends.append(s_hi)
+                continue
+            p0_h0_z, p0_h1_z = _fill_parent_slice(kind0, p0_state, s_lo, s_hi, lo_b, hi_b, bin_first, bin_last, S)
+            p1_h0_z, p1_h1_z = _fill_parent_slice(kind1, p1_state, s_lo, s_hi, lo_b, hi_b, bin_first, bin_last, S)
             post_s_g = _run_site_zone(
                 lo_b, hi_b, s_lo, s_hi, kind0, kind1, init_prior_l, p0_h0_z, p0_h1_z, p1_h0_z, p1_h1_z
             )
@@ -1957,65 +2460,204 @@ def refine_sample_posteriors(
                     if b_hi_i > b_lo_i:
                         own_post_by_bin[b] = post_s_loso[b_lo_i:b_hi_i]
 
-    for lo_b, hi_b_excl in _contiguous_runs(comb_zone):
+    def _make_comb_evaluator(run_lo_b: int, run_hi_b: int):
+        def _eval_comb_slice(abs_lo: int, abs_hi: int, *, fill_hom: bool = False) -> np.ndarray:
+            w_sub = abs_hi - abs_lo
+            if w_sub <= 0:
+                return np.zeros((0, S, S), dtype=np.float64)
+            z_sub = np.zeros((w_sub, S, S), dtype=np.float64)
+            cached_own: list[tuple[int, int, np.ndarray]] = []
+            if own_runners:
+                ri = bisect_right(own_runner_ends, abs_lo)
+                while ri < len(own_runners) and own_runners[ri][0] < abs_hi:
+                    r_lo, r_hi, runner = own_runners[ri]
+                    ov0 = abs_lo if abs_lo > r_lo else r_lo
+                    ov1 = abs_hi if abs_hi < r_hi else r_hi
+                    if ov1 > ov0:
+                        cached_own.append((ov0, ov1, runner.eval_slice(ov0 - r_lo, ov1 - r_lo)))
+                    ri += 1
+            co_idx = 0
+            b = max(run_lo_b, int(np.searchsorted(bin_last, abs_lo, side="right")))
+            while b <= run_hi_b:
+                bf = int(bin_first[b])
+                if bf >= abs_hi:
+                    break
+                bl = int(bin_last[b])
+                ov0 = abs_lo if abs_lo > bf else bf
+                ov1 = abs_hi if abs_hi < bl else bl
+                wb = ov1 - ov0
+                if wb <= 0:
+                    b += 1
+                    continue
+                q0_h0, q0_h1, q0_site = _parent_bin_slice(kind0, p0_state, b)
+                if q0_site:
+                    q0_h0 = q0_h0[ov0 - bf : ov1 - bf]
+                    q0_h1 = q0_h1[ov0 - bf : ov1 - bf]
+                q1_h0, q1_h1, q1_site = _parent_bin_slice(kind1, p1_state, b)
+                if q1_site:
+                    q1_h0 = q1_h0[ov0 - bf : ov1 - bf]
+                    q1_h1 = q1_h1[ov0 - bf : ov1 - bf]
+                pg_own = None
+                if own_runners:
+                    while co_idx < len(cached_own) and cached_own[co_idx][1] <= ov0:
+                        co_idx += 1
+                    if co_idx < len(cached_own) and cached_own[co_idx][0] <= ov0 and ov1 <= cached_own[co_idx][1]:
+                        c_lo, _, c_pg = cached_own[co_idx]
+                        pg_own = c_pg[ov0 - c_lo : ov1 - c_lo]
+                elif b in own_post_g_by_bin:
+                    pg_own = own_post_g_by_bin[b][ov0 - bf : ov1 - bf]
+                elif b in own_post_by_bin:
+                    pg_own = own_post_by_bin[b][ov0 - bf : ov1 - bf]
+                d0 = ov0 - abs_lo
+                if need_gauge_cf:
+                    z_g0 = np.zeros((wb, S, S), dtype=np.float64)
+                    z_g1 = np.zeros((wb, S, S), dtype=np.float64)
+                    if pg_own is not None:
+                        contract_site_zone_meiosis(
+                            z_g0, 0, np.ascontiguousarray(pg_own[:, :, :, 0]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                        )
+                        contract_site_zone_meiosis(
+                            z_g1, 0, np.ascontiguousarray(pg_own[:, :, :, 1]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                        )
+                    else:
+                        assert joint_g_bin is not None
+                        contract_site_zone_bin_const(
+                            z_g0, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 0]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                        )
+                        contract_site_zone_bin_const(
+                            z_g1, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 1]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                        )
+                    z_sub[d0 : d0 + wb] = z_g0 + z_g1
+                    if fill_hom:
+                        dst0, dst1 = my_site_hom[b]
+                        dst0[ov0 - bf : ov1 - bf] = z_g0.sum(axis=2) + z_g1.sum(axis=1)
+                        dst1[ov0 - bf : ov1 - bf] = z_g0.sum(axis=1) + z_g1.sum(axis=2)
+                else:
+                    if pg_own is not None:
+                        pg_3d = pg_own.reshape(wb, n0, n1) if pg_own.ndim == 4 else pg_own
+                        contract_site_zone_meiosis(
+                            z_sub, d0, pg_3d, kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                        )
+                    else:
+                        contract_site_zone_bin_const(
+                            z_sub, d0, post_bin[b], kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                        )
+                    if fill_hom:
+                        zb = z_sub[d0 : d0 + wb]
+                        dst0, dst1 = my_site_hom[b]
+                        dst0[ov0 - bf : ov1 - bf] = zb.sum(axis=2)
+                        dst1[ov0 - bf : ov1 - bf] = zb.sum(axis=1)
+                b += 1
+            return z_sub
+
+        return _eval_comb_slice
+
+    comb_runs = _contiguous_runs(comb_zone)
+    total_comb_sites = sum(max(0, int(bin_last[hi - 1]) - int(bin_first[lo])) for lo, hi in comb_runs)
+    for lo_b, hi_b_excl in comb_runs:
         hi_b = hi_b_excl - 1
         s_lo, s_hi = int(bin_first[lo_b]), int(bin_last[hi_b])
         W = s_hi - s_lo
         if W <= 0:
             continue
-        z_gp = np.zeros((W, S, S), dtype=np.float64)
-        for b in range(lo_b, hi_b + 1):
-            b_lo_i = int(bin_first[b]) - s_lo
-            b_hi_i = int(bin_last[b]) - s_lo
-            wb = b_hi_i - b_lo_i
-            if wb <= 0:
-                continue
-            q0_h0, q0_h1, q0_site = _parent_bin_slice(kind0, p0_state, b)
-            q1_h0, q1_h1, q1_site = _parent_bin_slice(kind1, p1_state, b)
+        chunk_this = (
+            use_chunked_own or W > chunk_limit or (lazy_zones and total_comb_sites > chunk_limit) or (not return_zones)
+        )
+        if not chunk_this:
+            z_gp = np.zeros((W, S, S), dtype=np.float64)
+            for b in range(lo_b, hi_b + 1):
+                b_lo_i = int(bin_first[b]) - s_lo
+                b_hi_i = int(bin_last[b]) - s_lo
+                wb = b_hi_i - b_lo_i
+                if wb <= 0:
+                    continue
+                q0_h0, q0_h1, q0_site = _parent_bin_slice(kind0, p0_state, b)
+                q1_h0, q1_h1, q1_site = _parent_bin_slice(kind1, p1_state, b)
 
-            if need_gauge_cf:
-                z_g0 = np.zeros((wb, S, S), dtype=np.float64)
-                z_g1 = np.zeros((wb, S, S), dtype=np.float64)
-                if b in own_post_g_by_bin:
-                    pg = own_post_g_by_bin[b]
-                    contract_site_zone_meiosis(
-                        z_g0, 0, np.ascontiguousarray(pg[:, :, :, 0]), kind0, kind1,
-                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                if need_gauge_cf:
+                    z_g0 = np.zeros((wb, S, S), dtype=np.float64)
+                    z_g1 = np.zeros((wb, S, S), dtype=np.float64)
+                    if b in own_post_g_by_bin:
+                        pg = own_post_g_by_bin[b]
+                        contract_site_zone_meiosis(
+                            z_g0, 0, np.ascontiguousarray(pg[:, :, :, 0]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                        )
+                        contract_site_zone_meiosis(
+                            z_g1, 0, np.ascontiguousarray(pg[:, :, :, 1]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
+                        )
+                    else:
+                        assert joint_g_bin is not None
+                        contract_site_zone_bin_const(
+                            z_g0, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 0]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                        )
+                        contract_site_zone_bin_const(
+                            z_g1, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 1]), kind0, kind1,
+                            q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
+                        )
+                    z_gp[b_lo_i:b_hi_i] = z_g0 + z_g1
+                    my_site_hom[b] = (
+                        np.ascontiguousarray(z_g0.sum(axis=2) + z_g1.sum(axis=1), dtype=np.float64),
+                        np.ascontiguousarray(z_g0.sum(axis=1) + z_g1.sum(axis=2), dtype=np.float64),
                     )
+                elif b in own_post_by_bin:
                     contract_site_zone_meiosis(
-                        z_g1, 0, np.ascontiguousarray(pg[:, :, :, 1]), kind0, kind1,
+                        z_gp, b_lo_i, own_post_by_bin[b], kind0, kind1,
                         q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
                     )
                 else:
-                    assert joint_g_bin is not None
                     contract_site_zone_bin_const(
-                        z_g0, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 0]), kind0, kind1,
+                        z_gp, b_lo_i, post_bin[b], kind0, kind1,
                         q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
                     )
-                    contract_site_zone_bin_const(
-                        z_g1, 0, np.ascontiguousarray(joint_g_bin[b, :, :, 1]), kind0, kind1,
-                        q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
-                    )
-                z_gp[b_lo_i:b_hi_i] = z_g0 + z_g1
-                my_site_hom[b] = (
-                    np.ascontiguousarray(z_g0.sum(axis=2) + z_g1.sum(axis=1), dtype=np.float64),
-                    np.ascontiguousarray(z_g0.sum(axis=1) + z_g1.sum(axis=2), dtype=np.float64),
-                )
-            elif b in own_post_by_bin:
-                contract_site_zone_meiosis(
-                    z_gp, b_lo_i, own_post_by_bin[b], kind0, kind1,
-                    q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, S,
-                )
-            else:
-                contract_site_zone_bin_const(
-                    z_gp, b_lo_i, post_bin[b], kind0, kind1,
-                    q0_h0, q0_h1, q0_site, q1_h0, q1_h1, q1_site, wb, S,
-                )
-        zones.append((s_lo, s_hi, z_gp))
-        if refine.return_parent_state and not need_gauge_cf:
-            h0 = z_gp.sum(axis=2)
-            h1 = z_gp.sum(axis=1)
-            _record_site_hom(my_site_hom, h0, h1, lo_b, hi_b, s_lo, bin_first, bin_last)
+            zones.append((s_lo, s_hi, z_gp))
+            if refine.return_parent_state and not need_gauge_cf:
+                h0 = z_gp.sum(axis=2)
+                h1 = z_gp.sum(axis=1)
+                _record_site_hom(my_site_hom, h0, h1, lo_b, hi_b, s_lo, bin_first, bin_last)
+            continue
+        eval_comb = _make_comb_evaluator(lo_b, hi_b)
+        if refine.return_parent_state:
+            _init_site_hom_bins(my_site_hom, lo_b, hi_b, bin_first, bin_last, S)
+        if not return_zones:
+            for off in range(0, W, chunk_limit):
+                eval_comb(s_lo + off, s_lo + min(W, off + chunk_limit), fill_hom=refine.return_parent_state)
+        elif lazy_zones:
+            if refine.return_parent_state:
+                for off in range(0, W, chunk_limit):
+                    eval_comb(s_lo + off, s_lo + min(W, off + chunk_limit), fill_hom=True)
+            zones.append((
+                s_lo, s_hi,
+                _ChunkedZonePosterior(
+                    W, chunk_limit, S, lambda a, b, _sl=s_lo, _fn=eval_comb: _fn(_sl + a, _sl + b)
+                ),
+            ))
+        else:
+            z_gp = np.empty((W, S, S), dtype=np.float64)
+            for off in range(0, W, chunk_limit):
+                off_hi = min(W, off + chunk_limit)
+                z_gp[off:off_hi] = eval_comb(s_lo + off, s_lo + off_hi, fill_hom=refine.return_parent_state)
+            zones.append((s_lo, s_hi, z_gp))
+
+    if need_gauge_cf and return_zones and lazy_zones:
+        # All my_site_hom entries are populated above; release joint_g_bin and evaluate lazy zones collapsed (out_g=1).
+        for _, _, runner in own_runners:
+            runner.collapse_gauge = True
+            runner.out_g = 1
+        if own_post_g_by_bin:
+            for b_k, pg_k in own_post_g_by_bin.items():
+                own_post_by_bin[b_k] = np.ascontiguousarray(pg_k.sum(axis=3), dtype=np.float64)
+            own_post_g_by_bin.clear()
+        joint_g_bin = None
+        need_gauge_cf = False
 
     parent_out = ParentHomologues(my_bin_h0, my_bin_h1, my_site_hom) if refine.return_parent_state else None
     return prop_bin, zones, parent_out
@@ -2030,6 +2672,7 @@ __all__ = [
     "ParentHomologues",
     "ParentZone",
     "SiteEvidence",
+    "StreamedCalibrationReference",
     "SwitchRefineContext",
     "YieldData",
     "site_zone_fb_gauge",

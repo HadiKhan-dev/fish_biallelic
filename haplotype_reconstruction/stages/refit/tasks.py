@@ -12,11 +12,11 @@ if TYPE_CHECKING:
     from ..configure import ResolvedConfiguration
 
 from dataclasses import replace
+from itertools import batched
 import time
 
 import numpy as np
 
-from ...contracts.contigs import AnalysisContigs
 from ...contracts.evidence import ContigEvidence
 from ...contracts.painting import Painting
 from ...contracts.refit import FounderRefit
@@ -27,13 +27,14 @@ from ...science.refit.parameters import RefitParameters
 from ...science.refit.refit import AcceptancePriors
 from ...science.refit.run import chromosome_histogram, refit_chromosome, run_priors, summary
 from ...store.container import CheckpointFile
-from ...store.protocol import mark_complete, publish
+from ...store.protocol import mark_complete, publish, publish_many
 from ..context import StageRun
 from ..framework import (
     RecordKey, ResourceRequest, Task,
     claim_and_publish, claim_or_load, contig_cores, read_matching_header, record_keys, require_record,
 )
 from ..inputs.products import required_product, task_inputs
+from ..record_support import included_contigs, scoped_map, stamp_scope
 from . import records
 
 _DEFAULT_TIES = TieSettings()
@@ -202,7 +203,7 @@ def miss_profile_run(root: str, contig: str, resolved: ResolvedConfiguration, *,
     request = records.expected(store, manifest, product="miss_profile", contig=contig)
 
     def _build() -> dict:
-        from ...science.refit.miss import CountLaw, posterior_carriers, site_profiles
+        from ...science.refit.miss import CountLaw, iter_posterior_carriers, site_profiles
         from ..painting import calibration_records
 
         # the profiles score read counts (the genotype likelihoods have no conversion term)
@@ -210,8 +211,9 @@ def miss_profile_run(root: str, contig: str, resolved: ResolvedConfiguration, *,
         model = records.deployed_read_model(store, manifest, contig, len(evidence.sample_ids))
         error, heterozygote = model.error_and_heterozygote()
         wall, cpu = time.perf_counter(), time.process_time()
-        # the carrier masses read the painting's emission law (the calibration's held-out redraw law), as the refit
-        carriers = posterior_carriers(painting, evidence, calibration_records.reference_law(
+        # the carrier masses read the painting's emission law (the calibration's held-out redraw law), as the refit;
+        # stream per component in bounded chunks so full [N, S] carrier arrays are never retained
+        carriers = iter_posterior_carriers(painting, evidence, calibration_records.reference_law(
             store, manifest, contig, evidence.loo_frequencies))
         inverse = model.heterozygote_inverse_concentration
         law = CountLaw(painting, evidence, error, heterozygote, inverse, None, None)
@@ -230,19 +232,32 @@ def _load_analysed_part(store, manifest, product: str, contig: str, error_prefix
     return require_record(store.contig(contig), part.key, part.identity, error=f"{error_prefix} ({contig})")
 
 
+def _write_miss_fit(file: CheckpointFile, key: str, identity: str, built: tuple[dict, dict]) -> None:
+    """Publish non-empty per-contig ``miss_fit`` shards in batches, then the summary header last (ACT-61)."""
+    summary_payload, rates = built
+    nonempty = summary_payload["nonempty_contigs"]
+    for batch in batched(nonempty, 64, strict=False):
+        publish_many(
+            file,
+            [(records.miss_fit_contig_key(c), identity, dict(schema=records.SCHEMA, **rates[c])) for c in batch],
+        )
+    publish(file, key, identity, summary_payload)
+
+
 def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
     """The run's site allele-loss fit (science.refit.miss): every analysed contig's profile, the site mixture over both
     allele directions (its class and component shares), and each contig's hard sites with their signed rates and
     normalized loss weights."""
     reader, store = task_inputs(root)
     manifest = reader.manifest
-    request = records.expected(store, manifest, product="miss_fit")
+    with stamp_scope():
+        request = records.expected(store, manifest, product="miss_fit")
 
-    def _build() -> dict:
+    def _build() -> tuple[dict, dict]:
         from ...science.refit.miss import CLASSES, SiteProfiles, fit_site_classes, gated_site_classes, site_rates
         from ...science.shared.parameters import HOMOZYGOTE_MISS_FACTOR
 
-        contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
+        contigs = included_contigs(manifest)
 
         # A35-11: parallelize per-contig miss_profile loading and post-processing while preserving contig order.
         def _load_profile(c: str):
@@ -254,7 +269,8 @@ def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -
                 np.asarray(payload["positions"], dtype=np.int64),
             )
 
-        loaded = threaded_each(_load_profile, contigs)
+        with stamp_scope():
+            loaded = scoped_map(_load_profile, contigs)
         profiles = [item[0] for item in loaded]
         positions = [item[1] for item in loaded]
         fit, weights = fit_site_classes(profiles)
@@ -274,15 +290,18 @@ def miss_fit_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -
         rates = dict(threaded_each(_contig_rates, zip(contigs, profiles, weights, positions, strict=True)))
         grids = {name: getattr(profiles[0], name) if profiles else np.zeros(0)
                  for name in ("loss_grid", "conversion_grid", "misfit_grid", "balance_grid")}
-        return dict(
+        nonempty = tuple(c for c in contigs if len(rates[c]["sites"]) or len(rates[c]["class_sites"]))
+        summary_payload = dict(
             schema=records.SCHEMA, homozygote_factor=float(HOMOZYGOTE_MISS_FACTOR), classes=CLASSES, **grids,
             hard_rate=fit.hard_rate, shares=tuple(fit.shares), log_likelihood=fit.log_likelihood,
             eligible_sites=fit.eligible_sites, hard_sites=fit.hard_sites, class_sites=tuple(fit.class_sites),
             direction_sites=tuple(fit.direction_sites), iterations=fit.iterations, kkt_gap=fit.kkt_gap,
-            capped=fit.capped, component_shares=tuple(fit.component_shares), contigs=rates,
+            capped=fit.capped, component_shares=tuple(fit.component_shares),
+            contigs_split=True, contig_order=contigs, nonempty_contigs=nonempty,
         )
+        return summary_payload, rates
 
-    return claim_and_publish(store.run, request.key, request.identity, _build)
+    return claim_and_publish(store.run, request.key, request.identity, _build, writer=_write_miss_fit)
 
 
 def priors_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> str:
@@ -290,16 +309,18 @@ def priors_run(root: str, resolved: ResolvedConfiguration, *, team: int = 1) -> 
     (exact integer counts, any order) and pooled run-wide by the 4,096-cell rule."""
     reader, store = task_inputs(root)
     manifest = reader.manifest
-    request = records.expected(store, manifest, product="priors")
+    with stamp_scope():
+        request = records.expected(store, manifest, product="priors")
 
     def _build() -> dict:
-        contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
-        histograms = threaded_each(
-            lambda c: np.asarray(_load_analysed_part(
-                store, manifest, "histogram", c, "refit priors require every analysed contig's histogram"
-            )["histogram"]),
-            contigs,
-        )
+        contigs = included_contigs(manifest)
+        with stamp_scope():
+            histograms = scoped_map(
+                lambda c: np.asarray(_load_analysed_part(
+                    store, manifest, "histogram", c, "refit priors require every analysed contig's histogram"
+                )["histogram"]),
+                contigs,
+            )
         return _encode_priors(run_priors(histograms))
 
     return claim_and_publish(store.run, request.key, request.identity, _build)

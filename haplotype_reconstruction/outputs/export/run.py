@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 import numpy as np
 
+from ...contracts.assembly import collect_release_tables, compact_continuation_record
 from ...contracts.samples import input_rows
 from ...core.concurrency import live_threads
 from ...core.errors import InvariantError
@@ -125,9 +126,6 @@ SEGMENT_METADATA = (
     "block_start",
     "block_stop",
     "source_founder_rows",
-    "ambiguity",
-    "continuation_unverified",
-    "count_unverified",
     "withheld_ambiguous_alleles",
     "r5_withheld_rows",
 )
@@ -171,7 +169,7 @@ def export_records(
     last_position = int(projected.positions[-1]) if projected is not None and len(projected.positions) else 0
 
     stage = "founder_refit"
-    panels = metadata = withheld = None
+    panels = metadata = withheld = exported_records = None
     vcf_name = stem + ".founders" + suffix(file_format) if "founders" in products else None
     track_name = f"{stem}.tracks.csv.gz" if "tracks" in products else None
     components = []
@@ -184,8 +182,28 @@ def export_records(
             if calls.ndim != 2 or calls.shape[1] != len(positions) or not _released_alleles(calls):
                 raise InvariantError(f"{contig}: founder call/position axes are inconsistent")
             panels.append((positions, calls))
+        tables, seg_indices = collect_release_tables(founders)
+        exported_records = {
+            "ambiguity": [record_mapping(rec) for rec in tables["ambiguity"]],
+            "continuation_unverified": [
+                record_mapping(compact_continuation_record(rec)) for rec in tables["continuation_unverified"]
+            ],
+            "count_unverified": [record_mapping(rec) for rec in tables["count_unverified"]],
+        }
         metadata = [
-            {name: record_mapping(getattr(segment, name)) for name in SEGMENT_METADATA} for segment in founders.segments
+            {
+                **{name: record_mapping(getattr(segment, name)) for name in SEGMENT_METADATA},
+                "ambiguity_indices": list(amb_idx),
+                "continuation_unverified_indices": list(cont_idx),
+                "count_unverified_indices": list(cnt_idx),
+            }
+            for segment, amb_idx, cont_idx, cnt_idx in zip(
+                founders.segments,
+                seg_indices["ambiguity"],
+                seg_indices["continuation_unverified"],
+                seg_indices["count_unverified"],
+                strict=True,
+            )
         ]
         withheld = [segment.withheld_unobserved_alleles for segment in founders.segments]
         for component, (positions, calls) in enumerate(panels):
@@ -215,6 +233,7 @@ def export_records(
                 file_format=file_format,
                 withheld=withheld,
                 release_segments=metadata,
+                release_records=exported_records,
                 threads=live_threads(),
             )
             return place(
@@ -238,10 +257,14 @@ def export_records(
             raise InvariantError("unexpected final allele encoding")
         filename = stem + ".samples" + suffix(file_format)
         offsets, raw_breaks = phase.phase_break_offsets, phase.phase_breaks
-        breaks = [raw_breaks[offsets[row] : offsets[row + 1]] for row in range(len(offsets) - 1)]
+        rows = input_rows(phase.sample_ids, input_sample_ids)
+        names = tuple(phase.sample_ids) if rows is None else tuple(map(str, input_sample_ids))
+        breaks = (
+            None
+            if len(raw_breaks) == 0 and len(offsets) - 1 == len(names)
+            else [raw_breaks[offsets[row] : offsets[row + 1]] for row in range(len(offsets) - 1)]
+        )
         with staged_path(destination / filename) as temporary:
-            rows = input_rows(phase.sample_ids, input_sample_ids)
-            names = tuple(phase.sample_ids) if rows is None else tuple(map(str, input_sample_ids))
             write_sample_phase(
                 temporary,
                 projected,
@@ -290,6 +313,11 @@ def export_records(
             assembly_ambiguity_metadata=founders.assembly_ambiguity_metadata,
             assembly_continuation_unverified_records=int(founders.assembly_continuation_unverified_records),
             assembly_count_unverified_records=int(founders.assembly_count_unverified_records),
+            ambiguity_records=[] if exported_records is None else exported_records["ambiguity"],
+            continuation_unverified_records=(
+                [] if exported_records is None else exported_records["continuation_unverified"]
+            ),
+            count_unverified_records=[] if exported_records is None else exported_records["count_unverified"],
         )
     return entry
 

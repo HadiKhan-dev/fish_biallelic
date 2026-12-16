@@ -534,10 +534,14 @@ def test_refit_seeds_identical_disjoint_slots_merged_and_census_bypass(monkeypat
     assert tie_rules.panel_key(out[0][0]) == tie_rules.panel_key(out[1][0])
     assert len(out[0][3]) == len(out[1][3]) == 3
 
-    # With tie census enabled, dedup is bypassed so both seeds run pass 1.
+    # With tie census enabled and a label set, dedup is bypassed so both seeds run pass 1 (label=None keeps dedup).
     sink = []
     monkeypatch.setattr(ties, "census_enabled", lambda sink=None: sink is not None)
+    stub_nolbl = _RefitStub(selected, cert, tie_settings=TieSettings(reverse=reverse, census=sink), sweep_backstop=4)
+    count_step.refit_seeds(stub_nolbl, [0, 1], {})
+    assert [s for s, p, _ in stub_nolbl.calls if p == 1] == [expected_rep]
     stub_c = _RefitStub(selected, cert, tie_settings=TieSettings(reverse=reverse, census=sink), sweep_backstop=4)
+    stub_c.label = "test"
     count_step.refit_seeds(stub_c, [0, 1], {})
     assert sorted(s for s, p, _ in stub_c.calls if p == 1) == [0, 1]
 
@@ -603,10 +607,11 @@ def test_settle_dedup_converged_seeds_mirror_and_score_sensitivity(monkeypatch):
     count_step._run_seed_births(s_u)
     assert len(calls_u) == 2
 
-    # Census enabled bypasses settle dedup (3 calls).
+    # Census enabled keeps settle dedup & endpoint cap active so census stays strictly observational (ACT-52).
     monkeypatch.setattr(count_step, "refit_seeds", lambda _s, _ch, _rs: fake_refits)
     sink = []
     s_c, calls_c = make_search(False, census=sink)
+    s_c.label = "test"
     monkeypatch.setattr(ties, "census_enabled", lambda sink=None: sink is not None)
     count_step._run_seed_births(s_c)
-    assert len(calls_c) == 3
+    assert len(calls_c) == 1

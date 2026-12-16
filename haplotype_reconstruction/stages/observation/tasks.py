@@ -8,6 +8,7 @@ siblings leave, as discovery's blocks do.
 from __future__ import annotations
 
 import math
+import os
 from contextlib import ExitStack
 from dataclasses import replace
 from math import fsum
@@ -15,7 +16,6 @@ from time import perf_counter
 
 import numpy as np
 
-from ...contracts.contigs import AnalysisContigs
 from ...contracts.likelihoods import slice_likelihoods
 from ...contracts.observations import PairArray
 from ...contracts.roles import require_schema
@@ -25,6 +25,7 @@ from ...science.discovery.run import BlockEvidence, block_bin_reset, block_inter
 from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
+from ...store import slices as store_slices
 from ...store.protocol import publish, read_items, resume
 from ..framework import (
     RecordKey, ResourceRequest, ResultRef, Task, TaskKey,
@@ -33,12 +34,39 @@ from ..framework import (
 # Retain required_product export as a monkeypatch seam for tests asserting no full ContigEvidence decode.
 from ..inputs.products import required_product as required_product
 from ..inputs.products import task_inputs
+from ..record_support import included_contigs, scoped_callable, stamp_scope
 from . import records
 
 STAGES = ("observation_counts", "observation_fits", "observation")
-# Realistic worker working-set baselines for the memory governor (A36-16); scheduling only, never limits science.
+# Worker working-set baselines for the memory governor (A36-16, ADV47-10-01); scheduling only, never limits science.
+# _pilot_blocks_from_windows clamps its strictly sequential ArrayReader to store.slices.CACHE_BYTES (1 GiB).
 _PILOT_TASK_BASE_BYTES = 256 << 20
-_PILOT_EXPAND_BYTES = 256 << 20
+_PILOT_EXPAND_BYTES = _PILOT_TASK_BASE_BYTES + int(store_slices.CACHE_BYTES)
+
+
+def _clamp_window_readers(windows: dict, cache_bytes: int) -> None:
+    """Bound every ArrayReader backing ``windows`` before the first gather (sequential sweep)."""
+    seen: set[int] = set()
+    for win in windows.values():
+        reader = getattr(win, "reader", None)
+        if reader is None:
+            reader = getattr(getattr(win, "source", None), "reader", None)
+        if isinstance(reader, store_slices.ArrayReader) and id(reader) not in seen:
+            seen.add(id(reader))
+            reader.set_cache_bytes(cache_bytes)
+
+
+def _pilot_expand_bytes(context, contig: str | None) -> int:
+    """Estimate observation_fits expansion working set (base + clamped sequential ArrayReader cache)."""
+    cache = int(store_slices.CACHE_BYTES)
+    root = getattr(context, "root", None)
+    if contig is not None and root is not None and os.path.isdir(root):
+        from ...store.store import CheckpointStore
+
+        info = CheckpointStore(root).contig(contig).info("evidence")
+        if info is not None and int(info.decoded_bytes) > 0:
+            return _PILOT_TASK_BASE_BYTES + min(cache, int(info.decoded_bytes))
+    return _PILOT_TASK_BASE_BYTES + cache
 
 
 def _pilot_task_bytes(block: BlockEvidence, parameters, *, founders: int = 32, threads: int = 1) -> int:
@@ -210,6 +238,8 @@ def _pilot_blocks_from_windows(
             windows = stack.enter_context(
                 evidence_records.open_arrays(file, ("likelihoods", "observed"), expected_identity=ev_identity)
             )
+        # Strictly sequential scan across likelihoods/observed/loo_frequencies: clamp reader cache to CACHE_BYTES.
+        _clamp_window_readers(windows, int(store_slices.CACHE_BYTES))
         return extract(windows)
 
 
@@ -244,12 +274,13 @@ def pilot_counts(store, manifest, observation, maps, *, discovery=None, map_work
     block when a contig has fewer)."""
     if discovery is None:
         discovery, _ = records.parameters(manifest)
-    contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
+    contigs = included_contigs(manifest)
 
     def _one_contig(c: str) -> tuple[str, int]:
         return c, int(_contig_block_spans(store, manifest, c, discovery, maps.for_contig(c)).shape[0])
 
-    blocks = dict(map_work(_one_contig, contigs))
+    with stamp_scope():
+        blocks = dict(map_work(scoped_callable(_one_contig), contigs))
     total = max(sum(blocks.values()), 1)
     counts = {}
     for c, n in blocks.items():
@@ -307,7 +338,19 @@ def publish_counts(root, maps, *, team: int = 1):
     return records.expected(store, manifest, product="counts").identity
 
 
-def pilot_task(root, contig, block, bin_reset, intervals, *, reverse=None, keep=None, threads=1):
+def pilot_task(
+    root,
+    contig,
+    block,
+    bin_reset,
+    intervals,
+    *,
+    reverse=None,
+    keep=None,
+    threads=1,
+    discovery=None,
+    observation=None,
+):
     """One strict pilot fit (science.observation.run.pilot_fit) of one block: (fit, seconds). ``bin_reset``: the
     block's reset probability between discovery's switching bins on the configured map; ``intervals``: Morgans
     between its discovery sites on that map."""
@@ -315,13 +358,20 @@ def pilot_task(root, contig, block, bin_reset, intervals, *, reverse=None, keep=
     from ...engine.cpu import share_reader
 
     began = perf_counter()
-    reader, _store = task_inputs(root)
-    discovery, observation = records.parameters(reader.manifest)
-    manifest_ties = reader.manifest.get("ties", {})
-    if reverse is None:
-        reverse = bool(manifest_ties.get("reverse", False))
-    if keep is None:
-        keep = tuple(manifest_ties.get("keep", ()))
+    if discovery is None or observation is None or reverse is None or keep is None:
+        reader, _store = task_inputs(root)
+        manifest = reader.manifest
+        if discovery is None or observation is None:
+            loaded_discovery, loaded_observation = records.parameters(manifest)
+            if discovery is None:
+                discovery = loaded_discovery
+            if observation is None:
+                observation = loaded_observation
+        manifest_ties = manifest.get("ties", {})
+        if reverse is None:
+            reverse = bool(manifest_ties.get("reverse", False))
+        if keep is None:
+            keep = tuple(manifest_ties.get("keep", ()))
     fit = pilot_fit(
         block,
         discovery,
@@ -361,11 +411,18 @@ def publish_fits(root, contig, fits):
 
 
 def _pilots(store, manifest):
-    out = []
-    for c in AnalysisContigs.from_manifest(manifest).included:
-        q = records.expected(store, manifest, product="fits", contig=c)
-        out.append(require_record(store.contig(c), q.key, q.identity, error=f"observation prerequisite missing: fits/{c}"))
-    return out
+    with stamp_scope():
+        ids = records.identities(store, manifest)
+        fits_key = records.key("fits")
+        out = []
+        for c in included_contigs(manifest):
+            identity = ids.get(("fits", c))
+            if identity is None:
+                raise InvariantError(f"no observation derivation for fits/{c}")
+            out.append(
+                require_record(store.contig(c), fits_key, identity, error=f"observation prerequisite missing: fits/{c}")
+            )
+        return out
 
 
 def publish_observation(root):
@@ -424,17 +481,18 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
         return publish_observation(root)
     reader, store = task_inputs(root)
     manifest = reader.manifest
-    request = records.expected(store, manifest, product="fits", contig=contig)
-    if resume(store.contig(contig), request.key, request.identity) is not None:
-        return request.identity
-    discovery, observation = records.parameters(manifest)
-    count = _load_or_publish_counts(store, manifest, observation, maps, discovery=discovery)[contig]
-    # The pilot runs before relatedness: it partitions blocks and prices switches between bins on the configured map
-    # (with no map file, the fallback rate), whose digests its identities bind (records._identities). Discovery itself
-    # reads the working map after relatedness.
-    genetic_map = maps.for_contig(contig)
-    ev_request = reader.request(evidence_records, "evidence", contig)
-    reader.require_receipt(ev_request, contig)
+    with stamp_scope():
+        request = records.expected(store, manifest, product="fits", contig=contig)
+        if resume(store.contig(contig), request.key, request.identity) is not None:
+            return request.identity
+        discovery, observation = records.parameters(manifest)
+        count = _load_or_publish_counts(store, manifest, observation, maps, discovery=discovery)[contig]
+        # The pilot runs before relatedness: it partitions blocks and prices switches between bins on the configured map
+        # (with no map file, the fallback rate), whose digests its identities bind (records._identities). Discovery itself
+        # reads the working map after relatedness.
+        genetic_map = maps.for_contig(contig)
+        ev_request = reader.request(evidence_records, "evidence", contig)
+        reader.require_receipt(ev_request, contig)
     file = store.contig(contig)
     meta = evidence_records.load_arrays(
         file,
@@ -474,7 +532,12 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
             TaskKey("observation_fits", "fit", contig, f"{int(index):06d}"),
             pilot_task,
             (root, contig, block, block_bin_reset(block, discovery, genetic_map), block_intervals(block, genetic_map)),
-            kwargs=dict(reverse=bool(ties.reverse), keep=tuple(ties.keep)),
+            kwargs=dict(
+                reverse=bool(ties.reverse),
+                keep=tuple(ties.keep),
+                discovery=discovery,
+                observation=observation,
+            ),
             resources=ResourceRequest(
                 1,
                 planned_threads,
@@ -500,9 +563,9 @@ def task(key, context):
         "observation": "observation",
     }[key.stage]
     contig = None if key.scope == "run" else key.scope
-    working = _PILOT_EXPAND_BYTES if product == "fits" else 0
+    working = _pilot_expand_bytes(context, contig) if product == "fits" else 0
     if product == "counts":
-        n_contigs = max(1, len(AnalysisContigs.from_manifest(context.manifest).included)) if context.manifest else 1
+        n_contigs = max(1, len(included_contigs(context.manifest))) if context.manifest else 1
         max_cores = min(max(1, int(context.cores)), n_contigs)
     else:
         max_cores = 1

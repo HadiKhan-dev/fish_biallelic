@@ -79,25 +79,38 @@ def read_truth_axes(path: Path) -> tuple[tuple[str, ...], np.ndarray]:
 def observation_binding(reads: ContigReads, length_bp: int) -> dict[str, str]:
     """Consumed-payload identities for both supported canonical sample orders."""
     names = tuple(reads.sample_ids)
+    reversed_names = names[::-1]
     name_index = {name: i for i, name in enumerate(names)}
+    sites = len(reads.positions)
+    ref = ("A",) * sites
+    alt = ("C",) * sites
+    usable = np.ones(sites, bool)
+    dropped = {reason: 0 for reason in DROPPED_REASONS}
     result = {}
     for reverse in (False, True):
         ordered = tuple(sorted(names, reverse=reverse))
-        order = np.asarray([name_index[name] for name in ordered], np.int64)
-        sites = len(reads.positions)
+        if ordered == names:
+            counts = reads.counts
+            counts_order = None
+        elif ordered == reversed_names:
+            counts = reads.counts[::-1]
+            counts_order = None
+        else:
+            counts = reads.counts
+            counts_order = np.asarray([name_index[name] for name in ordered], np.int64)
         payload = ContigPayload(
             reads.contig,
             ordered,
             reads.positions,
-            ("A",) * sites,
-            ("C",) * sites,
-            reads.counts[order],
-            np.ones(sites, bool),
+            ref,
+            alt,
+            counts,
+            usable,
             None,
             int(length_bp),
-            {reason: 0 for reason in DROPPED_REASONS},
+            dropped,
         )
-        result[json_digest(ordered)] = payload_identity(payload)
+        result[json_digest(ordered)] = payload_identity(payload, counts_order=counts_order)
     return result
 
 
@@ -187,6 +200,51 @@ def _project_markers(columns, original):
     return projected[columns[projected] == original]
 
 
+def _regular_slice(indices: np.ndarray) -> slice | None:
+    """Return an equivalent slice when 1-D ``indices`` is an arithmetic progression, else None."""
+    n = len(indices)
+    if n == 0:
+        return slice(0, 0)
+    first = int(indices[0])
+    if n == 1:
+        return slice(first, first + 1, 1)
+    step = int(indices[1]) - first
+    if step == 0 or not bool(np.all(indices[1:] == indices[:-1] + step)):
+        return None
+    stop = int(indices[-1]) + step
+    return slice(first, None if stop < 0 else stop, step)
+
+
+def _take_rows_cols(
+    array: np.ndarray,
+    rows: np.ndarray,
+    columns: np.ndarray,
+    *,
+    same_rows: bool,
+    row_slice: slice | None,
+    same_cols: bool,
+    col_slice: slice | None,
+) -> np.ndarray:
+    """Index ``array[rows][:, columns]`` without copying identity/slice axes or an intermediate ``array[rows]``."""
+    if same_rows and same_cols:
+        return array
+    if same_cols:
+        return array[row_slice] if row_slice is not None else array[rows]
+    if col_slice is not None and (same_rows or row_slice is not None):
+        return array[:, col_slice] if same_rows else array[row_slice, col_slice]
+    if same_rows:
+        return array[:, columns]
+    out = np.empty((len(rows), len(columns), *array.shape[2:]), dtype=array.dtype)
+    if out.size == 0:
+        return out
+    for dst, src in enumerate(rows.tolist()):
+        if col_slice is not None:
+            out[dst] = array[src, col_slice]
+        else:
+            np.take(array[src], columns, axis=0, out=out[dst])
+    return out
+
+
 def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
     """Project shared truth by identifiers, including its marker-index records.
 
@@ -194,14 +252,40 @@ def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
     Phase/genotype evaluation receives this separate record on the product axes.
     """
     names, sites, rows, columns = _projection_indices(truth, positions, sample_ids)
+    same_rows = names == tuple(truth.sample_ids)
+    row_slice = None if same_rows else _regular_slice(rows)
+    same_cols = len(columns) == len(truth.positions) and (
+        len(columns) == 0 or (int(columns[0]) == 0 and int(columns[-1]) == len(columns) - 1)
+    )
+    col_slice = None if same_cols else _regular_slice(columns)
+
+    def take_2d(array: np.ndarray) -> np.ndarray:
+        return _take_rows_cols(
+            array, rows, columns, same_rows=same_rows, row_slice=row_slice, same_cols=same_cols, col_slice=col_slice
+        )
+
+    def take_rows(array: np.ndarray) -> np.ndarray:
+        if same_rows:
+            return array
+        return array[row_slice] if row_slice is not None else array[rows]
+
+    def take_cols_1d(array: np.ndarray) -> np.ndarray:
+        if same_cols:
+            return array
+        return array[col_slice] if col_slice is not None else array[columns]
+
     payload = to_payload(truth)
     payload.update(
         sample_ids=names,
-        positions=sites.astype(np.int64),
-        alleles=truth.alleles[rows][:, columns],
-        source_haplotypes=truth.source_haplotypes[:, columns],
-        reference_derived=truth.reference_derived[columns],
-        spurious=truth.spurious[columns],
+        positions=truth.positions if same_cols else sites.astype(np.int64),
+        alleles=take_2d(truth.alleles),
+        source_haplotypes=(
+            truth.source_haplotypes
+            if same_cols
+            else (truth.source_haplotypes[:, col_slice] if col_slice is not None else truth.source_haplotypes[:, columns])
+        ),
+        reference_derived=take_cols_1d(truth.reference_derived),
+        spurious=take_cols_1d(truth.spurious),
         founder_mosaics=_project_intervals(
             truth.founder_mosaics, range(len(truth.founder_mosaics.offsets) - 1), columns, paired=False
         ),
@@ -233,9 +317,9 @@ def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
         positions=np.asarray(events, np.float64),
     )
     if truth.missed is not None:
-        payload["missed"] = truth.missed[rows][:, columns]
+        payload["missed"] = take_2d(truth.missed)
     if truth.systematic_site is not None:
-        payload["systematic_site"] = truth.systematic_site[columns]
+        payload["systematic_site"] = take_cols_1d(truth.systematic_site)
     if truth.structure is not None:
         structure = truth.structure
         switch_offsets, switches = [0], []
@@ -250,28 +334,32 @@ def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
             paralog_offsets.append(len(paralog_sites))
         payload["structure"] = dict(
             payload["structure"],
-            sample_carries=structure.sample_carries[rows],
+            sample_carries=take_rows(structure.sample_carries),
             switch_offsets=np.asarray(switch_offsets, np.int64),
             switch_positions=np.asarray(switches, np.float64),
             paralog_offsets=np.asarray(paralog_offsets, np.int64),
             paralog_sites=np.asarray(paralog_sites, np.int64),
             collapsed_copies=(
-                structure.collapsed_copies[rows] if structure.collapsed_copies.shape[0] else structure.collapsed_copies
+                take_rows(structure.collapsed_copies)
+                if structure.collapsed_copies.shape[0]
+                else structure.collapsed_copies
             ),
             collapsed_psv_sites=_project_markers(columns, structure.collapsed_psv_sites).astype(np.int64),
         )
     if truth.injected_alleles is not None:
-        payload["injected_alleles"] = truth.injected_alleles[rows][:, columns]
+        payload["injected_alleles"] = take_2d(truth.injected_alleles)
     if truth.injected_mask is not None:
-        payload["injected_mask"] = truth.injected_mask[rows][:, columns]
+        payload["injected_mask"] = take_2d(truth.injected_mask)
     if truth.contamination_share is not None:
-        payload["contamination_share"] = truth.contamination_share[rows]
+        payload["contamination_share"] = take_rows(truth.contamination_share)
     if truth.contamination_donor is not None:
-        payload["contamination_donor"] = tuple(truth.contamination_donor[i] for i in rows)
+        payload["contamination_donor"] = (
+            truth.contamination_donor if same_rows else tuple(truth.contamination_donor[i] for i in rows)
+        )
     if truth.duplicate_rate is not None:
-        payload["duplicate_rate"] = truth.duplicate_rate[rows]
+        payload["duplicate_rate"] = take_rows(truth.duplicate_rate)
     if truth.library_error_factor is not None:
-        payload["library_error_factor"] = truth.library_error_factor[rows]
+        payload["library_error_factor"] = take_rows(truth.library_error_factor)
     return truth_from_record(payload)
 
 

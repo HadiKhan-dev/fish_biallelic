@@ -7,6 +7,7 @@ regions shared by pairs of samples. Nothing is written for a contig on which the
 
 from __future__ import annotations
 
+import csv
 import math
 from collections.abc import Sequence
 from pathlib import Path
@@ -137,19 +138,103 @@ def flagged_libraries(samples, *, input_ids: Sequence[str] | None = None):
     return rows
 
 
+def _parse_finite(text: str) -> float | None:
+    if not text or text == "NA":
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _flagged_libraries_from_csv(path: Path, *, input_ids: Sequence[str] | None = None):
+    """Stream ``samples.csv`` into the same rows as :func:`flagged_libraries` in O(N) memory."""
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if not header or "flagged" not in header:
+            return None
+        columns = {name: idx for idx, name in enumerate(header)}
+        i_flagged = columns["flagged"]
+        i_sample = columns.get("sample")
+        i_lrt = columns.get("lrt")
+        i_ff = columns.get("foreign_fraction")
+        i_ceil = columns.get("foreign_fraction_at_ceiling")
+        i_assess = i_lrt if i_lrt is not None else i_ff
+
+        assessed_counts: dict[str, int] = {}
+        flagged_counts: dict[str, int] = {}
+        max_frac: dict[str, float | None] = {}
+        ceiling_at_max: dict[str, str | None] = {}
+
+        for row in reader:
+            if not row:
+                continue
+            is_flagged = i_flagged < len(row) and row[i_flagged] == "1"
+            if is_flagged:
+                if i_sample is None:
+                    raise KeyError("sample")
+                if i_ff is None:
+                    raise KeyError("foreign_fraction")
+                name = row[i_sample] if i_sample < len(row) else ""
+                assessed_counts[name] = assessed_counts.get(name, 0) + 1
+                prev_count = flagged_counts.get(name)
+                if prev_count is None:
+                    flagged_counts[name] = 1
+                    max_frac[name] = None
+                    ceiling_at_max[name] = None
+                else:
+                    flagged_counts[name] = prev_count + 1
+                frac = _parse_finite(row[i_ff] if i_ff < len(row) else "")
+                if frac is not None:
+                    raw_ceil = row[i_ceil] if (i_ceil is not None and i_ceil < len(row)) else ""
+                    ceil_val = None if raw_ceil in ("", "NA") else raw_ceil
+                    prev_max = max_frac[name]
+                    if prev_max is None or frac > prev_max:
+                        max_frac[name] = frac
+                        ceiling_at_max[name] = ceil_val
+                    elif frac == prev_max and ceil_val is not None:
+                        if ceil_val == "1":
+                            ceiling_at_max[name] = "1"
+                        elif ceiling_at_max[name] is None:
+                            ceiling_at_max[name] = ceil_val
+            elif i_sample is not None and i_assess is not None and i_assess < len(row):
+                if _parse_finite(row[i_assess]) is not None:
+                    name = row[i_sample] if i_sample < len(row) else ""
+                    assessed_counts[name] = assessed_counts.get(name, 0) + 1
+
+    if not flagged_counts:
+        return None
+    if input_ids is not None:
+        rank = {str(name): idx for idx, name in enumerate(input_ids)}
+        ordered_names = sorted(flagged_counts, key=lambda name: (rank.get(name, len(rank)), name))
+    else:
+        ordered_names = list(flagged_counts)
+    rows = []
+    for name in ordered_names:
+        count = flagged_counts[name]
+        assessed = assessed_counts.get(name, count)
+        top_val = max_frac[name]
+        if top_val is None:
+            max_fraction = "NA"
+            ceiling = "NA"
+        else:
+            max_fraction = f"{top_val:.4f}"
+            ceil_val = ceiling_at_max[name]
+            ceiling = "NA" if ceil_val is None else ceil_val
+        rows.append([str(name), str(count), str(assessed), max_fraction, ceiling])
+    return rows
+
+
 def write_quality(output, parts, *, input_ids: Sequence[str] | None = None) -> list[Path]:
     """Publish QC CSVs once, with contigs in configured order, and the per-library flag summary."""
-    import pandas as pd
-
     from .tables import write_rows
 
     paths = write_contig_tables(output, "quality", parts)
     samples_path = next((Path(path) for path in paths if Path(path).name == "samples.csv"), None)
     if samples_path is not None and samples_path.exists():
-        rows = flagged_libraries(
-            pd.read_csv(samples_path, dtype=str, keep_default_na=False, na_values=()),
-            input_ids=input_ids,
-        )
+        rows = _flagged_libraries_from_csv(samples_path, input_ids=input_ids)
         if rows:
             target = samples_path.with_name("flagged_libraries.csv")
             write_rows(target, [dict(zip(FLAGGED_COLUMNS, row, strict=True)) for row in rows], columns=FLAGGED_COLUMNS)

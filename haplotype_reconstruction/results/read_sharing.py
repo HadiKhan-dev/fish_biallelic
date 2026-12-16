@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import struct
+import tempfile
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from functools import partial
+from typing import Any
 
 import numpy as np
 
@@ -49,6 +52,12 @@ MULTIPLIER_DRAWS = 9_999
 """Number of sign-flip maxima in the approximate conditional read-sharing diagnostic."""
 
 
+_LOO_SAMPLE_CHUNK = 256
+_SPILL_HEADER = struct.Struct("<IIII")
+_PROJECTION_BUFFER_BYTES = 64 << 20
+_PROJECTION_SPILL_BYTES = 4 << 30
+
+
 def _template_maximum(score, contributions):
     scale = np.sqrt(np.einsum("ij,ij->j", contributions, contributions))
     usable = scale > 0
@@ -59,33 +68,54 @@ def _template_maximum(score, contributions):
     return float(ratios[winner]), winner, usable, scale
 
 
-def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
-    """Pool a fixed membership, then studentise. Each sign belongs to one sample across every contig and length."""
+def _leave_one_out_maximum(score, contributions, part_numerator, part_deletions) -> float | None:
+    """Compute ``_template_maximum(score - part_numerator, contributions - part_deletions)[0]`` in sample chunks."""
+    n_samples = contributions.shape[0]
+    n_grid = len(score)
+    sum_sq = np.zeros(n_grid, dtype=np.float64)
+    for start in range(0, n_samples, _LOO_SAMPLE_CHUNK):
+        stop = min(n_samples, start + _LOO_SAMPLE_CHUNK)
+        diff = contributions[start:stop] - part_deletions[start:stop]
+        sum_sq += np.einsum("ij,ij->j", diff, diff)
+    scale = np.sqrt(sum_sq)
+    usable = scale > 0
+    if not np.any(usable):
+        return None
+    loo_score = score - part_numerator
+    ratios = np.divide(loo_score, scale, out=np.full(n_grid, -np.inf, dtype=np.float64), where=usable)
+    return float(ratios[int(np.argmax(ratios))])
+
+
+def _finalize_sharing_scan(
+    names: tuple[str, ...],
+    seed: int,
+    *,
+    all_samples: bool,
+    used_contigs: list[str],
+    grid: np.ndarray | None,
+    score: np.ndarray | None,
+    contributions: np.ndarray | None,
+    active: np.ndarray | None,
+    leave_one_out: dict[str, float | None],
+) -> dict[str, Any]:
     from ..core.random import bootstrap_seed
 
     # The all-sample stream at seed 421 reproduces the reference replay. Split streams name the fixed membership.
-    names = tuple(sample_ids)
     draw_seed = int(seed) if all_samples else bootstrap_seed(("read sharing", int(seed), sorted(names)))
-    used = [(c, p) for c, p in projections.items() if p is not None]
-    row = dict(samples=len(names), active_samples=0, contigs=len(used), used_contigs=[c for c, _ in used],
-               draw_seed=draw_seed, T=None, approximate_conditional_p=None, winning_length_bp=None,
-               leave_one_contig_out_T={c: None for c, _ in used})
-    if not used:
+    row: dict[str, Any] = dict(
+        samples=len(names),
+        active_samples=0,
+        contigs=len(used_contigs),
+        used_contigs=used_contigs,
+        draw_seed=draw_seed,
+        T=None,
+        approximate_conditional_p=None,
+        winning_length_bp=None,
+        leave_one_contig_out_T=leave_one_out,
+    )
+    if not used_contigs or grid is None or score is None or contributions is None or active is None:
         return row
-    grid = used[0][1].grid_bp
-    score = np.zeros_like(grid, dtype=np.float64)
-    contributions = np.zeros((len(names), len(grid)), dtype=np.float64)
-    active = np.zeros(len(names), dtype=bool)
-    for _, part in used:
-        if not np.array_equal(part.grid_bp, grid):
-            raise ValueError("read-sharing projection grids differ across contigs")
-        score += part.numerator
-        contributions += part.deletions
-        active |= part.active
     row["active_samples"] = int(active.sum())
-    for contig, part in used:
-        row["leave_one_contig_out_T"][contig] = _template_maximum(
-            score - part.numerator, contributions - part.deletions)[0]
     statistic, winner, usable, scale = _template_maximum(score, contributions)
     if winner is None:
         return row
@@ -98,9 +128,87 @@ def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
         signs = rng.integers(0, 2, size=(size, len(names))) * 2 - 1
         maxima = (signs @ standardized).max(axis=1)
         exceedances += int(np.count_nonzero(maxima >= statistic))
-    row.update(T=statistic, winning_length_bp=float(grid[winner]),
-               approximate_conditional_p=(1 + exceedances) / (1 + MULTIPLIER_DRAWS))
+    row.update(
+        T=statistic,
+        winning_length_bp=float(grid[winner]),
+        approximate_conditional_p=(1 + exceedances) / (1 + MULTIPLIER_DRAWS),
+    )
     return row
+
+
+def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
+    """Pool a fixed membership, then studentise. Each sign belongs to one sample across every contig and length."""
+    names = tuple(sample_ids)
+    used = [(c, p) for c, p in projections.items() if p is not None]
+    used_contigs = [c for c, _ in used]
+    leave_one_out: dict[str, float | None] = {c: None for c in used_contigs}
+    if not used:
+        return _finalize_sharing_scan(
+            names,
+            seed,
+            all_samples=all_samples,
+            used_contigs=used_contigs,
+            grid=None,
+            score=None,
+            contributions=None,
+            active=None,
+            leave_one_out=leave_one_out,
+        )
+    grid = used[0][1].grid_bp
+    score = np.zeros_like(grid, dtype=np.float64)
+    contributions = np.zeros((len(names), len(grid)), dtype=np.float64)
+    active = np.zeros(len(names), dtype=bool)
+    for _, part in used:
+        if not np.array_equal(part.grid_bp, grid):
+            raise ValueError("read-sharing projection grids differ across contigs")
+        score += part.numerator
+        contributions += part.deletions
+        active |= part.active
+    if len(used) > 1:
+        for contig, part in used:
+            leave_one_out[contig] = _leave_one_out_maximum(score, contributions, part.numerator, part.deletions)
+    return _finalize_sharing_scan(
+        names,
+        seed,
+        all_samples=all_samples,
+        used_contigs=used_contigs,
+        grid=grid,
+        score=score,
+        contributions=contributions,
+        active=active,
+        leave_one_out=leave_one_out,
+    )
+
+
+class _LibraryAccumulator:
+    """Running cross-contig sufficient statistics for one fixed sample membership."""
+
+    __slots__ = ("n_samples", "grid", "score", "contributions", "active", "used_mask", "used_count", "loo")
+
+    def __init__(self, n_samples: int, n_contigs: int) -> None:
+        self.n_samples = n_samples
+        self.grid: np.ndarray | None = None
+        self.score: np.ndarray | None = None
+        self.contributions: np.ndarray | None = None
+        self.active: np.ndarray | None = None
+        self.used_mask = [False] * n_contigs
+        self.used_count = 0
+        self.loo: list[float | None] = [None] * n_contigs
+
+    def add(self, contig_index: int, part: SharingProjection) -> None:
+        if self.grid is None:
+            self.grid = np.array(part.grid_bp, copy=True)
+            self.score = np.zeros_like(self.grid, dtype=np.float64)
+            self.contributions = np.zeros((self.n_samples, len(self.grid)), dtype=np.float64)
+            self.active = np.zeros(self.n_samples, dtype=bool)
+        elif not np.array_equal(part.grid_bp, self.grid):
+            raise ValueError("read-sharing projection grids differ across contigs")
+        assert self.score is not None and self.contributions is not None and self.active is not None
+        self.score += part.numerator
+        self.contributions += part.deletions
+        self.active |= part.active
+        self.used_mask[contig_index] = True
+        self.used_count += 1
 
 
 _DEPTH_CACHE_BYTES = 256 << 20
@@ -119,8 +227,12 @@ def scan_libraries(
     *,
     load_groups=None,
     max_cache_bytes: int = _DEPTH_CACHE_BYTES,
+    max_projection_bytes: int = _PROJECTION_BUFFER_BYTES,
+    max_spill_bytes: int = _PROJECTION_SPILL_BYTES,
 ):
     """Each distinct accepted membership is fixed across the analysed contigs, including its discovery contig."""
+    contigs = tuple(contigs)
+    n_contigs = len(contigs)
     contig_set = frozenset(contigs)
     by_contig = defaultdict(list)
     for row in published:
@@ -163,31 +275,169 @@ def scan_libraries(
             cached_depth.clear()
             cached_bytes = 0
 
-    def project_contig(contig):
+    memberships = [tuple(range(len(sample_ids))), *origins]
+    accum = [_LibraryAccumulator(len(members), n_contigs) for members in memberships]
+    acc_locks = [threading.Lock() for _ in memberships]
+    buf_lock = threading.Lock()
+    kept: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    kept_bytes = 0
+    spill_file: Any = None
+    spilled_bytes = 0
+    spilled_count = 0
+    need_second_pass = False
+    proj_limit = max(0, int(max_projection_bytes))
+    spill_limit = max(0, int(max_spill_bytes))
+
+    def _switch_to_second_pass() -> None:
+        nonlocal kept_bytes, spill_file, spilled_bytes, spilled_count, need_second_pass
+        need_second_pass = True
+        kept.clear()
+        kept_bytes = 0
+        if spill_file is not None:
+            try:
+                spill_file.close()
+            except OSError:
+                pass
+            spill_file = None
+        spilled_bytes = 0
+        spilled_count = 0
+
+    def _ingest_pass1(lib_idx: int, c_idx: int, part: SharingProjection | None) -> None:
+        nonlocal kept_bytes, spill_file, spilled_bytes, spilled_count
+        if part is None:
+            return
+        with acc_locks[lib_idx]:
+            accum[lib_idx].add(c_idx, part)
+        if n_contigs <= 1:
+            return
+        num = np.ascontiguousarray(part.numerator, dtype=np.float64)
+        dels = np.ascontiguousarray(part.deletions, dtype=np.float64)
+        proj_bytes = int(num.nbytes) + int(dels.nbytes)
+        with buf_lock:
+            if need_second_pass:
+                return
+            if kept_bytes + proj_bytes <= proj_limit:
+                kept.append((lib_idx, c_idx, num, dels))
+                kept_bytes += proj_bytes
+                return
+            if spilled_bytes + proj_bytes <= spill_limit:
+                try:
+                    if spill_file is None:
+                        spill_file = tempfile.TemporaryFile(mode="w+b")
+                    spill_file.write(_SPILL_HEADER.pack(lib_idx, c_idx, dels.shape[0], len(num)))
+                    spill_file.write(memoryview(num).cast("B"))
+                    spill_file.write(memoryview(dels).cast("B"))
+                    spilled_bytes += proj_bytes
+                    spilled_count += 1
+                    return
+                except OSError:
+                    _switch_to_second_pass()
+                    return
+            _switch_to_second_pass()
+
+    def _stream_contig(c_idx: int, contig: str, consumer, *, include_all: bool = True, include_splits: bool = True) -> None:
         nonlocal cached_bytes
-        parts = [project(load_sharing(contig), parameters)]
-        if origins:
+        if include_all:
+            consumer(0, c_idx, project(load_sharing(contig), parameters))
+        if include_splits and origins:
             with cache_lock:
                 entry = cached_depth.pop(contig, None)
                 if entry is not None:
                     cached_bytes -= entry[2]
             if entry is not None:
                 depth, positions, _ = entry
-                curves = read_library_records.split_curves(depth, positions, origins)
-                parts.extend(project(curve, parameters) for curve in curves)
+                for lib_idx, curve in enumerate(read_library_records.split_curves(depth, positions, origins), start=1):
+                    consumer(lib_idx, c_idx, project(curve, parameters))
             else:
                 with depth_sem:
                     depth, positions = load_depth(contig)
-                    curves = read_library_records.split_curves(depth, positions, origins)
-                    parts.extend(project(curve, parameters) for curve in curves)
-        return parts
+                    for lib_idx, curve in enumerate(
+                        read_library_records.split_curves(depth, positions, origins), start=1
+                    ):
+                        consumer(lib_idx, c_idx, project(curve, parameters))
 
-    parts = list(map_work(project_contig, contigs))
+    indexed_contigs = list(enumerate(contigs))
+    try:
+        for _ in map_work(lambda item: _stream_contig(item[0], item[1], _ingest_pass1), indexed_contigs):
+            pass
+        if n_contigs > 1:
+            if not need_second_pass and spill_file is not None:
+                try:
+                    spill_file.flush()
+                    spill_file.seek(0)
+                except OSError:
+                    _switch_to_second_pass()
+            if not need_second_pass:
+                for lib_idx, c_idx, num, dels in kept:
+                    acc = accum[lib_idx]
+                    if acc.used_count > 1 and acc.score is not None and acc.contributions is not None:
+                        acc.loo[c_idx] = _leave_one_out_maximum(acc.score, acc.contributions, num, dels)
+                kept.clear()
+                kept_bytes = 0
+                if spill_file is not None:
+                    hdr_size = _SPILL_HEADER.size
+                    try:
+                        for _ in range(spilled_count):
+                            hdr = spill_file.read(hdr_size)
+                            if len(hdr) != hdr_size:
+                                raise OSError("truncated read-sharing spill record")
+                            lib_idx, c_idx, n_rows, n_grid = _SPILL_HEADER.unpack(hdr)
+                            num_bytes = n_grid * 8
+                            dels_bytes = n_rows * n_grid * 8
+                            num_raw = spill_file.read(num_bytes)
+                            dels_raw = spill_file.read(dels_bytes)
+                            if len(num_raw) != num_bytes or len(dels_raw) != dels_bytes:
+                                raise OSError("truncated read-sharing spill record")
+                            num = np.frombuffer(num_raw, dtype=np.float64)
+                            dels = np.frombuffer(dels_raw, dtype=np.float64).reshape(n_rows, n_grid)
+                            acc = accum[lib_idx]
+                            if acc.used_count > 1 and acc.score is not None and acc.contributions is not None:
+                                acc.loo[c_idx] = _leave_one_out_maximum(acc.score, acc.contributions, num, dels)
+                    except OSError:
+                        _switch_to_second_pass()
+            if need_second_pass:
+                need_all = accum[0].used_count > 1
+                need_splits = any(acc.used_count > 1 for acc in accum[1:])
+                if need_all or need_splits:
+
+                    def _ingest_pass2(lib_idx: int, c_idx: int, part: SharingProjection | None) -> None:
+                        if part is None:
+                            return
+                        acc = accum[lib_idx]
+                        if acc.used_count > 1 and acc.score is not None and acc.contributions is not None:
+                            val = _leave_one_out_maximum(acc.score, acc.contributions, part.numerator, part.deletions)
+                            with acc_locks[lib_idx]:
+                                acc.loo[c_idx] = val
+
+                    for _ in map_work(
+                        lambda item: _stream_contig(
+                            item[0], item[1], _ingest_pass2, include_all=need_all, include_splits=need_splits
+                        ),
+                        indexed_contigs,
+                    ):
+                        pass
+    finally:
+        if spill_file is not None:
+            try:
+                spill_file.close()
+            except OSError:
+                pass
     rows = []
-    for index, members in enumerate([tuple(range(len(sample_ids))), *origins]):
-        ids = [sample_ids[i] for i in members]
-        projections = {c: part[index] for c, part in zip(contigs, parts, strict=True)}
-        row = pooled_sharing_scan(projections, ids, seed, all_samples=index == 0)
+    for index, (members, acc) in enumerate(zip(memberships, accum, strict=True)):
+        ids = tuple(sample_ids[i] for i in members)
+        used_contigs = [c for c, ok in zip(contigs, acc.used_mask, strict=True) if ok]
+        leave_one_out = {c: acc.loo[c_idx] for c_idx, (c, ok) in enumerate(zip(contigs, acc.used_mask, strict=True)) if ok}
+        row = _finalize_sharing_scan(
+            ids,
+            seed,
+            all_samples=index == 0,
+            used_contigs=used_contigs,
+            grid=acc.grid,
+            score=acc.score,
+            contributions=acc.contributions,
+            active=acc.active,
+            leave_one_out=leave_one_out,
+        )
         row.update(library="all" if index == 0 else f"split-{index}", member_indices=list(members),
                    published_at=[dict(contig=c, library=k) for c, k in origins.get(members, ())])
         rows.append(row)
@@ -233,12 +483,12 @@ def diagnostic(store, manifest, calibration, *, map_work=threaded_each):
             for sample in range(n_samples):
                 for left in range(0, n_sites, chunk):
                     right = min(n_sites, left + chunk)
-                    block = counts_win.gather(
-                        slice(sample, sample + 1), np.arange(left, right, dtype=np.int64)
-                    )[0]
-                    total = block[:, 0].astype(np.int64) + block[:, 1]
-                    if out.dtype == np.int32 and total.size and int(total.max()) > 0x7FFFFFFF:
-                        out = out.astype(np.int64)
+                    block = counts_win.gather(slice(sample, sample + 1), slice(left, right))[0]
+                    # Keep ``out`` natively int32 (matching library_groups / read_sharing) instead of copying
+                    # the full matrix to int64; validate the small chunk in int64 to refuse silent wraparound.
+                    total = np.add(block[:, 0], block[:, 1], dtype=np.int64)
+                    if total.size and (int(total.max()) > 0x7FFFFFFF or int(total.min()) < -0x80000000):
+                        raise OverflowError(f"{contig}: sample {sample} read depth exceeds int32 range")
                     out[sample, left:right] = total
         return out, positions
 

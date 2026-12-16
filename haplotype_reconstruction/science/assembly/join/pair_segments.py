@@ -3,10 +3,11 @@
 :func:`best_without` and :func:`interval_values` compute exact maxima of a state-weight
 vector avoiding every requested founder pair ``(a, b)`` in O(K^2 + P) time via a
 depth-2 vertex-cover branch, consumed by :mod:`.splice` to eliminate the O(K^2 log K)
-sort at each block boundary. :func:`pair_segment_dp` is retained as a standalone exact
-segment-DP reference kernel exercised by unit tests (not called by production join).
+sort at each block boundary. :func:`pair_segment_dp` is kept as an un-registered,
+pure-Python/NumPy test-only reference oracle guarded to bounded bin counts (not exported
+in ``__all__``, not declared in :mod:`.kernels`, and never called by production join).
 
-Owns: exact pair-excluded vector maxima and the reference segment DP kernel.
+Owns: exact pair-excluded vector maxima and the test-only reference segment DP oracle.
 Must not: read files, environment, live memory or clocks, or emit logs/warnings.
 Method: docs/methods/assembly.md#aj19.
 Invariant: :func:`interval_values` returns exact maxima independent of state ties or order.
@@ -70,126 +71,77 @@ def interval_values(weights, first, second, qa, qb, out):
             out[d] = s1 if (s != c10 and s != c11) else (d10 if s == c10 else d11)
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _grow_segments(weights, scores, alive, slot_u, n_active, m):
-    q_len = weights.shape[1]
-    p_len = scores.shape[1]
-    new_cap = n_active * 2
-    if new_cap > m:
-        new_cap = m
-    nw = np.empty((new_cap, q_len))
-    ns = np.empty((new_cap, p_len))
-    na = np.zeros((new_cap, p_len), np.bool_)
-    nu = np.empty(new_cap, np.int64)
-    for s in range(n_active):
-        for z in range(q_len):
-            nw[s, z] = weights[s, z]
-        for d in range(p_len):
-            ns[s, d] = scores[s, d]
-            na[s, d] = alive[s, d]
-        nu[s] = slot_u[s]
-    return nw, ns, na, nu, new_cap
+# Explicit upper bound on bins for the un-registered test-only O(m^2 K^2) reference oracle below.
+_PAIR_SEGMENT_DP_MAX_BINS = 4096
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _segment_step(em_row, t, first, second, qa, qb, penalties, values, weights, scores, alive, slot_u, n_active, interval):
-    q_len = weights.shape[1]
-    p_len = scores.shape[1]
-    slot = n_active
-    n_active += 1
-    slot_u[slot] = t
-    for z in range(q_len):
-        weights[slot, z] = 0.0
-    for d in range(p_len):
-        alive[slot, d] = True
-        values[t, d] = -np.inf
-    visits = 0
-    for s in range(n_active):
-        u = slot_u[s]
-        for z in range(q_len):
-            weights[s, z] += em_row[z]
-        interval_values(weights[s], first, second, qa, qb, interval)
-        pu = penalties[u]
-        if u == 0:
-            for d in range(p_len):
-                if alive[s, d]:
-                    visits += 1
-                    v = interval[d]
-                    scores[s, d] = v
-                    if v > values[t, d]:
-                        values[t, d] = v
-        else:
-            for d in range(p_len):
-                if alive[s, d]:
-                    visits += 1
-                    v = values[u - 1, d] - pu + interval[d]
-                    scores[s, d] = v
-                    if v > values[t, d]:
-                        values[t, d] = v
-    return n_active, visits
+def pair_segment_dp(emission, first, second, qa, qb, penalties, prune=True, *, max_bins=_PAIR_SEGMENT_DP_MAX_BINS):
+    """Test-only exact segment-DP reference oracle for pair-excluded forward maxima (O(m^2 K^2) worst case).
 
-
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _prune_segments(t, next_penalty, values, scores, weights, alive, slot_u, n_active):
-    q_len = weights.shape[1]
-    p_len = scores.shape[1]
-    write = 0
-    for s in range(n_active):
-        keep = False
-        for d in range(p_len):
-            if alive[s, d]:
-                if scores[s, d] <= values[t, d] - next_penalty:
-                    alive[s, d] = False
-                else:
-                    keep = True
-        if keep:
-            if write != s:
-                slot_u[write] = slot_u[s]
-                for z in range(q_len):
-                    weights[write, z] = weights[s, z]
-                for d in range(p_len):
-                    alive[write, d] = alive[s, d]
-            write += 1
-    return write
-
-
-@kernel(overloads=overloads_for(__name__, "pair_segment_dp"), cache=True, nogil=True)
-def pair_segment_dp(emission, first, second, qa, qb, penalties, prune=True):
-    """Exact segment DP for all pair-excluded forward maxima under per-edge ``penalties[t]``.
-
-    ``penalties`` is float64[m] with entry 0 unused and ``penalties[t]`` the switch penalty
-    across edge ``(t - 1) -> t``. Active segment start times are stored compactly and pruned
-    in-place against the outgoing edge ``t -> t + 1`` (cost ``penalties[t + 1]``, skipped at
-    ``t = m - 1``), keeping scratch O(max_active * K^2) and runtime O(m * avg_active * K^2).
+    Not registered in :mod:`.kernels`, not precompiled, and never called by production join; refuses
+    ``m > max_bins`` to prevent accidental chromosome-scale invocation. ``penalties`` is float64[m]
+    with entry 0 unused and ``penalties[t]`` the switch penalty across edge ``(t - 1) -> t``.
     """
-    m, Q = emission.shape
-    P = len(qa)
-    values = np.empty((m, P))
-    if m == 0 or P == 0:
+    em = np.asarray(emission, dtype=np.float64)
+    first_a = np.require(first, dtype=np.int64, requirements=("C", "W"))
+    second_a = np.require(second, dtype=np.int64, requirements=("C", "W"))
+    qa_a = np.require(qa, dtype=np.int64, requirements=("C", "W"))
+    qb_a = np.require(qb, dtype=np.int64, requirements=("C", "W"))
+    pen = np.asarray(penalties, dtype=np.float64)
+    m, q_len = em.shape
+    p_len = len(qa_a)
+    limit = int(max_bins)
+    if m > limit:
+        raise ValueError(
+            f"pair_segment_dp is a test-only O(m^2 K^2) reference oracle limited to m <= {limit} (got {m})"
+        )
+    values = np.empty((m, p_len), dtype=np.float64)
+    if m == 0 or p_len == 0:
         return values, 0, 0, 0
-    cap = 32 if m > 32 else m
-    weights = np.empty((cap, Q))
-    scores = np.empty((cap, P))
-    alive = np.zeros((cap, P), np.bool_)
-    slot_u = np.empty(cap, np.int64)
-    n_active = 0
-    interval = np.empty(P)
+    weights = np.empty((0, q_len), dtype=np.float64)
+    alive = np.empty((0, p_len), dtype=np.bool_)
+    slot_u = np.empty(0, dtype=np.int64)
+    interval = np.empty(p_len, dtype=np.float64)
     intervals = 0
     max_active = 0
     pair_visits = 0
     for t in range(m):
-        if n_active == cap:
-            weights, scores, alive, slot_u, cap = _grow_segments(weights, scores, alive, slot_u, n_active, m)
-        n_active, visits = _segment_step(
-            emission[t], t, first, second, qa, qb, penalties, values, weights, scores, alive, slot_u, n_active, interval
+        weights = (
+            np.vstack([weights, np.zeros((1, q_len), dtype=np.float64)])
+            if len(weights)
+            else np.zeros((1, q_len), dtype=np.float64)
         )
+        alive = (
+            np.vstack([alive, np.ones((1, p_len), dtype=np.bool_)])
+            if len(alive)
+            else np.ones((1, p_len), dtype=np.bool_)
+        )
+        slot_u = np.append(slot_u, t)
+        n_active = len(slot_u)
+        weights += em[t]
+        scores = np.full((n_active, p_len), -np.inf, dtype=np.float64)
+        for s in range(n_active):
+            mask = alive[s]
+            if not np.any(mask):
+                continue
+            interval_values(weights[s], first_a, second_a, qa_a, qb_a, interval)
+            u = int(slot_u[s])
+            pair_visits += int(np.count_nonzero(mask))
+            if u == 0:
+                scores[s, mask] = interval[mask]
+            else:
+                scores[s, mask] = values[u - 1, mask] - pen[u] + interval[mask]
+        values[t] = scores.max(axis=0)
         intervals += n_active
-        pair_visits += visits
         if n_active > max_active:
             max_active = n_active
         if prune and t + 1 < m:
-            n_active = _prune_segments(t, penalties[t + 1], values, scores, weights, alive, slot_u, n_active)
-    return values, intervals, max_active, pair_visits
+            alive &= scores > (values[t] - pen[t + 1])[None, :]
+            keep = np.any(alive, axis=1)
+            weights = np.require(weights[keep], dtype=np.float64, requirements=("C", "W"))
+            alive = alive[keep]
+            slot_u = slot_u[keep]
+    return values, int(intervals), int(max_active), int(pair_visits)
 
 
-__all__ = ["best_without", "interval_values", "pair_segment_dp"]
+__all__ = ["best_without", "interval_values"]

@@ -13,7 +13,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -786,6 +786,55 @@ class LeaseState:
             return [fair_share(total, len(active), rank) for rank in range(len(active))]
         return floor_shares(total, [self.weights[i] for i in active], self.remaining.value)
 
+    def _compute_shares_locked(
+        self,
+        active: list[int],
+        lent: Sequence[int],
+        raw_floors: Sequence[int],
+        raw_wants: Sequence[int],
+        *,
+        self_index: int | None,
+        starting: bool,
+        floor_fn: Callable[[list[int], list[int]], list[int]],
+    ) -> tuple[list[int], tuple[int, ...]]:
+        """Compute (capped floors, water-filled shares) from a snapshot of the shared arrays; caller holds lock."""
+        floors = [
+            0 if (i != self_index and lent[i] == 1 and raw_floors[i] == 0) else max(0, raw_floors[i])
+            for i in active
+        ]
+        if sum(floors) > self.budget:
+            remaining = self.budget
+            capped = []
+            for value in floors:
+                take = min(value, remaining)
+                capped.append(take)
+                remaining -= take
+            floors = capped
+        wants = []
+        for i, floor in zip(active, floors, strict=True):
+            if starting and i == self_index:
+                want = 0
+            elif i != self_index and lent[i] == 1 and floor == 0:
+                want = 1
+            else:
+                want = raw_wants[i]
+                if want > 0 and floor > want:
+                    want = floor
+            wants.append(want)
+        if self.proportional:
+            weights_key = tuple(float(self.weights[i]) for i in active)
+            rem_key = float(self.remaining.value)
+        else:
+            weights_key = ()
+            rem_key = 0.0
+        cache_key = (self.budget, tuple(active), tuple(floors), tuple(wants), weights_key, rem_key)
+        cached = getattr(self, "_shares_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return floors, cached[1]
+        shares = tuple(_water_fill(floor_fn(active, floors), wants))
+        self._shares_cache = (cache_key, shares)
+        return floors, shares
+
 
 class LaneLease:
     """Rebalance a lane's lease at task boundaries.
@@ -855,42 +904,15 @@ class LaneLease:
         raw_floors = tuple(state.floors)
         raw_wants = tuple(state.wants)
         active = [i for i, value in enumerate(claims) if value > 0 or lent[i] == -1 or i == index]
-        floors = [
-            0 if (i != index and lent[i] == 1 and raw_floors[i] == 0) else max(0, raw_floors[i])
-            for i in active
-        ]
-        if sum(floors) > state.budget:
-            remaining = state.budget
-            capped = []
-            for value in floors:
-                take = min(value, remaining)
-                capped.append(take)
-                remaining -= take
-            floors = capped
-        wants = []
-        for i, floor in zip(active, floors, strict=True):
-            if starting and i == index:
-                want = 0
-            elif i != index and lent[i] == 1 and floor == 0:
-                want = 1
-            else:
-                want = raw_wants[i]
-                if want > 0 and floor > want:
-                    want = floor
-            wants.append(want)
-        if state.proportional:
-            weights_key = tuple(float(state.weights[i]) for i in active)
-            rem_key = float(state.remaining.value)
-        else:
-            weights_key = ()
-            rem_key = 0.0
-        cache_key = (state.budget, tuple(active), tuple(floors), tuple(wants), weights_key, rem_key)
-        cached = getattr(state, "_shares_cache", None)
-        if cached is not None and cached[0] == cache_key:
-            shares = cached[1]
-        else:
-            shares = tuple(_water_fill(self._floor_reserved_shares(active, floors), wants))
-            state._shares_cache = (cache_key, shares)
+        floors, shares = state._compute_shares_locked(
+            active,
+            lent,
+            raw_floors,
+            raw_wants,
+            self_index=index,
+            starting=starting,
+            floor_fn=self._floor_reserved_shares,
+        )
         my_share = 0
         others_short = 0
         for i, share, floor in zip(active, shares, floors, strict=True):

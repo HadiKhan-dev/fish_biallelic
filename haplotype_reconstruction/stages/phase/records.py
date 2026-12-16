@@ -7,6 +7,8 @@ the shared Haldane formula belongs in science.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -212,21 +214,28 @@ def derivation(
     code: CodeIdentity | None = None,
     policy: NumericalPolicy | None = None,
     included_contigs: tuple[str, ...] = (),
+    included_contigs_digest: str | None = None,
 ) -> Derivation:
     """Bind both solves and release to canonical upstream identities; buffer routes are excluded."""
     from dataclasses import asdict
 
+    from ...core.digest import json_digest
     from ...core.errors import InvariantError
 
     if any(not value for value in asdict(identities).values()):
         raise InvariantError("phase requires every upstream derivation identity")
+    digest = (
+        included_contigs_digest
+        if included_contigs_digest is not None
+        else (json_digest(dict(included_contigs=tuple(included_contigs))) if included_contigs else None)
+    )
     return stage_derivation(
         CODE_ROOTS,
         dict(
             contig=contig,
             sample_ids=tuple(sample_ids),
             phase=parameters,
-            **(dict(included_contigs=included_contigs) if included_contigs else {}),
+            **(dict(included_contigs_digest=digest) if digest else {}),
         ),
         asdict(identities),
         policy=policy,
@@ -312,18 +321,55 @@ class Reader:
         return PhasedSamplesAdapter().decode(payload)
 
 
-def expected(
+_EDGES_CACHE_MAX = 16
+_EDGES_CACHE: OrderedDict[tuple[str, int, int, str, str], ParentEdges] = OrderedDict()
+_EDGES_CACHE_LOCK = threading.Lock()
+
+
+def _load_cached_edges(run_file: CheckpointFile, key: str, identity: str, schema: int) -> ParentEdges:
+    """Decode verified ``ParentEdges`` from ``run_file``, cached by physical commit token + derivation identity."""
+    from ...contracts.payload import from_payload
+    from ...contracts.roles import freeze_record_arrays
+    from ...core.errors import InvariantError
+    from ..inputs.protocol import _record_token_key
+
+    token = _record_token_key(run_file, key)
+    cache_key = None if token is None else (*token, identity)
+    if cache_key is not None:
+        with _EDGES_CACHE_LOCK:
+            cached = _EDGES_CACHE.get(cache_key)
+            if cached is not None:
+                _EDGES_CACHE.move_to_end(cache_key)
+                return cached
+    pedigree_header = require_header(run_file, key, identity, ("edges",), schemas=schema, context="phase")
+    if "edges" not in pedigree_header:
+        raise InvariantError("phase pedigree publication is incomplete")
+    edges = from_payload(ParentEdges, pedigree_header["edges"])
+    if not isinstance(edges, ParentEdges):
+        raise InvariantError("phase upstream reader did not return the parent-edges contract")
+    if cache_key is not None and _record_token_key(run_file, key) == token:
+        freeze_record_arrays(edges)
+        with _EDGES_CACHE_LOCK:
+            _EDGES_CACHE[cache_key] = edges
+            _EDGES_CACHE.move_to_end(cache_key)
+            if len(_EDGES_CACHE) > _EDGES_CACHE_MAX:
+                _EDGES_CACHE.popitem(last=False)
+    return edges
+
+
+def expected_with_inputs(
     store: CheckpointStore,
     manifest: Mapping[str, Any],
     *,
     product: str,
     contig: str | None = None,
-) -> Derivation:
-    """Derive phase identity from checked upstream products, never the phase envelope itself."""
+) -> tuple[Derivation, dict[str, Any]]:
+    """Derive phase identity from checked upstreams and return the verified requests and decoded ``ParentEdges``."""
     from ...contracts.payload import from_payload
     from ...core.errors import InputError, InvariantError
     from ...store.protocol import read_items
     from ..evidence import records as evidence_records
+    from ..inputs.protocol import analysis_contigs, analysis_namespace
     from ..painting import records as painting_records
     from ..pedigree import records as pedigree_records
     from ..refit import records as refit_records
@@ -352,19 +398,7 @@ def expected(
     # Only the edges enter phase's identity: decode that one field of the identity-checked pedigree publication
     # (its header identity is checked before any payload is decompressed) and derive the edge-content identity
     # from the decoded edges themselves, never from an envelope.
-    pedigree_header = require_header(
-        store.run,
-        pedigree_request.key,
-        pedigree_request.identity,
-        ("edges",),
-        schemas=pedigree_request.schema,
-        context="phase",
-    )
-    if "edges" not in pedigree_header:
-        raise InvariantError("phase pedigree publication is incomplete")
-    edges = from_payload(ParentEdges, pedigree_header["edges"])
-    if not isinstance(edges, ParentEdges):
-        raise InvariantError("phase upstream reader did not return the parent-edges contract")
+    edges = _load_cached_edges(store.run, pedigree_request.key, pedigree_request.identity, pedigree_request.schema)
     identities = PhaseInputIdentities(
         evidence_request.identity,
         painting_request.identity,
@@ -373,20 +407,37 @@ def expected(
         map_identity(store, manifest, contig),
     )
     parameters = from_payload(PhaseParameters, manifest["parameters"]["family_phase"])
-    from ...contracts.contigs import AnalysisContigs
-
-    selection = AnalysisContigs.from_manifest(manifest)
+    selection = analysis_contigs(manifest)
+    ns = analysis_namespace(manifest, selection) if selection.excluded else None
     policy, ties = manifest_policy_and_ties(manifest)
-    expected = derivation(
+    derived = derivation(
         contig,
         tuple(manifest["sample_ids"]),
         identities,
         parameters,
         reverse=ties.reverse,
         policy=policy,
-        **selection.identity_inputs,
+        included_contigs_digest=ns,
     )
-    return expected
+    bound = dict(
+        evidence=evidence_request,
+        painting=painting_request,
+        refit=refit_request,
+        pedigree_identity=pedigree_request.identity,
+        edges=edges,
+    )
+    return derived, bound
+
+
+def expected(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    *,
+    product: str,
+    contig: str | None = None,
+) -> Derivation:
+    """Derive phase identity from checked upstream products, never the phase envelope itself."""
+    return expected_with_inputs(store, manifest, product=product, contig=contig)[0]
 
 
 def result_reader(

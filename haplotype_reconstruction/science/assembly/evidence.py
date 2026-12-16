@@ -66,16 +66,24 @@ from haplotype_reconstruction.contracts.likelihoods import CodedLikelihoods
 from haplotype_reconstruction.contracts.observations import PairArray, dense_observed
 from haplotype_reconstruction.contracts.roles import freeze_record_arrays
 from haplotype_reconstruction.core.immutable import declare_immutable
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
+
+
+def _bind_wrapper(wrapper: Any, dispatcher: Any) -> None:
+    """Expose live dispatcher inspection attributes on a read-only-view Python wrapper."""
+    wrapper.kernel_declaration = dispatcher.kernel_declaration
+    wrapper.overloads = dispatcher.overloads
+    wrapper.signatures = dispatcher.overloads.keys()
+    wrapper.py_func = dispatcher.py_func
 
 
 @kernel(
-    overloads="f64[3]:?, b[2]:?, b[1]:?, f32[3]:?, f64*2, f32[3]*2, b[2]",
+    overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2, b[2]",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
+def _fill_views_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
     """Write the float32 centred views (computed in float64 per the module docstring) and observed & kept in one
     pass over the cells; cohort float32[N, L, 2] the leave-one-out homozygote frequencies, epsilon the outlier rate."""
     samples, sites, _ = likelihoods.shape
@@ -110,13 +118,24 @@ def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, ne
                 scoring[sample, site, genotype] = value
 
 
+def _fill_views(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring, seen):
+    """Write float32 centred views and observed & kept via zero-copy read-only views on inputs."""
+    return _fill_views_kernel(
+        ro_view(likelihoods), ro_view(observed), ro_view(kept), ro_view(cohort),
+        epsilon, allele_misread, neutral, scoring, seen,
+    )
+
+
+_bind_wrapper(_fill_views, _fill_views_kernel)
+
+
 @kernel(
-    overloads="f64[3]:?, b[2]:?, b[1]:?, f32[3]:?, f64*2, f32[3]*2",
+    overloads="f64[3]:ro, b[2]:ro, b[1]:ro, f32[3]:ro, f64*2, f32[3]*2",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _fill_views_borrowed(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring):
+def _fill_views_borrowed_kernel(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring):
     """Fill float32 neutral and scoring without writing an [N, L] bool mask, returning per-sample counts of
     observed & kept cells falsified by non-positive background so the caller materializes a copy only
     when needed."""
@@ -154,13 +173,24 @@ def _fill_views_borrowed(likelihoods, observed, kept, cohort, epsilon, allele_mi
     return falsified
 
 
+def _fill_views_borrowed(likelihoods, observed, kept, cohort, epsilon, allele_misread, neutral, scoring):
+    """Fill float32 views without writing a mask via zero-copy read-only views on inputs."""
+    return _fill_views_borrowed_kernel(
+        ro_view(likelihoods), ro_view(observed), ro_view(kept), ro_view(cohort),
+        epsilon, allele_misread, neutral, scoring,
+    )
+
+
+_bind_wrapper(_fill_views_borrowed, _fill_views_borrowed_kernel)
+
+
 @kernel(
-    overloads="f64[3]:?, b[1]:?, f32[3]:?, i64[1], b[2]",
+    overloads="f64[3]:ro, b[1]:ro, f32[3]:ro, i64[1]:ro, b[2]",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _clear_zero_background(likelihoods, kept, cohort, falsified, seen):
+def _clear_zero_background_kernel(likelihoods, kept, cohort, falsified, seen):
     """Clear ``seen[sample, site]`` to False for cells falsified by non-positive background."""
     samples, sites, _ = likelihoods.shape
     for sample in prange(samples):
@@ -181,18 +211,28 @@ def _clear_zero_background(likelihoods, kept, cohort, falsified, seen):
                 seen[sample, site] = False
 
 
+def _clear_zero_background(likelihoods, kept, cohort, falsified, seen):
+    """Clear ``seen[sample, site]`` for non-positive background cells via zero-copy read-only views on inputs."""
+    return _clear_zero_background_kernel(
+        ro_view(likelihoods), ro_view(kept), ro_view(cohort), ro_view(falsified), seen,
+    )
+
+
+_bind_wrapper(_clear_zero_background, _clear_zero_background_kernel)
+
+
 READ_CLASSES = 3
 """Classes of the read chain the correction reads (science.shared.reads at minor = 0): 0 reads of both homologues,
 1 and 2 reads of one homologue only."""
 
 
 @kernel(
-    overloads="f32[3]:?, b[1]:?*2, f64[4]:?, f64[3]:?, f32[2]*2",
+    overloads="f32[3]:ro, b[1]:ro*2, f64[4]:ro, f64[3]:ro, f32[2]*2",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _read_stay(scoring, objective, uncorrected, operators, laws, phi_left, phi_right):
+def _read_stay_kernel(scoring, objective, uncorrected, operators, laws, phi_left, phi_right):
     """Fill ``phi_left`` and ``phi_right`` float32[n, L] for a sample batch with forward (left-to-right) and
     Bayes-reversed (right-to-left) stay probabilities between consecutive ACTIVE sites (objective[site] and the
     sample's uncorrected centred likelihoods ``scoring`` float32[n, L, 3] informative).
@@ -246,13 +286,24 @@ def _read_stay(scoring, objective, uncorrected, operators, laws, phi_left, phi_r
                     carry[a, b] = 1.0 if a == b else 0.0
 
 
+def _read_stay(scoring, objective, uncorrected, operators, laws, phi_left, phi_right):
+    """Fill ``phi_left`` and ``phi_right`` via zero-copy read-only views on inputs."""
+    return _read_stay_kernel(
+        ro_view(scoring), ro_view(objective), ro_view(uncorrected), ro_view(operators), ro_view(laws),
+        phi_left, phi_right,
+    )
+
+
+_bind_wrapper(_read_stay, _read_stay_kernel)
+
+
 @kernel(
-    overloads="f64[3]:?, f32[3]:?, f32[2]:?*2, f64*2, f32[3], i64[1], f64[1]",
+    overloads="f64[3]:ro, f32[3]:ro, f32[2]:ro*2, f64*2, f32[3], i64[1], f64[1]",
     parallel=True,
     cache=True,
     nogil=True,
 )
-def _apply_read_memory(
+def _apply_read_memory_kernel(
     likelihoods, cohort, phi_left, phi_right, epsilon, allele_misread, scoring, corrected, total
 ):
     """Rewrite in place the cells of the float32 centred view ``scoring`` [n, L, 3] that the bidirectional
@@ -311,6 +362,19 @@ def _apply_read_memory(
                     mass += phi
         corrected[sample] = cells
         total[sample] = mass
+
+
+def _apply_read_memory(
+    likelihoods, cohort, phi_left, phi_right, epsilon, allele_misread, scoring, corrected, total
+):
+    """Apply the read-sharing correction to ``scoring`` in place via zero-copy read-only views on inputs."""
+    return _apply_read_memory_kernel(
+        ro_view(likelihoods), ro_view(cohort), ro_view(phi_left), ro_view(phi_right),
+        epsilon, allele_misread, scoring, corrected, total,
+    )
+
+
+_bind_wrapper(_apply_read_memory, _apply_read_memory_kernel)
 
 
 @dataclass(frozen=True)

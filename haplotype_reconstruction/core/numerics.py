@@ -8,6 +8,7 @@ search rule is selected here.
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import overload
 
@@ -35,6 +36,44 @@ _COLUMN_BLOCK = 512
 # fsum route; these are scale limits, not tolerances, and change no value.
 _CERTIFIED_MAXIMUM = 2.0**1000
 _CERTIFIED_MINIMUM = 2.0**-500
+# Float64 elements (~1.8 MiB as a Python list) streamed into C math.fsum per chunk on the uncertified path;
+# math.fsum preserves a single continuous Shewchuk expansion across chunks (exact, no cross-chunk rounding).
+_FSUM_CHUNK = 65_536
+_AXIS_CHUNK_ELEMS = 2 << 20  # 16 MiB float64 cap for general non-contiguous multi-axis staging
+
+
+def _fsum_1d(values: np.ndarray) -> float:
+    """Exact math.fsum over a 1-D float64 array without materializing a full Python list."""
+    n = len(values)
+    if n <= _FSUM_CHUNK:
+        return math.fsum(values.tolist())
+    return math.fsum(
+        itertools.chain.from_iterable(values[i : i + _FSUM_CHUNK].tolist() for i in range(0, n, _FSUM_CHUNK))
+    )
+
+
+def _iter_fsum_chunks(values: np.ndarray):
+    with np.nditer(
+        values,
+        flags=("external_loop", "buffered"),
+        op_flags=("readonly",),
+        order="C",
+        buffersize=_FSUM_CHUNK,
+    ) as it:
+        for chunk in it:
+            n = len(chunk)
+            if n <= _FSUM_CHUNK:
+                yield chunk.tolist()
+            else:
+                for i in range(0, n, _FSUM_CHUNK):
+                    yield chunk[i : i + _FSUM_CHUNK].tolist()
+
+
+def _fsum_c_order(values: np.ndarray) -> float:
+    """Exact math.fsum in C order over a non-empty float64 array using bounded buffered chunks."""
+    if values.size <= _FSUM_CHUNK:
+        return math.fsum(np.ascontiguousarray(values).ravel(order="C").tolist())
+    return math.fsum(itertools.chain.from_iterable(_iter_fsum_chunks(values)))
 
 
 @kernel(overloads="f64, f64", cache=True, nogil=True, inline="always")
@@ -85,19 +124,21 @@ def ordered_sum(
         if values.flags.c_contiguous:
             flat = values.ravel(order="C")
             total, ok = _sum1d_certified(flat)
-            return float(total) if ok else math.fsum(flat.tolist())
+            return float(total) if ok else _fsum_1d(flat)
         if values.flags.f_contiguous:
             flat = values.ravel(order="F")
             total, ok = _sum1d_certified(flat)
             if ok:
                 return float(total)
-            return math.fsum(values.ravel(order="C").tolist())
+            return _fsum_c_order(values)
         if values.ndim == 1:
             total, ok = _sum1d_certified(values)
-            return float(total) if ok else math.fsum(values.tolist())
-        flat = np.ascontiguousarray(values).ravel(order="C")
-        total, ok = _sum1d_certified(flat)
-        return float(total) if ok else math.fsum(flat.tolist())
+            return float(total) if ok else _fsum_1d(values)
+        if values.size <= _FSUM_CHUNK:
+            flat = np.ascontiguousarray(values).ravel(order="C")
+            total, ok = _sum1d_certified(flat)
+            return float(total) if ok else _fsum_1d(flat)
+        return _fsum_c_order(values)
 
     ndim = values.ndim
     if axis < -ndim or axis >= ndim:
@@ -116,16 +157,66 @@ def ordered_sum(
             raise ValueError(f"{len(weight_arr)} weights for an axis of {terms} terms")
         return _row_sums_weighted(rows, weight_arr).reshape(shape)
 
-    columns = np.moveaxis(values, axis, 0)
+    columns = np.moveaxis(values, norm_axis, 0)
     shape = columns.shape[1:]
     terms = columns.shape[0]
-    columns = columns.reshape(terms, math.prod(shape))
-    if weights is None:
-        return _column_sums_unweighted(columns).reshape(shape)
-    weight_arr = np.array(weights, dtype=np.float64).reshape(-1)
-    if len(weight_arr) != terms:
-        raise ValueError(f"{len(weight_arr)} weights for an axis of {terms} terms")
-    return _column_sums(columns, weight_arr).reshape(shape)
+    weight_arr = None
+    if weights is not None:
+        weight_arr = np.array(weights, dtype=np.float64).reshape(-1)
+        if len(weight_arr) != terms:
+            raise ValueError(f"{len(weight_arr)} weights for an axis of {terms} terms")
+    n_cols = math.prod(shape)
+    if terms == 0:
+        return np.zeros(shape, dtype=np.float64)
+    if n_cols == 0:
+        return np.empty(shape, dtype=np.float64)
+    try:
+        cols_2d = np.reshape(columns, (terms, n_cols), copy=False)
+    except ValueError:
+        cols_2d = None
+    if cols_2d is not None:
+        reduced = _column_sums_unweighted(cols_2d) if weight_arr is None else _column_sums(cols_2d, weight_arr)
+        return reduced.reshape(shape)
+    # Non-trailing middle axis on ndim >= 3 (or strided ND): reduce zero-copy slabs or <= 16 MiB chunks
+    # instead of copying the full array via columns.reshape(terms, n_cols).
+    if values.flags.c_contiguous:
+        outer = math.prod(values.shape[:norm_axis])
+        inner = math.prod(values.shape[norm_axis + 1 :])
+        view3 = values.reshape(outer, terms, inner)
+        out = np.empty((outer, inner), dtype=np.float64)
+        for o in range(outer):
+            slab = view3[o]
+            out[o] = _column_sums_unweighted(slab) if weight_arr is None else _column_sums(slab, weight_arr)
+        return out.reshape(shape)
+    if values.flags.f_contiguous:
+        outer = math.prod(values.shape[:norm_axis])
+        inner = math.prod(values.shape[norm_axis + 1 :])
+        view3 = values.reshape((outer, terms, inner), order="F")
+        out = np.empty((outer, inner), dtype=np.float64)
+        for k in range(inner):
+            slab = view3[:, :, k].T
+            out[:, k] = _column_sums_unweighted(slab) if weight_arr is None else _column_sums(slab, weight_arr)
+        return out.reshape(shape)
+    if terms * n_cols <= _AXIS_CHUNK_ELEMS:
+        cols_2d = np.ascontiguousarray(columns).reshape(terms, n_cols)
+        reduced = _column_sums_unweighted(cols_2d) if weight_arr is None else _column_sums(cols_2d, weight_arr)
+        return reduced.reshape(shape)
+    split = 0
+    while split < len(shape) and terms * math.prod(shape[split:]) > _AXIS_CHUNK_ELEMS:
+        split += 1
+    out = np.empty(shape, dtype=np.float64)
+    tail = math.prod(shape[split:])
+    axis_len = shape[split - 1]
+    step = max(1, _AXIS_CHUNK_ELEMS // max(1, terms * tail))
+    for prefix in np.ndindex(shape[: split - 1]):
+        for start in range(0, axis_len, step):
+            stop = min(axis_len, start + step)
+            chunk = np.ascontiguousarray(columns[(slice(None), *prefix, slice(start, stop))]).reshape(
+                terms, (stop - start) * tail
+            )
+            reduced = _column_sums_unweighted(chunk) if weight_arr is None else _column_sums(chunk, weight_arr)
+            out[(*prefix, slice(start, stop))] = reduced.reshape((stop - start, *shape[split:]))
+    return out
 
 
 @kernel(overloads="f64[1]:?|f64[1]:A|f64[1]:A:ro, omit(None)|none|f64[1]", cache=True, nogil=True)
@@ -134,21 +225,46 @@ def expansion_sum(values, partials=None):
 
     The partials retain low bits discarded by ordinary addition. This makes population and
     cluster reductions independent of sample order, including cancellation of log odds.
-    Values are finite float64; they are not mutated. Optional float64 scratch must
-    have at least len(values) elements and is overwritten. A single -0.0 stays
-    negative.
+    Values are finite float64; they are not mutated. Non-finite inputs or intermediate
+    overflows leave the expansion loop immediately so the sum stays O(len(values)) instead
+    of growing ``partials`` with NaNs, accumulating any remaining non-finite values so
+    ``inf + NaN`` and ``+inf + -inf`` still yield ``NaN``. Optional float64 scratch must
+    have at least len(values) elements and is overwritten. A single -0.0 stays negative.
     """
+    m = len(values)
     if partials is None:
-        partials = np.empty(len(values), dtype=np.float64)
+        partials = np.empty(m, dtype=np.float64)
     n = 0
-    for value in values:
-        x = value
+    for idx in range(m):
+        x = values[idx]
+        if not math.isfinite(x):
+            acc = x
+            if math.isnan(acc):
+                return acc
+            for k in range(idx + 1, m):
+                v = values[k]
+                if not math.isfinite(v):
+                    acc += v
+                    if math.isnan(acc):
+                        return acc
+            return acc
         i = 0
         for j in range(n):
             y = partials[j]
             if abs(x) < abs(y):
                 x, y = y, x
             hi = x + y
+            if not math.isfinite(hi):
+                acc = hi
+                if math.isnan(acc):
+                    return acc
+                for k in range(idx + 1, m):
+                    v = values[k]
+                    if not math.isfinite(v):
+                        acc += v
+                        if math.isnan(acc):
+                            return acc
+                return acc
             lo = y - (hi - x)
             if lo != 0.0:
                 partials[i] = lo

@@ -85,33 +85,47 @@ def cap_family_record(family: Mapping, *, cap: int = MAX_FAMILY_PANELS):
     """Bound an overflowing family mapping to ``<= cap`` symmetric panels using existing ReleaseFamily fields."""
     panels = family.get("panels")
     limit = max(1, int(cap))
-    if not panels or len(panels) <= limit:
+    aux_overflow = any(
+        isinstance(family.get(name), (list, tuple)) and len(family[name]) > limit
+        for name in ("replay_panels", "cycle_excluded_panels")
+    )
+    if (not panels or len(panels) <= limit) and not aux_overflow:
         return family
-    keys = [tie_rules.panel_key(panel) for panel in panels]
-    pos_of: dict[tuple, int] = {}
-    for idx, key in enumerate(keys):
-        pos_of.setdefault(key, idx)
-    distinct = sorted(pos_of)
     selected = family.get("selected_panel")
     required = (tie_rules.panel_key(selected),) if selected is not None else ()
-    kept_keys, truncated = bounded_family_panels(distinct, cap=limit, required=required)
-    if not truncated and len(distinct) == len(panels):
-        return family
-    kept_idx = [pos_of[key] for key in (kept_keys if truncated else distinct)]
-    updated = dict(family)
-    updated["panels"] = (
-        tuple(panels[i] for i in kept_idx) if isinstance(panels, tuple) else [panels[i] for i in kept_idx]
-    )
-    n_orig = len(panels)
-    for field_name in ("values", "minimum_switches", "source_passes"):
-        seq = updated.get(field_name)
-        if isinstance(seq, (list, tuple)) and len(seq) == n_orig:
-            updated[field_name] = tuple(seq[i] for i in kept_idx) if isinstance(seq, tuple) else [seq[i] for i in kept_idx]
+    if panels and len(panels) > limit:
+        keys = [tie_rules.panel_key(panel) for panel in panels]
+        pos_of: dict[tuple, int] = {}
+        for idx, key in enumerate(keys):
+            pos_of.setdefault(key, idx)
+        distinct = sorted(pos_of)
+        kept_keys, truncated = bounded_family_panels(distinct, cap=limit, required=required)
+        if not truncated and len(distinct) == len(panels) and not aux_overflow:
+            return family
+        kept_idx = [pos_of[key] for key in (kept_keys if truncated else distinct)]
+        updated = dict(family)
+        updated["panels"] = (
+            tuple(panels[i] for i in kept_idx) if isinstance(panels, tuple) else [panels[i] for i in kept_idx]
+        )
+        n_orig = len(panels)
+        for field_name in ("values", "minimum_switches", "source_passes"):
+            seq = updated.get(field_name)
+            if isinstance(seq, (list, tuple)) and len(seq) == n_orig:
+                updated[field_name] = (
+                    tuple(seq[i] for i in kept_idx) if isinstance(seq, tuple) else [seq[i] for i in kept_idx]
+                )
+    else:
+        distinct = ()
+        kept_idx = ()
+        truncated = False
+        updated = dict(family)
     for list_name in ("replay_panels", "cycle_excluded_panels"):
         seq = updated.get(list_name)
         if isinstance(seq, (list, tuple)) and len(seq) > limit:
             seq_keys = sorted({tie_rules.panel_key(panel) for panel in seq})
-            capped_seq, _ = bounded_family_panels(seq_keys, cap=limit, required=required if list_name == "replay_panels" else ())
+            capped_seq, _ = bounded_family_panels(
+                seq_keys, cap=limit, required=required if list_name == "replay_panels" else ()
+            )
             updated[list_name] = tuple(capped_seq) if isinstance(seq, tuple) else capped_seq
     if not truncated:
         return updated
@@ -233,12 +247,19 @@ def _family_records(choices, status):
 
 @dataclass
 class ReplayLoop:
-    """The state of run_bounded_replays between executions: the FIFO of prefixes still to run and those queued,
-    the visited prefixes, the completed branches, excluded seed choices, failed choices and failures, the executions
+    """The state of run_bounded_replays between executions: the FIFO of prefixes still to run,
+    the completed branches, excluded seed choices, failed choices and failures, the executions
     attempted, and the forced prefix of the execution in progress (None between executions). A join's progress
-    snapshot (store.progress) holds it, so that a resumed join continues the execution in progress."""
+    snapshot (store.progress) holds it, so that a resumed join continues the execution in progress.
+
+    ``queued`` and ``visited`` are legacy read-only compatibility fields kept solely for loading
+    pre-4.46 checkpoints; :func:`run_bounded_replays` tracks prefix deduplication in a local integer
+    trie seeded from ``visited``, ``branches``, and ``pending``, and does not update ``queued`` or
+    ``visited``.
+    """
 
     pending: list = dataclasses.field(default_factory=lambda: [()])
+    # Legacy read-only compatibility fields (kept for checkpoint compat; not updated by run_bounded_replays).
     queued: set = dataclasses.field(default_factory=lambda: {()})
     visited: set = dataclasses.field(default_factory=set)
     branches: list = dataclasses.field(default_factory=list)

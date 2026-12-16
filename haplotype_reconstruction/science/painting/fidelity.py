@@ -112,6 +112,17 @@ def track_states(capable: np.ndarray) -> TrackStates:
 # At 16 MiB, K=6..12 (<=12.2 MiB) stays direct (stride=1, zero replay overhead, 2x smaller uint16 vs int32),
 # while K=30 B=4,000..10,233 checkpoints to 2.2..3.6 MiB/thread (~40x smaller than legacy int32).
 VITERBI_CHECKPOINT_TARGET_BYTES = 16 << 20
+# Per-thread forward-table cap before enabling sqrt(B) segment checkpointing in scalar _chain_kernel (matching
+# read_chain.CHECKPOINT_TARGET_BYTES). Keeps small/medium components direct (stride=1) while cutting K=30 B=4,000..
+# 10,233 from ~119..305 MB/thread (~9..23 GB across 76 threads) to ~3.8..6.1 MB/thread.
+CHAIN_CHECKPOINT_TARGET_BYTES = 32 << 20
+
+
+def chain_checkpoint_stride(
+    n_bins: int, n_pairs: int, *, target_bytes: int = CHAIN_CHECKPOINT_TARGET_BYTES
+) -> int:
+    """Checkpoint stride for scalar _chain_kernel's forward table (1 = direct, >1 = sqrt(B) checkpoints)."""
+    return sqrt_checkpoint_stride(n_bins, n_pairs * 8, target_bytes)
 
 
 def viterbi_checkpoint_stride(
@@ -147,8 +158,9 @@ _OVERLOADS = overload_table(
             "f64[3], i64*3, b, i64[1], f64[1], i64[1]:ro, i64[1], f64[1]*3, f64, b,"
             " f64[1]*4, f64[2], i64[2], f64[1], i64[1], b, u16[1]"
         ),
+        "_viterbi_sample": "i64, f64[3], i64[1]:ro, f64[1], f64, b*2, i64, b, i64, b, i64, i64[1]*2, f64[2]*3, i32[3]",
         "_viterbi_kernel": "f64[3], i64[1]:ro*3, i64[1], f64[1], f64[3], f64[3], f64, f64, b, b, i64",
-        "_chain_kernel": "f64[3], i64[1]:ro*3, i64[1], f64[1], f64[3], f64[3], f64, b[1], b*5",
+        "_chain_kernel": "f64[3], i64[1]:ro*3, i64[1], f64[1], f64[3], f64[3], f64, b[1], b*5, i64",
         "masses_from_pairs": "f64[3], i64[3], i64[3], i32[1], i32[2]",
         "label_errors": "f64[3], i32[3], i32[2]",
         "top_pair_masses": "f64[3], i64, i64",
@@ -305,6 +317,93 @@ def _viterbi_step(
     previous[:] = current
 
 
+@kernel(overloads=_OVERLOADS["_viterbi_sample"], cache=True, nogil=True)
+def _viterbi_sample(
+    sample, emissions, labels, initial, tie, reverse, reverse_bins,
+    stride, use_ckpt, n_ckpts, compact, n_labels,
+    em_label, other_of, move_vec_all, stay_self_all, stay_flip, result,
+):
+    _, _, n_bins = emissions.shape
+    n = len(labels)
+    n_pairs = n * n
+    n_labels_i64 = np.int64(n_labels)
+    if use_ckpt:
+        back = np.empty((0, 0), dtype=np.uint16)
+        ckpt_prev = np.empty((n_ckpts, n_pairs), dtype=np.float64)
+        seg_back = np.empty((stride, n_pairs), dtype=np.uint16)
+    else:
+        back = np.empty((n_bins, n_pairs), dtype=np.uint16)
+        ckpt_prev = np.empty((0, 0), dtype=np.float64)
+        seg_back = np.empty((0, 0), dtype=np.uint16)
+    dummy_back = np.empty(0, dtype=np.uint16)
+    previous = np.empty(n_pairs)
+    em_bin = np.empty(n_labels * n_labels if compact else 0)
+    src0 = n_bins - 1 if reverse_bins else 0
+    if compact:
+        for q in range(n_labels * n_labels):
+            em_bin[q] = emissions[sample, q, src0]
+    for first in range(n):
+        e1 = em_label[first] * n_labels
+        init1 = initial[first]
+        for second in range(n):
+            state = first * n + second
+            val = em_bin[e1 + em_label[second]] if compact else emissions[sample, state, src0]
+            if not reverse:
+                val += init1 + initial[second]
+            previous[state] = val
+    shift_finite_max(previous)
+    if use_ckpt:
+        for p in range(n_pairs):
+            ckpt_prev[0, p] = previous[p]
+    column = np.empty(n)
+    adjusted = np.empty(n)
+    stage_value = np.empty((n, n))
+    stage_index = np.empty((n, n), dtype=np.int64)
+    out_value = np.empty(n)
+    out_index = np.empty(n, dtype=np.int64)
+    current = np.empty(n_pairs)
+    sample_i64 = np.int64(sample)
+    for bin_index in range(1, n_bins):
+        src_bin = n_bins - 1 - bin_index if reverse_bins else bin_index
+        edge = bin_index - 1
+        _viterbi_step(
+            emissions, sample_i64, np.int64(src_bin), n_labels_i64, compact, em_label, em_bin,
+            labels, other_of, move_vec_all[edge], stay_self_all[edge], stay_flip[edge], tie, reverse,
+            previous, current, column, adjusted, stage_value, stage_index, out_value, out_index,
+            not use_ckpt, dummy_back if use_ckpt else back[bin_index],
+        )
+        if use_ckpt and bin_index < n_bins - 1 and bin_index % stride == 0:
+            ci = bin_index // stride
+            for p in range(n_pairs):
+                ckpt_prev[ci, p] = previous[p]
+    state = select_terminal_state(previous, initial, n, tie, reverse, False)
+    result[sample, 0, n_bins - 1] = state // n
+    result[sample, 1, n_bins - 1] = state % n
+    if not use_ckpt:
+        for bin_index in range(n_bins - 1, 0, -1):
+            state = int(back[bin_index, state])
+            result[sample, 0, bin_index - 1] = state // n
+            result[sample, 1, bin_index - 1] = state % n
+    else:
+        for seg in range(n_ckpts - 1, -1, -1):
+            seg_start = seg * stride
+            seg_stop = min(seg_start + stride, n_bins - 1)
+            for p in range(n_pairs):
+                previous[p] = ckpt_prev[seg, p]
+            for bin_index in range(seg_start + 1, seg_stop + 1):
+                src_bin = n_bins - 1 - bin_index if reverse_bins else bin_index
+                edge = bin_index - 1
+                _viterbi_step(
+                    emissions, sample_i64, np.int64(src_bin), n_labels_i64, compact, em_label, em_bin,
+                    labels, other_of, move_vec_all[edge], stay_self_all[edge], stay_flip[edge], tie, reverse,
+                    previous, current, column, adjusted, stage_value, stage_index, out_value, out_index,
+                    True, seg_back[bin_index - seg_start - 1],
+                )
+            for bin_index in range(seg_stop, seg_start, -1):
+                state = int(seg_back[bin_index - seg_start - 1, state])
+                result[sample, 0, bin_index - 1] = state // n
+                result[sample, 1, bin_index - 1] = state % n
+
 @kernel(overloads=_OVERLOADS["_viterbi_kernel"], cache=True, parallel=True, nogil=True)
 def _viterbi_kernel(
     emissions,
@@ -349,82 +448,11 @@ def _viterbi_kernel(
     stay_flip = stay_flip_all[0]
     n_labels_i64 = np.int64(n_labels)
     for sample in prange(n_samples):
-        if use_ckpt:
-            back = np.empty((0, 0), dtype=np.uint16)
-            ckpt_prev = np.empty((n_ckpts, n_pairs), dtype=np.float64)
-            seg_back = np.empty((stride, n_pairs), dtype=np.uint16)
-        else:
-            back = np.empty((n_bins, n_pairs), dtype=np.uint16)
-            ckpt_prev = np.empty((0, 0), dtype=np.float64)
-            seg_back = np.empty((0, 0), dtype=np.uint16)
-        dummy_back = np.empty(0, dtype=np.uint16)
-        previous = np.empty(n_pairs)
-        em_bin = np.empty(n_labels * n_labels if compact else 0)
-        src0 = n_bins - 1 if reverse_bins else 0
-        if compact:
-            for q in range(n_labels * n_labels):
-                em_bin[q] = emissions[sample, q, src0]
-        for first in range(n):
-            e1 = em_label[first] * n_labels
-            init1 = initial[first]
-            for second in range(n):
-                state = first * n + second
-                val = em_bin[e1 + em_label[second]] if compact else emissions[sample, state, src0]
-                if not reverse:
-                    val += init1 + initial[second]
-                previous[state] = val
-        shift_finite_max(previous)
-        if use_ckpt:
-            for p in range(n_pairs):
-                ckpt_prev[0, p] = previous[p]
-        column = np.empty(n)
-        adjusted = np.empty(n)
-        stage_value = np.empty((n, n))
-        stage_index = np.empty((n, n), dtype=np.int64)
-        out_value = np.empty(n)
-        out_index = np.empty(n, dtype=np.int64)
-        current = np.empty(n_pairs)
-        sample_i64 = np.int64(sample)
-        for bin_index in range(1, n_bins):
-            src_bin = n_bins - 1 - bin_index if reverse_bins else bin_index
-            edge = bin_index - 1
-            _viterbi_step(
-                emissions, sample_i64, np.int64(src_bin), n_labels_i64, compact, em_label, em_bin,
-                labels, other_of, move_vec_all[edge], stay_self_all[edge], stay_flip[edge], tie, reverse,
-                previous, current, column, adjusted, stage_value, stage_index, out_value, out_index,
-                not use_ckpt, dummy_back if use_ckpt else back[bin_index],
-            )
-            if use_ckpt and bin_index < n_bins - 1 and bin_index % stride == 0:
-                ci = bin_index // stride
-                for p in range(n_pairs):
-                    ckpt_prev[ci, p] = previous[p]
-        state = select_terminal_state(previous, initial, n, tie, reverse, False)
-        result[sample, 0, n_bins - 1] = state // n
-        result[sample, 1, n_bins - 1] = state % n
-        if not use_ckpt:
-            for bin_index in range(n_bins - 1, 0, -1):
-                state = int(back[bin_index, state])
-                result[sample, 0, bin_index - 1] = state // n
-                result[sample, 1, bin_index - 1] = state % n
-        else:
-            for seg in range(n_ckpts - 1, -1, -1):
-                seg_start = seg * stride
-                seg_stop = min(seg_start + stride, n_bins - 1)
-                for p in range(n_pairs):
-                    previous[p] = ckpt_prev[seg, p]
-                for bin_index in range(seg_start + 1, seg_stop + 1):
-                    src_bin = n_bins - 1 - bin_index if reverse_bins else bin_index
-                    edge = bin_index - 1
-                    _viterbi_step(
-                        emissions, sample_i64, np.int64(src_bin), n_labels_i64, compact, em_label, em_bin,
-                        labels, other_of, move_vec_all[edge], stay_self_all[edge], stay_flip[edge], tie, reverse,
-                        previous, current, column, adjusted, stage_value, stage_index, out_value, out_index,
-                        True, seg_back[bin_index - seg_start - 1],
-                    )
-                for bin_index in range(seg_stop, seg_start, -1):
-                    state = int(seg_back[bin_index - seg_start - 1, state])
-                    result[sample, 0, bin_index - 1] = state // n
-                    result[sample, 1, bin_index - 1] = state % n
+        _viterbi_sample(
+            np.int64(sample), emissions, labels, initial, tie, reverse, reverse_bins,
+            stride, use_ckpt, n_ckpts, compact, n_labels_i64,
+            em_label, other_of, move_vec_all, stay_self_all, stay_flip, result,
+        )
     return result
 
 
@@ -441,7 +469,7 @@ def viterbi_track_states(
     checkpoint_stride: int | None = None,
 ) -> np.ndarray:
     """Default-convention track indices; label_paths owns mirrored expansion."""
-    capable = np.ascontiguousarray(capable, dtype=np.int64)
+    capable = np.require(capable, dtype=np.int64, requirements=("C", "W"))
     n_pairs = tracks.n_track * tracks.n_track
     if n_pairs > 65535:
         raise ValueError(f"viterbi_track_states uint16 backpointers support <= 65535 track pairs; got {n_pairs}")
@@ -453,7 +481,7 @@ def viterbi_track_states(
     arguments = (tracks.labels, tracks.fidelity, tracks.error_of, capable,
                  initial_log(tracks, capable, share, destination))
     return _viterbi_kernel(
-        np.ascontiguousarray(emissions), *arguments,
+        np.require(emissions, dtype=np.float64, requirements=("C", "W")), *arguments,
         np.require(transition, dtype=np.float64, requirements=("C", "W")),
         np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")),
         float(share), float(tie), False, False, np.int64(stride),
@@ -463,9 +491,12 @@ def viterbi_track_states(
 @kernel(overloads=_OVERLOADS["_chain_kernel"], cache=True, parallel=True, nogil=True)
 def _chain_kernel(
     emissions, labels, fids, error_of, capable, initial, transition, fidelity_edges, share, eligible, want_masses,
-    emission_masses, label_masses, bin_likelihood, need_stats,
+    emission_masses, label_masses, bin_likelihood, need_stats, checkpoint_stride,
 ):
-    """Exact scalar scaled forward-backward via ``hmm_core.chain_fb_sample`` (compile-time R = 1 specialisation)."""
+    """Exact scalar scaled forward-backward via ``hmm_core.chain_fb_sample`` (compile-time R = 1 specialisation).
+
+    ``checkpoint_stride``: 0 = auto via ``CHAIN_CHECKPOINT_TARGET_BYTES``, 1 = direct, >1 = sqrt(B) segment stride.
+    """
     n_samples, em_width, n_bins = emissions.shape
     n = len(labels)
     n_labels = len(capable)
@@ -484,8 +515,20 @@ def _chain_kernel(
     )
     model_pack = (labels, fids, error_of, capable, initial, stays, moves, fidelities, stationary)
     need_backward = need_stats or want_masses or label_masses or emission_masses
-    seg_alloc = np.int64(n_bins) if need_backward else np.int64(1)
-    one, zero, no_ckpt = np.int64(1), np.int64(0), np.bool_(False)
+    n_pairs = n * n
+    if need_backward and n_bins > 2:
+        stride = (
+            np.int64(checkpoint_stride)
+            if checkpoint_stride > 0
+            else isqrt_stride(n_bins, n_pairs * 8, CHAIN_CHECKPOINT_TARGET_BYTES)
+        )
+        if stride >= n_bins:
+            stride = np.int64(1)
+    else:
+        stride = np.int64(1)
+    use_ckpt = np.bool_(need_backward and stride > 1)
+    n_ckpts = np.int64((n_bins + stride - 1) // stride) if use_ckpt else np.int64(0)
+    seg_alloc = np.int64(stride + 1 if use_ckpt else n_bins) if need_backward else np.int64(1)
     for sample in prange(n_samples):
         if not eligible[sample]:
             continue
@@ -493,7 +536,7 @@ def _chain_kernel(
         chain_fb_sample(
             np.int64(sample), em_pack, read_pack, model_pack, outputs,
             want_masses, emission_masses, label_masses, bin_likelihood, need_stats,
-            one, no_ckpt, zero, seg_alloc, sym, 1, False,
+            stride, use_ckpt, n_ckpts, seg_alloc, sym, 1, False,
         )
     return outputs
 
@@ -515,6 +558,7 @@ def chain_statistics(
     stays: bool = False,
     need_stats: bool = True,
     slice_major: bool = False,
+    checkpoint_stride: int | None = None,
 ):
     """(label changes float64[N, B - 1], error-run starts [N, B - 1], ends [N, B - 1], kept faithful [N, B - 1], kept
     error [N, B - 1], moves into an anchored error state [N] and faithful state [N], first-bin anchored tracks in error [N] and faithful [N],
@@ -531,9 +575,14 @@ def chain_statistics(
     rate_update and mass_update) and expected BACKGROUND tracks per bin [N, B] (for mass_update; zero-length axis 0 when
     need_stats=False). With need_stats=False only log-likelihoods and requested posteriors are computed (skips Track 2
     backward contractions)."""
-    capable = np.ascontiguousarray(capable, dtype=np.int64)
+    capable = np.require(capable, dtype=np.int64, requirements=("C", "W"))
+    stride = (
+        chain_checkpoint_stride(emissions.shape[2], tracks.n_track * tracks.n_track)
+        if checkpoint_stride is None
+        else max(1, int(checkpoint_stride))
+    )
     result = _chain_kernel(
-        np.ascontiguousarray(emissions),
+        np.require(emissions, dtype=np.float64, requirements=("C", "W")),
         tracks.labels,
         tracks.fidelity,
         tracks.error_of,
@@ -542,12 +591,13 @@ def chain_statistics(
         np.require(transition, dtype=np.float64, requirements=("C", "W")),
         np.require(fidelity_edges, dtype=np.float64, requirements=("C", "W")),
         float(share),
-        np.ascontiguousarray(eligible, dtype=np.bool_),
+        np.require(eligible, dtype=np.bool_, requirements=("C", "W")),
         bool(want_masses),
         bool(emission_masses),
         bool(label_masses),
         bool(bin_likelihood),
         bool(need_stats),
+        np.int64(stride),
     )
     masses = _format_masses(result[10], slice_major=bool(slice_major))
     return slice_chain_outputs(result, masses, bin_likelihood=bool(bin_likelihood), stays=bool(stays))
@@ -1356,7 +1406,7 @@ def label_paths(
         # its check uses the batch's scalar part too; the painting's own decode goes through painting.read_decode
         raw = raw.raw
     tracks = track_states(capable)
-    capable = np.ascontiguousarray(capable, dtype=np.int64)
+    capable = np.require(capable, dtype=np.int64, requirements=("C", "W"))
     n_pairs = tracks.n_track * tracks.n_track
     if n_pairs > 65535:
         raise ValueError(f"label_paths uint16 backpointers support <= 65535 track pairs; got {n_pairs}")
@@ -1372,7 +1422,7 @@ def label_paths(
         )
     else:
         states = _viterbi_kernel(
-            np.ascontiguousarray(raw),
+            np.require(raw, dtype=np.float64, requirements=("C", "W")),
             tracks.labels,
             tracks.fidelity,
             tracks.error_of,

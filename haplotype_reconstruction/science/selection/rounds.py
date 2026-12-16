@@ -43,10 +43,42 @@ from .bank import candidate_bank
 from .fit import canonical as canonical_start
 from .fit import canonical_order
 from .objective import ContextFounders, selection_objective
-from .parameters import SEARCH_GROWTH, SEARCH_MAX_STARTS, TASK_WORKSPACE_BASE_BYTES, SelectionParameters
+from .parameters import (
+    BANK_COMPLETION_ROW_FACTOR,
+    BANK_FIT_K_EXTRA,
+    BANK_FIT_K_FACTOR,
+    BANK_MAX_ROWS_FACTOR,
+    BANK_MAX_ROWS_FLOOR,
+    BANK_MAX_SOURCES,
+    BANK_TIE_SET_CAP,
+    BATCH_SNAPS_MAX_CALLS,
+    BATCH_SNAPS_MAX_STEPS,
+    BATCH_START_ROUND,
+    BATCH_TRIAL_MAX_STEPS,
+    MERGE_EXACT_CODES_PER_ROUND,
+    RACE_KEEP,
+    RACE_MIN_STARTS,
+    RACE_PROBE_ITERATIONS,
+    SEARCH_GROWTH,
+    SEARCH_MAX_STARTS,
+    SNAP_MAX_ITERATIONS,
+    TASK_WORKSPACE_BASE_BYTES,
+    TIED_MOVE_MAX_CANDIDATES,
+    TRAJECTORY_SELECTION_CAP,
+    SelectionParameters,
+    search_peak_founders,
+)
 from ..shared.copying_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
 from .release import PathRelease, context_witnessed, local_panel, release, release_with_witness
-from .search import DECISION_MOTION, LikelihoodMemo, SearchOutcome, context_digest, fitted_start, search_panel
+from .search import (
+    DECISION_MOTION,
+    SEARCH_INPUT_KEY_VERSION,
+    LikelihoodMemo,
+    SearchOutcome,
+    context_digest,
+    fitted_start,
+    search_panel,
+)
 
 __all__ = ["BlockTask", "select_block", "block_task_bytes", "select_task"]
 
@@ -487,7 +519,39 @@ def _block_round_input_key(
     config, discovery_config, redraw_rate, unknown_mass = settings
     return json_digest(
         {
-            "version": "selection-block-v1",
+            "version": "selection-block-v2",
+            "search_key_version": SEARCH_INPUT_KEY_VERSION,
+            "batch_start_round": BATCH_START_ROUND,
+            "caps": {
+                "merge_exact_codes_per_round": MERGE_EXACT_CODES_PER_ROUND,
+                "tied_move_max_candidates": TIED_MOVE_MAX_CANDIDATES,
+                "snap_max_iterations": SNAP_MAX_ITERATIONS,
+                "trajectory_selection_cap": TRAJECTORY_SELECTION_CAP,
+                "batch_trial_max_steps": BATCH_TRIAL_MAX_STEPS,
+                "batch_snaps_max_steps": BATCH_SNAPS_MAX_STEPS,
+                "batch_snaps_max_calls": BATCH_SNAPS_MAX_CALLS,
+                "bank_completion_row_factor": BANK_COMPLETION_ROW_FACTOR,
+                "bank_max_rows_factor": BANK_MAX_ROWS_FACTOR,
+                "bank_max_rows_floor": BANK_MAX_ROWS_FLOOR,
+                "bank_fit_k_factor": BANK_FIT_K_FACTOR,
+                "bank_fit_k_extra": BANK_FIT_K_EXTRA,
+                "bank_tie_set_cap": BANK_TIE_SET_CAP,
+                "bank_max_sources": BANK_MAX_SOURCES,
+                "search_max_starts": SEARCH_MAX_STARTS,
+                "race_min_starts": RACE_MIN_STARTS,
+                "race_probe_iterations": RACE_PROBE_ITERATIONS,
+                "race_keep": RACE_KEEP,
+                "search_growth": SEARCH_GROWTH,
+            },
+            "search_round_backstop": (
+                int(config.search.round_backstop(len(incumbent_fit.panel))),
+                tuple(int(config.search.round_backstop(k)) for k in (1, 2, 4, 8, 16, 32)),
+                "bounded_by_start_k",
+            ),
+            "bank_round_backstop": (
+                int(config.bank.round_backstop(len(incumbent_fit.panel))),
+                tuple(int(config.bank.round_backstop(k)) for k in (1, 2, 4, 8, 16, 32)),
+            ),
             "reverse": bool(reverse),
             "latent": array_digest(np.asarray(task.latent, dtype=np.int64)),
             "alternatives": tuple(array_digest(np.asarray(panel, dtype=np.int64)) for panel in task.alternatives),
@@ -589,7 +653,19 @@ def select_block(
             ties, starts, bank, bank_summary = saved["ties"], saved["starts"], saved["bank"], saved["bank_summary"]
             memo, searched, outcomes = saved["memo"], list(saved["searched"]), list(saved["outcomes"])
             if len(searched) > SEARCH_MAX_STARTS:
-                searched = searched[: max(SEARCH_MAX_STARTS, len(outcomes))]
+                done_count = len(outcomes)
+                if done_count >= SEARCH_MAX_STARTS:
+                    trimmed = len(searched) > done_count
+                    searched = searched[:done_count]
+                else:
+                    room = SEARCH_MAX_STARTS - done_count
+                    tail = searched[done_count:]
+                    trimmed = len(tail) > room
+                    if trimmed:
+                        kept_tail = tail[-room:] if reverse_conventions(reverse) else tail[:room]
+                        searched = searched[:done_count] + kept_tail
+                if trimmed:
+                    ties.note("ls.start.set.overflow", inside_tie=True)
         else:
             ties, outcomes = TieCounter(), []
             starts, bank, bank_summary = candidate_bank(
@@ -631,6 +707,7 @@ def select_block(
                 outcomes=tuple(outcomes),
             )
 
+        block_max_founders = search_peak_founders(_founders(task))
         with progress_frame(progress, "block", block_state):
             for n in range(len(outcomes), len(searched)):
                 outcomes.append(
@@ -647,6 +724,7 @@ def select_block(
                         reverse=reverse,
                         census_sink=census_sink,
                         progress=progress,
+                        max_founders=block_max_founders,
                     )
                 )
         attempted, alternatives = _best_outcome(outcomes, tolerance, ties, reverse=reverse)
@@ -679,13 +757,19 @@ def select_block(
         # Stamp the exact context-round input key onto `outcome` so an unchanged subsequent round (l2)
         # can short-circuit both candidate_bank and search_panel with mathematically identical results.
         if is_context_round and not alternatives:
+            bank_budget_bound = (bank_summary is not None and bank_summary.budget_bound) or any(
+                entry.inside_tie > 0
+                and entry.kind.endswith(".overflow")
+                and (entry.kind.startswith("ls.bank.") or entry.kind == "ls.start.set.overflow")
+                for entry in ties.record().entries
+            )
             if retained and block_key is not None:
                 outcome = _stamp_block_key(outcome, block_key)
             elif (
                 not retained
                 and outcome.fit.converged
                 and len(searched) == 1
-                and not (bank_summary is not None and bank_summary.budget_bound)
+                and not bank_budget_bound
                 and not outcome.round_backstop
                 and not any(name.endswith("backstop") and count for name, count in outcome.work)
             ):
@@ -821,7 +905,7 @@ def _founders(task: BlockTask) -> int:
     )
 
 
-def block_task_bytes(task: BlockTask, samples: int) -> int:
+def block_task_bytes(task: BlockTask, samples: int, *, threads: int | None = None) -> int:
     """Planned peak additional bytes of one block's selection in a pool worker: the block's GL
     slice, emission tables and lane layouts, the trajectory scratch for the largest panel the
     search may reach (one lane block per thread; planned for a thread per lane block, the most a
@@ -829,11 +913,13 @@ def block_task_bytes(task: BlockTask, samples: int) -> int:
     (context rounds) and the incoming likelihood memo (and its growth). Private worker residence is
     planned and held separately for the pool's lifetime."""
     sites = len(task.columns)
-    peak = _founders(task) + SEARCH_GROWTH
-    data = 232 * int(samples) * sites
-    trajectories = workspace_bytes(sites, peak, threads=-(-int(samples) // LANE_WIDTH))
+    n_samples = max(0, int(samples))
+    planned_threads = max(1, -(-n_samples // LANE_WIDTH)) if threads is None else max(1, int(threads))
+    peak = search_peak_founders(_founders(task))
+    data = 232 * n_samples * sites
+    trajectories = workspace_bytes(sites, peak, threads=planned_threads)
     release = 4 * 8 * RELEASE_SAMPLE_BATCH * (peak + 1) * sites
-    bank = search_bytes(samples, sites, peak) if task.proposals else 0
+    bank = search_bytes(n_samples, sites, peak, threads=planned_threads) if task.proposals else 0
     return TASK_WORKSPACE_BASE_BYTES + data + trajectories + release + bank + 2 * _memo_bytes(task.memo, sites, peak)
 
 

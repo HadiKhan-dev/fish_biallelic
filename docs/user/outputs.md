@@ -84,8 +84,15 @@ Header order is:
 1. File format, htslib's PASS definition, source, contig, haploid GT definition.
 2. For full-length files: r1–r5 FILTER definitions, `site_set`, `omitted_records`.
 3. `founder_columns`, `founder_stage`.
-4. Each `component` declaration, followed by its count-verification,
-   continuation-verification and ambiguity declarations when present.
+4. Each `component` declaration, followed by deduplicated
+   `##founder_count_verification`, `##founder_continuation_verification` and
+   `##founder_ambiguity` declarations when present (emitted once per contiguous
+   run of segments sharing a record within a single `SourceComponent`, with
+   `ID=<prefix><idx>` for a single run or `ID=<prefix><idx>_<run>` when a
+   record is split across non-contiguous runs or source components; giving
+   `SourceComponent`/`SegmentIndex` when confined to one segment, or
+   `SegmentStart`/`SegmentEnd` and `ComponentStart`/`ComponentEnd` when
+   spanning consecutive segments of that source component).
 5. `unobserved_founder_alleles` and its rule.
 6. For full-length files: `common_allele` and `assembly_ambiguity_r5`.
 7. For simulations: `synthetic_alleles`.
@@ -94,7 +101,9 @@ Header order is:
 A component declaration gives its ID, Start/End, founder and site counts,
 withheld-carrier count, source component, segment index and ambiguity-withheld
 count. Verification/ambiguity declarations give their uncertainty interval,
-cause, domain or alternative count and evaluation status; they do not supply
+cause, domain or alternative count and evaluation status (including
+`DomainSizeCapped=true` on `##founder_count_verification` when `DomainSize`
+hit the `2^63 - 1` reporting ceiling); they do not supply
 missing alleles. The header's exact descriptions are visible in the captured
 [full founder header](../examples/full.founders.header.vcf.txt) and
 [kept founder header](../examples/kept.founders.header.vcf.txt).
@@ -151,8 +160,21 @@ Each contig entry lists `contig`, `files` in write order, `founder_components`,
 kept and removed counts, removal counts by applied rule, r5-only count, common
 REF/ALT/tie and read/GT provenance counts, filter state, applied rules and loader
 drops. Component entries retain the source component/row axes, segment index and
-block span, ambiguity and verification records, withheld counts, first/last
-positions, marker/called/missing counts and founder stage. Track selection adds
+block span, zero-based `count_unverified_indices`, `continuation_unverified_indices`
+and `ambiguity_indices` indexing the contig entry's deduplicated
+`count_unverified_records`, `continuation_unverified_records` and
+`ambiguity_records` tables (`count_unverified_records` entries carry
+`combinations_capped` when recorded by the producer to mark `domain_size` values
+capped at `2^63 - 1`), withheld counts, first/last
+positions, marker/called/missing counts and founder stage. Inside
+`continuation_unverified_records`, when an entry carries a non-empty
+`overflow_release.local_groups`, repeated `source_anchor` and
+`source_multiplicities` vectors are hoisted into
+`overflow_release.source_anchors` and
+`overflow_release.source_multiplicities_table`, and each compacted group entry
+replaces those inline vectors with zero-based `source_anchor_index` and
+`source_multiplicities_index` integers referencing those tables (readers expand
+them back to inline tuples when decoding `FounderRelease`). Track selection adds
 local column/file mappings; VCF selection adds VCF filename/column mappings.
 Release diagnostics add identity-flag, continuity-break, ambiguous-allele and
 verification counts, work counters and elapsed release time. A refit record adds

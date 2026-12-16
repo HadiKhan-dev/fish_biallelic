@@ -153,6 +153,54 @@ def Reader(
     return dataclass_reader(Recombination, identity, key, schema=schema, items=items)
 
 
+def expected_with_inputs(
+    store: CheckpointStore,
+    manifest: Mapping[str, Any],
+    *,
+    product: str,
+    contig: str | None = None,
+    parameters: RecombinationParameters | None = None,
+) -> tuple[Derivation, dict[str, Any]]:
+    """Rebuild identity from checked upstreams and return already-verified phase identity and ``ParentEdges``."""
+    from ...store.protocol import read_items
+    from ..phase import records as phase_records
+    from ..relatedness.working_map import map_identity
+
+    if product != "recombination":
+        raise InputError("recombination reader requires a bound contig")
+    contig = validated_contig(manifest, contig, "recombination")
+    file = store.contig(contig)
+    if not (file.has(phase_records.KEY) or file.has(phase_records.BINDING_KEY)):
+        raise InvariantError("recombination requires a complete phase publication")
+    phase, phase_bound = phase_records.expected_with_inputs(store, manifest, product="phase", contig=contig)
+    checked = read_items(file, phase_records.KEY, phase.identity, ("schema", "edges_identity"))
+    if checked is None:
+        raise InvariantError("recombination phase publication is incomplete")
+    edges_identity = checked.payload["edges_identity"]
+    inputs = dict(
+        phase=phase.identity,
+        pedigree=edges_identity,
+        genetic_map=map_identity(store, manifest, contig),
+    )
+    if parameters is None:
+        parameters = bound_parameters(file, configuration_identity(contig, tuple(manifest["sample_ids"]), inputs))
+    policy, ties = manifest_policy_and_ties(manifest)
+    derived = _bound_derivation(
+        contig,
+        tuple(manifest["sample_ids"]),
+        parameters,
+        inputs,
+        reverse=ties.reverse,
+        policy=policy,
+    )
+    bound: dict[str, Any] = dict(phase_identity=phase.identity)
+    cached_edges = phase_bound.get("edges")
+    if cached_edges is not None and cached_edges.identity == edges_identity:
+        bound["edges"] = cached_edges
+        bound["pedigree_identity"] = phase_bound.get("pedigree_identity")
+    return derived, bound
+
+
 def expected(
     store: CheckpointStore,
     manifest: Mapping[str, Any],
@@ -167,36 +215,7 @@ def expected(
     reads the stage-owned binding, allowing an independent upstream-only root to
     choose RC settings without changing its original initialization manifest.
     """
-    from ...store.protocol import read_items
-    from ..phase import records as phase_records
-    from ..relatedness.working_map import map_identity
-
-    if product != "recombination":
-        raise InputError("recombination reader requires a bound contig")
-    contig = validated_contig(manifest, contig, "recombination")
-    file = store.contig(contig)
-    phase = phase_records.result_reader(store, manifest, product="phase", contig=contig)
-    if phase is None:
-        raise InvariantError("recombination requires a complete phase publication")
-    checked = read_items(file, phase.key, phase.identity, ("schema", "edges_identity"))
-    if checked is None:
-        raise InvariantError("recombination phase publication is incomplete")
-    inputs = dict(
-        phase=phase.identity,
-        pedigree=checked.payload["edges_identity"],
-        genetic_map=map_identity(store, manifest, contig),
-    )
-    if parameters is None:
-        parameters = bound_parameters(file, configuration_identity(contig, tuple(manifest["sample_ids"]), inputs))
-    policy, ties = manifest_policy_and_ties(manifest)
-    return _bound_derivation(
-        contig,
-        tuple(manifest["sample_ids"]),
-        parameters,
-        inputs,
-        reverse=ties.reverse,
-        policy=policy,
-    )
+    return expected_with_inputs(store, manifest, product=product, contig=contig, parameters=parameters)[0]
 
 
 def result_reader(

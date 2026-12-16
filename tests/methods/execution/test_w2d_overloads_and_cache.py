@@ -83,11 +83,11 @@ def test_refinement_overloads_pruned_dead_keys_and_collapsed_debit():
     # _debit collapsed via inline wrapper + 1-overload _debit_core.
     assert proposals._debit.kernel_declaration.overloads == ()
     assert len(proposals._debit_core.kernel_declaration.overloads) == 1
-    assert len(proposals._charge_window.kernel_declaration.overloads) == 10
-    # A19-09 replaced fragile lit(64) pin with FRONTIER = lit(64)|i64 (4->8 and 2->4 overloads).
-    assert len(proposals.window_dp.kernel_declaration.overloads) == 8
-    assert len(proposals._canonical_restricted.kernel_declaration.overloads) == 4
-    assert len(proposals._restricted_programme.kernel_declaration.overloads) == 4
+    assert len(proposals._charge_window.kernel_declaration.overloads) == 1
+    # KC-02b normalized emissions to list(f64[3]:ro) and wrapped unit0/FRONTIER literals in np.int64.
+    assert len(proposals.window_dp.kernel_declaration.overloads) == 1
+    assert len(proposals._canonical_restricted.kernel_declaration.overloads) == 1
+    assert len(proposals._restricted_programme.kernel_declaration.overloads) == 1
 
     # Verify _debit / _debit_core arithmetic across empty budget, shift=0, shift>0, and overflow.
     empty = np.empty(0, dtype=np.int64)

@@ -13,10 +13,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..contracts.genetic_map import GeneticMap, GeneticMapSet
+from ..contracts.genetic_map import ChromosomeGeneticMap, GeneticMap, GeneticMapSet
 from ..contracts.pair_sharing import PairSharing, contig_pair_lengths
+from ..contracts.roles import require_schema
 from ..core.digest import json_digest
 from ..core.errors import InvariantError, SettingsError
+from ..store.protocol import read_items
 
 if TYPE_CHECKING:
     from ..contracts.painting import Painting
@@ -32,31 +34,63 @@ def painting_calls(results: Results, contig: str) -> Painting | None:
     return None if request is None else results.read(request, contig).published()
 
 
-def working_maps(results: Results, genetic_maps: GeneticMapSet) -> GeneticMapSet:
-    """The run's working maps from its configured ``genetic_maps``: unchanged unless rate_estimate = adopt and the
-    relatedness stage adopted its estimate, which then is the fallback rate (map-free contigs, beyond every file's
-    knots; the rule of stages.relatedness.working_map.working_maps, read here through the public Results surface)."""
+def _adopted_rate(results: Results) -> float | None:
+    """Return the adopted fallback recombination rate (cM/Mb), reading only the small ``rate`` item when possible."""
     if results.manifest.get("parameters", {}).get("relatedness", {}).get("rate_estimate", "veto") != "adopt":
-        return genetic_maps
+        return None
+    has_fn = getattr(results, "_has", None)
+    req_fn = getattr(results, "stage_request", None)
+    file_fn = getattr(results, "_file", None)
+    if has_fn is not None and req_fn is not None and file_fn is not None:
+        if not has_fn(None, "relatedness"):
+            raise InvariantError("pair sharing of a run with rate_estimate = adopt needs the published relatedness record")
+        request = req_fn("relatedness")
+        if request is None:
+            raise InvariantError("pair sharing of a run with rate_estimate = adopt needs the published relatedness record")
+        saved = read_items(file_fn(None), request.key, request.identity, ("schema", "rate"))
+        if saved is None or saved.payload.get("rate") is None:
+            raise InvariantError("pair sharing of a run with rate_estimate = adopt needs the published relatedness record")
+        require_schema(saved.payload, request.schema)
+        raw_rate = saved.payload["rate"]
+        if raw_rate.get("decision") != "adopted":
+            return None
+        return float(raw_rate["working_rate_cm_per_mb"])
     families = results.relatedness()
     if families is None or families.rate is None:
         raise InvariantError("pair sharing of a run with rate_estimate = adopt needs the published relatedness record")
     if families.rate.decision != "adopted":
-        return genetic_maps
-    return genetic_maps.with_fallback_rate(families.rate.working_rate_cm_per_mb)
+        return None
+    return float(families.rate.working_rate_cm_per_mb)
 
 
-def verify_map_identity(results: Results, genetic_maps: GeneticMapSet, contig: str) -> None:
+def working_maps(results: Results, genetic_maps: GeneticMapSet) -> GeneticMapSet:
+    """The run's working maps from its configured ``genetic_maps``: unchanged unless rate_estimate = adopt and the
+    relatedness stage adopted its estimate, which then is the fallback rate (map-free contigs, beyond every file's
+    knots; the rule of stages.relatedness.working_map.working_maps, read here through the public Results surface)."""
+    rate = _adopted_rate(results)
+    return genetic_maps if rate is None else genetic_maps.with_fallback_rate(rate)
+
+
+def _contig_map(genetic_maps: GeneticMapSet | ChromosomeGeneticMap, contig: str) -> ChromosomeGeneticMap:
+    return genetic_maps.for_contig(contig) if isinstance(genetic_maps, GeneticMapSet) else genetic_maps
+
+
+def verify_map_identity(results: Results, genetic_maps: GeneticMapSet | ChromosomeGeneticMap, contig: str) -> None:
     """Refuse a genetic map whose identity differs from the contig's bound manifest identity."""
     bound = results.manifest["map_identities"]
-    if contig not in bound or json_digest(genetic_maps.identity(contig)) != bound[contig]:
+    contig_map = _contig_map(genetic_maps, contig)
+    if contig not in bound or contig_map.contig != str(contig) or json_digest(contig_map.identity()) != bound[contig]:
         raise SettingsError(f"{contig}: the supplied genetic map is not the run's configured map")
 
 
-def verified_working_map(results: Results, genetic_maps: GeneticMapSet, contig: str) -> GeneticMap:
+def verified_working_map(
+    results: Results, genetic_maps: GeneticMapSet | ChromosomeGeneticMap, contig: str
+) -> GeneticMap:
     """Verify ``genetic_maps`` against the run's bound manifest identity and return ``contig``'s working map."""
     verify_map_identity(results, genetic_maps, contig)
-    return working_maps(results, genetic_maps).for_contig(contig)
+    contig_map = _contig_map(genetic_maps, contig)
+    rate = _adopted_rate(results)
+    return contig_map if rate is None else contig_map.with_fallback_rate(rate)
 
 
 def pair_sharing(results: Results, genetic_maps: GeneticMapSet, contig: str | None = None) -> PairSharing | None:

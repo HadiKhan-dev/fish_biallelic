@@ -20,6 +20,7 @@ Results never depend on batch composition or threads.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import math
 from collections.abc import Iterable, Sequence
 from typing import Any, Literal, overload
@@ -872,6 +873,7 @@ def fit_panels(
     *,
     with_families: Literal[False] = False,
     quanta: BlockQuanta | None = None,
+    omissions: list[dict[str, Any]] | None = None,
 ) -> tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]]: ...
 
 
@@ -883,6 +885,7 @@ def fit_panels(
     *,
     with_families: Literal[True],
     quanta: BlockQuanta | None = None,
+    omissions: list[dict[str, Any]] | None = None,
 ) -> tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...], tuple[tuple[bytes, ...], ...]]: ...
 
 
@@ -894,6 +897,7 @@ def fit_panels(
     *,
     with_families: bool,
     quanta: BlockQuanta | None = None,
+    omissions: list[dict[str, Any]] | None = None,
 ) -> (
     tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]]
     | tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...], tuple[tuple[bytes, ...], ...]]
@@ -907,6 +911,7 @@ def fit_panels(
     *,
     quanta: BlockQuanta | None = None,
     with_families: bool = False,
+    omissions: list[dict[str, Any]] | None = None,
 ) -> (
     tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...]]
     | tuple[tuple[FixedKSolution, ...], tuple[FixedKSolution, ...], tuple[tuple[bytes, ...], ...]]
@@ -916,6 +921,7 @@ def fit_panels(
     quanta = workspace.quanta
     pending: list[tuple[np.ndarray, tuple]] = []
     roots, seen, certified_before = [], set(), {}
+    node_k: dict[tuple, int] = {}
     for start in starts:
         rows = np.ascontiguousarray(unique_rows(np.asarray(start)), dtype=np.int64)
         key = workspace.state_key(rows)
@@ -923,6 +929,7 @@ def fit_panels(
             continue
         seen.add(key)
         roots.append(key)
+        node_k[key] = int(rows.shape[0])
         pending.append((rows, key))
         certified_before[key] = workspace.certifies_fixed_point_key(key)
     max_k = max((int(rows.shape[0]) for rows, _ in pending), default=0)
@@ -985,7 +992,21 @@ def fit_panels(
                             next_candidates[key] = (rows, float(solution.nll))
         capture_initial = False
         remaining = collapse_budget - collapsed_used
-        if not next_candidates or depth >= max_collapse_depth or remaining <= 0:
+        if not next_candidates:
+            pending = []
+            break
+        if depth >= max_collapse_depth or remaining <= 0:
+            if omissions is not None:
+                cause = "fit_panels_collapse_depth" if depth >= max_collapse_depth else "fit_panels_collapse_budget"
+                omissions.append(
+                    dict(
+                        kind="backstop",
+                        cause=cause,
+                        count=len(next_candidates),
+                        scope=f"fit_panels recursive collapse depth={depth}",
+                        count_kind="exact",
+                    )
+                )
             pending = []
             break
         candidates = [(rows, key, nll) for key, (rows, nll) in sorted(next_candidates.items())]
@@ -1010,7 +1031,7 @@ def fit_panels(
                 if len(admitted) + len(block) <= remaining:
                     admitted.extend(block)
                 else:
-                    kept, _ = symmetric_orbit_cap(
+                    kept, dropped = symmetric_orbit_cap(
                         block,
                         lambda item: item[0],
                         remaining - len(admitted),
@@ -1018,32 +1039,71 @@ def fit_panels(
                         allow_overflow_orbit=not admitted,
                     )
                     admitted.extend(kept)
+                    if omissions is not None and dropped > 0:
+                        omissions.append(
+                            dict(
+                                kind="tie_class_at_budget",
+                                cause="fit_panels_collapse_tie_class_at_budget",
+                                count=int(dropped),
+                                scope=f"fit_panels recursive collapse depth={depth}",
+                                count_kind="exact",
+                            )
+                        )
+                    pos = stop
                     break
                 pos = stop
-        admitted_keys = {key for _, key, _ in admitted}
+            if omissions is not None and pos < len(ordered):
+                omissions.append(
+                    dict(
+                        kind="ranked_truncation",
+                        cause="fit_panels_collapse_ranked_truncation",
+                        count=len(ordered) - pos,
+                        scope=f"fit_panels recursive collapse depth={depth}",
+                        count_kind="exact",
+                    )
+                )
+        admitted_keys = set()
+        pending = []
+        for rows, key, _ in admitted:
+            admitted_keys.add(key)
+            node_k[key] = int(rows.shape[0])
+            pending.append((rows, key))
         seen.update(admitted_keys)
         for source_key, key in pending_edges:
             if key in admitted_keys:
                 collapsed[source_key].add(key)
-        pending = [(rows, key) for rows, key, _ in admitted]
         collapsed_used += len(pending)
         depth += 1
     synchronized_unique = deduplicate(synchronized, quanta=quanta, reverse=workspace.reverse)
     refitted_unique = deduplicate(refitted, quanta=quanta, reverse=workspace.reverse)
     if not with_families:
         return synchronized_unique, refitted_unique
+    all_keys: set[bytes] = set(initial_keys.values())
+    for ep_set in endpoints.values():
+        all_keys.update(ep_set)
+    sorted_keys = sorted(all_keys)
+    key_rank = {key: i for i, key in enumerate(sorted_keys)}
+    # Every collapse strictly decreases founder count k, so iterating in ascending node_k memoizes
+    # reachable endpoint rank tuples bottom-up without re-sorting byte keys per root.
+    all_nodes = sorted(set(roots) | set(endpoints) | set(collapsed), key=node_k.__getitem__)
+    reach_ranks: dict[tuple, tuple[int, ...]] = {}
+    for node in all_nodes:
+        rank_set = {key_rank[ep] for ep in endpoints.get(node, ())}
+        for child in collapsed.get(node, ()):
+            rank_set.update(reach_ranks[child])
+        reach_ranks[node] = tuple(sorted(rank_set))
+    tuple_cache: dict[tuple[int, ...], tuple[bytes, ...]] = {}
     families = []
     for root in roots:
-        keys = {initial_keys[root]}
-        queue, reached = [root], set()
-        while queue:
-            source = queue.pop()
-            if source in reached:
-                continue
-            reached.add(source)
-            keys.update(endpoints.get(source, ()))
-            queue.extend(collapsed.get(source, ()))
-        families.append(tuple(sorted(keys)))
+        ranks = reach_ranks.get(root, ())
+        init_rank = key_rank[initial_keys[root]]
+        ins = bisect_left(ranks, init_rank)
+        if ins == len(ranks) or ranks[ins] != init_rank:
+            ranks = ranks[:ins] + (init_rank,) + ranks[ins:]
+        fam = tuple_cache.get(ranks)
+        if fam is None:
+            fam = tuple_cache[ranks] = tuple(sorted_keys[r] for r in ranks)
+        families.append(fam)
     return synchronized_unique, refitted_unique, tuple(families)
 
 

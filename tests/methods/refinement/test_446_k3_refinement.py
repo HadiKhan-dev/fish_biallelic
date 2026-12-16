@@ -438,17 +438,17 @@ def test_r1g_cached_self_evidence_and_zero_extra_viterbi(monkeypatch):
     # Empty cache: nothing returned, no extra slot.
     g_arr, rej = gate.cached_self_evidence(X, thr)
     assert g_arr is None and rej == {}
-    assert count._screen_deletion_candidates(eng, X, 1000.0, list(range(7)), 3, team, gate=gate, threshold=thr) == [
-        0, 1, 2
-    ]
+    assert count._screen_deletion_candidates(
+        eng, X, 1000.0, list(range(7)), 3, team, gate_evidence=(g_arr, rej), threshold=thr
+    ) == [0, 1, 2]
 
-    # Cached _panel_evidence with tied argmin G_free <= thr outside top-3 (rows 5 and 6).
+    # Explicit _panel_evidence payload with tied argmin G_free <= thr outside top-3 (rows 5 and 6).
     q = float(tie_rules.quantum("refine_F", thr))
     g_vec = np.array([250.0, 220.0, 210.0, 180.0, 90.0, 25.0, 25.0 + 0.05 * q], dtype=np.float64)
     gate._panel_evidence[pkey] = (g_vec, np.zeros(7, dtype=np.float64))
-    assert count._screen_deletion_candidates(eng, X, 1000.0, list(range(7)), 3, team, gate=gate, threshold=thr) == [
-        0, 1, 2, 5, 6
-    ]
+    assert count._screen_deletion_candidates(
+        eng, X, 1000.0, list(range(7)), 3, team, gate_evidence=gate.cached_self_evidence(X, thr), threshold=thr
+    ) == [0, 1, 2, 5, 6]
     # Returned vector is a copy (mutating it does not corrupt the cache).
     g_copy, _ = gate.cached_self_evidence(X, thr)
     assert g_copy is not None
@@ -456,26 +456,28 @@ def test_r1g_cached_self_evidence_and_zero_extra_viterbi(monkeypatch):
     # 25.0 was stored directly into the cache and must be read back unchanged.
     assert gate._panel_evidence[pkey][0][5] == 25.0
 
-    # Cached argmin already inside top-3 (row 1): deduplicated, still length 3.
+    # Explicit argmin already inside top-3 (row 1): deduplicated, still length 3.
     gate._panel_evidence[pkey] = (np.array([200.0, 10.0, 200.0, 200.0, 200.0, 200.0, 200.0]), np.zeros(7))
-    assert count._screen_deletion_candidates(eng, X, 1000.0, list(range(7)), 3, team, gate=gate, threshold=thr) == [
-        0, 1, 2
-    ]
+    assert count._screen_deletion_candidates(
+        eng, X, 1000.0, list(range(7)), 3, team, gate_evidence=gate.cached_self_evidence(X, thr), threshold=thr
+    ) == [0, 1, 2]
 
-    # Cached min(G_free) strictly above threshold: no extra slot.
+    # Explicit min(G_free) strictly above threshold: no extra slot.
     gate._panel_evidence[pkey] = (np.full(7, 150.0), np.zeros(7))
-    assert count._screen_deletion_candidates(eng, X, 1000.0, list(range(7)), 3, team, gate=gate, threshold=thr) == [
-        0, 1, 2
-    ]
+    assert count._screen_deletion_candidates(
+        eng, X, 1000.0, list(range(7)), 3, team, gate_evidence=gate.cached_self_evidence(X, thr), threshold=thr
+    ) == [0, 1, 2]
 
-    # Cached _pruned_upper (prescreen rejection only): row 4 <= margin_thr kept; row 5 > margin_thr ignored.
+    # Explicit _panel_prescreen (atomic prescreen scan): row 4 <= margin_thr kept; row 5 > margin_thr ignored.
+    # Bare _pruned_upper entries without a complete _panel_prescreen scan are ignored (ADV47-03-08).
     gate._panel_evidence.clear()
     margin_thr = gate._prescreen_margin(thr)
     gate._pruned_upper[(X.shape, raw, 4, None)] = margin_thr - 1.0
-    gate._pruned_upper[(X.shape, raw, 5, None)] = margin_thr + 1.0
-    assert count._screen_deletion_candidates(eng, X, 1000.0, list(range(7)), 3, team, gate=gate, threshold=thr) == [
-        0, 1, 2, 4
-    ]
+    assert gate.cached_self_evidence(X, thr) == (None, {})
+    gate._panel_prescreen[pkey] = (margin_thr, {4: margin_thr - 1.0, 5: margin_thr + 1.0})
+    assert count._screen_deletion_candidates(
+        eng, X, 1000.0, list(range(7)), 3, team, gate_evidence=gate.cached_self_evidence(X, thr), threshold=thr
+    ) == [0, 1, 2, 4]
 
 
 # ---------------------------------------------------------------------------------------------- R-3b
@@ -790,22 +792,30 @@ def test_r4_factored_dominance_matches_fallback_and_reference(bin_counts: list[i
     lower = float(proposals.path_value(em, cols, 0, inc, first, second, penalty, st_n, st_c, en_c)) - 0.5
     no_work = np.zeros(0, dtype=np.int64)
 
-    # backstop = HYBRID_FRONTIER (64) activates factored (A, B, C) dominance; backstop = 65 uses _check_kept_dominance.
+    # ACT-55: factored (A, B, C) dominance is unconditional; window_dp rejects backstop > HYBRID_FRONTIER.
     st_f, val_f, path_f, fr_f, _ = proposals.window_dp(
         em, cols, cands, offs, 0, inc, first, second, penalty, st_n, st_c, 0, en_c,
         upper, lower, 0.0, 1e-6, HYBRID_FRONTIER, 1, fz, bg, prefs, suffs, segs, no_work,
     )
-    st_r, val_r, path_r, fr_r, _ = proposals.window_dp(
-        em, cols, cands, offs, 0, inc, first, second, penalty, st_n, st_c, 0, en_c,
-        upper, lower, 0.0, 1e-6, HYBRID_FRONTIER + 1, 1, fz, bg, prefs, suffs, segs, no_work,
-    )
-    assert st_f == proposals.OK and st_r == proposals.OK
-    assert fr_f >= 2 and fr_r >= 2
-    assert_array_equal(path_f, path_r)
-    # Factored background maxima re-order float64 additions/maxes vs direct scans; well inside 1e-9.
-    assert_allclose(val_f, val_r, rtol=1e-9, atol=1e-10)
+    with pytest.raises(ValueError):
+        proposals.window_dp(
+            em, cols, cands, offs, 0, inc, first, second, penalty, st_n, st_c, 0, en_c,
+            upper, lower, 0.0, 1e-6, HYBRID_FRONTIER + 1, 1, fz, bg, prefs, suffs, segs, no_work,
+        )
+    assert st_f == proposals.OK
+    assert fr_f >= 2
     ref_val = float(proposals.path_value(em, cols, 0, path_f, first, second, penalty, st_n, st_c, en_c))
+    # Factored background maxima re-order float64 additions/maxes vs direct path_value; well inside 1e-9.
     assert_allclose(val_f, ref_val, rtol=1e-9, atol=1e-10)
+    import itertools
+
+    best_exact = -np.inf
+    for cand in itertools.product(range(r), repeat=len(bin_counts)):
+        v = float(proposals.path_value(em, cols, 0, np.asarray(cand, np.int64), first, second, penalty, st_n, st_c, en_c))
+        if v > best_exact:
+            best_exact = v
+    # Optimum must match exact exhaustive enumeration over all r^units = 625 paths.
+    assert_allclose(val_f, best_exact, rtol=1e-9, atol=1e-10)
 
 
 def test_r4_canonical_restricted_binary_search_exact_on_ties():

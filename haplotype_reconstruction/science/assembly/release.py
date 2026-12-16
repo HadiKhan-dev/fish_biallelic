@@ -15,7 +15,7 @@ from dataclasses import replace
 from functools import cache
 from heapq import heappop, heappush
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -28,23 +28,9 @@ from haplotype_reconstruction.contracts.assembly import (
     ReleaseSegment,
 )
 from haplotype_reconstruction.contracts.panels import FounderComponent, partner_changes
+from haplotype_reconstruction.contracts.roles import freeze_value
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.science.shared.alleles import complement_calls
-
-if TYPE_CHECKING:
-    from typing import TypedDict
-
-    class _ReleaseSegmentMetadata(TypedDict):
-        source_component: int
-        segment_index: int
-        block_start: int
-        block_stop: int
-        source_founder_rows: tuple[int, ...]
-        ambiguity: tuple[Mapping[str, Any], ...]
-        continuation_unverified: tuple[Mapping[str, Any], ...]
-        count_unverified: tuple[Mapping[str, Any], ...]
-        withheld_ambiguous_alleles: int
-        r5_withheld_rows: tuple[int, ...]
 
 
 # Release contract statuses, recorded independently of tuning parameters.
@@ -629,9 +615,13 @@ def release_founders(
     metadata: list[dict[str, Any]]
     paths: tuple[np.ndarray, ...] | np.ndarray
     released, counts, metadata = [], [], []
+    ambiguity_table: list[Mapping[str, Any]] = []
+    continuation_table: list[Mapping[str, Any]] = []
+    count_table: list[Mapping[str, Any]] = []
+    freeze_seen: dict[int, tuple[Any, Any]] = {}
     total_breaks = total_hidden = 0
     unverified_sources = set()
-    alternatives = tuple(ReleaseFamily.from_mapping(f) for f in alternatives)
+    alternatives = tuple(f if isinstance(f, ReleaseFamily) else ReleaseFamily.from_mapping(f) for f in alternatives)
     n_components = min(len(component_panels), len(panels))
     comp_alts = _sweep_overlaps(
         [(int(component_panels[i].start), int(component_panels[i].stop)) for i in range(n_components)],
@@ -656,22 +646,26 @@ def release_founders(
             lo, hi = max(panel.start, source_start), min(panel.stop, source_stop)
             if family.get(COUNT_UNVERIFIED, False) or family.get("status") == COUNT_UNVERIFIED:
                 a, b = offsets[lo - panel.start], offsets[hi - panel.start]
-                verification.append(
-                    dict(
-                        status=COUNT_UNVERIFIED,
-                        cause=family.get("cause", UNPERFORMED_COUNT_VERIFICATION),
-                        source_level=family.get("source_level"),
-                        source_decision=family.get("source_decision"),
-                        source_start=source_start,
-                        source_stop=source_stop,
-                        block_start=int(lo),
-                        block_stop=int(hi),
-                        scope=family.get("scope"),
-                        domain_size=family.get("domain_size"),
-                        evaluated=family.get("evaluated"),
-                        uncertainty_interval=[int(positions[a]), int(positions[b - 1])],
-                    )
+                capped = family.get("combinations_capped")
+                if capped is None and isinstance(family.get("shadow"), Mapping):
+                    capped = family["shadow"].get("combinations_capped")
+                entry = dict(
+                    status=COUNT_UNVERIFIED,
+                    cause=family.get("cause", UNPERFORMED_COUNT_VERIFICATION),
+                    source_level=family.get("source_level"),
+                    source_decision=family.get("source_decision"),
+                    source_start=source_start,
+                    source_stop=source_stop,
+                    block_start=int(lo),
+                    block_stop=int(hi),
+                    scope=family.get("scope"),
+                    domain_size=family.get("domain_size"),
+                    evaluated=family.get("evaluated"),
+                    uncertainty_interval=[int(positions[a]), int(positions[b - 1])],
                 )
+                if capped is not None:
+                    entry["combinations_capped"] = bool(capped)
+                verification.append(entry)
                 continue
             unknown = bool(family.get("unresolved_search", False))
             final_mismatch = False
@@ -833,24 +827,31 @@ def release_founders(
                 entry["cause"],
                 str(entry["scope"]),
                 str(entry["domain_size"]),
+                bool(entry.get("combinations_capped", False)),
                 str(entry["evaluated"]),
             )
         )
         continuation = _sort_continuation(continuation)
+        amb_base = len(ambiguity_table)
+        ambiguity_table.extend(freeze_value(entry, seen=freeze_seen) for entry in details)
+        cont_base = len(continuation_table)
+        continuation_table.extend(freeze_value(entry, seen=freeze_seen) for entry in continuation)
+        cnt_base = len(count_table)
+        count_table.extend(freeze_value(entry, seen=freeze_seen) for entry in verification)
         ordered = sorted(cuts)
         seg_spans = list(zip(ordered[:-1], ordered[1:], strict=False))
-        seg_details = _sweep_overlaps(
+        seg_detail_idx = _sweep_overlaps(
             seg_spans,
-            [(i, entry["block_start"], entry["block_stop"], entry) for i, entry in enumerate(details)],
+            [(i, entry["block_start"], entry["block_stop"], amb_base + i) for i, entry in enumerate(details)],
             include_empty_points=True,
         )
-        seg_continuation = _sweep_overlaps(
+        seg_cont_idx = _sweep_overlaps(
             seg_spans,
-            [(i, entry["block_start"], entry["block_stop"], entry) for i, entry in enumerate(continuation)],
+            [(i, entry["block_start"], entry["block_stop"], cont_base + i) for i, entry in enumerate(continuation)],
         )
-        seg_verification = _sweep_overlaps(
+        seg_cnt_idx = _sweep_overlaps(
             seg_spans,
-            [(i, entry["block_start"], entry["block_stop"], entry) for i, entry in enumerate(verification)],
+            [(i, entry["block_start"], entry["block_stop"], cnt_base + i) for i, entry in enumerate(verification)],
         )
         total_breaks += len(ordered) - 2
         for segment, (start, stop) in enumerate(seg_spans):
@@ -879,46 +880,37 @@ def release_founders(
                 no_fill = no_fill[row_order]
             released.append((positions[a:b], segment_calls))
             counts.append(unobserved)
+            amb_idx = tuple(seg_detail_idx[segment])
+            cont_idx = tuple(seg_cont_idx[segment])
+            cnt_idx = tuple(seg_cnt_idx[segment])
             metadata.append(
                 dict(
                     source_component=source,
                     segment_index=segment,
                     block_start=int(start),
                     block_stop=int(stop),
-                    source_founder_rows=row_order,
-                    ambiguity=seg_details[segment],
-                    continuation_unverified=seg_continuation[segment],
-                    count_unverified=seg_verification[segment],
+                    source_founder_rows=tuple(row_order),
+                    ambiguity=tuple(ambiguity_table[i] for i in amb_idx),
+                    continuation_unverified=tuple(continuation_table[i] for i in cont_idx),
+                    count_unverified=tuple(count_table[i] for i in cnt_idx),
                     withheld_ambiguous_alleles=newly_hidden,
-                    r5_withheld_rows=np.flatnonzero(no_fill).tolist(),
+                    r5_withheld_rows=tuple(np.flatnonzero(no_fill).tolist()),
+                    ambiguity_indices=amb_idx,
+                    continuation_unverified_indices=cont_idx,
+                    count_unverified_indices=cnt_idx,
                 )
             )
     segments = tuple(
-        ReleaseSegment(
+        ReleaseSegment._from_frozen(
             positions=position,
             calls=call,
-            **cast(
-                "_ReleaseSegmentMetadata",
-                {
-                    key: tuple(value)
-                    if key
-                    in (
-                        "source_founder_rows",
-                        "ambiguity",
-                        CONTINUATION_UNVERIFIED,
-                        COUNT_UNVERIFIED,
-                        "r5_withheld_rows",
-                    )
-                    else value
-                    for key, value in meta.items()
-                },
-            ),
             first_position=int(position[0]),
             last_position=int(position[-1]),
             markers=len(position),
             called_alleles=int(np.count_nonzero(call >= 0)),
             missing_alleles=int(np.count_nonzero(call < 0)),
             withheld_unobserved_alleles=count,
+            **meta,
         )
         for (position, call), count, meta in zip(released, counts, metadata, strict=False)
     )
@@ -946,6 +938,9 @@ def release_founders(
             continuity_breaks=total_breaks,
             withheld_alleles=total_hidden,
         ),
+        ambiguity_records=tuple(ambiguity_table),
+        continuation_unverified_records=tuple(continuation_table),
+        count_unverified_records=tuple(count_table),
     )
 
 

@@ -26,9 +26,11 @@ __all__ = [
     "CONSENSUS_CENSUS_WINDOW", "KIND_ORDER", "BACKGROUND_COUNT_BAND", "HALF_CENSUS_WINDOW", "FAVOURABLE_CENSUS_WINDOW",
     "UNKNOWN_CENSUS_WINDOW", "TASK_WORKSPACE_BASE_BYTES", "SEARCH_GROWTH", "PARAMETER_PROVENANCE", "RACE_MIN_STARTS",
     "RACE_PROBE_ITERATIONS", "RACE_KEEP", "race_keep", "race_min_starts", "BATCH_START_ROUND",
+    "BATCH_TRIAL_MAX_STEPS", "BATCH_SNAPS_MAX_STEPS", "BATCH_SNAPS_MAX_CALLS",
     "TIED_MOVE_MAX_CANDIDATES", "SNAP_MAX_ITERATIONS", "TRAJECTORY_SELECTION_CAP",
     "BANK_COMPLETION_ROW_FACTOR", "BANK_MAX_ROWS_FACTOR", "BANK_MAX_ROWS_FLOOR",
     "BANK_FIT_K_FACTOR", "BANK_FIT_K_EXTRA", "BANK_TIE_SET_CAP", "BANK_MAX_SOURCES", "SEARCH_MAX_STARTS",
+    "search_peak_founders",
 ]
 
 
@@ -270,6 +272,9 @@ RACE_KEEP = 16
 
 # O(K^3 log K) whole-stage scaling caps and batched-halving gate (all reported when hit).
 BATCH_START_ROUND = 2
+BATCH_TRIAL_MAX_STEPS = 4
+BATCH_SNAPS_MAX_STEPS = 4
+BATCH_SNAPS_MAX_CALLS = 32
 TIED_MOVE_MAX_CANDIDATES = 8
 SNAP_MAX_ITERATIONS = 32
 TRAJECTORY_SELECTION_CAP = 32
@@ -281,6 +286,15 @@ BANK_FIT_K_EXTRA = 8
 BANK_TIE_SET_CAP = 16
 BANK_MAX_SOURCES = 128
 SEARCH_MAX_STARTS = 16
+
+
+def search_peak_founders(k_base: int) -> int:
+    """Maximum panel founder count permitted for batched/bank growth from ``k_base`` founders.
+
+    Shared by candidate-bank joint-fit/neighbour-add capping, ``search_panel`` add/batch-add capping,
+    and ``block_task_bytes`` planning so grow-only ``WorkspaceBuffers`` match the governor debit.
+    """
+    return BANK_FIT_K_FACTOR * max(0, int(k_base)) + BANK_FIT_K_EXTRA
 
 
 def race_keep(k: int) -> int:
@@ -304,6 +318,15 @@ PARAMETER_PROVENANCE = {
     "BATCH_START_ROUND": (
         "Run exact single-step rounds 0..1 before activating batched-halving at round 2 (2 + O(log K) = O(log K) "
         "rounds), avoiding early overshoot basins while keeping over-split K=45->30 searches in <= 6 rounds."),
+    "BATCH_TRIAL_MAX_STEPS": (
+        "Maximum distinct batch sizes evaluated per _batch_trial call (4), keeping batched-halving O(1) fits per "
+        "round and O(log K) fits per search so whole-search context matching stays O(K^3 log K)."),
+    "BATCH_SNAPS_MAX_STEPS": (
+        "Maximum halving trials evaluated per _batch_snaps call (4), capping per-iteration cubic context-matching "
+        "evaluations to O(1) instead of O(log L_b) before falling back to the single snap."),
+    "BATCH_SNAPS_MAX_CALLS": (
+        "Maximum total _batch_snaps selection evaluations across one _context_snaps call (32), matching "
+        "SNAP_MAX_ITERATIONS and TRAJECTORY_SELECTION_CAP so each fit performs O(1) cubic matchings."),
     "TIED_MOVE_MAX_CANDIDATES": (
         "Maximum exact-objective tie evaluations in _tied_move (min(K, 8)); larger ties keep-current symmetrically "
         "in O(1) to keep fixed-K GEM within O(N L K^3 log K) across all rounds."),
@@ -350,7 +373,9 @@ PARAMETER_PROVENANCE = {
         "hits; certified codes are free. Unsolved starts rank optimistically. This declared screening approximation "
         "bounds cubic matching work at a constant allowance; smaller allowances lost more objective on constructed "
         "cases. It is not an error bound on selected panels."),
-    "MATCHING_SLACK": "Reduced-cost matching rounding allowance 1e-12 nats.",
+    "MATCHING_SLACK": (
+        "Relative reduced-cost matching rounding allowance 1e-12, scaled by "
+        "max(1, |dist[u]|, |edge_cost|, |height[u]|, |height[v]|)."),
     "LOG_RATIO_NEAR": "Dimensionless close-ratio boundary 0.5 for stable log-ratio evaluation.",
     "LANE_WIDTH": "Resource layout: 64 sample lanes per likelihood block.",
     "LANE_ALIGN": "Resource layout: multiples of 8 sample lanes retain vector work within each likelihood worker.",

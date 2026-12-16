@@ -10,6 +10,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from numba.typed import List
 
 from ...core.concurrency import ThreadSource, thread_count
 from .class_kernels import FAMILY_FAMILY
@@ -24,7 +25,8 @@ from .family_kernels import (
     screen_one,
     screen_shapes,
 )
-from .keys import _ranked, _top
+from .keys import _ranked, _top, _top_keyed
+from . import parameters as _rel_params
 from .parameters import FamilyParameters
 from .partition import _Partition
 from .support import _support
@@ -90,24 +92,89 @@ class _PairGains:
         return self.row(f).max(initial=-np.inf)
 
 
+def _half_screen_chunked(
+    part: _Partition,
+    uniq: np.ndarray,
+    lf: np.ndarray,
+    lg: np.ndarray,
+    w2: np.ndarray,
+    logpi: np.ndarray,
+    pi: np.ndarray,
+    budget: int,
+) -> np.ndarray:
+    """Bounded-RAM site-chunked ``half_screen`` over compacted unique families ``uniq``."""
+    n_u = len(uniq)
+    M = part.M
+    step = max(1, min(M, budget // max(1, n_u * 64)))
+    m_buf = np.empty((n_u, step), dtype=np.float64)
+    a_buf = np.empty((n_u, step, 9), dtype=np.float32)
+    y_buf = np.empty((n_u, step), dtype=np.float64)
+    Y_buf = np.empty((n_u, step, 3), dtype=np.float32)
+    everyone_u = np.arange(n_u, dtype=np.int64)
+    uniq_list = uniq.tolist()
+    ll_u = part.ll[uniq]
+    estimate = np.zeros(len(lf), dtype=np.float64)
+    tmp = np.empty(len(lf), dtype=np.float64) if M > step else None
+    for lo in range(0, M, step):
+        hi = min(M, lo + step)
+        w = hi - lo
+        if w == step:
+            m_w, a_w, y_w, Y_w = m_buf, a_buf, y_buf, Y_buf
+        else:
+            m_w = m_buf.ravel()[: n_u * w].reshape(n_u, w)
+            a_w = a_buf.ravel()[: n_u * w * 9].reshape(n_u, w, 9)
+            y_w = y_buf.ravel()[: n_u * w].reshape(n_u, w)
+            Y_w = Y_buf.ravel()[: n_u * w * 3].reshape(n_u, w, 3)
+        s_chunk = List([np.ascontiguousarray(part.S[f][lo:hi]) for f in uniq_list])
+        screen_shapes(s_chunk, everyone_u, w2[lo:hi], logpi[lo:hi], m_w, a_w, y_w, Y_w)
+        hb_w = y_w.sum(axis=1)
+        if lo == 0:
+            hb_w -= ll_u
+            half_screen(s_chunk, logpi[lo:hi], pi[lo:hi], y_w, Y_w, hb_w, lf, lg, estimate)
+        else:
+            assert tmp is not None
+            half_screen(s_chunk, logpi[lo:hi], pi[lo:hi], y_w, Y_w, hb_w, lf, lg, tmp)
+            estimate += tmp
+    return estimate
+
+
 def _agglomeration_entries(part: _Partition, first, second, gain, screen):
     """gain[first[t], second[t]] = the latent full-sib merge gain of the pair when positive and above its half-sib link
     gain, else -inf (pair_gains' comparison). The link is evaluated exactly only where its screen estimate is within the
     error bound of the full-sib gain (elsewhere the comparison is decided either way)."""
     first, second = np.asarray(first, dtype=np.int64), np.asarray(second, dtype=np.int64)
+    if not len(first):
+        return
     full = np.empty(len(first))
     full_sib_gains(part.S, part.ll, first, second, part.logpi, full)
     entry = np.full(len(first), -np.inf)
     positive = np.flatnonzero(full > part.parameters.gain_tolerance)
     if len(positive):
-        pi, y, Y, base = screen["pi"], screen["y"], screen["Y"], screen["half_base"]
-        estimate = np.empty(len(positive))
-        half_screen(part.S, part.logpi, pi, y, Y, base, first[positive], second[positive], estimate)
-        value = full[positive]
-        error = part.merge_error(first[positive], second[positive], estimate)
-        above, below = value > estimate + error, value < estimate - error
-        entry[positive[above]] = value[above]
-        unsure = positive[~(above | below)]
+        unsure = positive
+        if screen is not None:
+            if screen.get("chunked", False):
+                fp, sp = first[positive], second[positive]
+                uniq, inv = np.unique(np.concatenate((fp, sp)), return_inverse=True)
+                if len(positive) > 4 * len(uniq) and part.M > 0:
+                    lf = np.require(inv[: len(positive)], dtype=np.int64, requirements=("C", "W"))
+                    lg = np.require(inv[len(positive) :], dtype=np.int64, requirements=("C", "W"))
+                    estimate = _half_screen_chunked(
+                        part, uniq, lf, lg, screen["W2"], screen["logpi"], screen["pi"], screen["budget"]
+                    )
+                    value = full[positive]
+                    error = part.merge_error(fp, sp, estimate)
+                    above, below = value > estimate + error, value < estimate - error
+                    entry[positive[above]] = value[above]
+                    unsure = positive[~(above | below)]
+            else:
+                pi, y, Y, base = screen["pi"], screen["y"], screen["Y"], screen["half_base"]
+                estimate = np.empty(len(positive))
+                half_screen(part.S, part.logpi, pi, y, Y, base, first[positive], second[positive], estimate)
+                value = full[positive]
+                error = part.merge_error(first[positive], second[positive], estimate)
+                above, below = value > estimate + error, value < estimate - error
+                entry[positive[above]] = value[above]
+                unsure = positive[~(above | below)]
         if len(unsure):
             half = np.empty(len(unsure))
             half_sib_gains(
@@ -121,12 +188,154 @@ def _agglomeration_entries(part: _Partition, first, second, gain, screen):
     gain.put(first, second, entry)
 
 
+class _KeyTag:
+    """Mutable order-preserving integer tag updated in place when ``_KeyOrder`` rebalances."""
+
+    __slots__ = ("order",)
+
+    def __init__(self, order: int):
+        self.order = order
+
+
+class _KeyNode:
+    """Weight-balanced (scapegoat, alpha = 2/3) BST node for ``_KeyOrder``."""
+
+    __slots__ = ("key", "tag", "left", "right", "size")
+
+    def __init__(self, key, tag: _KeyTag):
+        self.key = key
+        self.tag = tag
+        self.left: _KeyNode | None = None
+        self.right: _KeyNode | None = None
+        self.size = 1
+
+
+def _key_rebuild(root: _KeyNode, lo: int, hi: int) -> _KeyNode:
+    """Rebuild subtree ``root`` as a perfectly balanced BST with strictly increasing tags in ``[lo, hi)``."""
+    nodes: list[_KeyNode] = []
+    stack: list[_KeyNode] = []
+    cur: _KeyNode | None = root
+    while cur is not None or stack:
+        while cur is not None:
+            stack.append(cur)
+            cur = cur.left
+        cur = stack.pop()
+        nodes.append(cur)
+        cur = cur.right
+
+    def _build(a: int, b: int, rlo: int, rhi: int) -> _KeyNode | None:
+        if a >= b:
+            return None
+        m = (a + b) >> 1
+        mid = (rlo + rhi) >> 1
+        node = nodes[m]
+        node.tag.order = mid
+        node.left = _build(a, m, rlo, mid)
+        node.right = _build(m + 1, b, mid + 1, rhi)
+        node.size = b - a
+        return node
+
+    rebuilt = _build(0, len(nodes), lo, hi)
+    assert rebuilt is not None
+    return rebuilt
+
+
+class _KeyOrder:
+    """Dynamic order-preserving integer labeling of distinct comparable keys.
+
+    Each distinct key is inserted once in O(log M) key comparisons; relabeling during scapegoat rebuilds is
+    O(M log M) amortized and preserves strict ordering across every previously issued ``_KeyTag``.
+    """
+
+    __slots__ = ("_root", "_bits")
+
+    def __init__(self, bits: int = 62):
+        self._root: _KeyNode | None = None
+        self._bits = bits
+
+    def tag(self, key) -> _KeyTag:
+        root = self._root
+        if root is None:
+            t = _KeyTag(1 << (self._bits - 1))
+            self._root = _KeyNode(key, t)
+            return t
+        path: list[tuple[_KeyNode, bool, int, int]] = []
+        cur: _KeyNode | None = root
+        lo = 0
+        hi = 1 << self._bits
+        while cur is not None:
+            ck = cur.key
+            if key < ck:
+                path.append((cur, True, lo, hi))
+                hi = cur.tag.order
+                cur = cur.left
+            elif key > ck:
+                path.append((cur, False, lo, hi))
+                lo = cur.tag.order + 1
+                cur = cur.right
+            else:
+                return cur.tag
+        new_tag = _KeyTag((lo + hi) >> 1 if lo < hi else lo)
+        new_node = _KeyNode(key, new_tag)
+        parent, went_left, _, _ = path[-1]
+        if went_left:
+            parent.left = new_node
+        else:
+            parent.right = new_node
+        rebuild_idx: int | None = len(path) - 1 if lo >= hi else None
+        for i, entry in enumerate(path):
+            node = entry[0]
+            node.size += 1
+            if rebuild_idx is None or i < rebuild_idx:
+                lsz = node.left.size if node.left is not None else 0
+                rsz = node.right.size if node.right is not None else 0
+                if 3 * (lsz if lsz >= rsz else rsz) > 2 * node.size:
+                    rebuild_idx = i
+        if rebuild_idx is not None:
+            while rebuild_idx >= 0:
+                rnode, _, rlo, rhi = path[rebuild_idx]
+                if rhi - rlo >= 4 * rnode.size:
+                    break
+                rebuild_idx -= 1
+            if rebuild_idx < 0:
+                min_bits = self._root.size.bit_length() * 2 + 4
+                while self._bits < min_bits:
+                    self._bits += 16
+                self._root = _key_rebuild(self._root, 0, 1 << self._bits)
+            else:
+                rnode, _, rlo, rhi = path[rebuild_idx]
+                rebuilt = _key_rebuild(rnode, rlo, rhi)
+                if rebuild_idx == 0:
+                    self._root = rebuilt
+                else:
+                    pnode, pleft, _, _ = path[rebuild_idx - 1]
+                    if pleft:
+                        pnode.left = rebuilt
+                    else:
+                        pnode.right = rebuilt
+        return new_tag
+
+
+def _rank_gt(a: tuple[_KeyTag, _KeyTag, int, int], b: tuple[_KeyTag, _KeyTag, int, int]) -> bool:
+    a0 = a[0].order
+    b0 = b[0].order
+    if a0 != b0:
+        return a0 > b0
+    a1 = a[1].order
+    b1 = b[1].order
+    if a1 != b1:
+        return a1 > b1
+    if a[2] != b[2]:
+        return a[2] > b[2]
+    return a[3] > b[3]
+
+
 class _BandNode:
-    """AVL node keyed by ``(gain, f, g, vf, vg)`` caching the subtree's best canonical ``(pair_key, -f, -g)``."""
+    """AVL node keyed by ``(gain, f, g, vf, vg)`` caching the subtree's best ``(tag_hi, tag_lo, -f, -g)`` rank."""
 
     __slots__ = ("v", "f", "g", "vf", "vg", "key", "rank", "best", "left", "right", "height")
 
-    def __init__(self, v: float, f: int, g: int, vf: int, vg: int, rank):
+    def __init__(self, v: float, f: int, g: int, vf: int, vg: int, rank: tuple[_KeyTag, _KeyTag, int, int]):
         self.v = v
         self.f = f
         self.g = g
@@ -147,9 +356,9 @@ def _band_pull(node: _BandNode) -> None:
     rh = right.height if right is not None else 0
     node.height = (lh if lh >= rh else rh) + 1
     best = node
-    if left is not None and left.best.rank > best.rank:
+    if left is not None and _rank_gt(left.best.rank, best.rank):
         best = left.best
-    if right is not None and right.best.rank > best.rank:
+    if right is not None and _rank_gt(right.best.rank, best.rank):
         best = right.best
     node.best = best
 
@@ -262,10 +471,10 @@ def _band_suffix_best(root: _BandNode | None, bound: float) -> _BandNode | None:
     cur = root
     while cur is not None:
         if cur.v >= bound:
-            if best is None or cur.rank > best.rank:
+            if best is None or _rank_gt(cur.rank, best.rank):
                 best = cur
             right = cur.right
-            if right is not None and right.best.rank > best.rank:
+            if right is not None and _rank_gt(right.best.rank, best.rank):
                 best = right.best
             cur = cur.left
         else:
@@ -294,6 +503,19 @@ def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None
         if alive[fi] and alive[gi]
     ]
     heapq.heapify(rest_heap)
+    key_order = _KeyOrder()
+    fam_tag: list[_KeyTag | None] = [None] * N
+    fam_tag_ver = [-1] * N
+
+    def get_tag(fi: int) -> _KeyTag:
+        vf = ver[fi]
+        if fam_tag_ver[fi] != vf:
+            fam_tag[fi] = key_order.tag(part.key(fi))
+            fam_tag_ver[fi] = vf
+        tag = fam_tag[fi]
+        assert tag is not None
+        return tag
+
     band_root: _BandNode | None = None
     while True:
         while band_root is not None:
@@ -324,7 +546,10 @@ def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None
             _, f, _, g, _ = pulled[0]
         else:
             for nv, rf, rvf, rg, rvg in pulled:
-                band_root = _band_insert(band_root, _BandNode(-nv, rf, rg, rvf, rvg, (part.pair_key(rf, rg), -rf, -rg)))
+                tf = get_tag(rf)
+                tg = get_tag(rg)
+                rank = (tf, tg, -rf, -rg) if tf.order >= tg.order else (tg, tf, -rf, -rg)
+                band_root = _band_insert(band_root, _BandNode(-nv, rf, rg, rvf, rvg, rank))
             f = g = -1
             while band_root is not None:
                 win = _band_suffix_best(band_root, bound)
@@ -372,15 +597,53 @@ def _agglomerate(part: _Partition):
     gain = _PairGains(N)
     W = np.ascontiguousarray((part.logpi[:, :, None] + part.logpi[:, None, :]).reshape(M, 9))
     W2 = W / 2
-    m, A = np.empty((N, M)), np.empty((N, M, 9), dtype=np.float32)
-    y, Y = np.empty((N, M)), np.empty((N, M, 3), dtype=np.float32)
-    screen_shapes(part.S, part.everyone, W2, part.logpi, m, A, y, Y)
-    full_base = m.sum(axis=1) - part.ll[:N]
-    screen = dict(pi=np.exp(part.logpi), y=y, Y=Y, half_base=y.sum(axis=1) - part.ll[:N])
-    # The screen writes directly into the packed table. Replace each bounded batch by exact gains (or -inf)
-    # before the search starts; batching changes storage only, never arithmetic or candidate selection.
-    thread_count(part.threads)
-    screen_all(part.S, W, m, A, full_base, N, part.parameters.screen_tile, gain.values)
+    budget = max(1, int(_rel_params.ANCESTRY_CHUNK_BYTES))
+    chunked = N > 0 and M > 0 and N * M * 64 > budget
+    if chunked:
+        # AUDIT-05:153: bound 1-source screen buffers A, Y, m, y (64 N M) to ANCESTRY_CHUNK_BYTES by summing the
+        # additive site-chunk full-sib screen, then releasing the scratch before the pair-batch & merge loops.
+        logpi_c = np.ascontiguousarray(part.logpi)
+        step = max(1, min(M, budget // max(1, N * 64)))
+        m_buf = np.empty((N, step), dtype=np.float64)
+        a_buf = np.empty((N, step, 9), dtype=np.float32)
+        y_buf = np.empty((N, step), dtype=np.float64)
+        Y_buf = np.empty((N, step, 3), dtype=np.float32)
+        chunk_gain = np.empty_like(gain.values) if M > step else None
+        ll_n = part.ll[:N]
+        for s_lo in range(0, M, step):
+            thread_count(part.threads)
+            s_hi = min(M, s_lo + step)
+            w = s_hi - s_lo
+            if w == step:
+                m_w, a_w, y_w, Y_w = m_buf, a_buf, y_buf, Y_buf
+            else:
+                m_w = m_buf.ravel()[: N * w].reshape(N, w)
+                a_w = a_buf.ravel()[: N * w * 9].reshape(N, w, 9)
+                y_w = y_buf.ravel()[: N * w].reshape(N, w)
+                Y_w = Y_buf.ravel()[: N * w * 3].reshape(N, w, 3)
+            s_chunk = List([np.ascontiguousarray(part.S[f][s_lo:s_hi]) for f in range(N)])
+            screen_shapes(s_chunk, part.everyone, W2[s_lo:s_hi], logpi_c[s_lo:s_hi], m_w, a_w, y_w, Y_w)
+            fb_w = m_w.sum(axis=1)
+            if s_lo == 0:
+                fb_w -= ll_n
+                screen_all(s_chunk, W[s_lo:s_hi], m_w, a_w, fb_w, N, part.parameters.screen_tile, gain.values)
+            else:
+                assert chunk_gain is not None
+                screen_all(s_chunk, W[s_lo:s_hi], m_w, a_w, fb_w, N, part.parameters.screen_tile, chunk_gain)
+                gain.values += chunk_gain
+        del m_buf, a_buf, y_buf, Y_buf, m_w, a_w, y_w, Y_w, s_chunk, chunk_gain
+        screen = dict(chunked=True, W2=W2, logpi=logpi_c, pi=np.ascontiguousarray(np.exp(logpi_c)), budget=budget)
+        m = A = y = Y = full_base = None
+    else:
+        m, A = np.empty((N, M)), np.empty((N, M, 9), dtype=np.float32)
+        y, Y = np.empty((N, M)), np.empty((N, M, 3), dtype=np.float32)
+        screen_shapes(part.S, part.everyone, W2, part.logpi, m, A, y, Y)
+        full_base = m.sum(axis=1) - part.ll[:N]
+        screen = dict(pi=np.exp(part.logpi), y=y, Y=Y, half_base=y.sum(axis=1) - part.ll[:N])
+        # The screen writes directly into the packed table. Replace each bounded batch by exact gains (or -inf)
+        # before the search starts; batching changes storage only, never arithmetic or candidate selection.
+        thread_count(part.threads)
+        screen_all(part.S, W, m, A, full_base, N, part.parameters.screen_tile, gain.values)
     for lo in range(0, len(gain.values), part.parameters.pair_batch):
         thread_count(part.threads)
         hi = min(len(gain.values), lo + part.parameters.pair_batch)
@@ -392,15 +655,24 @@ def _agglomerate(part: _Partition):
         gain.values[lo:hi] = -np.inf
         _agglomeration_entries(part, first, second, gain, screen)
 
-    def _update_screened(f, others, low, high):
-        screen_shapes(part.S, np.asarray([f], dtype=np.int64), W2, part.logpi, m, A, y, Y)
-        full_base[f] = m[f].sum() - part.ll[f]
-        screen["half_base"][f] = y[f].sum() - part.ll[f]
-        estimate = np.empty(len(others))
-        screen_one(part.S, W, m, A, full_base, f, others, estimate)
-        gain.put(low, high, -np.inf)
-        candidates = estimate > -part.merge_error(low, high, estimate)
-        _agglomeration_entries(part, low[candidates], high[candidates], gain, screen)
+    if chunked:
+        def _update_screened(f, others, low, high):
+            # Exact full-sib/half-sib evaluation on the merged row avoids retaining 64 N M screen arrays or
+            # recomputing 18 exp()/site screen_shapes for every other family on each merge (same O(|others| M)).
+            gain.put(low, high, -np.inf)
+            _agglomeration_entries(part, low, high, gain, None)
+    else:
+        assert m is not None and A is not None and y is not None and Y is not None and full_base is not None
+
+        def _update_screened(f, others, low, high):
+            screen_shapes(part.S, np.asarray([f], dtype=np.int64), W2, part.logpi, m, A, y, Y)
+            full_base[f] = m[f].sum() - part.ll[f]
+            screen["half_base"][f] = y[f].sum() - part.ll[f]
+            estimate = np.empty(len(others))
+            screen_one(part.S, W, m, A, full_base, f, others, estimate)
+            gain.put(low, high, -np.inf)
+            candidates = estimate > -part.merge_error(low, high, estimate)
+            _agglomeration_entries(part, low[candidates], high[candidates], gain, screen)
 
     _agglomerate_loop(part, gain, _update_screened)
 
@@ -423,7 +695,34 @@ def _agglomerate_classes(part: _Partition):
     _agglomerate_loop(part, gain, _update_classed)
 
 
-def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool, *, excluded: set[int] | None = None):
+def _ancestor_families(part: _Partition, seeds) -> set[int]:
+    """Return ``seeds`` and every live ancestor family that can reach a seed through sequenced parent slots."""
+    seen = {int(f) for f in seeds}
+    stack = list(seen)
+    slots = part.slots
+    of = part.of
+    while stack:
+        cur = stack.pop()
+        for par in slots[cur]:
+            pi = int(par)
+            if pi >= 0:
+                pf = int(of[pi])
+                if pf not in seen:
+                    seen.add(pf)
+                    stack.append(pf)
+    return seen
+
+
+def _offer_gain(
+    part: _Partition,
+    f: int,
+    k: int,
+    p: int,
+    member: bool,
+    *,
+    excluded: set[int] | None = None,
+    blocked_included: bool = False,
+):
     """(gain, target) of filling family f's free slot k with sample p on the current partition: for a member, p
     first moves to its best other placement (target; -1 a new family). None when the offer no longer applies."""
     other = int(part.slots[f][1 - k])
@@ -433,13 +732,14 @@ def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool, *, exclu
         rest = part.member_parent(f)[p]
         # Exclude families descending from members[f] \ {p} so placing p as parent of f stays acyclic (A10-B07).
         # targets(p, exclude) also removes blocked_for(p), so unioning blocked_for over all members[f] (a single
-        # O(N) traversal independent of p) yields the exact same candidate set.
+        # O(N) traversal independent of p) yields the exact same candidate set and lets targets skip blocked_for(p).
         if excluded is None:
             exclude = part.blocked_for_any(part.members[f])
             exclude.add(int(f))
+            blocked_included = True
         else:
             exclude = excluded
-        out_gain, target = part.best_placement(p, exclude=exclude)
+        out_gain, target = part.best_placement(p, exclude=exclude, blocked_included=blocked_included)
         return (rest - part.ll[f]) + (out_gain - part.leave_gain(p)), target
     if part.of[p] == f:
         return None
@@ -471,6 +771,7 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
     part.sync_leave(movers)
     part.prefetch_near_best(movers)
     offers = []
+    excl_cache: dict[int, set[int]] = {}
     for f in open_families:
         k = int(np.flatnonzero(part.slots[f] == -1)[0])
         other = int(part.slots[f][1 - k])
@@ -489,18 +790,28 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
         if len(part.members[f]) >= 2:
             excluded = part.blocked_for_any(part.members[f])
             excluded.add(int(f))
+            excl_cache[int(f)] = excluded
             for p in part.members[f]:
-                gain, _ = _offer_gain(part, int(f), k, p, True, excluded=excluded)
+                gain, _ = _offer_gain(part, int(f), k, p, True, excluded=excluded, blocked_included=True)
                 offers.append((float(gain), int(f), k, p, True))
-    family_key = {int(f): part.key(f) for f in part.live()}
+    live_ids = [int(f) for f in part.live()]
+    family_key = {f: part.key(f) for f in live_ids}
+    ordered_fams = sorted(live_ids, key=lambda f: family_key[f])
+    fam_rank: dict[int, int] = {}
+    rk = 0
+    for i, f in enumerate(ordered_fams):
+        if i and family_key[f] != family_key[ordered_fams[i - 1]]:
+            rk += 1
+        fam_rank[f] = rk
     offers = _ranked(
         offers,
         tolerance=part.parameters.gain_tolerance,
-        key=lambda offer: (part.evidence_rank[offer[3]], family_key[offer[1]]),
+        key=lambda offer: (part.evidence_rank[offer[3]], fam_rank[offer[1]]),
     )
+    # At most N offers have member=True (one per sample across disjoint families), so blocked_for_any is O(N) per
+    # miss and O(N^2) worst-case total. Selective ancestor-family invalidation (T2-48) keeps excl_cache entries whose
+    # reachable family set cannot change instead of wiping the whole cache on every accepted assignment.
     changed, used_f, used_p = 0, set(), set()
-    excl_clock = -1
-    excl_cache: dict[int, set[int]] = {}
     for ranked, f, k, p, member in offers:
         if ranked <= penalty or f in used_f or p in used_p or not part.members[f]:
             continue
@@ -508,21 +819,29 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
             continue
         excluded = None
         if member:
-            if excl_clock != part.clock:
-                excl_cache.clear()
-                excl_clock = part.clock
+            if part.of[p] != f or len(part.members[f]) < 2:
+                continue
             excluded = excl_cache.get(f)
             if excluded is None:
                 excluded = part.blocked_for_any(part.members[f])
                 excluded.add(int(f))
                 excl_cache[f] = excluded
-        current = _offer_gain(part, f, k, p, member, excluded=excluded)
+        current = _offer_gain(part, f, k, p, member, excluded=excluded, blocked_included=member)
         if current is None or not current[0] > penalty:
             continue
+        # Record ancestor families of vertices whose outgoing family-DAG edges change, before mutating part.
+        invalid: set[int] = set()
+        if excl_cache:
+            if member:
+                dst_req = int(current[1])
+                invalid = _ancestor_families(part, (f,) if dst_req < 0 else (f, dst_req))
+            else:
+                invalid = _ancestor_families(part, (int(part.of[p]),))
         undo = None
+        moved_dst: int | None = None
         if member:
             undo = f
-            part.move(p, current[1])
+            moved_dst = int(part.move(p, current[1]))
         part.slots[f][k] = p
         if not part.acyclic_with_parent(f, p):
             part.slots[f][k] = -1
@@ -531,13 +850,25 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
             continue
         part.ll[f] = part.score(f)
         part.touch(f)
+        for q in invalid:
+            excl_cache.pop(q, None)
+        excl_cache.pop(f, None)
+        if moved_dst is not None:
+            excl_cache.pop(moved_dst, None)
         used_f.add(f)
         used_p.add(p)
         changed += 1
     return changed
 
 
-_EMPTY_SET: frozenset[int] = frozenset()
+def _mask_to_indices(mask: int) -> list[int]:
+    """Extract set bit positions of a non-negative integer bitmask in ascending order."""
+    out: list[int] = []
+    while mask:
+        lsb = mask & -mask
+        out.append(lsb.bit_length() - 1)
+        mask ^= lsb
+    return out
 
 
 def _pick_sparse_move(part: _Partition, candidates: np.ndarray, cand_fams: list[list[int]], leave: np.ndarray, tol: float):
@@ -589,16 +920,23 @@ def _moves(part: _Partition) -> int:
     sweep, until no move gains more than the tolerance. Ties go to content keys (_top), so the moves do not depend
     on sample names or input order.
 
-    Every sample's leave gain is kept exactly, and its join gains as the screen's estimates (_Partition.estimate,
-    within their error bound of the exact gains): a move changes only its two families, so only their rows are
-    estimated again. After the first move, per-sample lazy max-heaps avoid scanning the full (N, F) estimate matrix
-    on every move, preserving exact candidate selection in O(N^2 log F) instead of O(N^2 F)."""
+    Every sample's leave gain is kept exactly, and its join gains start as the screen's estimates
+    (``_Partition.estimate``, within their error bound of the exact gains): a move changes only its two families, so
+    only their rows are estimated again. After the first move, each ``(sample, family, version)`` transitions out of
+    its per-sample lazy screened max-heap into a persistent per-sample lazy exact max-heap and AVL tie-band (with
+    order-preserving integer key tags) at most once when evaluated by ``sync_pairs``, avoiding repeated cutoff
+    pop/re-heapify thrashing while preserving exact candidate selection and tie-breaking. Blocked ancestor sets and
+    deferred blocked pairs use memoized integer bitmasks; parent-adding moves never re-push deferred pairs.
+    """
     N = part.N
     if N <= 0:
         return 0
     tol = part.parameters.gain_tolerance
+    classed = part.class_prior is not None
     solo = part.solo
+    join = part.join
     of = part.of
+    slots = part.slots
     max_abs_solo = float(np.abs(solo).max())
     thread_count(part.threads)
     live = part.live()
@@ -606,124 +944,312 @@ def _moves(part: _Partition) -> int:
     part.sync_leave(part.everyone)
     leave = part.leave
 
-    heaps: list[list[tuple[float, int, int]]] | None = None
-    is_live = np.zeros(N, dtype=np.bool_)
-    fam_ver = np.zeros(N, dtype=np.int64)
+    screen_heap: list[list[tuple[float, int, int]]] | None = None
+    exact_heap: list[list[tuple[float, int, int]]] | None = None
+    exact_band: list[_BandNode | None] | None = None
+    key_order = _KeyOrder()
+    fam_tag: list[_KeyTag | None] = [None] * N
+    fam_tag_ver = [-1] * N
+    is_live = [False] * N
+    fam_ver = [0] * N
+    of_list = [int(x) for x in of.tolist()]
     fam_max_abs = np.zeros(N, dtype=np.float64)
-    blocked_set: list[set[int] | frozenset[int]] = [_EMPTY_SET for _ in range(N)]
-    blocked_valid = np.zeros(N, dtype=np.bool_)
-    deferred_blocked: list[list[int]] = [[] for _ in range(N)]
-    top_est = np.empty(N, dtype=np.float64)
+    fam_raw_max = np.zeros(N, dtype=np.float64)
+    fam_max_arg = [-1] * N
+    fam_max_dirty = np.zeros(N, dtype=np.bool_)
+    blocked_mask = [0] * N
+    blocked_valid = [False] * N
+    deferred_screen_mask = [0] * N
+    deferred_exact_mask = [0] * N
+    top_u = np.full(N, -np.inf, dtype=np.float64)
+    top_ex = np.full(N, -np.inf, dtype=np.float64)
 
-    def get_blocked(g: int) -> set[int] | frozenset[int]:
+    def get_tag(fi: int) -> _KeyTag:
+        vf = fam_ver[fi]
+        if fam_tag_ver[fi] != vf:
+            fam_tag[fi] = key_order.tag(part.key(fi))
+            fam_tag_ver[fi] = vf
+        tag = fam_tag[fi]
+        assert tag is not None
+        return tag
+
+    def get_blocked_mask(g: int) -> int:
         if blocked_valid[g]:
-            return blocked_set[g]
-        blocked_valid[g] = True
-        if part.slots[g, 0] < 0 and part.slots[g, 1] < 0:
-            blocked_set[g] = _EMPTY_SET
-        else:
-            blocked_set[g] = part.blocked(g)
-        return blocked_set[g]
+            return blocked_mask[g]
+        stack = [g]
+        while stack:
+            cur = stack[-1]
+            if blocked_valid[cur]:
+                stack.pop()
+                continue
+            p0 = int(slots[cur, 0])
+            p1 = int(slots[cur, 1])
+            f0 = of_list[p0] if p0 >= 0 else -1
+            f1 = of_list[p1] if p1 >= 0 else -1
+            need = False
+            if f0 >= 0 and not blocked_valid[f0]:
+                stack.append(f0)
+                need = True
+            if f1 >= 0 and not blocked_valid[f1]:
+                stack.append(f1)
+                need = True
+            if need:
+                continue
+            mask = 0
+            if p0 >= 0:
+                mask |= (1 << p0) | blocked_mask[f0]
+            if p1 >= 0:
+                mask |= (1 << p1) | blocked_mask[f1]
+            blocked_mask[cur] = mask
+            blocked_valid[cur] = True
+            stack.pop()
+        return blocked_mask[g]
 
-    def update_fam_max(g: int) -> None:
+    def init_fam_max(g: int) -> None:
         row = part.estimate[g]
         fin = np.isfinite(row)
         if part.members[g]:
             fin[part.members[g]] = False
-        fam_max_abs[g] = float(np.abs(row[fin]).max()) if fin.any() else 0.0
+        if not fin.any():
+            fam_raw_max[g] = 0.0
+            fam_max_abs[g] = 0.0
+            fam_max_arg[g] = -1
+            fam_max_dirty[g] = False
+            return
+        abs_vals = np.where(fin, np.abs(row), -1.0)
+        arg = int(np.argmax(abs_vals))
+        raw = float(abs_vals[arg])
+        fam_raw_max[g] = raw
+        mask = get_blocked_mask(g)
+        if not mask or not ((mask >> arg) & 1):
+            fam_max_abs[g] = raw
+            fam_max_arg[g] = arg
+            fam_max_dirty[g] = False
+            return
+        abs_vals[_mask_to_indices(mask)] = -1.0
+        arg2 = int(np.argmax(abs_vals))
+        val2 = float(abs_vals[arg2])
+        if val2 < 0.0:
+            fam_max_abs[g] = 0.0
+            fam_max_arg[g] = -1
+        else:
+            fam_max_abs[g] = val2
+            fam_max_arg[g] = arg2
+        fam_max_dirty[g] = False
+
+    def get_max_est(live_arr: np.ndarray) -> float:
+        if not len(live_arr):
+            return 0.0
+        dirty_mask = fam_max_dirty[live_arr]
+        if not dirty_mask.any():
+            return float(fam_max_abs[live_arr].max())
+        clean = live_arr[~dirty_mask]
+        best = float(fam_max_abs[clean].max()) if len(clean) else 0.0
+        dirty_fams = live_arr[dirty_mask]
+        over = dirty_fams[fam_raw_max[dirty_fams] > best]
+        if len(over):
+            order = over[np.argsort(-fam_raw_max[over], kind="stable")]
+            for gf in order.tolist():
+                if fam_raw_max[gf] <= best:
+                    break
+                init_fam_max(gf)
+                if fam_max_abs[gf] > best:
+                    best = float(fam_max_abs[gf])
+        return best
 
     def push_family(g: int) -> None:
-        assert heaps is not None
-        vg = int(fam_ver[g])
-        row = part.estimate[g]
+        assert screen_heap is not None and exact_heap is not None
+        vg = fam_ver[g]
+        target_heaps = exact_heap if classed else screen_heap
+        row = join[g] if classed else part.estimate[g]
         fin = np.isfinite(row)
         if part.members[g]:
             fin[part.members[g]] = False
         s_idx = np.flatnonzero(fin)
         if len(s_idx):
             for s, v in zip(s_idx.tolist(), row[s_idx].tolist(), strict=True):
-                heapq.heappush(heaps[s], (-v, g, vg))
+                heapq.heappush(target_heaps[s], (-v, g, vg))
+
+    def clean_exact_top(s: int, own_s: int) -> float:
+        assert exact_heap is not None and exact_band is not None
+        root = exact_band[s]
+        top_b = -np.inf
+        if root is not None:
+            while root is not None:
+                hi_node = _band_max(root)
+                hf = hi_node.f
+                if not is_live[hf] or hi_node.vf != fam_ver[hf] or hf == own_s:
+                    root = _band_delete(root, hi_node.key)
+                    continue
+                if (get_blocked_mask(hf) >> s) & 1:
+                    root = _band_delete(root, hi_node.key)
+                    deferred_exact_mask[hf] |= 1 << s
+                    continue
+                top_b = hi_node.v
+                break
+            exact_band[s] = root
+        eh = exact_heap[s]
+        top_h = -np.inf
+        while eh:
+            nv, gf, vg = eh[0]
+            if not is_live[gf] or vg != fam_ver[gf] or gf == own_s:
+                heapq.heappop(eh)
+                continue
+            if (get_blocked_mask(gf) >> s) & 1:
+                heapq.heappop(eh)
+                deferred_exact_mask[gf] |= 1 << s
+                continue
+            top_h = -nv
+            break
+        return top_b if top_b >= top_h else top_h
 
     changed = 0
     for _ in range(N):
         thread_count(part.threads)
         live = part.live()
-        if heaps is None:
+        if screen_heap is None:
             estimate = part.estimate[live].T.copy()
             excluded = of[:, None] == live[None, :]
-            for j, g in enumerate(live.tolist()):
-                blk = get_blocked(g)
-                if blk:
-                    excluded[list(blk), j] = True
+            for j, gf in enumerate(live.tolist()):
+                mask = get_blocked_mask(gf)
+                if mask:
+                    excluded[_mask_to_indices(mask), j] = True
             estimate[excluded] = -np.inf
             finite = estimate[np.isfinite(estimate)]
-            error = part.screen_error(
-                2 * float(np.abs(part.ll[live]).max()) + max_abs_solo + (float(np.abs(finite).max()) if len(finite) else 0.0)
+            error = (
+                0.0
+                if classed
+                else part.screen_error(
+                    2 * float(np.abs(part.ll[live]).max())
+                    + max_abs_solo
+                    + (float(np.abs(finite).max()) if len(finite) else 0.0)
+                )
             )
-            top_est[:] = estimate.max(axis=1)
+            top_u[:] = estimate.max(axis=1)
+            top_ex[:] = -np.inf
         else:
-            max_est = float(fam_max_abs[live].max()) if len(live) else 0.0
-            error = part.screen_error(2 * float(np.abs(part.ll[live]).max()) + max_abs_solo + max_est)
+            error = (
+                0.0
+                if classed
+                else part.screen_error(2 * float(np.abs(part.ll[live]).max()) + max_abs_solo + get_max_est(live))
+            )
             for s in range(N):
-                h = heaps[s]
-                own_s = int(of[s])
-                top_v = -np.inf
-                while h:
-                    nv, gf, vg = h[0]
-                    if not is_live[gf] or vg != fam_ver[gf] or gf == own_s:
-                        heapq.heappop(h)
-                        continue
-                    if s in get_blocked(gf):
-                        heapq.heappop(h)
-                        deferred_blocked[gf].append(s)
-                        continue
-                    top_v = -nv
-                    break
-                top_est[s] = top_v
+                own_s = of_list[s]
+                if not classed:
+                    h = screen_heap[s]
+                    top_v = -np.inf
+                    while h:
+                        nv, gf, vg = h[0]
+                        if not is_live[gf] or vg != fam_ver[gf] or gf == own_s:
+                            heapq.heappop(h)
+                            continue
+                        if (get_blocked_mask(gf) >> s) & 1:
+                            heapq.heappop(h)
+                            deferred_screen_mask[gf] |= 1 << s
+                            continue
+                        top_v = -nv
+                        break
+                    top_u[s] = top_v
+                top_ex[s] = clean_exact_top(s, own_s)
 
-        low = np.maximum(solo, top_est - error)
-        upper = leave + np.maximum(solo, top_est + error)
+        low = np.maximum(solo, np.maximum(top_ex, top_u - error))
+        upper = leave + np.maximum(solo, np.maximum(top_ex, top_u + error))
         lower = leave + low - tol
         candidates = np.flatnonzero((upper >= float(lower.max()) - tol) & (upper > tol))
         if not len(candidates):
             break
 
-        cand_fams: list[list[int]] = [[] for _ in range(len(candidates))]
-        if heaps is None:
+        if screen_heap is None:
+            cand_fams: list[list[int]] = [[] for _ in range(len(candidates))]
             rows, cols = np.nonzero(estimate[candidates] + error >= (low[candidates] - tol)[:, None])
             live_list = live.tolist()
             for r_i, c_i in zip(rows.tolist(), cols.tolist(), strict=True):
                 cand_fams[r_i].append(live_list[c_i])
+            picked = _pick_sparse_move(part, candidates, cand_fams, leave, tol)
         else:
-            for ci, c_i in enumerate(candidates.tolist()):
-                low_c = float(low[c_i])
-                slack = 4.0 * float(np.spacing(max(abs(low_c), abs(float(error)), 1.0)))
-                cutoff = low_c - tol - error - slack
-                h = heaps[c_i]
-                own_c = int(of[c_i])
-                kept: list[tuple[float, int, int]] = []
-                fams_c = cand_fams[ci]
-                seen_g: set[int] = set()
-                while h and -h[0][0] >= cutoff:
-                    item = heapq.heappop(h)
-                    nv, gf, vg = item
-                    if not is_live[gf] or vg != fam_ver[gf] or gf == own_c or gf in seen_g:
+            assert exact_heap is not None and exact_band is not None
+            cand_list = candidates.tolist()
+            if not classed:
+                sync_fams: list[int] = []
+                sync_samples: list[int] = []
+                sync_vers: list[int] = []
+                for c_i in cand_list:
+                    h = screen_heap[c_i]
+                    if not h:
                         continue
-                    if c_i in get_blocked(gf):
-                        deferred_blocked[gf].append(c_i)
-                        continue
-                    seen_g.add(gf)
-                    kept.append(item)
-                    if -nv + error >= low_c - tol:
-                        fams_c.append(gf)
-                if len(kept) > len(h):
-                    h.extend(kept)
-                    heapq.heapify(h)
+                    low_c = float(low[c_i])
+                    slack = 4.0 * float(np.spacing(max(abs(low_c), abs(float(error)), 1.0)))
+                    cutoff = low_c - tol - error - slack
+                    own_c = of_list[c_i]
+                    while h and -h[0][0] >= cutoff:
+                        _, gf, vg = heapq.heappop(h)
+                        if not is_live[gf] or vg != fam_ver[gf] or gf == own_c:
+                            continue
+                        if (get_blocked_mask(gf) >> c_i) & 1:
+                            deferred_screen_mask[gf] |= 1 << c_i
+                            continue
+                        sync_fams.append(gf)
+                        sync_samples.append(c_i)
+                        sync_vers.append(vg)
+                if sync_fams:
+                    part.sync_pairs(sync_fams, sync_samples)
+                    for gf, s, vg in zip(sync_fams, sync_samples, sync_vers, strict=True):
+                        jv = float(join[gf, s])
+                        if math.isfinite(jv):
+                            heapq.heappush(exact_heap[s], (-jv, gf, vg))
+                            if jv > top_ex[s]:
+                                top_ex[s] = jv
+            eligible = np.full(len(cand_list), -np.inf, dtype=np.float64)
+            targets = np.full(len(cand_list), -1, dtype=np.int64)
+            for ci, c_i in enumerate(cand_list):
+                sc = float(solo[c_i])
+                m_ex = float(top_ex[c_i])
+                best = sc if sc >= m_ex else m_ex
+                lc = float(leave[c_i])
+                if lc + best <= tol:
+                    continue
+                if sc >= best - tol:
+                    tgt, best_join = -1, sc
                 else:
-                    for item in kept:
-                        heapq.heappush(h, item)
+                    cut = best - tol
+                    eh = exact_heap[c_i]
+                    root = exact_band[c_i]
+                    own_c = of_list[c_i]
+                    while eh and -eh[0][0] >= cut:
+                        nv, gf, vg = heapq.heappop(eh)
+                        if not is_live[gf] or vg != fam_ver[gf] or gf == own_c:
+                            continue
+                        if (get_blocked_mask(gf) >> c_i) & 1:
+                            deferred_exact_mask[gf] |= 1 << c_i
+                            continue
+                        tg = get_tag(gf)
+                        root = _band_insert(root, _BandNode(-nv, gf, 0, vg, 0, (tg, tg, -gf, 0)))
+                    tgt, best_join = -1, sc
+                    while root is not None:
+                        win = _band_suffix_best(root, cut)
+                        if win is None:
+                            break
+                        wf = win.f
+                        if not is_live[wf] or win.vf != fam_ver[wf] or wf == own_c:
+                            root = _band_delete(root, win.key)
+                            continue
+                        if (get_blocked_mask(wf) >> c_i) & 1:
+                            root = _band_delete(root, win.key)
+                            deferred_exact_mask[wf] |= 1 << c_i
+                            continue
+                        tgt, best_join = wf, win.v
+                        break
+                    exact_band[c_i] = root
+                val = lc + best_join
+                if val > tol:
+                    eligible[ci] = val
+                    targets[ci] = tgt
+            if not np.isfinite(eligible).any():
+                picked = None
+            else:
+                j = _top(eligible, part.evidence_rank[candidates], tol)
+                picked = int(cand_list[j]), int(targets[j])
 
-        picked = _pick_sparse_move(part, candidates, cand_fams, leave, tol)
         if picked is None:
             break
         c, g = picked
@@ -731,71 +1257,134 @@ def _moves(part: _Partition) -> int:
         if g < 0:
             fresh = part.leave_gain(c) + solo[c]
         else:
-            u, v = part.slots[g]
+            u, v = slots[g]
             fresh = (
                 part.leave_gain(c)
                 + (
-                    part.joined(g, c) if part.class_prior is not None
+                    part.joined(g, c) if classed
                     else family_loglik_parallel(part.S[g], part.C[c], 1.0, part.law(u), part.law(v), 0, part.M)
                 )
                 - part.ll[g]
             )
-        if not fresh > tol or (g >= 0 and c in part.blocked(g)):
+        if not fresh > tol or (g >= 0 and ((get_blocked_mask(g) >> c) & 1)):
             continue  # a stale score (not expected): every kept gain is current already
-        src = int(of[c])
-        src_parents = frozenset(int(p) for p in part.slots[src] if p >= 0)
+        src = of_list[c]
+        if screen_heap is not None:
+            old_c_anc = get_blocked_mask(src)
+            new_c_anc = 0 if g < 0 else get_blocked_mask(g)
+        else:
+            old_c_anc = new_c_anc = 0
         dst = int(part.move(c, g))
-        dst_parents = frozenset(int(p) for p in part.slots[dst] if p >= 0)
+        of_list[c] = dst
         changed += 1
         dirty = [dst] if dst == src else ([src, dst] if part.members[src] else [dst])
         part.sync_estimates(dirty)
         part.sync_leave([m for r in dirty for m in part.members[r]])
-        if heaps is None:
+        if screen_heap is None:
             if changed < N:
                 cur_live = part.live()
-                is_live[cur_live] = True
-                heaps = [[] for _ in range(N)]
+                blocked_valid = [False] * N
+                blocked_mask = [0] * N
+                screen_heap = [[] for _ in range(N)]
+                exact_heap = [[] for _ in range(N)]
+                exact_band = [None] * N
+                if classed:
+                    top_u[:] = -np.inf
+                target_heaps = exact_heap if classed else screen_heap
                 for gf in cur_live.tolist():
-                    update_fam_max(gf)
-                    row = part.estimate[gf]
+                    is_live[gf] = True
+                    if not classed:
+                        init_fam_max(gf)
+                    row = join[gf] if classed else part.estimate[gf]
                     fin = np.isfinite(row)
                     if part.members[gf]:
                         fin[part.members[gf]] = False
                     s_idx = np.flatnonzero(fin)
                     if len(s_idx):
                         for s, v in zip(s_idx.tolist(), row[s_idx].tolist(), strict=True):
-                            heaps[s].append((-v, gf, 0))
+                            target_heaps[s].append((-v, gf, 0))
                 for s in range(N):
-                    heapq.heapify(heaps[s])
-                blocked_valid[:] = False
+                    heapq.heapify(target_heaps[s])
         else:
+            assert exact_heap is not None
             if dst != src and not part.members[src]:
                 is_live[src] = False
                 fam_ver[src] += 1
+                fam_raw_max[src] = 0.0
                 fam_max_abs[src] = 0.0
-                blocked_set[src] = _EMPTY_SET
+                fam_max_arg[src] = -1
+                fam_max_dirty[src] = False
+                blocked_mask[src] = 0
                 blocked_valid[src] = False
-                deferred_blocked[src].clear()
+                deferred_screen_mask[src] = 0
+                deferred_exact_mask[src] = 0
+            if g < 0:
+                blocked_mask[dst] = 0
+                blocked_valid[dst] = True
             for gf in dirty:
                 is_live[gf] = True
                 fam_ver[gf] += 1
-                blocked_valid[gf] = False
-                deferred_blocked[gf].clear()
-                update_fam_max(gf)
+                deferred_screen_mask[gf] = 0
+                deferred_exact_mask[gf] = 0
+                if not classed:
+                    init_fam_max(gf)
                 push_family(gf)
-            if src_parents != dst_parents and c in part._children_map():
-                for desc_g in part.blocked_for(c):
-                    blocked_valid[desc_g] = False
-                    if deferred_blocked[desc_g]:
-                        if is_live[desc_g]:
-                            row_d = part.estimate[desc_g]
-                            vd = int(fam_ver[desc_g])
-                            for s in deferred_blocked[desc_g]:
-                                if int(of[s]) != desc_g:
-                                    ev = float(row_d[s])
-                                    if math.isfinite(ev):
-                                        heapq.heappush(heaps[s], (-ev, desc_g, vd))
-                        deferred_blocked[desc_g].clear()
+            added_mask = new_c_anc & ~old_c_anc
+            removed_mask = old_c_anc & ~new_c_anc
+            if (added_mask or removed_mask) and c in part._children_map():
+                descs = part.blocked_for(c)
+                if not removed_mask:
+                    # Adding parents only expands descendant blocked sets; no deferred entry becomes unblocked.
+                    for desc_g in descs:
+                        if blocked_valid[desc_g]:
+                            prev = blocked_mask[desc_g]
+                            nxt = prev | added_mask
+                            if nxt != prev:
+                                blocked_mask[desc_g] = nxt
+                                if not classed and is_live[desc_g] and not fam_max_dirty[desc_g]:
+                                    arg = fam_max_arg[desc_g]
+                                    if arg >= 0 and ((added_mask >> arg) & 1):
+                                        fam_max_dirty[desc_g] = True
+                        elif not classed and is_live[desc_g] and fam_max_arg[desc_g] >= 0:
+                            fam_max_dirty[desc_g] = True
+                else:
+                    old_masks: dict[int, int] = {}
+                    for desc_g in descs:
+                        if blocked_valid[desc_g]:
+                            old_masks[desc_g] = blocked_mask[desc_g]
+                            blocked_valid[desc_g] = False
+                    for desc_g in descs:
+                        if not is_live[desc_g]:
+                            continue
+                        d_s = deferred_screen_mask[desc_g]
+                        d_e = deferred_exact_mask[desc_g]
+                        if d_s or d_e:
+                            new_m = get_blocked_mask(desc_g)
+                            if new_m == old_masks.get(desc_g, -1):
+                                continue
+                            vd = fam_ver[desc_g]
+                            unblk_s = d_s & ~new_m
+                            if unblk_s:
+                                deferred_screen_mask[desc_g] = d_s & new_m
+                                row_d = part.estimate[desc_g]
+                                for s in _mask_to_indices(unblk_s):
+                                    if of_list[s] != desc_g:
+                                        ev = float(row_d[s])
+                                        if math.isfinite(ev):
+                                            heapq.heappush(screen_heap[s], (-ev, desc_g, vd))
+                            unblk_e = d_e & ~new_m
+                            if unblk_e:
+                                deferred_exact_mask[desc_g] = d_e & new_m
+                                jrow_d = join[desc_g]
+                                for s in _mask_to_indices(unblk_e):
+                                    if of_list[s] != desc_g:
+                                        jv = float(jrow_d[s])
+                                        if math.isfinite(jv):
+                                            heapq.heappush(exact_heap[s], (-jv, desc_g, vd))
+                            if not classed:
+                                fam_max_dirty[desc_g] = True
+                        elif not classed:
+                            fam_max_dirty[desc_g] = True
     return changed
 
 
@@ -954,12 +1543,14 @@ def _merge_one(part: _Partition) -> int:
         out[missing] = fresh
         for t, value in zip(missing.tolist(), fresh, strict=False):
             part._merge_pairs[keys[t]] = value.copy()
-    full = np.where(np.isnan(out[:, 1]) | (out[:, 0] > out[:, 1]), out[:, 0], -np.inf)
-    offers = [(float(full[t]), t) for t in np.flatnonzero(full > part.parameters.gain_tolerance)]
-    if offers:
-        _, t = _ranked(
-            offers, tolerance=part.parameters.gain_tolerance, key=lambda offer: part.pair_key(*rows[offer[1]])
-        )[0]
+    tol = part.parameters.gain_tolerance
+    full = np.where((np.isnan(out[:, 1]) | (out[:, 0] > out[:, 1])) & (out[:, 0] > tol), out[:, 0], -np.inf)
+    if float(full.max(initial=-np.inf)) > tol:
+        t = _top_keyed(
+            full,
+            lambda idx: (part.pair_key(int(rows[idx, 0]), int(rows[idx, 1])), float(full[idx])),
+            tol,
+        )
         f, g = int(rows[t, 0]), int(rows[t, 1])
         part.merge(f, g, parents[t])
         return 1
@@ -1002,10 +1593,21 @@ def fit(
             slot_class_probability=np.empty(0, dtype=np.float64) if class_prior is not None else None,
         )
     # Partition sums borrow singleton rows before detaching on mutation. A readonly
-    # task input needs an owned buffer so Numba's mutable sum list remains valid.
-    C = C if C.flags.writeable else C.copy()
+    # task input needs an owned buffer so Numba's mutable sum list remains valid —
+    # except in two-source mode when lazy/readonly/large inputs use _Partition's chunked path (zero copy).
+    lazy_c = getattr(C, "is_lazy_ancestry", False)
+    lazy_lp = getattr(logpost, "is_lazy_ancestry", False)
+    chunk_classed = (class_prior is not None) and (
+        lazy_c
+        or lazy_lp
+        or not C.flags.writeable
+        or int(C.nbytes) > int(_rel_params.ANCESTRY_CHILD_CACHE_BYTES)
+        or (not logpost.flags.writeable and int(logpost.nbytes) > int(_rel_params.ANCESTRY_CHILD_CACHE_BYTES))
+    )
+    if not chunk_classed:
+        C = C if C.flags.writeable else C.copy()
+        logpost = logpost if logpost.flags.writeable else logpost.copy()
     logpi = logpi if logpi.flags.writeable else logpi.copy()
-    logpost = logpost if logpost.flags.writeable else logpost.copy()
     if class_prior is not None:
         class_prior = np.ascontiguousarray(class_prior, dtype=np.float64)
     part = _Partition(C, logpi, logpost, parameters, threads, class_prior, composition, ranges)
@@ -1037,7 +1639,7 @@ def fit(
     gains = np.empty(len(pairs))
     if len(pairs) and class_prior is not None:
         thread_count(part.threads)
-        gains[:] = part.class_half_sib_gains(live[pairs][:, 0], live[pairs][:, 1])
+        gains[:] = part.class_half_sib_gains(live[pairs[:, 0]], live[pairs[:, 1]])
     elif len(pairs):
         thread_count(part.threads)
         half_sib_gains(part.S, part.ll, np.ascontiguousarray(live[pairs]), part.logpi, gains)

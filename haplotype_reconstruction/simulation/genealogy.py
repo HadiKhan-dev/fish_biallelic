@@ -404,6 +404,7 @@ def _traverse_kernel(root, length, pp, ps, pz, rng, seg_x, carried, site_x, bran
                     if grow < 1:
                         grow = 1
                     newcap = cap + grow if cap <= ceiling - grow else ceiling
+                    # Three float64 arrays at ceiling when by_bp=True (rx, rs, rb ≈ 1.44 GB live; rx, rs ≈ 960 MB).
                     nx, ns = np.empty(newcap), np.empty(newcap)
                     nx[:nrec], ns[:nrec] = rx, rs
                     rx, rs, cap = nx, ns, newcap
@@ -445,6 +446,8 @@ def _traverse_kernel(root, length, pp, ps, pz, rng, seg_x, carried, site_x, bran
                 break
         if change >= length:
             break
+        if cuts >= ceiling:
+            raise ValueError('genealogy interval record reached its stated ceiling')
         cuts += 1
         root, changed = _reattach_cached(
             n, root, lam, pp, ps, pz, rng, parent, left, right, time, npop, order, population_counts, targets)

@@ -9,7 +9,8 @@ Method: docs/methods/assembly.md (derivations and publication records).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -50,7 +51,6 @@ from haplotype_reconstruction.store.identity import CodeIdentity
 from haplotype_reconstruction.store.protocol import (
     Derivation,
     NumericalPolicy,
-    bound_payload_identity,
     is_complete,
     publish,
     read_items,
@@ -58,8 +58,12 @@ from haplotype_reconstruction.store.protocol import (
 )
 from haplotype_reconstruction.store.store import CheckpointStore
 
+from ..inputs.protocol import _record_token_key, cached_bound_payload_identity
 from ..record_support import (
+    DerivationCache,
     TieSource,
+    contigs_stamp,
+    included_contigs,
     manifest_policy_and_ties,
     stage_derivation,
     validated_contig,
@@ -125,6 +129,7 @@ class RecordCapability:
     file: CheckpointFile
     prefix: str
     identity: str
+    read_memory: str | None = field(default=None, compare=False, repr=False, hash=False)
 
     def key(self, name: str) -> str:
         return f"{self.prefix}/{name}"
@@ -135,13 +140,13 @@ class RecordCapability:
     def scoped(self, sub: str, *, nthreads: int | None = None) -> RecordCapability:
         return RecordCapability(self.file, self.key(sub), self.derivation(sub))
 
-    def load(self, name: str) -> dict[str, Any] | None:
-        found = resume(self.file, self.key(name), self.derivation(name))
+    def load(self, name: str, *, reader: Any = None) -> dict[str, Any] | None:
+        found = resume(self.file, self.key(name), self.derivation(name), reader=reader)
         return None if found is None else found.payload
 
-    def load_items(self, name: str, items: tuple[str, ...]) -> dict[str, Any] | None:
+    def load_items(self, name: str, items: tuple[str, ...], *, reader: Any = None) -> dict[str, Any] | None:
         """Check the derivation before decoding only the requested top-level fields."""
-        found = read_items(self.file, self.key(name), self.derivation(name), items)
+        found = read_items(self.file, self.key(name), self.derivation(name), items, reader=reader)
         return None if found is None else found.payload
 
     def has(self, name: str) -> bool:
@@ -160,12 +165,13 @@ def operation_derivation(
     roots: tuple[str, ...] = ("haplotype_reconstruction.stages.assembly.tasks", "haplotype_reconstruction.stages.assembly.final"),
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
+    _encoded: bool = False,
 ) -> Derivation:
     """Bind declared code closure, parameter values, upstream payloads and convention. ``code``: the closure of
     ``roots`` already hashed by a caller deriving many operations at once."""
     return stage_derivation(
         roots,
-        identity_value(parameters),
+        parameters if _encoded else identity_value(parameters),
         upstream,
         policy=numerical_policy,
         reverse=reverse,
@@ -493,6 +499,7 @@ def assembly_identity(
         reverse=reverse,
         tie_keep=tie_keep,
         numerical_policy=numerical_policy,
+        _encoded=True,
     ).identity
 
 
@@ -534,48 +541,25 @@ def _read_prepared(records: RecordCapability) -> tuple[PreparedPanel, ...]:
     return decode_prepared(completion["prepared"])
 
 
-def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=None):
+_EXPECTED_CACHE: DerivationCache[tuple[str, str, str | None]] = DerivationCache(require_fixed=True, maxsize=2048)
+
+
+def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=None, parameters=None):
     """Bind this role's input construction and complete record namespace once."""
     from ...contracts.payload import from_payload
     from ...core.errors import InputError
     from ...science.assembly.parameters import AssemblyParameters
+    from ...science.selection.run import round_names
     from ..evidence import records as evidence_records
     from ..relatedness.working_map import map_identity
     from ..selection import records as selection_records
 
+    contig = validated_contig(manifest, contig, "assembly")
     file = store.contig(contig)
     prefix = FINAL_PREFIX if round_name is None else f"local_selection/{round_name}/assembly"
-    policy, ties = manifest_policy_and_ties(manifest)
-    if upstream is None:
-        evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
-        selected = selection_records.result_reader(
-            store,
-            manifest,
-            product="selected",
-            contig=contig,
-            stage=None if round_name is None else "local_selection_" + ("initial" if round_name == "l1" else "l1"),
-        )
-        if evidence is None or selected is None:
-            raise InputError("assembly reader needs published evidence and selected panels")
-        # Verify each independently derived upstream before using its identity.
-        if (
-            read_items(file, evidence.key, evidence.identity, ("schema",)) is None
-            or read_items(file, selected.key, selected.identity, ("schema",)) is None
-        ):
-            raise InputError("assembly upstream publication is incomplete")
-        upstream = dict(
-            panels=selected.identity,
-            evidence=evidence.identity,
-            payload=bound_payload_identity(file),
-            map=map_identity(store, manifest, contig),
-        )
-    parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
-    if int(parameters.read_classes) > 1:
-        from .read_memory import source_identity
-
-        # read_memory: digest of the read chain for every role's scoring view read-sharing correction
-        if "read_memory" not in upstream:
-            upstream = dict(upstream, read_memory=source_identity(store, manifest))
+    if parameters is None:
+        parameters = from_payload(AssemblyParameters, manifest["parameters"]["assembly"])
+    need_read_memory = int(parameters.read_classes) > 1
     configured_levels = manifest.get("parameters", {}).get("local_selection", {}).get("context_levels")
     ctx_levels = (
         None
@@ -586,17 +570,103 @@ def expected(store, manifest, *, contig, round_name=None, upstream=None, levels=
         if isinstance(configured_levels, Sequence) and 0 <= int(round_name[1:]) - 1 < len(configured_levels)
         else int(round_name[1:])
     )
-    root = assembly_identity(
-        parameters,
-        upstream,
-        role="final" if round_name is None else "context",
-        levels=ctx_levels,
-        reverse=ties.reverse,
-        tie_keep=ties.keep,
-        numerical_policy=policy,
-    )
-    capability = RecordCapability(file, prefix, root)
-    return capability
+
+    def _resolve_read_memory(current: Mapping[str, str] | None) -> str | None:
+        if not need_read_memory:
+            return None
+        if current is not None and "read_memory" in current:
+            return str(current["read_memory"])
+        from .read_memory import source_identity
+
+        return source_identity(store, manifest)
+
+    def _compute(read_memory_id: str | None = None, *, resolve_rm: bool = False) -> tuple[str, str, str | None]:
+        policy, ties = manifest_policy_and_ties(manifest)
+        bound_upstream = upstream
+        if bound_upstream is None:
+            evidence = evidence_records.result_reader(store, manifest, product="evidence", contig=contig)
+            selected = selection_records.result_reader(
+                store,
+                manifest,
+                product="selected",
+                contig=contig,
+                stage=None if round_name is None else "local_selection_" + ("initial" if round_name == "l1" else "l1"),
+            )
+            if evidence is None or selected is None:
+                raise InputError("assembly reader needs published evidence and selected panels")
+            # Verify each independently derived upstream before using its identity.
+            if (
+                read_items(file, evidence.key, evidence.identity, ("schema",)) is None
+                or read_items(file, selected.key, selected.identity, ("schema",)) is None
+            ):
+                raise InputError("assembly upstream publication is incomplete")
+            bound_upstream = dict(
+                panels=selected.identity,
+                evidence=evidence.identity,
+                payload=cached_bound_payload_identity(file),
+                map=map_identity(store, manifest, contig),
+            )
+        if resolve_rm and read_memory_id is None:
+            read_memory_id = _resolve_read_memory(bound_upstream)
+        if read_memory_id is not None and "read_memory" not in bound_upstream:
+            # read_memory: digest of the read chain for every role's scoring view read-sharing correction
+            bound_upstream = dict(bound_upstream, read_memory=read_memory_id)
+        root = assembly_identity(
+            parameters,
+            bound_upstream,
+            role="final" if round_name is None else "context",
+            levels=ctx_levels,
+            reverse=ties.reverse,
+            tie_keep=ties.keep,
+            numerical_policy=policy,
+        )
+        return (prefix, root, bound_upstream.get("read_memory") if need_read_memory else None)
+
+    can_cache = hasattr(store, "root") and hasattr(store, "run") and hasattr(store.run, "path")
+    if can_cache:
+        from ...store import identity as source_identity_mod
+
+        if source_identity_mod._SOURCES_FIXED:
+            if upstream is None:
+                sel_round = round_names(configured_levels)[-1] if round_name is None else ("initial" if round_name == "l1" else "l1")
+                ev_tok = _record_token_key(file, evidence_records.EVIDENCE)
+                sel_tok = _record_token_key(file, f"selection/selected/{contig}/{sel_round}")
+                if ev_tok is not None and sel_tok is not None:
+                    rm_id = _resolve_read_memory(None)
+                    wmap = map_identity(store, manifest, contig)
+                    obs_stamp = (
+                        contigs_stamp(store, included_contigs(manifest), contig_keys=("input/payload",))
+                        if rm_id is None
+                        else None
+                    )
+                    params_key = json_digest(identity_value(parameters))
+                    cached = _EXPECTED_CACHE.get_or_compute(
+                        store,
+                        manifest,
+                        ("assembly_expected", contig, round_name, ctx_levels),
+                        lambda: _compute(rm_id),
+                        contig=contig,
+                        extra=(rm_id, wmap, ev_tok, sel_tok, obs_stamp, params_key),
+                    )
+                    assert cached is not None
+                    return RecordCapability(file, cached[0], cached[1], read_memory=cached[2])
+            else:
+                rm_id = _resolve_read_memory(upstream)
+                upstream_key = tuple(sorted((str(k), str(v)) for k, v in upstream.items()))
+                params_key = json_digest(identity_value(parameters))
+                cached = _EXPECTED_CACHE.get_or_compute(
+                    store,
+                    manifest,
+                    ("assembly_expected_up", contig, round_name, ctx_levels),
+                    lambda: _compute(rm_id),
+                    contig=contig,
+                    extra=(rm_id, upstream_key, params_key),
+                )
+                assert cached is not None
+                return RecordCapability(file, cached[0], cached[1], read_memory=cached[2])
+
+    computed = _compute(resolve_rm=True)
+    return RecordCapability(file, computed[0], computed[1], read_memory=computed[2])
 
 
 def result_reader(
@@ -767,21 +837,26 @@ def _tie_counts(value: Any) -> TieCounts:
     return TieCounts(tuple(TieCount(kind, **counts) for kind, counts in sorted(value.items())))
 
 
-def context_tie_sources(records: RecordCapability) -> tuple[TieSource, ...]:
+def context_tie_sources(
+    records: RecordCapability, *, completion: Mapping[str, Any] | None = None
+) -> tuple[TieSource, ...]:
     """Whitelist context completion and joined levels, with their native group names.
 
     The caller has bound the context capability independently of its envelopes.
     Digest join-cache entries and any refinement/fit records are never traversed.
     """
-    completion = records.load_items(COMPLETION, ("schema", "summary"))
+    if completion is None:
+        completion = records.load_items(COMPLETION, ("schema", "summary"))
     if completion is None:
         return ()
     sources = [TieSource(records.key(COMPLETION), (_tie_counts(completion["summary"]["tie_events"]),))]
     level = 1
-    while (joined := records.load_items(level_key(level), ("schema", "record"))) is not None:
-        summaries = decode_level(joined["record"]).joins
-        sources.append(TieSource(records.key(level_key(level)), tuple(_tie_counts(s.tie_events) for s in summaries)))
-        level += 1
+    batch_ctx = records.file.batch() if hasattr(records.file, "batch") else nullcontext()
+    with batch_ctx as reader:
+        while (joined := records.load_items(level_key(level), ("schema", "record"), reader=reader)) is not None:
+            summaries = decode_level(joined["record"]).joins
+            sources.append(TieSource(records.key(level_key(level)), tuple(_tie_counts(s.tie_events) for s in summaries)))
+            level += 1
     return tuple(sources)
 
 
@@ -806,7 +881,7 @@ class TieReader:
         from haplotype_reconstruction.core.errors import InputError
 
         require_schema(payload, SCHEMA)
-        sources = list(context_tie_sources(self.records))
+        sources = list(context_tie_sources(self.records, completion=payload))
         if self.context:
             return tuple(sources)
         level = 1
@@ -819,15 +894,18 @@ class TieReader:
                     raise InputError("refined level lacks its bound component index")
                 break
             require_schema(index, SCHEMA)
-            for entry in index["components"]:
-                item = RecordCapability(self.records.file, entry["prefix"], entry["identity"]).load_items(
-                    entry["name"], ("refinement",)
-                )
-                if item is None:
-                    continue
-                refinement = decode_refinement(item["refinement"])
-                counters.append(_tie_counts(refinement.tie_events))
-                agreement.extend(d.tie_decisions_agree for d in refinement.decisions)
+            entries = index["components"]
+            batch_ctx = self.records.file.batch() if (entries and hasattr(self.records.file, "batch")) else nullcontext()
+            with batch_ctx as reader:
+                for entry in entries:
+                    item = RecordCapability(self.records.file, entry["prefix"], entry["identity"]).load_items(
+                        entry["name"], ("refinement",), reader=reader
+                    )
+                    if item is None:
+                        continue
+                    refinement = decode_refinement(item["refinement"])
+                    counters.append(_tie_counts(refinement.tie_events))
+                    agreement.extend(d.tie_decisions_agree for d in refinement.decisions)
             sources.append(
                 TieSource(self.records.key(refine_scope(level)), tuple(counters), refinement_agreement=tuple(agreement))
             )
@@ -878,34 +956,36 @@ class JoinSearchReader:
         positions = prepared["positions"]
         result = []
         level = 1
-        while (stored := self.records.load_items(level_key(level), ("schema", "components", "record"))) is not None:
-            require_schema(stored, SCHEMA)
-            components = stored["components"]
-            require_schema(components, SCHEMA)
-            starts, stops = components["start"], components["stop"]
-            record = decode_level(stored["record"])
-            output = joined = 0
-            for first, end, digest in record.plan:
-                if digest is None:
-                    output += end - first
-                    continue
-                if output >= len(starts) or joined >= len(record.joins):
-                    raise InputError("assembly search plan does not match its joined components")
-                start, stop = int(starts[output]), int(stops[output])
-                result.append(
-                    (
-                        level,
-                        int(positions[block_first[start]]),
-                        int(positions[block_end[stop - 1] - 1]),
-                        # decode_level decodes every join summary as a JoinSummary.
-                        cast("JoinSummary", record.joins[joined]),
+        batch_ctx = self.records.file.batch() if hasattr(self.records.file, "batch") else nullcontext()
+        with batch_ctx as reader:
+            while (stored := self.records.load_items(level_key(level), ("schema", "components", "record"), reader=reader)) is not None:
+                require_schema(stored, SCHEMA)
+                components = stored["components"]
+                require_schema(components, SCHEMA)
+                starts, stops = components["start"], components["stop"]
+                record = decode_level(stored["record"])
+                output = joined = 0
+                for first, end, digest in record.plan:
+                    if digest is None:
+                        output += end - first
+                        continue
+                    if output >= len(starts) or joined >= len(record.joins):
+                        raise InputError("assembly search plan does not match its joined components")
+                    start, stop = int(starts[output]), int(stops[output])
+                    result.append(
+                        (
+                            level,
+                            int(positions[block_first[start]]),
+                            int(positions[block_end[stop - 1] - 1]),
+                            # decode_level decodes every join summary as a JoinSummary.
+                            cast("JoinSummary", record.joins[joined]),
+                        )
                     )
-                )
-                output += 1
-                joined += 1
-            if output != len(starts) or joined != len(record.joins):
-                raise InputError("assembly search plan has unmatched components or joins")
-            level += 1
+                    output += 1
+                    joined += 1
+                if output != len(starts) or joined != len(record.joins):
+                    raise InputError("assembly search plan has unmatched components or joins")
+                level += 1
         return tuple(result)
 
 

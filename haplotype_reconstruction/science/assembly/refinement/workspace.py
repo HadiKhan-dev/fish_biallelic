@@ -10,7 +10,7 @@ of the same segment parity. Proposal flanks are copied before parallel workers r
 import numpy as np
 from numba.typed import List
 
-from haplotype_reconstruction.core.kernels import sample_team, samples_per_thread
+from haplotype_reconstruction.core.kernels import ro_view, sample_team, samples_per_thread
 
 from .capabilities import ComponentWorkspaceView, RefinementExecution
 from .objective import selected_alleles
@@ -69,10 +69,10 @@ class Orientation:
         self.reverse = reverse
         self.workspace = workspace
         if reverse:
-            self.offsets = np.ascontiguousarray(sites - workspace.offsets[::-1], np.int64)
+            self.offsets = ro_view(np.ascontiguousarray(sites - workspace.offsets[::-1], np.int64))
             self.leaves = List([np.ascontiguousarray(leaf[:, ::-1]) for leaf in list(workspace.leaves)[::-1]])
         else:
-            self.offsets = np.ascontiguousarray(workspace.offsets, np.int64)
+            self.offsets = ro_view(np.ascontiguousarray(workspace.offsets, np.int64))
             self.leaves = workspace.leaves
         self.blocks = len(self.offsets) - 1
 

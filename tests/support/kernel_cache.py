@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import fcntl
+import heapq
 import importlib
 import multiprocessing
 import os
@@ -20,7 +21,7 @@ import shutil
 import socket
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -157,7 +158,7 @@ def kernel_modules() -> list[str]:
     return modules
 
 
-def _compile_worker(key: tuple[str, str], signature: bytes) -> int:
+def _compile_worker(key: tuple[str, str], signature: bytes) -> tuple[int, float]:
     """Compile one declared overload using the same failure checks as package warm-up."""
     import numba
 
@@ -167,8 +168,9 @@ def _compile_worker(key: tuple[str, str], signature: bytes) -> int:
     # The package's graph workers initialize this same runtime at startup.
     numba.set_num_threads(1)
     importlib.import_module(key[0])
+    started = time.perf_counter()
     _, compiled, _ = compile_kernel(key, signature, signature)
-    return compiled
+    return compiled, time.perf_counter() - started
 
 
 def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
@@ -184,7 +186,7 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
     from numba.core.registry import cpu_target
     from numba.core.serialize import dumps
     from haplotype_reconstruction.core.kernels import declarations
-    from haplotype_reconstruction.engine.kernels import _cached_overloads
+    from haplotype_reconstruction.engine.kernels import _cached_overloads, estimate_compile_plan
 
     numba.config.CACHE_DIR = str(directory)
     for mod in kernel_modules():
@@ -193,11 +195,12 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
     target = cpu_target.target_context.codegen().magic_tuple()
     present = _cached_overloads(directory, target)
 
-    # Split missing overloads into individual tasks to distribute expensive compiles across workers.
+    # Split missing overloads into individual tasks scheduled bottom-up by upward LPT priority.
+    all_entries = declarations()
     total_declared = 0
     already_cached = 0
-    tasks = []
-    for entry in declarations():
+    missing_by_key: dict[tuple[str, str], list[bytes]] = {}
+    for entry in all_entries:
         if not entry.cache or not entry.overloads:
             continue
         key = (entry.module, entry.function)
@@ -205,17 +208,68 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
         total_declared += len(sigs)
         missing = sorted(sigs - present.get(key, set()), key=str)
         already_cached += len(sigs) - len(missing)
-        for sig in missing:
-            tasks.append((key, dumps((sig,))))
+        if missing:
+            missing_by_key[key] = [dumps((sig,)) for sig in missing]
 
+    total_tasks = sum(len(items) for items in missing_by_key.values())
     compiled = 0
-    if tasks:
-        workers = max(1, min(int(cores), len(tasks)))
+    slowest: list[tuple[float, str]] = []
+    if total_tasks:
+        deps_all, upward_priority, _ = estimate_compile_plan(all_entries)
+        active_keys = set(missing_by_key)
+        missing_deps = {k: 0 for k in active_keys}
+        parents: dict[tuple[str, str], list[tuple[str, str]]] = {k: [] for k in active_keys}
+        for k in active_keys:
+            for dep in deps_all.get(k, ()):
+                if dep in active_keys:
+                    missing_deps[k] += 1
+                    parents[dep].append(k)
+        for k in parents:
+            parents[k].sort()
+
+        remaining_overloads = {k: len(items) for k, items in missing_by_key.items()}
+        ready: list[tuple[float, tuple[str, str], int, bytes]] = []
+        unpushed = set(active_keys)
+
+        def push_key(k: tuple[str, str]) -> None:
+            prio = -upward_priority.get(k, 0.0)
+            for idx, sig in enumerate(missing_by_key[k]):
+                heapq.heappush(ready, (prio, k, idx, sig))
+
+        for k in sorted(active_keys):
+            if missing_deps[k] == 0:
+                push_key(k)
+                unpushed.remove(k)
+
+        workers = max(1, min(int(cores), total_tasks))
         ctx = multiprocessing.get_context("spawn")
+        timings: list[tuple[float, str]] = []
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-            futures = [pool.submit(_compile_worker, key, sig) for key, sig in tasks]
-            for future in as_completed(futures):
-                compiled += future.result()
+            in_flight: dict[Future[tuple[int, float]], tuple[str, str]] = {}
+            while ready or in_flight or unpushed:
+                if not ready and not in_flight and unpushed:
+                    for k in sorted(unpushed):
+                        push_key(k)
+                    unpushed.clear()
+                while ready and len(in_flight) < workers:
+                    _, k, _, sig = heapq.heappop(ready)
+                    in_flight[pool.submit(_compile_worker, k, sig)] = k
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    k = in_flight.pop(future)
+                    n_comp, dt = future.result()
+                    compiled += n_comp
+                    if n_comp:
+                        timings.append((dt, f"{k[0].removeprefix('haplotype_reconstruction.')}:{k[1]}"))
+                    remaining_overloads[k] -= 1
+                    if remaining_overloads[k] == 0:
+                        for parent in parents[k]:
+                            missing_deps[parent] -= 1
+                            if missing_deps[parent] == 0 and parent in unpushed:
+                                push_key(parent)
+                                unpushed.remove(parent)
+        timings.sort(key=lambda item: (-item[0], item[1]))
+        slowest = [(round(dt, 2), label) for dt, label in timings[:10]]
 
     if compiled:
         try:
@@ -230,6 +284,7 @@ def prepare(cores: int) -> tuple[Path, dict[str, Any]]:
         cached=already_cached,
         compiled=compiled,
         seconds=elapsed,
+        slowest=slowest,
     )
     return directory, stats
 

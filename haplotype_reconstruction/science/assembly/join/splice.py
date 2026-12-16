@@ -113,7 +113,14 @@ def _junction_scores(prefix, suffix, first, second, index, qa, qb, wanted, terms
             column += 1
 
 
-@kernel(overloads=overloads_for(__name__, "_score_splices_sample"), cache=True, nogil=True)
+@kernel(
+    overloads=(
+        "f64[1], i64[1]*4, i64[2], f64[1], i64, i64, i64[1]*2, i64[2], i64[1]*2,"
+        " b[1], f64[2], f64[1]*2, f64[2], f64[1]*2, f64, b, f64[2]"
+    ),
+    cache=True,
+    nogil=True,
+)
 def _score_splices_sample(
     flat,
     block_start,
@@ -259,7 +266,7 @@ def score_splices(flat, block_start, block_haps, block_bins, block_offsets, rows
             terms,
             fixed,
             0.0,
-            False,
+            np.bool_(False),
             output[sample],
         )
     return output
@@ -330,7 +337,7 @@ def score_splice_totals(
                 terms,
                 fixed,
                 gl,
-                use_g_last,
+                np.bool_(use_g_last),
                 buf[ls],
             )
         total_cols = np.int64(n_cuts) * np.int64(n_pairs)
@@ -408,7 +415,7 @@ def score_splice_selected(
             terms,
             fixed,
             gl,
-            use_g_last,
+            np.bool_(use_g_last),
             sample_buf,
         )
         for j in range(count):
@@ -484,7 +491,7 @@ def fill_splice_sample(
             terms,
             fixed,
             g_last,
-            True,
+            np.bool_(True),
             sample_buf,
         )
         col = np.int64(0)

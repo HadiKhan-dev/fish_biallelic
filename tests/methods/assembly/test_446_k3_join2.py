@@ -623,7 +623,8 @@ def test_j_new_1_project_cache_and_settle_cap(monkeypatch):
     count_step.refit_seeds(_RefStub(2), [0], {})
     assert seen_passes[0] == 2
 
-    # _run_seed_births retains forwards_cache into settle and trims afterwards; settle cap picks top c / tie class / palindromic.
+    # _run_seed_births restores forwards_kept and drops unneeded/excess forwards_cache before settle (ACT-10/RAM-02);
+    # settle cap picks top c / tie class / palindromic.
     def _run_settle_cap(lls, *, reverse=False, n_seeds=20):
         selected = [(i, 0) for i in range(n_seeds)]
         fake_refits = [
@@ -657,11 +658,11 @@ def test_j_new_1_project_cache_and_settle_cap(monkeypatch):
         assert s.forwards_kept == 3 and len(s.forwards_cache) <= 3
         return set(settled_ids), cache_sizes_in_settle, s.events
 
-    # Case A: 20 strictly distinct LLs -> top 6 settled, rest skipped_settle_cap=True, cache kept alive during settle.
+    # Case A: 20 strictly distinct LLs -> top 6 settled, rest skipped_settle_cap=True, cache trimmed to <= 3 before settle.
     distinct_lls = [float(100 - 2 * i) for i in range(20)]
     ids_a, csizes_a, evs_a = _run_settle_cap(distinct_lls)
     assert ids_a == {0, 1, 2, 3, 4, 5}
-    assert all(sz == 20 for sz in csizes_a)
+    assert all(sz <= 3 for sz in csizes_a)
     skipped = [e for e in evs_a if e.get("stage") == "count_seed" and e["settle"].get("skipped_settle_cap")]
     assert len(skipped) == 14
 
@@ -726,7 +727,7 @@ def test_j_new_2_and_12_cumulative_log_k_backstops(monkeypatch):
 
 @pytest.mark.method_unit("aj17")
 def test_j_new_6_admissible_checker_and_survivor_caps():
-    """J-NEW-6: incremental _AdmissibilityChecker matches reference, seen checked before admissible, caps bind cleanly."""
+    """J-NEW-6: incremental _AdmissibilityChecker matches reference, admissible checked before signature, caps bind cleanly."""
     rng = np.random.default_rng(446207)
 
     def ref_admissible(old, new, exempt=frozenset()):
@@ -762,23 +763,24 @@ def test_j_new_6_admissible_checker_and_survivor_caps():
                 new[int(idx)] = tuple(int(x) for x in rng.integers(0, k + 1, size=b))
             assert checker.check(new) is ref_admissible(old, new, exempt)
 
-    # seen checked before admissible when canon >= entry[1], while earlier inadmissible witness cannot overwrite.
+    # admissible checked before signature/seen (ACT-30/T2-52), while earlier inadmissible witness cannot overwrite.
     adm_calls = []
     bounds = np.array([-5.0, -4.0, -3.0], dtype=np.float64)
     canon = np.array([[0, 0, 0, 0, 1], [0, 0, 0, 0, 2], [0, 0, 0, 0, 0]], dtype=np.int64)
-    # Move 0 (canon 1, admissible) -> scored; Move 1 (canon 2 >= 1) -> skipped before admissible!;
-    # Move 2 (canon 0 < 1, inadmissible) -> checked & rejected, keeping move 0!
+    # Move 0 (canon 1, admissible) -> scored; Move 1 (canon 2 >= 1, admissible) -> skipped after seen lookup;
+    # Move 2 (canon 0 < 1, inadmissible) -> rejected before signature/seen, keeping move 0!
     panels = [[(0, 1)], [(0, 1)], [(0, 2)]]
 
     def adm(p):
         adm_calls.append(p)
         return p != [(0, 2)]
 
+    sig_calls = []
     best, _, scored = join_moves.best_improvement(
         bounds, canon, lambda m: panels[m], lambda p, m: (-1005.0, None), -1000.0,
-        signature=lambda p: ((0, 1),), admissible=adm, reach=3.0,
+        signature=lambda p: (sig_calls.append(p) or ((0, 1),)), admissible=adm, reach=3.0,
     )
-    assert scored == 1 and best[2] == 0 and len(adm_calls) == 2
+    assert scored == 1 and best[2] == 0 and len(adm_calls) == 3 and len(sig_calls) == 2
 
     # max_flat_scores caps flat survivors without skipping strictly improving move; max_scores caps loose bounds.
     n_flat = 40

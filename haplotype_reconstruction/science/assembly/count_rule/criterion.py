@@ -435,18 +435,30 @@ def _block_chunks(option_starts, options, width):
 _CHUNK_ENTRIES = 1 << 21
 
 
-def _summed_optimum(option_scores, option_starts, weights):
-    """U(w) - sum_s w_s n_s for every row w of ``weights``: sum over blocks of the best option's weighted total."""
+def _summed_optimum(option_scores, option_starts, weights, cols=None):
+    """U(w) - sum_s w_s n_s for every row w of ``weights``: sum over blocks of the best option's weighted total.
+
+    When ``cols`` is provided, column reordering/subsetting is gathered per block chunk so neither the gathered
+    slice nor ``weighted`` exceeds ~``_CHUNK_ENTRIES`` floats (avoiding a full ``sigma[:, cols]`` copy).
+    """
     total = np.zeros(len(weights))
-    for b0, b1, o0, o1 in _block_chunks(option_starts, len(option_scores), len(weights)):
-        weighted = option_scores[o0:o1] @ weights.T
+    if cols is None:
+        for b0, b1, o0, o1 in _block_chunks(option_starts, len(option_scores), len(weights)):
+            weighted = option_scores[o0:o1] @ weights.T
+            total += np.maximum.reduceat(weighted, option_starts[b0:b1] - o0, axis=0).sum(axis=0)
+        return total
+    cols_arr = np.asarray(cols, np.int64)
+    width = max(len(weights), len(cols_arr))
+    for b0, b1, o0, o1 in _block_chunks(option_starts, len(option_scores), width):
+        slab = option_scores[o0:o1][:, cols_arr]
+        weighted = slab @ weights.T
         total += np.maximum.reduceat(weighted, option_starts[b0:b1] - o0, axis=0).sum(axis=0)
     return total
 
 
 def deletion_bound_excludes(
     per_sample_score, option_scores, option_starts, normalisers, cost: CountCost,
-    *, tolerance, config: CountRuleParameters, seed_key, sample_keys=None
+    *, tolerance, config: CountRuleParameters, seed_key, sample_keys=None, sample_indices=None
 ):
     """Whether optimistic K-1 scores prove that every deletion keeps the larger panel and that the
     call is not ambiguous. Returns (excluded, band_bound).
@@ -491,8 +503,11 @@ def deletion_bound_excludes(
     starts = np.asarray(option_starts, np.int64)
     norm = np.asarray(normalisers, np.float64)
     samples = len(score)
+    base_cols = None if sample_indices is None else np.asarray(sample_indices, np.int64)
+    if base_cols is not None and len(base_cols) == sigma.shape[1] and np.array_equal(base_cols, np.arange(sigma.shape[1], dtype=np.int64)):
+        base_cols = None
     ones = np.ones((1, samples))
-    whole = float(score.sum()) - float(_summed_optimum(sigma, starts, ones)[0] + norm.sum())
+    whole = float(score.sum()) - float(_summed_optimum(sigma, starts, ones, cols=base_cols)[0] + norm.sum())
     if not whole - samples * cost.start - cost.threshold > tolerance:
         return False, None
     # Match _joint_bootstrap's canonical sample order (primary key = larger score, optional
@@ -506,7 +521,6 @@ def deletion_bound_excludes(
     if not _has_ties(score):
         order = np.argsort(score, kind="stable")
         score = score[order]
-        sigma = sigma[:, order]
         norm = norm[order]
     else:
         keys = _resolve_sample_keys(sample_keys, samples)
@@ -515,12 +529,17 @@ def deletion_bound_excludes(
         order = np.lexsort((keys, score))
         score = score[order]
         keys_ord = keys[order]
-        sigma = sigma[:, order]
         norm = norm[order]
         for idx in range(samples - 1):
             if score[idx] == score[idx + 1] and keys_ord[idx] == keys_ord[idx + 1]:
-                if norm[idx] != norm[idx + 1] or not np.array_equal(sigma[:, idx], sigma[:, idx + 1]):
+                c0 = int(order[idx]) if base_cols is None else int(base_cols[order[idx]])
+                c1 = int(order[idx + 1]) if base_cols is None else int(base_cols[order[idx + 1]])
+                if norm[idx] != norm[idx + 1] or not np.array_equal(sigma[:, c0], sigma[:, c1]):
                     return False, None
+    if np.array_equal(order, np.arange(samples, dtype=np.int64)):
+        eff_cols = base_cols
+    else:
+        eff_cols = order if base_cols is None else base_cols[order]
     index = _resampled_individuals(bootstrap_seed(seed_key), int(config.bootstrap_resamples), samples)
     replicates = len(index)
     offsets = np.repeat(np.arange(replicates) * samples, index.shape[1])
@@ -528,7 +547,7 @@ def deletion_bound_excludes(
     weights = weights.astype(np.float64)
     replicate_bounds = (
         weights @ score
-        - _summed_optimum(sigma, starts, weights)
+        - _summed_optimum(sigma, starts, weights, cols=eff_cols)
         - weights @ norm
         - samples * cost.start
         - cost.threshold

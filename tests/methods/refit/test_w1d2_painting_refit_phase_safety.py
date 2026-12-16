@@ -6,7 +6,6 @@ Reproduces and verifies: B-063, B-073 (S=6M), B-075, B-093, B-192, B-193, B-195,
 from __future__ import annotations
 
 import math
-import shutil
 from types import SimpleNamespace
 from typing import get_type_hints
 import warnings
@@ -309,14 +308,17 @@ def test_b206_bound_upstream_cache_invalidates_when_store_recreated_at_same_path
     assert calls["n"] == 1
 
     # Recreate the entire store at the exact same path (new inodes, identical manifest).
-    # Keep a dummy file open/created first so the filesystem allocates fresh inodes.
-    holder = tmp_path / "inode_holder"
-    shutil.rmtree(root)
-    holder.write_text("hold old inode")
+    # Rename the old directory aside instead of deleting it so concurrent workers cannot cause the
+    # filesystem to recycle the exact same (st_dev, st_ino) pair for run.ckpt and chr1.ckpt.
+    import os
+
+    old_inodes = (os.stat(store1.run.path).st_ino, os.stat(store1.contig(contig).path).st_ino)
+    root.rename(tmp_path / "retired_root")
     version["n"] = 1
     store2 = CheckpointStore(str(root))
     publish(store2.run, "manifest_marker", "m2", {"v": 2})
     publish(store2.contig(contig), "marker", "c2", {"v": 2})
+    assert (os.stat(store2.run.path).st_ino, os.stat(store2.contig(contig).path).st_ino) != old_inodes
 
     second = painting_records.bound_upstream(store2, manifest, contig)
     assert second == ("assembly/final", "asm-1", "evidence", "ev-1", "map-1")

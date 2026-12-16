@@ -340,7 +340,7 @@ def _select_candidates(dyad, c, n, b_safe, cap):
     return cand, m_c
 
 
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
+@kernel(overloads="i16[3]*2, i64[1]", cache=True, nogil=True)
 def _build_rle(local, raw, ends):
     """Per-sample RLE within component boundaries for ``scan``."""
     n = local.shape[0]
@@ -540,6 +540,417 @@ def _fill_pair_masks(r_end, r_l0, r_l1, c_lo, c_hi, p_lo, p_hi, m0, m1, m2):
             ip += 1
 
 
+@kernel(
+    overloads="i64*4, i32[1], i64[1], i32[1]*2, i16[1]*4, i32[3], i32[2], f64[1]*2, f64[2], f64[1]*2, i32[2]*2",
+    cache=True,
+    nogil=True,
+)
+def _scan_exact_row(
+    c,
+    n,
+    bins,
+    n_words,
+    obs_cnt,
+    run_off,
+    r_end,
+    r_comp,
+    r_l0,
+    r_l1,
+    r_r0,
+    r_r1,
+    dyad,
+    pair,
+    best,
+    second,
+    containing,
+    overlap,
+    mismatch,
+    residual,
+    callable_bins,
+):
+    """Exact single-pass fused dyad + pair scan for focal sample ``c``."""
+    c_obs = obs_cnt[c]
+    c_lo = run_off[c]
+    c_hi = run_off[c + 1]
+    masks0 = np.zeros((n, n_words), np.uint64)
+    masks1 = np.zeros((n, n_words), np.uint64)
+    masks2 = np.zeros((n, n_words), np.uint64)
+    full_obs = np.zeros(n, np.bool_)
+    for p in range(n):
+        if c == p:
+            continue
+        dk = _accumulate_dyad(
+            r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, run_off[p], run_off[p + 1],
+            dyad, c, p, masks0[p], masks1[p], masks2[p], True,
+        )
+        full_obs[p] = dk == c_obs
+    # The identity of the best two rows and the best row containing
+    # each possible donor suffice for all reverse and competitor terms.
+    # Accepted best must be unique. No donor may be its own target.
+    seen = np.zeros(n, np.bool_)
+    for p in range(n):
+        if p == c:
+            continue
+        fp = full_obs[p]
+        lp_tr = dyad[c, p, D_LONGEST_TRACT]
+        m0p = masks0[p]
+        m1p = masks1[p]
+        m2p = masks2[p]
+        for q in range(p):
+            if q == c:
+                continue
+            m1q = masks1[q]
+            m2q = masks2[q]
+            correct = np.int64(0)
+            if fp and full_obs[q]:
+                known = np.int64(c_obs)
+                for w in range(n_words):
+                    correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
+            else:
+                m0q = masks0[q]
+                known = np.int64(0)
+                for w in range(n_words):
+                    known += np.int64(popcount(m0p[w] & m0q[w]))
+                    correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
+            if known == 0:
+                # Skip 0-overlap comparators rather than zeroing callable_bins/residual (A26-04):
+                # KIND_PARTIAL asserts (1, 2) parents without universal exclusion of silent samples;
+                # zeroing here trips graph_release's CO_CALLABLE <= 0 gate and wipes out true
+                # KIND_PARTIAL calls cohort-wide whenever any 0-bin sample sits in the VCF.
+                # Universal-exclusion claims (KIND_ZERO, KIND_SINGLE) enforce silence separately.
+                continue
+            seen[p] = True
+            seen[q] = True
+            mis = max(0, known - correct - lp_tr - dyad[c, q, D_LONGEST_TRACT])
+            residual[c, p] = min(residual[c, p], mis)
+            residual[c, q] = min(residual[c, q], mis)
+            callable_bins[c, p] = min(callable_bins[c, p], known)
+            callable_bins[c, q] = min(callable_bins[c, q], known)
+            rate = (known - correct + 0.5) / (known + 1.0)
+            if rate < best[c]:
+                second[c] = best[c]
+                best[c] = rate
+                overlap[c] = known / bins
+                mismatch[c] = (known - correct) / known
+                pair[c, 0], pair[c, 1] = p, q
+            elif rate < second[c]:
+                second[c] = rate
+            containing[c, p] = min(containing[c, p], rate)
+            containing[c, q] = min(containing[c, q], rate)
+    for p in range(n):
+        if not seen[p]:
+            residual[c, p] = 0
+            callable_bins[c, p] = 0
+    if second[c] >= 2 or best[c] == second[c]:
+        pair[c, 0] = pair[c, 1] = -1
+        overlap[c] = 0.0
+        mismatch[c] = 0.0
+
+
+@kernel(overloads="i64*2, i64[1], i32[1]*2, i16[1]*4, i32[3]", cache=True, nogil=True)
+def _scan_phase1_row(c, n, run_off, r_end, r_comp, r_l0, r_l1, r_r0, r_r1, dyad):
+    """Phase-1 ordered dyad accumulation for focal sample ``c``."""
+    c_lo = run_off[c]
+    c_hi = run_off[c + 1]
+    empty_m = np.empty(0, np.uint64)
+    for p in range(n):
+        if c == p:
+            continue
+        _accumulate_dyad(
+            r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, run_off[p], run_off[p + 1],
+            dyad, c, p, empty_m, empty_m, empty_m, False,
+        )
+
+
+@kernel(
+    overloads="i64*6, i32[1], i64[1], i32[1], i16[1]*2, i32[3], i32[2], f64[1]*2, f64[2], f64[1]*2, i32[2]*2",
+    cache=True,
+    nogil=True,
+)
+def _scan_phase2_row(
+    c,
+    n,
+    bins,
+    n_words,
+    b_safe,
+    cap,
+    obs_cnt,
+    run_off,
+    r_end,
+    r_l0,
+    r_l1,
+    dyad,
+    pair,
+    best,
+    second,
+    containing,
+    overlap,
+    mismatch,
+    residual,
+    callable_bins,
+):
+    """Phase-2 top-M candidate selection and pair scoring for focal sample ``c``."""
+    c_obs = obs_cnt[c]
+    if c_obs == 0:
+        return
+    cand, m_c = _select_candidates(dyad, c, n, b_safe, cap)
+    if m_c < 2:
+        return
+    c_lo = run_off[c]
+    c_hi = run_off[c + 1]
+    masks0 = np.zeros((m_c, n_words), np.uint64)
+    masks1 = np.zeros((m_c, n_words), np.uint64)
+    masks2 = np.zeros((m_c, n_words), np.uint64)
+    full_i = np.zeros(m_c, np.bool_)
+    tr_i = np.empty(m_c, np.int32)
+    for ii in range(m_c):
+        p = cand[ii]
+        full_i[ii] = dyad[c, p, D_KNOWN] == c_obs
+        tr_i[ii] = dyad[c, p, D_LONGEST_TRACT]
+        _fill_pair_masks(r_end, r_l0, r_l1, c_lo, c_hi, run_off[p], run_off[p + 1], masks0[ii], masks1[ii], masks2[ii])
+    seen_i = np.zeros(m_c, np.bool_)
+    res_i = np.full(m_c, bins, np.int32)
+    cal_i = np.full(m_c, bins, np.int32)
+    con_i = np.full(m_c, 2.0, np.float64)
+    for ii in range(m_c):
+        p = cand[ii]
+        fp = full_i[ii]
+        lp_tr = tr_i[ii]
+        m0p = masks0[ii]
+        m1p = masks1[ii]
+        m2p = masks2[ii]
+        for jj in range(ii):
+            q = cand[jj]
+            m1q = masks1[jj]
+            m2q = masks2[jj]
+            correct = np.int64(0)
+            if fp and full_i[jj]:
+                known = np.int64(c_obs)
+                for w in range(n_words):
+                    correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
+            else:
+                m0q = masks0[jj]
+                known = np.int64(0)
+                for w in range(n_words):
+                    known += np.int64(popcount(m0p[w] & m0q[w]))
+                    correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
+            if known == 0:
+                continue
+            seen_i[ii] = True
+            seen_i[jj] = True
+            mis = max(0, known - correct - lp_tr - tr_i[jj])
+            if mis < res_i[ii]:
+                res_i[ii] = mis
+            if mis < res_i[jj]:
+                res_i[jj] = mis
+            if known < cal_i[ii]:
+                cal_i[ii] = known
+            if known < cal_i[jj]:
+                cal_i[jj] = known
+            rate = (known - correct + 0.5) / (known + 1.0)
+            if rate < best[c]:
+                second[c] = best[c]
+                best[c] = rate
+                overlap[c] = known / bins
+                mismatch[c] = (known - correct) / known
+                pair[c, 0], pair[c, 1] = p, q
+            elif rate < second[c]:
+                second[c] = rate
+            if rate < con_i[ii]:
+                con_i[ii] = rate
+            if rate < con_i[jj]:
+                con_i[jj] = rate
+    for ii in range(m_c):
+        if seen_i[ii]:
+            p = cand[ii]
+            containing[c, p] = con_i[ii]
+            residual[c, p] = res_i[ii]
+            callable_bins[c, p] = cal_i[ii]
+    if second[c] >= 2 or best[c] == second[c]:
+        pair[c, 0] = pair[c, 1] = -1
+        overlap[c] = 0.0
+        mismatch[c] = 0.0
+
+
+@kernel(
+    overloads="i64*4, i32[1]*5, i64[1], i32[1], i16[1]*2, i32[3], u64[2], f64[2], i32[2]*2",
+    cache=True,
+    nogil=True,
+)
+def _scan_anchor_tile(
+    ti,
+    n,
+    bins,
+    n_words,
+    tile_f,
+    tile_lo,
+    tile_hi,
+    anc_idx,
+    obs_cnt,
+    run_off,
+    r_end,
+    r_l0,
+    r_l1,
+    dyad,
+    obs_mask,
+    containing,
+    residual,
+    callable_bins,
+):
+    """Phase-3 exact anchor refinement for one focal-sample anchor tile ``ti``."""
+    f = tile_f[ti]
+    t_lo = tile_lo[ti]
+    t_len = tile_hi[ti] - t_lo
+    f_obs = obs_cnt[f]
+    f_lo = run_off[f]
+    f_hi = run_off[f + 1]
+    am0 = np.zeros((t_len, n_words), np.uint64)
+    am1 = np.zeros((t_len, n_words), np.uint64)
+    am2 = np.zeros((t_len, n_words), np.uint64)
+    a_ids = np.empty(t_len, np.int32)
+    a_has = np.zeros(t_len, np.bool_)
+    a_full = np.zeros(t_len, np.bool_)
+    a_dk = np.zeros(t_len, np.int32)
+    a_inc = np.zeros(t_len, np.int32)
+    a_tr = np.zeros(t_len, np.int32)
+    a_seen = np.zeros(t_len, np.bool_)
+    a_rate = np.full(t_len, 2.0, np.float64)
+    a_mis = np.full(t_len, bins, np.int32)
+    a_known = np.full(t_len, bins, np.int32)
+    need_masks = np.zeros(t_len, np.bool_)
+    need_known = np.zeros(t_len, np.bool_)
+    any_has = False
+    for t in range(t_len):
+        a = anc_idx[t_lo + t]
+        a_ids[t] = a
+        dk_a = dyad[f, a, D_KNOWN]
+        if dk_a > 0:
+            a_has[t] = True
+            any_has = True
+            a_dk[t] = dk_a
+            a_inc[t] = dyad[f, a, D_INCOMPATIBLE]
+            a_full[t] = dk_a == f_obs
+            a_tr[t] = dyad[f, a, D_LONGEST_TRACT]
+            # Seed with phase-2 best (exact iff containing[f, a] < 2.0 since rate < 1.0 when seen).
+            if containing[f, a] < 2.0:
+                a_seen[t] = True
+                a_rate[t] = containing[f, a]
+                a_mis[t] = residual[f, a]
+                a_known[t] = callable_bins[f, a]
+            _fill_pair_masks(r_end, r_l0, r_l1, f_lo, f_hi, run_off[a], run_off[a + 1], am0[t], am1[t], am2[t])
+    if any_has and f_obs > 0:
+        qm0 = np.empty(n_words, np.uint64)
+        qm1 = np.empty(n_words, np.uint64)
+        qm2 = np.empty(n_words, np.uint64)
+        for q in range(n):
+            if q == f:
+                continue
+            dk_q = dyad[f, q, D_KNOWN]
+            if dk_q == 0:
+                continue
+            inc_q = dyad[f, q, D_INCOMPATIBLE]
+            lq_tr = dyad[f, q, D_LONGEST_TRACT]
+            miss_q = f_obs - dk_q
+            any_full = False
+            any_kn = False
+            for t in range(t_len):
+                a = a_ids[t]
+                if q == a or not a_has[t]:
+                    need_masks[t] = False
+                    need_known[t] = False
+                    continue
+                if not a_seen[t]:
+                    need_masks[t] = True
+                    need_known[t] = True
+                    any_full = True
+                    continue
+                dk_a = a_dk[t]
+                ub_k = dk_a if dk_a < dk_q else dk_q
+                lb_k = dk_a - miss_q
+                if lb_k < 0:
+                    lb_k = 0
+                lb_m1 = a_inc[t] - miss_q
+                lb_m2 = inc_q - (f_obs - dk_a)
+                lb_m = lb_m1 if lb_m1 > lb_m2 else lb_m2
+                if lb_m < 0:
+                    lb_m = 0
+                can_rate = (lb_m + 0.5) / (ub_k + 1.0) < a_rate[t]
+                lb_res = np.int64(lb_m) - np.int64(a_tr[t]) - np.int64(lq_tr)
+                if lb_res < 0:
+                    lb_res = np.int64(0)
+                can_mis = lb_res < a_mis[t]
+                can_kn = a_known[t] > 1 and lb_k < a_known[t]
+                nf = can_rate or can_mis
+                need_masks[t] = nf
+                need_known[t] = can_kn
+                if nf:
+                    any_full = True
+                elif can_kn:
+                    any_kn = True
+            if not any_full and not any_kn:
+                continue
+            if not any_full:
+                omq = obs_mask[q]
+                for t in range(t_len):
+                    if not need_known[t]:
+                        continue
+                    m0a = am0[t]
+                    known = np.int64(0)
+                    for w in range(n_words):
+                        known += np.int64(popcount(m0a[w] & omq[w]))
+                    if known > 0 and known < a_known[t]:
+                        a_known[t] = known
+                continue
+            qm0.fill(np.uint64(0))
+            qm1.fill(np.uint64(0))
+            qm2.fill(np.uint64(0))
+            _fill_pair_masks(r_end, r_l0, r_l1, f_lo, f_hi, run_off[q], run_off[q + 1], qm0, qm1, qm2)
+            fq = dk_q == f_obs
+            for t in range(t_len):
+                if not need_masks[t]:
+                    if need_known[t]:
+                        m0a = am0[t]
+                        known = np.int64(0)
+                        for w in range(n_words):
+                            known += np.int64(popcount(m0a[w] & qm0[w]))
+                        if known > 0 and known < a_known[t]:
+                            a_known[t] = known
+                    continue
+                m1a = am1[t]
+                m2a = am2[t]
+                correct = np.int64(0)
+                if a_full[t] and fq:
+                    known = np.int64(f_obs)
+                    for w in range(n_words):
+                        correct += np.int64(popcount((m1a[w] & qm2[w]) | (m2a[w] & qm1[w])))
+                else:
+                    m0a = am0[t]
+                    known = np.int64(0)
+                    for w in range(n_words):
+                        known += np.int64(popcount(m0a[w] & qm0[w]))
+                        correct += np.int64(popcount((m1a[w] & qm2[w]) | (m2a[w] & qm1[w])))
+                if known == 0:
+                    continue
+                a_seen[t] = True
+                mis = max(0, known - correct - a_tr[t] - lq_tr)
+                if mis < a_mis[t]:
+                    a_mis[t] = mis
+                if known < a_known[t]:
+                    a_known[t] = known
+                rate = (known - correct + 0.5) / (known + 1.0)
+                if rate < a_rate[t]:
+                    a_rate[t] = rate
+    for t in range(t_len):
+        a = a_ids[t]
+        containing[f, a] = a_rate[t]
+        if a_seen[t]:
+            residual[f, a] = a_mis[t]
+            callable_bins[f, a] = a_known[t]
+        else:
+            residual[f, a] = 0
+            callable_bins[f, a] = 0
+
+
 @kernel(overloads=OVERLOADS["scan.scan"], cache=True, nogil=True, parallel=True)
 def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
     """Scan ordered dyads and best donor pairs (exact when ``N - 1 <= candidate_cap``).
@@ -571,182 +982,27 @@ def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
         residual = np.full((n, n), bins, np.int32)
         callable_bins = np.full((n, n), bins, np.int32)
         for c in prange(n):
-            c_obs = obs_cnt[c]
-            c_lo = run_off[c]
-            c_hi = run_off[c + 1]
-            masks0 = np.zeros((n, n_words), np.uint64)
-            masks1 = np.zeros((n, n_words), np.uint64)
-            masks2 = np.zeros((n, n_words), np.uint64)
-            full_obs = np.zeros(n, np.bool_)
-            for p in range(n):
-                if c == p:
-                    continue
-                dk = _accumulate_dyad(
-                    r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, run_off[p], run_off[p + 1],
-                    dyad, c, p, masks0[p], masks1[p], masks2[p], True,
-                )
-                full_obs[p] = dk == c_obs
-            # The identity of the best two rows and the best row containing
-            # each possible donor suffice for all reverse and competitor terms.
-            # Accepted best must be unique. No donor may be its own target.
-            seen = np.zeros(n, np.bool_)
-            for p in range(n):
-                if p == c:
-                    continue
-                fp = full_obs[p]
-                lp_tr = dyad[c, p, D_LONGEST_TRACT]
-                m0p = masks0[p]
-                m1p = masks1[p]
-                m2p = masks2[p]
-                for q in range(p):
-                    if q == c:
-                        continue
-                    m1q = masks1[q]
-                    m2q = masks2[q]
-                    correct = np.int64(0)
-                    if fp and full_obs[q]:
-                        known = np.int64(c_obs)
-                        for w in range(n_words):
-                            correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
-                    else:
-                        m0q = masks0[q]
-                        known = np.int64(0)
-                        for w in range(n_words):
-                            known += np.int64(popcount(m0p[w] & m0q[w]))
-                            correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
-                    if known == 0:
-                        # Skip 0-overlap comparators rather than zeroing callable_bins/residual (A26-04):
-                        # KIND_PARTIAL asserts (1, 2) parents without universal exclusion of silent samples;
-                        # zeroing here trips graph_release's CO_CALLABLE <= 0 gate and wipes out true
-                        # KIND_PARTIAL calls cohort-wide whenever any 0-bin sample sits in the VCF.
-                        # Universal-exclusion claims (KIND_ZERO, KIND_SINGLE) enforce silence separately.
-                        continue
-                    seen[p] = True
-                    seen[q] = True
-                    mis = max(0, known - correct - lp_tr - dyad[c, q, D_LONGEST_TRACT])
-                    residual[c, p] = min(residual[c, p], mis)
-                    residual[c, q] = min(residual[c, q], mis)
-                    callable_bins[c, p] = min(callable_bins[c, p], known)
-                    callable_bins[c, q] = min(callable_bins[c, q], known)
-                    rate = (known - correct + 0.5) / (known + 1.0)
-                    if rate < best[c]:
-                        second[c] = best[c]
-                        best[c] = rate
-                        overlap[c] = known / bins
-                        mismatch[c] = (known - correct) / known
-                        pair[c, 0], pair[c, 1] = p, q
-                    elif rate < second[c]:
-                        second[c] = rate
-                    containing[c, p] = min(containing[c, p], rate)
-                    containing[c, q] = min(containing[c, q], rate)
-            for p in range(n):
-                if not seen[p]:
-                    residual[c, p] = 0
-                    callable_bins[c, p] = 0
-            if second[c] >= 2 or best[c] == second[c]:
-                pair[c, 0] = pair[c, 1] = -1
-                overlap[c] = 0.0
-                mismatch[c] = 0.0
+            _scan_exact_row(
+                np.int64(c), np.int64(n), np.int64(bins), np.int64(n_words),
+                obs_cnt, run_off, r_end, r_comp, r_l0, r_l1, r_r0, r_r1,
+                dyad, pair, best, second, containing, overlap, mismatch, residual, callable_bins,
+            )
         return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
 
     # Phase 1: full O(N^2 R_mean) ordered dyad table so phase 2 can read oriented dyad[j, c].
     residual = np.zeros((n, n), np.int32)
     callable_bins = np.zeros((n, n), np.int32)
     for c in prange(n):
-        c_lo = run_off[c]
-        c_hi = run_off[c + 1]
-        empty_m = np.empty(0, np.uint64)
-        for p in range(n):
-            if c == p:
-                continue
-            _accumulate_dyad(
-                r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, run_off[p], run_off[p + 1],
-                dyad, c, p, empty_m, empty_m, empty_m, False,
-            )
+        _scan_phase1_row(np.int64(c), np.int64(n), run_off, r_end, r_comp, r_l0, r_l1, r_r0, r_r1, dyad)
 
     # Phase 2: per-child top-M candidate selection and O(N M^2 ceil(B / 64)) pair scoring.
     b_safe = max(1, bins)
     for c in prange(n):
-        c_obs = obs_cnt[c]
-        if c_obs == 0:
-            continue
-        cand, m_c = _select_candidates(dyad, c, n, b_safe, cap)
-        if m_c < 2:
-            continue
-        c_lo = run_off[c]
-        c_hi = run_off[c + 1]
-        masks0 = np.zeros((m_c, n_words), np.uint64)
-        masks1 = np.zeros((m_c, n_words), np.uint64)
-        masks2 = np.zeros((m_c, n_words), np.uint64)
-        full_i = np.zeros(m_c, np.bool_)
-        tr_i = np.empty(m_c, np.int32)
-        for ii in range(m_c):
-            p = cand[ii]
-            full_i[ii] = dyad[c, p, D_KNOWN] == c_obs
-            tr_i[ii] = dyad[c, p, D_LONGEST_TRACT]
-            _fill_pair_masks(r_end, r_l0, r_l1, c_lo, c_hi, run_off[p], run_off[p + 1], masks0[ii], masks1[ii], masks2[ii])
-        seen_i = np.zeros(m_c, np.bool_)
-        res_i = np.full(m_c, bins, np.int32)
-        cal_i = np.full(m_c, bins, np.int32)
-        con_i = np.full(m_c, 2.0, np.float64)
-        for ii in range(m_c):
-            p = cand[ii]
-            fp = full_i[ii]
-            lp_tr = tr_i[ii]
-            m0p = masks0[ii]
-            m1p = masks1[ii]
-            m2p = masks2[ii]
-            for jj in range(ii):
-                q = cand[jj]
-                m1q = masks1[jj]
-                m2q = masks2[jj]
-                correct = np.int64(0)
-                if fp and full_i[jj]:
-                    known = np.int64(c_obs)
-                    for w in range(n_words):
-                        correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
-                else:
-                    m0q = masks0[jj]
-                    known = np.int64(0)
-                    for w in range(n_words):
-                        known += np.int64(popcount(m0p[w] & m0q[w]))
-                        correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
-                if known == 0:
-                    continue
-                seen_i[ii] = True
-                seen_i[jj] = True
-                mis = max(0, known - correct - lp_tr - tr_i[jj])
-                if mis < res_i[ii]:
-                    res_i[ii] = mis
-                if mis < res_i[jj]:
-                    res_i[jj] = mis
-                if known < cal_i[ii]:
-                    cal_i[ii] = known
-                if known < cal_i[jj]:
-                    cal_i[jj] = known
-                rate = (known - correct + 0.5) / (known + 1.0)
-                if rate < best[c]:
-                    second[c] = best[c]
-                    best[c] = rate
-                    overlap[c] = known / bins
-                    mismatch[c] = (known - correct) / known
-                    pair[c, 0], pair[c, 1] = p, q
-                elif rate < second[c]:
-                    second[c] = rate
-                if rate < con_i[ii]:
-                    con_i[ii] = rate
-                if rate < con_i[jj]:
-                    con_i[jj] = rate
-        for ii in range(m_c):
-            if seen_i[ii]:
-                p = cand[ii]
-                containing[c, p] = con_i[ii]
-                residual[c, p] = res_i[ii]
-                callable_bins[c, p] = cal_i[ii]
-        if second[c] >= 2 or best[c] == second[c]:
-            pair[c, 0] = pair[c, 1] = -1
-            overlap[c] = 0.0
-            mismatch[c] = 0.0
+        _scan_phase2_row(
+            np.int64(c), np.int64(n), np.int64(bins), np.int64(n_words), np.int64(b_safe), np.int64(cap),
+            obs_cnt, run_off, r_end, r_l0, r_l1,
+            dyad, pair, best, second, containing, overlap, mismatch, residual, callable_bins,
+        )
 
     # Phase 3: exact tiled O(N^2 (R_mean + ceil(B / 64))) anchor refinement for the <= 2 N reverse
     # pairs (p, c), (q, c) and <= N unique single-donor pairs (c, donor[c]) read by observed/predict.
@@ -831,157 +1087,11 @@ def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
                     _set_bit_range(om, s_i, e_i)
                 s_i = e_i
         for ti in prange(n_tiles):
-            f = tile_f[ti]
-            t_lo = tile_lo[ti]
-            t_len = tile_hi[ti] - t_lo
-            f_obs = obs_cnt[f]
-            f_lo = run_off[f]
-            f_hi = run_off[f + 1]
-            am0 = np.zeros((t_len, n_words), np.uint64)
-            am1 = np.zeros((t_len, n_words), np.uint64)
-            am2 = np.zeros((t_len, n_words), np.uint64)
-            a_ids = np.empty(t_len, np.int32)
-            a_has = np.zeros(t_len, np.bool_)
-            a_full = np.zeros(t_len, np.bool_)
-            a_dk = np.zeros(t_len, np.int32)
-            a_inc = np.zeros(t_len, np.int32)
-            a_tr = np.zeros(t_len, np.int32)
-            a_seen = np.zeros(t_len, np.bool_)
-            a_rate = np.full(t_len, 2.0, np.float64)
-            a_mis = np.full(t_len, bins, np.int32)
-            a_known = np.full(t_len, bins, np.int32)
-            need_masks = np.zeros(t_len, np.bool_)
-            need_known = np.zeros(t_len, np.bool_)
-            any_has = False
-            for t in range(t_len):
-                a = anc_idx[t_lo + t]
-                a_ids[t] = a
-                dk_a = dyad[f, a, D_KNOWN]
-                if dk_a > 0:
-                    a_has[t] = True
-                    any_has = True
-                    a_dk[t] = dk_a
-                    a_inc[t] = dyad[f, a, D_INCOMPATIBLE]
-                    a_full[t] = dk_a == f_obs
-                    a_tr[t] = dyad[f, a, D_LONGEST_TRACT]
-                    # Seed with phase-2 best (exact iff containing[f, a] < 2.0 since rate < 1.0 when seen).
-                    if containing[f, a] < 2.0:
-                        a_seen[t] = True
-                        a_rate[t] = containing[f, a]
-                        a_mis[t] = residual[f, a]
-                        a_known[t] = callable_bins[f, a]
-                    _fill_pair_masks(r_end, r_l0, r_l1, f_lo, f_hi, run_off[a], run_off[a + 1], am0[t], am1[t], am2[t])
-            if any_has and f_obs > 0:
-                qm0 = np.empty(n_words, np.uint64)
-                qm1 = np.empty(n_words, np.uint64)
-                qm2 = np.empty(n_words, np.uint64)
-                for q in range(n):
-                    if q == f:
-                        continue
-                    dk_q = dyad[f, q, D_KNOWN]
-                    if dk_q == 0:
-                        continue
-                    inc_q = dyad[f, q, D_INCOMPATIBLE]
-                    lq_tr = dyad[f, q, D_LONGEST_TRACT]
-                    miss_q = f_obs - dk_q
-                    any_full = False
-                    any_kn = False
-                    for t in range(t_len):
-                        a = a_ids[t]
-                        if q == a or not a_has[t]:
-                            need_masks[t] = False
-                            need_known[t] = False
-                            continue
-                        if not a_seen[t]:
-                            need_masks[t] = True
-                            need_known[t] = True
-                            any_full = True
-                            continue
-                        dk_a = a_dk[t]
-                        ub_k = dk_a if dk_a < dk_q else dk_q
-                        lb_k = dk_a - miss_q
-                        if lb_k < 0:
-                            lb_k = 0
-                        lb_m1 = a_inc[t] - miss_q
-                        lb_m2 = inc_q - (f_obs - dk_a)
-                        lb_m = lb_m1 if lb_m1 > lb_m2 else lb_m2
-                        if lb_m < 0:
-                            lb_m = 0
-                        can_rate = (lb_m + 0.5) / (ub_k + 1.0) < a_rate[t]
-                        lb_res = lb_m - a_tr[t] - lq_tr
-                        if lb_res < 0:
-                            lb_res = 0
-                        can_mis = lb_res < a_mis[t]
-                        can_kn = a_known[t] > 1 and lb_k < a_known[t]
-                        nf = can_rate or can_mis
-                        need_masks[t] = nf
-                        need_known[t] = can_kn
-                        if nf:
-                            any_full = True
-                        elif can_kn:
-                            any_kn = True
-                    if not any_full and not any_kn:
-                        continue
-                    if not any_full:
-                        omq = obs_mask[q]
-                        for t in range(t_len):
-                            if not need_known[t]:
-                                continue
-                            m0a = am0[t]
-                            known = np.int64(0)
-                            for w in range(n_words):
-                                known += np.int64(popcount(m0a[w] & omq[w]))
-                            if known > 0 and known < a_known[t]:
-                                a_known[t] = known
-                        continue
-                    qm0.fill(np.uint64(0))
-                    qm1.fill(np.uint64(0))
-                    qm2.fill(np.uint64(0))
-                    _fill_pair_masks(r_end, r_l0, r_l1, f_lo, f_hi, run_off[q], run_off[q + 1], qm0, qm1, qm2)
-                    fq = dk_q == f_obs
-                    for t in range(t_len):
-                        if not need_masks[t]:
-                            if need_known[t]:
-                                m0a = am0[t]
-                                known = np.int64(0)
-                                for w in range(n_words):
-                                    known += np.int64(popcount(m0a[w] & qm0[w]))
-                                if known > 0 and known < a_known[t]:
-                                    a_known[t] = known
-                            continue
-                        m1a = am1[t]
-                        m2a = am2[t]
-                        correct = np.int64(0)
-                        if a_full[t] and fq:
-                            known = np.int64(f_obs)
-                            for w in range(n_words):
-                                correct += np.int64(popcount((m1a[w] & qm2[w]) | (m2a[w] & qm1[w])))
-                        else:
-                            m0a = am0[t]
-                            known = np.int64(0)
-                            for w in range(n_words):
-                                known += np.int64(popcount(m0a[w] & qm0[w]))
-                                correct += np.int64(popcount((m1a[w] & qm2[w]) | (m2a[w] & qm1[w])))
-                        if known == 0:
-                            continue
-                        a_seen[t] = True
-                        mis = max(0, known - correct - a_tr[t] - lq_tr)
-                        if mis < a_mis[t]:
-                            a_mis[t] = mis
-                        if known < a_known[t]:
-                            a_known[t] = known
-                        rate = (known - correct + 0.5) / (known + 1.0)
-                        if rate < a_rate[t]:
-                            a_rate[t] = rate
-            for t in range(t_len):
-                a = a_ids[t]
-                containing[f, a] = a_rate[t]
-                if a_seen[t]:
-                    residual[f, a] = a_mis[t]
-                    callable_bins[f, a] = a_known[t]
-                else:
-                    residual[f, a] = 0
-                    callable_bins[f, a] = 0
+            _scan_anchor_tile(
+                np.int64(ti), np.int64(n), np.int64(bins), np.int64(n_words),
+                tile_f, tile_lo, tile_hi, anc_idx, obs_cnt, run_off, r_end, r_l0, r_l1,
+                dyad, obs_mask, containing, residual, callable_bins,
+            )
     return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
 
 
@@ -1116,7 +1226,7 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
         if j < 0 or sg[c, j] <= runner:
             continue
         x[c, X_SINGLE_DONOR] = j
-        x[c, X_SINGLE_IN_BEST_PAIR] = 1.0 if (best[c] < 2.0 and containing[c, j] <= best[c]) else 0.0
+        x[c, X_SINGLE_IN_BEST_PAIR] = 1.0 if (containing[c, j] < 2.0 and containing[c, j] <= best[c]) else 0.0
         v = d[c, j, D_KNOWN]
         x[c, X_SINGLE_ERROR] = d[c, j, D_INCOMPATIBLE] / v
         x[c, X_SINGLE_TRACT] = d[c, j, D_LONGEST_TRACT] / v

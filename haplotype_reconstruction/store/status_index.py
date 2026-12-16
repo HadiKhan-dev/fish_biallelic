@@ -45,8 +45,7 @@ def save_index(file: CheckpointFile) -> None:
     """
     index = _index(file.path)
     try:
-        with index.lock:
-            file._refresh(index)
+        with file._refreshed_lock(index):
             if index.header is None:
                 return
             document = dict(

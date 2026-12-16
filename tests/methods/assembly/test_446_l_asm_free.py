@@ -375,8 +375,8 @@ def test_l01_incremental_fill_masked_emissions_parity_and_cache(monkeypatch):
 
 
 def test_l01_relapse_round_budget_and_cap_sync(monkeypatch):
-    """_relapse_round_budget scales as max(8, 2*ceil(log2(max(2, K)))) and syncs final cavity when hit."""
-    for k_val, expected in ((1, 8), (2, 8), (6, 8), (16, 8), (17, 10), (30, 10), (32, 10), (33, 12), (64, 12)):
+    """_relapse_round_budget scales as max(64, 2*ceil(log2(max(2, K)))) and syncs final cavity when hit."""
+    for k_val, expected in ((1, 64), (2, 64), (12, 64), (30, 64), (64, 64), (1 << 32, 64), (1 << 33, 66)):
         assert gap_refit._relapse_round_budget(k_val) == expected
 
     rng = np.random.default_rng(446105)
@@ -468,11 +468,12 @@ def test_l01_relapse_round_budget_and_cap_sync(monkeypatch):
     assert bad_copies == []
     # Frontier pass-0 + u_base sync: cache disabled; relapse rounds 0..2: cache enabled; final sync: read-only hit.
     assert fill_cache_flags == [(False, False), (False, False), (True, True), (True, True), (True, True), (True, False)]
-    # Frontier + u_base rebuild 1..12 (no cache); relapse rounds rebuild only [1,12], [2,11], and final sync [3,10].
-    assert rebuilt_sets[2:] == [[1, 12], [2, 11], [3, 10]]
+    # Frontier + u_base rebuild 1..12 (no cache); relapse rounds rebuild [1,12], [2,11]; budget exhaustion
+    # fails closed to u_base (1..12) so final sync reuses cached [1,2,11,12] and rebuilds [3..10] (T2-26 / F-1).
+    assert rebuilt_sets[2:] == [[1, 12], [2, 11], list(range(3, 11))]
     assert relapse_calls == 3
-    # 3 rounds * 2 outer columns = 6 relapsed cells (1,2,3 and 10,11,12); middle 4..9 remain rescued.
-    assert_array_equal(np.flatnonzero(res.unmasked[3]), np.array([1, 2, 3, 10, 11, 12]))
+    assert res.relapse_budget_exhausted is True
+    assert_array_equal(np.flatnonzero(res.unmasked[3]), np.arange(1, 13))
     assert res.cavity is not None and res.slots is not None
     # Final sync must recompute cav and slots for the post-cap unmasked mask!
     em_full, _, _, _ = cavity._emission_grid_with_code2_pair(h_inf, gl, obs, coh, starts, stops)
@@ -491,6 +492,7 @@ def test_l01_relapse_round_budget_and_cap_sync(monkeypatch):
         float(COPYING_RATE), 0.01, GapRefitParameters(max_iterations=1), return_cavity=False,
     )
     assert relapse_calls == 3
+    assert res_rev.relapse_budget_exhausted is True
     assert_array_equal(res_rev.unmasked[:, ::-1], res.unmasked)
 
 

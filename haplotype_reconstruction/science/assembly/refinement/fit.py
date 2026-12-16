@@ -259,7 +259,8 @@ def _weak_junctions(gains, pairs, reverse, blocks, penalty):
             continue
         junction = blocks - p if reverse else p
         records.append((junction, int(pairs[p][0]), int(pairs[p][1]), float(gains[p])))
-    records.sort()
+    if reverse:
+        records.reverse()
     merged = []
     for junction, a, b, gain in records:
         if merged and merged[-1][2] == (a, b) and merged[-1][1] == junction - 1:
@@ -558,7 +559,7 @@ class SweepEngine:
         store, label = self._window_store, fit.summary.label
         start = self.ledger.invocations.get(label)
         if store is not None and start is not None:
-            store.pin((label, start))
+            store.pin(WindowStore.tag_digest(label, start))
 
     def branch(self, choices, input_key=None):
         """A sequential count continuation sharing the evidence and completed fits.
@@ -732,7 +733,7 @@ class SweepEngine:
     def _gain_slots(self):
         """Slots of a search's gain table per orientation: GAIN_CACHE_TEMPLATE_SLOTS per window template, a power of two
         of at least GAIN_CACHE_MIN_SLOTS."""
-        return gain_cache_slots(len(self.windows.spans))
+        return gain_cache_slots(len(self.windows.spans), self.workspace.samples)
 
     # ------------------------------------------------------------------ messages and proposals
     def _full_messages(self, X, lex, budget):
@@ -887,9 +888,53 @@ class SweepEngine:
         also consult ``WindowStore``'s convention-free ``stage1`` cache (claim/store when
         ``share_stage1`` is True for two-direction count fits; read-only peek when False for
         forward-only polish fits) for exact, mirror-symmetric cross-convention reuse (A20-10)."""
-        with budget.scope(sample_threads(self.workspace.samples, budget)):
-            fwd = fwd.flanks(a for a, _ in self.windows.spans)
-            bwd = bwd.flanks(c for _, c in self.windows.spans)
+        if hasattr(fwd, "lazy_flanks"):
+            fwd = fwd.lazy_flanks()
+        else:
+            with budget.scope(sample_threads(self.workspace.samples, budget)):
+                fwd = fwd.flanks(a for a, _ in self.windows.spans)
+        if hasattr(bwd, "lazy_flanks"):
+            bwd = bwd.lazy_flanks()
+        else:
+            with budget.scope(sample_threads(self.workspace.samples, budget)):
+                bwd = bwd.flanks(c for _, c in self.windows.spans)
+        try:
+            return self._proposals_with_flanks(
+                X,
+                fwd,
+                bwd,
+                budget,
+                cache=cache,
+                convention=convention,
+                prefix=prefix,
+                tag=tag,
+                stage1=stage1,
+                framed_keys=framed_keys,
+                share_stage1=share_stage1,
+                fixing_probe_cap=fixing_probe_cap,
+            )
+        finally:
+            if isinstance(fwd, checkpoints._LazyFlanks):
+                fwd.clear()
+            if isinstance(bwd, checkpoints._LazyFlanks):
+                bwd.clear()
+
+    def _proposals_with_flanks(
+        self,
+        X,
+        fwd,
+        bwd,
+        budget,
+        *,
+        cache,
+        convention,
+        prefix,
+        tag,
+        stage1,
+        framed_keys,
+        share_stage1,
+        fixing_probe_cap,
+    ):
 
         fix_cap = max(0, int(fixing_probe_cap))
         fix_kw = {"fixing_probe_cap": fix_cap} if fix_cap > 0 else {}
@@ -1016,7 +1061,14 @@ class SweepEngine:
 
         spans = self.windows.spans
         results = [None] * len(spans)
-        todo = list(range(len(spans))) if cache is None else cache.lookup(spans, X, fwd, bwd, results)
+        lazy_flanks = isinstance(fwd, checkpoints._LazyFlanks) or isinstance(bwd, checkpoints._LazyFlanks)
+        if cache is None:
+            todo = list(range(len(spans)))
+        elif lazy_flanks:
+            with budget.scope(sample_threads(self.workspace.samples, budget)):
+                todo = cache.lookup(spans, X, fwd, bwd, results)
+        else:
+            todo = cache.lookup(spans, X, fwd, bwd, results)
         restated = [] if cache is None else cache.restated_hits
         if self.verify_reuse and restated:
             self._verify_restated(X, fwd, bwd, budget, cache, convention, results, fixing_probe_cap=fix_cap)
@@ -1079,7 +1131,11 @@ class SweepEngine:
         for (index, _), value in zip(work, computed, strict=False):
             results[index] = value
         if cache is not None:
-            cache.store(spans, X, fwd, bwd, todo, computed[: len(todo)])
+            if lazy_flanks:
+                with budget.scope(sample_threads(self.workspace.samples, budget)):
+                    cache.store(spans, X, fwd, bwd, todo, computed[: len(todo)])
+            else:
+                cache.store(spans, X, fwd, bwd, todo, computed[: len(todo)])
             for index in completing:
                 cache.keep(index, results[index])
         proposals = []
@@ -1241,7 +1297,7 @@ class SweepEngine:
         while producing bit-identical exact per-sample gains and sums."""
         ws = self.workspace
         states = fwd.shape[2]
-        max_pool = max(2, BRIDGE_BATCH_BYTES // max(1, 8 * ws.samples * states))
+        max_pool = max(3, BRIDGE_BATCH_BYTES // max(1, 8 * ws.samples * states))
         is_indexed = gains_kernels.candidate_gains is _DEFAULT_CANDIDATE_GAINS
         # Cap candidate count C per wave as well as unique boundary blocks so sums + per (16 * C * N bytes)
         # and unindexed fallback pools (24 * C * N * Q bytes) stay bounded in long_repair (R-RAM-1).
@@ -1253,86 +1309,92 @@ class SweepEngine:
         out = [0.0] * len(part)
         span_sums = {}
         i0 = 0
-        while i0 < len(part):
-            fb_set = set()
-            g_set = set()
-            i1 = i0
-            while i1 < len(part):
-                a, c, _, _ = part[i1]
-                n_fb = len(fb_set) + (0 if a in fb_set else 1)
-                n_g = len(g_set) + (0 if a in g_set else 1) + (0 if c in g_set or c == a else 1)
-                if i1 > i0 and (n_fb + n_g > max_pool or i1 - i0 >= max_wave):
-                    break
-                fb_set.add(a)
-                g_set.add(a)
-                g_set.add(c)
-                i1 += 1
-            wave = part[i0:i1]
-            u_fb = sorted(fb_set)
-            u_g = sorted(g_set)
-            fb_map = {b: idx for idx, b in enumerate(u_fb)}
-            g_map = {b: idx for idx, b in enumerate(u_g)}
-            with budget.scope(sample_threads(ws.samples, budget)):
-                f_pool = np.ascontiguousarray(np.stack([fwd[b] for b in u_fb], axis=0))
-                g_pool = np.ascontiguousarray(np.stack([bwd[b] for b in u_g], axis=0))
-            n_w = len(wave)
-            f_idx = np.asarray([fb_map[a] for a, _, _, _ in wave], np.int64)
-            gs_idx = np.asarray([g_map[a] for a, _, _, _ in wave], np.int64)
-            ge_idx = np.asarray([g_map[c] for _, c, _, _ in wave], np.int64)
-            fb = np.asarray([a for a, _, _, _ in wave], np.int64)
-            eb = np.asarray([c for _, c, _, _ in wave], np.int64)
-            focal = np.asarray([k for _, _, k, _ in wave], np.int64)
-            ro = np.zeros(n_w + 1, np.int64)
-            ro[1:] = np.cumsum(eb - fb)
-            rows = np.concatenate([np.asarray(r, np.int64) for _, _, _, r in wave])
-            sums = np.empty((n_w, ws.samples), np.float64)
-            for m, (a, c, _, _) in enumerate(wave):
-                key_ac = (a, c)
-                s_vec = span_sums.get(key_ac)
-                if s_vec is None:
-                    s_vec = np.zeros(ws.samples, np.float64)
-                    for b in range(a, c):
-                        s_vec += bscale[b]
-                    span_sums[key_ac] = s_vec
-                sums[m] = s_vec
-            with budget.scope(sample_threads(ws.samples, budget)):
-                if gains_kernels.candidate_gains is _DEFAULT_CANDIDATE_GAINS:
-                    per = gains_kernels.candidate_gains_indexed(
-                        haps,
-                        orient.leaves,
-                        win,
-                        orient.offsets,
-                        f_pool,
-                        f_idx,
-                        g_pool,
-                        gs_idx,
-                        ge_idx,
-                        focal,
-                        fb,
-                        eb,
-                        rows,
-                        ro,
-                        sums,
-                    )
-                else:
-                    per = gains_kernels.candidate_gains(
-                        haps,
-                        orient.leaves,
-                        win,
-                        orient.offsets,
-                        np.ascontiguousarray(f_pool[f_idx]),
-                        np.ascontiguousarray(g_pool[gs_idx]),
-                        focal,
-                        fb,
-                        eb,
-                        rows,
-                        ro,
-                        np.ascontiguousarray(g_pool[ge_idx]),
-                        sums,
-                    )
-            for m in range(n_w):
-                out[i0 + m] = float(sum(per[m]))
-            i0 = i1
+        try:
+            while i0 < len(part):
+                fb_set = set()
+                g_set = set()
+                i1 = i0
+                while i1 < len(part):
+                    a, c, _, _ = part[i1]
+                    n_fb = len(fb_set) + (0 if a in fb_set else 1)
+                    n_g = len(g_set) + (0 if a in g_set else 1) + (0 if c in g_set or c == a else 1)
+                    if i1 > i0 and (n_fb + n_g > max_pool or i1 - i0 >= max_wave):
+                        break
+                    fb_set.add(a)
+                    g_set.add(a)
+                    g_set.add(c)
+                    i1 += 1
+                wave = part[i0:i1]
+                u_fb = sorted(fb_set)
+                u_g = sorted(g_set)
+                fb_map = {b: idx for idx, b in enumerate(u_fb)}
+                g_map = {b: idx for idx, b in enumerate(u_g)}
+                with budget.scope(sample_threads(ws.samples, budget)):
+                    f_pool = np.ascontiguousarray(np.stack([fwd[b] for b in u_fb], axis=0))
+                    g_pool = np.ascontiguousarray(np.stack([bwd[b] for b in u_g], axis=0))
+                n_w = len(wave)
+                f_idx = np.asarray([fb_map[a] for a, _, _, _ in wave], np.int64)
+                gs_idx = np.asarray([g_map[a] for a, _, _, _ in wave], np.int64)
+                ge_idx = np.asarray([g_map[c] for _, c, _, _ in wave], np.int64)
+                fb = np.asarray([a for a, _, _, _ in wave], np.int64)
+                eb = np.asarray([c for _, c, _, _ in wave], np.int64)
+                focal = np.asarray([k for _, _, k, _ in wave], np.int64)
+                ro = np.zeros(n_w + 1, np.int64)
+                ro[1:] = np.cumsum(eb - fb)
+                rows = np.concatenate([np.asarray(r, np.int64) for _, _, _, r in wave])
+                sums = np.empty((n_w, ws.samples), np.float64)
+                for m, (a, c, _, _) in enumerate(wave):
+                    key_ac = (a, c)
+                    s_vec = span_sums.get(key_ac)
+                    if s_vec is None:
+                        s_vec = np.zeros(ws.samples, np.float64)
+                        for b in range(a, c):
+                            s_vec += bscale[b]
+                        span_sums[key_ac] = s_vec
+                    sums[m] = s_vec
+                with budget.scope(sample_threads(ws.samples, budget)):
+                    if gains_kernels.candidate_gains is _DEFAULT_CANDIDATE_GAINS:
+                        per = gains_kernels.candidate_gains_indexed(
+                            haps,
+                            orient.leaves,
+                            win,
+                            orient.offsets,
+                            f_pool,
+                            f_idx,
+                            g_pool,
+                            gs_idx,
+                            ge_idx,
+                            focal,
+                            fb,
+                            eb,
+                            rows,
+                            ro,
+                            sums,
+                        )
+                    else:
+                        per = gains_kernels.candidate_gains(
+                            haps,
+                            orient.leaves,
+                            win,
+                            orient.offsets,
+                            np.ascontiguousarray(f_pool[f_idx]),
+                            np.ascontiguousarray(g_pool[gs_idx]),
+                            focal,
+                            fb,
+                            eb,
+                            rows,
+                            ro,
+                            np.ascontiguousarray(g_pool[ge_idx]),
+                            sums,
+                        )
+                for m in range(n_w):
+                    out[i0 + m] = panel_objective(per[m])
+                i0 = i1
+        finally:
+            if isinstance(fwd, (checkpoints.BoundaryMessages, checkpoints._LazyFlanks)):
+                fwd.clear()
+            if isinstance(bwd, (checkpoints.BoundaryMessages, checkpoints._LazyFlanks)):
+                bwd.clear()
         return out
 
     def long_repair(self, X, F, budget, convention, stores=None, *, potts=None, canonical_messages=None):
@@ -1627,7 +1689,6 @@ class SweepEngine:
         _, cut, u, v, gain, m = (max if rev else min)(tied, key=lambda offer: offer[0])
         Y = X.copy()
         Y[int(focal[m]), int(fb[m]) : int(eb[m])] = rows[row_offsets[m] : row_offsets[m + 1]]
-        Y = Y.copy()
         Y[[u, v], cut:] = Y[[v, u], cut:]
         record = dict(
             window=[int(fb[m]), int(eb[m])],
@@ -1750,37 +1811,47 @@ class SweepEngine:
         lex = self.guarded
         arrays = self._full_messages(X, lex, budget)
         spans = self.windows.spans
-        with budget.scope(sample_threads(self.workspace.samples, budget)):
-            fwd = arrays[0].flanks(a for a, _ in spans)
-            bwd = arrays[1].flanks(c for _, c in spans)
+        fwd = arrays[0].lazy_flanks()
+        bwd = arrays[1].lazy_flanks()
+        lazy_flanks = isinstance(fwd, checkpoints._LazyFlanks) or isinstance(bwd, checkpoints._LazyFlanks)
         windows = self.windows
         store = self._window_store
         needed = []
         framed_keys = None
-        if store is None:
-            needed = list(range(len(spans)))
-        else:
-            framed_keys = [store.framed_keys_all(i, *spans[i], X, fwd, bwd) for i in range(len(spans))]
-            for i, (k_f, k_t, _, _, _) in enumerate(framed_keys):
-                if not (store.holds(k_f) and store.holds(k_t)):
-                    needed.append(i)
-        sizes = [windows.template_bytes(*windows.templates[i], self.workspace.samples, len(X)) for i in needed]
-
-        def run_stage1(index, team=None, split=1):
+        try:
             if store is None:
-                return self._stage1_chunked(windows, index, X, fwd, bwd, team=team, split=split)
-            _, _, s1_key, s1_order, s1_pos = framed_keys[index]
-            return self._get_stage1(
-                store, index, s1_key, s1_order, s1_pos, X, fwd, bwd, team=team, split=split, claim=True
-            )
+                needed = list(range(len(spans)))
+            else:
+                if lazy_flanks:
+                    with budget.scope(sample_threads(self.workspace.samples, budget)):
+                        framed_keys = [store.framed_keys_all(i, *spans[i], X, fwd, bwd) for i in range(len(spans))]
+                else:
+                    framed_keys = [store.framed_keys_all(i, *spans[i], X, fwd, bwd) for i in range(len(spans))]
+                for i, (k_f, k_t, _, _, _) in enumerate(framed_keys):
+                    if not (store.holds(k_f) and store.holds(k_t)):
+                        needed.append(i)
+            sizes = [windows.template_bytes(*windows.templates[i], self.workspace.samples, len(X)) for i in needed]
 
-        solved = _dispatch_templates(
-            budget,
-            needed,
-            sizes,
-            lambda i: windows.focal_chunk_cap(i, self.workspace.samples, len(X)),
-            run_stage1,
-        )
+            def run_stage1(index, team=None, split=1):
+                if store is None:
+                    return self._stage1_chunked(windows, index, X, fwd, bwd, team=team, split=split)
+                _, _, s1_key, s1_order, s1_pos = framed_keys[index]
+                return self._get_stage1(
+                    store, index, s1_key, s1_order, s1_pos, X, fwd, bwd, team=team, split=split, claim=True
+                )
+
+            solved = _dispatch_templates(
+                budget,
+                needed,
+                sizes,
+                lambda i: windows.focal_chunk_cap(i, self.workspace.samples, len(X)),
+                run_stage1,
+            )
+        finally:
+            if isinstance(fwd, checkpoints._LazyFlanks):
+                fwd.clear()
+            if isinstance(bwd, checkpoints._LazyFlanks):
+                bwd.clear()
         stage1 = [None] * len(spans)
         for i, value in zip(needed, solved, strict=True):
             stage1[i] = value
@@ -2174,7 +2245,7 @@ class SweepEngine:
         Returns (rows int64 K x B, search record dict)."""
         fix_cap = max(0, int(fixing_probe_cap))
         # A count fit's window-store keys are tracked under its fit token, so that adopting it can pin them.
-        tag = None if polish else (label, tie_rules.panel_key(start))
+        tag = None if polish else WindowStore.tag_digest(label, tie_rules.panel_key(start))
         label = f"{label}.{first}"
         done = self._load(f"{label}.done")
         if done is not None and int(done.get("fixing_probe_cap", 0)) == fix_cap:
@@ -2441,6 +2512,7 @@ class SweepEngine:
                         accepted = int(long_record["accepted"])
                         accounted += gain
                     stats = dict(stats, long=long_record)
+                del potts_canon
                 if accepted == 0 and fine_props:
                     # Polish: fine-window/suffix bridges at an ordinary fixed point (bridge()).
                     if "bridge" in self.__dict__:
@@ -2482,7 +2554,7 @@ class SweepEngine:
                         held = (X_fp, m)
                     else:
                         held = None
-                del potts_canon, fp_msgs_box
+                del fp_msgs_box
             junctions = _weak_junctions(gains, pairs, reverse, blocks, self.penalty)
             entry = SweepHistory(
                 sweep=sweep,

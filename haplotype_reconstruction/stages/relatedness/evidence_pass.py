@@ -27,6 +27,7 @@ from ...store.store import CheckpointStore
 from ..evidence.records import SCHEMA as EVIDENCE_SCHEMA
 from ..evidence.records import load_likelihoods, load_observed
 from ..evidence.records import result_reader as evidence_reader
+from ..record_support import stamp_scope
 
 __all__ = ["EvidenceInput", "EvidenceArrays", "evidence_pass", "upstream_identities", "bound_upstream"]
 T = TypeVar("T")
@@ -175,21 +176,22 @@ def evidence_pass(
 
 def bound_upstream(store: CheckpointStore, manifest: Mapping[str, Any]) -> dict[str, str]:
     """Verify upstream evidence against evidence's independently derived bound-input identity."""
-    upstream = {}
-    for name in manifest["contigs"]:
-        reader = evidence_reader(store, manifest, product="evidence", contig=name)
-        if reader is None:
-            raise InputError(f"relatedness needs upstream evidence for {name}")
-        record = read_items(store.contig(name), reader.key, reader.identity, ("schema",))
-        if record is None:
-            raise InputError(f"missing evidence publication for {name}")
-        require_schema(record.payload, reader.schema)
-        upstream[f"evidence/{name}"] = reader.identity
-        upstream[f"genetic_map/{name}"] = manifest["map_identities"][name]
     from ..observation import records as observation_records
 
-    upstream["observation"] = observation_records.bound_identity(store, manifest)
-    return upstream
+    with stamp_scope():
+        upstream = {}
+        for name in manifest["contigs"]:
+            reader = evidence_reader(store, manifest, product="evidence", contig=name)
+            if reader is None:
+                raise InputError(f"relatedness needs upstream evidence for {name}")
+            record = read_items(store.contig(name), reader.key, reader.identity, ("schema",))
+            if record is None:
+                raise InputError(f"missing evidence publication for {name}")
+            require_schema(record.payload, reader.schema)
+            upstream[f"evidence/{name}"] = reader.identity
+            upstream[f"genetic_map/{name}"] = manifest["map_identities"][name]
+        upstream["observation"] = observation_records.bound_identity(store, manifest)
+        return upstream
 
 
 def bound_inputs(root, resolved, maps, *, team=1):

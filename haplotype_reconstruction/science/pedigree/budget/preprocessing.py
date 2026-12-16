@@ -22,8 +22,47 @@ PEER_ERROR_SCALE = 0.003
 SINGLETON_SUPPORT_SCALE = 0.22
 NAME_CONFLICT_WEIGHT = 300.0
 NOISE_WEIGHT = 2.0
-# Above this raw-label width, direct O(width^2) lookup tables switch to O(N log N) / O(B log B) sort fallbacks (A26-10).
+# Above this raw-label width, direct O(width^2) lookup tables switch to sort/radix fallbacks (A26-10).
 _DENSE_WIDTH_LIMIT = 256
+# Below this element count, mergesort beats 4-pass 256-bucket LSD radix counting overhead while staying O(1).
+_RADIX_SORT_THRESHOLD = 256
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _radix_sort_u32_inplace(keys, scratch, counts, n):
+    """Exact in-place 4-pass 8-bit LSD radix sort for non-negative 32-bit int64 keys[:n] in strict O(n)."""
+    if n <= 1:
+        return
+    if n <= _RADIX_SORT_THRESHOLD:
+        keys[:n].sort(kind="mergesort")
+        return
+    src = keys
+    dst = scratch
+    flipped = False
+    for p in range(4):
+        shift = np.int64(p * 8)
+        for b in range(256):
+            counts[b] = 0
+        for i in range(n):
+            counts[(src[i] >> shift) & np.int64(0xFF)] += 1
+        if counts[(src[0] >> shift) & np.int64(0xFF)] == n:
+            continue
+        acc = np.int64(0)
+        for b in range(256):
+            c = counts[b]
+            counts[b] = acc
+            acc += c
+        for i in range(n):
+            v = src[i]
+            d = (v >> shift) & np.int64(0xFF)
+            pos = counts[d]
+            dst[pos] = v
+            counts[d] = pos + 1
+        src, dst = dst, src
+        flipped = not flipped
+    if flipped:
+        for i in range(n):
+            keys[i] = src[i]
 
 
 @kernel(overloads=(), cache=True, nogil=True, inline="always")
@@ -131,7 +170,7 @@ def boundaries(z, raw, sizes):
                     cnt += 1
             m = 0
             if cnt > 0:
-                cur_keys[:cnt].sort()
+                cur_keys[:cnt].sort(kind="mergesort")
                 prev_r = np.int64(-1)
                 prev_loc = np.int64(-1)
                 for idx in range(cnt):
@@ -149,7 +188,7 @@ def boundaries(z, raw, sizes):
             if not change and m > 1:
                 for u in range(m):
                     pair_buf[u] = (prev_z[u] << 16) | cur_z[u]
-                pair_buf[:m].sort()
+                pair_buf[:m].sort(kind="mergesort")
                 for u in range(1, m):
                     if (pair_buf[u] >> 16) == (pair_buf[u - 1] >> 16) and (
                         (pair_buf[u] & np.int64(0xFFFF)) != (pair_buf[u - 1] & np.int64(0xFFFF))
@@ -159,7 +198,7 @@ def boundaries(z, raw, sizes):
                 if not change:
                     for u in range(m):
                         pair_buf[u] = (cur_z[u] << 16) | prev_z[u]
-                    pair_buf[:m].sort()
+                    pair_buf[:m].sort(kind="mergesort")
                     for u in range(1, m):
                         if (pair_buf[u] >> 16) == (pair_buf[u - 1] >> 16) and (
                             (pair_buf[u] & np.int64(0xFFFF)) != (pair_buf[u - 1] & np.int64(0xFFFF))
@@ -195,6 +234,8 @@ def occupancy(raw, ends):
     if dense:
         counts = np.zeros(width * width, np.int64)
         keys = np.empty(0, np.int64)
+        scratch = np.empty(0, np.int64)
+        r_counts = np.empty(0, np.int64)
     else:
         counts = np.empty(0, np.int64)
         max_len = 0
@@ -205,6 +246,8 @@ def occupancy(raw, ends):
                 max_len = span
             lo = end
         keys = np.empty(max_len, np.int64)
+        scratch = np.empty(max_len, np.int64)
+        r_counts = np.empty(256, np.int64)
     together = np.zeros((n, n))
     available = np.zeros((n, n))
     used = np.zeros(n)
@@ -241,7 +284,7 @@ def occupancy(raw, ends):
                     keys[total] = (np.int64(lo_lbl) << 16) | np.int64(hi_lbl)
                     total += 1
                 if total > 0:
-                    keys[:total].sort()
+                    _radix_sort_u32_inplace(keys, scratch, r_counts, total)
                     run_start = 0
                     while run_start < total:
                         cur = keys[run_start]

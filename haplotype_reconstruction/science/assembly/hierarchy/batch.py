@@ -18,7 +18,7 @@ from numba import prange
 from haplotype_reconstruction.contracts.assembly import JoinInputs, JoinRecord, JoinSummaryView, JoinTask, ReleaseFamily
 from haplotype_reconstruction.contracts.panels import ComponentPanel, materialise
 from haplotype_reconstruction.core.digest import array_digest, json_digest
-from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.kernels import kernel, ro_view
 from haplotype_reconstruction.core.progress import Progress
 from haplotype_reconstruction.core.progress import frame as progress_frame
 from haplotype_reconstruction.core.ties import SharedCounter, TieSettings, conv_key
@@ -39,8 +39,8 @@ from ..count_rule.founder_gate import founder_gate
 from ..parameters import MAX_BRANCHES
 
 
-@kernel(overloads="f32[3]:?|f32[3]:A|f32[3]:A:ro, i64[1]:?, i64[1]:?", cache=True, parallel=True, nogil=True)
-def gather_evidence(scoring, samples, sites):
+@kernel(overloads="f32[3]:ro|f32[3]:A:ro, i64[1]:ro, i64[1]:ro", cache=True, parallel=True, nogil=True)
+def _gather_evidence_kernel(scoring, samples, sites):
     """float32[S, L, 3] = scoring[samples][:, sites] (a pure copy spread over the samples)."""
     result = np.empty((len(samples), len(sites), 3), dtype=scoring.dtype)
     for row in prange(len(samples)):
@@ -51,6 +51,17 @@ def gather_evidence(scoring, samples, sites):
             result[row, column, 1] = scoring[sample, site, 1]
             result[row, column, 2] = scoring[sample, site, 2]
     return result
+
+
+def gather_evidence(scoring, samples, sites):
+    """float32[S, L, 3] = scoring[samples][:, sites] via zero-copy read-only input views."""
+    return _gather_evidence_kernel(ro_view(scoring), ro_view(samples), ro_view(sites))
+
+
+gather_evidence.kernel_declaration = _gather_evidence_kernel.kernel_declaration  # type: ignore[attr-defined]
+gather_evidence.overloads = _gather_evidence_kernel.overloads  # type: ignore[attr-defined]
+gather_evidence.signatures = _gather_evidence_kernel.overloads.keys()  # type: ignore[attr-defined]
+gather_evidence.py_func = _gather_evidence_kernel.py_func  # type: ignore[attr-defined]
 
 
 def _input_blocks(task: JoinTask) -> tuple[ComponentPanel, ...]:

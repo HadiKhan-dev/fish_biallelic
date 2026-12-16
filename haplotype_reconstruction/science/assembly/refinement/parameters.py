@@ -217,7 +217,7 @@ WINDOW_STORE_MIN_BYTES = 256 << 20
 WINDOW_STORE_MAX_BYTES = 8 << 30
 WINDOW_STORE_TEMPLATE_BYTES = 8 << 10
 WINDOW_STORE_ENTRY_OVERHEAD = 512
-WINDOW_STORE_TRACK_BYTES = 64
+WINDOW_STORE_TRACK_BYTES = 112
 WINDOW_STORE_TRACKED_FITS = 128
 POLISH_SHARE_MIN_BYTES = 64 << 20
 POLISH_SHARE_MAX_BYTES = 2 << 30
@@ -254,9 +254,14 @@ MAX_JUNCTION_PROPOSALS_MIN = 64
 MAX_JUNCTION_PROPOSALS_PER_FOUNDER = 8
 
 
-# Per-unit canonical-fixing probe cap applied only to intermediate R-3b (step >= 2) refit probes so composing
-# _canonical_restricted with O(log K) deletion rounds stays O(K^3 log K) rather than O(K^3 log^2 K) (R-NEW-1).
+# Per-unit canonical-fixing probe cap applied only to intermediate R-3b (step >= 2) refit probes (and their
+# overshoot-guard probes so target + 1 and target are compared symmetrically) so composing _canonical_restricted
+# with O(log K) deletion rounds stays O(K^3 log K) rather than O(K^3 log^2 K) (R-NEW-1 / ACT-05).
 INTERMEDIATE_FIXING_PROBE_CAP = 1
+# Maximum re-entries into R-3b galloping/binary search when the post-gallop exact step-1 confirmation accepts
+# deletion_gallop_start consecutive drops (e.g. from non-monotone multi-step thresholds or capped-to-exact refit
+# shifts); keeps total deletion rounds strictly O(log K) (ACT-05 / A01a-K1).
+DELETION_GALLOP_MAX_REENTRIES = 3
 # Minimum retained panel count when an incoming alternative-panel family overflows alternative_branches.
 INCOMING_OVERFLOW_PANEL_MIN = 16
 
@@ -366,8 +371,12 @@ PARAMETER_PROVENANCE = {
     "DEFAULT_DELETION_GALLOP_START": (
         "Default consecutive accepted single-founder drops before refitted galloping and binary search (rounds)."),
     "INTERMEDIATE_FIXING_PROBE_CAP": (
-        "Per-unit _canonical_restricted probe cap (probes/unit) on intermediate R-3b (step >= 2) deletion probes; "
-        "keeps start, step=1, K_drop <= 1 and polish exact while preventing O(K^3 log^2 K) composition."),
+        "Per-unit _canonical_restricted probe cap (probes/unit) on intermediate R-3b (step >= 2) deletion probes and "
+        "their overshoot-guard probes; keeps start, step=1, K_drop <= 1 and polish exact while preventing "
+        "O(K^3 log^2 K) composition and eliminating step=2 guard asymmetry."),
+    "DELETION_GALLOP_MAX_REENTRIES": (
+        "Maximum re-entries (iterations) into R-3b galloping/binary search after post-gallop step=1 confirmation "
+        "accepts deletion_gallop_start consecutive drops; bounds total deletion rounds to O(log K)."),
     "INCOMING_OVERFLOW_PANEL_MIN": (
         "Lower bound (panels) on retained panels max(16, 2 * K) when an incoming alternative family overflows "
         "alternative_branches, matching gap_refit's _rebind_panel_cap."),

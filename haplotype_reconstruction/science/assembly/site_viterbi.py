@@ -105,7 +105,7 @@ def collect_active_sites(
 ):
     """Collect informative kept sites of sample ``s`` and their entering switch costs; return count."""
     sites = kept.shape[0]
-    count = 0
+    count = np.int64(0)
     mass = 0.0
     for f in range(sites):
         if count > 0:
@@ -206,7 +206,11 @@ def viterbi_step_score(score, new, best_of, haps, hf, f, e, c):
         score[z] = new[z]
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
+@kernel(
+    overloads="f64[1]*7, i64[1], b[1], i16[2]:?, i16[1], i64, f64[1], f64, b*2, i16[2], i64",
+    cache=True,
+    nogil=True,
+)
 def viterbi_step_back(
     score,
     new,
@@ -377,7 +381,11 @@ def viterbi_step_back(
         score[z] = new[z]
 
 
-@kernel(overloads=(), cache=True, nogil=True)
+@kernel(
+    overloads="i16[2]:ro, f32[3]:ro, i64, i64[1], b, b[1], b, i32[1], f64[1], i64*2, b*3, f64[2], i16[2], i16[1]",
+    cache=True,
+    nogil=True,
+)
 def decode_sample_active(
     haps,
     evidence,
@@ -436,7 +444,7 @@ def decode_sample_active(
         if direct:
             viterbi_step_back(
                 score, new, best_of, second_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
-                haps, hf, f, e, c, check_ties, min_one_tie, seg_back, np.int64(pos),
+                haps, hf, f, e, c, np.bool_(check_ties), np.bool_(min_one_tie), seg_back, np.int64(pos),
             )
         else:
             viterbi_step_score(score, new, best_of, haps, hf, f, e, c)
@@ -488,7 +496,7 @@ def decode_sample_active(
                     _load_site_em(evidence, s, columns, use_columns, partial, use_partial, f, e)
                     viterbi_step_back(
                         score, new, best_of, second_of, tol_of, one_of, tol_one_of, arg_of, tie_of,
-                        haps, hf, f, e, c, check_ties, min_one_tie, seg_back, np.int64(pos - seg_start),
+                        haps, hf, f, e, c, np.bool_(check_ties), np.bool_(min_one_tie), seg_back, np.int64(pos - seg_start),
                     )
                 for pos in range(seg_end, seg_start, -1):
                     idx = (count - 1 - pos) if reverse else pos

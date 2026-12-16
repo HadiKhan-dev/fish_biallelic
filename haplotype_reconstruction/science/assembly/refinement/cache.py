@@ -9,6 +9,7 @@ restores its logical work receipt while doing no new physical programme work.
 
 from __future__ import annotations
 
+import hashlib
 import pickle
 import threading
 from collections import OrderedDict
@@ -65,14 +66,19 @@ class WindowStore:
     raises before it is stored, so the store never holds a stop.
 
     Retention: residence (payloads plus WINDOW_STORE_ENTRY_OVERHEAD per entry, plus
-    WINDOW_STORE_TRACK_BYTES per tracked key) is bounded by ``limit`` bytes. Entries
-    are evicted least recently used first, except pinned ones: the keys each count
-    fit used are tracked under its fit token (the last WINDOW_STORE_TRACKED_FITS
-    fits), and pin(token), called when a count history adopts that fit, exempts its
-    entries from eviction while pinned bytes stay within half the limit. The adopted
-    path is what replays of tied roots and continuation branches meet again after
-    the nominal pass has moved on. Eviction, pinning and the budget change runtime
-    only: a miss solves the identical problem again.
+    WINDOW_STORE_TRACK_BYTES per tracked key, plus cached ``_template_active`` index
+    arrays) is bounded by ``limit`` bytes. Tracked-key bookkeeping is sub-budgeted to
+    ``limit // 4`` (evicting oldest fit tags or skipping overflow keys) so tracking can
+    never starve stored entries to zero capacity, and ``_template_active`` is sub-budgeted
+    to ``limit // 8``. Entries are evicted least recently used first, except pinned ones:
+    the keys each count fit used are tracked under its fit token (hashed to a 32-byte
+    BLAKE2b digest when larger than a short scalar/bytes/str tag so full ``PanelKey``
+    tuples are never pinned; at most the last WINDOW_STORE_TRACKED_FITS fits), and
+    pin(token), called when a count history adopts that fit, exempts its entries from
+    eviction while pinned bytes stay within half the limit. The adopted path is what
+    replays of tied roots and continuation branches meet again after the nominal pass has
+    moved on. Eviction, pinning and the budget change runtime only: a miss solves the
+    identical problem again.
     """
 
     def __init__(self, limit, solver=None):
@@ -82,17 +88,39 @@ class WindowStore:
         self.pinned = {}
         self.pinned_bytes = 0
         self.tracked = OrderedDict()
+        self.tracked_used = 0
+        self.track_limit = self.limit // 4 if self.limit > 0 else 0
         self.pending = {}
         self.lock = threading.Lock()
         self.used = 0
         self.statistics = dict(calls=0, hits=0, waits=0, evictions=0, pinned=0, peak_entry_bytes=0)
         self._block_active = None
-        self._template_active = {}
+        self._template_active = OrderedDict()
+        self._template_active_used = 0
+        self.active_limit = self.limit // 8 if self.limit > 0 else 0
         self.stage1_limit = self.limit // 4 if self.limit > 0 else 0
         self.stage1_entries = OrderedDict()
         self.stage1_pending = {}
         self.stage1_used = 0
         self.stage1_statistics = dict(calls=0, hits=0, waits=0, evictions=0)
+
+    @staticmethod
+    def _normalize_tag(tag):
+        """Compact fit tag so ``tracked`` never pins full ``PanelKey`` tuples (ACT-09)."""
+        if isinstance(tag, (bytes, str)) and len(tag) <= 64:
+            return tag
+        if isinstance(tag, int) and not isinstance(tag, bool) and tag.bit_length() <= 256:
+            return tag
+        try:
+            raw = pickle.dumps(tag, protocol=5)
+        except (pickle.PicklingError, TypeError):
+            raw = repr(tag).encode("utf-8")
+        return hashlib.blake2b(raw, digest_size=32).digest()
+
+    @classmethod
+    def tag_digest(cls, label, start) -> bytes:
+        """Precompute the 32-byte BLAKE2b tag key for ``(label, start)`` once per fit."""
+        return cls._normalize_tag((label, start))
 
     @staticmethod
     def key(index, a, c, X, fwd, bwd, convention):
@@ -101,12 +129,10 @@ class WindowStore:
 
     def _active_samples(self, index, a, c):
         """Cached (active_idx, inactive_idx) of samples with nonzero solver emissions in [a, c)."""
-        cached = self._template_active.get(index)
-        if cached is not None:
-            return cached
         with self.lock:
             cached = self._template_active.get(index)
             if cached is not None:
+                self._template_active.move_to_end(index)
                 return cached
             if self._block_active is None:
                 arrays = self.solver.arrays
@@ -119,7 +145,14 @@ class WindowStore:
             active = np.flatnonzero(mask).astype(np.int64)
             inactive = np.flatnonzero(~mask).astype(np.int64)
             cached = (active, inactive)
-            self._template_active[index] = cached
+            entry_bytes = int(active.nbytes + inactive.nbytes + 128)
+            if self.active_limit > 0 and entry_bytes <= self.active_limit:
+                while self._template_active and self._template_active_used + entry_bytes > self.active_limit:
+                    _, (old_a, old_i) = self._template_active.popitem(last=False)
+                    self._template_active_used -= int(old_a.nbytes + old_i.nbytes + 128)
+                self._template_active[index] = cached
+                self._template_active_used += entry_bytes
+                self._evict()
             return cached
 
     def inactive_offset(self, index, a, c, fwd, bwd):
@@ -267,7 +300,8 @@ class WindowStore:
             self.stage1_entries[key] = payload, size
             self.stage1_used += size
             while self.stage1_entries and (
-                self.stage1_used > self.stage1_limit or self.used + self.stage1_used > self.limit
+                self.stage1_used > self.stage1_limit
+                or self.used + self.stage1_used + self._template_active_used > self.limit
             ):
                 _, old = self.stage1_entries.popitem(last=False)
                 self.stage1_used -= old[1]
@@ -286,29 +320,55 @@ class WindowStore:
         return 16 * len(X) * (c - a) + 2048 * len(X) + 4096
 
     def _evict(self):
-        while self.used + self.stage1_used > self.limit and self.stage1_entries:
+        while self.used + self.stage1_used + self._template_active_used > self.limit and self.stage1_entries:
             _, old = self.stage1_entries.popitem(last=False)
             self.stage1_used -= old[1]
             self.stage1_statistics["evictions"] += 1
-        while self.used + self.stage1_used > self.limit and self.entries:
+        while self.used + self.stage1_used + self._template_active_used > self.limit and self.entries:
             _, old = self.entries.popitem(last=False)
             self.used -= old[1]
             self.statistics["evictions"] += 1
+        while self.used + self.stage1_used + self._template_active_used > self.limit and self._template_active:
+            _, (old_a, old_i) = self._template_active.popitem(last=False)
+            self._template_active_used -= int(old_a.nbytes + old_i.nbytes + 128)
+        while self.used + self.stage1_used + self._template_active_used > self.limit and self.tracked:
+            _, old = self.tracked.popitem(last=False)
+            freed = WINDOW_STORE_TRACK_BYTES * len(old)
+            self.used -= freed
+            self.tracked_used -= freed
 
     def _track(self, tag, key):
-        if tag is None or WINDOW_STORE_TRACKED_FITS <= 0:
+        if tag is None or WINDOW_STORE_TRACKED_FITS <= 0 or self.track_limit < WINDOW_STORE_TRACK_BYTES:
             return
+        tag = self._normalize_tag(tag)
         keys = self.tracked.get(tag)
-        if keys is None:
+        if keys is not None:
+            if key in keys:
+                return
+            self.tracked.move_to_end(tag)
+            while len(self.tracked) > 1 and self.tracked_used + WINDOW_STORE_TRACK_BYTES > self.track_limit:
+                _, old = self.tracked.popitem(last=False)
+                freed = WINDOW_STORE_TRACK_BYTES * len(old)
+                self.used -= freed
+                self.tracked_used -= freed
+            if self.tracked_used + WINDOW_STORE_TRACK_BYTES > self.track_limit:
+                return
+        else:
+            while self.tracked and (
+                len(self.tracked) >= WINDOW_STORE_TRACKED_FITS
+                or self.tracked_used + WINDOW_STORE_TRACK_BYTES > self.track_limit
+            ):
+                _, old = self.tracked.popitem(last=False)
+                freed = WINDOW_STORE_TRACK_BYTES * len(old)
+                self.used -= freed
+                self.tracked_used -= freed
+            if self.tracked_used + WINDOW_STORE_TRACK_BYTES > self.track_limit:
+                return
             # Ordered dict deduplicates tracking charges while preserving pin() insertion order.
             keys = self.tracked[tag] = {}
-            while len(self.tracked) > WINDOW_STORE_TRACKED_FITS:
-                _, old = self.tracked.popitem(last=False)
-                self.used -= WINDOW_STORE_TRACK_BYTES * len(old)
-        elif key in keys:
-            return
         keys[key] = None
         self.used += WINDOW_STORE_TRACK_BYTES
+        self.tracked_used += WINDOW_STORE_TRACK_BYTES
         self._evict()
 
     def _entry(self, key):
@@ -370,9 +430,14 @@ class WindowStore:
 
     def pin(self, tag):
         """Exempt the entries the fit ``tag`` used from eviction (within half the limit)."""
+        if tag is None:
+            return
+        tag = self._normalize_tag(tag)
         with self.lock:
             keys = self.tracked.pop(tag, ())
-            self.used -= WINDOW_STORE_TRACK_BYTES * len(keys)
+            freed = WINDOW_STORE_TRACK_BYTES * len(keys)
+            self.used -= freed
+            self.tracked_used -= freed
             for key in keys:
                 entry = self.entries.get(key)
                 if entry is None or self.pinned_bytes + entry[1] > self.limit // 2:
@@ -388,7 +453,10 @@ class WindowStore:
             self.pinned.clear()
             self.tracked.clear()
             self.stage1_entries.clear()
+            self._template_active.clear()
+            self._block_active = None
             self.used = self.pinned_bytes = self.stage1_used = 0
+            self.tracked_used = self._template_active_used = 0
 
 
 # A focal problem's own diagnostic entries (WindowSolver._template); the others on a template's first focal are its
