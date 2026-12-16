@@ -54,9 +54,14 @@ _INV_TOL = 1e-12
 
 def _frozen(array: np.ndarray, dtype) -> np.ndarray:
     arr = np.ascontiguousarray(array, dtype=dtype)
+    if not arr.flags.writeable:
+        return arr
     view = arr.view()
     view.flags.writeable = False
     return view
+
+
+_EMPTY_F64 = _frozen(np.zeros(0, dtype=np.float64), np.float64)
 
 
 @kernel(overloads="f64, f64", cache=True, inline="always", nogil=True)
@@ -252,7 +257,7 @@ class StateYieldTable:
 
     def __post_init__(self) -> None:
         for name in ("site_slot", "active_cols", "state_rho"):
-            arr = getattr(self, name)
+            arr = np.ascontiguousarray(getattr(self, name))
             view = arr.view()
             view.flags.writeable = False
             object.__setattr__(self, name, view)
@@ -603,18 +608,20 @@ def _sample_yield_carrier_terms(
     b_alt_n,
     b_ref_n,
     inverse,
-    m0_active,
-    m2_active,
+    m0_win,
+    m2_win,
     eps,
     allele_misread,
 ):
     """Overwrite one sample's own carrier terms (e0[i], e1[i]) on window sites with site_slot[i] >= 0 and |rx - ry| > tol.
 
-    Indexes sparse ``counts_active`` int32[A_m, 2] and ``m0_active``/``m2_active`` float64[A_m] by ``slot = site_slot[i]``
-    so windowed callers never materialise full [N, m, 2] count arrays.
+    Indexes sparse ``counts_active`` int32[A_m, 2] by ``slot = site_slot[i]`` and window-local ``m0_win``/``m2_win``
+    (empty length-0 arrays when no site_miss is supplied, else length ``width`` indexed by ``i``) so windowed callers
+    never allocate O(N * m) or O(A_m) buffers per call.
     """
     n_states = alleles.shape[0]
     width = site_slot.shape[0]
+    has_miss = m0_win.shape[0] > 0
     use_bb = inverse > _INV_TOL
     conc = 1.0 / inverse if use_bb else 0.0
     lgamma_conc = math.lgamma(conc) if use_bb else 0.0
@@ -642,9 +649,11 @@ def _sample_yield_carrier_terms(
         l00 = alt * log_e_n + ref * log_1me_n
         l11 = ref * log_e_n + alt * log_1me_n
         bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
+        m0s = m0_win[i] if has_miss else 0.0
+        m2s = m2_win[i] if has_miss else 0.0
         lg00, lg01, lg10, lg11 = ordered_yield_mixed_logs(
             ref, alt, err_n, b_alt_n, b_ref_n, inverse, conc, l00, l11, bb_depth,
-            rx, ry, m0_active[slot], m2_active[slot], cohort[i, 0], cohort[i, 2],
+            rx, ry, m0s, m2s, cohort[i, 0], cohort[i, 2],
             eps, allele_misread, 1.0,
         )
         e0[i] = (lg11 - lg01) if a1 >= 1 else (lg10 - lg00)
@@ -657,23 +666,27 @@ def _active_miss_vectors(
     slot_a: np.ndarray,
     n_active: int,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Return read-only window-local (m0, m2) miss-rate vectors, or shared empty float64[0] when both inputs are None."""
     if site_miss is not None and site_miss_active is not None:
         raise ValueError("pass at most one of site_miss (window-length) or site_miss_active (active-length)")
+    if site_miss is None and site_miss_active is None:
+        return _EMPTY_F64, _EMPTY_F64
+    width = len(slot_a)
     if site_miss_active is not None:
         sm_act = np.asarray(site_miss_active, dtype=np.float64)
         if sm_act.shape != (n_active,):
             raise ValueError(f"site_miss_active shape {sm_act.shape} does not match ({n_active},)")
-        return _frozen(np.maximum(sm_act, 0.0), np.float64), _frozen(np.maximum(-sm_act, 0.0), np.float64)
-    if site_miss is not None:
-        sm = np.asarray(site_miss, dtype=np.float64)
-        if sm.shape != (len(slot_a),):
-            raise ValueError(f"site_miss shape {sm.shape} does not match window ({len(slot_a)},)")
-        sm_act = np.zeros(n_active, dtype=np.float64)
+        m0 = np.zeros(width, dtype=np.float64)
+        m2 = np.zeros(width, dtype=np.float64)
         act = slot_a >= 0
-        sm_act[slot_a[act]] = sm[act]
-        return _frozen(np.maximum(sm_act, 0.0), np.float64), _frozen(np.maximum(-sm_act, 0.0), np.float64)
-    zeros = _frozen(np.zeros(n_active, dtype=np.float64), np.float64)
-    return zeros, zeros
+        vals = sm_act[slot_a[act]]
+        m0[act] = np.maximum(vals, 0.0)
+        m2[act] = np.maximum(-vals, 0.0)
+        return _frozen(m0, np.float64), _frozen(m2, np.float64)
+    sm = np.asarray(site_miss, dtype=np.float64)
+    if sm.shape != (width,):
+        raise ValueError(f"site_miss shape {sm.shape} does not match window ({width},)")
+    return _frozen(np.maximum(sm, 0.0), np.float64), _frozen(np.maximum(-sm, 0.0), np.float64)
 
 
 def sample_yield_carrier_terms(
@@ -769,18 +782,20 @@ def _patch_site_posteriors_yield(
     b_alt_n,
     b_ref_n,
     inverse,
-    m0_active,
-    m2_active,
+    m0_win,
+    m2_win,
 ):
     """Overwrite ONLY yield-active sites (site_slot[i] >= 0) in out[4, w] with exact ordered-yield posteriors.
 
-    Indexes sparse ``counts_active`` int32[A_m, 2] and ``m0_active``/``m2_active`` float64[A_m] by ``slot = site_slot[i]``
-    so windowed callers never materialise full [N, m, 2] count arrays. Hoists per-sample log errors and per-(sample, site)
+    Indexes sparse ``counts_active`` int32[A_m, 2] by ``slot = site_slot[i]`` and window-local ``m0_win``/``m2_win``
+    (empty length-0 arrays when no site_miss is supplied, else length ``width`` indexed by ``i``) so windowed callers
+    never allocate O(N * m) or O(A_m) buffers per call. Hoists per-sample log errors and per-(sample, site)
     homozygote / Beta-Binomial depth constants, and deduplicates distinct (rho_x, rho_y) pairs with exact (x, y) <-> (y, x)
     swap symmetry. Inactive sites remain bit-identical to release_kernels.site_posteriors.
     """
     n_states = post.shape[1]
     width = local_bin.shape[0]
+    has_miss = m0_win.shape[0] > 0
     e_hom = 1.0 - math.sqrt(1.0 - epsilon)
     a_stay = 1.0 - e_hom
     a_stay2 = a_stay * a_stay
@@ -825,7 +840,6 @@ def _patch_site_posteriors_yield(
         g0 = float(gl[i, 0])
         g1 = float(gl[i, 1])
         g2 = float(gl[i, 2])
-        q0 = cohort[i, 0]
         q1 = cohort[i, 1]
         q2 = cohort[i, 2]
         pi1 = q2 + 0.5 * q1
@@ -836,8 +850,8 @@ def _patch_site_posteriors_yield(
         l00 = alt * log_e_n + ref * log_1me_n
         l11 = ref * log_e_n + alt * log_1me_n
         bb_depth = (lgamma_conc - math.lgamma(dp + conc)) if (use_bb and dp > 0) else 0.0
-        m0s = m0_active[slot]
-        m2s = m2_active[slot]
+        m0s = m0_win[i] if has_miss else 0.0
+        m2s = m2_win[i] if has_miss else 0.0
 
         for x in range(n_states):
             flip[x] = flips[x, i]

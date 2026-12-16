@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from ..core.digest import json_digest
@@ -33,20 +34,25 @@ class AnalysisContigs:
         if isinstance(self.excluded, (str, bytes)):
             raise SettingsError("excluded contigs must be a sequence of contig names, not a string")
         excluded = tuple(self.excluded)
-        unknown = set(excluded) - set(configured)
+        excluded_set = frozenset(excluded)
+        configured_set = frozenset(configured)
+        unknown = excluded_set - configured_set
         if unknown:
             raise SettingsError(
                 f"unknown excluded contigs: {', '.join(sorted(unknown))}; "
                 f"configured contigs: {', '.join(configured)}"
             )
-        if set(excluded) == set(configured):
+        if excluded_set == configured_set:
             raise SettingsError("exclude_contigs excludes every configured contig; at least one contig must remain")
         # Exclusion is a set; retain the configured order for axes and identities.
-        object.__setattr__(self, "excluded", tuple(c for c in configured if c in excluded))
+        object.__setattr__(self, "excluded", tuple(c for c in configured if c in excluded_set))
 
-    @property
+    @cached_property
     def included(self) -> tuple[str, ...]:
-        return tuple(c for c in self.configured if c not in self.excluded)
+        if not self.excluded:
+            return self.configured
+        excluded_set = frozenset(self.excluded)
+        return tuple(c for c in self.configured if c not in excluded_set)
 
     @property
     def namespace(self) -> str:

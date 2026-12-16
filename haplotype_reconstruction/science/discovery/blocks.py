@@ -17,6 +17,8 @@ Must not: read storage, schedule tasks, consult environment variables or clocks,
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+import heapq
 import math
 
 import numpy as np
@@ -143,119 +145,365 @@ def partition_blocks(
         if d_hard > 0.0 and (sup_hi - sup_lo) > 1:
             gaps = np.diff(m[sup_lo:sup_hi])
             hard_cuts = [sup_lo + int(c) for c in (np.flatnonzero(gaps > d_hard + eps_m) + 1)]
+            del gaps
         else:
             hard_cuts = []
         bounds = [sup_lo] + hard_cuts + [sup_hi]
-        segs = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+        n_hard = len(bounds) - 1
+        if n_hard <= 1:
+            hard_segs.append((sup_lo, sup_hi))
+            continue
 
-        while len(segs) > 1:
-            orphans = [i for i, (s0, s1) in enumerate(segs) if (s1 - s0) < m_min]
-            if not orphans:
+        seg_lo = bounds[:-1]
+        seg_hi = bounds[1:]
+        prev_seg = list(range(-1, n_hard - 1))
+        next_seg = list(range(1, n_hard)) + [-1]
+        alive = [True] * n_hard
+        ver = [0] * n_hard
+        n_alive = n_hard
+
+        def _orphan_min_gap(u: int) -> float:
+            pl = prev_seg[u]
+            nr = next_seg[u]
+            lg = float(m[seg_lo[u]] - m[seg_hi[pl] - 1]) if pl != -1 else math.inf
+            rg = float(m[seg_lo[nr]] - m[seg_hi[u] - 1]) if nr != -1 else math.inf
+            return lg if lg <= rg else rg
+
+        heap: list[tuple[float, int, int]] = [
+            (_orphan_min_gap(u), u, 0) for u in range(n_hard) if (seg_hi[u] - seg_lo[u]) < m_min
+        ]
+        heapq.heapify(heap)
+
+        while n_alive > 1:
+            while heap and (not alive[heap[0][1]] or ver[heap[0][1]] != heap[0][2]):
+                heapq.heappop(heap)
+            if not heap:
                 break
-            orphan_gaps: list[tuple[int, float, float, float]] = []
-            global_min_gap = math.inf
-            for i in orphans:
-                s0, s1 = segs[i]
-                left_gap = float(m[s0] - m[segs[i - 1][1] - 1]) if i > 0 else math.inf
-                right_gap = float(m[segs[i + 1][0]] - m[s1 - 1]) if i + 1 < len(segs) else math.inf
-                min_gap = min(left_gap, right_gap)
-                if min_gap < global_min_gap:
-                    global_min_gap = min_gap
-                orphan_gaps.append((i, left_gap, right_gap, min_gap))
-            merge_bounds: set[int] = set()
-            for i, left_gap, right_gap, min_gap in orphan_gaps:
-                if min_gap > global_min_gap + eps_m:
-                    continue
-                can_left = (i > 0) and (left_gap <= min_gap + eps_m)
-                can_right = (i + 1 < len(segs)) and (right_gap <= min_gap + eps_m)
+            global_min_gap = heap[0][0]
+            round_orphans: list[int] = []
+            while heap and heap[0][0] <= global_min_gap + eps_m:
+                _, u, v = heapq.heappop(heap)
+                if alive[u] and ver[u] == v:
+                    round_orphans.append(u)
+            merge_lefts: set[int] = set()
+            for u in round_orphans:
+                pl = prev_seg[u]
+                nr = next_seg[u]
+                left_gap = float(m[seg_lo[u]] - m[seg_hi[pl] - 1]) if pl != -1 else math.inf
+                right_gap = float(m[seg_lo[nr]] - m[seg_hi[u] - 1]) if nr != -1 else math.inf
+                min_gap = left_gap if left_gap <= right_gap else right_gap
+                can_left = (pl != -1) and (left_gap <= min_gap + eps_m)
+                can_right = (nr != -1) and (right_gap <= min_gap + eps_m)
                 if can_left and not can_right:
-                    merge_bounds.add(i - 1)
+                    merge_lefts.add(pl)
                 elif can_right and not can_left:
-                    merge_bounds.add(i)
+                    merge_lefts.add(u)
                 elif can_left and can_right:
-                    cnt_l = segs[i - 1][1] - segs[i - 1][0]
-                    cnt_r = segs[i + 1][1] - segs[i + 1][0]
+                    cnt_l = seg_hi[pl] - seg_lo[pl]
+                    cnt_r = seg_hi[nr] - seg_lo[nr]
                     if cnt_l < cnt_r:
-                        merge_bounds.add(i - 1)
+                        merge_lefts.add(pl)
                     elif cnt_r < cnt_l:
-                        merge_bounds.add(i)
+                        merge_lefts.add(u)
                     else:
-                        info_l = _seg_info(segs[i - 1][0], segs[i - 1][1])
-                        info_r = _seg_info(segs[i + 1][0], segs[i + 1][1])
+                        info_l = _seg_info(seg_lo[pl], seg_hi[pl])
+                        info_r = _seg_info(seg_lo[nr], seg_hi[nr])
                         if info_l < info_r - eps_i:
-                            merge_bounds.add(i - 1)
+                            merge_lefts.add(pl)
                         elif info_r < info_l - eps_i:
-                            merge_bounds.add(i)
+                            merge_lefts.add(u)
                         else:
-                            merge_bounds.add(i - 1)
-                            merge_bounds.add(i)
-            if not merge_bounds:
+                            merge_lefts.add(pl)
+                            merge_lefts.add(u)
+            if not merge_lefts:
                 break
-            new_segs: list[tuple[int, int]] = []
-            cur_lo, cur_hi = segs[0]
-            for idx in range(len(segs) - 1):
-                if idx in merge_bounds:
-                    cur_hi = segs[idx + 1][1]
+            starts = [a for a in merge_lefts if prev_seg[a] not in merge_lefts]
+            for rep in starts:
+                cur = rep
+                while cur in merge_lefts:
+                    nxt = next_seg[cur]
+                    alive[nxt] = False
+                    n_alive -= 1
+                    cur = nxt
+                seg_hi[rep] = seg_hi[cur]
+                after = next_seg[cur]
+                next_seg[rep] = after
+                if after != -1:
+                    prev_seg[after] = rep
+                ver[rep] += 1
+            if n_alive > 1:
+                for rep in starts:
+                    if (seg_hi[rep] - seg_lo[rep]) < m_min:
+                        heapq.heappush(heap, (_orphan_min_gap(rep), rep, ver[rep]))
+
+        cur = 0
+        while cur != -1:
+            hard_segs.append((seg_lo[cur], seg_hi[cur]))
+            cur = next_seg[cur]
+
+    # Step 2: Symmetric soft-desert splitting (descending gap order, iterative with precomputed max-gap segment tree).
+    info_thresh = soft_info_gate - eps_i
+
+    def _valid_soft_cuts(lo: int, hi: int, cuts: list[int]) -> bool:
+        prev = lo
+        for cut in cuts:
+            if (cut - prev) < m_min or _seg_info(prev, cut) < info_thresh:
+                return False
+            prev = cut
+        return (hi - prev) >= m_min and _seg_info(prev, hi) >= info_thresh
+
+    def _split_soft_deserts(s_lo: int, s_hi: int) -> list[tuple[int, int]]:
+        if d_soft <= 0.0 or (s_hi - s_lo) < 2 * m_min:
+            return [(s_lo, s_hi)]
+        gaps = np.diff(m[s_lo:s_hi])
+        hit = np.flatnonzero(gaps > d_soft + eps_m)
+        del gaps
+        if len(hit) == 0:
+            return [(s_lo, s_hi)]
+        cut_pos = s_lo + hit + 1
+        raw_cuts: list[int] = cut_pos.tolist()
+        cut_gaps: list[float] = (m[cut_pos] - m[cut_pos - 1]).tolist()
+        del hit, cut_pos
+
+        n_cuts = len(raw_cuts)
+        size = 1 << (n_cuts - 1).bit_length()
+        tree = [-math.inf] * (2 * size)
+        tree[size : size + n_cuts] = cut_gaps
+        for node in range(size - 1, 0, -1):
+            left_v = tree[node * 2]
+            right_v = tree[node * 2 + 1]
+            tree[node] = left_v if left_v >= right_v else right_v
+
+        def _tree_set(idx: int, val: float) -> None:
+            pos = size + idx
+            tree[pos] = val
+            pos >>= 1
+            while pos:
+                left_v = tree[pos * 2]
+                right_v = tree[pos * 2 + 1]
+                tree[pos] = left_v if left_v >= right_v else right_v
+                pos >>= 1
+
+        def _tree_max(ql: int, qr: int) -> float:
+            l_idx = ql + size
+            r_idx = qr + size
+            best = -math.inf
+            while l_idx < r_idx:
+                if l_idx & 1:
+                    if tree[l_idx] > best:
+                        best = tree[l_idx]
+                    l_idx += 1
+                if r_idx & 1:
+                    r_idx -= 1
+                    if tree[r_idx] > best:
+                        best = tree[r_idx]
+                l_idx >>= 1
+                r_idx >>= 1
+            return best
+
+        def _collect_tier(ql: int, qr: int, tier_gap: float) -> list[int]:
+            idxs: list[int] = []
+            qstack = [(1, 0, size)]
+            while qstack:
+                node, nl, nr = qstack.pop()
+                node_val = tree[node]
+                if nr <= ql or nl >= qr or node_val == -math.inf or (node_val != tier_gap and (tier_gap - node_val) > eps_m):
+                    continue
+                if node >= size:
+                    idxs.append(node - size)
                 else:
-                    new_segs.append((cur_lo, cur_hi))
-                    cur_lo, cur_hi = segs[idx + 1]
-            new_segs.append((cur_lo, cur_hi))
-            segs = new_segs
-        hard_segs.extend(segs)
+                    mid = (nl + nr) >> 1
+                    qstack.append((node * 2 + 1, mid, nr))
+                    qstack.append((node * 2, nl, mid))
+            return idxs
 
-    # Step 2: Symmetric soft-desert splitting (descending gap order).
-    def _split_soft_deserts(lo: int, hi: int) -> list[tuple[int, int]]:
-        if d_soft <= 0.0 or (hi - lo) < 2 * m_min:
-            return [(lo, hi)]
-        gaps = np.diff(m[lo:hi])
-        raw_cuts = [lo + int(j) + 1 for j in np.flatnonzero(gaps > d_soft + eps_m)]
-        if not raw_cuts:
-            return [(lo, hi)]
-        candidates: list[tuple[float, int]] = []
-        for c in raw_cuts:
-            if (c - lo) >= m_min and (hi - c) >= m_min:
-                if _seg_info(lo, c) >= soft_info_gate - eps_i and _seg_info(c, hi) >= soft_info_gate - eps_i:
-                    candidates.append((float(m[c] - m[c - 1]), c))
-        if not candidates:
-            return [(lo, hi)]
-        candidates.sort(key=lambda item: (-item[0], item[1]))
+        def _seg_set_max(seg: list[int], idx: int, val: int) -> None:
+            pos = size + idx
+            seg[pos] = val
+            pos >>= 1
+            while pos:
+                lv = seg[pos * 2]
+                rv = seg[pos * 2 + 1]
+                seg[pos] = lv if lv >= rv else rv
+                pos >>= 1
 
-        def _valid_cuts(cuts: list[int]) -> bool:
-            prev = lo
-            for cut in cuts:
-                if (cut - prev) < m_min or _seg_info(prev, cut) < soft_info_gate - eps_i:
-                    return False
-                prev = cut
-            return (hi - prev) >= m_min and _seg_info(prev, hi) >= soft_info_gate - eps_i
+        def _seg_find_ge(seg: list[int], ql: int, qr: int, thresh: int) -> int:
+            if ql >= qr:
+                return -1
+            qstack = [(1, 0, size)]
+            while qstack:
+                node, nl, nr = qstack.pop()
+                if nr <= ql or nl >= qr or seg[node] < thresh:
+                    continue
+                if node >= size:
+                    return node - size
+                mid = (nl + nr) >> 1
+                qstack.append((node * 2 + 1, mid, nr))
+                qstack.append((node * 2, nl, mid))
+            return -1
 
-        pos_idx = 0
-        while pos_idx < len(candidates):
-            tier_gap = candidates[pos_idx][0]
-            end_idx = pos_idx + 1
-            while end_idx < len(candidates) and (tier_gap - candidates[end_idx][0]) <= eps_m:
-                end_idx += 1
-            tier = sorted(c for _, c in candidates[pos_idx:end_idx])
-            chosen: list[int] | None = None
-            if _valid_cuts(tier):
-                chosen = tier
+        # Lazily initialized when a tier first fails: keep failed tiers masked across intact child intervals
+        # and restore only tiers straddling (or containing) a child's [v_lo, v_hi) (plus eps_m-adjacent tiers).
+        n_masked = 0
+        seg_a: list[int] | None = None
+        seg_b: list[int] = []
+        seg_gap: list[int] = []
+        sorted_gaps: list[float] = []
+        gap_rank: list[int] = []
+        tier_at_a: list[tuple[int, int, int, list[int]] | None] = []
+        tier_at_b: list[tuple[int, int, int, list[int]] | None] = []
+        tier_at_gap: list[tuple[int, int, int, list[int]] | None] = []
+
+        def _mask_failed_tier(idxs: list[int]) -> None:
+            nonlocal n_masked, seg_a, seg_b, seg_gap, sorted_gaps, gap_rank, tier_at_a, tier_at_b, tier_at_gap
+            if seg_a is None:
+                seg_a = [-1] * (2 * size)
+                seg_b = [-n_cuts] * (2 * size)
+                seg_gap = [0] * (2 * size)
+                gap_order = sorted(range(n_cuts), key=cut_gaps.__getitem__)
+                sorted_gaps = [cut_gaps[i] for i in gap_order]
+                gap_rank = [0] * n_cuts
+                for rk, i in enumerate(gap_order):
+                    gap_rank[i] = rk
+                tier_at_a = [None] * n_cuts
+                tier_at_b = [None] * n_cuts
+                tier_at_gap = [None] * n_cuts
+            a_t, b_t = idxs[0], idxs[-1]
+            r_top = gap_rank[max(idxs, key=cut_gaps.__getitem__)]
+            info_t = (a_t, b_t, r_top, idxs)
+            tier_at_a[a_t] = info_t
+            tier_at_b[b_t] = info_t
+            tier_at_gap[r_top] = info_t
+            _seg_set_max(seg_a, a_t, b_t)
+            _seg_set_max(seg_b, b_t, -a_t)
+            _seg_set_max(seg_gap, r_top, 1)
+            n_masked += 1
+            for idx in idxs:
+                _tree_set(idx, -math.inf)
+
+        def _pop_masked_tier(info_t: tuple[int, int, int, list[int]]) -> tuple[int, list[int]]:
+            nonlocal n_masked
+            assert seg_a is not None
+            a_t, b_t, r_top, idxs_t = info_t
+            tier_at_a[a_t] = None
+            tier_at_b[b_t] = None
+            tier_at_gap[r_top] = None
+            _seg_set_max(seg_a, a_t, -1)
+            _seg_set_max(seg_b, b_t, -n_cuts)
+            _seg_set_max(seg_gap, r_top, 0)
+            n_masked -= 1
+            return b_t, idxs_t
+
+        out: list[tuple[int, int]] = []
+        stack: list[tuple[int, int, int, int]] = [(s_lo, s_hi, 0, n_cuts)]
+        while stack:
+            lo, hi, c_lo, c_hi = stack.pop()
+            if (hi - lo) < 2 * m_min or c_lo >= c_hi:
+                out.append((lo, hi))
+                continue
+            c_lo = bisect_left(raw_cuts, lo + m_min, c_lo, c_hi)
+            c_hi = bisect_right(raw_cuts, hi - m_min, c_lo, c_hi)
+            if c_lo >= c_hi:
+                out.append((lo, hi))
+                continue
+            if info_thresh > 0.0:
+                a, b = c_lo, c_hi
+                while a < b:
+                    mid = (a + b) >> 1
+                    if _seg_info(lo, raw_cuts[mid]) >= info_thresh:
+                        b = mid
+                    else:
+                        a = mid + 1
+                v_lo = a
+                a, b = v_lo, c_hi
+                while a < b:
+                    mid = (a + b) >> 1
+                    if _seg_info(raw_cuts[mid], hi) < info_thresh:
+                        b = mid
+                    else:
+                        a = mid + 1
+                v_hi = a
             else:
+                v_lo, v_hi = c_lo, c_hi
+            if v_lo >= v_hi:
+                out.append((lo, hi))
+                continue
+
+            if n_masked > 0 and seg_a is not None:
+                pending_restore: list[tuple[int, list[int]]] = []
+                while True:
+                    hit_a = _seg_find_ge(seg_a, 0, v_lo, v_lo)
+                    if hit_a < 0:
+                        break
+                    info_a = tier_at_a[hit_a]
+                    assert info_a is not None
+                    pending_restore.append(_pop_masked_tier(info_a))
+                while True:
+                    hit_b = _seg_find_ge(seg_b, v_hi, n_cuts, 1 - v_hi)
+                    if hit_b < 0:
+                        break
+                    info_b = tier_at_b[hit_b]
+                    assert info_b is not None
+                    pending_restore.append(_pop_masked_tier(info_b))
+                while pending_restore:
+                    b_t, idxs_t = pending_restore.pop()
+                    if b_t < v_lo:
+                        continue
+                    g_lo_t = math.inf
+                    g_hi_t = -math.inf
+                    for idx in idxs_t:
+                        if idx >= v_lo:
+                            gv = cut_gaps[idx]
+                            _tree_set(idx, gv)
+                            if gv < g_lo_t:
+                                g_lo_t = gv
+                            if gv > g_hi_t:
+                                g_hi_t = gv
+                    if eps_m > 0.0 and g_lo_t <= g_hi_t:
+                        pad = 2.0 * math.ulp(max(g_hi_t, eps_m, 1.0)) if (math.isfinite(g_hi_t) and math.isfinite(eps_m)) else 0.0
+                        ql_g = bisect_left(sorted_gaps, g_lo_t - eps_m - pad)
+                        qr_g = bisect_right(sorted_gaps, g_hi_t + eps_m + pad)
+                        while True:
+                            hit_g = _seg_find_ge(seg_gap, ql_g, qr_g, 1)
+                            if hit_g < 0:
+                                break
+                            info_g = tier_at_gap[hit_g]
+                            assert info_g is not None
+                            pending_restore.append(_pop_masked_tier(info_g))
+
+            chosen_idxs: list[int] | None = None
+            while True:
+                tier_gap = _tree_max(v_lo, v_hi)
+                if tier_gap == -math.inf:
+                    break
+                tier_idxs = _collect_tier(v_lo, v_hi, tier_gap)
+                tier = [raw_cuts[i] for i in tier_idxs]
+                if _valid_soft_cuts(lo, hi, tier):
+                    chosen_idxs = tier_idxs
+                    break
                 r = len(tier)
                 # Every c in tier already passes [lo, c] and [c, hi]; any inner pair [tier[p], tier[r-1-p]]
                 # for p >= 1 is strictly nested in [tier[0], tier[-1]], so only the outermost pair can pass.
-                if r >= 2 and _valid_cuts([tier[0], tier[-1]]):
-                    chosen = [tier[0], tier[-1]]
-                elif (r % 2 == 1) and _valid_cuts([tier[r // 2]]):
-                    chosen = [tier[r // 2]]
-            if chosen is not None:
-                out: list[tuple[int, int]] = []
-                prev = lo
-                for cut in chosen:
-                    out.extend(_split_soft_deserts(prev, cut))
-                    prev = cut
-                out.extend(_split_soft_deserts(prev, hi))
-                return out
-            pos_idx = end_idx
-        return [(lo, hi)]
+                if r >= 2 and _valid_soft_cuts(lo, hi, [tier[0], tier[-1]]):
+                    chosen_idxs = [tier_idxs[0], tier_idxs[-1]]
+                    break
+                if (r % 2 == 1) and _valid_soft_cuts(lo, hi, [tier[r // 2]]):
+                    chosen_idxs = [tier_idxs[r // 2]]
+                    break
+                _mask_failed_tier(tier_idxs)
+
+            if chosen_idxs is None:
+                out.append((lo, hi))
+                continue
+            last_idx = chosen_idxs[-1]
+            stack.append((raw_cuts[last_idx], hi, last_idx + 1, v_hi))
+            for t in range(len(chosen_idxs) - 1, 0, -1):
+                i_prev = chosen_idxs[t - 1]
+                i_cur = chosen_idxs[t]
+                stack.append((raw_cuts[i_prev], raw_cuts[i_cur], i_prev + 1, i_cur))
+            first_idx = chosen_idxs[0]
+            stack.append((lo, raw_cuts[first_idx], v_lo, first_idx))
+        return out
 
     soft_segs: list[tuple[int, int]] = []
     for s_lo, s_hi in hard_segs:

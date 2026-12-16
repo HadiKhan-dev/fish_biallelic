@@ -359,11 +359,6 @@ def evaluate_identity_stage(
         max_err = np.maximum(LABEL_MIN_ERRORS, np.floor(LABEL_ERROR_FRACTION * n_counts))
         base_ok = (n_counts >= LABEL_MIN_CALLS) & (best <= max_err)
 
-        w_min = int(occ_w[0])
-        w_max = int(occ_w[-1]) + 1
-        span = w_max - w_min
-        local_occ = occ_w - w_min
-
         if (
             include_single
             and single_gap is not None
@@ -375,13 +370,7 @@ def evaluate_identity_stage(
             labels_occ = np.where(single_ok, np.argmin(mm, axis=1), -1).astype(np.int32)
             single_result["labelled_cells"] += int(np.count_nonzero(labels_occ >= 0))
             comp_flags = None if flags is None else flags.get(component)
-            if span >= 16:
-                span_labels = np.full((n_rows, span), -1, dtype=np.int32)
-                span_labels[:, local_occ] = labels_occ
-                gap_span = single_gap[:, w_min:w_max]
-                cov_span = cov_single[:, w_min:w_max]
-                cov_unf_span = cov_single_unflagged[:, w_min:w_max]
-                max_gap = min(COVERAGE_MAX_GAP, span - 1)
+            if n_occ >= 16:
                 for row in range(n_rows):
                     pos_occ = np.flatnonzero(labels_occ[row] >= 0)
                     if len(pos_occ) < 2:
@@ -403,41 +392,43 @@ def evaluate_identity_stage(
                         is_fl = (idx_f < len(marks)) & (marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2])
                         single_result["flagged_correct"] += int(np.count_nonzero(is_fl & good))
                         single_result["flagged_wrong"] += int(np.count_nonzero(is_fl & ~good))
-                    if max_gap >= 1:
-                        rl = span_labels[row]
-                        for gap in range(1, max_gap + 1):
-                            left_f = rl[:-gap]
-                            right_f = rl[gap:]
-                            ok = (left_f >= 0) & (left_f == right_f)
+                    max_step = min(COVERAGE_MAX_GAP, len(labelled) - 1)
+                    if max_step >= 1:
+                        # Sparse bounded-gap walk over occupied labelled windows: O(n_lab * COVERAGE_MAX_GAP),
+                        # independent of the component's total [w_min, w_max) span.
+                        same_run = good
+                        for step in range(1, max_step + 1):
+                            f1_s = row_lbls[:-step]
+                            if step > 1:
+                                same_run = same_run[:-1] & (row_lbls[step:] == f1_s)
+                            if not np.any(same_run):
+                                break
+                            w1_s = labelled[:-step]
+                            w2_s = labelled[step:]
+                            gaps = w2_s - w1_s
+                            ok = same_run & (gaps <= COVERAGE_MAX_GAP)
                             if not np.any(ok):
                                 continue
-                            for off in range(1, gap):
-                                mid = rl[off : span - gap + off]
-                                ok &= (mid < 0) | (mid == left_f)
-                            hits = np.flatnonzero(ok)
-                            if not len(hits):
-                                continue
-                            f_hit = left_f[hits]
-                            w2_loc = hits + gap
-                            match_pair = gap_span[f_hit, w2_loc] == gap
+                            f_hit = f1_s[ok]
+                            w2_hit = w2_s[ok]
+                            match_pair = single_gap[f_hit, w2_hit] == gaps[ok]
                             if not np.any(match_pair):
                                 continue
                             f_hit = f_hit[match_pair]
-                            w2_loc = w2_loc[match_pair]
-                            cov_span[f_hit, w2_loc] = True
+                            w2_hit = w2_hit[match_pair]
+                            cov_single[f_hit, w2_hit] = True
                             if not has_marks:
-                                cov_unf_span[f_hit, w2_loc] = True
+                                cov_single_unflagged[f_hit, w2_hit] = True
                             else:
                                 assert marks is not None
-                                w1_abs = w_min + w2_loc - gap
-                                w2_abs = w_min + w2_loc
-                                idx_f = np.searchsorted(marks, centre[w1_abs], side="right")
+                                w1_hit = w1_s[ok][match_pair]
+                                idx_f = np.searchsorted(marks, centre[w1_hit], side="right")
                                 is_fl = (idx_f < len(marks)) & (
-                                    marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2_abs]
+                                    marks[np.minimum(idx_f, len(marks) - 1)] <= centre[w2_hit]
                                 )
                                 unf = ~is_fl
                                 if np.any(unf):
-                                    cov_unf_span[f_hit[unf], w2_loc[unf]] = True
+                                    cov_single_unflagged[f_hit[unf], w2_hit[unf]] = True
             else:
                 occ_list = occ_w.tolist()
                 for row in range(n_rows):
@@ -479,9 +470,6 @@ def evaluate_identity_stage(
 
         if include_set and covered is not None and size_counts is not None:
             members_occ = (mm - best[:, None, :] < LABEL_MARGIN) & base_ok[:, None, :]
-            pair_gap_span = pair_gap[:, w_min:w_max]
-            covered_span = covered[:, w_min:w_max]
-            max_gap = min(COVERAGE_MAX_GAP, span - 1)
             for row in range(n_rows):
                 m_occ = members_occ[row]  # (F, W_occ)
                 sizes_occ = m_occ.sum(axis=0)
@@ -490,24 +478,32 @@ def evaluate_identity_stage(
                 if len(pos_occ) < 2:
                     continue
                 chosen = occ_w[pos_occ]
-                right = np.any(m_occ[:, pos_occ[:-1]] & m_occ[:, pos_occ[1:]], axis=0)
+                m_lab = m_occ[:, pos_occ]
+                adj = m_lab[:, :-1] & m_lab[:, 1:]
+                right = np.any(adj, axis=0)
                 direct = np.diff(chosen) == 1
                 set_result["direct_correct"] += int(np.count_nonzero(direct & right))
                 set_result["direct_wrong"] += int(np.count_nonzero(direct & ~right))
                 set_result["gap_correct"] += int(np.count_nonzero(~direct & right))
                 set_result["gap_wrong"] += int(np.count_nonzero(~direct & ~right))
-                if max_gap >= 1:
-                    # Only windows within [w_min, w_max) can participate in a bridge for this component.
-                    span_members = np.zeros((founders, span), dtype=bool)
-                    span_members[:, local_occ] = m_occ
-                    span_labelled = np.zeros(span, dtype=bool)
-                    span_labelled[local_occ] = sizes_occ > 0
-                    for gap in range(1, max_gap + 1):
-                        bridge = span_members[:, :-gap] & span_members[:, gap:]
-                        for offset in range(1, gap):
-                            stop = span - gap + offset
-                            bridge &= span_members[:, offset:stop] | ~span_labelled[offset:stop]
-                        covered_span[:, gap:] |= bridge & (pair_gap_span[:, gap:] == gap)
+                max_step = min(COVERAGE_MAX_GAP, len(chosen) - 1)
+                if max_step >= 1:
+                    # Strictly increasing chosen indices ensure any bridged pair with gap <= COVERAGE_MAX_GAP
+                    # sits at step <= COVERAGE_MAX_GAP; unlabelled intermediate windows never block a bridge.
+                    bridge = adj
+                    for step in range(1, max_step + 1):
+                        if step > 1:
+                            bridge = bridge[:, :-1] & m_lab[:, step:]
+                        if not np.any(bridge):
+                            break
+                        gaps = chosen[step:] - chosen[:-step]
+                        ok = gaps <= COVERAGE_MAX_GAP
+                        if not np.any(ok):
+                            continue
+                        w2_ok = chosen[step:][ok]
+                        hit = bridge[:, ok] & (pair_gap[:, w2_ok] == gaps[ok][None, :])
+                        if np.any(hit):
+                            covered[:, w2_ok] |= hit
 
     if (
         include_single

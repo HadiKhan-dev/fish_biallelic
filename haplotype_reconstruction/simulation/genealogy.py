@@ -400,7 +400,10 @@ def _traverse_kernel(root, length, pp, ps, pz, rng, seg_x, carried, site_x, bran
                 if nrec == cap:
                     if cap >= ceiling:
                         raise ValueError('genealogy interval record reached its stated ceiling')
-                    newcap = min(cap + block, ceiling)
+                    grow = cap if cap > block else block
+                    if grow < 1:
+                        grow = 1
+                    newcap = cap + grow if cap <= ceiling - grow else ceiling
                     nx, ns = np.empty(newcap), np.empty(newcap)
                     nx[:nrec], ns[:nrec] = rx, rs
                     rx, rs, cap = nx, ns, newcap

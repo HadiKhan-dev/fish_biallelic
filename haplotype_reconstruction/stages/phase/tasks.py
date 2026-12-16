@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from ...science.painting.read_inputs import ReadEmissionBuilder
     from ..configure import ResolvedConfiguration
 
+import threading
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -47,7 +49,7 @@ from ...science.selection.parameters import LANE_WIDTH
 from ...store.container import CheckpointFile
 from ...store.protocol import Derivation
 from ..context import StageRun, default_scratch
-from ..framework import RecordKey, ResourceRequest, Task, TaskKey
+from ..framework import RecordKey, ResourceRequest, Task, TaskKey, read_matching_header
 from ..inputs.products import required_product, task_inputs
 from .boundaries import chromosome_prior_counts
 
@@ -131,33 +133,28 @@ def read_state_builder(
 
 def _calibrated_read_setup(store, manifest, contig):
     """Read the fitted library setup bound by the painting's run calibration."""
-    from ...contracts.roles import require_schema
-    from ...store.protocol import read_items
     from ..painting import calibration_records
 
     request = calibration_records.expected(store, manifest, product="read_setup", contig=contig)
-    saved = read_items(store.contig(contig), request.key, request.identity, ("schema", "read_setup"))
-    if saved is None:
-        return None
-    require_schema(saved.payload, request.schema)
-    return saved.payload.get("read_setup")
+    payload = read_matching_header(
+        store.contig(contig), request.key, request.identity, ("read_setup",), schemas=request.schema
+    )
+    return None if payload is None else payload.get("read_setup")
 
 
 def _calibrated_reference(store, manifest, contig) -> CalibrationReference | None:
     """Read the painting calibration's saved per-contig reference cell tape (gracefully None if absent)."""
-    from ...contracts.roles import require_schema
-    from ...store.protocol import read_items
     from ..painting import calibration_records
 
     file = store.contig(contig)
     if not file.has(calibration_records.KEYS["reference"]):
         return None
     request = calibration_records.expected(store, manifest, product="reference", contig=contig)
-    saved = read_items(file, request.key, request.identity, ("schema", "coefficients", "offsets", "markers"))
-    if saved is None:
+    payload = read_matching_header(
+        file, request.key, request.identity, ("coefficients", "offsets", "markers"), schemas=request.schema
+    )
+    if payload is None:
         return None
-    require_schema(saved.payload, request.schema)
-    payload = saved.payload
     return CalibrationReference(payload["coefficients"], payload["offsets"], payload["markers"])
 
 
@@ -421,8 +418,6 @@ def execute_contig(
     calibration_reference: CalibrationReference | Callable[[], CalibrationReference | None] | None = None,
 ) -> PhasedSamples:
     """Check canonical boundaries, then compute every component and assemble a complete contig."""
-    import numpy as np
-
     from ...core.errors import InvariantError
     from ...engine.cpu import claim_threads, current_budget
     from ...science.phase.component import phase_contig
@@ -494,6 +489,15 @@ def execute_contig(
             if isinstance(evidence.likelihoods, MissedLikelihoods)
             else None
         )
+        override_sorted = (
+            override_sites is not None
+            and len(override_sites) > 0
+            and bool(np.all(override_sites[1:] >= override_sites[:-1]))
+        )
+        yield_comp_count = sum(1 for c in refit.components if c.yield_sites is not None and len(c.yield_sites) > 0)
+        yield_lock = threading.Lock()
+        yield_union: tuple[np.ndarray, np.ndarray] | None = None
+        yield_union_built = False
 
     def prepare_yield(
         component: int,
@@ -501,6 +505,7 @@ def execute_contig(
         indices: np.ndarray,
         panel_columns: np.ndarray,
     ) -> PhaseYieldContext | None:
+        nonlocal yield_union, yield_union_built
         comp_refit = refit.components[component]
         if (
             comp_refit.yield_sites is None
@@ -516,7 +521,13 @@ def execute_contig(
         if site_miss is not None and np.any(site_miss[abs_cols] != 0.0):
             exclude_mask |= site_miss[abs_cols] != 0.0
         if override_sites is not None and len(override_sites):
-            exclude_mask |= np.isin(abs_cols, override_sites)
+            if override_sorted:
+                pos = np.searchsorted(override_sites, abs_cols)
+                exclude_mask |= (pos < len(override_sites)) & (
+                    override_sites[np.minimum(pos, len(override_sites) - 1)] == abs_cols
+                )
+            else:
+                exclude_mask |= np.isin(abs_cols, override_sites)
         states = painting.components[component].states
         table = build_state_yield_table(
             comp_refit.yield_sites,
@@ -532,7 +543,30 @@ def execute_contig(
         counts_src = evidence.counts
         assert counts_src is not None
         if hasattr(counts_src, "gather"):
-            counts_active = np.asarray(counts_src.gather(slice(None), abs_active), dtype=np.int32)
+            counts_active: np.ndarray | None = None
+            if yield_comp_count > 1 and len(abs_active) > 0:
+                with yield_lock:
+                    if not yield_union_built:
+                        all_parts = [
+                            cp.panel.site_indices()[cr.yield_sites]
+                            for cr, cp in zip(refit.components, painting.components, strict=True)
+                            if cr.yield_sites is not None and len(cr.yield_sites) > 0 and cp.panel is not None
+                        ]
+                        if len(all_parts) == yield_comp_count:
+                            union_cols = np.unique(np.concatenate(all_parts))
+                            if len(union_cols) > 0:
+                                yield_union = (
+                                    union_cols,
+                                    np.asarray(counts_src.gather(slice(None), union_cols), dtype=np.int32),
+                                )
+                        yield_union_built = True
+                if yield_union is not None:
+                    union_cols, union_counts = yield_union
+                    pos = np.searchsorted(union_cols, abs_active)
+                    if np.all(pos < len(union_cols)) and np.array_equal(union_cols[pos], abs_active):
+                        counts_active = np.ascontiguousarray(union_counts[:, pos], dtype=np.int32)
+            if counts_active is None:
+                counts_active = np.asarray(counts_src.gather(slice(None), abs_active), dtype=np.int32)
         else:
             counts_active = np.asarray(counts_src[:, abs_active], dtype=np.int32)
         return PhaseYieldContext(
@@ -632,8 +666,13 @@ def execute_contig(
             # Cap each read-state batch to live claimed threads and PHASE_READ_STATE_BATCH_BYTES (A36-02).
             claimed = max(1, int(claim_threads()))
             requested = min(len(emissions) - start, claimed)
-            width = builder.batch_samples(
-                sites, states.n_states, bins.n_bins, False, requested, budget=PHASE_READ_STATE_BATCH_BYTES,
+            width = max(
+                1,
+                int(
+                    builder.batch_samples(
+                        sites, states.n_states, bins.n_bins, False, requested, budget=PHASE_READ_STATE_BATCH_BYTES,
+                    )
+                ),
             )
             stop = min(len(emissions), start + width)
             samples = slice(start, stop)
@@ -696,10 +735,9 @@ def publish_contig(
     root: str | Path | None = None,
 ) -> PhasedSamples:
     """Validate external identities before resume; write completion after all scientific records."""
-    from ...contracts.roles import require_schema
     from ...core.errors import InvariantError
     from ...engine.records import record_diagnostic
-    from ...store.protocol import mark_complete, read_items
+    from ...store.protocol import mark_complete
     from . import records
 
     records.validate_canonical_inputs(evidence, painting, refit, edges, genetic_map, identities)
@@ -730,10 +768,8 @@ def publish_contig(
     records.write(file, expected, product)
     # Header + schema readability check without re-decoding full PhasedSamples arrays into RAM (B-225)
     # before publishing completion.
-    saved = read_items(file, records.KEY, expected.identity, ("schema",))
-    if saved is None:
+    if read_matching_header(file, records.KEY, expected.identity, schemas=records.PhasedSamplesAdapter.schema) is None:
         raise InvariantError("completed phase record is not readable")
-    require_schema(saved.payload, records.PhasedSamplesAdapter.schema)
     mark_complete(file, records.KEY, {records.KEY: expected.identity})
     memo.remove()
     record_diagnostic(f"{evidence.contig}: family phase reused {memo.reused} intermediate units")
@@ -758,30 +794,44 @@ def _load_phase_inputs(loaders):
     return threaded_each(lambda load: load(), loaders)
 
 
+def _load_pedigree_edges(reader, store) -> ParentEdges:
+    """Selectively decode only ParentEdges from the checked pedigree publication (R-08)."""
+    from ...contracts.payload import from_payload
+    from ...core.errors import InvariantError, SettingsError
+    from ..pedigree import records as pedigree_records
+
+    request = reader.request(pedigree_records, "pedigree", None)
+    payload = None if request is None else read_matching_header(
+        store.run, request.key, request.identity, ("edges",), schemas=request.schema
+    )
+    if payload is None or "edges" not in payload:
+        raise SettingsError("None: required publication is missing")
+    edges = from_payload(ParentEdges, payload["edges"])
+    if not isinstance(edges, ParentEdges):
+        raise InvariantError("phase upstream reader did not return the parent-edges contract")
+    return edges
+
+
 def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMapSet, scratch: str | None) -> str:
     """Bind the canonical typed upstream products to family phase's complete-contig publisher."""
     from ...contracts.phase import PhaseInputIdentities
-    from ...contracts.roles import require_schema
     from ...core.digest import json_digest
-    from ...store.protocol import is_complete, read_items
+    from ...core.errors import SettingsError
+    from ...store.protocol import is_complete
     from ..painting import records as painting_records
-    from ..pedigree import records as pedigree_records
-    from ..phase import records
-    from ..phase.tasks import publish_contig
     from ..refit import records as refit_records
     from ..relatedness.working_map import working_maps
+    from . import records
 
     reader, store = task_inputs(root)
     expected = records.expected(store, reader.manifest, product="phase", contig=contig)
     file = store.contig(contig)
     # Resume before decoding any input: a current saved record needs none of them. Decoding first cost ~2 min per
     # TroMau contig on the final run of a scattered workflow (4.22 release validation). Same branch as publish_contig.
-    saved = read_items(file, records.KEY, expected.identity, ("schema",))
-    if saved is not None:
+    if read_matching_header(file, records.KEY, expected.identity, schemas=records.PhasedSamplesAdapter.schema) is not None:
         from ...engine.records import record_diagnostic
         from ...store.protocol import mark_complete
 
-        require_schema(saved.payload, records.PhasedSamplesAdapter.schema)
         if not is_complete(file, {records.BINDING_KEY: expected.identity}):
             records.bind(file, expected)
         if not file.has("complete/" + records.KEY):
@@ -789,12 +839,16 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
         records.PhaseMemo(file, expected).remove()
         record_diagnostic(f"{contig}: family phase reused 0 intermediate units; final record resumed")
         return expected.identity
-    (evidence, read_model), painting, refit, pedigree = _load_phase_inputs((
+    # Decode painting once (attaching it to refit) and read only ParentEdges from pedigree (R-08).
+    (evidence, read_model), painting, refit_request, edges = _load_phase_inputs((
         partial(_phase_evidence, reader, contig),
         partial(required_product, reader, painting_records, "painting", contig),
-        partial(required_product, reader, refit_records, "refit", contig),
-        partial(required_product, reader, pedigree_records, "pedigree", None),
+        partial(reader.request, refit_records, "refit", contig, panels=False),
+        partial(_load_pedigree_edges, reader, store),
     ))
+    if refit_request is None:
+        raise SettingsError(f"{contig}: required publication is missing")
+    refit = reader.require(replace(refit_request, painting=painting), contig)
     # 4.22 QC A: flagged libraries phased on contamination-corrected likelihoods. The decision is a function of every
     # contig's painting and evidence, which the phase identity binds through the refit's run priors, and the
     # correction's code is in the phase task's code closure
@@ -829,7 +883,7 @@ def run(root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMa
             evidence,
             painting,
             refit,
-            pedigree.edges,
+            edges,
             working_maps(store, reader.manifest, maps).for_contig(contig),
             resolved.parameters.family_phase,
             identities,

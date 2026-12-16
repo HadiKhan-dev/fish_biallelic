@@ -75,7 +75,7 @@ OVERLOADS = overload_table(
         "scan.metrics": "f64[2], i32[3], i16[3], i64[1], i64*2",
         "scan.observed": "i32[2], i32[3], f64[1]*2, f64[2], f64[1]*2, i64*2, omit(None)|none|f64[1]",
         "scan.popcount": "u64",
-        "scan.scan": "i16[3]*2, i64[1]",
+        "scan.scan": "i16[3]*2, i64[1], omit(128)|i64",
         "scan.whole_score": "f64[2], i32[2], f64[1], f64[2]*2, PATHS",
         "second_set._profile_par": "i16[3], i64[1], i64, i32",
         "second_set._propose_batch_par": (

@@ -100,6 +100,9 @@ _FIELDS = (
     _RECOVERY_REQUEST_NS,
 ) = range(len(_FIELDS))
 _HEADER_SLOTS = 32
+# Private header slots beyond _FIELDS (zero-initialized on create; omitted from statistics()/diagnostic header dicts).
+_T_FREE_HEAD, _W_FREE_HEAD, _T_HIGH, _W_HIGH, _LABEL_NEXT, _ACTIVE_RESERVED, _ACTIVE_RUN_QUEUED = range(25, 32)
+_LAYOUT_SLOTS = [_TOKEN_CAPACITY, _WAITER_CAPACITY, _LABEL_CAPACITY, _TOKEN_OFFSET, _WAITER_OFFSET, _LABEL_OFFSET]
 _TOKEN = np.dtype(
     [
         ("id", "<i8"),
@@ -142,8 +145,9 @@ _SIZE = _LABELS_AT + LABELS * _LABEL.itemsize
 _PREFIX = "haplotypes-memory-"
 SEGMENT_PREFIX = "haplotypes-shm-"
 _SEGMENT_DIRECTORY = Path("/dev/shm")
-_SAMPLE_NS_INTERVAL = int(MEMORY_SAMPLE_SECONDS * 1000000000.0)
-_RESERVATION_DECAY_NS = int(RESERVATION_DECAY_SECONDS * 1000000000.0)
+_NS_PER_SECOND = 1_000_000_000
+_SAMPLE_NS_INTERVAL = int(MEMORY_SAMPLE_SECONDS * _NS_PER_SECOND)
+_RESERVATION_DECAY_NS = int(RESERVATION_DECAY_SECONDS * _NS_PER_SECOND)
 _LIBC: ctypes.CDLL | None
 try:
     _LIBC = ctypes.CDLL("libc.so.6")
@@ -373,9 +377,7 @@ class _Ledger:
             self.header_map = mmap.mmap(self.fd, 8 * _HEADER_SLOTS, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
             self.h = np.ndarray((_HEADER_SLOTS,), dtype="<i8", buffer=self.header_map)
             if create:
-                self.h[
-                    [_TOKEN_CAPACITY, _WAITER_CAPACITY, _LABEL_CAPACITY, _TOKEN_OFFSET, _WAITER_OFFSET, _LABEL_OFFSET]
-                ] = (TOKENS, WAITERS, LABELS, _TOKENS_AT, _WAITERS_AT, _LABELS_AT)
+                self.h[_LAYOUT_SLOTS] = (TOKENS, WAITERS, LABELS, _TOKENS_AT, _WAITERS_AT, _LABELS_AT)
             self._layout = ()
             with self.locked():
                 pass
@@ -396,19 +398,14 @@ class _Ledger:
             for attr in ("tokens", "waiters", "labels", "l", "h"):
                 if hasattr(self, attr):
                     delattr(self, attr)
-            if self.map is not None:
-                try:
-                    self.map.close()
-                except (OSError, BufferError, ValueError):
-                    pass
-                self.map = None
-            header_map = getattr(self, "header_map", None)
-            if header_map is not None:
-                try:
-                    header_map.close()
-                except (OSError, BufferError, ValueError):
-                    pass
-                self.header_map = None  # type: ignore[assignment]
+            for attr in ("map", "header_map"):
+                mapping = getattr(self, attr, None)
+                if mapping is not None:
+                    try:
+                        mapping.close()
+                    except (OSError, BufferError, ValueError):
+                        pass
+                    setattr(self, attr, None)
             if self.fd >= 0:
                 try:
                     os.close(self.fd)
@@ -418,10 +415,7 @@ class _Ledger:
 
     def _refresh(self):
         """Reattach tables after another process grew one; caller holds flock."""
-        layout = tuple(
-            int(self.h[i])
-            for i in (_TOKEN_CAPACITY, _WAITER_CAPACITY, _LABEL_CAPACITY, _TOKEN_OFFSET, _WAITER_OFFSET, _LABEL_OFFSET)
-        )
+        layout = tuple(int(self.h[i]) for i in _LAYOUT_SLOTS)
         if layout == self._layout:
             return
         nt, nw, nl, at, aw, al = layout
@@ -434,6 +428,46 @@ class _Ledger:
                 setattr(self, f"{prefix}_{name}", table[name])
         self.l = {name: self.labels[name] for name in _LABEL.names}
         self._layout = layout
+
+    def _alloc_slot(self, table: str) -> int:
+        """Return an empty slot index in ``table``, doubling it if full; caller holds flock."""
+        if table == "waiters":
+            ids, links, head_i, high_i = self.w_id, self.w_label, _W_FREE_HEAD, _W_HIGH
+        else:
+            ids, links, head_i, high_i = self.t_id, self.t_label, _T_FREE_HEAD, _T_HIGH
+        cap = len(ids)
+        head = int(self.h[head_i])
+        while head:
+            slot = head - 1
+            if 0 <= slot < cap:
+                head = int(links[slot])
+                if ids[slot] == 0:
+                    self.h[head_i] = head
+                    return slot
+            else:
+                head = 0
+        self.h[head_i] = 0
+        high = int(self.h[high_i])
+        if 0 <= high < cap and ids[high] == 0:
+            self.h[high_i] = high + 1
+            return high
+        slot = int(ids.argmin(axis=0))
+        if ids[slot]:
+            slot = cap
+            self.grow(table)
+        if slot + 1 > high:
+            self.h[high_i] = slot + 1
+        return slot
+
+    def _free_slot(self, table: str, slot: int) -> None:
+        """Clear a live slot and push it onto the table's intrusive free list; caller holds flock."""
+        if table == "waiters":
+            ids, links, head_i = self.w_id, self.w_label, _W_FREE_HEAD
+        else:
+            ids, links, head_i = self.t_id, self.t_label, _T_FREE_HEAD
+        ids[slot] = 0
+        links[slot] = self.h[head_i]
+        self.h[head_i] = slot + 1
 
     def grow(self, table: str) -> None:
         """Append a doubled table, preserving every index. Call with the ledger locked.
@@ -595,6 +629,7 @@ class MemoryGovernor:
         self._cached_limit = int(ledger.h[_LIMIT])
         self._labels: dict[str, int] = {}
         self._slots: dict[int, int] = {}
+        self._last_slot: tuple[int, int] = (0, -1)
         self._purged_at = 0.0
         self._logged: dict[str, float] = {}
         self._sample_stop = threading.Event()
@@ -791,8 +826,10 @@ class MemoryGovernor:
             used = max(used, limit - available)
             h[_LIVE_BYTES] = used
             h[_PEAK_USED] = max(int(h[_PEAK_USED]), used)
-            for label in np.unique(ledger.t_label[ledger.t_id != 0]):
-                ledger.l["live_peak"][label] = max(int(ledger.l["live_peak"][label]), used)
+            hi = min(len(ledger.t_id), int(h[_T_HIGH]))
+            if hi > 0:
+                for label in np.unique(ledger.t_label[:hi][ledger.t_id[:hi] != 0]):
+                    ledger.l["live_peak"][label] = max(int(ledger.l["live_peak"][label]), used)
             h[_SAMPLE_NS] = time.monotonic_ns()
 
     def _label_index(self, label: str) -> int:
@@ -801,47 +838,67 @@ class MemoryGovernor:
             return index
         name = label.encode("utf-8", "replace")[: _LABEL["name"].itemsize]
         ledger = self._ledger
-        with ledger.locked():
+        with ledger.locked() as h:
             names = ledger.l["name"]
-            found = np.flatnonzero(names == name)
+            used = min(len(names), int(h[_LABEL_NEXT]))
+            found = np.flatnonzero(names[:used] == name) if used > 0 else np.empty(0, dtype=np.int64)
             if found.size:
                 index = int(found[0])
             else:
-                free = np.flatnonzero(names == b"")
-                if not free.size:
-                    index = len(names)
+                index = used
+                if index >= len(names):
                     ledger.grow("labels")
-                else:
-                    index = int(free[0])
                 ledger.l["name"][index] = name
+                h[_LABEL_NEXT] = index + 1
         self._labels[label] = index
         return index
 
     def _slot(self, token: int) -> int:
-        """The slot of a live token (-1 if it is gone); call with the ledger locked."""
-        t_id = self._ledger.t_id
+        """The slot of a live token (-1 if it is gone); call with the ledger locked.
+
+        Only tokens created by this governor instance are kept in ``_slots`` (inserted in ``_admit`` and popped in
+        ``_release``); foreign tokens (e.g. coordinator tokens started by a worker) reuse a single-entry cache so
+        worker ``_slots`` never grows unboundedly with task count.
+        """
+        ledger = self._ledger
+        t_id = ledger.t_id
         slot = self._slots.get(token, -1)
-        if slot < 0 or t_id[slot] != token:
-            found = np.flatnonzero(t_id == token)
-            slot = int(found[0]) if found.size else -1
-            if slot >= 0:
-                self._slots[token] = slot
-            else:
-                self._slots.pop(token, None)
+        if 0 <= slot < len(t_id) and t_id[slot] == token:
+            return slot
+        if slot >= 0:
+            self._slots.pop(token, None)
+        last_token, last_slot = self._last_slot
+        if last_token == token and 0 <= last_slot < len(t_id) and t_id[last_slot] == token:
+            return last_slot
+        hi = min(len(t_id), int(ledger.h[_T_HIGH]))
+        found = np.flatnonzero(t_id[:hi] == token) if hi > 0 else np.empty(0, dtype=np.int64)
+        slot = int(found[0]) if found.size else -1
+        if slot >= 0:
+            self._last_slot = (token, slot)
+        elif last_token == token:
+            self._last_slot = (0, -1)
         return slot
 
     def _active_reserved_bytes(self, now_ns: int) -> int:
         """Sum of decaying soft working-set reservations of live RUNNING/QUEUED outer tasks; caller holds lock."""
         ledger = self._ledger
-        mask = (ledger.t_id != 0) & (ledger.t_reserved > 0) & ((ledger.t_state == RUNNING) | (ledger.t_state == QUEUED))
+        if int(ledger.h[_ACTIVE_RESERVED]) <= 0:
+            return 0
+        hi = min(len(ledger.t_id), int(ledger.h[_T_HIGH]))
+        if hi <= 0:
+            return 0
+        t_id = ledger.t_id[:hi]
+        t_reserved = ledger.t_reserved[:hi]
+        t_state = ledger.t_state[:hi]
+        mask = (t_id != 0) & (t_reserved > 0) & ((t_state == RUNNING) | (t_state == QUEUED))
         if not mask.any():
             return 0
-        ages = np.maximum(0, now_ns - ledger.t_granted[mask])
+        ages = np.maximum(0, now_ns - ledger.t_granted[:hi][mask])
         keep = ages < _RESERVATION_DECAY_NS
         if not keep.any():
             return 0
         weights = 1.0 - ages[keep] / float(_RESERVATION_DECAY_NS)
-        return int(np.sum(ledger.t_reserved[mask][keep] * weights))
+        return int(np.sum(t_reserved[mask][keep] * weights))
 
     def _admit(self, request: AdmissionToken, fresh: bool) -> bool:
         """Measured working-set pressure plus decaying soft reservations pace outer starts; nested work continues."""
@@ -872,10 +929,7 @@ class MemoryGovernor:
                 since = int(ledger.w_since[request._waiter]) if request._waiter >= 0 else now
             else:
                 if request._waiter < 0:
-                    slot = int(ledger.w_id.argmin(axis=0))
-                    if ledger.w_id[slot]:
-                        slot = len(ledger.w_id)
-                        ledger.grow("waiters")
+                    slot = ledger._alloc_slot("waiters")
                     request.id = int(h[_NEXT_ID]) + 1
                     h[_NEXT_ID] = request.id
                     pid, started = _identity()
@@ -892,29 +946,35 @@ class MemoryGovernor:
                 ledger.w_polled[request._waiter] = now
                 # Only recent contenders can hold the head: a graph request whose
                 # affinity/CPU seat is no longer available must not deadlock peers.
-                queued = np.flatnonzero((ledger.w_id != 0) & (ledger.w_polled >= now - int(2 * POLL_SECONDS * 1e9)))
-                head = int(queued[np.lexsort((ledger.w_id[queued], -ledger.w_depth[queued]))[0]])
-                is_head = head == request._waiter
+                if int(h[_WAITING]) <= 1:
+                    is_head = True
+                else:
+                    whi = min(len(ledger.w_id), int(h[_W_HIGH]))
+                    w_id = ledger.w_id[:whi]
+                    w_polled = ledger.w_polled[:whi]
+                    w_depth = ledger.w_depth[:whi]
+                    cutoff = now - int(2 * POLL_SECONDS * _NS_PER_SECOND)
+                    my_id = request.id
+                    my_depth = request.depth
+                    ahead = (w_id != 0) & (w_polled >= cutoff) & (
+                        (w_depth > my_depth) | ((w_depth == my_depth) & (w_id < my_id))
+                    )
+                    is_head = not bool(ahead.any())
                 admit = fits and (not request.outer or is_head)
-                if not admit and is_head:
-                    active = ledger.t_id != 0
-                    if not (ledger.t_state[active] == RUNNING).any() and (not (ledger.t_state[active] == QUEUED).any()):
-                        admit = forced = True
+                if not admit and is_head and int(h[_ACTIVE_RUN_QUEUED]) <= 0:
+                    admit = forced = True
                 since = int(ledger.w_since[request._waiter])
                 if not admit:
                     request.waited = True
             if admit:
                 if request._waiter >= 0:
-                    ledger.w_id[request._waiter] = 0
+                    ledger._free_slot("waiters", request._waiter)
                     h[_WAITING] -= 1
                     request._waiter = -1
                 if not request.id:
                     request.id = int(h[_NEXT_ID]) + 1
                     h[_NEXT_ID] = request.id
-                slot = int(ledger.t_id.argmin(axis=0))
-                if ledger.t_id[slot]:
-                    slot = len(ledger.t_id)
-                    ledger.grow("tokens")
+                slot = ledger._alloc_slot("tokens")
                 pid, started = _identity()
                 (
                     ledger.t_id[slot],
@@ -933,6 +993,9 @@ class MemoryGovernor:
                     request._label,
                     req_reserved,
                 )
+                h[_ACTIVE_RUN_QUEUED] += 1
+                if req_reserved > 0:
+                    h[_ACTIVE_RESERVED] += 1
                 self._slots[request.id] = request._slot = slot
                 request.granted = True
                 if request.outer:
@@ -997,7 +1060,7 @@ class MemoryGovernor:
         with ledger.locked() as h:
             if request._waiter >= 0:
                 if ledger.w_id[request._waiter] == request.id:
-                    ledger.w_id[request._waiter] = 0
+                    ledger._free_slot("waiters", request._waiter)
                     h[_WAITING] -= 1
                     h[_RELEASED] += 1
                 request._waiter = -1
@@ -1007,7 +1070,11 @@ class MemoryGovernor:
             self._slots.pop(request.id, None)
             if ledger.t_id[slot] != request.id:
                 return
-            ledger.t_id[slot] = 0
+            if int(ledger.t_state[slot]) in (RUNNING, QUEUED):
+                h[_ACTIVE_RUN_QUEUED] = max(0, int(h[_ACTIVE_RUN_QUEUED]) - 1)
+            if int(ledger.t_reserved[slot]) > 0:
+                h[_ACTIVE_RESERVED] = max(0, int(h[_ACTIVE_RESERVED]) - 1)
+            ledger._free_slot("tokens", slot)
             h[_RELEASED] += 1
             if record:
                 self._record(request._label, measured)
@@ -1025,11 +1092,15 @@ class MemoryGovernor:
         if not ids:
             return
         ledger = self._ledger
-        with ledger.locked():
+        is_active = state in (RUNNING, QUEUED)
+        with ledger.locked() as h:
             for token in ids:
                 slot = self._slot(token)
                 if slot >= 0:
+                    was_active = int(ledger.t_state[slot]) in (RUNNING, QUEUED)
                     ledger.t_state[slot] = state
+                    if is_active != was_active:
+                        h[_ACTIVE_RUN_QUEUED] = max(0, int(h[_ACTIVE_RUN_QUEUED]) + (1 if is_active else -1))
 
     def _purge(self) -> None:
         """Release admission tokens and withdraw requests of processes that no longer exist."""
@@ -1040,27 +1111,38 @@ class MemoryGovernor:
         ledger = self._ledger
         holders: set[tuple[int, int]] = set()
         with ledger.locked() as h:
-            if time.monotonic_ns() - int(h[_PURGE_NS]) < int(PURGE_SECONDS * 1000000000.0):
+            if time.monotonic_ns() - int(h[_PURGE_NS]) < int(PURGE_SECONDS * _NS_PER_SECOND):
                 return
             h[_PURGE_NS] = time.monotonic_ns()
-            for ids, pids, starts in (
-                (ledger.t_id, ledger.t_pid, ledger.t_started),
-                (ledger.w_id, ledger.w_pid, ledger.w_started),
+            thi = min(len(ledger.t_id), int(h[_T_HIGH]))
+            whi = min(len(ledger.w_id), int(h[_W_HIGH]))
+            for ids, pids, starts, hi in (
+                (ledger.t_id, ledger.t_pid, ledger.t_started, thi),
+                (ledger.w_id, ledger.w_pid, ledger.w_started, whi),
             ):
-                used = np.flatnonzero(ids)
+                if hi <= 0:
+                    continue
+                used = np.flatnonzero(ids[:hi])
                 holders.update(zip(pids[used].tolist(), starts[used].tolist(), strict=False))
         dead = {holder for holder in holders if not process_alive(*holder)}
         if not dead:
             return
         released = []
         with ledger.locked() as h:
-            for slot in np.flatnonzero(ledger.t_id):
+            thi = min(len(ledger.t_id), int(h[_T_HIGH]))
+            for slot in np.flatnonzero(ledger.t_id[:thi]) if thi > 0 else ():
                 if (int(ledger.t_pid[slot]), int(ledger.t_started[slot])) in dead:
-                    released.append((int(ledger.t_pid[slot]), self._label_name(int(ledger.t_label[slot]))))
-                    ledger.t_id[slot] = 0
-            for slot in np.flatnonzero(ledger.w_id):
+                    slot_i = int(slot)
+                    released.append((int(ledger.t_pid[slot_i]), self._label_name(int(ledger.t_label[slot_i]))))
+                    if int(ledger.t_state[slot_i]) in (RUNNING, QUEUED):
+                        h[_ACTIVE_RUN_QUEUED] = max(0, int(h[_ACTIVE_RUN_QUEUED]) - 1)
+                    if int(ledger.t_reserved[slot_i]) > 0:
+                        h[_ACTIVE_RESERVED] = max(0, int(h[_ACTIVE_RESERVED]) - 1)
+                    ledger._free_slot("tokens", slot_i)
+            whi = min(len(ledger.w_id), int(h[_W_HIGH]))
+            for slot in np.flatnonzero(ledger.w_id[:whi]) if whi > 0 else ():
                 if (int(ledger.w_pid[slot]), int(ledger.w_started[slot])) in dead:
-                    ledger.w_id[slot] = 0
+                    ledger._free_slot("waiters", int(slot))
                     h[_WAITING] -= 1
             h[_PURGED] += len(released)
             h[_RELEASED] += 1
@@ -1085,7 +1167,7 @@ class MemoryGovernor:
                 measured_mean_bytes=float(row["measured_sum"]) / measured if measured else None,
                 measured_max_bytes=int(row["measured_max"]) if measured else None,
                 waits=int(row["waits"]),
-                wait_seconds=int(row["wait_ns"]) / 1000000000.0,
+                wait_seconds=int(row["wait_ns"]) / _NS_PER_SECOND,
                 forced=int(row["forced"]),
                 peak_live_use_bytes=int(row["live_peak"]),
             )
@@ -1102,7 +1184,7 @@ class MemoryGovernor:
             waiting=header["waiting"],
             admissions=header["requests"],
             waits=header["waits"],
-            wait_seconds=header["wait_ns"] / 1000000000.0,
+            wait_seconds=header["wait_ns"] / _NS_PER_SECOND,
             forced=header["forced"],
             purged=header["purged"],
             labels=labels,
@@ -1217,13 +1299,17 @@ def memory_statistics() -> dict | None:
     return None if _GOVERNOR is None else _GOVERNOR.statistics()
 
 
-def _self_io_bytes() -> int:
-    """This process's cumulative Linux read_bytes + write_bytes (0 where /proc/self/io is unavailable)."""
+def _proc_io_bytes(path: str) -> int:
     try:
-        io = dict(line.split(": ", 1) for line in Path("/proc/self/io").read_text().splitlines())
+        io = dict(line.split(": ", 1) for line in Path(path).read_text().splitlines())
         return int(io["read_bytes"]) + int(io["write_bytes"])
     except (OSError, ValueError, KeyError):
         return 0
+
+
+def _self_io_bytes() -> int:
+    """This process's cumulative Linux read_bytes + write_bytes (0 where /proc/self/io is unavailable)."""
+    return _proc_io_bytes("/proc/self/io")
 
 
 def process_tree(root: int) -> dict:
@@ -1249,12 +1335,8 @@ def process_tree(root: int) -> dict:
                 name=text.partition("(")[2].rpartition(")")[0],
                 state=fields[0],
                 cpu_seconds=(int(fields[11]) + int(fields[12])) / ticks,
+                io_bytes=_proc_io_bytes(f"/proc/{pid}/io"),
             )
-            try:
-                io = dict(line.split(": ", 1) for line in Path(f"/proc/{pid}/io").read_text().splitlines())
-                row["io_bytes"] = int(io["read_bytes"]) + int(io["write_bytes"])
-            except (OSError, ValueError, KeyError):
-                row["io_bytes"] = 0
             found[pid, row["started"]] = row
             for task in Path(f"/proc/{pid}/task").iterdir():
                 try:
@@ -1291,7 +1373,7 @@ class LedgerWatchdog:
             self.thread.join(timeout=1.0)
 
     def _run(self):
-        progress_indices = tuple(_FIELDS.index(name) for name in ("requests", "released", "starts") if name in _FIELDS)
+        progress_indices = (_REQUESTS, _RELEASED, _STARTS)
         recovery_grace = min(self.stall_seconds, max(2.0 * self.poll_seconds, min(0.1, 0.5 * self.stall_seconds)))
         baseline = None
         while not self.stop.wait(self.poll_seconds):
@@ -1317,10 +1399,7 @@ class LedgerWatchdog:
             if processes.keys() != baseline[2].keys():
                 # Keep recovery_sent and its deadline if a replacement worker spawned during recovery
                 # without any task/ledger progress (prevents resetting into a 90-minute stall loop).
-                if baseline[3]:
-                    baseline = (counters, baseline[1], processes, True, diag_io)
-                else:
-                    baseline = (counters, now, processes, False, diag_io)
+                baseline = (counters, baseline[1] if baseline[3] else now, processes, baseline[3], diag_io)
                 continue
             elapsed = now - baseline[1]
             threshold = recovery_grace if baseline[3] else self.stall_seconds
@@ -1369,6 +1448,12 @@ class LedgerWatchdog:
         Do not unwind pool/ledger finalizers: they may need the very lock that stopped the run.
         Existing checkpoints are untouched. In-flight units remain incomplete and can be resumed.
         """
+        def write_stderr(text: str) -> None:
+            try:
+                os.write(2, text.encode())
+            except OSError:
+                pass
+
         try:
             ledger = self.governor._ledger
             states = {1: "RUNNING", 2: "SUSPENDED", 3: "WAITING", 4: "QUEUED", 5: "RESIDENT"}
@@ -1412,27 +1497,15 @@ class LedgerWatchdog:
                 path.write_text(data)
             except OSError as exc:
                 error += f" Diagnostic file unavailable: {exc}."
-            try:
-                os.write(2, (error + f"\nMemory-stall diagnostic: {path}\n" + data).encode())
-            except OSError:
-                pass
+            write_stderr(error + f"\nMemory-stall diagnostic: {path}\n" + data)
         except Exception as diag_error:
-            try:
-                os.write(2, f"Memory ledger stalled; diagnostic dump failed ({type(diag_error).__name__}: {diag_error})\n".encode())
-            except OSError:
-                pass
-        targets = [row for key, row in processes.items() if key[0] != self.pid]
-        try:
-            os.write(
-                2,
-                (
-                    "Memory-stall shutdown of verified run descendants: "
-                    + json.dumps([row["pid"] for row in targets])
-                    + "\n"
-                ).encode(),
+            write_stderr(
+                f"Memory ledger stalled; diagnostic dump failed ({type(diag_error).__name__}: {diag_error})\n"
             )
-        except OSError:
-            pass
+        targets = [row for key, row in processes.items() if key[0] != self.pid]
+        write_stderr(
+            "Memory-stall shutdown of verified run descendants: " + json.dumps([row["pid"] for row in targets]) + "\n"
+        )
         for signum in (signal.SIGTERM, signal.SIGKILL):
             for row in reversed(targets):
                 if process_alive(row["pid"], row["started"]):

@@ -125,7 +125,7 @@ def stream(name: str, *, seed: int | None = None, key: Any = _UNSET, index: int 
     if name == "simulation.observation":
         return np.random.default_rng(np.random.SeedSequence([int(seed), 3_000_000]))
     if name == "simulation.founders":
-        child = np.random.SeedSequence([seed, 2_000_000]).spawn(index + 1)[index]
+        child = np.random.SeedSequence([seed, 2_000_000], spawn_key=(int(index.__index__()),))
         return np.random.default_rng(child)
     return np.random.default_rng(seed)
 

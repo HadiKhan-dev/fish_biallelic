@@ -18,7 +18,6 @@ from __future__ import annotations
 import fcntl
 import os
 import pickle
-import struct
 import threading
 import tracemalloc
 import zlib
@@ -30,15 +29,12 @@ import numpy as np
 import pytest
 
 from haplotype_reconstruction.contracts.evidence import ContigEvidence
-from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
-from haplotype_reconstruction.contracts.panels import ComponentPanel, LocalPanel
 from haplotype_reconstruction.contracts.selection import (
-    BlockSelection,
     ContextProposal,
     PathRelease,
 )
 from haplotype_reconstruction.science.discovery.parameters import DiscoveryParameters
-from haplotype_reconstruction.science.selection import context_refit, rounds
+from haplotype_reconstruction.science.selection import rounds
 from haplotype_reconstruction.science.selection.parameters import SelectionParameters
 from haplotype_reconstruction.science.selection.rounds import BlockTask
 from haplotype_reconstruction.stages.selection import tasks as selection_tasks
@@ -126,11 +122,11 @@ def test_b037_put_many_single_flock_single_sync_and_wave1_invariants(tmp_path, m
     with capture_publish_timing() as timing:
         infos = file.put_many(items)
 
-    # 8 records written under 1 flock(LOCK_EX), 1 _sync(), and 2 total _fsync() (payloads+trailers, then headers).
+    # 8 records written under 1 flock(LOCK_EX), 1 _sync(), and 1 total _fsync() (Format-2 single-write).
     assert len(infos) == 8
     assert lock_ex_calls == 1
     assert len(sync_observations) == 1
-    assert fsync_calls == 2
+    assert fsync_calls == 1
     assert timing.fsync_seconds > 0.0
     assert timing.lock_wait_seconds >= 0.0
 
@@ -181,7 +177,7 @@ def test_b037_put_many_single_flock_single_sync_and_wave1_invariants(tmp_path, m
     assert file.size() == size_before
     assert not file.has("valid_key")
 
-    # Single-item put and put_many still write Format-1 _RECORD_MAGIC; multi-item writes _BATCH_MAGIC.
+    # Single-item put and put_many write Format-2 _RECORD_MAGIC; multi-item writes _BATCH_MAGIC.
     off_single_put = file.size()
     info_sp = file.put("single_put", {"s": 1})
     off_single_many = file.size()
@@ -230,7 +226,7 @@ def test_b037_put_many_header_fsync_failure_does_not_poison_index(tmp_path, monk
     def fail_on_header_fsync(fd):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 1:
             raise OSError("simulated batch header fsync failure")
         return real_fsync(fd)
 
@@ -238,7 +234,7 @@ def test_b037_put_many_header_fsync_failure_does_not_poison_index(tmp_path, monk
     with pytest.raises(OSError, match="simulated batch header fsync failure"):
         file.put_many([("k1", {"v": 1}), ("k2", {"v": 2}), ("k3", {"v": 3})])
 
-    assert calls == 2
+    assert calls == 1
     for key in ("k1", "k2", "k3"):
         assert key not in idx.records
     assert idx.end == end_before
@@ -246,7 +242,7 @@ def test_b037_put_many_header_fsync_failure_does_not_poison_index(tmp_path, monk
     assert idx.durable_end == durable_before
 
 
-def test_b037_batch_torn_tail_recovery_all_prefixes_phase1_and_truncated_eof(tmp_path):
+def test_b037_batch_torn_tail_recovery_all_prefixes_phase1_and_truncated_eof(tmp_path, monkeypatch):
     src = _ckpt(tmp_path, "src")
     src.put("base", {"b": 0})
     base_size = src.size()
@@ -264,48 +260,30 @@ def test_b037_batch_torn_tail_recovery_all_prefixes_phase1_and_truncated_eof(tmp
     assert batch_bytes[:8] == container._BATCH_MAGIC
     assert all(info.offset == base_size for info in infos)
 
-    # 1. Phase 1 all-zero header (k=0) and partial Phase 1 mid-payload truncation.
+    # 1. All-zero tail recovers cleanly; Format-1-style zeroed header followed by non-zero payload is refused.
+    p = tmp_path / "all_zeros.ckpt"
+    p.write_bytes(raw[:base_size] + bytes(19))
+    f = CheckpointFile(p, kind="contig", name="src")
+    forget_index(f.path)
+    assert f.keys() == ("base",)
+    with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
+        added = f.put("after", {"tag": "all_zeros"})
+    assert added.offset == base_size
+    assert f.keys() == ("after", "base")
+
     for tag, suffix in (
-        ("phase1_full", bytes(hdr_size) + batch_bytes[hdr_size:]),
-        ("phase1_mid_payload", bytes(hdr_size) + batch_bytes[hdr_size : hdr_size + 37]),
-        ("phase1_partial_zeros", bytes(19)),
+        ("zero_hdr_full", bytes(hdr_size) + batch_bytes[hdr_size:]),
+        ("zero_hdr_mid_payload", bytes(hdr_size) + batch_bytes[hdr_size : hdr_size + 37]),
     ):
         p = tmp_path / f"{tag}.ckpt"
         p.write_bytes(raw[:base_size] + suffix)
         f = CheckpointFile(p, kind="contig", name="src")
         forget_index(f.path)
         assert f.keys() == ("base",)
-        with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
-            added = f.put("after", {"tag": tag})
-        assert added.offset == base_size
-        assert f.keys() == ("after", "base")
+        with pytest.raises(ValueError, match="refusing to truncate"):
+            f.put("after", {"tag": tag})
 
-    # 2. Phase 2 partial batch header overwrite at EVERY byte prefix k=1..51 (durable payloads + TOC + trailer).
-    for k in range(1, hdr_size):
-        torn_batch = batch_bytes[:k] + bytes(hdr_size - k) + batch_bytes[hdr_size:]
-        p = tmp_path / f"batch_phase2_k{k}.ckpt"
-        p.write_bytes(raw[:base_size] + torn_batch)
-        f = CheckpointFile(p, kind="contig", name="src")
-        forget_index(f.path)
-        assert f.keys() == ("base",)
-        with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
-            added = f.put("after", {"k": k})
-        assert added.offset == base_size
-        assert f.keys() == ("after", "base")
-        assert f.get("after") == {"k": k}
-
-    # 3. Truncated batch header at EOF at EVERY byte prefix k=1..51, plus valid header missing/zero trailer.
-    for k in range(1, hdr_size):
-        p = tmp_path / f"batch_trunc_k{k}.ckpt"
-        p.write_bytes(raw[:base_size] + batch_bytes[:k])
-        f = CheckpointFile(p, kind="contig", name="src")
-        forget_index(f.path)
-        assert f.keys() == ("base",)
-        with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
-            added = f.put("after", {"trunc": k})
-        assert added.offset == base_size
-        assert f.keys() == ("after", "base")
-
+    # 2. Valid header with missing/zero trailer at EOF recovers cleanly (real fdatasync).
     trailer_size = container._TRAILER.size + container._U32.size
     for tag, suffix in (
         ("valid_hdr_missing_trailer", batch_bytes[: hdr_size + 12]),
@@ -318,6 +296,19 @@ def test_b037_batch_torn_tail_recovery_all_prefixes_phase1_and_truncated_eof(tmp
         assert f.keys() == ("base",)
         with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
             added = f.put("after", {"tag": tag})
+        assert added.offset == base_size
+        assert f.keys() == ("after", "base")
+
+    # 3. Truncation at EVERY single byte offset k = 1..len(batch_bytes)-1 cleanly discards only the torn tail.
+    p_trunc = tmp_path / "batch_trunc_all.ckpt"
+    monkeypatch.setattr(container, "_fsync", lambda _fd: None)
+    for k in range(1, len(batch_bytes)):
+        p_trunc.write_bytes(raw[:base_size] + batch_bytes[:k])
+        f = CheckpointFile(p_trunc, kind="contig", name="src")
+        forget_index(f.path)
+        assert f.keys() == ("base",)
+        with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
+            added = f.put("after", {"trunc": k})
         assert added.offset == base_size
         assert f.keys() == ("after", "base")
 
@@ -464,21 +455,18 @@ def test_b037_single_record_zeroed_prefix_refused_and_phase2_k0_4_recovers(tmp_p
         with pytest.raises(ValueError, match="refusing to truncate"):
             ff.put("after", {"v": 3})
 
-    # 3. Genuine Phase-2 single-record torn writes k=0..4 (entire header slot zero-padded) recover cleanly.
+    # 3. Format-2 never overwrites a pre-zeroed header slot: partial header over zeros with intact payload/trailer
+    #    is refused, while truncated magic prefixes k=1..4 recover cleanly.
     for k in range(5):
-        torn_rec = rec_bytes[:k] + bytes(header_size - k) + rec_bytes[header_size:]
-        pk = tmp_path / f"single_phase2_k{k}.ckpt"
-        pk.write_bytes(raw[:base_size] + torn_rec)
+        bad_rec = rec_bytes[:k] + bytes(header_size - k) + rec_bytes[header_size:]
+        pk = tmp_path / f"single_zero_hdr_k{k}.ckpt"
+        pk.write_bytes(raw[:base_size] + bad_rec)
         fk = CheckpointFile(pk, kind="contig", name="single_src")
         forget_index(fk.path)
-        assert fk.keys() == ("base",)
         with open(pk, "rb") as fh:
-            assert container._torn(fh.fileno(), base_size, base_size + len(torn_rec), info.seq) is True
-        with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
-            added = fk.put("after", {"k": k})
-        assert added.offset == base_size
-        assert fk.keys() == ("after", "base")
-        assert fk.get("after") == {"k": k}
+            assert container._torn(fh.fileno(), base_size, base_size + len(bad_rec), info.seq) is False
+        with pytest.raises(ValueError, match="refusing to truncate"):
+            fk.put("after", {"k": k})
 
 
 def test_b037_parse_batch_rejects_malformed_header_and_non_contiguous_toc(tmp_path):
@@ -504,17 +492,11 @@ def test_b037_parse_batch_rejects_malformed_header_and_non_contiguous_toc(tmp_pa
             container._BATCH_MAGIC, seq, 1700000000.0, stored_total, toc_offset, count, toc_crc
         )
         header_crc = zlib.crc32(batch_header)
+        body = batch_header + container._U32.pack(header_crc) + payload_bytes + toc_bytes
         rec_len = container._BATCH_HEADER_SIZE + stored_total + container._TRAILER.size + container._U32.size
         last_seq = seq + count - 1
-        trailer = container._TRAILER.pack(container._TRAILER_MAGIC, last_seq, rec_len, header_crc)
-        return (
-            batch_header
-            + container._U32.pack(header_crc)
-            + payload_bytes
-            + toc_bytes
-            + trailer
-            + container._U32.pack(zlib.crc32(trailer))
-        )
+        trailer = container._TRAILER.pack(container._TRAILER_MAGIC, last_seq, rec_len, header_crc, zlib.crc32(body))
+        return body + trailer + container._U32.pack(zlib.crc32(trailer))
 
     def _run_parse(name: str, blob: bytes, expected_seq: int):
         p = tmp_path / f"{name}.bin"
@@ -594,11 +576,11 @@ def test_b037_publish_many_idempotence_conflict_atomicity_and_namespaced(tmp_pat
     monkeypatch.setattr(container, "_fsync", spy_fsync)
 
     recs = [(f"rec/{i}", f"{i:064x}", {"i": i, "v": np.arange(i + 2, dtype=np.int32)}) for i in range(6)]
-    # First batch creates container (1 fsync in _create) + 1 flock + 2 fsyncs for all 6 records.
+    # First batch creates container (1 fsync in _create) + 1 flock + 1 fsync for all 6 records (Format-2).
     first = publish_many(file, recs)
     assert len(first) == 6
     assert lock_ex_calls == 1
-    assert fsync_calls == 3  # 1 container _create + 1 payload/trailer + 1 header _sync
+    assert fsync_calls == 2  # 1 container _create + 1 single-write batch _sync
 
     # Re-publishing exact duplicates appends zero bytes and returns identical RecordInfos.
     size_after_first = file.size()
@@ -625,7 +607,7 @@ def test_b037_publish_many_idempotence_conflict_atomicity_and_namespaced(tmp_pat
     assert got[1] == got[3]
     assert got[4].seq == got[1].seq + 1
     assert lock_ex_calls == 1
-    assert fsync_calls == 2
+    assert fsync_calls == 1
 
     # Atomic conflict against disk: new key BEFORE conflicting existing key MUST NOT be written.
     size_before_conflict = file.size()
@@ -942,9 +924,9 @@ def test_b037_b010_selection_chunk_batching_equivalence_claim_busy_and_ipc_trim(
         retain_memos=False,
         return_records=False,
     )
-    # 4 blocks x (memo + block) = 8 records published with 1 flock and 2 fsyncs (8x fewer than 8 flocks / 16 fsyncs)!
+    # 4 blocks x (memo + block) = 8 records published with 1 flock and 1 fsync (Format-2 single-write).
     assert container_flocks == 1
-    assert container_fsyncs == 2
+    assert container_fsyncs == 1
     assert chunk_reply == (0, 1, 2, 3)
     assert len(pickle.dumps(chunk_reply)) * 20 < full_reply_bytes
     assert not list(tmp_path.glob("*.claim"))

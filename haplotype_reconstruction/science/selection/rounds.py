@@ -26,14 +26,24 @@ from ...core.digest import array_digest, json_digest
 from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ...core.progress import frame as progress_frame
-from ...core.ties import BOUNDARY_GUARD, TieCounter, census, census_enabled, fixed_policy, improves, tie_classes
+from ...core.ties import (
+    BOUNDARY_GUARD,
+    TieCounter,
+    census,
+    census_enabled,
+    fixed_policy,
+    improves,
+    reverse_conventions,
+    tie_classes,
+)
 from ..discovery.api import DiscoveryParameters, align_tied_rows, bin_reset, search_bytes
 from ..shared.alleles import complement_calls
 from ..shared.observation import background_likelihoods, mix_likelihoods
 from .bank import candidate_bank
+from .fit import canonical as canonical_start
 from .fit import canonical_order
 from .objective import ContextFounders, selection_objective
-from .parameters import SEARCH_GROWTH, TASK_WORKSPACE_BASE_BYTES, SelectionParameters
+from .parameters import SEARCH_GROWTH, SEARCH_MAX_STARTS, TASK_WORKSPACE_BASE_BYTES, SelectionParameters
 from ..shared.copying_model import LANE_WIDTH, RELEASE_SAMPLE_BATCH, PreparedBlock, workspace_bytes
 from .release import PathRelease, context_witnessed, local_panel, release, release_with_witness
 from .search import DECISION_MOTION, LikelihoodMemo, SearchOutcome, context_digest, fitted_start, search_panel
@@ -102,7 +112,11 @@ def _best_outcome(outcomes, tolerance, ties, *, reverse: bool) -> tuple[SearchOu
     ties.note(
         "ls.start.outcome", inside_tie=len(tied) > 1, wide=classes.wide_classes, boundary=len(classes.boundary_gaps)
     )
-    return winner, (list(tied.values()) if len(tied) > 1 else [])
+    tied_list = list(tied.values()) if len(tied) > 1 else []
+    if len(tied_list) > SEARCH_MAX_STARTS:
+        tied_list = tied_list[:SEARCH_MAX_STARTS]
+        ties.note("ls.start.outcome.overflow", inside_tie=True)
+    return winner, tied_list
 
 
 def _least_confident(probabilities) -> np.ndarray:
@@ -118,9 +132,17 @@ def _least_confident(probabilities) -> np.ndarray:
 
 
 def _consensus_panel_with_witness(
-    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None
+    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None, reverse: bool = False
 ):
     """Consensus LocalPanel across tied alternatives plus (withheld_rows, surviving_context_witnessed)."""
+    if len(alternatives) > SEARCH_MAX_STARTS:
+        ordered = sorted(alternatives, key=lambda alt: alt.fit.panel.tobytes())
+        take = (lambda n: ordered[-n:] if n > 0 else []) if reverse_conventions(reverse) else (lambda n: ordered[:n])
+        head = take(SEARCH_MAX_STARTS)
+        if any(alt is outcome for alt in ordered) and not any(alt is outcome for alt in head):
+            alternatives = [outcome, *take(SEARCH_MAX_STARTS - 1)]
+        else:
+            alternatives = head
     released = []
     has_ctx = context is not None and task.witness is not None and len(context) > 0
     for alternative in alternatives:
@@ -255,12 +277,12 @@ def _consensus_panel_with_witness(
 
 
 def _consensus_panel(
-    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None
+    task, outcome, path_release, alternatives, prepared, release_config, context=None, *, census_sink=None, reverse: bool = False
 ):
     """The LocalPanel released for tied alternative panels, and the count of founder rows with
     any latent tie disagreement."""
     panel, withheld_rows, _surviving = _consensus_panel_with_witness(
-        task, outcome, path_release, alternatives, prepared, release_config, context, census_sink=census_sink
+        task, outcome, path_release, alternatives, prepared, release_config, context, census_sink=census_sink, reverse=reverse
     )
     return panel, withheld_rows
 
@@ -380,6 +402,15 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
     class, fewer founders inside it, a stated prior), one search per distinct fitted panel."""
     if len(starts) <= 1:
         return starts
+    if len(starts) > SEARCH_MAX_STARTS:
+        keyed = []
+        for panel in starts:
+            rows, mass = canonical_start(panel)
+            keyed.append((rows.astype(np.int8).tobytes(), mass.tobytes(), panel))
+        keyed.sort(key=lambda item: (item[0], item[1]))
+        chosen = keyed[-SEARCH_MAX_STARTS:] if reverse_conventions(reverse) else keyed[:SEARCH_MAX_STARTS]
+        starts = [item[2] for item in chosen]
+        ties.note("ls.start.set.overflow", inside_tie=True)
     tolerance = config.search.decision_tolerance
     fits = [
         fitted_start(start, prepared, config.search, memo, context, reverse=reverse, census_sink=census_sink)
@@ -400,6 +431,9 @@ def _searched_starts(starts, prepared, config, memo, context, ties, reverse, cen
         if len(fits[n].panel) == fewest:
             distinct.setdefault((fits[n].panel.tobytes(), fits[n].frequencies.tobytes()), starts[n])
     searched = [distinct[key] for key in sorted(distinct)]
+    if len(searched) > SEARCH_MAX_STARTS:
+        searched = searched[-SEARCH_MAX_STARTS:] if reverse_conventions(reverse) else searched[:SEARCH_MAX_STARTS]
+        ties.note("ls.start.set.overflow", inside_tie=True)
     ties.note(
         "ls.start.set", inside_tie=len(searched) > 1, wide=classes.wide_classes, boundary=len(classes.boundary_gaps)
     )
@@ -553,7 +587,9 @@ def select_block(
     else:
         if saved is not None:
             ties, starts, bank, bank_summary = saved["ties"], saved["starts"], saved["bank"], saved["bank_summary"]
-            memo, searched, outcomes = saved["memo"], saved["searched"], list(saved["outcomes"])
+            memo, searched, outcomes = saved["memo"], list(saved["searched"]), list(saved["outcomes"])
+            if len(searched) > SEARCH_MAX_STARTS:
+                searched = searched[: max(SEARCH_MAX_STARTS, len(outcomes))]
         else:
             ties, outcomes = TieCounter(), []
             starts, bank, bank_summary = candidate_bank(
@@ -707,7 +743,7 @@ def select_block(
     context_witnessed_count = int(path_release.context_cells)
     if alternatives and (not retained or any(np.array_equal(outcome.fit.panel, alt.fit.panel) for alt in alternatives)):
         panel, withheld_by_ties, context_witnessed_count = _consensus_panel_with_witness(
-            task, outcome, path_release, alternatives, prepared, config.release, context, census_sink=census_sink
+            task, outcome, path_release, alternatives, prepared, config.release, context, census_sink=census_sink, reverse=reverse
         )
     elif retained and task.incumbent_panel is not None and task.incumbent_withheld_by_ties:
         if reuse and task.witness is None:

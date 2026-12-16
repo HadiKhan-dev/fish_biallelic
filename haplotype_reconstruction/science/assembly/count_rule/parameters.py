@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ....core.parameters import state_float as _SF
+from ....core.parameters import state_int as _SI
+
 
 @dataclass(frozen=True)
 class CountRuleParameters:
@@ -25,33 +28,13 @@ class CountRuleParameters:
         from the shared sixteen-leaf higher-level continuation allowance.
     """
 
-    bootstrap_resamples: int = field(
-        default=2000,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "replicates",
-            "provenance": "Use 2000 sample bootstrap replicates for count-decision ambiguity intervals.",
-        },
-    )
-    bootstrap_level: float = field(
-        default=0.95,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "probability",
-            "provenance": "Central bootstrap interval probability 0.95 for the count margin.",
-        },
-    )
-    shadow_combinations: int = field(
-        default=2048,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "configurations",
-            ("provenance"): (
-                "For a passing total test, evaluate complete nearest-row shadow families through 2048 "
-                "configurations; larger families retain the conventional incumbent and are flagged."
-            ),
-        },
-    )
+    bootstrap_resamples: int = field(default=2000, metadata={**_SI, "units": "replicates",
+        "provenance": "Use 2000 sample bootstrap replicates for count-decision ambiguity intervals."})
+    bootstrap_level: float = field(default=0.95, metadata={**_SF, "units": "probability",
+        "provenance": "Central bootstrap interval probability 0.95 for the count margin."})
+    shadow_combinations: int = field(default=2048, metadata={**_SI, "units": "configurations", "provenance": (
+        "For a passing total test, evaluate complete nearest-row shadow families through 2048 configurations; larger "
+        "families retain the conventional incumbent and are flagged.")})
 
 
 # Report the count-change backstop at base + per-row times the largest input founder count.
@@ -63,10 +46,4 @@ TOP_SAMPLES = 5
 BIRTH_SETS = 4
 
 
-__all__ = [
-    "CountRuleParameters",
-    "COUNT_BACKSTOP_BASE",
-    "COUNT_BACKSTOP_PER_ROW",
-    "TOP_SAMPLES",
-    "BIRTH_SETS",
-]
+__all__ = ["CountRuleParameters", "COUNT_BACKSTOP_BASE", "COUNT_BACKSTOP_PER_ROW", "TOP_SAMPLES", "BIRTH_SETS"]

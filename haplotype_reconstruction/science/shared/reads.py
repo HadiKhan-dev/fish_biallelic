@@ -31,7 +31,7 @@ chain fed the GL-anchored read factor (painting.read_factor) reduces exactly to 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
@@ -44,6 +44,7 @@ from scipy.stats import binom, norm, poisson
 
 from ...core.concurrency import live_threads
 from ...core.kernels import bounded_team, kernel, overload_table
+from ..painting.parameters import READ_TABLE_CACHE_BYTES
 
 if TYPE_CHECKING:
     from ..painting.parameters import ReadStateParameters
@@ -56,12 +57,11 @@ __all__ = [
     "fit_survival",
     "split_class_map",
     "split_weights",
-    "depth_table",
-    "class_table",
     "deep_depth",
     "deep_rows",
     "deep_count_rows",
     "table_depth",
+    "table_batch_bytes",
     "survival_bins",
     "build_tables",
     "offset_pilot_width",
@@ -304,56 +304,6 @@ def survivor_laws(survival: float, nmax: int) -> np.ndarray:
     return binom.pmf(counts, counts[:, None], survival)
 
 
-def depth_table(survival: float, arrivals: float, nmax: int, rows: list | None = None) -> np.ndarray:
-    """P(N' | N) [nmax + 1, nmax + 1] of the covering depth: Bin(N, survival) survivors + Poisson(2 arrivals)."""
-    counts = np.arange(nmax + 1)
-    if rows is None:
-        rows = [law[:k + 1] for k, law in enumerate(survivor_laws(survival, nmax))]
-    new = poisson.pmf(counts, 2.0 * arrivals)
-    table = np.empty((len(rows), len(new)))
-    for k, law in enumerate(rows):
-        table[k] = np.convolve(law, new)[:len(new)]
-    return table
-
-
-def class_tables(ones: np.ndarray, nmax: int, minor: int) -> np.ndarray:
-    """[T, N, N', C, C] the class transitions of class_table for T homologue laws ``ones`` [T, N, N'] at once (one
-    NumPy pass per covering depth for all of them: the same products, the same matrix product per law and the same
-    ordered sums as one law alone)."""
-    cls, n_classes = split_class_map(nmax, minor)
-    within, law = split_weights(nmax, cls, n_classes)
-    n_tables = ones.shape[0]
-    next_total, next_first = np.nonzero(np.tril(np.ones((nmax + 1, nmax + 1), dtype=bool)))
-    next_second = next_total - next_first
-    target = next_total * n_classes + cls[next_total, next_first]
-    stacked = (np.arange(n_tables)[:, None] * ((nmax + 1) * n_classes) + target[None, :]).ravel()
-    table = np.zeros((n_tables, nmax + 1, nmax + 1, n_classes, n_classes))
-    for total in range(nmax + 1):
-        first = np.arange(total + 1)
-        joint = ones[:, first][:, :, next_first] * ones[:, total - first][:, :, next_second]
-        lump = np.zeros((n_classes, total + 1))
-        lump[cls[total, first], first] = within[total, first]
-        from_class = np.matmul(lump, joint)                                 # [T, C, M]: one product per law
-        for c in range(n_classes):
-            row = np.bincount(stacked, weights=from_class[:, c].ravel(), minlength=n_tables * (nmax + 1) * n_classes)
-            row = row.reshape(n_tables, nmax + 1, n_classes)
-            mass = row.sum(axis=2, keepdims=True)
-            table[:, total, :, c, :] = np.where(mass > 0, row / np.where(mass > 0, mass, 1.0), law[None, :, :])
-    return table
-
-
-def class_table(survival: float, arrivals: float, nmax: int, minor: int, rows: list | None = None) -> np.ndarray:
-    """[N, N', C, C] class transitions of the covering split, conditioned on the covering depths at both sites: per
-    homologue Bin(K, survival) survivors + Poisson(arrivals) new reads, from each class's within-class split law."""
-    if rows is None:
-        rows = [law[:k + 1] for k, law in enumerate(survivor_laws(survival, nmax))]
-    new = poisson.pmf(np.arange(nmax + 1), arrivals)
-    one = np.empty((len(rows), len(new)))
-    for k, law in enumerate(rows):
-        one[k] = np.convolve(law, new)[:len(new)]
-    return class_tables(one[None], nmax, minor)[0]
-
-
 def deep_depth(minor: int, deep_tail: float) -> int:
     """The smallest covering depth N at which, under a 50:50 split, either homologue holding <= minor reads has
     probability below ``deep_tail``: from there on the split class is 'balanced' with certainty to that precision (at
@@ -438,6 +388,8 @@ class ReadTables:
     # in one array each, depth value first (``depth`` and ``classes`` are views of them): a sample's tables are one
     # contiguous slice, read by the kernels without a copy (_stacked_tables)
     stacked: tuple | None = None
+    # Optional (n_depths, batch_depth_bins, slice_builder) when the full stacked batch exceeds budget.
+    _stream: tuple | None = None
 
 
 # Tables computed per item of build_tables' map (dimension-only: no effect on any value).
@@ -468,50 +420,85 @@ def _table_chunk(job):
     return list(zip(transitions[count:], classes, strict=True))
 
 
+def _depth_table_chunk(job):
+    """[depth_table] of one chunk without allocating or computing class transition tables."""
+    keys, rows = job
+    nmax = keys[0][2]
+    width, count = nmax + 1, len(keys)
+    means = np.asarray([key[1] for key in keys])
+    arrivals = poisson.pmf(np.arange(width), (2.0 * means)[:, None])
+    survivals = {f: i for i, f in enumerate(dict.fromkeys(key[0] for key in keys))}
+    laws = np.stack([rows[f] for f in survivals])
+    source = np.asarray([survivals[key[0]] for key in keys], dtype=np.int64)
+    transitions = np.empty((count, width, width))
+    with bounded_team(count * width):
+        _arrival_kernel(laws, source, arrivals, transitions)
+    return list(transitions)
+
+
+def table_batch_bytes(n_depths: int, n_survivals: int, nmax: int, minor: int) -> int:
+    """Bytes of the stacked depth and class transition tables for one ``build_tables`` batch."""
+    n_classes = 2 * int(minor) + 3
+    return max(0, int(n_depths)) * max(0, int(n_survivals)) * (int(nmax) + 1) ** 2 * (1 + n_classes ** 2) * 8
+
+
 def _held_bytes(cache: dict) -> int:
-    """Bytes of the tables in a build_tables cache (survivor-law rows excluded)."""
-    return sum(sum(a.nbytes for a in pair) for key, pair in list(cache.items()) if key[0] != "rows")
+    """Bytes of the tables and survivor-law rows held in a build_tables cache."""
+    return sum(
+        value.nbytes if key[0] == "rows" else sum(a.nbytes for a in value)
+        for key, value in list(cache.items())
+    )
 
 
-def survival_bins(gaps: np.ndarray, survival: ReadSurvival, parameters: ReadStateParameters) -> np.ndarray:
-    """int64[L]: each gap's survival bin, the log grid of 1 - phi on which build_tables shares tables (entry 0
-    belongs to no gap)."""
-    phi = survival.survival(gaps)
-    log_turnover = np.log(np.clip(1.0 - phi, parameters.survival_floor, 1.0))
-    return np.rint(log_turnover / np.log(parameters.survival_step)).astype(np.int64)
+class _LazyBinMap(Mapping):
+    """On-demand per-survival-bin view used when a full stacked ``big_classes`` batch exceeds budget."""
+
+    def __init__(self, order, loader):
+        self._order = tuple(order)
+        self._keys = set(self._order)
+        self._loader = loader
+
+    def __getitem__(self, key):
+        if key not in self._keys:
+            raise KeyError(key)
+        return self._loader(key)
+
+    def __iter__(self):
+        return iter(self._order)
+
+    def __len__(self):
+        return len(self._order)
 
 
-def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray, nmax: int, minor: int,
-                 parameters: ReadStateParameters, *, cache: dict | None = None, cache_bytes: int = 0,
-                 map_work: Callable = map, cache_lock: AbstractContextManager | None = None) -> ReadTables:
-    """Tables for the batch: gaps (bp) between consecutive sites (entry 0 ignored), per-sample covering depth per
-    homologue ``covering`` [S]. Each (survival bin, depth value) pair's tables are a function of (f, mu, nmax, minor)
-    alone, and their survivor laws of (f, nmax): ``cache`` (a dict the caller owns, e.g. across a contig's sample
-    batches) keeps both by those keys, and the missing ones are computed through ``map_work`` in chunks of
-    TABLE_CHUNK keys (independent items; the same tables in any order or chunking). Each item writes its tables into
-    the batch's stacked arrays at once (no second copy of the batch's tables); copies of the new tables then enter
-    ``cache`` while its tables stay within ``cache_bytes``. A cached table also serves every shallower nmax of its
-    key (its leading block: entries at covering depths up to nmax do not depend on nmax). Callers that share one
-    ``cache`` across threads pass ``cache_lock``: lookups, admission and insertion then happen under it (the table
-    work itself runs outside it), so the threads reuse each other's tables and the byte bound holds for the shared
-    cache. Tables are a function of their key alone, so sharing changes which tables are recomputed, never their
-    values."""
-    survival_bin = survival_bins(gaps, survival, parameters)
-    depth_bin = np.rint(covering / parameters.depth_step).astype(np.int64)
-    depth_values = np.unique(depth_bin)
-    depth_index = np.searchsorted(depth_values, depth_bin)
+def _materialize_tables(
+    depth_values: np.ndarray,
+    order: list,
+    nmax: int,
+    minor: int,
+    parameters: ReadStateParameters,
+    cache: dict,
+    cache_bytes: int,
+    map_work: Callable,
+    lock: AbstractContextManager,
+    *,
+    need_classes: bool = True,
+):
+    """Build or fetch stacked (depth, classes) arrays for the given ``depth_values`` and ``order`` survival bins."""
+    nmax_i, minor_i = int(nmax), int(minor)
+    n_classes = 2 * minor_i + 3
     keys = {}
-    for b in np.unique(survival_bin[1:]):
+    for b in order:
         f = 1.0 - min(parameters.survival_step ** float(b), 1.0)
         arrivals = [max(j * parameters.depth_step, parameters.minimum_arrival_depth) * (1.0 - f) for j in depth_values]
-        keys[b] = [(f, mu, int(nmax), int(minor)) for mu in arrivals]
-    cache = {} if cache is None else cache
-    n_classes = 2 * int(minor) + 3
-    order = sorted(keys)
-    big_depth = np.empty((len(depth_values), len(order), nmax + 1, nmax + 1))
-    big_classes = np.empty((len(depth_values), len(order), nmax + 1, nmax + 1, n_classes, n_classes))
+        keys[b] = [(f, mu, nmax_i, minor_i) for mu in arrivals]
+    big_depth = np.empty((len(depth_values), len(order), nmax_i + 1, nmax_i + 1))
+    big_classes = (
+        np.empty((len(depth_values), len(order), nmax_i + 1, nmax_i + 1, n_classes, n_classes))
+        if need_classes
+        else None
+    )
     depth_by_bin = {b: big_depth[:, i] for i, b in enumerate(order)}
-    classes_by_bin = {b: big_classes[:, i] for i, b in enumerate(order)}
+    classes_by_bin = {b: big_classes[:, i] for i, b in enumerate(order)} if big_classes is not None else {}
     slots = {}
     for b, row in keys.items():
         for j, key in enumerate(row):
@@ -520,13 +507,13 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
     def place(key, depth, classes):
         for b, j in slots[key]:
             depth_by_bin[b][j] = depth
-            classes_by_bin[b][j] = classes
+            if need_classes:
+                classes_by_bin[b][j] = classes
 
-    lock = nullcontext() if cache_lock is None else cache_lock
     # A table's entries at covering depths N, N' <= nmax do not depend on nmax: the survivor, arrival and split laws
     # are elementwise in the depths, and each entry sums over depths up to max(N, N') only. A cached deeper table of
     # the same (survival, arrivals, minor) therefore serves its leading block, exactly the table built at nmax.
-    deepest = (deep_depth(int(minor), parameters.deep_tail) + int(parameters.offsets)
+    deepest = (deep_depth(minor_i, parameters.deep_tail) + int(parameters.offsets)
                + int(parameters.table_depth_margin))
     with lock:
         source, missing = {}, []
@@ -542,26 +529,40 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
             else:
                 missing.append(key)
         cached = [key for key in slots if key in source]
-        survivals = list(dict.fromkeys(k[0] for k in missing if ("rows", k[0], int(nmax)) not in cache))
-    laws = list(zip(survivals, map_work(partial(survivor_laws, nmax=int(nmax)), survivals), strict=True))
-    table_bytes = (nmax + 1)**2 * (1 + n_classes**2) * big_depth.itemsize
+        survivals = list(dict.fromkeys(k[0] for k in missing if ("rows", k[0], nmax_i) not in cache))
+    laws = list(zip(survivals, map_work(partial(survivor_laws, nmax=nmax_i), survivals), strict=True))
+    table_bytes = (nmax_i + 1) ** 2 * (1 + n_classes ** 2) * big_depth.itemsize
     with lock:
+        local_rows = {
+            k[0]: cache[("rows", k[0], nmax_i)]
+            for k in missing
+            if ("rows", k[0], nmax_i) in cache
+        }
+        held = _held_bytes(cache)
         for f, rows in laws:
-            cache.setdefault(("rows", f, int(nmax)), rows)
+            local_rows[f] = rows
+            rkey = ("rows", f, nmax_i)
+            if rkey not in cache and held + rows.nbytes <= cache_bytes:
+                cache[rkey] = rows
+                held += rows.nbytes
         # Cache admission follows key order and the byte bound. Workers copy only
         # the admitted entries, so the large array copies share the same team as
         # the warm slot copies and the cold table calculations.
-        keep = set(missing[:max(0, (cache_bytes - _held_bytes(cache)) // table_bytes)])
+        keep = set(missing[:max(0, (cache_bytes - held) // table_bytes)]) if need_classes else set()
 
     def fill(job):
         cold, chunk = job
         if not cold:
-            width = int(nmax) + 1
+            width = nmax_i + 1
             for key in chunk:
                 depth, classes = cache[source[key]]
-                place(key, depth[:width, :width], classes[:width, :width])
+                place(key, depth[:width, :width], classes[:width, :width] if need_classes else None)
             return ()
-        rows = {k[0]: cache[("rows", k[0], int(nmax))] for k in chunk}
+        rows = {k[0]: local_rows[k[0]] for k in chunk}
+        if not need_classes:
+            for key, depth in zip(chunk, _depth_table_chunk((chunk, rows)), strict=True):
+                place(key, depth, None)
+            return ()
         additions = []
         for key, (depth, classes) in zip(chunk, _table_chunk((chunk, rows)), strict=True):
             place(key, depth, classes)
@@ -586,9 +587,70 @@ def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray,
                 if key not in cache and held + table_bytes <= cache_bytes:
                     cache[key] = pair
                     held += table_bytes
+    return big_depth, big_classes, depth_by_bin, classes_by_bin
+
+
+def survival_bins(gaps: np.ndarray, survival: ReadSurvival, parameters: ReadStateParameters) -> np.ndarray:
+    """int64[L]: each gap's survival bin, the log grid of 1 - phi on which build_tables shares tables (entry 0
+    belongs to no gap)."""
+    phi = survival.survival(gaps)
+    log_turnover = np.log(np.clip(1.0 - phi, parameters.survival_floor, 1.0))
+    return np.rint(log_turnover / np.log(parameters.survival_step)).astype(np.int64)
+
+
+def build_tables(gaps: np.ndarray, survival: ReadSurvival, covering: np.ndarray, nmax: int, minor: int,
+                 parameters: ReadStateParameters, *, cache: dict | None = None, cache_bytes: int = 0,
+                 map_work: Callable = map, cache_lock: AbstractContextManager | None = None,
+                 max_table_bytes: int | None = None) -> ReadTables:
+    """Tables for the batch: gaps (bp) between consecutive sites (entry 0 ignored), per-sample covering depth per
+    homologue ``covering`` [S]. Each (survival bin, depth value) pair's tables are a function of (f, mu, nmax, minor)
+    alone, and their survivor laws of (f, nmax): ``cache`` (a dict the caller owns, e.g. across a contig's sample
+    batches) keeps both by those keys (counted together by ``_held_bytes`` against ``cache_bytes``), and the missing
+    ones are computed through ``map_work`` in chunks of TABLE_CHUNK keys. When the full stacked depth/class batch
+    would exceed ``max_table_bytes`` (default ``READ_TABLE_CACHE_BYTES``, or ``min(READ_TABLE_CACHE_BYTES, cache_bytes)``
+    when ``cache_bytes > 0``) across multiple depth bins, ``build_tables`` defers materialisation so ``_fit_offsets``
+    streams depth-bin chunks within budget instead of allocating a single unbounded ``big_classes`` tensor."""
+    survival_bin = survival_bins(gaps, survival, parameters)
+    depth_bin = np.rint(covering / parameters.depth_step).astype(np.int64)
+    depth_values = np.unique(depth_bin)
+    depth_index = np.searchsorted(depth_values, depth_bin)
+    order = sorted(np.unique(survival_bin[1:]))
+    cache = {} if cache is None else cache
+    lock = nullcontext() if cache_lock is None else cache_lock
+    deep = deep_depth(minor, parameters.deep_tail)
+    budget = READ_TABLE_CACHE_BYTES if max_table_bytes is None else max(0, int(max_table_bytes))
+    if max_table_bytes is None and cache_bytes > 0:
+        budget = min(budget, int(cache_bytes))
+    total_bytes = table_batch_bytes(len(depth_values), len(order), nmax, minor)
+    order_arr = np.array(order, dtype=np.int64)
+    if len(depth_values) > 1 and len(order) > 0 and total_bytes > budget:
+        per_depth = table_batch_bytes(1, len(order), nmax, minor)
+        batch_d = max(1, budget // max(1, per_depth))
+
+        def build_slice(d0: int, d1: int, local_depth_index: np.ndarray) -> ReadTables:
+            bd, bc, dmap, cmap = _materialize_tables(
+                depth_values[d0:d1], order, nmax, minor, parameters, cache, cache_bytes, map_work, lock
+            )
+            return ReadTables(
+                survival_bin, local_depth_index, nmax, minor, dmap, cmap, int(parameters.offsets),
+                deep, float(parameters.maximum_loss), (order_arr, bd, bc),
+            )
+
+        depth_lazy = _LazyBinMap(
+            order, lambda b: _materialize_tables(depth_values, [b], nmax, minor, parameters, cache, cache_bytes, map_work, lock, need_classes=False)[0][:, 0]
+        )
+        classes_lazy = _LazyBinMap(
+            order, lambda b: _materialize_tables(depth_values, [b], nmax, minor, parameters, cache, cache_bytes, map_work, lock)[1][:, 0]
+        )
+        return ReadTables(
+            survival_bin, depth_index, nmax, minor, depth_lazy, classes_lazy, int(parameters.offsets),
+            deep, float(parameters.maximum_loss), None, (len(depth_values), batch_d, build_slice),
+        )
+    big_depth, big_classes, depth_by_bin, classes_by_bin = _materialize_tables(
+        depth_values, order, nmax, minor, parameters, cache, cache_bytes, map_work, lock
+    )
     return ReadTables(survival_bin, depth_index, nmax, minor, depth_by_bin, classes_by_bin, int(parameters.offsets),
-                      deep_depth(minor, parameters.deep_tail), float(parameters.maximum_loss),
-                      (np.array(order, dtype=np.int64), big_depth, big_classes))
+                      deep, float(parameters.maximum_loss), (order_arr, big_depth, big_classes))
 
 
 def _offset_inputs(depth: np.ndarray, covering: np.ndarray, loss: float, tables: ReadTables):
@@ -832,6 +894,8 @@ def _stacked_tables(tables: ReadTables, depth: bool = True, classes: bool = True
     """(table index per site int64[L] (entry 0 unused), depth tables [D, B, N, N'], class tables [D, B, N, N', C, C]):
     the per-survival-bin tables as arrays for the kernels; only the requested ones are stacked (None otherwise: the
     class tables of a batch with many survival bins and depth values are gigabytes)."""
+    if tables._stream is not None:
+        raise ValueError("cannot stack a streamed ReadTables; iterate tables._stream depth slices instead")
     keys = tables.stacked[0] if tables.stacked is not None else np.array(sorted(tables.depth), dtype=np.int64)
     index = np.clip(np.searchsorted(keys, tables.survival_bin), 0, max(len(keys) - 1, 0)).astype(np.int64)
     index[0] = 0
@@ -878,6 +942,23 @@ def _class_flow(joint, left, right, previous, current, classes, law, flow, marg,
     for x in range(n_classes):
         for y in range(n_classes):
             out[x, y] = flow[x, y] / marg[x] if marg[x] > 0.0 else targ[y]
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _normalise_log_row(log_buf, top, length, out_row, offset):
+    """Write softmax(log_buf[:length] - top) to ``out_row[offset:]`` and return whether its sum is positive."""
+    if not math.isfinite(top):
+        return False
+    total = 0.0
+    for q in range(length):
+        v = math.exp(log_buf[q] - top) if math.isfinite(log_buf[q]) else 0.0
+        out_row[offset + q] = v
+        total += v
+    if total <= 0.0:
+        return False
+    for q in range(length):
+        out_row[offset + q] /= total
+    return True
 
 
 @kernel(overloads=_OVERLOADS["_offset_messages"], cache=True, parallel=True, nogil=True)
@@ -945,27 +1026,15 @@ def _offset_messages(start, called, cdepth, sindex, dbin, dtab, support, fwd, bw
                         else:
                             log_buf[q] = -np.inf
                     if math.isfinite(top):
-                        total = 0.0
-                        for q in range(current):
-                            v = math.exp(log_buf[q] - top) if math.isfinite(log_buf[q]) else 0.0
-                            fwd[s, l, q] = v
-                            total += v
-                        if total > 0.0:
-                            for q in range(current):
-                                fwd[s, l, q] /= total
-                        else:
+                        if not _normalise_log_row(log_buf, top, current, fwd[s, l], 0):
                             for q in range(current):
                                 fwd[s, l, q] = 1.0 / current
                     else:
                         ctotal = 0.0
                         for q in range(current):
                             ctotal += called[s, l, q]
-                        if ctotal > 0.0:
-                            for q in range(current):
-                                fwd[s, l, q] = called[s, l, q] / ctotal
-                        else:
-                            for q in range(current):
-                                fwd[s, l, q] = 1.0 / current
+                        for q in range(current):
+                            fwd[s, l, q] = called[s, l, q] / ctotal if ctotal > 0.0 else 1.0 / current
                 previous = current
         else:
             current = n_off if full else support[s, n_sites - 1]
@@ -1010,19 +1079,7 @@ def _offset_messages(start, called, cdepth, sindex, dbin, dtab, support, fwd, bw
                                 top = lv
                         else:
                             log_buf[o] = -np.inf
-                    if math.isfinite(top):
-                        total = 0.0
-                        for o in range(previous):
-                            v = math.exp(log_buf[o] - top) if math.isfinite(log_buf[o]) else 0.0
-                            bwd[s, l - 1, o] = v
-                            total += v
-                        if total > 0.0:
-                            for o in range(previous):
-                                bwd[s, l - 1, o] /= total
-                        else:
-                            for o in range(previous):
-                                bwd[s, l - 1, o] = 1.0 / previous
-                    else:
+                    if not _normalise_log_row(log_buf, top, previous, bwd[s, l - 1], 0):
                         for o in range(previous):
                             bwd[s, l - 1, o] = 1.0 / previous
                 current = previous
@@ -1049,14 +1106,7 @@ def _normalise_offset_product(fwd_row, bwd_row, called_row, length, log_vec, out
                 top = lv
         else:
             log_vec[o] = -np.inf
-    if math.isfinite(top):
-        total = 0.0
-        for o in range(length):
-            v = math.exp(log_vec[o] - top) if math.isfinite(log_vec[o]) else 0.0
-            out_row[o] = v
-            total += v
-        for o in range(length):
-            out_row[o] /= total
+    if math.isfinite(top) and _normalise_log_row(log_vec, top, length, out_row, 0):
         return
     ftotal = 0.0
     for o in range(length):
@@ -1210,6 +1260,34 @@ def _fit_offsets(depth, covering, loss, tables, minimum_offsets, span_tail):
             np.empty((0, n_samples, n_classes, n_classes), dtype=np.float64),
             np.empty((n_samples, 0, width), dtype=np.int64),
         )
+    if tables._stream is not None:
+        n_depths, batch_d, build_slice = tables._stream
+        operators = np.empty((n_sites, n_samples, n_classes, n_classes), dtype=np.float64)
+        chunks = []
+        max_width = 0
+        for d0 in range(0, n_depths, batch_d):
+            d1 = min(d0 + batch_d, n_depths)
+            sel = np.flatnonzero((tables.depth_bin >= d0) & (tables.depth_bin < d1))
+            if not len(sel):
+                continue
+            sub_tables = build_slice(d0, d1, np.ascontiguousarray(tables.depth_bin[sel] - d0, dtype=np.int64))
+            sub_post, sub_ops, sub_cov = _fit_offsets(
+                depth[sel], covering[sel], loss, sub_tables, minimum_offsets, span_tail
+            )
+            operators[:, sel] = sub_ops
+            chunks.append((sel, sub_post, sub_cov))
+            max_width = max(max_width, sub_post.shape[2])
+        posterior = np.zeros((n_sites, n_samples, max_width), dtype=np.float64)
+        covering_depth = np.empty((n_samples, n_sites, max_width), dtype=np.int64)
+        cap = int(tables.nmax - tables.offsets)
+        for sel, sub_post, sub_cov in chunks:
+            w_sub = sub_post.shape[2]
+            posterior[:, sel, :w_sub] = sub_post
+            covering_depth[sel, :, :w_sub] = sub_cov
+            if w_sub < max_width:
+                clamped = np.minimum(np.asarray(depth[sel], dtype=np.int64), cap)
+                covering_depth[sel, :, w_sub:] = clamped[:, :, None] + np.arange(w_sub, max_width, dtype=np.int64)
+        return posterior, operators, covering_depth
     covering_depth, called, start = _offset_inputs(depth, covering, loss, tables)
     sindex, dtab, ctab = _stacked_tables(tables, classes=True)
     inputs = (np.ascontiguousarray(start), np.ascontiguousarray(called), np.ascontiguousarray(covering_depth),

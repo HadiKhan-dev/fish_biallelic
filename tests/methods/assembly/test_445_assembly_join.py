@@ -43,6 +43,7 @@ from haplotype_reconstruction.science.assembly.join import (
     objective,
     pair_segments,
     proposals,
+    splice,
 )
 from haplotype_reconstruction.science.assembly.join import (
     moves as join_moves,
@@ -246,9 +247,11 @@ def test_certify_empty_blocks_exact_vs_move_bounds(block_bins, k):
         sp_table,
         hi - lo + extra_cols,
     )
+    sp_table_ref = splice.splice_scores(layout, rows, pen)
     sample_ids = np.arange(samples, dtype=np.int64)
     for idx in range(hi - lo):
         m_idx = lo + idx
+        kind = int(mv.kind[m_idx])
         a, b = int(mv.first_removed[m_idx]), int(mv.second_removed[m_idx])
         n1, n2 = int(mv.first_new[m_idx]), int(mv.second_new[m_idx])
         new_rows = mv.new_paths[n1 : n1 + 1] if n2 < 0 else np.vstack([mv.new_paths[n1], mv.new_paths[n2]])
@@ -269,6 +272,13 @@ def test_certify_empty_blocks_exact_vs_move_bounds(block_bins, k):
         )
         if layout.total_bins == 0:
             assert np.all(np.isneginf(sb[:, idx])) and np.all(np.isneginf(ref))
+        elif kind == join_moves.SPLICE:
+            cut = int(mv.canonical[m_idx, 3])
+            sp_ref = sp_table_ref[:, cut - 1, splice.pair_column(k, a, b)]
+            assert_allclose(sb[:, idx], sp_ref, **FLOAT_TOL)
+            assert np.all(sb[:, idx] <= ref + 2.5e-10 * (1.0 + np.abs(ref)))
+            if offsets[cut] == 0:
+                assert_allclose(sb[:, idx], pf.forward[:, -1], **FLOAT_TOL)
         else:
             assert_allclose(sb[:, idx], ref, **FLOAT_TOL)
     if extra_cols:
@@ -1011,16 +1021,16 @@ def test_snapshot_excludes_count_step_memo_and_restores_cleanly():
 
 @pytest.mark.method_unit("aj17")
 def test_certify_k30_streaming_equivalence_and_segment_scaling():
-    """Verify K=30 choose_segments, compact hybrid regions fallback, and overflow-streamed structural_bounds."""
-    # 1. Eliminates m=231 cliff at K=30: choose_segments(30, 3000, 435) must be True.
-    assert pair_segments.choose_segments(30, 3000, 435) is True
+    """Verify retired pair_segments.regions/choose_segments, pair_segment_dp parity, and J-EXACT K=30 splice scaling."""
+    # 1. O(m K^4) pair_segments.regions and choose_segments are retired under J-EXACT.
+    assert not hasattr(pair_segments, "regions")
+    assert not hasattr(pair_segments, "choose_segments")
 
-    # 2. Hybrid segment -> direct fallback under high penalty matches exact pair_segment_dp(..., prune=False).
+    # 2. Pruned pair_segment_dp matches exact pair_segment_dp(..., prune=False) under low and high penalty.
     rng = np.random.default_rng(44530)
     k_fb, m_fb = 8, 100
     lay_fb = emissions.EmissionLayout(1, [k_fb], [m_fb])
     lay_fb.flat[:] = rng.normal(0.0, 1.0, size=lay_fb.flat.shape)
-    rows_fb = np.arange(k_fb, dtype=np.int64)[:, None]
     qa_fb = np.array([a for a in range(k_fb) for b in range(a + 1, k_fb)], dtype=np.int64)
     qb_fb = np.array([b for a in range(k_fb) for b in range(a + 1, k_fb)], dtype=np.int64)
     first_fb, second_fb = objective.pair_lists(np.ones(k_fb, np.bool_))
@@ -1029,11 +1039,11 @@ def test_certify_k30_streaming_equivalence_and_segment_scaling():
         em_fb[:, z] = lay_fb.block(0)[0, emissions.pair_index(first_fb[z], second_fb[z]), :]
     for pen_val in (2.0, 100.0):
         pen_fb = emissions.as_penalties(pen_val, m_fb)
-        got = pair_segments.regions(*lay_fb.arrays(), rows_fb, pen_fb, 0, qa_fb, qb_fb)
+        got, _, _, _ = pair_segments.pair_segment_dp(em_fb, first_fb, second_fb, qa_fb, qb_fb, pen_fb, True)
         ref, _, _, _ = pair_segments.pair_segment_dp(em_fb, first_fb, second_fb, qa_fb, qb_fb, pen_fb, False)
         assert_allclose(got, ref, **FLOAT_TOL)
 
-    # 3. Heavy-tie K=12 structural_bounds (exercises lazy free_queries divergence + early re-convergence).
+    # 3. Heavy-tie K=12 structural_bounds: local/onesided == move_bounds, splice == splice_scores <= move_bounds.
     k_tie, s_tie, b_tie, bpb_tie = 12, 6, 5, 16
     lay_tie = emissions.EmissionLayout(s_tie, [k_tie + 1] * b_tie, [bpb_tie] * b_tie)
     lay_tie.flat[:] = rng.choice([-2.0, -1.0, 0.0, 1.0, 2.0], size=lay_tie.flat.shape)
@@ -1059,9 +1069,11 @@ def test_certify_k30_streaming_equivalence_and_segment_scaling():
         sp_t,
         hi - lo,
     )
+    sp_tie_ref = splice.splice_scores(lay_tie, rows_tie, pen_tie)
     sids_tie = np.arange(s_tie, dtype=np.int64)
     for idx in rng.choice(hi - lo, size=40, replace=False):
         m_idx = lo + int(idx)
+        kind = int(mv.kind[m_idx])
         a, b = int(mv.first_removed[m_idx]), int(mv.second_removed[m_idx])
         n1, n2 = int(mv.first_new[m_idx]), int(mv.second_new[m_idx])
         nr = mv.new_paths[n1 : n1 + 1] if n2 < 0 else np.vstack([mv.new_paths[n1], mv.new_paths[n2]])
@@ -1080,16 +1092,19 @@ def test_certify_k30_streaming_equivalence_and_segment_scaling():
             b,
             sids_tie,
         )
-        assert_allclose(sb_tie[:, idx], ref, **FLOAT_TOL)
+        if kind == join_moves.SPLICE:
+            cut = int(mv.canonical[m_idx, 3])
+            sp_ref = sp_tie_ref[:, cut - 1, splice.pair_column(k_tie, a, b)]
+            assert_allclose(sb_tie[:, idx], sp_ref, **FLOAT_TOL)
+            assert np.all(sb_tie[:, idx] <= ref + 2.5e-10 * (1.0 + np.abs(ref)))
+        else:
+            assert_allclose(sb_tie[:, idx], ref, **FLOAT_TOL)
 
-    # 4. K=30, blocks=260, S=1 triggers BOTH S_cov_block (n_cov_sp > 4) and sp_prefix (rem_splice_count > 16)
-    # overflow streaming loops and matches move_bounds!
+    # 4. K=30, blocks=260, S=1 splice-only structural_bounds matches exact splice scores and <= move_bounds.
     k30, b_big = 30, 260
     lay_ov = emissions.EmissionLayout(1, [k30] * b_big, [1] * b_big)
     lay_ov.flat[:] = rng.normal(-3.0, 0.5, size=lay_ov.flat.shape)
     rows_ov = np.broadcast_to(np.arange(k30, dtype=np.int64)[:, None], (k30, b_big)).copy()
-    # Give 10 distinct founder pairs clear wins in distinct blocks so >= 10 founders are covered
-    # and >= 20 pairs are src==2, forcing BOTH scov_cap (4) and sp_cap (16) overflow chunking.
     for blk_idx in range(b_big):
         f1 = (blk_idx // 2) % 12
         f2 = (f1 + 1) % 12
@@ -1124,6 +1139,7 @@ def test_certify_k30_streaming_equivalence_and_segment_scaling():
         sp_ov,
         col_id,
     )
+    sp_ov_ref = splice.splice_scores(lay_ov, rows_ov, pen_ov)
     for c_id, f, g, pos in cols_ov[::3]:
         p1 = np.concatenate([rows_ov[f, :pos], rows_ov[g, pos:]])
         p2 = np.concatenate([rows_ov[g, :pos], rows_ov[f, pos:]])
@@ -1142,18 +1158,19 @@ def test_certify_k30_streaming_equivalence_and_segment_scaling():
             g,
             np.array([0], dtype=np.int64),
         )
-        assert_allclose(sb_ov[0, c_id], ref[0], **FLOAT_TOL)
+        assert_allclose(sb_ov[0, c_id], sp_ov_ref[0, pos - 1, splice.pair_column(k30, f, g)], **FLOAT_TOL)
+        assert sb_ov[0, c_id] <= ref[0] + 2.5e-10 * (1.0 + abs(ref[0]))
 
-    # 5. K=30, m=3000, Q=435 compact regions() completes rapidly (eliminating O(m*K^4) cliff).
-    lay_k30 = emissions.EmissionLayout(1, [k30], [3000])
+    # 5. K=30, B=60, m=3000 exact splice_totals completes rapidly (O(m K^2 + B K^3), O(B K^2) RAM).
+    lay_k30 = emissions.EmissionLayout(1, [k30] * 60, [50] * 60)
     lay_k30.flat[:] = rng.normal(0.0, 1.0, size=lay_k30.flat.shape)
-    rows_k30 = np.arange(k30, dtype=np.int64)[:, None]
+    rows_k30 = np.broadcast_to(np.arange(k30, dtype=np.int64)[:, None], (k30, 60)).copy()
     pen_k30 = emissions.as_penalties(2.0, 3000)
-    qa30 = np.array([a for a in range(k30) for b in range(a + 1, k30)], dtype=np.int64)
-    qb30 = np.array([b for a in range(k30) for b in range(a + 1, k30)], dtype=np.int64)
+    # Warm-up call before timing so cold Numba compilation is excluded.
+    splice.splice_totals(lay_k30, rows_k30, pen_k30)
     t0 = time.perf_counter()
-    vals30 = pair_segments.regions(*lay_k30.arrays(), rows_k30, pen_k30, 0, qa30, qb30)
+    vals30 = splice.splice_totals(lay_k30, rows_k30, pen_k30)
     elapsed = time.perf_counter() - t0
-    assert vals30.shape == (3000, 435)
+    assert vals30.shape == (59, 435)
     assert np.all(np.isfinite(vals30))
     assert elapsed < 3.0

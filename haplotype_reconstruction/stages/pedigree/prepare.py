@@ -23,9 +23,9 @@ from ...science.pedigree import prepare as science
 from ...science.pedigree.parameters import PreparationParameters
 from ...science.pedigree.regimes import Layout
 from ...store.container import CheckpointFile
-from ...store.protocol import NumericalPolicy, claim, read_items, resume
+from ...store.protocol import NumericalPolicy, read_items, resume
 from ...store.store import CheckpointStore
-from ..framework import load_product, publish_product
+from ..framework import claim_or_load, load_product, publish_product, read_matching_header
 from ..record_support import stage_derivation
 from ..relatedness.working_map import map_identity
 
@@ -151,6 +151,17 @@ def _read_request(file: CheckpointFile, request: Any) -> Any:
     return request.decode(value.payload)
 
 
+def _load_prepared_reference(file: CheckpointFile, contig: str, identity: str) -> PreparedReference | None:
+    payload = read_matching_header(
+        file, KEY, identity, ("contig", "omitted_reason"), schemas=PreparedAdapter.read_schemas
+    )
+    if payload is None:
+        return None
+    if payload["contig"] != contig:
+        raise InputError("prepared contig differs from its configured axis")
+    return PreparedReference(contig, identity, payload["omitted_reason"])
+
+
 def prepare_stored(
     root: str,
     manifest: Mapping[str, Any],
@@ -179,21 +190,14 @@ def prepare_stored(
         reverse=parameters.reverse_conventions,
         numerical_policy=numerical_policy,
     )
-    cached = read_items(file, KEY, identity, ("schema", "contig", "omitted_reason"))
-    if cached is not None:
-        require_schema(cached.payload, PreparedAdapter.read_schemas)
-        if cached.payload["contig"] != contig:
-            raise InputError("prepared contig differs from its configured axis")
-        return PreparedReference(contig, identity, cached.payload["omitted_reason"])
-    with claim(file, KEY, identity) as needed:
-        if not needed:
-            cached = read_items(file, KEY, identity, ("schema", "contig", "omitted_reason"))
-            if cached is None:
-                raise InputError(f"missing prepared pedigree contig {contig}")
-            require_schema(cached.payload, PreparedAdapter.read_schemas)
-            if cached.payload["contig"] != contig:
-                raise InputError("prepared contig differs from its configured axis")
-            return PreparedReference(contig, identity, cached.payload["omitted_reason"])
+
+    def _load() -> PreparedReference:
+        cached = _load_prepared_reference(file, contig, identity)
+        if cached is None:
+            raise InputError(f"missing prepared pedigree contig {contig}")
+        return cached
+
+    def _compute() -> PreparedReference:
         painting = _read_request(file, painted)
         evidence = _read_request(file, observed)
         if painting.sample_ids != tuple(manifest["sample_ids"]) or evidence.sample_ids != painting.sample_ids:
@@ -201,25 +205,20 @@ def prepare_stored(
         # 4.22 QC A: flagged libraries read on contamination-corrected likelihoods. The prepared identity already
         # binds the run's contamination decision through the painting it reads (the repaint's identity includes it).
         from ..painting import contamination as contamination_stage
+        from ..refit import records as refit_records
 
         evidence, corrected_rows = contamination_stage.corrected_evidence_with_rows(
             store, manifest, contig, evidence, evidence_identity=observed.identity
         )
         # 4.34 / 4.38: the observation law from the refit on (gated conversion/misfit overrides + allele-loss channel)
-        from ..refit import records as refit_records
-
         evidence = refit_records.missed_evidence(store, manifest, contig, evidence, corrected_rows=corrected_rows)
         product = run(
-            painting,
-            evidence,
-            chromosome_map,
-            parameters.preparation,
-            threads=threads,
-            file=file,
-            identity=identity,
-            _check_existing=False,
+            painting, evidence, chromosome_map, parameters.preparation,
+            threads=threads, file=file, identity=identity, _check_existing=False,
         )
         return PreparedReference(contig, identity, product.omitted_reason)
+
+    return claim_or_load(file, KEY, identity, load=_load, compute=_compute, blocking=True)
 
 
 def prepared_reference(store, contig, parameters, policy, causes) -> PreparedReference:
@@ -227,13 +226,10 @@ def prepared_reference(store, contig, parameters, policy, causes) -> PreparedRef
     painting, evidence, working_map = causes
     identity = derivation(parameters.preparation, dict(painting=painting, evidence=evidence, genetic_map=working_map),
                           reverse=parameters.reverse_conventions, numerical_policy=policy)
-    saved = read_items(store.contig(contig), KEY, identity, ("schema", "contig", "omitted_reason"))
+    saved = _load_prepared_reference(store.contig(contig), contig, identity)
     if saved is None:
         raise InputError(f"{contig}: publish pedigree --stage prepare before the gather")
-    require_schema(saved.payload, PreparedAdapter.read_schemas)
-    if saved.payload["contig"] != contig:
-        raise InputError("prepared contig differs from its configured axis")
-    return PreparedReference(contig, identity, saved.payload["omitted_reason"])
+    return saved
 
 
 def _required_prepared(store: CheckpointStore, reference: PreparedReference) -> PreparedChromosome:

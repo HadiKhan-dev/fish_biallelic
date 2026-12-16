@@ -14,7 +14,7 @@ libraries' laws needs neither an evidence EM nor pseudo-counts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from numba import prange
@@ -287,14 +287,140 @@ def _observed_rows(likelihoods, observed, site, rows, index):
     return count
 
 
+@kernel(overloads="f64[2], f64[2], f64*12", cache=True, nogil=True)
+def _newton_taylor_loo(moments, binom, q0, q1, q2, am, bm, prior, tolerance, q_floor, s_a, s_b, a_max, b_max):
+    """O(1) LOO 2x2 Newton via degree-6 2D Taylor expansion of the data gradient at pivoted q* (q2 >= 1/3).
+
+    Returns (p0, p1, p2, ok) in pivoted coordinates. Accepts only when relative shift rho <= 0.05,
+    a_max*|d0| + b_max*|d1| <= 0.4, Newton converges strictly inside the q_floor simplex, and the rigorous
+    a posteriori remainder bound ||H^{-1} rem_grad||_1 <= tolerance (<< float32 ULP); otherwise returns
+    ok=False so the caller runs exact _newton_fast / _newton_weighted.
+    """
+    if q0 <= 0.0 or q1 <= 0.0 or q2 <= 0.0:
+        return q0, q1, q2, False
+    d0 = 0.0
+    d1 = 0.0
+    pd0 = np.empty(7, dtype=np.float64)
+    pd1 = np.empty(7, dtype=np.float64)
+    for _ in range(8):
+        p0 = q0 + d0
+        p1 = q1 + d1
+        p2 = q2 - d0 - d1
+        if p0 <= 0.0 or p1 <= 0.0 or p2 <= 0.0:
+            return q0, q1, q2, False
+        rho = abs(d0) / q0
+        r1 = abs(d1) / q1
+        r2 = abs(d0 + d1) / q2
+        if r1 > rho:
+            rho = r1
+        if r2 > rho:
+            rho = r2
+        if rho > 0.05 or a_max * abs(d0) + b_max * abs(d1) > 0.4:
+            return q0, q1, q2, False
+        zm = 1.0 + am * d0 + bm * d1
+        if not (zm > 0.0):
+            return q0, q1, q2, False
+        pd0[0] = 1.0
+        pd1[0] = 1.0
+        for k in range(1, 7):
+            pd0[k] = pd0[k - 1] * d0
+            pd1[k] = pd1[k - 1] * d1
+        gd0 = 0.0
+        gd1 = 0.0
+        for d in range(7):
+            s0 = 0.0
+            s1 = 0.0
+            for j in range(d + 1):
+                coef = binom[d, j] * pd0[d - j] * pd1[j]
+                s0 += coef * moments[d - j + 1, j]
+                s1 += coef * moments[d - j, j + 1]
+            if (d & 1) == 0:
+                gd0 -= s0
+                gd1 -= s1
+            else:
+                gd0 += s0
+                gd1 += s1
+        hd00 = 0.0
+        hd01 = 0.0
+        hd11 = 0.0
+        for d in range(6):
+            t00 = 0.0
+            t01 = 0.0
+            t11 = 0.0
+            for j in range(d + 1):
+                coef = binom[d, j] * pd0[d - j] * pd1[j]
+                t00 += coef * moments[d - j + 2, j]
+                t01 += coef * moments[d - j + 1, j + 1]
+                t11 += coef * moments[d - j, j + 2]
+            fac = float(d + 1) if (d & 1) == 0 else -float(d + 1)
+            hd00 += fac * t00
+            hd01 += fac * t01
+            hd11 += fac * t11
+        inv_zm = 1.0 / zm
+        amp = am * inv_zm
+        bmp = bm * inv_zm
+        g0 = (prior / p2 - prior / p0) + gd0 + amp
+        g1 = (prior / p2 - prior / p1) + gd1 + bmp
+        h22 = prior / (p2 * p2)
+        h00 = prior / (p0 * p0) + h22 + hd00 - amp * amp
+        h01 = h22 + hd01 - amp * bmp
+        h11 = prior / (p1 * p1) + h22 + hd11 - bmp * bmp
+        det = h00 * h11 - h01 * h01
+        if not (det > 0.0 and np.isfinite(det)):
+            return q0, q1, q2, False
+        step0 = (h01 * g1 - h11 * g0) / det
+        step1 = (h01 * g0 - h00 * g1) / det
+        step2 = -step0 - step1
+        step_norm = abs(step0) + abs(step1) + abs(step2)
+        newton_dec = -(g0 * step0 + g1 * step1)
+        if not (np.isfinite(step_norm) and newton_dec >= 0.0 and np.isfinite(newton_dec)):
+            return q0, q1, q2, False
+        d0 += step0
+        d1 += step1
+        np0 = q0 + d0
+        np1 = q1 + d1
+        np2 = q2 - d0 - d1
+        if np0 <= 0.0 or np1 <= 0.0 or np2 <= 0.0:
+            return q0, q1, q2, False
+        if (
+            step_norm <= tolerance
+            and newton_dec <= tolerance
+            and np0 >= q_floor
+            and np1 >= q_floor
+            and np2 >= q_floor
+        ):
+            nrho = abs(d0) / q0
+            nr1 = abs(d1) / q1
+            nr2 = abs(d0 + d1) / q2
+            if nr1 > nrho:
+                nrho = nr1
+            if nr2 > nrho:
+                nrho = nr2
+            if nrho <= 0.05 and a_max * abs(d0) + b_max * abs(d1) <= 0.4:
+                rho2 = nrho * nrho
+                rem_fac = (rho2 * rho2 * rho2 * nrho) / (1.0 - nrho)
+                rem0 = s_a * rem_fac
+                rem1 = s_b * rem_fac
+                e0 = (abs(h11) * rem0 + abs(h01) * rem1) / det
+                e1 = (abs(h01) * rem0 + abs(h00) * rem1) / det
+                if np.isfinite(e0 + e1) and 4.0 * (e0 + e1) <= tolerance:
+                    tot = np0 + np1 + np2
+                    return np0 / tot, np1 / tot, np2 / tot, True
+            return q0, q1, q2, False
+    return q0, q1, q2, False
+
+
 @kernel(overloads="f64[3], b[2], f64, i64, f64, f64[2], none|f32[3]:A|f32[3]", cache=True, nogil=True)
 def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
-    """Fill full and optional leave-one-out laws using deduplicated rank-1 downdated 2x2 Newton with EM fallback."""
+    """Fill full and optional leave-one-out laws using O(N) hash-deduplicated, Taylor-accelerated 2x2 Newton with
+    exact rank-1 downdated Newton / EM fallback."""
     samples, width = observed.shape
     rows = np.empty((samples, 3), dtype=np.float64)
     index = np.empty(samples, dtype=np.int64)
     row_a = np.empty(samples, dtype=np.float64)
     row_b = np.empty(samples, dtype=np.float64)
+    tay_a = np.empty(samples, dtype=np.float64)
+    tay_b = np.empty(samples, dtype=np.float64)
     dedup_limit = samples // 2
     urows = np.empty((max(1, dedup_limit), 3), dtype=np.float64)
     weights = np.empty(max(1, dedup_limit), dtype=np.float64)
@@ -302,12 +428,27 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
     sample_u = np.empty(samples, dtype=np.int64)
     up0 = np.empty(max(1, dedup_limit), dtype=np.float64)
     up2 = np.empty(max(1, dedup_limit), dtype=np.float64)
+    ht_size = np.int64(8)
+    while ht_size < 2 * dedup_limit:
+        ht_size <<= 1
+    ht_slot = np.empty(ht_size, dtype=np.int64)
+    ht_stamp = np.zeros(ht_size, dtype=np.int64)
+    ht_mask = ht_size - 1
+    buf_f = np.empty(3, dtype=np.float64)
+    buf_u = buf_f.view(np.uint64)
+    moments = np.empty((8, 8), dtype=np.float64)
+    binom = np.zeros((7, 7), dtype=np.float64)
+    for d in range(7):
+        binom[d, 0] = 1.0
+        for j in range(1, d + 1):
+            binom[d, j] = binom[d - 1, j - 1] + binom[d - 1, j]
     full_caps, loo_caps, loo_fits = 0, 0, 0
     for site in range(width):
         count = _observed_rows(likelihoods, observed, site, rows, index)
         use_dedup = count >= 4 and dedup_limit >= 1
         n_u = count - count  # non-literal int64 zero so _newton_weighted uses its declared int64 overload
         if use_dedup:
+            stamp = np.int64(site + 1)
             for n in range(samples):
                 m = index[n]
                 if m < 0:
@@ -316,11 +457,27 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                 l0 = rows[m, 0]
                 l1 = rows[m, 1]
                 l2 = rows[m, 2]
+                buf_f[0] = l0 + 0.0
+                buf_f[1] = l1 + 0.0
+                buf_f[2] = l2 + 0.0
+                hv = (
+                    buf_u[0]
+                    ^ (buf_u[1] * np.uint64(0x9E3779B97F4A7C15))
+                    ^ (buf_u[2] * np.uint64(0xBF58476D1CE4E5B9))
+                )
+                hv ^= hv >> np.uint64(30)
+                hv *= np.uint64(0xBF58476D1CE4E5B9)
+                hv ^= hv >> np.uint64(27)
+                hv *= np.uint64(0x94D049BB133111EB)
+                hv ^= hv >> np.uint64(31)
+                pos = np.int64(hv) & ht_mask
                 found = -1
-                for u in range(n_u):
+                while ht_stamp[pos] == stamp:
+                    u = ht_slot[pos]
                     if urows[u, 0] == l0 and urows[u, 1] == l1 and urows[u, 2] == l2:
                         found = u
                         break
+                    pos = (pos + 1) & ht_mask
                 if found >= 0:
                     weights[found] += 1.0
                     sample_u[n] = found
@@ -330,6 +487,8 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     urows[n_u, 2] = l2
                     weights[n_u] = 1.0
                     u_first[n_u] = m
+                    ht_stamp[pos] = stamp
+                    ht_slot[pos] = n_u
                     sample_u[n] = n_u
                     n_u += 1
                 else:
@@ -360,6 +519,24 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                 full_h11 = prior / (q1 * q1) + h22_p
                 full_g0 = prior / q2 - prior / q0
                 full_g1 = prior / q2 - prior / q1
+                use_taylor = n_u >= 16 and q0 > 0.0 and q1 > 0.0 and q2 > 0.0
+                if q0 >= q1 and q0 >= q2:
+                    u0, u1, u2 = 2, 1, 0
+                    pq0, pq1, pq2 = q2, q1, q0
+                elif q1 >= q2:
+                    u0, u1, u2 = 0, 2, 1
+                    pq0, pq1, pq2 = q0, q2, q1
+                else:
+                    u0, u1, u2 = 0, 1, 2
+                    pq0, pq1, pq2 = q0, q1, q2
+                s_a = 0.0
+                s_b = 0.0
+                a_max = 0.0
+                b_max = 0.0
+                if use_taylor:
+                    for ii in range(8):
+                        for jj in range(8 - ii):
+                            moments[ii, jj] = 0.0
                 for u in range(n_u):
                     l0, l1, l2 = urows[u, 0], urows[u, 1], urows[u, 2]
                     inv = 1.0 / (q0 * l0 + q1 * l1 + q2 * l2)
@@ -373,6 +550,38 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     full_h00 += wu * ak * ak
                     full_h01 += wu * ak * bk
                     full_h11 += wu * bk * bk
+                    if use_taylor:
+                        pl2 = urows[u, u2]
+                        pak = (urows[u, u0] - pl2) * inv
+                        pbk = (urows[u, u1] - pl2) * inv
+                        tay_a[u] = pak
+                        tay_b[u] = pbk
+                        aa = abs(pak)
+                        ab = abs(pbk)
+                        s_a += wu * aa
+                        s_b += wu * ab
+                        if aa > a_max:
+                            a_max = aa
+                        if ab > b_max:
+                            b_max = ab
+                        pa_v = 1.0
+                        for ii in range(8):
+                            pb_v = pa_v
+                            for jj in range(8 - ii):
+                                moments[ii, jj] += wu * pb_v
+                                pb_v *= pbk
+                            pa_v *= pak
+                if use_taylor:
+                    if not (np.isfinite(s_a) and np.isfinite(s_b) and np.isfinite(a_max) and np.isfinite(b_max)):
+                        use_taylor = False
+                    else:
+                        for ii in range(8):
+                            for jj in range(8 - ii):
+                                if not np.isfinite(moments[ii, jj]):
+                                    use_taylor = False
+                                    break
+                            if not use_taylor:
+                                break
                 last = count - 1
                 q_half = 0.5 * prior / (last + 3.0 * prior)
                 for u in range(n_u):
@@ -381,6 +590,15 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     if am == 0.0 and bm == 0.0:
                         up0[u], up2[u] = q0, q2
                         continue
+                    if use_taylor:
+                        rp0, rp1, rp2, tok = _newton_taylor_loo(
+                            moments, binom, pq0, pq1, pq2, tay_a[u], tay_b[u],
+                            prior, tolerance, q_half, s_a, s_b, a_max, b_max,
+                        )
+                        if tok:
+                            up0[u] = rp2 if u2 == 0 else rp0
+                            up2[u] = rp0 if u0 == 2 else (rp1 if u1 == 2 else rp2)
+                            continue
                     g0 = full_g0 + am
                     g1 = full_g1 + bm
                     h00 = full_h00 - am * am
@@ -419,13 +637,31 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     else:
                         loo[n, site, 0], loo[n, site, 1] = up0[u], up2[u]
             else:
-                # Precompute full-cohort gradient and Hessian at q* once in O(count) for O(1) rank-1 downdating.
+                # Precompute full-cohort gradient, Hessian, and Taylor moments at q* once in O(count).
                 h22_p = prior / (q2 * q2)
                 full_h00 = prior / (q0 * q0) + h22_p
                 full_h01 = h22_p
                 full_h11 = prior / (q1 * q1) + h22_p
                 full_g0 = prior / q2 - prior / q0
                 full_g1 = prior / q2 - prior / q1
+                use_taylor = count >= 16 and q0 > 0.0 and q1 > 0.0 and q2 > 0.0
+                if q0 >= q1 and q0 >= q2:
+                    u0, u1, u2 = 2, 1, 0
+                    pq0, pq1, pq2 = q2, q1, q0
+                elif q1 >= q2:
+                    u0, u1, u2 = 0, 2, 1
+                    pq0, pq1, pq2 = q0, q2, q1
+                else:
+                    u0, u1, u2 = 0, 1, 2
+                    pq0, pq1, pq2 = q0, q1, q2
+                s_a = 0.0
+                s_b = 0.0
+                a_max = 0.0
+                b_max = 0.0
+                if use_taylor:
+                    for ii in range(8):
+                        for jj in range(8 - ii):
+                            moments[ii, jj] = 0.0
                 for k in range(count):
                     l0, l1, l2 = rows[k, 0], rows[k, 1], rows[k, 2]
                     inv = 1.0 / (q0 * l0 + q1 * l1 + q2 * l2)
@@ -438,6 +674,38 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     full_h00 += ak * ak
                     full_h01 += ak * bk
                     full_h11 += bk * bk
+                    if use_taylor:
+                        pl2 = rows[k, u2]
+                        pak = (rows[k, u0] - pl2) * inv
+                        pbk = (rows[k, u1] - pl2) * inv
+                        tay_a[k] = pak
+                        tay_b[k] = pbk
+                        aa = abs(pak)
+                        ab = abs(pbk)
+                        s_a += aa
+                        s_b += ab
+                        if aa > a_max:
+                            a_max = aa
+                        if ab > b_max:
+                            b_max = ab
+                        pa_v = 1.0
+                        for ii in range(8):
+                            pb_v = pa_v
+                            for jj in range(8 - ii):
+                                moments[ii, jj] += pb_v
+                                pb_v *= pbk
+                            pa_v *= pak
+                if use_taylor:
+                    if not (np.isfinite(s_a) and np.isfinite(s_b) and np.isfinite(a_max) and np.isfinite(b_max)):
+                        use_taylor = False
+                    else:
+                        for ii in range(8):
+                            for jj in range(8 - ii):
+                                if not np.isfinite(moments[ii, jj]):
+                                    use_taylor = False
+                                    break
+                            if not use_taylor:
+                                break
                 last = count - 1
                 q_min = prior / (last + 3.0 * prior)
                 q_half = 0.5 * q_min
@@ -451,6 +719,15 @@ def _fit_window(likelihoods, observed, prior, iterations, tolerance, full, loo):
                     if am == 0.0 and bm == 0.0:
                         loo[n, site, 0], loo[n, site, 1] = q0, q2
                         continue
+                    if use_taylor:
+                        rp0, rp1, rp2, tok = _newton_taylor_loo(
+                            moments, binom, pq0, pq1, pq2, tay_a[m], tay_b[m],
+                            prior, tolerance, q_half, s_a, s_b, a_max, b_max,
+                        )
+                        if tok:
+                            loo[n, site, 0] = rp2 if u2 == 0 else rp0
+                            loo[n, site, 1] = rp0 if u0 == 2 else (rp1 if u1 == 2 else rp2)
+                            continue
                     g0 = full_g0 + am
                     g1 = full_g1 + bm
                     h00 = full_h00 - am * am
@@ -557,6 +834,14 @@ def gather_laws(source, columns, samples=slice(None)):
             return out
         if isinstance(samples, slice):
             return source[samples, columns]
+        s_arr = np.asarray(samples)
+        if s_arr.ndim == 1 and isinstance(columns, slice):
+            return source[samples, columns]
+        if source.ndim >= 2 and s_arr.ndim == 1 and index.ndim == 1:
+            n_rows = int(np.count_nonzero(s_arr)) if s_arr.dtype == np.bool_ else s_arr.size
+            n_cols = int(np.count_nonzero(index)) if index.dtype == np.bool_ else index.size
+            if source.shape[0] * n_cols < n_rows * source.shape[1]:
+                return source[:, columns][samples]
         return source[samples][:, columns]
     return source.gather(samples, columns)
 
@@ -619,20 +904,91 @@ class PaintingCohort:
 
     evidence: np.ndarray
     predictions: tuple[GenotypePredictions, ...]
+    _order: np.ndarray = field(init=False, repr=False, compare=False)
+    _starts: np.ndarray = field(init=False, repr=False, compare=False)
+    _ends: np.ndarray = field(init=False, repr=False, compare=False)
+    _prefix_max_end: np.ndarray = field(init=False, repr=False, compare=False)
+    _disjoint: bool = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        spans = [
+            (int(piece.sites[0]), int(piece.sites[-1]), idx)
+            for idx, piece in enumerate(self.predictions)
+            if len(piece.sites) > 0 and len(piece.own) > 1
+        ]
+        spans.sort()
+        if spans:
+            starts = np.asarray([s for s, _, _ in spans], dtype=np.int64)
+            ends = np.asarray([e for _, e, _ in spans], dtype=np.int64)
+            order = np.asarray([i for _, _, i in spans], dtype=np.int64)
+            prefix_max = np.maximum.accumulate(ends)
+            disjoint = bool(len(spans) <= 1 or np.all(starts[1:] > prefix_max[:-1]))
+        else:
+            starts = ends = order = prefix_max = np.zeros(0, dtype=np.int64)
+            disjoint = True
+        object.__setattr__(self, "_order", order)
+        object.__setattr__(self, "_starts", starts)
+        object.__setattr__(self, "_ends", ends)
+        object.__setattr__(self, "_prefix_max_end", prefix_max)
+        object.__setattr__(self, "_disjoint", disjoint)
 
     def gather(self, samples, columns):
         cols = _column_indices(columns, self.evidence.shape[1])
-        selected = tuple(np.searchsorted(piece.sites, cols) for piece in self.predictions)
+        if len(cols) == 0 or len(self._order) == 0:
+            return np.asarray(gather_laws(self.evidence, cols, samples), dtype=np.float64)
+        c_min = int(cols.min())
+        c_max = int(cols.max())
+        hi_p = int(np.searchsorted(self._starts, c_max, side="right"))
+        lo_p = int(np.searchsorted(self._prefix_max_end[:hi_p], c_min, side="left"))
+        if lo_p >= hi_p:
+            return np.asarray(gather_laws(self.evidence, cols, samples), dtype=np.float64)
+        if self._disjoint and hi_p - lo_p > 1:
+            p = np.searchsorted(self._starts[lo_p:hi_p], cols, side="right") - 1
+            cand = np.flatnonzero(p >= 0)
+            if len(cand):
+                p_cand = p[cand] + lo_p
+                in_span = cols[cand] <= self._ends[p_cand]
+                cand = cand[in_span]
+                p_cand = p_cand[in_span]
+            if not len(cand):
+                return np.asarray(gather_laws(self.evidence, cols, samples), dtype=np.float64)
+            sort_idx = np.argsort(p_cand, kind="mergesort")
+            cand_s = cand[sort_idx]
+            p_s = p_cand[sort_idx]
+            cuts = np.r_[0, np.flatnonzero(p_s[1:] != p_s[:-1]) + 1, len(p_s)]
+            result = None
+            single_full = len(cand) == len(cols) and len(cuts) == 2
+            for r0, r1 in zip(cuts[:-1].tolist(), cuts[1:].tolist(), strict=True):
+                piece = self.predictions[int(self._order[p_s[r0]])]
+                sub_pos = cand_s[r0:r1]
+                sub_cols = cols[sub_pos]
+                index = np.searchsorted(piece.sites, sub_cols)
+                hit = index < len(piece.sites)
+                hit[hit] = piece.sites[index[hit]] == sub_cols[hit]
+                if not np.any(hit):
+                    continue
+                predicted = _leave_one_out_rows(piece.own, piece.sums, samples, index[hit])
+                if single_full and np.all(hit):
+                    return np.asarray(predicted, dtype=np.float64)
+                if result is None:
+                    result = np.array(gather_laws(self.evidence, cols, samples), dtype=np.float64, copy=True)
+                result[:, sub_pos[hit]] = predicted
+            if result is None:
+                return np.asarray(gather_laws(self.evidence, cols, samples), dtype=np.float64)
+            return result
+        if hi_p - lo_p == 1:
+            candidates = (int(self._order[lo_p]),)
+        else:
+            candidates = tuple(sorted(int(self._order[k]) for k in range(lo_p, hi_p) if self._ends[k] >= c_min))
         result = None
-        for piece, index in zip(self.predictions, selected, strict=True):
+        for idx in candidates:
+            piece = self.predictions[idx]
+            index = np.searchsorted(piece.sites, cols)
             found = index < len(piece.sites)
             found[found] = piece.sites[index[found]] == cols[found]
             if not np.any(found):
                 continue
-            if len(piece.own) <= 1:
-                continue
-            use = index[found]
-            predicted = _leave_one_out_rows(piece.own, piece.sums, samples, use)
+            predicted = _leave_one_out_rows(piece.own, piece.sums, samples, index[found])
             if np.all(found):
                 return np.asarray(predicted, dtype=np.float64)
             if result is None:

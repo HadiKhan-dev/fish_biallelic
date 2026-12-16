@@ -698,8 +698,9 @@ def test_b080_cluster_describe_streaming_exact_equivalence_and_low_memory():
         z_ref[i, 98] = int(top >= 0 and gate > 0)
 
     z_act = cluster._describe_core(d, m, h, b)
-    # Streaming rows eliminate (N,N,13) allocation; continuous features match within 1e-9/1e-10.
-    assert_allclose(z_act, z_ref, rtol=1e-9, atol=1e-10)
+    # Streaming rows eliminate (N,N,13) allocation; 7 zero-split sib.npz cols pruned in schema v3 (A26-13).
+    kept_cols = [c for c in range(99) if c not in {0, 24, 68, 75, 78, 91, 95}]
+    assert_allclose(z_act, z_ref[:, kept_cols], rtol=1e-9, atol=1e-10)
 
     # Verify memory on N=250: old (250, 250, 13) float64 array alone would be 6.5 MB; streaming uses < 1 MB!
     n_big = 250
@@ -1148,11 +1149,11 @@ def test_b225_publish_contig_does_not_redecode_after_write(tmp_path, monkeypatch
     assert_array_equal(resumed.calls, product.calls)
 
     # Post-write ("schema",) check validates PhasedSamplesAdapter.schema via require_schema.
-    from haplotype_reconstruction.store import protocol as store_protocol
+    from haplotype_reconstruction.stages import framework as stage_framework
 
     cfile_bad = CheckpointFile(tmp_path / f"{ev_coded.contig}_bad.ckpt", name=ev_coded.contig, kind="contig")
     monkeypatch.setattr(
-        store_protocol, "read_items", lambda *a, **k: SimpleNamespace(payload={"schema": -1})
+        stage_framework, "read_items", lambda *a, **k: SimpleNamespace(payload={"schema": -1})
     )
     with pytest.raises(InputError, match="schema"):
         phase_tasks.publish_contig(

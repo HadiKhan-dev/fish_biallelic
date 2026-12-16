@@ -676,7 +676,7 @@ def mark_complete(
     """
     if not records or not is_complete(file, records):
         raise InvariantError(f"{file.label}: cannot mark {step} complete before its records exist")
-    file.put_once(f"complete/{step}", dict(records=records))
+    file.put_once(f"complete/{step}", dict(records=dict(records)))
     from .status_index import save_index
 
     save_index(file)

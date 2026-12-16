@@ -27,7 +27,6 @@ import tempfile
 import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
@@ -49,6 +48,16 @@ def install_compile_lock() -> None:
     from ..core.kernels import install_compile_lock as install
 
     install()
+
+
+def _activate_caches():
+    """Install kernel cache guards/locks and enable declared caches at an explicit runtime boundary."""
+    from ..core.kernels import enable_caches
+
+    install_signature_guard()
+    install_compile_lock()
+    install_cache_path_check_once()
+    return enable_caches()
 
 
 # ENG-19/27: operational kernel-cache storage limits, in bytes.
@@ -371,6 +380,15 @@ def cache_directory(key: str, base: str | Path | None = None) -> Path:
     return directory
 
 
+def _require_package_modules(roots: Iterable[str], package_modules: Iterable[str]) -> None:
+    """Verify every named root resolves to a module under ``PACKAGE_ROOT``."""
+    prefix = PACKAGE_ROOT.name + "."
+    for name in roots:
+        qualified = name if name == PACKAGE_ROOT.name or name.startswith(prefix) else prefix + name
+        if qualified not in package_modules:
+            raise ValueError(f"no source module {qualified}")
+
+
 def check_closure(roots: Iterable[str], key_closure: CodeIdentity | Iterable[str]) -> None:
     """Refuse cacheable declarations that the selected key does not cover.
 
@@ -384,11 +402,7 @@ def check_closure(roots: Iterable[str], key_closure: CodeIdentity | Iterable[str
     if roots:
         pkg_modules = _package_modules(PACKAGE_ROOT)
         if pkg_modules <= modules:
-            pkg_prefix = PACKAGE_ROOT.name + "."
-            for name in roots:
-                qualified = name if name == PACKAGE_ROOT.name or name.startswith(pkg_prefix) else pkg_prefix + name
-                if qualified not in pkg_modules:
-                    raise ValueError(f"no source module {qualified}")
+            _require_package_modules(roots, pkg_modules)
         elif not set(code_dependency_identity(roots, pinned=False).modules) <= modules:
             raise InvariantError("kernel roots exceed the cache key's dependency closure")
     missing = sorted({entry.module for entry in declarations() if entry.cache and entry.module not in modules})
@@ -433,6 +447,15 @@ def _write_atomically(path: Path, payload: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _cache_function_base(name: str) -> str | None:
+    """Return the shared function stem of a Numba ``.nbi`` or ``.nbc`` filename, else None."""
+    if name.endswith(".nbi"):
+        return name[:-4]
+    if name.endswith(".nbc"):
+        return name[:-4].rpartition(".")[0]
+    return None
+
+
 def _seed(cache_directory: Path, snapshot: Path) -> int:
     """Install the snapshot's functions that the host cache lacks; return the files written.
 
@@ -461,12 +484,8 @@ def _seed(cache_directory: Path, snapshot: Path) -> int:
                 or parts[0] in ("", ".")
             ):
                 continue
-            name = parts[1]
-            if name.endswith(".nbi"):
-                base = name[:-4]
-            elif name.endswith(".nbc"):
-                base = name[:-4].rpartition(".")[0]
-            else:
+            base = _cache_function_base(parts[1])
+            if base is None:
                 continue
             functions.setdefault((parts[0], base), []).append(member)
         written = 0
@@ -612,30 +631,27 @@ class CacheState:
     missing: dict = field(default_factory=dict)
 
 
-def _compile_function(name: tuple[str, str], encoded: bytes, encoded_declared: bytes):
-    """Compile one imported dispatcher's union; declared failures are invariants."""
-    from ..core.kernels import declarations, enable_caches
+def compile_kernel(name: tuple[str, str], signatures: bytes, declared: bytes) -> tuple[tuple[str, str], int, float]:
+    """Graph task: compile one imported dispatcher's missing overloads; declared failures are invariants."""
+    from ..core.kernels import declarations
 
     dispatcher = next(
         (entry.dispatcher for entry in declarations() if (entry.module, entry.function) == name), None
     )
-    signatures, declared = pickle.loads(encoded), pickle.loads(encoded_declared)
-    install_signature_guard()
-    install_compile_lock()
-    install_cache_path_check_once()
-    enable_caches()
+    sigs, required = pickle.loads(signatures), pickle.loads(declared)
+    _activate_caches()
     started = time.perf_counter()
     compiled = 0
     if dispatcher is None:
-        if declared:
+        if required:
             raise InvariantError(f"declared kernel is missing: {name}")
         return name, 0, time.perf_counter() - started
-    for signature in signatures:
+    for signature in sigs:
         try:
             dispatcher.compile(signature)
             compiled += 1
         except Exception as error:
-            if signature in declared:
+            if signature in required:
                 raise InvariantError(f"declared kernel {name} overload {signature} failed: {error}") from error
     return name, compiled, time.perf_counter() - started
 
@@ -676,15 +692,12 @@ def plan_warm_up(
     that cannot be prepared leaves an empty plan (dispatch stays lazy)."""
     from numba.core.registry import cpu_target
 
-    from ..core.kernels import declarations, enable_caches
+    from ..core.kernels import declarations
 
     roots = tuple(roots)
     closure = code_dependency_identity(roots, pinned=False) if key_closure is None else key_closure
     check_closure(roots, closure)
-    install_signature_guard()
-    install_compile_lock()
-    install_cache_path_check_once()
-    failures = enable_caches()
+    failures = _activate_caches()
     if failures:
         _LOG.warning("some kernel caches unavailable; dispatch remains lazy: %s", failures)
     directory = Path(os.environ["NUMBA_CACHE_DIR"]) if cache is None else Path(cache)
@@ -766,11 +779,6 @@ def kernel_task_key(name: tuple[str, str], overload: int = 0):
     return TaskKey("kernels", "compile", "run", f"{name[0]}:{name[1]}#{overload}")
 
 
-def compile_kernel(name: tuple[str, str], signatures: bytes, declared: bytes) -> tuple[tuple[str, str], int, float]:
-    """Graph task: compile one function's missing overloads into the run's kernel cache (eager and deferred warm-up share this action)."""
-    return _compile_function(name, signatures, declared)
-
-
 def restrict_warmup(state: CacheState, modules: set[str]) -> None:
     """Keep only the scheduled warm-up misses. Other overloads can still compile and be learned lazily."""
     for name in tuple(state.missing):
@@ -847,59 +855,81 @@ def _publish(state: CacheState) -> None:
         snapshot = directory / _SNAPSHOT
         fd, tmp_name = tempfile.mkstemp(prefix=f".{_SNAPSHOT}.", suffix=".tmp", dir=directory)
         temporary = Path(tmp_name)
-        functions: set[tuple[str, str]] = set()
+        functions: dict[tuple[str, str], list[str]] = {}
         others: list[str] = []
         for name in sorted(files):
             parts = Path(name).parts
-            if len(parts) == 2 and parts[1].endswith(".nbi"):
-                functions.add((parts[0], parts[1][:-4]))
-            elif len(parts) == 2 and parts[1].endswith(".nbc"):
-                functions.add((parts[0], parts[1][:-4].rpartition(".")[0]))
+            base = _cache_function_base(parts[1]) if len(parts) == 2 else None
+            if base is not None:
+                functions.setdefault((parts[0], base), []).append(parts[1])
             else:
                 others.append(name)
         try:
+            import numba
             from numba.core.compiler_lock import global_compiler_lock
             from ..core.kernels import _compile_lock
 
+            def add_bytes(archive: tarfile.TarFile, member_name: str, data: bytes) -> None:
+                info = tarfile.TarInfo(name=member_name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+
             with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w") as archive:
-                for subdir, base in sorted(functions):
+                for (subdir, base), listed_names in sorted(functions.items()):
                     subdir_path = cache_directory / subdir
-                    index = subdir_path / f"{base}.nbi"
+                    index_name = f"{base}.nbi"
+                    index = subdir_path / index_name
                     with global_compiler_lock, _compile_lock(f"{index}.lock"):
-                        if not index.exists():
+                        try:
+                            index_bytes = index.read_bytes()
+                        except FileNotFoundError:
                             continue
+                        names_set = {index_name}
+                        parsed = False
+                        try:
+                            # Read this function's .nbi inside its exclusive lock so a concurrent compile
+                            # cannot leave the archived index referencing an omitted .nbc without rescanning
+                            # the entire cache subdirectory per function.
+                            buf = io.BytesIO(index_bytes)
+                            if pickle.load(buf) == numba.__version__:
+                                _, idx_map = pickle.loads(buf.read())
+                                if isinstance(idx_map, dict):
+                                    names_set.update(v for v in idx_map.values() if isinstance(v, str))
+                                    parsed = True
+                        except Exception:
+                            pass
+                        extra_names: set[str] = set()
+                        if parsed:
+                            extra_names = set(listed_names) - names_set
+                        else:
+                            names_set.update(
+                                entry.name
+                                for entry in os.scandir(subdir_path)
+                                if entry.is_file() and _cache_function_base(entry.name) == base
+                            )
                         entries: list[tuple[str, bytes]] = []
                         try:
-                            # List this function's .nbi and .nbc files inside its exclusive lock so a
-                            # concurrent compile cannot leave the archived index referencing an omitted .nbc.
-                            members = sorted(
-                                f"{subdir}/{entry.name}"
-                                for entry in os.scandir(subdir_path)
-                                if entry.is_file()
-                                and (
-                                    entry.name == f"{base}.nbi"
-                                    or (
-                                        entry.name.endswith(".nbc")
-                                        and entry.name[:-4].rpartition(".")[0] == base
-                                    )
-                                )
-                            )
-                            for member in members:
-                                entries.append((member, (cache_directory / member).read_bytes()))
+                            for fname in sorted(names_set | extra_names):
+                                member = f"{subdir}/{fname}"
+                                if fname == index_name:
+                                    entries.append((member, index_bytes))
+                                elif fname in extra_names:
+                                    try:
+                                        entries.append((member, (subdir_path / fname).read_bytes()))
+                                    except FileNotFoundError:
+                                        continue
+                                else:
+                                    entries.append((member, (subdir_path / fname).read_bytes()))
                         except FileNotFoundError:
                             continue
                         for member, data in entries:
-                            info = tarfile.TarInfo(name=member)
-                            info.size = len(data)
-                            archive.addfile(info, io.BytesIO(data))
+                            add_bytes(archive, member, data)
                 for name in others:
                     try:
                         data = (cache_directory / name).read_bytes()
                     except FileNotFoundError:
                         continue
-                    info = tarfile.TarInfo(name=name)
-                    info.size = len(data)
-                    archive.addfile(info, io.BytesIO(data))
+                    add_bytes(archive, name, data)
             os.replace(temporary, snapshot)
         finally:
             temporary.unlink(missing_ok=True)

@@ -14,7 +14,9 @@ Invariant: Panel writes pass through set_panel; census, history and tags follow 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
@@ -23,7 +25,10 @@ import numpy as np
 from haplotype_reconstruction.core import ties
 from haplotype_reconstruction.core.ties import TieSettings
 
+from .. import orders as tie_rules
+
 DEFAULT_TIE_SETTINGS = TieSettings()
+_SEED_SOURCE_RE = re.compile(r"/seed[0-9]+(?:/|$)")
 
 if TYPE_CHECKING:
     from haplotype_reconstruction.core.ties import TieCounter
@@ -90,7 +95,7 @@ class SearchState(Protocol):
     linkage: Callable[[Path], float] | None
 
     def set_panel(self, panel: Sequence[Path], scores: np.ndarray, likelihood: float) -> None: ...
-    def panel_forwards(self, panel: Sequence[Path]) -> PanelForwards: ...
+    def panel_forwards(self, panel: Sequence[Path], wanted: np.ndarray | None = None) -> PanelForwards: ...
     def certify(self, *args: Any, **kwargs: Any) -> Any: ...
     def concurrent(self, function: Callable[[T], U], items: Sequence[T]) -> list[U]: ...
     def claim(self) -> int: ...
@@ -128,4 +133,78 @@ class SearchState(Protocol):
     def rows(self, paths: Sequence[Path]) -> np.ndarray: ...
 
 
-__all__ = ["DEFAULT_TIE_SETTINGS", "T", "U", "search_tie_policy", "SearchState"]
+def seed_source_key(source: str | None) -> str | None:
+    """Return the enclosing seed-refit bucket key when ``source`` belongs to a seed refit, else None."""
+    if source is None or _SEED_SOURCE_RE.search(source) is None:
+        return None
+    return source.split("/p")[0].split("/pure")[0].split("/death")[0]
+
+
+def choose_tie_order(
+    kind: str,
+    items: Sequence[T],
+    value: Callable[[T], float],
+    content: Callable[[T], Any],
+    *,
+    scale: float,
+    tie_settings: TieSettings,
+    tie_counter: Any = None,
+    lock: Any = None,
+    label: str | None = None,
+    key: str | None = None,
+    quantum_kind: Literal["join_ll", "join_ll_wide", "join_proxy"] = "join_ll",
+    link: Callable[[T], float | None] | None = None,
+    has_linkage: bool = False,
+    panel: Callable[[T], Sequence[Path]] | None = None,
+    choose_panel: Callable[..., int] | None = None,
+    on_symmetric: Callable[[list[Any]], None] | None = None,
+) -> tuple[list[T], Any]:
+    """Order ``items`` by descending tie classes of ``value``, breaking ties by linkage, panel prior, then content."""
+    ordered_items = list(items)
+    values = [float(value(item)) for item in ordered_items]
+    policy = search_tie_policy(kind, quantum_kind, tie_settings)
+    quantum = policy.quantum(scale)
+    motion = ties.motion(quantum_kind, scale)
+    contents = [content(item) for item in ordered_items]
+    result = ties.tie_classes(values, quantum, content=contents, descending=True, reverse=tie_settings.reverse)
+    guard = nullcontext() if lock is None else lock
+    with guard:
+        ties.add_decision(tie_counter, kind, result, values, quantum, motion, descending=True)
+        if key is not None and label is not None and ties.census_enabled(sink=tie_settings.census):
+            ties.census(kind, f"{label}/{key}", [-v for v in values], sink=tie_settings.census)
+    links = [link(item) for item in ordered_items] if (link is not None and has_linkage and result.tied_winner) else None
+    symmetric = (
+        tie_rules.symmetric_members(result, links, contents=contents, reverse=tie_settings.reverse)
+        if result.tied_winner
+        else []
+    )
+    if result.tied_winner:
+        distinct_symmetric = bool(symmetric) and (
+            panel is None or len({tie_rules.panel_key(panel(ordered_items[i])) for i in symmetric}) > 1
+        )
+        if tie_counter is not None or (distinct_symmetric and panel is None and on_symmetric is not None):
+            with guard:
+                if tie_counter is not None:
+                    tie_counter.note(kind + ".symmetric", inside_tie=distinct_symmetric)
+                if distinct_symmetric and panel is None and on_symmetric is not None:
+                    on_symmetric(sorted(contents[m] for m in symmetric))
+    order = tie_rules.linkage_order(result, links, contents, reverse=tie_settings.reverse)
+    if symmetric and panel is not None and choose_panel is not None:
+        chosen = symmetric[
+            choose_panel(
+                kind, [panel(ordered_items[i]) for i in symmetric], [values[i] for i in symmetric], key
+            )
+        ]
+        order = [chosen] + [i for i in order if i != chosen]
+    return [ordered_items[i] for i in order], result
+
+
+__all__ = [
+    "DEFAULT_TIE_SETTINGS",
+    "T",
+    "U",
+    "choose_tie_order",
+    "search_tie_policy",
+    "seed_source_key",
+    "SearchState",
+]

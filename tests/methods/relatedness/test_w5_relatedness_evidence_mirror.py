@@ -391,7 +391,6 @@ def test_b243_contracts_have_zero_top_level_runtime_science_imports_and_round_tr
         error_rate=0.002,
         flagged=np.zeros(n, dtype=bool),
         lrt=np.zeros(n, dtype=np.float64),
-        plain_lrt=np.zeros(n, dtype=np.float64),
         foreign_fraction=np.zeros(n, dtype=np.float64),
         foreign_share=np.zeros(n, dtype=np.float64),
         heterozygote_fit=np.full(n, 0.5, dtype=np.float64),
@@ -442,7 +441,9 @@ def test_b243_contracts_have_zero_top_level_runtime_science_imports_and_round_tr
         ),
     )
     restored = from_payload(EvidenceDecisions, to_payload(decisions))
+    assert restored.schema == 2
     assert restored.sample_quality is not None
+    assert not hasattr(restored.sample_quality, "plain_lrt")
     assert restored.sample_quality.config == sq.config
 
 
@@ -505,7 +506,6 @@ def test_b243_sample_quality_decision_rejects_invalid_config():
         error_rate=0.002,
         flagged=np.zeros(n, dtype=bool),
         lrt=np.zeros(n, dtype=np.float64),
-        plain_lrt=np.zeros(n, dtype=np.float64),
         foreign_fraction=np.zeros(n, dtype=np.float64),
         foreign_share=np.zeros(n, dtype=np.float64),
         heterozygote_fit=np.full(n, 0.5, dtype=np.float64),

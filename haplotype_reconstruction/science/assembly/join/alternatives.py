@@ -22,7 +22,7 @@ replay's records equal its full replay's.
 from __future__ import annotations
 
 import dataclasses
-import re
+from bisect import bisect_left
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
@@ -33,7 +33,98 @@ from haplotype_reconstruction.core import ties
 
 from .. import orders as tie_rules
 from ..parameters import MAX_BRANCHES
-from .state import DEFAULT_TIE_SETTINGS
+from .state import DEFAULT_TIE_SETTINGS, seed_source_key
+
+# Upstream cap on panels retained in any unresolved/overflow release family (O(1), matching BRANCH_LIMIT
+# and strictly above MAX_BRANCHES so capped families always exceed the replay budget and report overflow).
+MAX_FAMILY_PANELS = 16
+
+
+def bounded_family_panels(distinct, *, cap: int = MAX_FAMILY_PANELS, required=()) -> tuple[list, bool]:
+    """Return a deterministic, symmetric, ``<= cap`` subset of sorted distinct canonical panels and ``truncated``.
+
+    Panels in ``required`` (e.g. a terminal nominal or selected representative) are retained first.
+    Remaining slots are filled smallest-K first (matching the stated ``smaller_K`` prior); when a single
+    K-group overflows the remaining slots ``rem``, equal palindromic prefixes and suffixes (``rem // 2`` from
+    each end of the canonically sorted group, or ``grp[:1]`` when ``rem == 1``) are retained so the selected
+    set is invariant under ``reverse=False``/``reverse=True`` and binary ``0/1`` lexicographic reversal.
+    """
+    items = list(distinct)
+    limit = max(1, int(cap))
+    if len(items) <= limit:
+        return items, False
+    req_set = set(required)
+    kept = [panel for panel in items if panel in req_set][:limit]
+    kept_set = set(kept)
+    rem = limit - len(kept)
+    if rem > 0:
+        by_k: dict[int, list] = {}
+        for panel in items:
+            if panel not in kept_set:
+                by_k.setdefault(len(panel), []).append(panel)
+        for k_size in sorted(by_k):
+            grp = by_k[k_size]
+            if len(grp) <= rem:
+                kept.extend(grp)
+                rem -= len(grp)
+                if rem == 0:
+                    break
+            elif rem == 1:
+                if not kept:
+                    kept.append(grp[0])
+                break
+            else:
+                half = rem // 2
+                kept.extend(grp[:half])
+                kept.extend(grp[len(grp) - half :])
+                break
+    return sorted(kept), True
+
+
+def cap_family_record(family: Mapping, *, cap: int = MAX_FAMILY_PANELS):
+    """Bound an overflowing family mapping to ``<= cap`` symmetric panels using existing ReleaseFamily fields."""
+    panels = family.get("panels")
+    limit = max(1, int(cap))
+    if not panels or len(panels) <= limit:
+        return family
+    keys = [tie_rules.panel_key(panel) for panel in panels]
+    pos_of: dict[tuple, int] = {}
+    for idx, key in enumerate(keys):
+        pos_of.setdefault(key, idx)
+    distinct = sorted(pos_of)
+    selected = family.get("selected_panel")
+    required = (tie_rules.panel_key(selected),) if selected is not None else ()
+    kept_keys, truncated = bounded_family_panels(distinct, cap=limit, required=required)
+    if not truncated and len(distinct) == len(panels):
+        return family
+    kept_idx = [pos_of[key] for key in (kept_keys if truncated else distinct)]
+    updated = dict(family)
+    updated["panels"] = (
+        tuple(panels[i] for i in kept_idx) if isinstance(panels, tuple) else [panels[i] for i in kept_idx]
+    )
+    n_orig = len(panels)
+    for field_name in ("values", "minimum_switches", "source_passes"):
+        seq = updated.get(field_name)
+        if isinstance(seq, (list, tuple)) and len(seq) == n_orig:
+            updated[field_name] = tuple(seq[i] for i in kept_idx) if isinstance(seq, tuple) else [seq[i] for i in kept_idx]
+    for list_name in ("replay_panels", "cycle_excluded_panels"):
+        seq = updated.get(list_name)
+        if isinstance(seq, (list, tuple)) and len(seq) > limit:
+            seq_keys = sorted({tie_rules.panel_key(panel) for panel in seq})
+            capped_seq, _ = bounded_family_panels(seq_keys, cap=limit, required=required if list_name == "replay_panels" else ())
+            updated[list_name] = tuple(capped_seq) if isinstance(seq, tuple) else capped_seq
+    if not truncated:
+        return updated
+    prev_domain = updated.get("domain_size")
+    updated.update(
+        status="unresolved_replay_budget",
+        unresolved_search=True,
+        cause="unresolved_replay_budget",
+        domain_size=max(len(distinct), int(prev_domain) if prev_domain is not None else 0),
+        evaluated=len(kept_idx),
+        enumeration_scope="bounded_symmetric_tie_prefix",
+    )
+    return updated
 
 
 @dataclass(frozen=True)
@@ -66,7 +157,7 @@ class ReplayChoices:
     def choose(self, kind, source, panels, default):
         panels = tuple(sorted({tie_rules.panel_key(panel) for panel in panels}))
         default = tie_rules.panel_key(default)
-        if source is not None and re.search(r"/seed[0-9]+(?:/|$)", source) is not None:
+        if seed_source_key(source) is not None:
             # These choices occur within independent concurrent refits; forcing an
             # execution-order prefix there would depend on thread scheduling.
             self.excluded.append(PanelChoice(kind, source, panels, default))
@@ -117,16 +208,24 @@ class ReplayResult:
 
 def _family_records(choices, status):
     distinct = {}
+    seen_fast = set()
     for choice in choices:
+        # ``choices`` stays live for the full loop, so identical panels tuple objects cannot alias by id.
+        fast_key = (choice.kind, choice.source, id(choice.panels))
+        if fast_key in seen_fast:
+            continue
+        seen_fast.add(fast_key)
         distinct.setdefault(choice.family, choice)
     return tuple(
-        dict(
-            reason=choice.kind,
-            source_decision=choice.source,
-            panels=choice.panels,
-            status=status,
-            unresolved_search=True,
-            representative_prior="smaller_K_then_exact_minimum_switches",
+        cap_family_record(
+            dict(
+                reason=choice.kind,
+                source_decision=choice.source,
+                panels=choice.panels,
+                status=status,
+                unresolved_search=True,
+                representative_prior="smaller_K_then_exact_minimum_switches",
+            )
         )
         for choice in sorted(distinct.values(), key=lambda item: (item.kind, str(item.source), item.panels))
     )
@@ -148,6 +247,7 @@ class ReplayLoop:
     failures: list = dataclasses.field(default_factory=list)
     attempted: int = 0
     current: tuple | None = None
+    overflow_choices: list = dataclasses.field(default_factory=list)
 
 
 def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | None = None):
@@ -165,8 +265,72 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
         raise ValueError(f"join replay budget must be between 1 and {MAX_BRANCHES}")
 
     state = ReplayLoop() if loop is None else loop
-    pending, queued, visited = state.pending, state.queued, state.visited
+    pending = state.pending
     branches, excluded, failed_choices, failures = state.branches, state.excluded, state.failed_choices, state.failures
+
+    # Index visited/queued prefixes by an integer trie with interned family IDs so each unique choice.panels
+    # tuple is hashed at most once (avoiding O(T_ch^2 M_tie^2 K B) Python tuple rehashing), and stop building
+    # prefix tuples as soon as len(branches) + len(pending) > max_branches (recording each unrun family once).
+    fam_ids: dict[tuple, int] = {}
+    fast_fam: dict[tuple[str, str | None, int], tuple[tuple, int]] = {}
+    trie_children: dict[tuple[int, int, tuple], int] = {}
+    used_panels: dict[tuple[int, int], set[tuple]] = {}
+    trie_visited: set[int] = set()
+    next_id = 1
+
+    def get_fid(choice: PanelChoice) -> int:
+        fast_key = (choice.kind, choice.source, id(choice.panels))
+        hit = fast_fam.get(fast_key)
+        if hit is not None and hit[0] is choice.panels:
+            return hit[1]
+        fam = choice.family
+        fid = fam_ids.get(fam)
+        if fid is None:
+            fid = len(fam_ids)
+            fam_ids[fam] = fid
+        fast_fam[fast_key] = (choice.panels, fid)
+        return fid
+
+    def step_node(node: int, fid: int, selected: tuple) -> int:
+        nonlocal next_id
+        edge = (node, fid, selected)
+        child = trie_children.get(edge)
+        if child is None:
+            child = next_id
+            next_id += 1
+            trie_children[edge] = child
+        return child
+
+    def walk_prefix(prefix: tuple[PanelChoice, ...], *, visit_all: bool = False) -> tuple[int, int, int]:
+        node = 0
+        parent = 0
+        last_fid = -1
+        if visit_all:
+            trie_visited.add(0)
+        for choice in prefix:
+            parent = node
+            last_fid = get_fid(choice)
+            node = step_node(node, last_fid, choice.selected)
+            if visit_all:
+                trie_visited.add(node)
+                used_panels.setdefault((parent, last_fid), set()).add(choice.selected)
+        return node, parent, last_fid
+
+    for prefix in state.visited:
+        node, parent, last_fid = walk_prefix(prefix)
+        trie_visited.add(node)
+        if prefix:
+            used_panels.setdefault((parent, last_fid), set()).add(prefix[-1].selected)
+    for branch in branches:
+        walk_prefix(branch.choices, visit_all=True)
+    pending_nodes: list[int] = []
+    for prefix in pending:
+        node, parent, last_fid = walk_prefix(prefix)
+        pending_nodes.append(node)
+        if prefix:
+            used_panels.setdefault((parent, last_fid), set()).add(prefix[-1].selected)
+    overflow_fids = {get_fid(choice) for choice in state.overflow_choices}
+
     while True:
         if state.current is None:
             if not (pending and state.attempted < max_branches):
@@ -175,8 +339,8 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
             if branches and len(branches) + len(pending) > max_branches:
                 break
             forced = pending.pop(0)
-            queued.discard(forced)
-            if forced in visited:
+            forced_node = pending_nodes.pop(0)
+            if forced_node in trie_visited:
                 continue
             state.current = forced
             state.attempted += 1
@@ -196,23 +360,41 @@ def run_bounded_replays(run, *, max_branches=MAX_BRANCHES, loop: ReplayLoop | No
         choices = tuple(plan.observed)
         branches.append(ReplayBranch(outcome, choices, len(forced)))
         excluded.extend(plan.excluded)
-        visited.update(choices[:stop] for stop in range(len(choices) + 1))
+        walk_prefix(choices, visit_all=True)
+        node = 0
         for at, choice in enumerate(choices):
-            for panel in choice.panels:
-                if panel == choice.selected:
-                    continue
-                alternate = PanelChoice(choice.kind, choice.source, choice.panels, panel)
-                prefix = (*choices[:at], alternate)
-                if prefix not in visited and prefix not in queued:
+            fid = get_fid(choice)
+            used = used_panels.setdefault((node, fid), set())
+            if len(branches) + len(pending) > max_branches:
+                if fid not in overflow_fids:
+                    for panel in choice.panels:
+                        if panel not in used:
+                            state.overflow_choices.append(choice)
+                            overflow_fids.add(fid)
+                            break
+            else:
+                for panel in choice.panels:
+                    if panel in used:
+                        continue
+                    if len(branches) + len(pending) > max_branches:
+                        if fid not in overflow_fids:
+                            state.overflow_choices.append(choice)
+                            overflow_fids.add(fid)
+                        break
+                    alternate = PanelChoice(choice.kind, choice.source, choice.panels, panel)
+                    prefix = (*choices[:at], alternate)
+                    child = step_node(node, fid, panel)
                     pending.append(prefix)
-                    queued.add(prefix)
+                    pending_nodes.append(child)
+                    used.add(panel)
+            node = step_node(node, fid, choice.selected)
     attempted = state.attempted
-    remaining = [prefix[-1] for prefix in pending if prefix] + failed_choices
+    remaining = [prefix[-1] for prefix in pending if prefix] + state.overflow_choices + failed_choices
     return ReplayResult(
         tuple(branches),
         _family_records(remaining, "unresolved_replay_budget"),
         _family_records(excluded, "unresolved_seed_continuation"),
-        not pending and not failures,
+        not pending and not state.overflow_choices and not failures,
         attempted,
         tuple(failures),
     )
@@ -507,28 +689,36 @@ def resolve_replays(
                 continue
             if replay.complete and certified and _family_key(family) in consumed:
                 continue
-            families.append(family)
+            families.append((_family_key(family), cap_family_record(family)))
     if not replay.complete:
-        # Preserve the complete domain, including alternatives not executed because
-        # the joint tree exceeded the bound or its forced prefix did not reproduce.
-        # Deduplicate matching decision-point entries by upgrading the richer branch
-        # record's status to unresolved_replay_budget instead of emitting both records.
-        budget_keys = {_family_key(family) for family in replay.unresolved_families}
+        # Preserve the bounded domain (<= MAX_FAMILY_PANELS symmetric panels on overflow), including
+        # alternatives not executed because the joint tree exceeded the bound or its forced prefix did
+        # not reproduce. Deduplicate on pre-cap _family_key so selected_panel pinning (15 vs 16 panels)
+        # cannot split a branch record from its matching unresolved_families entry.
+        unresolved = [(_family_key(family), cap_family_record(family)) for family in replay.unresolved_families]
+        budget_keys = {raw_key for raw_key, _ in unresolved}
         families = [
             (
+                raw_key,
                 {**family, "status": "unresolved_replay_budget"}
-                if family.get("unresolved_search", False) and _family_key(family) in budget_keys
-                else family
+                if family.get("unresolved_search", False) and raw_key in budget_keys
+                else family,
             )
-            for family in families
+            for raw_key, family in families
         ]
-        families.extend(replay.unresolved_families)
+        families.extend(unresolved)
     distinct: dict[tuple, dict] = {}
-    for family in families:
-        key = (_family_key(family), bool(family.get("unresolved_search", False)), family.get("status"))
-        distinct.setdefault(key, family)
+    for raw_key, capped in families:
+        key = (raw_key, bool(capped.get("unresolved_search", False)), capped.get("status"))
+        distinct.setdefault(key, capped)
     families = [*distinct.values(), *unverified]
     if len(survivors) > 1:
+        def _bounded_choice_record(choice):
+            rec = choice.record()
+            if len(choice.panels) > MAX_FAMILY_PANELS:
+                rec["panels"] = tuple(bounded_family_panels(choice.panels, required=(choice.selected,))[0])
+            return rec
+
         families.append(
             dict(
                 reason="terminal_join_continuations",
@@ -548,7 +738,7 @@ def resolve_replays(
                 representative_prior="smaller_K_then_exact_minimum_switches",
                 source_replay_complete=replay.complete,
                 source_search_certified=certified,
-                source_choices=[[choice.record() for choice in branch.choices] for branch in replay.branches],
+                source_choices=[[_bounded_choice_record(choice) for choice in branch.choices] for branch in replay.branches],
             )
         )
 
@@ -616,23 +806,35 @@ def observed_plateau_family(
     )
     links = None if linkage is None else [sum(linkage(path) for path in key) for key in panels]
     members = sorted(tie_rules.symmetric_members(classes, links, contents=panels, reverse=tie_settings.reverse))
-    if panels.index(nominal) not in members:
+    nom_idx = bisect_left(panels, nominal)
+    if nom_idx >= len(panels) or panels[nom_idx] != nominal or nom_idx not in set(members):
         return None
-    return dict(
+    total_members = len(members)
+    truncated = False
+    if total_members > MAX_FAMILY_PANELS:
+        member_panels = [panels[index] for index in members]
+        idx_by_panel = {panels[index]: index for index in members}
+        kept_panels, truncated = bounded_family_panels(member_panels, cap=MAX_FAMILY_PANELS, required=(nominal,))
+        members = [idx_by_panel[panel] for panel in kept_panels]
+    family = dict(
         reason="terminal_certification_plateau",
         source_decision="terminal_certification",
         panels=[panels[index] for index in members],
         objective="join_ll",
         values=[values[index] for index in members],
         source_passes=[candidates[panels[index]][1] for index in members],
-        status="unresolved_plateau_continuation",
+        status="unresolved_replay_budget" if truncated else "unresolved_plateau_continuation",
         unresolved_search=True,
-        enumeration_scope="exact_scored_certification_neighbours",
+        enumeration_scope="bounded_symmetric_tie_prefix" if truncated else "exact_scored_certification_neighbours",
         representative_prior="smaller_K_then_exact_minimum_switches",
     )
+    if truncated:
+        family.update(cause="unresolved_replay_budget", domain_size=total_members, evaluated=len(members))
+    return family
 
 
 __all__ = [
+    "MAX_FAMILY_PANELS",
     "MERGED_SUMMARY_FIELDS",
     "PanelChoice",
     "ReplayMerge",
@@ -641,6 +843,8 @@ __all__ = [
     "ReplayChoices",
     "ReplayBranch",
     "ReplayResult",
+    "bounded_family_panels",
+    "cap_family_record",
     "run_bounded_replays",
     "resolve_replays",
     "observed_plateau_family",

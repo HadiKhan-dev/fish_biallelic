@@ -327,9 +327,11 @@ class _Collector:
         self.observed = np.zeros(n_samples, np.int64)
         self.eligible = np.zeros(n_samples, np.int64)
         self.minor_cells = np.zeros(n_samples, np.int64)
-        self.codes, self.weights, self.entries = [], [], 0
+        self.codes, self.weights, self.entries, self.pending_entries = [], [], 0, 0
         self.open = []  # position-ordered chunks of (sample, position, orientation, depth, k) not yet weighed
         self.open_cells = 0
+        self._ready_chunk = self._ready_pos = self._ready_cells = 0
+        self._ready_boundary: int | None = None
         self.columns = [[] for _ in range(8)]
         self.passing_sites = self.contributing = self.tied = 0
 
@@ -339,6 +341,7 @@ class _Collector:
             unique, inverse = np.unique(code, return_inverse=True)
             self.codes, self.weights = [unique], [np.bincount(inverse, weights=weight)]
         self.entries = sum(len(code) for code in self.codes)
+        self.pending_entries = 0
 
     def _weigh(self, sample, position, orientation, d, k, neighbours):
         """Histogram eligible cells, each weighing 1 / (1 + sum of phi over its library's other cells within reach),
@@ -366,7 +369,9 @@ class _Collector:
         self.codes.append(unique)
         self.weights.append(np.bincount(where, weights=weight))
         self.entries += len(unique)
-        if self.entries > _REDUCE_ENTRIES:
+        self.pending_entries += len(unique)
+        base = len(self.codes[0]) if len(self.codes) > 1 else 0
+        if self.pending_entries > max(_REDUCE_ENTRIES, base):
             self._reduce()
 
     def add(self, alt, dep, positions):
@@ -407,14 +412,30 @@ class _Collector:
         # they outnumber the cells they must be weighed against (the left context and the rest of the open cells):
         # each weighing then sorts at most about twice its own cells, so a long read-sharing reach costs no more
         # than a short one per cell (4.22 EVQ). A cell's weight does not depend on when it is weighed.
-        self.open.append(cells)
-        self.open_cells += len(cells[0])
-        boundary = int(positions[-1]) - self.reach
-        ready = (
-            sum(int(np.searchsorted(chunk[1], boundary, side="left")) for chunk in self.open)
-            if self.reach > 0
-            else self.open_cells
-        )
+        if len(cells[0]):
+            self.open.append(cells)
+            self.open_cells += len(cells[0])
+        if self.reach > 0:
+            boundary = int(positions[-1]) - self.reach
+            if self._ready_boundary is not None and boundary < self._ready_boundary:
+                self._ready_chunk = self._ready_pos = self._ready_cells = 0
+            self._ready_boundary = boundary
+            while self._ready_chunk < len(self.open):
+                pos = self.open[self._ready_chunk][1]
+                n_pos = len(pos)
+                if self._ready_pos < n_pos:
+                    if int(pos[-1]) < boundary:
+                        self._ready_cells += n_pos - self._ready_pos
+                    else:
+                        step = int(np.searchsorted(pos[self._ready_pos :], boundary, side="left"))
+                        self._ready_pos += step
+                        self._ready_cells += step
+                        break
+                self._ready_chunk += 1
+                self._ready_pos = 0
+            ready = self._ready_cells
+        else:
+            ready = self.open_cells
         if ready and ready >= len(self.context[0]) + self.open_cells - ready:
             cells = tuple(np.concatenate(columns) for columns in zip(*self.open, strict=True))
             complete = np.zeros(len(cells[0]), bool)
@@ -423,6 +444,7 @@ class _Collector:
             rest = tuple(column[ready:].copy() for column in cells)  # a copy frees the weighed cells' buffer
             self.open = [rest] if len(rest[0]) else []
             self.open_cells = len(rest[0])
+            self._ready_chunk = self._ready_pos = self._ready_cells = 0
 
         # Near-private carriers (at most two per site) for the inherited-segment report.
         near = np.flatnonzero((carriers >= 1) & (carriers <= 2))
@@ -1082,6 +1104,11 @@ def _asimov_bound(law, share, lower, upper):
     return 2.0 * total
 
 
+# Report-only branch-and-bound DFS node budget in _detection_amplitude (nodes); caps worst-case
+# work when the convex interval bound stays above target over a wide sub-target plateau (L-CHR-11).
+_DETECTION_NODE_LIMIT = 100_000
+
+
 @kernel(overloads="f64[2], f64*4", cache=True, nogil=True)
 def _detection_amplitude(law, share, minimum, ceiling, target):
     """Find the first crossing by left-first bisection, pruning intervals with proven sub-target bounds."""
@@ -1091,13 +1118,16 @@ def _detection_amplitude(law, share, minimum, ceiling, target):
         return ceiling, True
 
     # A mixture null need not give monotone power. Search the lower half first, even if both endpoints
-    # fall below target. Stop at the amplitude resolution, returning the passing edge of the first bracket.
+    # fall below target. Stop at the amplitude resolution, returning the passing edge of the first bracket,
+    # or return the conservative ceiling (capped=True) if the report-only DFS node budget is exhausted.
     tolerance = SAMPLE_DETECTION_AMPLITUDE_TOLERANCE
     levels = 2 + int(math.ceil(math.log2(max(1.0, (ceiling - minimum) / tolerance))))
     pending = np.empty((levels, 2))
     pending[0, 0], pending[0, 1] = minimum, ceiling
     size = 1
-    while size:
+    nodes = 0
+    while size and nodes < _DETECTION_NODE_LIMIT:
+        nodes += 1
         size -= 1
         lower, upper = pending[size]
         if upper - lower <= tolerance:
@@ -1142,11 +1172,26 @@ def _detection_limits(
                 groups += 1
             group_of_bin[b - lo] = groups - 1
         starts = region_start[lib]
-        weights = np.zeros((groups, len(starts) - 1))
+        n_regions = len(starts) - 1
+        # Merge regions sharing an identical null artefact share pi (identical cell law; sums weights exactly).
+        pi_vals = region_share[lib, :n_regions]
+        pi_order = np.argsort(pi_vals)
+        unique_pi = np.empty(n_regions, np.float64)
+        region_bucket = np.empty(n_regions, np.int64)
+        n_pi = 0
+        for idx in range(n_regions):
+            r = pi_order[idx]
+            pi = pi_vals[r]
+            if n_pi == 0 or pi != unique_pi[n_pi - 1]:
+                unique_pi[n_pi] = pi
+                n_pi += 1
+            region_bucket[r] = n_pi - 1
+        weights = np.zeros((groups, n_pi))
         pair_start = pair_offsets[lib]
-        for r in range(len(starts) - 1):
+        for r in range(n_regions):
+            bucket = region_bucket[r]
             for entry in range(pair_start + starts[r], pair_start + starts[r + 1]):
-                weights[group_of_bin[pair_bin[entry]], r] += pair_weight[entry]
+                weights[group_of_bin[pair_bin[entry]], bucket] += pair_weight[entry]
 
         n_rows = 0
         for g in range(groups):
@@ -1177,10 +1222,10 @@ def _detection_limits(
                         log_component = _log_beta_binomial(k, d, h if orientation[b] else 1.0 - h, rho)
                     log_ordinary = np.logaddexp(log_ordinary, math.log(mass) + log_component)
                 log_ordinary += log_choose
-                for r in range(len(starts) - 1):
+                for r in range(n_pi):
                     if weights[g, r] == 0.0:
                         continue
-                    pi = region_share[lib, r]
+                    pi = unique_pi[r]
                     artefact = pi / (d + 1.0)
                     log_ordinary_part = math.log1p(-pi) + log_ordinary
                     log_null = log_ordinary_part
@@ -1316,6 +1361,8 @@ def _segments(n_samples, cells, flagged, config, reach_bp):
     region = np.ones(len(hetlike), bool)
     region[1:] = (pair[1:] != pair[:-1]) | (np.diff(position[hetlike]) >= config.segment_gap_bp)
     bounds = np.flatnonzero(np.r_[region, True])
+    all_order = all_pair = all_pos = None
+    stride = int(n_samples) + 1
     segments = []
     for start, stop in zip(bounds[:-1], bounds[1:], strict=False):
         events = float(weight[start:stop].sum())
@@ -1324,9 +1371,17 @@ def _segments(n_samples, cells, flagged, config, reach_bp):
             continue
         first_position, last_position = position[hetlike[start]], position[hetlike[stop - 1]]
         # Every near-private cell of the pair in the region, whatever its reads.
-        members = np.flatnonzero(
-            (sample == s) & (partner == p) & (position >= first_position) & (position <= last_position)
-        )
+        if all_order is None:
+            raw_pair = sample.astype(np.int64, copy=False) * stride + partner.astype(np.int64, copy=False) + 1
+            all_order = np.lexsort((position, raw_pair))
+            all_pair = raw_pair[all_order]
+            all_pos = position[all_order]
+        key = s * stride + p + 1
+        p_lo = int(np.searchsorted(all_pair, key, side="left"))
+        p_hi = int(np.searchsorted(all_pair, key, side="right"))
+        m_lo = p_lo + int(np.searchsorted(all_pos[p_lo:p_hi], first_position, side="left"))
+        m_hi = p_lo + int(np.searchsorted(all_pos[p_lo:p_hi], last_position, side="right"))
+        members = all_order[m_lo:m_hi]
         partner_fraction = None
         if p >= 0:
             partner_fraction = float(partner_k[members].sum() / partner_d[members].sum())
@@ -1461,8 +1516,8 @@ def _assess(
         collector.add(alt, dep, positions)
     (sample, region, orientation, depth, minor, weight), cells, minor_allele = collector.finish()
     nan = np.full(n_samples, np.nan)
-    (lrt, plain_lrt, fraction, share, balance_fit, dispersion, error_fit, artefact, peak) = (
-        nan.copy() for _ in range(9)
+    (lrt, fraction, share, balance_fit, dispersion, error_fit, artefact, peak) = (
+        nan.copy() for _ in range(8)
     )
     flagged = np.zeros(n_samples, bool)
     reason = grids = None
@@ -1523,7 +1578,6 @@ def _assess(
         error_rate=float(error_rate),
         flagged=flagged,
         lrt=lrt,
-        plain_lrt=plain_lrt,
         foreign_fraction=fraction,
         foreign_share=share,
         heterozygote_fit=balance_fit,

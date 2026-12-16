@@ -26,6 +26,7 @@ from numpy.typing import NDArray
 
 from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import PreparedPanel
+from haplotype_reconstruction.core.errors import InputError
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.science.shared.emissions import (
     CENTER,
@@ -45,6 +46,7 @@ from .parameters import (
     DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
     DEFAULT_SURROGATE_ONE_BIN_MORGANS,
     MAP_PROBABILITY_FLOOR,
+    alphabet_row_limit,
 )
 from .window import (
     informative_samples,
@@ -70,7 +72,7 @@ def surrogate_block_bins(
     Blocks with ``genetic_map is None``, ``L <= 1``, or map span ``ΔM_b <= one_bin_morgans``
     (with ``_SURROGATE_SNAP_REL = 1e-11`` relative ULP snap for exact chromosome-mirror symmetry),
     including 0 cM coldspots and dense WGS blocks, stay ``m_b = 1`` so the one-bin fast paths
-    (_parent_one_bin / _dominance_one_bin) stay active. Wider blocks split symmetrically into
+    stay active. Wider blocks split symmetrically into
     ``min(max_bins_per_block, max(1, ceil_snap(ΔM_b / one_bin_morgans)))`` equal-Morgan intervals
     using a dedicated midpoint slot for even ``m_b`` (matching ``join/emissions.py`` so odd-L blocks
     with a site at the exact genetic midpoint remain 100% mirror-symmetric, up to ``m_b + 1`` bins
@@ -120,10 +122,16 @@ def surrogate_block_bins(
             half_max,
             np.floor((d_right[right] / span) * m_b + _SURROGATE_SNAP_REL).astype(np.int64),
         )
-    uniq, first_idx, counts = np.unique(raw, return_index=True, return_counts=True)
-    n_bins = int(len(uniq))
-    comp = np.repeat(np.arange(n_bins, dtype=np.int64), counts)
-    last_idx = first_idx + counts - 1
+    # raw is non-decreasing across sorted block positions (length >= 2).
+    breaks = np.flatnonzero(raw[1:] != raw[:-1]) + 1
+    n_bins = int(len(breaks)) + 1
+    first_idx = np.empty(n_bins, dtype=np.int64)
+    first_idx[0] = 0
+    first_idx[1:] = breaks
+    last_idx = np.empty(n_bins, dtype=np.int64)
+    last_idx[:-1] = breaks - 1
+    last_idx[-1] = length - 1
+    comp = np.repeat(np.arange(n_bins, dtype=np.int64), last_idx - first_idx + 1)
     centers = 0.5 * (m[first_idx] + m[last_idx])
     return np.ascontiguousarray(comp, dtype=np.int64), n_bins, np.ascontiguousarray(centers, dtype=np.float64)
 
@@ -301,8 +309,15 @@ def frozen(array, dtype):
 
 
 # An uncalled allele is coded -2 - row in int16 (objective.pair_code7), so a block's prepared rows, exchange rows
-# included, are bounded by the code's range.
+# included, are bounded by the code's range. Refinement further requires R_b = O(K) (check_alphabet_bound).
 LEAF_ROW_CAPACITY = 32766
+
+
+def check_alphabet_bound(rows: int, founders: int, *, context: str = "refinement") -> None:
+    """Enforce ``rows <= min(LEAF_ROW_CAPACITY, alphabet_row_limit(founders))`` so R stays O(K)."""
+    limit = min(LEAF_ROW_CAPACITY, alphabet_row_limit(founders))
+    if int(rows) > limit:
+        raise InputError(f"{context} alphabet size {int(rows)} exceeds O(K) bound {limit} for K={int(founders)}")
 
 
 def coded_leaf(panel, identity=None):
@@ -484,6 +499,7 @@ class ComponentWorkspace:
 
 __all__ = [
     "LEAF_ROW_CAPACITY",
+    "check_alphabet_bound",
     "binned_emissions",
     "coded_leaf",
     "map_hazards",

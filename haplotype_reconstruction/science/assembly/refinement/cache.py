@@ -122,6 +122,22 @@ class WindowStore:
             self._template_active[index] = cached
             return cached
 
+    def inactive_offset(self, index, a, c, fwd, bwd):
+        """Path-independent additive flank offset of inactive samples in template ``index`` ``[a, c)``."""
+        left = fwd[a]
+        if self.solver is None or left.shape[0] != int(self.solver.arrays[0].shape[0]):
+            return 0.0
+        _, inactive = self._active_samples(index, a, c)
+        if not len(inactive):
+            return 0.0
+        penalty = float(self.solver.penalty)
+        li = left[inactive]
+        ri = bwd[c][inactive]
+        m_li = np.max(li, axis=1)
+        li_cl = np.maximum(li - m_li[:, None], -penalty)
+        ri_cl = np.maximum(ri - np.max(ri, axis=1, keepdims=True), -penalty)
+        return float(np.sum(m_li + np.max(li_cl + ri_cl, axis=1)))
+
     def _effective_problem(self, index, a, c, X, fwd, bwd, *, need_inactive_offset=False):
         """Effective closed, active-sample, founder-framed signature of template `index`."""
         rows = X[:, a:c]
@@ -131,7 +147,7 @@ class WindowStore:
             order = np.arange(len(X), dtype=np.int64)
             return None, order, order, 0.0
         penalty = float(self.solver.penalty)
-        active, inactive = self._active_samples(index, a, c)
+        active, _ = self._active_samples(index, a, c)
         if len(active):
             l_sub = left[active]
             r_sub = right[active]
@@ -144,54 +160,58 @@ class WindowStore:
             l_cl = np.empty((0, left.shape[1]), np.float64)
             r_cl = np.empty((0, right.shape[1]), np.float64)
             m_l_sig = None
-        inactive_offset = 0.0
-        if need_inactive_offset and len(inactive):
-            li = left[inactive]
-            ri = right[inactive]
-            m_li = np.max(li, axis=1)
-            li_cl = np.maximum(li - m_li[:, None], -penalty)
-            ri_cl = np.maximum(ri - np.max(ri, axis=1, keepdims=True), -penalty)
-            inactive_offset = float(np.sum(m_li + np.max(li_cl + ri_cl, axis=1)))
+        inactive_offset = self.inactive_offset(index, a, c, fwd, bwd) if need_inactive_offset else 0.0
         l_sig = _snap_flank(l_cl)
         r_sig = _snap_flank(r_cl)
         order, position, states = label_frame(rows, l_sig, r_sig)
         parts_hash = digest(rows[order], l_sig[:, states], r_sig[:, states], m_l_sig)
         return parts_hash, order, position, inactive_offset
 
+    @staticmethod
+    def _s1_digest(index, a, c, X, fwd, bwd, parts_hash):
+        if parts_hash is None:
+            return digest("s1", int(index), X[:, a:c], fwd[a], bwd[c])
+        return digest("s1", int(index), parts_hash)
+
     def framed_key(self, index, a, c, X, fwd, bwd, convention):
         """(key, order, position) using closed effective flanks, active samples, and founder framing."""
-        parts_hash, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
-        if parts_hash is None:
-            return self.key(index, a, c, X, fwd, bwd, convention), order, position
-        key = digest("win", int(index), bool(convention), parts_hash)
+        key, _, order, position = self.framed_key_with_stage1(index, a, c, X, fwd, bwd, convention)
         return key, order, position
+
+    def framed_key_with_stage1(self, index, a, c, X, fwd, bwd, convention):
+        """(key, stage1_key, order, position) hashing effective flanks once for sweep >= 1 stage-1 reuse."""
+        parts_hash, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        s1_key = self._s1_digest(index, a, c, X, fwd, bwd, parts_hash)
+        if parts_hash is None:
+            return self.key(index, a, c, X, fwd, bwd, convention), s1_key, order, position
+        return digest("win", int(index), bool(convention), parts_hash), s1_key, order, position
 
     def framed_keys_both(self, index, a, c, X, fwd, bwd):
         """(key_false, key_true) computing effective flanks, founder frame, and flank hash once."""
-        parts_hash, _, _, _ = self._effective_problem(index, a, c, X, fwd, bwd)
-        if parts_hash is None:
-            return (
-                self.key(index, a, c, X, fwd, bwd, False),
-                self.key(index, a, c, X, fwd, bwd, True),
-            )
-        return (
-            digest("win", int(index), False, parts_hash),
-            digest("win", int(index), True, parts_hash),
-        )
+        k_f, k_t, _, _, _ = self.framed_keys_all(index, a, c, X, fwd, bwd)
+        return k_f, k_t
 
     def framed_keys_with_frame(self, index, a, c, X, fwd, bwd):
         """(key_false, key_true, order, position) computing effective flanks and hash once for sweep-0 reuse."""
+        k_f, k_t, _, order, position = self.framed_keys_all(index, a, c, X, fwd, bwd)
+        return k_f, k_t, order, position
+
+    def framed_keys_all(self, index, a, c, X, fwd, bwd):
+        """(key_false, key_true, stage1_key, order, position) from a single effective-problem hash."""
         parts_hash, order, position, _ = self._effective_problem(index, a, c, X, fwd, bwd)
+        s1_key = self._s1_digest(index, a, c, X, fwd, bwd, parts_hash)
         if parts_hash is None:
             return (
                 self.key(index, a, c, X, fwd, bwd, False),
                 self.key(index, a, c, X, fwd, bwd, True),
+                s1_key,
                 order,
                 position,
             )
         return (
             digest("win", int(index), False, parts_hash),
             digest("win", int(index), True, parts_hash),
+            s1_key,
             order,
             position,
         )
@@ -201,10 +221,19 @@ class WindowStore:
         parts_hash, order, position, inactive_offset = self._effective_problem(
             index, a, c, X, fwd, bwd, need_inactive_offset=True
         )
-        if parts_hash is None:
-            return digest("s1", int(index), X[:, a:c], fwd[a], bwd[c]), order, position, 0.0
-        key = digest("s1", int(index), parts_hash)
-        return key, order, position, inactive_offset
+        return self._s1_digest(index, a, c, X, fwd, bwd, parts_hash), order, position, inactive_offset
+
+    def peek_stage1(self, key):
+        """Stored stage-1 payload (privately owned) if present, else None (never claims or waits)."""
+        with self.lock:
+            self.stage1_statistics["calls"] += 1
+            entry = self.stage1_entries.get(key)
+            if entry is None:
+                return None
+            self.stage1_entries.move_to_end(key)
+            self.stage1_statistics["hits"] += 1
+            payload = entry[0]
+        return pickle.loads(payload)
 
     def claim_stage1(self, key):
         """Stored stage-1 payload (privately owned), or None (caller solves and calls release_stage1)."""
@@ -267,15 +296,18 @@ class WindowStore:
             self.statistics["evictions"] += 1
 
     def _track(self, tag, key):
-        if tag is None:
+        if tag is None or WINDOW_STORE_TRACKED_FITS <= 0:
             return
         keys = self.tracked.get(tag)
         if keys is None:
-            keys = self.tracked[tag] = []
+            # Ordered dict deduplicates tracking charges while preserving pin() insertion order.
+            keys = self.tracked[tag] = {}
             while len(self.tracked) > WINDOW_STORE_TRACKED_FITS:
                 _, old = self.tracked.popitem(last=False)
                 self.used -= WINDOW_STORE_TRACK_BYTES * len(old)
-        keys.append(key)
+        elif key in keys:
+            return
+        keys[key] = None
         self.used += WINDOW_STORE_TRACK_BYTES
         self._evict()
 
@@ -521,17 +553,7 @@ class ProposalCache:
             renamed = np.ascontiguousarray(rows[order])
             if any(int(item[3]) != k for k, item in enumerate(result)):
                 raise InvariantError("proposal cache: a held window result is not in focal order")
-            moved = []
-            for k in range(founders):
-                kind, a0, c0, _, proposal, diagnostic = result[int(order[k])]
-                moved.append((kind, a0, c0, k, proposal, diagnostic))
-            # The template's work receipt rides on its first focal's diagnostic (WindowSolver._template).
-            receipt = {name: value for name, value in result[0][5].items() if name not in _FOCAL_DIAGNOSTICS}
-            if receipt:
-                for k in range(founders):
-                    kind, a0, c0, k0, proposal, diagnostic = moved[k]
-                    focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
-                    moved[k] = (kind, a0, c0, k0, proposal, dict(focal, **receipt) if k == 0 else focal)
+            moved = _reindex_result(result, order)
             if np.array_equal(renamed, rows):
                 self._maybe_self_sym[index] = (
                     prev_fwd.get(a, self.fwd[a]),
@@ -582,7 +604,7 @@ def merge_focals(held, fresh):
     WindowSolver.solve(..., focals=..., completion=True)) in place of its own. The fresh call's template receipt is
     dropped; the held one stays on the first focal (a restated template's receipt is that of its full solve)."""
     merged = list(held)
-    receipt = {name: value for name, value in held[0][5].items() if name not in _FOCAL_DIAGNOSTICS}
+    receipt = template_receipt(held[0][5])
     for kind, a0, c0, k, proposal, diagnostic in fresh:
         if diagnostic.get("work_limit", False):
             raise InvariantError("a restated template's focal completion exhausted its work account")
@@ -591,17 +613,24 @@ def merge_focals(held, fresh):
     return merged
 
 
+def _reindex_result(result, source_indices):
+    """Reorder template ``result`` by ``source_indices``, keeping its work receipt on focal 0."""
+    if not result:
+        return []
+    receipt = template_receipt(result[0][5])
+    reordered = []
+    for new_k, src_k in enumerate(source_indices):
+        kind, a0, c0, _, proposal, diagnostic = result[int(src_k)]
+        focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
+        reordered.append((kind, a0, c0, new_k, proposal, dict(focal, **receipt) if new_k == 0 and receipt else focal))
+    return reordered
+
+
 def frame_window_result(result, order):
     """Reorder a WindowSolver template result into canonical founder frame `order` for WindowStore."""
     if not result:
         return ([], ())
-    receipt = {name: value for name, value in result[0][5].items() if name not in _FOCAL_DIAGNOSTICS}
-    framed = []
-    for f_idx, orig_k in enumerate(order):
-        kind, a0, c0, _, proposal, diagnostic = result[int(orig_k)]
-        focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
-        framed.append((kind, a0, c0, f_idx, proposal, dict(focal, **receipt) if f_idx == 0 else focal))
-    return framed, tuple(int(x) for x in order)
+    return _reindex_result(result, order), tuple(int(x) for x in order)
 
 
 def unframe_window_result(payload, order, position):
@@ -614,13 +643,7 @@ def unframe_window_result(payload, order, position):
     framed, stored_order = payload
     if not framed:
         return [], ()
-    receipt = {name: value for name, value in framed[0][5].items() if name not in _FOCAL_DIAGNOSTICS}
-    restored = []
-    for k in range(len(position)):
-        f_idx = int(position[k])
-        kind, a0, c0, _, proposal, diagnostic = framed[f_idx]
-        focal = {name: value for name, value in diagnostic.items() if name in _FOCAL_DIAGNOSTICS}
-        restored.append((kind, a0, c0, k, proposal, dict(focal, **receipt) if k == 0 else focal))
+    restored = _reindex_result(framed, position)
     if tuple(int(x) for x in order) == stored_order:
         return restored, ()
     flagged = tuple(k for k, item in enumerate(restored) if item[5].get("seeded_tie", False))

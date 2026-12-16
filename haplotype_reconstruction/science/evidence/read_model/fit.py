@@ -992,7 +992,10 @@ def _fit_sample(task, depth, alt, shared: ReadModelFit, prior=None):
     variance), effects of zero prior variance stay at the prior mean.
     """
     index, counts = task
-    vector_in = shared.local()[index].copy()
+    vector_in = np.array(
+        (shared.error_logit[index], shared.balance_logit[index], shared.mixing[index, 0], shared.mixing[index, 1]),
+        dtype=np.float64,
+    )
     if counts.sum() == 0:
         # With no training reads the normal prior is the entire objective: use its mode,
         # including exactly pooled (zero-variance) effects.

@@ -105,6 +105,7 @@ _OVERLOADS = overload_table(
         "_link_messages_fused": "f64[3], i64[1]*2, i64[2], i64, f64[2]*2, i64, i64[1], i64, f64[1]",
         "_relabelled_emissions": "f64[3], i64[1]*3, i64[2], i64",
         "_stacked_relabelled_emissions": "f64[3], i64[1]*3, i64[3], i64",
+        "_score_link_pairs": "f64[2], i64, f64[1]*2, f64[2], i64[2], f64[1]*4, i64[2], i64",
         "_add_link_transposition_gains": "f64[2], f64[3], i64[1], i64[2], i64[1]*4, f64[3]*2, b[1], i64[2], i64",
     }
 )
@@ -271,6 +272,152 @@ def _stacked_relabelled_emissions(part_emissions, samples, part_bin, part_segmen
     return result
 
 
+@kernel(overloads=_OVERLOADS["_score_link_pairs"], cache=True, nogil=True)
+def _score_link_pairs(
+    total, link, left, right, top_v, top_c, l_row_max, r_row_max, l_col_max, r_col_max, pairs, n_states,
+):
+    """Accumulate one eligible sample's exact transposition gains at ``link`` into ``total[link, :]``."""
+    n_pairs = pairs.shape[0]
+    identity = -np.inf
+    best_r = -1
+    best_c = -1
+    for c in range(n_states):
+        l_col_max[c] = -np.inf
+        r_col_max[c] = -np.inf
+    sym = True
+    for r in range(n_states):
+        base = r * n_states
+        v0 = -np.inf
+        v1 = -np.inf
+        v2 = -np.inf
+        c0 = -1
+        c1 = -1
+        c2 = -1
+        lm = -np.inf
+        rm = -np.inf
+        for c in range(n_states):
+            lv = left[base + c]
+            rv = right[base + c]
+            if lv > lm:
+                lm = lv
+            if rv > rm:
+                rm = rv
+            if lv > l_col_max[c]:
+                l_col_max[c] = lv
+            if rv > r_col_max[c]:
+                r_col_max[c] = rv
+            if sym and c > r:
+                alt_idx = c * n_states + r
+                if left[alt_idx] != lv or right[alt_idx] != rv:
+                    sym = False
+            val = lv + rv
+            if val > v0:
+                v2 = v1
+                c2 = c1
+                v1 = v0
+                c1 = c0
+                v0 = val
+                c0 = c
+            elif val > v1:
+                v2 = v1
+                c2 = c1
+                v1 = val
+                c1 = c
+            elif val > v2:
+                v2 = val
+                c2 = c
+        top_v[r, 0] = v0
+        top_v[r, 1] = v1
+        top_v[r, 2] = v2
+        top_c[r, 0] = c0
+        top_c[r, 1] = c1
+        top_c[r, 2] = c2
+        l_row_max[r] = lm
+        r_row_max[r] = rm
+        if v0 > identity:
+            identity = v0
+            best_r = r
+            best_c = c0
+    for pair in range(n_pairs):
+        a = pairs[pair, 0]
+        b = pairs[pair, 1]
+        ub_ab = l_row_max[a] + r_row_max[b]
+        ub_ba = l_row_max[b] + r_row_max[a]
+        if not sym:
+            ub_cab = l_col_max[a] + r_col_max[b]
+            ub_cba = l_col_max[b] + r_col_max[a]
+        else:
+            ub_cab = -np.inf
+            ub_cba = -np.inf
+        if best_r != a and best_r != b and best_c != a and best_c != b:
+            swapped = identity
+            if ub_ab <= swapped and ub_ba <= swapped and ub_cab <= swapped and ub_cba <= swapped:
+                continue
+        else:
+            swapped = -np.inf
+            for r in range(n_states):
+                if r == a or r == b:
+                    continue
+                if top_v[r, 0] <= swapped:
+                    continue
+                cc = top_c[r, 0]
+                if cc != a and cc != b:
+                    swapped = top_v[r, 0]
+                else:
+                    cc = top_c[r, 1]
+                    if cc != a and cc != b:
+                        if top_v[r, 1] > swapped:
+                            swapped = top_v[r, 1]
+                    else:
+                        cc = top_c[r, 2]
+                        if cc >= 0 and top_v[r, 2] > swapped:
+                            swapped = top_v[r, 2]
+        a_base = a * n_states
+        b_base = b * n_states
+        if ub_ab > swapped:
+            val = left[a_base + a] + right[b_base + b]
+            if val > swapped:
+                swapped = val
+            val = left[a_base + b] + right[b_base + a]
+            if val > swapped:
+                swapped = val
+            for col in range(n_states):
+                if col == a or col == b:
+                    continue
+                val = left[a_base + col] + right[b_base + col]
+                if val > swapped:
+                    swapped = val
+        if ub_ba > swapped:
+            val = left[b_base + a] + right[a_base + b]
+            if val > swapped:
+                swapped = val
+            val = left[b_base + b] + right[a_base + a]
+            if val > swapped:
+                swapped = val
+            for col in range(n_states):
+                if col == a or col == b:
+                    continue
+                val = left[b_base + col] + right[a_base + col]
+                if val > swapped:
+                    swapped = val
+        if not sym:
+            if ub_cab > swapped:
+                for r in range(n_states):
+                    if r == a or r == b:
+                        continue
+                    val = left[r * n_states + a] + right[r * n_states + b]
+                    if val > swapped:
+                        swapped = val
+            if ub_cba > swapped:
+                for r in range(n_states):
+                    if r == a or r == b:
+                        continue
+                    val = left[r * n_states + b] + right[r * n_states + a]
+                    if val > swapped:
+                        swapped = val
+        total[link, pair] += swapped - identity
+
+
 @kernel(overloads=_OVERLOADS["_add_link_transposition_gains"], cache=True, parallel=True, nogil=True)
 def _add_link_transposition_gains(
     total,
@@ -287,20 +434,57 @@ def _add_link_transposition_gains(
     pairs,
     n_states,
 ):
-    """Fused link-score assembly and transposition-gain accumulation in ~32 KB thread-local buffers.
+    """Fused link-score assembly and transposition-gain accumulation in bounded thread-local buffers.
 
     A22-P1: replaces O(S^2 log S) argsort per (link, sample) with per-row top-3, O(1) unaffected-max
     when the global optimum avoids {a, b}, row/col upper-bound pruning, and symmetric strip halving when
-    left & right are track-symmetric. Exact on both symmetric and asymmetric inputs.
+    left & right are track-symmetric. Consecutive links sharing one bin/part range with monotone segment
+    order share a running prefix sum and a two-level O(sqrt(k_p) S^2) suffix sum (no subtraction, safe on
+    -inf), avoiding O(N S^2 sum m_b^2) work in multi-link bins. Exact on both symmetric and asymmetric inputs.
     """
     n_samples, n_diplotypes, _ = part_emissions.shape
     n_links = len(link_slot)
     n_pairs = pairs.shape[0]
-    for link in prange(n_links):
-        slot = link_slot[link]
-        l_seg = link_segment[link]
-        p_first = link_first_part[link]
-        p_stop = link_stop_part[link]
+    if n_links == 0 or n_pairs == 0 or n_samples == 0:
+        return
+
+    run_starts = np.empty(n_links + 1, dtype=np.int64)
+    n_runs = np.int64(0)
+    i = np.int64(0)
+    while i < n_links:
+        run_starts[n_runs] = i
+        n_runs += 1
+        slot = link_slot[i]
+        pf = link_first_part[i]
+        ps = link_stop_part[i]
+        j = i + 1
+        while (
+            j < n_links
+            and link_slot[j] == slot
+            and link_first_part[j] == pf
+            and link_stop_part[j] == ps
+            and link_segment[j] >= link_segment[j - 1]
+        ):
+            j += 1
+        if j - i > 1 and ps - pf > 1:
+            parts_sorted = True
+            for p in range(pf + 1, ps):
+                if part_segment[p] < part_segment[p - 1]:
+                    parts_sorted = False
+                    break
+            if not parts_sorted:
+                for k in range(i + 1, j):
+                    run_starts[n_runs] = k
+                    n_runs += 1
+        i = j
+    run_starts[n_runs] = n_links
+
+    for run in prange(n_runs):
+        r_lo = run_starts[run]
+        r_hi = run_starts[run + 1]
+        slot = link_slot[r_lo]
+        p_first = link_first_part[r_lo]
+        p_stop = link_stop_part[r_lo]
         left = np.empty(n_diplotypes)
         right = np.empty(n_diplotypes)
         top_v = np.empty((n_states, 3))
@@ -309,158 +493,107 @@ def _add_link_transposition_gains(
         r_row_max = np.empty(n_states)
         l_col_max = np.empty(n_states)
         r_col_max = np.empty(n_states)
-        for sample in range(n_samples):
-            if not eligible[sample]:
-                continue
-            for state in range(n_diplotypes):
-                left[state] = forward[sample, slot, state]
-                right[state] = backward[sample, slot, state]
-            for part in range(p_first, p_stop):
-                segment = part_segment[part]
-                if segment < l_seg:
+        k_p = p_stop - p_first
+        if r_hi - r_lo == 1 or k_p == 0:
+            for sample in range(n_samples):
+                if not eligible[sample]:
+                    continue
+                for lk in range(r_lo, r_hi):
+                    l_seg = link_segment[lk]
                     for state in range(n_diplotypes):
-                        left[state] += part_emissions[sample, state_maps[segment, state], part]
-                else:
-                    for state in range(n_diplotypes):
-                        right[state] += part_emissions[sample, state_maps[segment, state], part]
-            identity = -np.inf
-            best_r = -1
-            best_c = -1
-            for c in range(n_states):
-                l_col_max[c] = -np.inf
-                r_col_max[c] = -np.inf
-            sym = True
-            for r in range(n_states):
-                base = r * n_states
-                v0 = -np.inf
-                v1 = -np.inf
-                v2 = -np.inf
-                c0 = -1
-                c1 = -1
-                c2 = -1
-                lm = -np.inf
-                rm = -np.inf
-                for c in range(n_states):
-                    lv = left[base + c]
-                    rv = right[base + c]
-                    if lv > lm:
-                        lm = lv
-                    if rv > rm:
-                        rm = rv
-                    if lv > l_col_max[c]:
-                        l_col_max[c] = lv
-                    if rv > r_col_max[c]:
-                        r_col_max[c] = rv
-                    if sym and c > r:
-                        alt_idx = c * n_states + r
-                        if left[alt_idx] != lv or right[alt_idx] != rv:
-                            sym = False
-                    val = lv + rv
-                    if val > v0:
-                        v2 = v1
-                        c2 = c1
-                        v1 = v0
-                        c1 = c0
-                        v0 = val
-                        c0 = c
-                    elif val > v1:
-                        v2 = v1
-                        c2 = c1
-                        v1 = val
-                        c1 = c
-                    elif val > v2:
-                        v2 = val
-                        c2 = c
-                top_v[r, 0] = v0
-                top_v[r, 1] = v1
-                top_v[r, 2] = v2
-                top_c[r, 0] = c0
-                top_c[r, 1] = c1
-                top_c[r, 2] = c2
-                l_row_max[r] = lm
-                r_row_max[r] = rm
-                if v0 > identity:
-                    identity = v0
-                    best_r = r
-                    best_c = c0
-            for pair in range(n_pairs):
-                a = pairs[pair, 0]
-                b = pairs[pair, 1]
-                ub_ab = l_row_max[a] + r_row_max[b]
-                ub_ba = l_row_max[b] + r_row_max[a]
-                if not sym:
-                    ub_cab = l_col_max[a] + r_col_max[b]
-                    ub_cba = l_col_max[b] + r_col_max[a]
-                else:
-                    ub_cab = -np.inf
-                    ub_cba = -np.inf
-                if best_r != a and best_r != b and best_c != a and best_c != b:
-                    swapped = identity
-                    if ub_ab <= swapped and ub_ba <= swapped and ub_cab <= swapped and ub_cba <= swapped:
-                        continue
-                else:
-                    swapped = -np.inf
-                    for r in range(n_states):
-                        if r == a or r == b:
-                            continue
-                        if top_v[r, 0] <= swapped:
-                            continue
-                        cc = top_c[r, 0]
-                        if cc != a and cc != b:
-                            swapped = top_v[r, 0]
+                        left[state] = forward[sample, slot, state]
+                        right[state] = backward[sample, slot, state]
+                    for part in range(p_first, p_stop):
+                        segment = part_segment[part]
+                        if segment < l_seg:
+                            for state in range(n_diplotypes):
+                                left[state] += part_emissions[sample, state_maps[segment, state], part]
                         else:
-                            cc = top_c[r, 1]
-                            if cc != a and cc != b:
-                                if top_v[r, 1] > swapped:
-                                    swapped = top_v[r, 1]
-                            else:
-                                cc = top_c[r, 2]
-                                if cc >= 0 and top_v[r, 2] > swapped:
-                                    swapped = top_v[r, 2]
-                a_base = a * n_states
-                b_base = b * n_states
-                if ub_ab > swapped:
-                    val = left[a_base + a] + right[b_base + b]
-                    if val > swapped:
-                        swapped = val
-                    val = left[a_base + b] + right[b_base + a]
-                    if val > swapped:
-                        swapped = val
-                    for col in range(n_states):
-                        if col == a or col == b:
-                            continue
-                        val = left[a_base + col] + right[b_base + col]
-                        if val > swapped:
-                            swapped = val
-                if ub_ba > swapped:
-                    val = left[b_base + a] + right[a_base + b]
-                    if val > swapped:
-                        swapped = val
-                    val = left[b_base + b] + right[a_base + a]
-                    if val > swapped:
-                        swapped = val
-                    for col in range(n_states):
-                        if col == a or col == b:
-                            continue
-                        val = left[b_base + col] + right[a_base + col]
-                        if val > swapped:
-                            swapped = val
-                if not sym:
-                    if ub_cab > swapped:
-                        for r in range(n_states):
-                            if r == a or r == b:
-                                continue
-                            val = left[r * n_states + a] + right[r * n_states + b]
-                            if val > swapped:
-                                swapped = val
-                    if ub_cba > swapped:
-                        for r in range(n_states):
-                            if r == a or r == b:
-                                continue
-                            val = left[r * n_states + b] + right[r * n_states + a]
-                            if val > swapped:
-                                swapped = val
-                total[link, pair] += swapped - identity
+                            for state in range(n_diplotypes):
+                                right[state] += part_emissions[sample, state_maps[segment, state], part]
+                    _score_link_pairs(
+                        total, np.int64(lk), left, right, top_v, top_c,
+                        l_row_max, r_row_max, l_col_max, r_col_max, pairs, n_states,
+                    )
+        else:
+            blk = np.int64(64)
+            root = np.int64(math.sqrt(float(k_p))) + 1
+            if root > blk:
+                blk = root
+            n_blk = (k_p + blk - 1) // blk
+            block_suf = np.empty((n_blk + 1, n_diplotypes))
+            suf_local = np.empty((blk + 1, n_diplotypes))
+            for sample in range(n_samples):
+                if not eligible[sample]:
+                    continue
+                for c in range(n_blk):
+                    b_lo = p_first + c * blk
+                    b_hi = b_lo + blk
+                    if b_hi > p_stop:
+                        b_hi = p_stop
+                    for state in range(n_diplotypes):
+                        block_suf[c, state] = 0.0
+                    for part in range(b_lo, b_hi):
+                        seg = part_segment[part]
+                        for state in range(n_diplotypes):
+                            block_suf[c, state] += part_emissions[sample, state_maps[seg, state], part]
+                for state in range(n_diplotypes):
+                    block_suf[n_blk, state] = backward[sample, slot, state]
+                    left[state] = forward[sample, slot, state]
+                for c in range(n_blk - 1, -1, -1):
+                    for state in range(n_diplotypes):
+                        block_suf[c, state] += block_suf[c + 1, state]
+                lk = r_lo
+                p_cur = p_first
+                p_cut = p_first
+                for c in range(n_blk):
+                    if lk >= r_hi:
+                        break
+                    b_lo = p_first + c * blk
+                    b_hi = b_lo + blk
+                    if b_hi > p_stop:
+                        b_hi = p_stop
+                    b_len = b_hi - b_lo
+                    is_last = c == n_blk - 1
+                    while p_cut < p_stop and part_segment[p_cut] < link_segment[lk]:
+                        p_cut += 1
+                    if not is_last and p_cut >= b_hi:
+                        while p_cur < b_hi:
+                            seg = part_segment[p_cur]
+                            for state in range(n_diplotypes):
+                                left[state] += part_emissions[sample, state_maps[seg, state], p_cur]
+                            p_cur += 1
+                        continue
+                    for state in range(n_diplotypes):
+                        suf_local[b_len, state] = block_suf[c + 1, state]
+                    for t in range(b_len - 1, -1, -1):
+                        part = b_lo + t
+                        seg = part_segment[part]
+                        for state in range(n_diplotypes):
+                            suf_local[t, state] = (
+                                suf_local[t + 1, state] + part_emissions[sample, state_maps[seg, state], part]
+                            )
+                    while lk < r_hi:
+                        while p_cut < p_stop and part_segment[p_cut] < link_segment[lk]:
+                            p_cut += 1
+                        if not is_last and p_cut >= b_hi:
+                            break
+                        while p_cur < p_cut:
+                            seg = part_segment[p_cur]
+                            for state in range(n_diplotypes):
+                                left[state] += part_emissions[sample, state_maps[seg, state], p_cur]
+                            p_cur += 1
+                        _score_link_pairs(
+                            total, np.int64(lk), left, suf_local[p_cut - b_lo], top_v, top_c,
+                            l_row_max, r_row_max, l_col_max, r_col_max, pairs, n_states,
+                        )
+                        lk += 1
+                    if lk < r_hi:
+                        while p_cur < b_hi:
+                            seg = part_segment[p_cur]
+                            for state in range(n_diplotypes):
+                                left[state] += part_emissions[sample, state_maps[seg, state], p_cur]
+                            p_cur += 1
 
 
 def _is_read_builder(builder) -> bool:
@@ -787,18 +920,31 @@ def _relabel_linked(
     n_bins = bins.n_bins
     n_samples = likelihoods.shape[0]
 
-    # Split painting bins at link points; part emissions use the painting's own kernel.
-    link_sites = np.asarray([first for first, _ in links], dtype=np.int64)
-    part_starts, part_stops, part_bins = [], [], []
-    for bin_index, (start, stop) in enumerate(zip(bins.starts, bins.stops, strict=True)):
-        cuts = link_sites[(link_sites > start) & (link_sites < stop)]
-        for left, right in zip(np.r_[start, cuts], np.r_[cuts, stop], strict=True):
-            part_starts.append(left)
-            part_stops.append(right)
+    # Split painting bins at link points with a single two-pointer scan; part emissions use the painting's own kernel.
+    link_list = [int(first) for first, _ in links]
+    link_sites = np.asarray(link_list, dtype=np.int64)
+    n_links = len(link_list)
+    part_starts, part_stops, part_bins, part_segments = [], [], [], []
+    lp = 0
+    for bin_index, (start, stop) in enumerate(zip(bins.starts.tolist(), bins.stops.tolist(), strict=True)):
+        while lp < n_links and link_list[lp] <= start:
+            lp += 1
+        prev = start
+        while lp < n_links and link_list[lp] < stop:
+            cut = link_list[lp]
+            part_starts.append(prev)
+            part_stops.append(cut)
             part_bins.append(bin_index)
+            part_segments.append(lp)
+            prev = cut
+            lp += 1
+        part_starts.append(prev)
+        part_stops.append(stop)
+        part_bins.append(bin_index)
+        part_segments.append(lp)
     part_start = np.asarray(part_starts, dtype=np.int64)
     part_bin = np.asarray(part_bins, dtype=np.int64)
-    part_segment = np.searchsorted(link_sites, part_start, side="right").astype(np.int64)
+    part_segment = np.asarray(part_segments, dtype=np.int64)
     size = max(1, int(batch))
     # when the budget cannot keep every batch's part emissions, the component's selected evidence is
     # read once into a compact resident copy (codes and dictionaries, far smaller than the emissions) charged to the
@@ -876,7 +1022,8 @@ def _relabel_linked(
     # A link's messages live at the bin holding its first right-hand site.
     bin_of_site = np.repeat(np.arange(n_bins, dtype=np.int64), bins.stops - bins.starts)
     link_bin = bin_of_site[link_sites]
-    slot_bins = np.unique(link_bin)
+    # link_bin is non-decreasing (links are strictly ascending in selected-site order).
+    slot_bins = link_bin[np.r_[True, link_bin[1:] != link_bin[:-1]]]
     slot_of_bin = np.full(n_bins, -1, dtype=np.int64)
     slot_of_bin[slot_bins] = np.arange(len(slot_bins))
     link_slot = slot_of_bin[link_bin]
@@ -907,11 +1054,19 @@ def _relabel_linked(
         track in state ``first`` left of the link and ``second`` right of it, or the reverse, across flanks of
         max(2 bins, >= label_continuity_direction_morgans) bounded by reference_window_max_bp in coldspots."""
         forward = reverse = 0
+        n_winners = len(winners)
+        if not n_winners:
+            return 0, 0
         low, high = direction_flank_bins(link_bin, bin_morgans, bin_centers, direction_morgans, direction_max_bp)
-        for start, stop in spans:
-            rows = winners[(winners >= start) & (winners < stop)] - start
-            if not len(rows):
-                continue
+        # winners is strictly ascending (from np.flatnonzero) and spans partition [0, n_samples) in step ``size``.
+        w_pos = 0
+        while w_pos < n_winners:
+            start, stop = spans[int(winners[w_pos]) // size]
+            w_end = w_pos + 1
+            while w_end < n_winners and int(winners[w_end]) < stop:
+                w_end += 1
+            rows = np.ascontiguousarray(winners[w_pos:w_end] - start, dtype=np.int64)
+            w_pos = w_end
             emissions = _relabelled_emissions(
                 samples.part_emissions(start, stop), rows, part_bin, part_segment, maps, n_bins
             )
@@ -978,23 +1133,39 @@ def _relabel_linked(
     # exchange can move every call of a row into the other row (both classes keep their rows, the alphabet of error
     # states changes), which the model fixed before the search does not describe: such candidates are not accepted.
     # called_in[c, g] = the original class c is called at a selected site of segment g (between consecutive links).
-    segment_of_site = np.searchsorted(link_sites, np.arange(len(site_indices)), side="right")
+    segment_marks = np.zeros(len(site_indices), dtype=np.int64)
+    segment_marks[link_sites] = 1
+    segment_of_site = np.cumsum(segment_marks)
     called_in = np.zeros((n_states, len(links) + 1), dtype=np.bool_)
     for index in range(states.n_classes):
         called = np.flatnonzero(states.named_alleles[index] >= 0)
-        called_in[index, np.unique(segment_of_site[called])] = True
+        if len(called):
+            called_in[index, segment_of_site[called]] = True
+    # cur_called[g, label] = current label is called in segment g; prefix counts decide capability changes in O(1)
+    # without copying perms. Initially perms[g, label] == label.
+    cur_called = np.ascontiguousarray(called_in.T)
+    called_prefix = np.cumsum(cur_called, axis=0, dtype=np.int64)
+    cap_reject_sentinel = (
+        False,
+        np.zeros(0, dtype=np.int64),
+        np.zeros(0, dtype=np.int64),
+        np.zeros(0, dtype=np.int64),
+    )
 
-    def anchored_under(trial_perms, labels):
-        return tuple(bool(np.any(called_in[trial_perms[:, label], np.arange(len(links) + 1)])) for label in labels)
+    def capability_unchanged(pair: int, link: int) -> bool:
+        first, second = int(pairs[pair, 0]), int(pairs[pair, 1])
+        pf = int(called_prefix[link, first])
+        ps = int(called_prefix[link, second])
+        tf = int(called_prefix[-1, first])
+        ts = int(called_prefix[-1, second])
+        return ((pf + (ts - ps)) > 0) == (tf > 0) and ((ps + (tf - pf)) > 0) == (ts > 0)
 
-    def transposed(perms, key):
-        """(trial labelling, its capability is unchanged) of the relabelling ``key`` = (pair, link), for the
-        look-ahead (evaluate states the same test where a candidate is checked)."""
+    def make_trial(perms, key):
         pair, link = key
-        first, second = (int(value) for value in pairs[pair])
+        first, second = int(pairs[pair, 0]), int(pairs[pair, 1])
         trial = perms.copy()
         trial[link + 1 :, [first, second]] = trial[link + 1 :, [second, first]]
-        return trial, anchored_under(trial, (first, second)) == anchored_under(perms, (first, second))
+        return trial
 
     def decoded_changes(trials, current):
         """Painted-switch changes of every trial labelling against ``current``; each batch's part emissions are
@@ -1036,6 +1207,7 @@ def _relabel_linked(
     maximum_loser_ratio = config.label_continuity_maximum_loser_ratio
     checked = 0
     budget = int(config.label_continuity_check_budget)
+    max_moves = int(config.label_continuity_max_moves)
     budget_reached = False
     moves: list[RelabelMove] = []
     counter = ties.TieCounter()
@@ -1047,6 +1219,10 @@ def _relabel_linked(
         # Rank score gains in tie classes, keeping the leftmost equivalent link and then pair order within a
         # class; rounding does not decide equivalent placements. Accept on exact per-sample painted switches.
         flats = np.flatnonzero(total.ravel() >= minimum_gain * unit)
+        if len(moves) >= max_moves:
+            if len(flats):
+                counter.note("painting.relabel_move_budget", inside_tie=False)
+            break
         values = total.ravel()[flats]
         candidates = []
         candidate_class = []
@@ -1058,22 +1234,29 @@ def _relabel_linked(
                 values, scale=float(np.max(np.abs(values))), content=[int(flat) for flat in flats], descending=True
             )
             counter.add("painting.relabel_rank", ranked)
-            ties.census(
-                "painting.relabel_rank",
-                f"p{int(panel.positions[0])}/m{len(moves)}",
-                np.sort(values)[::-1][:8],
-                sink=census_sink,
-            )
+            if census_sink is not None:
+                top_k = min(8, len(values))
+                top_vals = np.partition(values, len(values) - top_k)[-top_k:] if len(values) > top_k else values
+                ties.census(
+                    "painting.relabel_rank",
+                    f"p{int(panel.positions[0])}/m{len(moves)}",
+                    np.sort(top_vals)[::-1],
+                    sink=census_sink,
+                )
             candidates = [divmod(int(flats[index]), len(pairs)) for index in ranked.order]
             candidate_class = [int(ranked.classes[index]) for index in ranked.order]
         class_members: dict[int, list[int]] = {}
         for index, class_id in enumerate(candidate_class):
             class_members.setdefault(class_id, []).append(index)
         leftmost: dict[tuple[int, int], int] = {}
+        ahead_leftmost: dict[tuple[int, int], int] = {}
         results: dict[tuple[int, int], tuple[bool, np.ndarray, np.ndarray, np.ndarray]] = {}
-        # Changes decoded ahead of their check (batches rebuilt per use only), and the next look-ahead width.
+        # Track capability-rejected canonical keys in a compact 1-bit-per-(link, pair) mask (no zeros(N) per reject).
+        rejected_cap = np.zeros((len(links), len(pairs)), dtype=np.bool_)
+        # Changes decoded ahead of their check (batches rebuilt per use only), next look-ahead width and scan cursor.
         ahead: dict[tuple[int, int], np.ndarray] = {}
         width = [1]
+        ahead_cursor = [0]
 
         def canonical(index, candidates=candidates, leftmost=leftmost, perms=perms):
             """(pair, link) of candidate ``index`` moved to its leftmost equivalent link (memoised along a stretch)."""
@@ -1093,63 +1276,89 @@ def _relabel_linked(
                 leftmost[(pair, point)] = target
             return pair, target
 
-        def ahead_key(index, candidates, perms=perms):
+        def ahead_key(index, candidates, perms=perms, leftmost=leftmost, ahead_leftmost=ahead_leftmost):
             """canonical(index) for the look-ahead: the same leftmost walk (single steps to their fixed point, reading
-            but never writing canonical's memo), through _lookahead_equivalent_link, so that the look-ahead's walks,
-            which only choose which candidates to decode early, stay out of the decision's own record."""
+            but never writing canonical's memo, with its own per-iteration ``ahead_leftmost`` memo), through
+            _lookahead_equivalent_link, so that the look-ahead's walks, which only choose which candidates to decode
+            early, stay out of the decision's own record."""
             link, pair = candidates[index]
+            cached = leftmost.get((pair, link))
+            if cached is not None:
+                return pair, cached
+            cached = ahead_leftmost.get((pair, link))
+            if cached is not None:
+                return pair, cached
             first, second = (int(value) for value in pairs[pair])
-            while (pair, link) not in leftmost:
+            walked = []
+            while True:
+                cur = (pair, link)
+                cached = leftmost.get(cur)
+                if cached is not None:
+                    target = cached
+                    break
+                cached = ahead_leftmost.get(cur)
+                if cached is not None:
+                    target = cached
+                    break
                 left = _lookahead_equivalent_link(
                     panel, offsets, links, perms, row_of_class, first, second, link, steps=1,
                 )
                 if left == link:
-                    return pair, link
+                    target = link
+                    break
+                walked.append(link)
                 link = left
-            return pair, leftmost[(pair, link)]
+            for point in walked:
+                ahead_leftmost[(pair, point)] = target
+            ahead_leftmost[(pair, link)] = target
+            return pair, target
 
         def evaluate(
-            key, results=results, perms=perms, current=current, ahead=ahead, width=width, candidates=candidates
+            key,
+            results=results,
+            rejected_cap=rejected_cap,
+            perms=perms,
+            current=current,
+            ahead=ahead,
+            width=width,
+            ahead_cursor=ahead_cursor,
+            candidates=candidates,
         ):
             """(acceptable, change, winners, losers) of ``key`` = (pair, link), computed once per iteration by
             re-decoding every eligible sample. For uncached batches, a miss also decodes following ranked
             candidates (1, then 2, 4, ... subject to the remaining allowance) from the same rebuilt
             emissions. Their changes wait in ``ahead`` and count as checks when evaluated."""
             nonlocal checked
+            pair, link = key
+            if rejected_cap[link, pair]:
+                return cap_reject_sentinel
             if key not in results:
-                pair, link = key
-                first, second = (int(value) for value in pairs[pair])
-                trial = perms.copy()
-                trial[link + 1 :, [first, second]] = trial[link + 1 :, [second, first]]
-                if anchored_under(trial, (first, second)) != anchored_under(perms, (first, second)):
-                    results[key] = (
-                        False,
-                        np.zeros_like(current),
-                        np.zeros(0, dtype=np.int64),
-                        np.zeros(0, dtype=np.int64),
-                    )
+                if not capability_unchanged(pair, link):
+                    rejected_cap[link, pair] = True
                     counter.note("painting.relabel_capability_change", inside_tie=False)
-                    return results[key]
+                    return cap_reject_sentinel
                 if key in ahead:
                     change = ahead.pop(key)
                 else:
-                    keys, trials = [key], [trial]
+                    keys, keys_set, trials = [key], {key}, [make_trial(perms, key)]
                     if not samples.all_kept:
                         # Waiting results reserve look-ahead allowance. An iteration has at most b charged checks
                         # and b - 1 waiting trial decodes: at most 2b - 1 physical trial decodes for b >= 1,
                         # none for b = 0. Look-ahead changes when trials run, not which checks decide a repair.
                         more = min(width[0], budget - (checked - checked_before) - len(ahead)) - 1
-                        position = index + 1
+                        position = max(index + 1, ahead_cursor[0])
                         while more > 0 and position < len(candidates):
                             other = ahead_key(position, candidates)
                             position += 1
-                            if other in results or other in ahead or other in keys:
+                            if other in results or rejected_cap[other[1], other[0]] or other in ahead or other in keys_set:
                                 continue
-                            other_trial, other_same = transposed(perms, other)
-                            if other_same:
+                            if capability_unchanged(other[0], other[1]):
                                 keys.append(other)
-                                trials.append(other_trial)
+                                keys_set.add(other)
+                                trials.append(make_trial(perms, other))
                                 more -= 1
+                        if position > ahead_cursor[0]:
+                            ahead_cursor[0] = position
                         width[0] *= 2
                     changes = decoded_changes(trials, current)
                     change = changes[0]
@@ -1169,7 +1378,7 @@ def _relabel_linked(
         checked_before = checked
         while index < len(candidates):
             key = canonical(index)
-            if key not in results and checked - checked_before >= budget:
+            if key not in results and not rejected_cap[key[1], key[0]] and checked - checked_before >= budget:
                 # Ranked checks and tied-peer checks share the per-iteration budget.
                 budget_reached = True
                 break
@@ -1182,8 +1391,13 @@ def _relabel_linked(
             undecided = [False]
 
             def exhausted(
-                other, undecided=undecided, checked_before=checked_before, candidates=candidates,
-                leftmost=leftmost, results=results, perms=perms,
+                other,
+                undecided=undecided,
+                checked_before=checked_before,
+                candidates=candidates,
+                leftmost=leftmost,
+                results=results,
+                rejected_cap=rejected_cap,
             ):
                 """Whether a peer needs a charged check beyond the budget.
 
@@ -1195,7 +1409,11 @@ def _relabel_linked(
                     return False
                 link, pair = candidates[other]
                 peer = (pair, leftmost[(pair, link)])
-                undecided[0] = peer not in results and transposed(perms, peer)[1]
+                undecided[0] = (
+                    peer not in results
+                    and not rejected_cap[peer[1], peer[0]]
+                    and capability_unchanged(peer[0], peer[1])
+                )
                 return undecided[0]
 
             if any(canonical(other) != key and (exhausted(other) or evaluate(canonical(other))[0])
@@ -1226,6 +1444,9 @@ def _relabel_linked(
         )
         perms = perms.copy()
         perms[link + 1 :, [first, second]] = perms[link + 1 :, [second, first]]
+        cur_called[link + 1 :, [first, second]] = cur_called[link + 1 :, [second, first]]
+        called_prefix[:, first] = np.cumsum(cur_called[:, first], dtype=np.int64)
+        called_prefix[:, second] = np.cumsum(cur_called[:, second], dtype=np.int64)
         maps = _state_maps(perms, n_states)
         current = current + change
         span = links[link][1]

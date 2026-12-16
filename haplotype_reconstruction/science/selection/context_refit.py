@@ -34,7 +34,6 @@ from ..assembly.api import (
     SitePosteriorParameters,
     build_cavity_subbins,
     cavity_carrier_weights as _carrier_weights,
-    cavity_carrier_weights_lanes as _carrier_weights_lanes,
     cavity_emission_grid as _emission_grid,
     cavity_workspace_bytes,
     cavity_zipper_unmask,
@@ -617,10 +616,18 @@ def refit_tasks(
     redraw_rate = parameters.model.redraw_rate_per_morgan
     first_positions = np.array([panel.positions[0] for panel in panels])
     last_positions = np.array([panel.positions[-1] for panel in panels])
+    blocks_sorted = len(first_positions) <= 1 or bool(
+        np.all(first_positions[1:] >= first_positions[:-1]) and np.all(last_positions[1:] >= last_positions[:-1])
+    )
     tasks, skipped = [], 0
     for index, component in enumerate(components):
         positions = np.asarray(component.positions)
-        members = np.flatnonzero((first_positions >= positions[0]) & (last_positions <= positions[-1]))
+        if blocks_sorted and len(positions) > 0:
+            lo = int(np.searchsorted(first_positions, positions[0], side="left"))
+            hi = int(np.searchsorted(last_positions, positions[-1], side="right"))
+            members = np.arange(lo, hi, dtype=np.intp)
+        else:
+            members = np.flatnonzero((first_positions >= positions[0]) & (last_positions <= positions[-1]))
         if not len(members):
             continue
         if not np.array_equal(np.concatenate([panels[int(b)].positions for b in members]), positions):

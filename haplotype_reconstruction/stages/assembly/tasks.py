@@ -12,7 +12,9 @@ if TYPE_CHECKING:
     from ...core.ties import TieSettings
 
 from ...core.errors import SettingsError
-from ..framework import Expansion, Task, RecordKey, ResourceRequest
+from ..framework import (
+    Expansion, RecordKey, ResourceRequest, Task, TaskKey, gather_expansion, receipt_if_present, require_receipt,
+)
 from ..context import StageRun
 from ..inputs.products import task_inputs
 from ..inputs.chain import _chain_evidence, _CHAIN_INPUTS
@@ -78,10 +80,9 @@ def _publication_result(root, contig, round_name, shared_keys: tuple[str, ...] =
 
     try:
         _release_shared_keys(shared_keys)
-        reader, store = task_inputs(root)
+        reader, _store = task_inputs(root)
         request = reader.request(records, "assembly", contig, round_name=round_name)
-        reader.require_receipt(request, contig)
-        return {RecordKey(contig, request.key): request.identity}
+        return require_receipt(reader, request, contig)
     finally:
         _release_shared_keys(shared_keys)
 
@@ -97,26 +98,24 @@ def run(
     cores: int = 1,
 ) -> Expansion | dict[RecordKey, str]:
     """Expand one assembly context/final role from checked selected panels and founder evidence."""
-    from ...engine.graph import Expansion, Task, TaskKey
     from ...science.assembly.run import AssemblyInputs, Role
     from ..assembly.final import assembly_task, AssemblySession
     from ..assembly.join_team import task_cpu_ceiling
     from ..relatedness.working_map import working_maps
     from ..selection import records as selection_records
+    from . import records as assembly_records
 
     reader, store = task_inputs(root)
     context = None if not round_name else round_name.removeprefix("context.")
     # A role already published under the identities this run derives returns the receipt its gather
     # (_publication_result) would, after the same checks, instead of decoding the selected panels, building the
     # evidence view and decoding the stored product's diagnostics again.
-    from ...engine.graph import RecordKey
-    from ..assembly import records as assembly_records
-
     done = assembly_records.result_reader(
         store, reader.manifest, product="assembly", contig=contig, round_name=context
     )
-    if reader.receipt(done, contig) is not None:
-        return {RecordKey(contig, done.key): done.identity}
+    receipt = receipt_if_present(reader, done, contig)
+    if receipt is not None:
+        return receipt
     capability = assembly_records.expected(store, reader.manifest, contig=contig, round_name=context)
     previous = "l2" if context is None else "initial" if context == "l1" else "l1"
     request = selection_records.result_reader(
@@ -259,14 +258,10 @@ def run(
             ties, child_key, task_cpu_ceiling(cores), storage=storage, gap_refit=gap_refit,
         )
         child = assembly_task(session)
-        gather = Task(
-            TaskKey("assembly", "published", contig, round_name),
-            _publication_result,
-            (root, contig, context, tuple(shared_keys.values())),
-            depends_on=(child.key,),
-            affinity=contig,
+        return gather_expansion(
+            (child,), TaskKey("assembly", "published", contig, round_name), _publication_result,
+            (root, contig, context, tuple(shared_keys.values())), affinity=contig,
         )
-        return Expansion((child,), gather)
     except BaseException:
         _release_shared_keys(tuple(shared_keys.values()))
         raise

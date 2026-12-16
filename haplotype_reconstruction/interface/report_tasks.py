@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,11 +16,19 @@ if TYPE_CHECKING:
     from ..contracts.recombination import RecombinationMap
     from ..results.reader import Results
 
-_RECORD_FILE_CACHE: dict[
-    tuple[str, tuple[int, int], tuple[int, int] | None],
-    tuple[frozenset[str], dict[str, dict[str, float]]],
-] = {}
+_RECORD_FILE_CACHE_MAX = 1024
+_RECORD_FILE_CACHE: OrderedDict[
+    str,
+    tuple[
+        tuple[int, int, int, int],
+        tuple[int, int, int, int] | None,
+        int,
+        frozenset[str],
+        dict[str, dict[str, float]],
+    ],
+] = OrderedDict()
 _RECORD_FILE_CACHE_LOCK = threading.Lock()
+_SKIP_STATES = frozenset({"failed", "deferred", "expanded"})
 
 
 def _map_output(function, items):
@@ -29,40 +38,96 @@ def _map_output(function, items):
     return current_budget().thread_map(function, items, label="independent output writers")
 
 
+def _ingest_task_log(tasks_path: Path, start_offset: int, by_stage: dict[str, dict[str, float]]) -> int | None:
+    """Stream complete JSONL lines from ``start_offset``, skipping non-contig entries; return next byte offset."""
+    consumed = start_offset
+    try:
+        with tasks_path.open("rb") as handle:
+            if start_offset:
+                handle.seek(start_offset)
+            while True:
+                line = handle.readline()
+                if not line:
+                    break
+                next_pos = consumed + len(line)
+                if b"contig" in line:
+                    try:
+                        task = json.loads(line)
+                    except json.JSONDecodeError:
+                        # Leave a partly written trailing line unconsumed until flushed; re-raise mid-file errors.
+                        if handle.read(1):
+                            raise
+                        break
+                    if task.get("state") not in _SKIP_STATES:
+                        key = task["key"]
+                        if key.get("unit") == "contig":
+                            value = task.get("wall_seconds")
+                            if isinstance(value, (float, int)) and not isinstance(value, bool):
+                                by_stage.setdefault(key["stage"], {})[key["scope"]] = float(value)
+                elif not line.endswith(b"\n"):
+                    # Wait for newline before advancing past a partial line that could later contain "contig".
+                    break
+                consumed = next_pos
+    except FileNotFoundError:
+        by_stage.clear()
+        return None
+    return consumed
+
+
 def _record_complete_seconds(path: Path) -> tuple[frozenset[str], dict[str, dict[str, float]]]:
-    """Parse completed per-contig task wall_seconds from one invocation record, cached by file stats."""
-    from ..engine.records import record_tasks, task_log_path
+    """Parse completed per-contig task wall_seconds from one invocation record, cached as an incremental LRU (L-32)."""
+    from ..engine.records import _require_schema, task_log_path
 
     st = path.stat()
-    json_sig = (st.st_size, st.st_mtime_ns)
+    json_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     tasks_path = task_log_path(path)
     try:
         tst = tasks_path.stat()
-        tasks_sig: tuple[int, int] | None = (tst.st_size, tst.st_mtime_ns)
+        tasks_sig: tuple[int, int, int, int] | None = (tst.st_dev, tst.st_ino, tst.st_size, tst.st_mtime_ns)
     except OSError:
         tasks_sig = None
-    cache_key = (str(path), json_sig, tasks_sig)
+    path_key = str(path)
     with _RECORD_FILE_CACHE_LOCK:
-        cached = _RECORD_FILE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    record = json.loads(path.read_text())
+        cached = _RECORD_FILE_CACHE.get(path_key)
+        if cached is not None:
+            _RECORD_FILE_CACHE.move_to_end(path_key)
+    if cached is not None and cached[0] == json_sig:
+        if cached[1] == tasks_sig:
+            return cached[3], cached[4]
+        if (
+            cached[1] is not None
+            and tasks_sig is not None
+            and cached[1][:2] == tasks_sig[:2]
+            and tasks_sig[2] >= cached[2]
+        ):
+            by_stage = {stage: dict(vals) for stage, vals in cached[4].items()}
+            consumed_opt = _ingest_task_log(tasks_path, cached[2], by_stage)
+            if consumed_opt is None:
+                tasks_sig = None
+                consumed = 0
+            else:
+                consumed = consumed_opt
+            with _RECORD_FILE_CACHE_LOCK:
+                _RECORD_FILE_CACHE[path_key] = (json_sig, tasks_sig, consumed, cached[3], by_stage)
+                _RECORD_FILE_CACHE.move_to_end(path_key)
+                while len(_RECORD_FILE_CACHE) > _RECORD_FILE_CACHE_MAX:
+                    _RECORD_FILE_CACHE.popitem(last=False)
+            return cached[3], by_stage
+    record = _require_schema(json.loads(path.read_text()), path)
     excluded = frozenset(record.get("config", {}).get("run", {}).get("exclude_contigs", ()))
-    by_stage: dict[str, dict[str, float]] = {}
-    for task in record_tasks(path, record):
-        if task.get("state") in {"failed", "deferred", "expanded"}:
-            continue
-        key = task["key"]
-        if key.get("unit") == "contig":
-            value = task.get("wall_seconds")
-            if isinstance(value, (float, int)) and not isinstance(value, bool):
-                by_stage.setdefault(key["stage"], {})[key["scope"]] = float(value)
-    result = (excluded, by_stage)
+    by_stage = {}
+    consumed_opt = _ingest_task_log(tasks_path, 0, by_stage) if tasks_sig is not None else 0
+    if consumed_opt is None:
+        tasks_sig = None
+        consumed = 0
+    else:
+        consumed = consumed_opt
     with _RECORD_FILE_CACHE_LOCK:
-        if len(_RECORD_FILE_CACHE) >= 256:
-            _RECORD_FILE_CACHE.clear()
-        _RECORD_FILE_CACHE[cache_key] = result
-    return result
+        _RECORD_FILE_CACHE[path_key] = (json_sig, tasks_sig, consumed, excluded, by_stage)
+        _RECORD_FILE_CACHE.move_to_end(path_key)
+        while len(_RECORD_FILE_CACHE) > _RECORD_FILE_CACHE_MAX:
+            _RECORD_FILE_CACHE.popitem(last=False)
+    return excluded, by_stage
 
 
 def _task_seconds(reader: Results, stage: str) -> dict[str, float]:

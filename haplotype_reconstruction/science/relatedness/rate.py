@@ -794,19 +794,51 @@ def _exclude_inconsistent(families: list[_Family], threshold: float):
     published family ID so exclusions are invariant to input sample order."""
     keep = {item.family: item for item in families}
     dropped = {}
-    while len(keep) >= 3:
-        raw_keys = sorted(keep)
-        X_full = np.stack([keep[k].table for k in raw_keys])
-        order = _canonical_family_order(X_full)
-        keys = [raw_keys[int(i)] for i in order]
-        X = X_full[order].sum(axis=1)
+    if len(keep) < 3:
+        return [keep[k] for k in sorted(keep)], dropped
+    raw_keys = sorted(keep)
+    X_full_raw = np.stack([keep[k].table for k in raw_keys])
+    init_order = _canonical_family_order(X_full_raw)
+    keys_all = [raw_keys[int(i)] for i in init_order]
+    X_full_all = X_full_raw[init_order]
+    X_all = X_full_all.sum(axis=1)
+    own_max_all = np.asarray([float(X_all[i].max()) for i in range(len(keys_all))], dtype=np.float64)
+    fin_abs = np.where(np.isfinite(X_full_all), np.abs(X_full_all), 0.0)
+    row_max_abs = fin_abs.max(axis=tuple(range(1, fin_abs.ndim)), initial=0.0)
+    cur_max_abs = float(row_max_abs.max(initial=0.0))
+    cur_scale = 2.0 ** math.floor(math.log2(cur_max_abs)) if cur_max_abs > 0.0 else 1.0
+    alive = list(range(len(keys_all)))
+    while len(alive) >= 3:
+        X = X_all[alive]
         total = X.sum(0)
         all_finite = bool(np.isfinite(total).all())
-        lrs = np.empty(len(keys), dtype=np.float64)
-        for i in range(len(keys)):
-            loo = (total - X[i]) if all_finite else np.delete(X, i, axis=0).sum(axis=0)
+        if not all_finite:
+            is_fin = np.isfinite(X)
+            fin_vals = np.where(is_fin, X, 0.0)
+            with np.errstate(over="ignore"):
+                fin_sum = fin_vals.sum(axis=0)
+            if not np.isfinite(fin_sum).all():
+                # Exact power-of-two rescaling prevents float64 sum overflow while preserving argmax and O(F_r G_r).
+                scale_pow = math.ldexp(1.0, -len(alive).bit_length())
+                fin_vals = fin_vals * scale_pow
+                fin_sum = fin_vals.sum(axis=0)
+            nan_cnt = np.isnan(X).sum(axis=0)
+            pos_cnt = np.isposinf(X).sum(axis=0)
+            neg_cnt = np.isneginf(X).sum(axis=0)
+        lrs = np.empty(len(alive), dtype=np.float64)
+        for i in range(len(alive)):
+            xi = X[i]
+            if all_finite:
+                loo = total - xi
+            else:
+                r_nan = nan_cnt - np.isnan(xi)
+                r_pos = pos_cnt - np.isposinf(xi)
+                r_neg = neg_cnt - np.isneginf(xi)
+                loo = fin_sum - fin_vals[i]
+                bad_nan = (r_nan > 0) | ((r_pos > 0) & (r_neg > 0))
+                loo = np.where(bad_nan, np.nan, np.where(r_pos > 0, np.inf, np.where(r_neg > 0, -np.inf, loo)))
             index = np.unravel_index(int(np.argmax(loo)), loo.shape)
-            lrs[i] = float(X[i].max() - X[i][index])
+            lrs[i] = float(own_max_all[alive[i]] - xi[index])
         valid = ~np.isnan(lrs)
         if not np.any(valid):
             break
@@ -814,11 +846,19 @@ def _exclude_inconsistent(families: list[_Family], threshold: float):
         if not (best_lr > threshold):
             break
         cutoff = best_lr if math.isinf(best_lr) else best_lr - 1e-9
-        tied = np.flatnonzero(valid & (lrs >= cutoff))
-        pick = int(tied[0])
-        worst = keys[pick]
+        pick = int(np.flatnonzero(valid & (lrs >= cutoff))[0])
+        popped = alive.pop(pick)
+        worst = keys_all[popped]
         dropped[worst] = float(lrs[pick])
         del keep[worst]
+        if len(alive) >= 3 and float(row_max_abs[popped]) == cur_max_abs:
+            new_max = float(row_max_abs[alive].max(initial=0.0))
+            new_scale = 2.0 ** math.floor(math.log2(new_max)) if new_max > 0.0 else 1.0
+            if new_scale != cur_scale:
+                sub_order = _canonical_family_order(X_full_all[alive])
+                alive = [alive[int(i)] for i in sub_order]
+                cur_scale = new_scale
+            cur_max_abs = new_max
     return [keep[k] for k in sorted(keep)], dropped
 
 

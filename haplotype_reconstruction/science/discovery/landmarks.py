@@ -23,10 +23,11 @@ import numpy as np
 
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.parameters import require_int
 from haplotype_reconstruction.core.ties import rev, tie_quantum
 
 from .diagnostics import BlockDiagnostics
-from .parameters import RESIDUAL_GEOMETRY_SLACK
+from .parameters import MAX_LANDMARK_BUDGET, RESIDUAL_GEOMETRY_SLACK
 
 if TYPE_CHECKING:
     from .parameters import ResidualBirthParameters
@@ -181,21 +182,84 @@ def select(
     return _select(rows, budget, kind=kind, minimum_joint=minimum_joint, omissions=omissions, scope=scope)
 
 
+_CENTRALITY_TILE_ROWS = 256
+_CENTRALITY_EXACT_CELLS = 1 << 20
+_CENTRALITY_SKETCH_HALF_RANK = 16
+_CENTRALITY_SKETCH_SEED = 0xD15C0_2026
+
+
+def _orthonormal_basis_eigh(y: np.ndarray) -> np.ndarray | None:
+    """Return an orthonormal column basis of ``y`` via its small ``r x r`` Gram matrix."""
+    if y.shape[1] == 0:
+        return None
+    evals, evecs = np.linalg.eigh(y.T @ y)
+    top = float(evals[-1]) if len(evals) else 0.0
+    if not np.isfinite(top) or top <= 0.0:
+        return None
+    keep = evals > (1e-12 * top)
+    if not np.any(keep):
+        return None
+    return y @ (evecs[:, keep] / np.sqrt(evals[keep])[None, :])
+
+
+def _second_moment_centrality_sketch(
+    x_all: np.ndarray, weights: np.ndarray, cand: np.ndarray, inv_l2: float, half_rank: int
+) -> np.ndarray:
+    """O(U * L) deterministic row-perm-, 0/1-swap-, and mirror-invariant subspace sketch of c2.
+
+    Uses ``half_rank`` Rademacher probe columns paired with their chromosome-mirror reversals
+    (``P = [V, R V]``, total rank ``<= 2 * half_rank``), runs one Gram step ``Y = X^T W X P``,
+    orthonormalises ``Y`` jointly via its ``2r x 2r`` Gram matrix, and evaluates
+    ``x_u^T Q (Q^T X^T W X Q) Q^T x_u / L^2``. Under mirror reversal ``X -> X R``, ``Y -> R Y P_swap``
+    (column-pair swap), so ``Q Q^T -> R Q Q^T R`` and the projected quadratic form is invariant;
+    under 0/1 swap ``X -> -X``, ``Y`` is unchanged and ``X Q`` negates, leaving it invariant.
+    """
+    n_sites = x_all.shape[1]
+    rng = np.random.default_rng(_CENTRALITY_SKETCH_SEED)
+    raw = np.where(rng.integers(0, 2, size=(n_sites, half_rank), dtype=np.int8) == 0, -1.0, 1.0)
+    probes = np.concatenate((raw, raw[::-1]), axis=1)
+    y = x_all.T @ ((x_all @ probes) * weights[:, None])
+    q = _orthonormal_basis_eigh(y)
+    if q is None:
+        return np.zeros(len(cand), dtype=np.float64)
+    s_all = x_all @ q
+    g_q = (s_all.T * weights[None, :]) @ s_all
+    s_cand = s_all[cand]
+    return np.einsum("ij,ij->i", s_cand @ g_q, s_cand) * inv_l2
+
+
 def _second_moment_centrality_signed(x_all: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
     """0/1-swap and chromosome-mirror invariant second-moment centrality via BLAS:
-    ``c2[u] = (1 / R) * sum_r (<x_u, x_r> / L)^2``, where 0/1 swap negates ``x``."""
-    n_sites = x_all.shape[1]
+    ``c2[u] = (1 / R) * sum_r (<x_u, x_r> / L)^2``, where 0/1 swap negates ``x``.
+
+    Exact when ``U * L <= _CENTRALITY_EXACT_CELLS`` or ``min(U, L) <= 2 * _CENTRALITY_SKETCH_HALF_RANK``;
+    above that threshold, uses :func:`_second_moment_centrality_sketch` in ``O(U * L)`` time.
+    """
+    n_rows, n_sites = x_all.shape
     total_records = int(counts.sum())
-    if n_sites == 0 or total_records == 0:
-        return np.zeros(len(cand), dtype=np.float64)
-    x_cand = x_all[cand]
+    n_cand = len(cand)
+    if n_cand == 0 or n_sites == 0 or total_records == 0:
+        return np.zeros(n_cand, dtype=np.float64)
     weights = counts.astype(np.float64) / float(total_records)
     inv_l2 = 1.0 / float(n_sites * n_sites)
-    if n_sites <= len(x_all):
-        gram = (x_all.T * weights[None, :]) @ x_all
-        return np.einsum("ij,ij->i", x_cand @ gram, x_cand) * inv_l2
-    dots = x_cand @ x_all.T
-    return ((dots * dots) @ weights) * inv_l2
+    if n_rows * n_sites > _CENTRALITY_EXACT_CELLS and min(n_rows, n_sites) > 2 * _CENTRALITY_SKETCH_HALF_RANK:
+        return _second_moment_centrality_sketch(x_all, weights, cand, inv_l2, _CENTRALITY_SKETCH_HALF_RANK)
+    out = np.empty(n_cand, dtype=np.float64)
+    if n_sites <= n_rows:
+        gram = np.zeros((n_sites, n_sites), dtype=np.float64)
+        for start in range(0, n_rows, _CENTRALITY_TILE_ROWS):
+            stop = start + _CENTRALITY_TILE_ROWS
+            chunk = x_all[start:stop]
+            gram += (chunk.T * weights[None, start:stop]) @ chunk
+        for start in range(0, n_cand, _CENTRALITY_TILE_ROWS):
+            xc = x_all[cand[start : start + _CENTRALITY_TILE_ROWS]]
+            out[start : start + len(xc)] = np.einsum("ij,ij->i", xc @ gram, xc) * inv_l2
+        return out
+    for start in range(0, n_cand, _CENTRALITY_TILE_ROWS):
+        xc = x_all[cand[start : start + _CENTRALITY_TILE_ROWS]]
+        dots = xc @ x_all.T
+        out[start : start + len(xc)] = ((dots * dots) @ weights) * inv_l2
+    return out
 
 
 def _second_moment_centrality(unique: np.ndarray, counts: np.ndarray, cand: np.ndarray) -> np.ndarray:
@@ -234,6 +298,8 @@ def _select(rows, budget, *, kind, minimum_joint=1, omissions=None, scope="globa
 
     if kind not in ("agreement", "hamming"):
         raise ValueError(kind)
+    require_int(budget, "budget", low=1, high=MAX_LANDMARK_BUDGET, error=ValueError)
+    budget = int(budget)
     rows = np.ascontiguousarray(rows)
     shape = rows.shape[1:]
     if rows.shape[0] == 0 or rows.size == 0:
@@ -485,6 +551,7 @@ def residual_groups(
 
     from .residual_births import _cluster
 
+    require_int(budget, "budget", low=1, high=MAX_LANDMARK_BUDGET, error=ValueError)
     value = np.ascontiguousarray(hard_calls)
     key = (
         budget,

@@ -14,8 +14,8 @@ from ...engine.cpu import thread_team
 from ...science.relatedness.parameters import FamilyParameters, RateParameters
 from ...science.relatedness.rate import decide, estimate_rate
 from ...science.relatedness.run import ContigTerms, combine_with_sources, contig_terms, fit_families
-from ...store.protocol import claim
 from ...store.store import CheckpointStore
+from ..framework import claim_and_publish
 from . import families_records as records
 from .evidence_pass import EvidenceArrays, EvidenceInput, bound_inputs, evidence_pass, upstream_identities
 
@@ -65,10 +65,7 @@ def run(
         store, manifest, product="families",
         upstream=dict(upstream_identities(inputs), observation=observation_identity),
     ).identity
-    file = store.run
-    with claim(file, records.KEY, derivation) as compute:
-        if not compute:
-            return derivation
+    def _build():
         from ...engine.cpu import claim_threads
 
         def terms_of(item: EvidenceInput, evidence: EvidenceArrays) -> ContigTerms:
@@ -112,8 +109,11 @@ def run(
             rate_estimate=parameters.rate_estimate,
             parameters=rate,
         )
-        records.write(file, replace(product, rate=estimate, **sharing_record), derivation)
-    return derivation
+        return replace(product, rate=estimate, **sharing_record)
+
+    return claim_and_publish(
+        store.run, records.KEY, derivation, _build, blocking=True, writer=lambda f, _k, i, p: records.write(f, p, i)
+    )
 
 
 def run_stage(root, resolved, maps, *, reverse=False, team=1):

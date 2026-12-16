@@ -24,6 +24,8 @@ from haplotype_reconstruction.contracts.assembly import ReleaseFamily
 from haplotype_reconstruction.contracts.roles import record_field, schema_field
 from haplotype_reconstruction.core.ties import TieCounts
 
+from .state import seed_source_key
+
 
 def _plain(value):
     """A JSON-able copy (dict, list, str, int, float, bool, None) of a search record value."""
@@ -318,6 +320,17 @@ def ordered_refit_events(search, seeds):
             search.events.extend(records)
 
 
+def record_family(search, event: dict, family: dict, source: str | None = None) -> None:
+    """Append ``event`` and route ``family`` to seed or release storage under ``search.tie_lock``."""
+    seed_key = seed_source_key(source)
+    with search.tie_lock:
+        append_event(search, event, source)
+        if seed_key is not None:
+            search.seed_families.setdefault(seed_key, []).append(family)
+        else:
+            search.release_families.append(family)
+
+
 __all__ = [
     "CountCensus",
     "InitialPanel",
@@ -326,4 +339,5 @@ __all__ = [
     "join_family",
     "append_event",
     "ordered_refit_events",
+    "record_family",
 ]

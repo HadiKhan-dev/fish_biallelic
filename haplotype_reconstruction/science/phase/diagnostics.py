@@ -17,15 +17,18 @@ def phase_set_count(phased: np.ndarray, component_ids: np.ndarray, breaks: list[
     length = len(component_ids)
     edge = np.zeros(length, dtype=bool)
     edge[1:] = component_ids[1:] != component_ids[:-1]
+    valid_comp = component_ids >= 0
     count = 0
     for sample, sample_breaks in enumerate(breaks):
-        sites = phased[sample] & (component_ids >= 0)
+        sites = phased[sample] & valid_comp
         if not sites.any():
             continue
         cut = edge.copy()
-        starts = np.asarray(sorted(set(sample_breaks)), dtype=np.int64) + 1
-        cut[starts[(starts > 0) & (starts < length)]] = True
-        count += len(np.unique(np.cumsum(cut)[sites]))
+        if len(sample_breaks):
+            starts = np.asarray(sample_breaks, dtype=np.int64) + 1
+            cut[starts[(starts > 0) & (starts < length)]] = True
+        labels = np.cumsum(cut)[sites]
+        count += 1 + int(np.count_nonzero(labels[1:] != labels[:-1]))
     return count
 
 

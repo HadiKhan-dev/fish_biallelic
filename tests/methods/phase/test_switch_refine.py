@@ -1653,8 +1653,13 @@ def test_switch_refine_kernel_overloads_cover_all_compiled_signatures():
         for a1 in (hw, hr):
             contract_site_zone_meiosis(z_d, 0, pw_d, 1, 1, a0, a0, True, a1, a1, True, S)
 
+    phase_mods = {
+        "haplotype_reconstruction.science.phase.switch_refine",
+        "haplotype_reconstruction.science.phase.gauge_fb",
+        "haplotype_reconstruction.science.phase.transitions",
+    }
     for decl in declarations():
-        if decl.module != "haplotype_reconstruction.science.phase.switch_refine":
+        if decl.module not in phase_mods:
             continue
         compiled = set(decl.dispatcher.signatures)
         declared = set(decl.overloads)

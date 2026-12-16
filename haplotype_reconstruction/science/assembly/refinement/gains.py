@@ -36,6 +36,7 @@ from .objective import (
     unordered_pairs,
 )
 from .overloads import overloads_for
+from .parameters import GAIN_CARRY_BYTES, GAIN_PATCH_BYTES
 from .window import capacity, cover, locate, samples_of, site_cost, site_logs
 
 
@@ -140,7 +141,7 @@ def _exchange_sample(f, g, s, first, second, index, founders, per):
                 best = base
             else:
                 if not have_order:
-                    order = np.argsort(-terms)
+                    order = np.argsort(-terms, kind="mergesort")
                     have_order = True
                 best = -np.inf
                 for position in range(states):
@@ -207,31 +208,6 @@ def exchange_gains(f, g, parallel):
     for p in range(npairs):
         for s in range(samples):
             out[p] += per[s, p]
-    return out
-
-
-@kernel(overloads=overloads_for(__name__, "item_dosages"), cache=True, parallel=True, nogil=True)
-def item_dosages(haps, leaves, offsets, k, rows, row_start, b0, b1, first, second):
-    """Site-major pair dosages of one candidate on blocks [b0, b1): founder k's rows replaced by
-    rows[row_start + b - b0] on block b, the other founders' current alleles (haps)."""
-    states = len(first)
-    lo = offsets[b0]
-    hi = offsets[b1]
-    allele = np.empty(hi - lo, np.int16)
-    for b in range(b0, b1):
-        r = rows[row_start + b - b0]
-        leaf = leaves[b]
-        base = offsets[b]
-        for j in range(base, offsets[b + 1]):
-            allele[j - lo] = leaf[r, j - base]
-    out = np.empty((hi - lo, states), np.int8)
-    for j in prange(lo, hi):
-        for q in range(states):
-            a = first[q]
-            e = second[q]
-            out[j - lo, q] = pair_code7(
-                allele[j - lo] if a == k else haps[a, j], allele[j - lo] if e == k else haps[e, j]
-            )
     return out
 
 
@@ -573,40 +549,160 @@ def _dense_blocks_lex_focal(
 
 
 @kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _active_block_runs(first_block, end_block, blocks):
-    """Disjoint contiguous runs [run_lo[r], run_hi[r]) of blocks touched by at least one candidate."""
+def _plan_segments(first_block, end_block, any_dirty, use_dirty, blocks, states, offsets, win_cap):
+    """Partition blocks touched by active candidates into segments; return ``(seg_lo, seg_hi, cand_seg_lo, cand_seg_hi)``.
+
+    For each active non-empty candidate ``i``, ``[cand_seg_lo[i], cand_seg_hi[i])`` is the exact contiguous
+    segment span covering ``[first_block[i], end_block[i])`` (length 1 iff single-segment); inactive or empty
+    candidates receive ``(0, 0)``. Merges active intervals instead of scanning ``0..blocks-1`` so planning is
+    ``O(C + n_act log n_act + n_used + C log n_segs)`` (``O(C + n_used + C log n_segs)`` when sorted).
+    """
     count = len(first_block)
-    used = np.zeros(blocks, np.bool_)
+    cand_seg_lo = np.zeros(count, np.int64)
+    cand_seg_hi = np.zeros(count, np.int64)
+    act_lo = np.empty(count, np.int64)
+    act_hi = np.empty(count, np.int64)
+    n_act = 0
+    prev_lo = np.int64(0)
+    is_sorted = True
     for i in range(count):
-        for b in range(first_block[i], end_block[i]):
-            used[b] = True
-    run_lo = np.empty(blocks, np.int64)
-    run_hi = np.empty(blocks, np.int64)
-    n_runs = 0
-    b = 0
-    while b < blocks:
-        if not used[b]:
-            b += 1
+        if use_dirty and not any_dirty[i]:
             continue
-        run_lo[n_runs] = b
-        while b < blocks and used[b]:
-            b += 1
-        run_hi[n_runs] = b
-        n_runs += 1
-    return run_lo[:n_runs], run_hi[:n_runs]
+        s_start = first_block[i]
+        s_end = end_block[i]
+        if s_start >= s_end:
+            continue
+        if n_act > 0 and s_start < prev_lo:
+            is_sorted = False
+        prev_lo = np.int64(s_start)
+        act_lo[n_act] = s_start
+        act_hi[n_act] = s_end
+        n_act += 1
+    if n_act == 0:
+        return np.empty(0, np.int64), np.empty(0, np.int64), cand_seg_lo, cand_seg_hi
+    if not is_sorted:
+        order = np.argsort(act_lo[:n_act], kind="mergesort")
+        s_lo_arr = np.empty(n_act, np.int64)
+        s_hi_arr = np.empty(n_act, np.int64)
+        for p in range(n_act):
+            idx = order[p]
+            s_lo_arr[p] = act_lo[idx]
+            s_hi_arr[p] = act_hi[idx]
+        act_lo = s_lo_arr
+        act_hi = s_hi_arr
+    r0 = act_lo[0]
+    r1 = act_hi[0]
+    n_runs = 0
+    total_used = np.int64(0)
+    for p in range(1, n_act):
+        lo_p = act_lo[p]
+        hi_p = act_hi[p]
+        if lo_p <= r1:
+            if hi_p > r1:
+                r1 = hi_p
+        else:
+            act_lo[n_runs] = r0
+            act_hi[n_runs] = r1
+            total_used += r1 - r0
+            n_runs += 1
+            r0 = lo_p
+            r1 = hi_p
+    act_lo[n_runs] = r0
+    act_hi[n_runs] = r1
+    total_used += r1 - r0
+    n_runs += 1
+    seg_lo = np.empty(total_used, np.int64)
+    seg_hi = np.empty(total_used, np.int64)
+    n_segs = 0
+    for r in range(n_runs):
+        r0 = act_lo[r]
+        r1 = act_hi[r]
+        bounds = segments(offsets[r0 : r1 + 1], states, win_cap)
+        for u in range(len(bounds) - 1):
+            seg_lo[n_segs] = r0 + bounds[u]
+            seg_hi[n_segs] = r0 + bounds[u + 1]
+            n_segs += 1
+    seg_lo = seg_lo[:n_segs]
+    seg_hi = seg_hi[:n_segs]
+    for i in range(count):
+        if use_dirty and not any_dirty[i]:
+            continue
+        s_start = first_block[i]
+        s_end = end_block[i]
+        if s_start >= s_end:
+            continue
+        # Largest seg index with seg_lo[idx] <= s_start; smallest >= lo with seg_hi[idx] >= s_end.
+        lo = np.searchsorted(seg_lo, s_start, side="right") - 1
+        elo = np.searchsorted(seg_hi[lo:], s_end, side="left") + lo
+        cand_seg_lo[i] = lo
+        cand_seg_hi[i] = elo + 1
+    return seg_lo, seg_hi, cand_seg_lo, cand_seg_hi
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _candidate_gains_impl(
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _build_cand_patch(
+    haps, leaves, offsets, focal, first_block, rows, row_offsets, act_idx, act_b0, act_b1, n_act, total_patch_sites
+):
+    """Build ``int8 (total_patch_sites, K)`` focal-pair dosage overrides for all active segment candidates."""
+    founders = len(haps)
+    allele = np.empty(total_patch_sites, np.int16)
+    site_idx = np.empty(total_patch_sites, np.int64)
+    site_focal = np.empty(total_patch_sites, np.int64)
+    pos = 0
+    for a_idx in range(n_act):
+        i = act_idx[a_idx]
+        cb0 = act_b0[a_idx]
+        cb1 = act_b1[a_idx]
+        k = focal[i]
+        r_base = row_offsets[i] + (cb0 - first_block[i])
+        for b in range(cb0, cb1):
+            leaf = leaves[b]
+            r = rows[r_base + (b - cb0)]
+            b_lo = offsets[b]
+            b_len = offsets[b + 1] - b_lo
+            for t in range(b_len):
+                allele[pos + t] = leaf[r, t]
+                site_idx[pos + t] = b_lo + t
+                site_focal[pos + t] = k
+            pos += b_len
+    cand_patch = np.empty((total_patch_sites, founders), np.int8)
+    for p_idx in prange(total_patch_sites):
+        j = site_idx[p_idx]
+        al = allele[p_idx]
+        k = site_focal[p_idx]
+        for f in range(founders):
+            cand_patch[p_idx, f] = pair_code7(al, al if f == k else haps[f, j])
+    return cand_patch
+
+
+def _gain_carry_limits(founders: int, samples: int, n_cross: int, use_lex: bool, carry_bytes: int = GAIN_CARRY_BYTES):
+    """Return ``(alloc_cross, sample_step, carry_nbytes)`` bounding ``row_all``/``cnt_all``/``scale_all``."""
+    states = int(founders) * (int(founders) + 1) // 2
+    if n_cross <= 0 or samples <= 0 or states <= 0:
+        return 0, max(0, int(samples)), 0
+    bytes_per_sample = ((2 if use_lex else 1) * states + 1) * 8
+    s_step = min(int(samples), max(1, int(carry_bytes) // bytes_per_sample))
+    cross_cap = max(1, int(carry_bytes) // (bytes_per_sample * s_step))
+    alloc_cross = min(int(n_cross), cross_cap)
+    return alloc_cross, s_step, alloc_cross * s_step * bytes_per_sample
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _eval_gain_segment(
     haps,
     leaves,
     win,
     offsets,
+    first,
+    second,
     f_pool,
+    fc_pool,
     f_idx,
     gs_pool,
+    gcs_pool,
     gs_idx,
     ge_pool,
+    gce_pool,
     ge_idx,
     focal,
     first_block,
@@ -614,133 +710,138 @@ def _candidate_gains_impl(
     rows,
     row_offsets,
     scale_sum,
+    use_lex,
+    use_dirty,
+    dirty_mask,
+    act_idx,
+    act_b0,
+    act_b1,
+    patch_off,
+    n_act,
+    s_lo,
+    s_hi,
+    patch_site_cap,
+    cross_slot,
+    row_all,
+    cnt_all,
+    scale_all,
+    gains,
+    switches,
 ):
-    """Shared O(K) patch + single-barrier core for candidate_gains and candidate_gains_indexed."""
+    """Evaluate active candidates on one segment slice, sub-batching ``_build_cand_patch`` to ``patch_site_cap``."""
     founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    count = len(focal)
-    gains = np.zeros((count, samples))
-    if count == 0:
-        return gains
-    blocks = len(offsets) - 1
-    run_lo, run_hi = _active_block_runs(first_block, end_block, blocks)
-    win_cap = capacity(win)
-    # Check whether every candidate sits entirely inside a single segment (fast path: zero carry array).
-    seg_lo_list = np.empty(blocks + 1, np.int64)
-    seg_hi_list = np.empty(blocks + 1, np.int64)
-    n_segs = 0
-    for r_idx in range(len(run_lo)):
-        r0, r1 = run_lo[r_idx], run_hi[r_idx]
-        bounds = segments(offsets[r0 : r1 + 1], states, win_cap)
-        for u in range(len(bounds) - 1):
-            seg_lo_list[n_segs] = r0 + bounds[u]
-            seg_hi_list[n_segs] = r0 + bounds[u + 1]
-            n_segs += 1
-    all_single = True
-    for i in range(count):
-        s_start = first_block[i]
-        s_end = end_block[i]
-        found_single = False
-        for seg_i in range(n_segs):
-            if seg_lo_list[seg_i] <= s_start and s_end <= seg_hi_list[seg_i]:
-                found_single = True
+    min_b = act_b0[0]
+    max_b = act_b1[0]
+    for a_idx in range(1, n_act):
+        if act_b0[a_idx] < min_b:
+            min_b = act_b0[a_idx]
+        if act_b1[a_idx] > max_b:
+            max_b = act_b1[a_idx]
+    seg_lo = offsets[min_b]
+    seg_hi = offsets[max_b]
+    cover(win, seg_lo, seg_hi, s_lo, s_hi, False)
+    base_dos = pair_dosages(haps, first, second, seg_lo, seg_hi)
+    s_span = s_hi - s_lo
+    p0 = 0
+    while p0 < n_act:
+        p1 = p0
+        sub_sites = 0
+        while p1 < n_act:
+            c_sites = offsets[act_b1[p1]] - offsets[act_b0[p1]]
+            if p1 > p0 and sub_sites + c_sites > patch_site_cap:
                 break
-        if not found_single:
-            all_single = False
-            break
-    row_all = np.empty((0, 0, 0)) if all_single else np.empty((count, samples, states))
-    scale_all = np.empty((0, 0)) if all_single else np.empty((count, samples))
-    act_idx = np.empty(count, np.int64)
-    act_b0 = np.empty(count, np.int64)
-    act_b1 = np.empty(count, np.int64)
-    patch_off = np.empty(count + 1, np.int64)
-    for seg_i in range(n_segs):
-        seg_b0 = seg_lo_list[seg_i]
-        seg_b1 = seg_hi_list[seg_i]
-        n_act = 0
-        total_patch_sites = 0
-        for i in range(count):
-            cb0 = first_block[i] if first_block[i] > seg_b0 else seg_b0
-            cb1 = end_block[i] if end_block[i] < seg_b1 else seg_b1
-            if cb0 < cb1:
-                act_idx[n_act] = i
-                act_b0[n_act] = cb0
-                act_b1[n_act] = cb1
-                patch_off[n_act] = total_patch_sites
-                total_patch_sites += offsets[cb1] - offsets[cb0]
-                n_act += 1
-        if n_act == 0:
-            continue
-        patch_off[n_act] = total_patch_sites
-        seg_lo = offsets[seg_b0]
-        seg_hi = offsets[seg_b1]
-        cover(win, seg_lo, seg_hi, 0, samples, False)
-        base_dos = pair_dosages(haps, first, second, seg_lo, seg_hi)
-        allele = np.empty(total_patch_sites, np.int16)
-        site_idx = np.empty(total_patch_sites, np.int64)
-        site_focal = np.empty(total_patch_sites, np.int64)
-        pos = 0
-        for a_idx in range(n_act):
-            i = act_idx[a_idx]
-            cb0 = act_b0[a_idx]
-            cb1 = act_b1[a_idx]
-            k = focal[i]
-            r_base = row_offsets[i] + (cb0 - first_block[i])
-            for b in range(cb0, cb1):
-                leaf = leaves[b]
-                r = rows[r_base + (b - cb0)]
-                b_lo = offsets[b]
-                b_len = offsets[b + 1] - b_lo
-                for t in range(b_len):
-                    allele[pos + t] = leaf[r, t]
-                    site_idx[pos + t] = b_lo + t
-                    site_focal[pos + t] = k
-                pos += b_len
-        cand_patch = np.empty((total_patch_sites, founders), np.int8)
-        for p_idx in prange(total_patch_sites):
-            j = site_idx[p_idx]
-            al = allele[p_idx]
-            k = site_focal[p_idx]
-            for f in range(founders):
-                cand_patch[p_idx, f] = pair_code7(al, al if f == k else haps[f, j])
-        for task in prange(n_act * samples):
-            a_idx = task // samples
-            s = task % samples
-            i = act_idx[a_idx]
-            cb0 = act_b0[a_idx]
-            cb1 = act_b1[a_idx]
+            patch_off[p1 - p0] = sub_sites
+            sub_sites += c_sites
+            p1 += 1
+        n_sub = p1 - p0
+        patch_off[n_sub] = sub_sites
+        if use_dirty:
+            n_tasks = 0
+            for a_idx in range(n_sub):
+                i = act_idx[p0 + a_idx]
+                for s in range(s_lo, s_hi):
+                    if dirty_mask[i, s]:
+                        n_tasks += 1
+            if n_tasks == 0:
+                p0 = p1
+                continue
+            task_a = np.empty(n_tasks, np.int64)
+            task_s = np.empty(n_tasks, np.int64)
+            t_pos = 0
+            for a_idx in range(n_sub):
+                i = act_idx[p0 + a_idx]
+                for s in range(s_lo, s_hi):
+                    if dirty_mask[i, s]:
+                        task_a[t_pos] = a_idx
+                        task_s[t_pos] = s
+                        t_pos += 1
+        else:
+            n_tasks = n_sub * s_span
+            task_a = np.empty(0, np.int64)
+            task_s = np.empty(0, np.int64)
+        cand_patch = _build_cand_patch(
+            haps, leaves, offsets, focal, first_block, rows, row_offsets,
+            act_idx[p0:p1], act_b0[p0:p1], act_b1[p0:p1], n_sub, sub_sites,
+        )
+        for t_i in prange(n_tasks):
+            if use_dirty:
+                a_idx = task_a[t_i]
+                s = task_s[t_i]
+            else:
+                a_idx = t_i // s_span
+                s = s_lo + (t_i % s_span)
+            g_a = p0 + a_idx
+            i = act_idx[g_a]
+            cb0 = act_b0[g_a]
+            cb1 = act_b1[g_a]
+            patch_base = patch_off[a_idx]
             k = focal[i]
             fi = f_idx[i]
+            sl = cross_slot[i]
             R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
             e = np.empty(7)
-            if all_single:
+            if sl < 0:
                 row = f_pool[fi, s].copy()
-                scale = _dense_blocks_focal(
-                    base_dos, seg_lo, cand_patch, patch_off[a_idx], k, win, offsets, row, R, e, cb0, cb1, s, 0.0
-                )
-                old = max_close(f_pool[fi, s], gs_pool[gs_idx[i], s])
-                gains[i, s] = max_close(row, ge_pool[ge_idx[i], s]) + scale - old - scale_sum[i, s]
+                cnt = fc_pool[fi, s].copy() if use_lex else np.empty(0)
+                scale = 0.0
             else:
-                row = row_all[i, s]
+                s_rel = s - s_lo
+                row = row_all[sl, s_rel]
+                cnt = cnt_all[sl, s_rel] if use_lex else np.empty(0)
                 if cb0 == first_block[i]:
                     row[:] = f_pool[fi, s]
+                    if use_lex:
+                        cnt[:] = fc_pool[fi, s]
                     scale = 0.0
                 else:
-                    scale = scale_all[i, s]
-                scale = _dense_blocks_focal(
-                    base_dos, seg_lo, cand_patch, patch_off[a_idx], k, win, offsets, row, R, e, cb0, cb1, s, scale
+                    scale = scale_all[sl, s_rel]
+            if use_lex:
+                scale = _dense_blocks_lex_focal(
+                    base_dos, seg_lo, cand_patch, patch_base, k, win, offsets, row, cnt, R, Rc, e, cb0, cb1, s, scale
                 )
-                scale_all[i, s] = scale
-                if cb1 == end_block[i]:
-                    old = max_close(f_pool[fi, s], gs_pool[gs_idx[i], s])
-                    gains[i, s] = max_close(row, ge_pool[ge_idx[i], s]) + scale - old - scale_sum[i, s]
-    return gains
+            else:
+                scale = _dense_blocks_focal(
+                    base_dos, seg_lo, cand_patch, patch_base, k, win, offsets, row, R, e, cb0, cb1, s, scale
+                )
+            if sl >= 0:
+                scale_all[sl, s - s_lo] = scale
+            if sl < 0 or cb1 == end_block[i]:
+                gsi = gs_idx[i]
+                gei = ge_idx[i]
+                if use_lex:
+                    old, old_cnt = lex_close(f_pool[fi, s], fc_pool[fi, s], gs_pool[gsi, s], gcs_pool[gsi, s])
+                    best, best_cnt = lex_close(row, cnt, ge_pool[gei, s], gce_pool[gei, s])
+                    gains[i, s] = best + scale - old - scale_sum[i, s]
+                    switches[i, s] = best_cnt - old_cnt
+                else:
+                    old = max_close(f_pool[fi, s], gs_pool[gsi, s])
+                    gains[i, s] = max_close(row, ge_pool[gei, s]) + scale - old - scale_sum[i, s]
+        p0 = p1
 
 
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def _candidate_gains_lex_impl(
+@kernel(overloads=(), cache=True, nogil=True)
+def _candidate_gains_core(
     haps,
     leaves,
     win,
@@ -760,204 +861,213 @@ def _candidate_gains_lex_impl(
     rows,
     row_offsets,
     scale_sum,
+    use_lex,
+    use_dirty,
+    dirty_mask,
+    gains,
+    switches,
+    carry_bytes,
+    patch_bytes,
 ):
-    """Shared O(K) patch + single-barrier core for candidate_gains_lex and candidate_gains_lex_indexed."""
+    """Shared O(K) patch + bounded-RAM core for plain, lex, indexed, and dirty-masked candidate gains.
+
+    Single-segment candidates never allocate carry buffers; cross-segment candidates allocate ``row_all``
+    (plus ``cnt_all`` and ``scale_all``) only for active crossing waves bounded by ``carry_bytes`` (with
+    sample chunking when even one candidate exceeds ``carry_bytes``), and ``_build_cand_patch`` is
+    sub-batched to ``patch_bytes``. Output is bit-identical to evaluating every candidate unchunked.
+    """
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
     samples = samples_of(win)
     count = len(focal)
-    gains = np.zeros((count, samples))
-    switches = np.zeros((count, samples))
-    if count == 0:
-        return gains, switches
+    if count == 0 or samples == 0:
+        return
     blocks = len(offsets) - 1
-    run_lo, run_hi = _active_block_runs(first_block, end_block, blocks)
+    any_dirty = np.zeros(count if use_dirty else 0, np.bool_)
+    if use_dirty:
+        n_any = 0
+        for i in range(count):
+            for s in range(samples):
+                if dirty_mask[i, s]:
+                    any_dirty[i] = True
+                    n_any += 1
+                    break
+        if n_any == 0:
+            return
+    patch_site_cap = max(1, patch_bytes // (founders + 18))
     win_cap = capacity(win)
-    seg_lo_list = np.empty(blocks + 1, np.int64)
-    seg_hi_list = np.empty(blocks + 1, np.int64)
-    n_segs = 0
-    for r_idx in range(len(run_lo)):
-        r0, r1 = run_lo[r_idx], run_hi[r_idx]
-        bounds = segments(offsets[r0 : r1 + 1], states, win_cap)
-        for u in range(len(bounds) - 1):
-            seg_lo_list[n_segs] = r0 + bounds[u]
-            seg_hi_list[n_segs] = r0 + bounds[u + 1]
-            n_segs += 1
-    all_single = True
+    seg_cap = win_cap if win_cap < patch_site_cap else patch_site_cap
+    seg_lo_list, seg_hi_list, cand_seg_lo, cand_seg_hi = _plan_segments(
+        first_block, end_block, any_dirty, use_dirty, blocks, states, offsets, seg_cap
+    )
+    n_segs = len(seg_lo_list)
+    if n_segs == 0:
+        return
+    seg_s_cnt = np.zeros(n_segs, np.int64)
+    n_single = 0
+    n_cross = 0
     for i in range(count):
-        s_start = first_block[i]
-        s_end = end_block[i]
-        found_single = False
-        for seg_i in range(n_segs):
-            if seg_lo_list[seg_i] <= s_start and s_end <= seg_hi_list[seg_i]:
-                found_single = True
-                break
-        if not found_single:
-            all_single = False
-            break
-    row_all = np.empty((0, 0, 0)) if all_single else np.empty((count, samples, states))
-    cnt_all = np.empty((0, 0, 0)) if all_single else np.empty((count, samples, states))
-    scale_all = np.empty((0, 0)) if all_single else np.empty((count, samples))
+        span = cand_seg_hi[i] - cand_seg_lo[i]
+        if span == 1:
+            seg_s_cnt[cand_seg_lo[i]] += 1
+            n_single += 1
+        elif span >= 2:
+            n_cross += 1
+    if n_single == 0 and n_cross == 0:
+        return
+    seg_s_off = np.zeros(n_segs + 1, np.int64)
+    for seg_i in range(n_segs):
+        seg_s_off[seg_i + 1] = seg_s_off[seg_i] + seg_s_cnt[seg_i]
+        seg_s_cnt[seg_i] = seg_s_off[seg_i]
+    seg_s_ids = np.empty(n_single, np.int64)
+    cross_idx = np.empty(n_cross, np.int64)
+    cross_lo = np.empty(n_cross, np.int64)
+    c_pos = 0
+    for i in range(count):
+        span = cand_seg_hi[i] - cand_seg_lo[i]
+        if span == 1:
+            si = cand_seg_lo[i]
+            seg_s_ids[seg_s_cnt[si]] = i
+            seg_s_cnt[si] += 1
+        elif span >= 2:
+            cross_idx[c_pos] = i
+            cross_lo[c_pos] = cand_seg_lo[i]
+            c_pos += 1
+    if n_cross > 1:
+        c_ord = np.argsort(cross_lo, kind="mergesort")
+        cross_sorted = np.empty(n_cross, np.int64)
+        for pos in range(n_cross):
+            cross_sorted[pos] = cross_idx[c_ord[pos]]
+        cross_idx = cross_sorted
+    bytes_per_sample = ((2 if use_lex else 1) * states + 1) * 8
+    s_step = max(1, carry_bytes // bytes_per_sample)
+    if s_step > samples:
+        s_step = samples
+    cross_cap = max(1, carry_bytes // (bytes_per_sample * s_step))
+    alloc_cross = n_cross if n_cross < cross_cap else cross_cap
+    row_all = np.empty((alloc_cross, s_step, states)) if alloc_cross > 0 else np.empty((0, 0, 0))
+    cnt_all = np.empty((alloc_cross, s_step, states)) if (use_lex and alloc_cross > 0) else np.empty((0, 0, 0))
+    scale_all = np.empty((alloc_cross, s_step)) if alloc_cross > 0 else np.empty((0, 0))
+    cross_slot = np.full(count, -1, np.int64)
     act_idx = np.empty(count, np.int64)
     act_b0 = np.empty(count, np.int64)
     act_b1 = np.empty(count, np.int64)
     patch_off = np.empty(count + 1, np.int64)
-    for seg_i in range(n_segs):
-        seg_b0 = seg_lo_list[seg_i]
-        seg_b1 = seg_hi_list[seg_i]
-        n_act = 0
-        total_patch_sites = 0
-        for i in range(count):
-            cb0 = first_block[i] if first_block[i] > seg_b0 else seg_b0
-            cb1 = end_block[i] if end_block[i] < seg_b1 else seg_b1
-            if cb0 < cb1:
-                act_idx[n_act] = i
-                act_b0[n_act] = cb0
-                act_b1[n_act] = cb1
-                patch_off[n_act] = total_patch_sites
-                total_patch_sites += offsets[cb1] - offsets[cb0]
-                n_act += 1
-        if n_act == 0:
-            continue
-        patch_off[n_act] = total_patch_sites
-        seg_lo = offsets[seg_b0]
-        seg_hi = offsets[seg_b1]
-        cover(win, seg_lo, seg_hi, 0, samples, False)
-        base_dos = pair_dosages(haps, first, second, seg_lo, seg_hi)
-        allele = np.empty(total_patch_sites, np.int16)
-        site_idx = np.empty(total_patch_sites, np.int64)
-        site_focal = np.empty(total_patch_sites, np.int64)
-        pos = 0
-        for a_idx in range(n_act):
-            i = act_idx[a_idx]
-            cb0 = act_b0[a_idx]
-            cb1 = act_b1[a_idx]
-            k = focal[i]
-            r_base = row_offsets[i] + (cb0 - first_block[i])
-            for b in range(cb0, cb1):
-                leaf = leaves[b]
-                r = rows[r_base + (b - cb0)]
-                b_lo = offsets[b]
-                b_len = offsets[b + 1] - b_lo
-                for t in range(b_len):
-                    allele[pos + t] = leaf[r, t]
-                    site_idx[pos + t] = b_lo + t
-                    site_focal[pos + t] = k
-                pos += b_len
-        cand_patch = np.empty((total_patch_sites, founders), np.int8)
-        for p_idx in prange(total_patch_sites):
-            j = site_idx[p_idx]
-            al = allele[p_idx]
-            k = site_focal[p_idx]
-            for f in range(founders):
-                cand_patch[p_idx, f] = pair_code7(al, al if f == k else haps[f, j])
-        for task in prange(n_act * samples):
-            a_idx = task // samples
-            s = task % samples
-            i = act_idx[a_idx]
-            cb0 = act_b0[a_idx]
-            cb1 = act_b1[a_idx]
-            k = focal[i]
-            fi = f_idx[i]
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            if all_single:
-                row = f_pool[fi, s].copy()
-                cnt = fc_pool[fi, s].copy()
-                scale = _dense_blocks_lex_focal(
-                    base_dos,
-                    seg_lo,
-                    cand_patch,
-                    patch_off[a_idx],
-                    k,
-                    win,
-                    offsets,
-                    row,
-                    cnt,
-                    R,
-                    Rc,
-                    e,
-                    cb0,
-                    cb1,
-                    s,
-                    0.0,
+    # Process single-segment candidates alone when there are no crossing candidates or when crossing waves sample-chunk.
+    singles_pending = n_single > 0
+    if singles_pending and (n_cross == 0 or s_step < samples):
+        for seg_i in range(n_segs):
+            k0 = seg_s_off[seg_i]
+            k1 = seg_s_off[seg_i + 1]
+            n_act = k1 - k0
+            if n_act == 0:
+                continue
+            for a_idx in range(n_act):
+                i = seg_s_ids[k0 + a_idx]
+                act_idx[a_idx] = i
+                act_b0[a_idx] = first_block[i]
+                act_b1[a_idx] = end_block[i]
+            _eval_gain_segment(
+                haps, leaves, win, offsets, first, second, f_pool, fc_pool, f_idx, gs_pool, gcs_pool, gs_idx,
+                ge_pool, gce_pool, ge_idx, focal, first_block, end_block, rows, row_offsets, scale_sum,
+                use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1, patch_off, n_act, 0, samples,
+                patch_site_cap, cross_slot, row_all, cnt_all, scale_all, gains, switches,
+            )
+        singles_pending = False
+    if n_cross == 0:
+        return
+    seg_c_cnt = np.zeros(n_segs, np.int64)
+    seg_c_off = np.zeros(n_segs + 1, np.int64)
+    w0 = 0
+    while w0 < n_cross:
+        w1 = w0 + alloc_cross if w0 + alloc_cross < n_cross else n_cross
+        min_seg = cand_seg_lo[cross_idx[w0]]
+        max_seg = cand_seg_hi[cross_idx[w0]]
+        total_pairs = 0
+        for w in range(w0, w1):
+            i = cross_idx[w]
+            cross_slot[i] = w - w0
+            lo_s = cand_seg_lo[i]
+            hi_s = cand_seg_hi[i]
+            if lo_s < min_seg:
+                min_seg = lo_s
+            if hi_s > max_seg:
+                max_seg = hi_s
+            total_pairs += hi_s - lo_s
+            for seg_i in range(lo_s, hi_s):
+                seg_c_cnt[seg_i] += 1
+        span_segs = max_seg - min_seg
+        seg_c_off[0] = 0
+        for u in range(span_segs):
+            seg_i = min_seg + u
+            seg_c_off[u + 1] = seg_c_off[u] + seg_c_cnt[seg_i]
+            seg_c_cnt[seg_i] = seg_c_off[u]
+        seg_c_ids = np.empty(total_pairs, np.int64)
+        for w in range(w0, w1):
+            i = cross_idx[w]
+            for seg_i in range(cand_seg_lo[i], cand_seg_hi[i]):
+                seg_c_ids[seg_c_cnt[seg_i]] = i
+                seg_c_cnt[seg_i] += 1
+        for seg_i in range(min_seg, max_seg):
+            seg_c_cnt[seg_i] = 0
+        include_singles = singles_pending
+        singles_pending = False
+        iter_lo = 0 if include_singles else min_seg
+        iter_hi = n_segs if include_singles else max_seg
+        s_lo = 0
+        while s_lo < samples:
+            s_hi = s_lo + s_step if s_lo + s_step < samples else samples
+            for seg_i in range(iter_lo, iter_hi):
+                seg_b0 = seg_lo_list[seg_i]
+                seg_b1 = seg_hi_list[seg_i]
+                n_act = 0
+                if include_singles:
+                    k0 = seg_s_off[seg_i]
+                    k1 = seg_s_off[seg_i + 1]
+                    for pos in range(k0, k1):
+                        i = seg_s_ids[pos]
+                        act_idx[n_act] = i
+                        act_b0[n_act] = first_block[i]
+                        act_b1[n_act] = end_block[i]
+                        n_act += 1
+                if min_seg <= seg_i < max_seg:
+                    u = seg_i - min_seg
+                    for pos in range(seg_c_off[u], seg_c_off[u + 1]):
+                        i = seg_c_ids[pos]
+                        act_idx[n_act] = i
+                        act_b0[n_act] = first_block[i] if first_block[i] > seg_b0 else seg_b0
+                        act_b1[n_act] = end_block[i] if end_block[i] < seg_b1 else seg_b1
+                        n_act += 1
+                if n_act == 0:
+                    continue
+                _eval_gain_segment(
+                    haps, leaves, win, offsets, first, second, f_pool, fc_pool, f_idx, gs_pool, gcs_pool, gs_idx,
+                    ge_pool, gce_pool, ge_idx, focal, first_block, end_block, rows, row_offsets, scale_sum,
+                    use_lex, use_dirty, dirty_mask, act_idx, act_b0, act_b1, patch_off, n_act, s_lo, s_hi,
+                    patch_site_cap, cross_slot, row_all, cnt_all, scale_all, gains, switches,
                 )
-                gsi = gs_idx[i]
-                gei = ge_idx[i]
-                old, old_cnt = lex_close(f_pool[fi, s], fc_pool[fi, s], gs_pool[gsi, s], gcs_pool[gsi, s])
-                best, best_cnt = lex_close(row, cnt, ge_pool[gei, s], gce_pool[gei, s])
-                gains[i, s] = best + scale - old - scale_sum[i, s]
-                switches[i, s] = best_cnt - old_cnt
-            else:
-                row = row_all[i, s]
-                cnt = cnt_all[i, s]
-                if cb0 == first_block[i]:
-                    row[:] = f_pool[fi, s]
-                    cnt[:] = fc_pool[fi, s]
-                    scale = 0.0
-                else:
-                    scale = scale_all[i, s]
-                scale = _dense_blocks_lex_focal(
-                    base_dos,
-                    seg_lo,
-                    cand_patch,
-                    patch_off[a_idx],
-                    k,
-                    win,
-                    offsets,
-                    row,
-                    cnt,
-                    R,
-                    Rc,
-                    e,
-                    cb0,
-                    cb1,
-                    s,
-                    scale,
-                )
-                scale_all[i, s] = scale
-                if cb1 == end_block[i]:
-                    gsi = gs_idx[i]
-                    gei = ge_idx[i]
-                    old, old_cnt = lex_close(f_pool[fi, s], fc_pool[fi, s], gs_pool[gsi, s], gcs_pool[gsi, s])
-                    best, best_cnt = lex_close(row, cnt, ge_pool[gei, s], gce_pool[gei, s])
-                    gains[i, s] = best + scale - old - scale_sum[i, s]
-                    switches[i, s] = best_cnt - old_cnt
-    return gains, switches
+            s_lo = s_hi
+        w0 = w1
 
 
-@kernel(overloads=overloads_for(__name__, "candidate_gains"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "candidate_gains"), cache=True, nogil=True)
 def candidate_gains(
     haps, leaves, win, offsets, f_start, g_start, focal, first_block, end_block, rows, row_offsets, g_end, scale_sum
 ):
-    """Exact per-sample F gains (count x S) of one-founder content moves.
-
-    Shares one base pair-dosage table per covered segment across all candidates, builds only the O(K)
-    focal patch columns per candidate, and evaluates all (candidate, sample) pairs in one parallel region."""
+    """Exact per-sample F gains (count x S) of one-founder content moves."""
     ident = np.arange(len(focal), dtype=np.int64)
-    return _candidate_gains_impl(
-        haps,
-        leaves,
-        win,
-        offsets,
-        f_start,
-        ident,
-        g_start,
-        ident,
-        g_end,
-        ident,
-        focal,
-        first_block,
-        end_block,
-        rows,
-        row_offsets,
-        scale_sum,
+    gains = np.zeros((len(focal), samples_of(win)))
+    empty3 = np.empty((0, 0, 0))
+    _candidate_gains_core(
+        haps, leaves, win, offsets, f_start, empty3, ident, g_start, empty3, ident, g_end, empty3, ident,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, False, False, np.empty((0, 0), np.bool_),
+        gains, np.empty((0, 0)), GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
     )
+    return gains
 
 
-@kernel(overloads=overloads_for(__name__, "candidate_gains_lex"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "candidate_gains_lex"), cache=True, nogil=True)
 def candidate_gains_lex(
     haps,
     leaves,
@@ -979,322 +1089,65 @@ def candidate_gains_lex(
     """candidate_gains() plus the per-sample change of the lexicographic maximum path's switch
     cost. Returns (gains, switch-cost changes), count x S."""
     ident = np.arange(len(focal), dtype=np.int64)
-    return _candidate_gains_lex_impl(
-        haps,
-        leaves,
-        win,
-        offsets,
-        f_start,
-        fcnt_start,
-        ident,
-        g_start,
-        gcnt_start,
-        ident,
-        g_end,
-        gcnt_end,
-        ident,
-        focal,
-        first_block,
-        end_block,
-        rows,
-        row_offsets,
-        scale_sum,
+    samples = samples_of(win)
+    gains = np.zeros((len(focal), samples))
+    switches = np.zeros((len(focal), samples))
+    _candidate_gains_core(
+        haps, leaves, win, offsets, f_start, fcnt_start, ident, g_start, gcnt_start, ident, g_end, gcnt_end, ident,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, True, False, np.empty((0, 0), np.bool_),
+        gains, switches, GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
     )
+    return gains, switches
 
 
-@kernel(
-    overloads=(
-        "i16[2], list(i16[2]), "
-        "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-        "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-        "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
-        "i64[1], f64[3], i64[1], f64[3], i64[1]*7, f64[2]"
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads=overloads_for(__name__, "candidate_gains_indexed"), cache=True, nogil=True)
 def candidate_gains_indexed(
-    haps,
-    leaves,
-    win,
-    offsets,
-    f_pool,
-    f_idx,
-    g_pool,
-    gs_idx,
-    ge_idx,
-    focal,
-    first_block,
-    end_block,
-    rows,
-    row_offsets,
-    scale_sum,
+    haps, leaves, win, offsets, f_pool, f_idx, g_pool, gs_idx, ge_idx,
+    focal, first_block, end_block, rows, row_offsets, scale_sum,
 ):
     """candidate_gains() reading deduplicated boundary pools via index arrays (zero (count, S, Q) copy)."""
-    return _candidate_gains_impl(
-        haps,
-        leaves,
-        win,
-        offsets,
-        f_pool,
-        f_idx,
-        g_pool,
-        gs_idx,
-        g_pool,
-        ge_idx,
-        focal,
-        first_block,
-        end_block,
-        rows,
-        row_offsets,
-        scale_sum,
+    gains = np.zeros((len(focal), samples_of(win)))
+    empty3 = np.empty((0, 0, 0))
+    _candidate_gains_core(
+        haps, leaves, win, offsets, f_pool, empty3, f_idx, g_pool, empty3, gs_idx, g_pool, empty3, ge_idx,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, False, False, np.empty((0, 0), np.bool_),
+        gains, np.empty((0, 0)), GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
     )
+    return gains
 
 
-@kernel(
-    overloads=(
-        "i16[2], list(i16[2]), "
-        "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-        "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-        "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
-        "i64[1], f64[3]*2, i64[1], f64[3]*2, i64[1]*7, f64[2]"
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads=overloads_for(__name__, "candidate_gains_lex_indexed"), cache=True, nogil=True)
 def candidate_gains_lex_indexed(
-    haps,
-    leaves,
-    win,
-    offsets,
-    f_pool,
-    fc_pool,
-    f_idx,
-    g_pool,
-    gc_pool,
-    gs_idx,
-    ge_idx,
-    focal,
-    first_block,
-    end_block,
-    rows,
-    row_offsets,
-    scale_sum,
+    haps, leaves, win, offsets, f_pool, fc_pool, f_idx, g_pool, gc_pool, gs_idx, ge_idx,
+    focal, first_block, end_block, rows, row_offsets, scale_sum,
 ):
     """candidate_gains_lex() reading deduplicated boundary pools via index arrays (zero (count, S, Q) copy)."""
-    return _candidate_gains_lex_impl(
-        haps,
-        leaves,
-        win,
-        offsets,
-        f_pool,
-        fc_pool,
-        f_idx,
-        g_pool,
-        gc_pool,
-        gs_idx,
-        g_pool,
-        gc_pool,
-        ge_idx,
-        focal,
-        first_block,
-        end_block,
-        rows,
-        row_offsets,
-        scale_sum,
+    samples = samples_of(win)
+    gains = np.zeros((len(focal), samples))
+    switches = np.zeros((len(focal), samples))
+    _candidate_gains_core(
+        haps, leaves, win, offsets, f_pool, fc_pool, f_idx, g_pool, gc_pool, gs_idx, g_pool, gc_pool, ge_idx,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, True, False, np.empty((0, 0), np.bool_),
+        gains, switches, GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
     )
+    return gains, switches
 
 
-@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+@kernel(overloads=(), cache=True, nogil=True)
 def candidate_gains_indexed_dirty(
-    haps,
-    leaves,
-    win,
-    offsets,
-    f_pool,
-    f_idx,
-    g_pool,
-    gs_idx,
-    ge_idx,
-    focal,
-    first_block,
-    end_block,
-    rows,
-    row_offsets,
-    scale_sum,
-    dirty_mask,
-    gains,
+    haps, leaves, win, offsets, f_pool, f_idx, g_pool, gs_idx, ge_idx,
+    focal, first_block, end_block, rows, row_offsets, scale_sum, dirty_mask, gains,
 ):
     """Evaluate ONLY (candidate, sample) pairs where dirty_mask[i, s] is True into pre-populated gains.
 
     Allows partial stale-hit reuse in acceptance.py: samples whose flank/scale digest matched keep
     their cached exact gain while only dirty samples run the focal recursion (bit-identical)."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    count = len(focal)
-    if count == 0:
-        return
-    blocks = len(offsets) - 1
-    # Only candidates with at least one dirty sample contribute to active block runs.
-    any_dirty = np.zeros(count, np.bool_)
-    n_any = 0
-    for i in range(count):
-        for s in range(samples):
-            if dirty_mask[i, s]:
-                any_dirty[i] = True
-                n_any += 1
-                break
-    if n_any == 0:
-        return
-    used = np.zeros(blocks, np.bool_)
-    for i in range(count):
-        if any_dirty[i]:
-            for b in range(first_block[i], end_block[i]):
-                used[b] = True
-    run_lo = np.empty(blocks, np.int64)
-    run_hi = np.empty(blocks, np.int64)
-    n_runs = 0
-    b = 0
-    while b < blocks:
-        if not used[b]:
-            b += 1
-            continue
-        run_lo[n_runs] = b
-        while b < blocks and used[b]:
-            b += 1
-        run_hi[n_runs] = b
-        n_runs += 1
-    win_cap = capacity(win)
-    seg_lo_list = np.empty(blocks + 1, np.int64)
-    seg_hi_list = np.empty(blocks + 1, np.int64)
-    n_segs = 0
-    for r_idx in range(n_runs):
-        r0, r1 = run_lo[r_idx], run_hi[r_idx]
-        bounds = segments(offsets[r0 : r1 + 1], states, win_cap)
-        for u in range(len(bounds) - 1):
-            seg_lo_list[n_segs] = r0 + bounds[u]
-            seg_hi_list[n_segs] = r0 + bounds[u + 1]
-            n_segs += 1
-    all_single = True
-    for i in range(count):
-        if not any_dirty[i]:
-            continue
-        s_start = first_block[i]
-        s_end = end_block[i]
-        found_single = False
-        for seg_i in range(n_segs):
-            if seg_lo_list[seg_i] <= s_start and s_end <= seg_hi_list[seg_i]:
-                found_single = True
-                break
-        if not found_single:
-            all_single = False
-            break
-    row_all = np.empty((0, 0, 0)) if all_single else np.empty((count, samples, states))
-    scale_all = np.empty((0, 0)) if all_single else np.empty((count, samples))
-    act_idx = np.empty(count, np.int64)
-    act_b0 = np.empty(count, np.int64)
-    act_b1 = np.empty(count, np.int64)
-    patch_off = np.empty(count + 1, np.int64)
-    for seg_i in range(n_segs):
-        seg_b0 = seg_lo_list[seg_i]
-        seg_b1 = seg_hi_list[seg_i]
-        n_act = 0
-        total_patch_sites = 0
-        for i in range(count):
-            if not any_dirty[i]:
-                continue
-            cb0 = first_block[i] if first_block[i] > seg_b0 else seg_b0
-            cb1 = end_block[i] if end_block[i] < seg_b1 else seg_b1
-            if cb0 < cb1:
-                act_idx[n_act] = i
-                act_b0[n_act] = cb0
-                act_b1[n_act] = cb1
-                patch_off[n_act] = total_patch_sites
-                total_patch_sites += offsets[cb1] - offsets[cb0]
-                n_act += 1
-        if n_act == 0:
-            continue
-        patch_off[n_act] = total_patch_sites
-        n_tasks = 0
-        for a_idx in range(n_act):
-            i = act_idx[a_idx]
-            for s in range(samples):
-                if dirty_mask[i, s]:
-                    n_tasks += 1
-        if n_tasks == 0:
-            continue
-        task_a = np.empty(n_tasks, np.int64)
-        task_s = np.empty(n_tasks, np.int64)
-        t_pos = 0
-        for a_idx in range(n_act):
-            i = act_idx[a_idx]
-            for s in range(samples):
-                if dirty_mask[i, s]:
-                    task_a[t_pos] = a_idx
-                    task_s[t_pos] = s
-                    t_pos += 1
-        seg_lo = offsets[seg_b0]
-        seg_hi = offsets[seg_b1]
-        cover(win, seg_lo, seg_hi, 0, samples, False)
-        base_dos = pair_dosages(haps, first, second, seg_lo, seg_hi)
-        allele = np.empty(total_patch_sites, np.int16)
-        site_idx = np.empty(total_patch_sites, np.int64)
-        site_focal = np.empty(total_patch_sites, np.int64)
-        pos = 0
-        for a_idx in range(n_act):
-            i = act_idx[a_idx]
-            cb0 = act_b0[a_idx]
-            cb1 = act_b1[a_idx]
-            k = focal[i]
-            r_base = row_offsets[i] + (cb0 - first_block[i])
-            for b in range(cb0, cb1):
-                leaf = leaves[b]
-                r = rows[r_base + (b - cb0)]
-                b_lo = offsets[b]
-                b_len = offsets[b + 1] - b_lo
-                for t in range(b_len):
-                    allele[pos + t] = leaf[r, t]
-                    site_idx[pos + t] = b_lo + t
-                    site_focal[pos + t] = k
-                pos += b_len
-        cand_patch = np.empty((total_patch_sites, founders), np.int8)
-        for p_idx in prange(total_patch_sites):
-            j = site_idx[p_idx]
-            al = allele[p_idx]
-            k = site_focal[p_idx]
-            for f in range(founders):
-                cand_patch[p_idx, f] = pair_code7(al, al if f == k else haps[f, j])
-        for t_i in prange(n_tasks):
-            a_idx = task_a[t_i]
-            s = task_s[t_i]
-            i = act_idx[a_idx]
-            cb0 = act_b0[a_idx]
-            cb1 = act_b1[a_idx]
-            k = focal[i]
-            fi = f_idx[i]
-            R = np.empty(founders)
-            e = np.empty(7)
-            if all_single:
-                row = f_pool[fi, s].copy()
-                scale = _dense_blocks_focal(
-                    base_dos, seg_lo, cand_patch, patch_off[a_idx], k, win, offsets, row, R, e, cb0, cb1, s, 0.0
-                )
-                old = max_close(f_pool[fi, s], g_pool[gs_idx[i], s])
-                gains[i, s] = max_close(row, g_pool[ge_idx[i], s]) + scale - old - scale_sum[i, s]
-            else:
-                row = row_all[i, s]
-                if cb0 == first_block[i]:
-                    row[:] = f_pool[fi, s]
-                    scale = 0.0
-                else:
-                    scale = scale_all[i, s]
-                scale = _dense_blocks_focal(
-                    base_dos, seg_lo, cand_patch, patch_off[a_idx], k, win, offsets, row, R, e, cb0, cb1, s, scale
-                )
-                scale_all[i, s] = scale
-                if cb1 == end_block[i]:
-                    old = max_close(f_pool[fi, s], g_pool[gs_idx[i], s])
-                    gains[i, s] = max_close(row, g_pool[ge_idx[i], s]) + scale - old - scale_sum[i, s]
+    empty3 = np.empty((0, 0, 0))
+    _candidate_gains_core(
+        haps, leaves, win, offsets, f_pool, empty3, f_idx, g_pool, empty3, gs_idx, g_pool, empty3, ge_idx,
+        focal, first_block, end_block, rows, row_offsets, scale_sum, False, True, dirty_mask, gains, np.empty((0, 0)),
+        GAIN_CARRY_BYTES, GAIN_PATCH_BYTES,
+    )
 
 
 __all__ = [
@@ -1302,7 +1155,6 @@ __all__ = [
     "exchange_pairs",
     "transposition",
     "exchange_gains",
-    "item_dosages",
     "dense_blocks",
     "dense_blocks_lex",
     "max_close",

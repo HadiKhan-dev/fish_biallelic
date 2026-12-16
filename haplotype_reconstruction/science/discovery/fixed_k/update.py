@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 import numpy as np
 from numba import prange
 
-from ....core.kernels import kernel
+from ....core.kernels import kernel, overload_table
 from ....core.numerics import expansion_sum as _accurate_sum
 from ..panel import whole_block_bin_assignments
 from ..parameters import H_SUM_ERROR_CUTOFF, H_SUM_ERROR_FACTOR
@@ -103,16 +103,71 @@ def _fractional_allele(nll0, nll1, current, tie, terms0, terms1, partials, error
     return current
 
 
+@kernel(overloads="i64[1]|f64[1], b", cache=True, inline="always", nogil=True)
+def _usage_schedule(usage, reverse):
+    """Positive-usage update order and whether any adjacent pair shares exact usage."""
+    order = usage_order(usage, reverse)
+    usage_tied = False
+    for pos in range(1, len(order)):
+        if usage[order[pos]] == usage[order[pos - 1]]:
+            usage_tied = True
+            break
+    return order, usage_tied
+
+
+@kernel(overloads="i64*3", cache=True, inline="always", nogil=True)
+def _tile_bounds(tile, tiles, length):
+    t = np.int64(tile)
+    return np.int64((t * length) // tiles), np.int64(((t + 1) * length) // tiles)
+
+
+_S_RW = "i64[1]:ro*2, i32[1]*3, i16[1]*2"
+_S_RO = "i64[1]:ro*2, i32[1]:ro*3, i16[1]:ro*2"
+_T_RW = "i64[1], i32[1], i64[1]:ro*2"
+_T_RO = "i64[1]:ro, i32[1]:ro, i64[1]:ro*2"
+_OVERLOADS = overload_table(
+    {
+        "s_buckets": (f"i64, {_S_RW}, b[1]:ro", f"i64, {_S_RO}, b[1]:ro"),
+        "s_prepare": (f"i64, {_S_RW}, b[1]:ro, b", f"i64, {_S_RO}, b[1]:ro, b"),
+        "s_tile": ("i64[2], i64*2, i64[1], SB, f64[3]*2, f64", "i64[2], i64*2, i64[1], SB, f64[3]:ro*2, f64"),
+        "s_step": (
+            f"i64[2], {_S_RW}, b[1]:ro, f64[3]:ro*2, f64, b",
+            f"i64[2], {_S_RO}, b[1]:ro, f64[3]:ro*2, f64, b",
+        ),
+        "s_step_par": f"i64[2], {_S_RO}, b[1]:ro, f64[3]:ro*2, f64, b, i64",
+        "f_buckets": (
+            f"i64, {_S_RW}, {_T_RW}, b[1]:ro",
+            f"i64, {_S_RO}, {_T_RO}, b[1]:ro",
+            f"i64, {_S_RO}, i32[1]:ro*2, i64[1]:ro*2, b[1]:ro",
+        ),
+        "f_prepare": (f"i64, {_S_RW}, {_T_RW}, b[1]:ro, b", f"i64, {_S_RO}, {_T_RO}, b[1]:ro, b"),
+        "f_tile": ("i64[2], i64*2, i64[1], FB, f64[3]*2, f64*2", "i64[2], i64*2, i64[1], FB, f64[3]:ro*2, f64*2"),
+        "f_step": (
+            f"i64[2], {_S_RW}, {_T_RW}, b[1]:ro, f64[3]:ro*2, f64, b, f64",
+            f"i64[2], {_S_RO}, {_T_RO}, b[1]:ro, f64[3]:ro*2, f64, b, f64",
+        ),
+        "f_step_par": f"i64[2], {_S_RO}, {_T_RO}, b[1]:ro, f64[3]:ro*2, f64, b, f64, i64",
+    },
+    SB="(i64[1]*4, i8[1], i64[1])",
+    FB="(i64[1]*4, u8[1]*2, i64[1]*3)",
+)
+
+
 # ---------------------------------------------------------------------------------------------
 # Option 4B / H4 bin-indexed O(N L) RLE Gauss-Seidel kernels (singleton & fractional)
 # ---------------------------------------------------------------------------------------------
-@kernel(
-    overloads=(
-        "i64, i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], b[1]:ro",
-        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, b[1]:ro",
-    ),
-    cache=True, nogil=True,
-)
+@kernel(overloads="i64[1]*4, i8[1], i64[1], i64*6", cache=True, inline="always", nogil=True)
+def _push_singleton(cursor, f_sample, f_lo, f_hi, f_kind, f_partner, founder, s, lo, hi, kind, partner):
+    pos = cursor[founder]
+    f_sample[pos] = s
+    f_lo[pos] = lo
+    f_hi[pos] = hi
+    f_kind[pos] = np.int8(kind)
+    f_partner[pos] = partner
+    cursor[founder] = pos + 1
+
+
+@kernel(overloads=_OVERLOADS["s_buckets"], cache=True, nogil=True)
 def _rle_singleton_buckets(k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative):
     """Build per-founder CSR segment buckets + exact int64 site-weighted usage + commuting flag."""
     n = len(uninformative)
@@ -151,68 +206,29 @@ def _rle_singleton_buckets(k, bin_starts, bin_stops, seg_offsets, seg_bstart, se
         for seg in range(seg_offsets[s], seg_offsets[s + 1]):
             a = int(seg_a[seg])
             b = int(seg_b[seg])
+            if a >= k:
+                continue
             lo = bin_starts[seg_bstart[seg]]
             hi = bin_stops[seg_bstop[seg] - 1]
-            if a < k and b == a:
-                pos = cursor[a]
-                f_sample[pos] = s
-                f_lo[pos] = lo
-                f_hi[pos] = hi
-                f_kind[pos] = 0
-                f_partner[pos] = a
-                cursor[a] = pos + 1
-            elif a < k and b == k:
-                pos = cursor[a]
-                f_sample[pos] = s
-                f_lo[pos] = lo
-                f_hi[pos] = hi
-                f_kind[pos] = 2
-                f_partner[pos] = k
-                cursor[a] = pos + 1
-            elif a < k and b < k:
+            if b == a:
+                _push_singleton(cursor, f_sample, f_lo, f_hi, f_kind, f_partner, a, s, lo, hi, 0, a)
+            elif b == k:
+                _push_singleton(cursor, f_sample, f_lo, f_hi, f_kind, f_partner, a, s, lo, hi, 2, k)
+            elif b < k:
                 if usage[a] == usage[b]:
                     commuting = False
-                pos = cursor[a]
-                f_sample[pos] = s
-                f_lo[pos] = lo
-                f_hi[pos] = hi
-                f_kind[pos] = 1
-                f_partner[pos] = b
-                cursor[a] = pos + 1
-                pos = cursor[b]
-                f_sample[pos] = s
-                f_lo[pos] = lo
-                f_hi[pos] = hi
-                f_kind[pos] = 1
-                f_partner[pos] = a
-                cursor[b] = pos + 1
+                _push_singleton(cursor, f_sample, f_lo, f_hi, f_kind, f_partner, a, s, lo, hi, 1, b)
+                _push_singleton(cursor, f_sample, f_lo, f_hi, f_kind, f_partner, b, s, lo, hi, 1, a)
 
     return row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner, usage, commuting
 
 
-@kernel(
-    overloads=(
-        "i64[2], i64, i64, i64[1]*5, i8[1], i64[1], f64[3], f64[3], f64",
-        "i64[2], i64, i64, i64[1]*5, i8[1], i64[1], f64[3]:ro, f64[3]:ro, f64",
-    ),
-    cache=True, nogil=True,
-)
+@kernel(overloads=_OVERLOADS["s_tile"], cache=True, nogil=True)
 def _rle_singleton_sweep_tile(
-    haplotypes,
-    t_lo,
-    t_hi,
-    order,
-    row_ptr,
-    f_sample,
-    f_lo,
-    f_hi,
-    f_kind,
-    f_partner,
-    genotype_cost_by_sample,
-    unknown_cost_by_sample,
-    tie,
+    haplotypes, t_lo, t_hi, order, buckets, genotype_cost_by_sample, unknown_cost_by_sample, tie
 ):
     """SIMD-vectorized O(N * tile_len) RLE singleton sweep on sites [t_lo, t_hi)."""
+    row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner = buckets
     width = t_hi - t_lo
     nll0 = np.empty(width, dtype=np.float64)
     nll1 = np.empty(width, dtype=np.float64)
@@ -285,143 +301,91 @@ def _rle_singleton_sweep_tile(
     return changes
 
 
-@kernel(
-    overloads=(
-        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b",
-        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b",
-    ),
-    cache=True, nogil=True,
-)
+@kernel(overloads=_OVERLOADS["s_prepare"], cache=True, nogil=True)
+def _rle_singleton_prepare(
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative, reverse
+):
+    row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner, usage, commuting = _rle_singleton_buckets(
+        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative
+    )
+    order, usage_tied = _usage_schedule(usage, reverse)
+    return (row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner), order, usage_tied, (not usage_tied) or commuting
+
+
+@kernel(overloads=_OVERLOADS["s_step"], cache=True, nogil=True)
 def rle_singleton_step(
-    haplotypes,
-    bin_starts,
-    bin_stops,
-    seg_offsets,
-    seg_bstart,
-    seg_bstop,
-    seg_a,
-    seg_b,
-    uninformative,
-    genotype_cost_by_sample,
-    unknown_cost_by_sample,
-    tie,
-    reverse,
+    haplotypes, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+    uninformative, genotype_cost_by_sample, unknown_cost_by_sample, tie, reverse,
 ):
     """One-thread RLE singleton H sweep returning (changes, usage_tied, commuting)."""
     k, length = haplotypes.shape
-    row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner, usage, commuting = _rle_singleton_buckets(
-        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative
+    buckets, order, usage_tied, commutes = _rle_singleton_prepare(
+        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative, reverse
     )
-    order = usage_order(usage, reverse)
-    usage_tied = False
-    for pos in range(1, len(order)):
-        if usage[order[pos]] == usage[order[pos - 1]]:
-            usage_tied = True
-            break
     if length == 0 or len(order) == 0:
-        return 0, usage_tied, (not usage_tied) or commuting
+        return 0, usage_tied, commutes
     changes = _rle_singleton_sweep_tile(
-        haplotypes,
-        np.int64(0),
-        np.int64(length),
-        order,
-        row_ptr,
-        f_sample,
-        f_lo,
-        f_hi,
-        f_kind,
-        f_partner,
-        genotype_cost_by_sample,
-        unknown_cost_by_sample,
-        tie,
+        haplotypes, np.int64(0), np.int64(length), order, buckets, genotype_cost_by_sample, unknown_cost_by_sample, tie
     )
-    return changes, usage_tied, (not usage_tied) or commuting
+    return changes, usage_tied, commutes
 
 
-@kernel(
-    overloads=(
-        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro,"
-        " b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, i64"
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads=_OVERLOADS["s_step_par"], cache=True, parallel=True, nogil=True)
 def _rle_singleton_step_parallel(
-    haplotypes,
-    bin_starts,
-    bin_stops,
-    seg_offsets,
-    seg_bstart,
-    seg_bstop,
-    seg_a,
-    seg_b,
-    uninformative,
-    genotype_cost_by_sample,
-    unknown_cost_by_sample,
-    tie,
-    reverse,
-    n_tiles,
+    haplotypes, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+    uninformative, genotype_cost_by_sample, unknown_cost_by_sample, tie, reverse, n_tiles,
 ):
     """Site-tile-parallel RLE singleton H sweep (bit-identical to rle_singleton_step)."""
     k, length = haplotypes.shape
-    row_ptr, f_sample, f_lo, f_hi, f_kind, f_partner, usage, commuting = _rle_singleton_buckets(
-        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative
+    buckets, order, usage_tied, commutes = _rle_singleton_prepare(
+        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b, uninformative, reverse
     )
-    order = usage_order(usage, reverse)
-    usage_tied = False
-    for pos in range(1, len(order)):
-        if usage[order[pos]] == usage[order[pos - 1]]:
-            usage_tied = True
-            break
     if length == 0 or len(order) == 0:
-        return 0, usage_tied, (not usage_tied) or commuting
+        return 0, usage_tied, commutes
     tiles = min(length, max(1, n_tiles))
     changes = 0
     for tile in prange(tiles):
-        t_lo = np.int64((np.int64(tile) * length) // tiles)
-        t_hi = np.int64(((np.int64(tile) + 1) * length) // tiles)
+        t_lo, t_hi = _tile_bounds(np.int64(tile), np.int64(tiles), np.int64(length))
         if t_hi > t_lo:
             changes += _rle_singleton_sweep_tile(
-                haplotypes,
-                t_lo,
-                t_hi,
-                order,
-                row_ptr,
-                f_sample,
-                f_lo,
-                f_hi,
-                f_kind,
-                f_partner,
-                genotype_cost_by_sample,
-                unknown_cost_by_sample,
-                tie,
+                haplotypes, t_lo, t_hi, order, buckets, genotype_cost_by_sample, unknown_cost_by_sample, tie
             )
-    return changes, usage_tied, (not usage_tied) or commuting
+    return changes, usage_tied, commutes
 
 
-@kernel(
-    overloads=(
-        "i64, i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], i32[1], i32[1], i64[1]:ro, i64[1]:ro, b[1]:ro",
-        (
-            "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro,"
-            " i32[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, b[1]:ro"
-        ),
-    ),
-    cache=True, nogil=True,
-)
+@kernel(overloads="i64, i64, i64[1]*2, i64, u8[1]*2, i64[1]*2", cache=True, inline="always", nogil=True)
+def _activate_founder(f, stamp, seen_f, active_f, n_active, seg_h, seg_u, seg_pstart, f_part):
+    if seen_f[f] != stamp:
+        seen_f[f] = stamp
+        active_f[n_active] = f
+        n_active += 1
+        seg_h[f] = 0
+        seg_u[f] = 0
+        seg_pstart[f] = f_part[f]
+    return n_active
+
+
+@kernel(overloads="i64[1]*4, u8[1]*2, i64[1]*2, f64[1], i64*8, f64", cache=True, inline="always", nogil=True)
+def _write_frac_entry(
+    f_entry, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr, usage_terms,
+    f, s, lo, hi, hom, unk, denom, p_start, u_term,
+):
+    e = f_entry[f]
+    f_entry[f] = e + 1
+    samples[e] = s
+    seg_lo[e] = lo
+    seg_hi[e] = hi
+    homozygous[e] = np.uint8(hom)
+    unknown[e] = np.uint8(unk)
+    denominator[e] = denom
+    partner_ptr[e] = p_start
+    usage_terms[e] = u_term
+
+
+@kernel(overloads=_OVERLOADS["f_buckets"], cache=True, nogil=True)
 def _rle_fractional_buckets(
-    k,
-    bin_starts,
-    bin_stops,
-    seg_offsets,
-    seg_bstart,
-    seg_bstop,
-    seg_a,
-    seg_b,
-    tie_offsets,
-    tie_states,
-    first,
-    second,
-    uninformative,
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+    tie_offsets, tie_states, first, second, uninformative,
 ):
     """Build per-founder sparse RLE entries (combining singleton and tied segments) and exact usage in O(N * segs * K^2)."""
     n = len(uninformative)
@@ -517,55 +481,30 @@ def _rle_fractional_buckets(
                 b = int(seg_b[seg])
                 if a < k:
                     if b == a:
-                        e = f_entry[a]
-                        f_entry[a] = e + 1
-                        samples[e] = s
-                        seg_lo[e] = lo
-                        seg_hi[e] = hi
-                        homozygous[e] = np.uint8(1)
-                        unknown[e] = np.uint8(0)
-                        denominator[e] = 1
-                        partner_ptr[e] = f_part[a]
-                        usage_terms[e] = float(2 * w_sites)
+                        _write_frac_entry(
+                            f_entry, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr,
+                            usage_terms, a, s, lo, hi, 1, 0, 1, f_part[a], float(2 * w_sites),
+                        )
                     elif b == k:
-                        e = f_entry[a]
-                        f_entry[a] = e + 1
-                        samples[e] = s
-                        seg_lo[e] = lo
-                        seg_hi[e] = hi
-                        homozygous[e] = np.uint8(0)
-                        unknown[e] = np.uint8(1)
-                        denominator[e] = 1
-                        partner_ptr[e] = f_part[a]
-                        usage_terms[e] = float(w_sites)
+                        _write_frac_entry(
+                            f_entry, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr,
+                            usage_terms, a, s, lo, hi, 0, 1, 1, f_part[a], float(w_sites),
+                        )
                     else:
-                        ea = f_entry[a]
-                        f_entry[a] = ea + 1
                         pa = f_part[a]
                         partners[pa] = b
                         f_part[a] = pa + 1
-                        samples[ea] = s
-                        seg_lo[ea] = lo
-                        seg_hi[ea] = hi
-                        homozygous[ea] = np.uint8(0)
-                        unknown[ea] = np.uint8(0)
-                        denominator[ea] = 1
-                        partner_ptr[ea] = pa
-                        usage_terms[ea] = float(w_sites)
-
-                        eb = f_entry[b]
-                        f_entry[b] = eb + 1
+                        _write_frac_entry(
+                            f_entry, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr,
+                            usage_terms, a, s, lo, hi, 0, 0, 1, pa, float(w_sites),
+                        )
                         pb = f_part[b]
                         partners[pb] = a
                         f_part[b] = pb + 1
-                        samples[eb] = s
-                        seg_lo[eb] = lo
-                        seg_hi[eb] = hi
-                        homozygous[eb] = np.uint8(0)
-                        unknown[eb] = np.uint8(0)
-                        denominator[eb] = 1
-                        partner_ptr[eb] = pb
-                        usage_terms[eb] = float(w_sites)
+                        _write_frac_entry(
+                            f_entry, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr,
+                            usage_terms, b, s, lo, hi, 0, 0, 1, pb, float(w_sites),
+                        )
             else:
                 stamp += 1
                 n_active = 0
@@ -574,23 +513,15 @@ def _rle_fractional_buckets(
                     if st < n_pairs:
                         a = first[st]
                         b = second[st]
-                        if seen_f[a] != stamp:
-                            seen_f[a] = stamp
-                            active_f[n_active] = a
-                            n_active += 1
-                            seg_h[a] = 0
-                            seg_u[a] = 0
-                            seg_pstart[a] = f_part[a]
+                        n_active = _activate_founder(
+                            a, stamp, seen_f, active_f, n_active, seg_h, seg_u, seg_pstart, f_part
+                        )
                         if a == b:
                             seg_h[a] = 1
                         else:
-                            if seen_f[b] != stamp:
-                                seen_f[b] = stamp
-                                active_f[n_active] = b
-                                n_active += 1
-                                seg_h[b] = 0
-                                seg_u[b] = 0
-                                seg_pstart[b] = f_part[b]
+                            n_active = _activate_founder(
+                                b, stamp, seen_f, active_f, n_active, seg_h, seg_u, seg_pstart, f_part
+                            )
                             pa = f_part[a]
                             partners[pa] = b
                             f_part[a] = pa + 1
@@ -599,31 +530,22 @@ def _rle_fractional_buckets(
                             f_part[b] = pb + 1
                     elif st < n_pairs + k:
                         a = st - n_pairs
-                        if seen_f[a] != stamp:
-                            seen_f[a] = stamp
-                            active_f[n_active] = a
-                            n_active += 1
-                            seg_h[a] = 0
-                            seg_u[a] = 0
-                            seg_pstart[a] = f_part[a]
+                        n_active = _activate_founder(
+                            a, stamp, seen_f, active_f, n_active, seg_h, seg_u, seg_pstart, f_part
+                        )
                         seg_u[a] = 1
                 denom = t1 - t0
                 f_denom = float(denom)
                 for idx in range(n_active):
                     f = active_f[idx]
-                    e = f_entry[f]
-                    f_entry[f] = e + 1
-                    samples[e] = s
-                    seg_lo[e] = lo
-                    seg_hi[e] = hi
                     h = int(seg_h[f])
                     u = int(seg_u[f])
-                    homozygous[e] = np.uint8(h)
-                    unknown[e] = np.uint8(u)
-                    denominator[e] = denom
                     p_start = seg_pstart[f]
-                    partner_ptr[e] = p_start
-                    usage_terms[e] = float((2 * h + u + (f_part[f] - p_start)) * w_sites) / f_denom
+                    _write_frac_entry(
+                        f_entry, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr,
+                        usage_terms, f, s, lo, hi, h, u, denom, p_start,
+                        float((2 * h + u + (f_part[f] - p_start)) * w_sites) / f_denom,
+                    )
 
     partner_ptr[total_entries] = total_partners
     for f in range(k):
@@ -673,33 +595,10 @@ def fractional_buckets(mask: np.ndarray, k: int):
     return row_ptr, samples, homozygous, unknown, denominator, partner_ptr, partners, usage
 
 
-@kernel(
-    overloads=(
-        "i64[2], i64, i64, i64[1]*5, u8[1], u8[1], i64[1]*3, f64[3], f64[3], f64, f64",
-        "i64[2], i64, i64, i64[1]*5, u8[1], u8[1], i64[1]*3, f64[3]:ro, f64[3]:ro, f64, f64",
-    ),
-    cache=True, nogil=True,
-)
-def _rle_fractional_sweep_tile(
-    haplotypes,
-    t_lo,
-    t_hi,
-    order,
-    row_ptr,
-    samples,
-    seg_lo,
-    seg_hi,
-    homozygous,
-    unknown,
-    denominator,
-    partner_ptr,
-    partners,
-    genotype_cost,
-    unknown_cost,
-    tie,
-    cost_bound,
-):
+@kernel(overloads=_OVERLOADS["f_tile"], cache=True, nogil=True)
+def _rle_fractional_sweep_tile(haplotypes, t_lo, t_hi, order, buckets, genotype_cost, unknown_cost, tie, cost_bound):
     """SIMD-vectorized O(N * tile_len) fractional RLE sweep on [t_lo, t_hi) with certified accurate-sum fallback."""
+    row_ptr, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr, partners = buckets
     n_samples = genotype_cost.shape[0]
     width = t_hi - t_lo
     terms0 = np.empty(n_samples, dtype=np.float64)
@@ -709,6 +608,13 @@ def _rle_fractional_sweep_tile(
     nll0 = np.empty(width, dtype=np.float64)
     nll1 = np.empty(width, dtype=np.float64)
     n_terms = np.empty(width, dtype=np.int64)
+    is_bad = np.empty(width, dtype=np.uint8)
+    enter_ptr = np.empty(width + 1, dtype=np.int64)
+    leave_ptr = np.empty(width + 1, dtype=np.int64)
+    enter_cur = np.empty(width, dtype=np.int64)
+    leave_cur = np.empty(width, dtype=np.int64)
+    active = np.empty(n_samples, dtype=np.int64)
+    sample_pos = np.empty(n_samples, dtype=np.int64)
     changes = 0
 
     for position in range(len(order)):
@@ -757,226 +663,175 @@ def _rle_fractional_sweep_tile(
                 dst1[i] += (c0 * g1[i] + (h + c1) * g2[i] + u * u1[i]) * inv_denom
                 nt_dst[i] += 1
 
-        for l in range(t_lo, t_hi):
-            o = l - t_lo
+        n_bad = 0
+        bad_lo = width
+        bad_hi = 0
+        for o in range(width):
+            l = t_lo + o
             current = haplotypes[founder, l]
             error = _fractional_sum_error(n_terms[o], cost_bound)
             value = _fractional_guard(nll0[o], nll1[o], current, tie, error)
             if value < 0:
-                cnt = 0
-                for entry in range(start, stop):
-                    if seg_lo[entry] <= l < seg_hi[entry]:
-                        sample = samples[entry]
-                        begin, end = partner_ptr[entry], partner_ptr[entry + 1]
-                        c1 = 0
-                        for at in range(begin, end):
-                            c1 += haplotypes[partners[at], l]
-                        c0 = (end - begin) - c1
-                        h_i = int(homozygous[entry])
-                        u_i = int(unknown[entry])
-                        denom = denominator[entry]
-                        terms0[cnt] = (
-                            (h_i + c0) * genotype_cost[sample, 0, l]
-                            + c1 * genotype_cost[sample, 1, l]
-                            + u_i * unknown_cost[sample, 0, l]
-                        ) / denom
-                        terms1[cnt] = (
-                            c0 * genotype_cost[sample, 1, l]
-                            + (h_i + c1) * genotype_cost[sample, 2, l]
-                            + u_i * unknown_cost[sample, 1, l]
-                        ) / denom
-                        cnt += 1
-                value = _fractional_allele(
-                    nll0[o], nll1[o], current, tie, terms0[:cnt], terms1[:cnt], partials, np.inf
-                )
+                is_bad[o] = 1
+                if o < bad_lo:
+                    bad_lo = o
+                bad_hi = o + 1
+                n_bad += 1
+            else:
+                is_bad[o] = 0
+                haplotypes[founder, l] = value
+                changes += value != current
+        if n_bad == 0:
+            continue
+
+        # Sweep-line CSR over entries overlapping [b_lo, b_hi): O(E_f + width) instead of O(L_bad * E_f).
+        b_lo = t_lo + bad_lo
+        b_hi = t_lo + bad_hi
+        span = bad_hi - bad_lo
+        for i in range(span):
+            enter_cur[i] = 0
+            leave_cur[i] = 0
+        for entry in range(start, stop):
+            lo = seg_lo[entry]
+            hi = seg_hi[entry]
+            if hi <= b_lo or lo >= b_hi:
+                continue
+            elo = 0 if lo <= b_lo else lo - b_lo
+            enter_cur[elo] += 1
+            if hi < b_hi:
+                leave_cur[hi - b_lo] += 1
+        enter_ptr[0] = 0
+        leave_ptr[0] = 0
+        for i in range(span):
+            enter_ptr[i + 1] = enter_ptr[i] + enter_cur[i]
+            leave_ptr[i + 1] = leave_ptr[i] + leave_cur[i]
+            enter_cur[i] = enter_ptr[i]
+            leave_cur[i] = leave_ptr[i]
+        enter_ids = np.empty(enter_ptr[span], dtype=np.int64)
+        leave_ids = np.empty(leave_ptr[span], dtype=np.int64)
+        for entry in range(start, stop):
+            lo = seg_lo[entry]
+            hi = seg_hi[entry]
+            if hi <= b_lo or lo >= b_hi:
+                continue
+            elo = 0 if lo <= b_lo else lo - b_lo
+            ep = enter_cur[elo]
+            enter_ids[ep] = entry
+            enter_cur[elo] = ep + 1
+            if hi < b_hi:
+                ehi = hi - b_lo
+                lp = leave_cur[ehi]
+                leave_ids[lp] = entry
+                leave_cur[ehi] = lp + 1
+
+        n_active = 0
+        for o_rel in range(span):
+            for p_idx in range(leave_ptr[o_rel], leave_ptr[o_rel + 1]):
+                s = samples[leave_ids[p_idx]]
+                slot = sample_pos[s]
+                n_active -= 1
+                if slot != n_active:
+                    last_entry = active[n_active]
+                    active[slot] = last_entry
+                    sample_pos[samples[last_entry]] = slot
+            for p_idx in range(enter_ptr[o_rel], enter_ptr[o_rel + 1]):
+                entry = enter_ids[p_idx]
+                sample_pos[samples[entry]] = n_active
+                active[n_active] = entry
+                n_active += 1
+            o = bad_lo + o_rel
+            if not is_bad[o]:
+                continue
+            l = t_lo + o
+            current = haplotypes[founder, l]
+            for cnt in range(n_active):
+                entry = active[cnt]
+                sample = samples[entry]
+                begin, end = partner_ptr[entry], partner_ptr[entry + 1]
+                c1 = 0
+                for at in range(begin, end):
+                    c1 += haplotypes[partners[at], l]
+                c0 = (end - begin) - c1
+                h_i = int(homozygous[entry])
+                u_i = int(unknown[entry])
+                denom = denominator[entry]
+                terms0[cnt] = (
+                    (h_i + c0) * genotype_cost[sample, 0, l]
+                    + c1 * genotype_cost[sample, 1, l]
+                    + u_i * unknown_cost[sample, 0, l]
+                ) / denom
+                terms1[cnt] = (
+                    c0 * genotype_cost[sample, 1, l]
+                    + (h_i + c1) * genotype_cost[sample, 2, l]
+                    + u_i * unknown_cost[sample, 1, l]
+                ) / denom
+            value = _fractional_allele(
+                nll0[o], nll1[o], current, tie, terms0[:n_active], terms1[:n_active], partials, np.inf
+            )
             haplotypes[founder, l] = value
             changes += value != current
     return changes
 
 
-@kernel(
-    overloads=(
-        (
-            "i64[2], i64[1]:ro, i64[1]:ro, i32[1]*3, i16[1], i16[1], i32[1], i32[1],"
-            " i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64"
-        ),
-        (
-            "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro,"
-            " i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64"
-        ),
-    ),
-    cache=True, nogil=True,
-)
+@kernel(overloads=_OVERLOADS["f_prepare"], cache=True, nogil=True)
+def _rle_fractional_prepare(
+    k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+    tie_offsets, tie_states, first, second, uninformative, reverse,
+):
+    (
+        row_ptr, samples, seg_lo, seg_hi, homozygous, unknown,
+        denominator, partner_ptr, partners, usage, commuting,
+    ) = _rle_fractional_buckets(
+        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+        tie_offsets, tie_states, first, second, uninformative,
+    )
+    order, usage_tied = _usage_schedule(usage, reverse)
+    buckets = (row_ptr, samples, seg_lo, seg_hi, homozygous, unknown, denominator, partner_ptr, partners)
+    return buckets, order, usage_tied, (not usage_tied) or commuting
+
+
+@kernel(overloads=_OVERLOADS["f_step"], cache=True, nogil=True)
 def rle_fractional_step(
-    haplotypes,
-    bin_starts,
-    bin_stops,
-    seg_offsets,
-    seg_bstart,
-    seg_bstop,
-    seg_a,
-    seg_b,
-    tie_offsets,
-    tie_states,
-    first,
-    second,
-    uninformative,
-    genotype_cost,
-    unknown_cost,
-    tie,
-    reverse,
-    cost_bound,
+    haplotypes, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+    tie_offsets, tie_states, first, second, uninformative, genotype_cost, unknown_cost, tie, reverse, cost_bound,
 ):
     """One-thread fractional RLE H sweep returning (changes, usage_tied, commuting)."""
     k, length = haplotypes.shape
-    (
-        row_ptr,
-        samples,
-        seg_lo,
-        seg_hi,
-        homozygous,
-        unknown,
-        denominator,
-        partner_ptr,
-        partners,
-        usage,
-        commuting,
-    ) = _rle_fractional_buckets(
-        k,
-        bin_starts,
-        bin_stops,
-        seg_offsets,
-        seg_bstart,
-        seg_bstop,
-        seg_a,
-        seg_b,
-        tie_offsets,
-        tie_states,
-        first,
-        second,
-        uninformative,
+    buckets, order, usage_tied, commutes = _rle_fractional_prepare(
+        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+        tie_offsets, tie_states, first, second, uninformative, reverse,
     )
-    order = usage_order(usage, reverse)
-    usage_tied = False
-    for pos in range(1, len(order)):
-        if usage[order[pos]] == usage[order[pos - 1]]:
-            usage_tied = True
-            break
     if length == 0 or len(order) == 0:
-        return 0, usage_tied, (not usage_tied) or commuting
+        return 0, usage_tied, commutes
     changes = _rle_fractional_sweep_tile(
-        haplotypes,
-        np.int64(0),
-        np.int64(length),
-        order,
-        row_ptr,
-        samples,
-        seg_lo,
-        seg_hi,
-        homozygous,
-        unknown,
-        denominator,
-        partner_ptr,
-        partners,
-        genotype_cost,
-        unknown_cost,
-        tie,
-        cost_bound,
+        haplotypes, np.int64(0), np.int64(length), order, buckets, genotype_cost, unknown_cost, tie, cost_bound
     )
-    return changes, usage_tied, (not usage_tied) or commuting
+    return changes, usage_tied, commutes
 
 
-@kernel(
-    overloads=(
-        "i64[2], i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro,"
-        " i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64, i64"
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads=_OVERLOADS["f_step_par"], cache=True, parallel=True, nogil=True)
 def _rle_fractional_step_parallel(
-    haplotypes,
-    bin_starts,
-    bin_stops,
-    seg_offsets,
-    seg_bstart,
-    seg_bstop,
-    seg_a,
-    seg_b,
-    tie_offsets,
-    tie_states,
-    first,
-    second,
-    uninformative,
-    genotype_cost,
-    unknown_cost,
-    tie,
-    reverse,
-    cost_bound,
-    n_tiles,
+    haplotypes, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+    tie_offsets, tie_states, first, second, uninformative, genotype_cost, unknown_cost,
+    tie, reverse, cost_bound, n_tiles,
 ):
     """Site-tile-parallel fractional RLE H sweep (bit-identical to rle_fractional_step)."""
     k, length = haplotypes.shape
-    (
-        row_ptr,
-        samples,
-        seg_lo,
-        seg_hi,
-        homozygous,
-        unknown,
-        denominator,
-        partner_ptr,
-        partners,
-        usage,
-        commuting,
-    ) = _rle_fractional_buckets(
-        k,
-        bin_starts,
-        bin_stops,
-        seg_offsets,
-        seg_bstart,
-        seg_bstop,
-        seg_a,
-        seg_b,
-        tie_offsets,
-        tie_states,
-        first,
-        second,
-        uninformative,
+    buckets, order, usage_tied, commutes = _rle_fractional_prepare(
+        k, bin_starts, bin_stops, seg_offsets, seg_bstart, seg_bstop, seg_a, seg_b,
+        tie_offsets, tie_states, first, second, uninformative, reverse,
     )
-    order = usage_order(usage, reverse)
-    usage_tied = False
-    for pos in range(1, len(order)):
-        if usage[order[pos]] == usage[order[pos - 1]]:
-            usage_tied = True
-            break
     if length == 0 or len(order) == 0:
-        return 0, usage_tied, (not usage_tied) or commuting
+        return 0, usage_tied, commutes
     tiles = min(length, max(1, n_tiles))
     changes = 0
     for tile in prange(tiles):
-        t_lo = np.int64((np.int64(tile) * length) // tiles)
-        t_hi = np.int64(((np.int64(tile) + 1) * length) // tiles)
+        t_lo, t_hi = _tile_bounds(np.int64(tile), np.int64(tiles), np.int64(length))
         if t_hi > t_lo:
             changes += _rle_fractional_sweep_tile(
-                haplotypes,
-                t_lo,
-                t_hi,
-                order,
-                row_ptr,
-                samples,
-                seg_lo,
-                seg_hi,
-                homozygous,
-                unknown,
-                denominator,
-                partner_ptr,
-                partners,
-                genotype_cost,
-                unknown_cost,
-                tie,
-                cost_bound,
+                haplotypes, t_lo, t_hi, order, buckets, genotype_cost, unknown_cost, tie, cost_bound
             )
-    return changes, usage_tied, (not usage_tied) or commuting
+    return changes, usage_tied, commutes
 
 
 def update_founders(
@@ -1017,84 +872,29 @@ def update_founders(
 
     has_ties = len(rle.tie_states) > 0
     threads = workspace.threads
+    rle_args = (rle.bin_starts, rle.bin_stops, rle.seg_offsets, rle.seg_bstart, rle.seg_bstop, rle.seg_a, rle.seg_b)
+    costs = (
+        uninformative,
+        workspace.genotype_cost_by_sample,
+        workspace.unknown_cost_by_sample,
+        workspace.h_policy.quantum(),
+        reverse,
+    )
     if not has_ties:
         if threads == 1:
-            changes_i, tied_b, comm_b = rle_singleton_step(
-                haplotypes,
-                rle.bin_starts,
-                rle.bin_stops,
-                rle.seg_offsets,
-                rle.seg_bstart,
-                rle.seg_bstop,
-                rle.seg_a,
-                rle.seg_b,
-                uninformative,
-                workspace.genotype_cost_by_sample,
-                workspace.unknown_cost_by_sample,
-                workspace.h_policy.quantum(),
-                reverse,
-            )
+            changes_i, tied_b, comm_b = rle_singleton_step(haplotypes, *rle_args, *costs)
         else:
-            changes_i, tied_b, comm_b = _rle_singleton_step_parallel(
-                haplotypes,
-                rle.bin_starts,
-                rle.bin_stops,
-                rle.seg_offsets,
-                rle.seg_bstart,
-                rle.seg_bstop,
-                rle.seg_a,
-                rle.seg_b,
-                uninformative,
-                workspace.genotype_cost_by_sample,
-                workspace.unknown_cost_by_sample,
-                workspace.h_policy.quantum(),
-                reverse,
-                threads * 4,
-            )
+            changes_i, tied_b, comm_b = _rle_singleton_step_parallel(haplotypes, *rle_args, *costs, threads * 4)
     else:
         first, second = pair_indices(k)
+        tie_args = (rle.tie_offsets, rle.tie_states, first, second)
         if threads == 1:
             changes_i, tied_b, comm_b = rle_fractional_step(
-                haplotypes,
-                rle.bin_starts,
-                rle.bin_stops,
-                rle.seg_offsets,
-                rle.seg_bstart,
-                rle.seg_bstop,
-                rle.seg_a,
-                rle.seg_b,
-                rle.tie_offsets,
-                rle.tie_states,
-                first,
-                second,
-                uninformative,
-                workspace.genotype_cost_by_sample,
-                workspace.unknown_cost_by_sample,
-                workspace.h_policy.quantum(),
-                reverse,
-                workspace.h_term_bound,
+                haplotypes, *rle_args, *tie_args, *costs, workspace.h_term_bound
             )
         else:
             changes_i, tied_b, comm_b = _rle_fractional_step_parallel(
-                haplotypes,
-                rle.bin_starts,
-                rle.bin_stops,
-                rle.seg_offsets,
-                rle.seg_bstart,
-                rle.seg_bstop,
-                rle.seg_a,
-                rle.seg_b,
-                rle.tie_offsets,
-                rle.tie_states,
-                first,
-                second,
-                uninformative,
-                workspace.genotype_cost_by_sample,
-                workspace.unknown_cost_by_sample,
-                workspace.h_policy.quantum(),
-                reverse,
-                workspace.h_term_bound,
-                threads * 4,
+                haplotypes, *rle_args, *tie_args, *costs, workspace.h_term_bound, threads * 4
             )
     changes, tied, commuting = int(changes_i), bool(tied_b), bool(comm_b)
     if with_transition_certificate:

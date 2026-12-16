@@ -9,6 +9,7 @@ docs/methods/execution.md. Constants use bytes and seconds as named.
 from __future__ import annotations
 
 import atexit
+import bisect
 import functools
 import gc
 import io
@@ -18,11 +19,14 @@ import mmap
 import multiprocessing as mp
 import os
 import pickle
+import re
 import sys
 import threading
 import time
 import traceback
 import weakref
+import zlib
+from collections import deque
 from collections.abc import Callable, Container, Mapping
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
@@ -59,6 +63,7 @@ from .memory import (
 )
 
 _LOG = logging.getLogger(__name__)
+_DIGITS_RE = re.compile(r"[0-9]+")
 __all__ = [
     "SharedArrayRef",
     "MappedArrayRef",
@@ -140,18 +145,53 @@ def _require_plain_dtype(dtype: np.dtype, *, context: str = "shared memory") -> 
         raise TypeError(f"structured or non-plain dtype {dtype!r} cannot be transported by {context}")
 
 
-def _read_only_mapping(array: np.ndarray) -> bool:
-    """Cheap candidate check; actual mapping permissions are checked before reuse."""
-    if not array.nbytes or not _plain_dtype(array.dtype):
-        return False
+def _readonly_base(array: np.ndarray) -> Any:
+    """Return the terminal read-only base (bytes, mmap, or base ndarray), or None if writable or non-plain."""
+    if not _plain_dtype(array.dtype):
+        return None
     item: Any = array
     while isinstance(item, np.ndarray):
         if item.flags.writeable:
-            return False
+            return None
+        if item.base is None:
+            return item
         item = item.base
-    if isinstance(item, memoryview):
-        item = item.obj
-    return isinstance(item, mmap.mmap)
+    return item.obj if isinstance(item, memoryview) else item
+
+
+def _read_only_mapping(array: np.ndarray) -> bool:
+    """Cheap candidate check; actual mapping permissions are checked before reuse."""
+    return bool(array.nbytes) and isinstance(_readonly_base(array), mmap.mmap)
+
+
+class _ProcMaps:
+    """Lazy per-operation snapshot of ``/proc/self/maps`` with O(log VMA) interval lookup."""
+
+    __slots__ = ("entries", "starts", "loaded")
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[int, int, str, int, int, int, str]] | None = None
+        self.starts: list[int] | None = None
+        self.loaded = False
+
+    def read(self) -> list[tuple[int, int, str, int, int, int, str]] | None:
+        if not self.loaded:
+            self.entries = _parse_proc_maps()
+            self.starts = [entry[0] for entry in self.entries] if self.entries else None
+            self.loaded = True
+        return self.entries
+
+    def find(self, address: int, end: int) -> tuple[int, int, str, int, int, int, str] | None:
+        entries = self.read()
+        starts = self.starts
+        if not entries or starts is None:
+            return None
+        pos = bisect.bisect_right(starts, address) - 1
+        if pos >= 0:
+            entry = entries[pos]
+            if entry[0] <= address and end <= entry[1]:
+                return entry
+        return None
 
 
 def _parse_proc_maps() -> list[tuple[int, int, str, int, int, int, str]] | None:
@@ -182,11 +222,13 @@ def _parse_proc_maps() -> list[tuple[int, int, str, int, int, int, str]] | None:
                 path,
             )
         )
+    if len(entries) > 1 and any(entries[i][0] < entries[i - 1][0] for i in range(1, len(entries))):
+        entries.sort(key=lambda entry: entry[0])
     return entries
 
 
 def _mapped_source(
-    array: np.ndarray, *, maps: list[tuple[int, int, str, int, int, int, str]] | None = None
+    array: np.ndarray, *, maps: _ProcMaps | list[tuple[int, int, str, int, int, int, str]] | None = None
 ) -> tuple[int, int, int, str] | None:
     """Device, inode, byte offset and path of a contiguous immutable file region.
 
@@ -197,17 +239,23 @@ def _mapped_source(
     if not _read_only_mapping(array):
         return None
     address = int(array.__array_interface__["data"][0])
-    entries = _parse_proc_maps() if maps is None else maps
-    if not entries:
-        return None
     end = address + array.nbytes
-    for first, last, permissions, offset, device, inode, path in entries:
-        if first <= address and end <= last:
-            shared_tmpfs = path.startswith("/dev/shm/") and permissions.endswith("s")
-            if "w" in permissions and not shared_tmpfs:
-                return None
-            return device, inode, offset + address - first, path
-    return None
+    if isinstance(maps, _ProcMaps):
+        match = maps.find(address, end)
+    else:
+        entries = _parse_proc_maps() if maps is None else maps
+        match = None
+        if entries:
+            pos = bisect.bisect_right(entries, address, key=lambda entry: entry[0]) - 1
+            if pos >= 0 and entries[pos][0] <= address and end <= entries[pos][1]:
+                match = entries[pos]
+    if match is None:
+        return None
+    first, _last, permissions, offset, device, inode, path = match
+    shared_tmpfs = path.startswith("/dev/shm/") and permissions.endswith("s")
+    if "w" in permissions and not shared_tmpfs:
+        return None
+    return device, inode, offset + address - first, path
 
 
 def _pin_file(source: tuple[int, int, int, str]) -> _FilePin | None:
@@ -233,6 +281,10 @@ def _pin_file(source: tuple[int, int, int, str]) -> _FilePin | None:
     return None  # anonymous mappings and deleted trackfd=False maps have no reopenable fd
 
 
+def _ref_nbytes(reference: SharedArrayRef | MappedArrayRef) -> int:
+    return math.prod(reference.shape) * np.dtype(reference.dtype).itemsize
+
+
 def _attach_array(reference: SharedArrayRef | MappedArrayRef) -> tuple[Any, np.ndarray]:
     if isinstance(reference, SharedArrayRef):
         return attach_shared_array(reference, track=False)
@@ -240,8 +292,7 @@ def _attach_array(reference: SharedArrayRef | MappedArrayRef) -> tuple[Any, np.n
     try:
         start = reference.offset - reference.offset % mmap.ALLOCATIONGRANULARITY
         delta = reference.offset - start
-        size = math.prod(reference.shape) * np.dtype(reference.dtype).itemsize
-        handle = mmap.mmap(fd, size + delta, access=mmap.ACCESS_READ, offset=start)
+        handle = mmap.mmap(fd, _ref_nbytes(reference) + delta, access=mmap.ACCESS_READ, offset=start)
     finally:
         os.close(fd)
     try:
@@ -505,8 +556,62 @@ class WorkerReply:
 
 
 _RESIDENT: dict[tuple[str, str], Any] = {}
+_RESIDENT_COUNTS: dict[str, int] = {}
+_RESIDENT_TRACKED = 0
+_RESIDENT_AFFINITIES_CACHE: tuple[str, ...] | None = ()
 _RELOADABLE: set[tuple[str, str]] = set()  # Cache entries only; explicit ResidentRefs stay pinned.
 _ACTIVE_AFFINITY: str | None = None
+
+
+def _resident_put(identity: tuple[str, str], value: Any) -> None:
+    global _RESIDENT_TRACKED, _RESIDENT_AFFINITIES_CACHE
+    is_new = identity not in _RESIDENT
+    _RESIDENT[identity] = value
+    if is_new:
+        _RESIDENT_TRACKED += 1
+        affinity = identity[0]
+        prev = _RESIDENT_COUNTS.get(affinity, 0)
+        _RESIDENT_COUNTS[affinity] = prev + 1
+        if prev == 0:
+            _RESIDENT_AFFINITIES_CACHE = None
+
+
+def _resident_remove(identity: tuple[str, str]) -> bool:
+    global _RESIDENT_TRACKED, _RESIDENT_AFFINITIES_CACHE
+    if identity not in _RESIDENT:
+        return False
+    del _RESIDENT[identity]
+    _RESIDENT_TRACKED -= 1
+    affinity = identity[0]
+    remaining = _RESIDENT_COUNTS.get(affinity, 1) - 1
+    if remaining <= 0:
+        _RESIDENT_COUNTS.pop(affinity, None)
+        _RESIDENT_AFFINITIES_CACHE = None
+    else:
+        _RESIDENT_COUNTS[affinity] = remaining
+    return True
+
+
+def _claim_identity(table: dict[tuple[str, str], Any], key: str, kind: str) -> tuple[str, str]:
+    if _ACTIVE_AFFINITY is None:
+        raise InvariantError(f"{kind} requires task affinity")
+    identity = (_ACTIVE_AFFINITY, key)
+    if identity in table:
+        raise InvariantError(f"{kind} key already exists: {identity}")
+    return identity
+
+
+def _resident_affinities() -> tuple[str, ...]:
+    global _RESIDENT_TRACKED, _RESIDENT_AFFINITIES_CACHE
+    if _RESIDENT_TRACKED != len(_RESIDENT):
+        _RESIDENT_COUNTS.clear()
+        for affinity, _ in _RESIDENT:
+            _RESIDENT_COUNTS[affinity] = _RESIDENT_COUNTS.get(affinity, 0) + 1
+        _RESIDENT_TRACKED = len(_RESIDENT)
+        _RESIDENT_AFFINITIES_CACHE = None
+    if _RESIDENT_AFFINITIES_CACHE is None:
+        _RESIDENT_AFFINITIES_CACHE = tuple(sorted(_RESIDENT_COUNTS))
+    return _RESIDENT_AFFINITIES_CACHE
 
 
 def retain(value: Any, key: str) -> ResidentRef:
@@ -515,12 +620,8 @@ def retain(value: Any, key: str) -> ResidentRef:
     Called by an affinity action. Consecutive actions receive the same object;
     explicit release is required before its worker may recycle.
     """
-    if _ACTIVE_AFFINITY is None:
-        raise InvariantError("retained state requires task affinity")
-    identity = (_ACTIVE_AFFINITY, key)
-    if identity in _RESIDENT:
-        raise InvariantError(f"resident key already exists: {identity}")
-    _RESIDENT[identity] = value
+    identity = _claim_identity(_RESIDENT, key, "retained state")
+    _resident_put(identity, value)
     return ResidentRef(*identity)
 
 
@@ -528,8 +629,10 @@ def release_resident(reference: ResidentRef) -> None:
     """Release one retained value at its declared last consumer."""
     if reference.affinity != _ACTIVE_AFFINITY:
         raise InvariantError("resident state may only be released by its affinity")
-    del _RESIDENT[reference.affinity, reference.key]
-    _RELOADABLE.discard((reference.affinity, reference.key))
+    identity = (reference.affinity, reference.key)
+    if not _resident_remove(identity):
+        raise KeyError(identity)
+    _RELOADABLE.discard(identity)
 
 
 def resident_value(reference: ResidentRef) -> Any:
@@ -555,7 +658,7 @@ def resident_or_load(key: str, load: Callable[[], _Loaded]) -> _Loaded:
         return load()
     identity = (_ACTIVE_AFFINITY, key)
     if identity not in _RESIDENT:
-        _RESIDENT[identity] = load()
+        _resident_put(identity, load())
         _RELOADABLE.add(identity)
     return _RESIDENT[identity]
 
@@ -567,7 +670,7 @@ def release_resident_namespace(namespace: str) -> None:
         return
     prefix = namespace + "/"
     for identity in [item for item in _RESIDENT if item[0] == _ACTIVE_AFFINITY and item[1].startswith(prefix)]:
-        del _RESIDENT[identity]
+        _resident_remove(identity)
         _RELOADABLE.discard(identity)
 
 
@@ -578,13 +681,13 @@ def _release_idle_cache() -> int:
     continuation may still refer to that value; Python then keeps it alive until
     the continuation finishes. Attached segments close only after their last view.
     """
-    global _SHARED_UNCLOSED
-    count = sum(identity in _RESIDENT for identity in _RELOADABLE)
+    count = 0
     for identity in _RELOADABLE:
-        _RESIDENT.pop(identity, None)
+        if _resident_remove(identity):
+            count += 1
     _RELOADABLE.clear()
     release_memory()
-    _SHARED_UNCLOSED = _close_unreferenced(_SHARED_UNCLOSED)
+    _drain_shared_closes()
     _retry_reply_closes()
     return count
 
@@ -625,10 +728,7 @@ class _SharedBacking:
                 self.handle.unlink()
             except OSError:
                 pass
-            if not _close_reply_handle(self.handle):
-                gc.collect()
-                if not _close_reply_handle(self.handle):
-                    _REPLY_UNCLOSED.append(self.handle)
+            _close_or_defer_handle(self.handle)
             _announce_shared("shared-", (self.handle.name,))
         else:
             self.handle.close()
@@ -636,7 +736,10 @@ class _SharedBacking:
 
 _SHARED_BACKINGS: dict[tuple, _SharedBacking] = {}
 _SHARED_OWNED: dict[tuple[str, str], list[_SharedBacking]] = {}
-_SHARED_UNCLOSED: list[tuple[SharedMemory | mmap.mmap, Any]] = []
+_SHARED_UNCLOSED: dict[int, tuple[SharedMemory | mmap.mmap, weakref.ref]] = {}
+_SHARED_READY_CLOSE: deque[SharedMemory | mmap.mmap] = deque()
+_SHARED_CLOSE_LOCK = threading.RLock()
+_SHARED_HANDLE_IDS = count()
 # A graph worker's connection to its coordinator (None elsewhere). Each owned segment's name is announced on it as
 # soon as the segment is allocated (before it is filled), and its release afterwards, so the coordinator unlinks
 # whatever remains when it aborts or closes the group, even if this worker is terminated or killed mid-copy.
@@ -702,11 +805,7 @@ def share_value(value: Any, key: str, *, copy_threads: int = 1) -> SharedValue:
     read-only mapped/shared inputs borrow their pinned backing and must remain immutable
     until their last SharedValue releases it. Private copy-on-write data is copied.
     """
-    if _ACTIVE_AFFINITY is None:
-        raise InvariantError("a shared value requires task affinity")
-    identity = (_ACTIVE_AFFINITY, key)
-    if identity in _SHARED_OWNED:
-        raise InvariantError(f"shared value key already exists: {identity}")
+    identity = _claim_identity(_SHARED_OWNED, key, "shared value")
     arrays: dict[str, np.ndarray] = {}
     plan = _share_plan(value, key, arrays)
     # Ownership is registered (and announced to a coordinator) at each allocation, before the copy into it:
@@ -717,20 +816,14 @@ def share_value(value: Any, key: str, *, copy_threads: int = 1) -> SharedValue:
     copied: dict[tuple[int, int], SharedArrayRef | MappedArrayRef] = {}
     reference: SharedArrayRef | MappedArrayRef
     pinned: set[_SharedBacking] = set()
-    proc_maps: list[tuple[int, int, str, int, int, int, str]] | None = None
-    maps_loaded = False
+    proc_maps = _ProcMaps()
     try:
         for name, array in arrays.items():
             descriptor = (array.__array_interface__["data"][0], array.nbytes)
             if descriptor in copied:
                 references.append((name, _array_reference(copied[descriptor], array)))
                 continue
-            source = None
-            if _read_only_mapping(array):
-                if not maps_loaded:
-                    proc_maps = _parse_proc_maps()
-                    maps_loaded = True
-                source = _mapped_source(array, maps=proc_maps)
+            source = _mapped_source(array, maps=proc_maps) if _read_only_mapping(array) else None
             cache_key = (
                 ("file", *source[:2]) if source is not None else (("copy", *descriptor) if _fixed(array) else None)
             )
@@ -767,7 +860,16 @@ def share_value(value: Any, key: str, *, copy_threads: int = 1) -> SharedValue:
             if source is not None:
                 reference = MappedArrayRef(backing.handle.name, source[2], tuple(array.shape), array.dtype.str)
             else:
-                backing.sources[id(array)] = weakref.ref(array)
+                arr_id = id(array)
+                existing_ref = backing.sources.get(arr_id)
+                if existing_ref is None or existing_ref() is not array:
+                    sources_map = backing.sources
+
+                    def _drop_source(ref: weakref.ref, sources: dict[int, weakref.ref] = sources_map, key: int = arr_id) -> None:
+                        if sources.get(key) is ref:
+                            sources.pop(key, None)
+
+                    backing.sources[arr_id] = weakref.ref(array, _drop_source)
                 reference = SharedArrayRef(backing.handle.name, tuple(array.shape), array.dtype.str)
             copied[descriptor] = reference
             references.append((name, reference))
@@ -777,6 +879,31 @@ def share_value(value: Any, key: str, *, copy_threads: int = 1) -> SharedValue:
             backing.release()
         raise
     return SharedValue(identity[0], identity[1], plan, tuple(references))
+
+
+def _track_shared_handle(handle: SharedMemory | mmap.mmap, array: np.ndarray) -> None:
+    """Record an attached mapping and queue it for closing when ``array`` (and all its views) dies."""
+    token = next(_SHARED_HANDLE_IDS)
+
+    def _on_dead(_ref: weakref.ref, key: int = token) -> None:
+        with _SHARED_CLOSE_LOCK:
+            entry = _SHARED_UNCLOSED.pop(key, None)
+            if entry is not None:
+                _SHARED_READY_CLOSE.append(entry[0])
+
+    ref = weakref.ref(array, _on_dead)
+    with _SHARED_CLOSE_LOCK:
+        _SHARED_UNCLOSED[token] = (handle, ref)
+
+
+def _drain_shared_closes() -> None:
+    """Close every tracked mapping whose attached array has already been finalized."""
+    while True:
+        with _SHARED_CLOSE_LOCK:
+            if not _SHARED_READY_CLOSE:
+                return
+            handle = _SHARED_READY_CLOSE.popleft()
+        handle.close()
 
 
 def _close_unreferenced(entries: list[tuple[Any, Any]]) -> list[tuple[Any, Any]]:
@@ -802,8 +929,7 @@ def call_shared(reference: SharedValue, function: Any, *args: Any, **kwargs: Any
     array refers to them (otherwise at a later call or at process exit). The result must not refer to
     the shared arrays.
     """
-    global _SHARED_UNCLOSED
-    _SHARED_UNCLOSED = _close_unreferenced(_SHARED_UNCLOSED)
+    _drain_shared_closes()
     entries: list[tuple[Any, Any]] = []
     try:
         attached, unique = {}, {}
@@ -822,7 +948,12 @@ def call_shared(reference: SharedValue, function: Any, *args: Any, **kwargs: Any
         finally:
             del value
     finally:
-        _SHARED_UNCLOSED.extend(_close_unreferenced(entries))
+        for handle, alive in _close_unreferenced(entries):
+            arr = alive()
+            if arr is None:
+                handle.close()
+            else:
+                _track_shared_handle(handle, arr)
 
 
 def release_shared_value(reference: SharedValue) -> None:
@@ -842,16 +973,19 @@ def current_affinity() -> str | None:
     return _ACTIVE_AFFINITY
 
 
-def _register_owned_array(array: np.ndarray, reference: SharedArrayRef, identity: tuple[str, str]) -> None:
+def _register_array_ref(table: dict[int, tuple], array: np.ndarray, reference: Any, owner: Any) -> None:
     key = id(array)
-    address = int(array.__array_interface__["data"][0])
 
     def forget(ref: weakref.ref, key: int = key) -> None:
-        entry = _OWNED_ARRAY_REFS.get(key)
+        entry = table.get(key)
         if entry is not None and entry[0] is ref:
-            _OWNED_ARRAY_REFS.pop(key, None)
+            table.pop(key, None)
 
-    _OWNED_ARRAY_REFS[key] = (weakref.ref(array, forget), reference, identity, address)
+    table[key] = (weakref.ref(array, forget), reference, owner, int(array.__array_interface__["data"][0]))
+
+
+def _register_owned_array(array: np.ndarray, reference: SharedArrayRef, identity: tuple[str, str]) -> None:
+    _register_array_ref(_OWNED_ARRAY_REFS, array, reference, identity)
 
 
 def owned_shared_ref(array: np.ndarray) -> SharedArrayRef | None:
@@ -864,8 +998,7 @@ def owned_shared_ref(array: np.ndarray) -> SharedArrayRef | None:
         entry = _OWNED_ARRAY_REFS.get(id(item))
         if entry is not None and entry[0]() is item and entry[2] in _SHARED_OWNED:
             reference = entry[1]
-            extent = math.prod(reference.shape) * np.dtype(reference.dtype).itemsize
-            if address == entry[3] and array.nbytes == extent:
+            if address == entry[3] and array.nbytes == _ref_nbytes(reference):
                 if tuple(array.shape) == reference.shape and array.dtype.str == reference.dtype:
                     return reference
                 return SharedArrayRef(reference.name, tuple(array.shape), array.dtype.str)
@@ -879,11 +1012,7 @@ def share_output(shape, dtype, key: str) -> tuple[SharedArrayRef, np.ndarray]:
     use. Until then it is one of the affinity's owned segments, so the engine's failure paths unlink it as they unlink
     shared values (a failed task's holds, an aborted in-process graph, the coordinator's announced names, exit).
     Returns (reference, the owner's writable view)."""
-    if _ACTIVE_AFFINITY is None:
-        raise InvariantError("a shared output requires task affinity")
-    identity = (_ACTIVE_AFFINITY, key)
-    if identity in _SHARED_OWNED:
-        raise InvariantError(f"shared output {key!r} already exists for {_ACTIVE_AFFINITY!r}")
+    identity = _claim_identity(_SHARED_OWNED, key, "shared output")
     handle, reference, view = empty_shared_array(shape, dtype)
     backing = _SharedBacking(None, handle)
     backing.users = 1
@@ -926,10 +1055,7 @@ class RecyclingPolicy:
         if not affinity and self.baseline is not None and now - self.checked_at < RECYCLE_CHECK_SECONDS:
             return False
         if self.baseline is None:
-            if affinity:
-                release_memory()
-            else:
-                malloc_trim()
+            (release_memory if affinity else malloc_trim)()
         self.checked_at = now
         private = _private_bytes()
         if private is None:
@@ -939,10 +1065,7 @@ class RecyclingPolicy:
             return False
         if private - self.baseline <= self.threshold:
             return False
-        if affinity:
-            release_memory()
-        else:
-            malloc_trim()
+        (release_memory if affinity else malloc_trim)()
         private = _private_bytes()
         return private is not None and private - self.baseline > self.threshold
 
@@ -959,7 +1082,6 @@ def perform_task(task: Task, token: tuple[int, int], budget: CpuBudget, *, keep_
     global _ACTIVE_AFFINITY
     from ..store.protocol import ClaimBusy
     from .cooperation import Deferred
-    from .graph import _readonly
     from .runtime import task_boundary
 
     task_boundary()
@@ -1020,7 +1142,7 @@ def perform_task(task: Task, token: tuple[int, int], budget: CpuBudget, *, keep_
             stop - start,
             time.process_time() - cpu,
             task_peak_bytes(peak),
-            tuple(sorted({key[0] for key in _RESIDENT})),
+            _resident_affinities(),
             diagnostics=tuple(diagnostics),
             publish_lock_wait_seconds=publish_timing.lock_wait_seconds,
             publish_fsync_seconds=publish_timing.fsync_seconds,
@@ -1034,10 +1156,7 @@ def perform_task(task: Task, token: tuple[int, int], budget: CpuBudget, *, keep_
 def _round_label(key: Any) -> int:
     """A process-independent label of a task's round (stage, scope, round and its unit name without numbers): runtime
     widening compares a unit's wall only with finished units of the same label."""
-    import re
-    import zlib
-
-    name = f"{key.stage}|{key.scope}|{key.round}|{re.sub(r'[0-9]+', '', str(key.unit))}"
+    name = f"{key.stage}|{key.scope}|{key.round}|{_DIGITS_RE.sub('', str(key.unit))}"
     return zlib.crc32(name.encode()) & 0x7FFFFFFF
 
 
@@ -1047,18 +1166,17 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
     Owned shared values are unlinked whenever this loop ends (multiprocessing children skip atexit); a worker
     that is terminated instead leaves them to its coordinator, which knows their names (_announce_shared).
     """
-    global _OWNER_CHANNEL, _SHARED_UNCLOSED
+    global _OWNER_CHANNEL
 
-    from .cooperation import watch_coordinator
+    from . import cpu
+    from .cooperation import Deferred, watch_coordinator
 
     watch_coordinator()  # Before bootstrap, unpacking, CPU admission or a scientific call can block.
     _OWNER_CHANNEL = connection
     try:
         with bootstrap.signal_boundary(lambda: None):
             bootstrap.apply_worker_settings(settings)
-            from .cpu import PoolSeat
-
-            seats = [PoolSeat(counters) for counters in groups]
+            seats = [cpu.PoolSeat(counters) for counters in groups]
             policy = RecyclingPolicy(threshold)
             connection.send(("ready", os.getpid()))
             while True:
@@ -1067,7 +1185,7 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                     return
                 if message == "release-idle":
                     _release_idle_cache()
-                    affinities = tuple(sorted({key[0] for key in _RESIDENT}))
+                    affinities = _resident_affinities()
                     retire = not (_RESIDENT or _SHARED_OWNED)
                     connection.send(("idle-released", (affinities, retire)))
                     if retire:
@@ -1076,8 +1194,6 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                 task, token, lane = message
                 if isinstance(task, _PackedTask):
                     task = task.load()
-                from . import cpu
-
                 seat = seats[lane]
                 cpu.set_pool_seat(seat)
                 seat.begin_task(
@@ -1087,8 +1203,6 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                 # The graph aborts and reaps this worker; keep its seat until then.
                 reply = perform_task(task, token, PoolShareBudget(), keep_gathers=True)
                 is_affinity = task.affinity is not None
-                from .cooperation import Deferred
-
                 is_deferred = isinstance(reply.value, Deferred)
                 # Pack the reply while the task holds its CPUs, using its team plus idle lane CPUs.
                 # Expanding chain steps return large child arrays; parallel copying keeps their
@@ -1103,7 +1217,7 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
                 # worker USS for retirement so large returned arrays do not cause false recycling.
                 del reply, task, token, message
                 _TASK_ATTACHED.clear()
-                _SHARED_UNCLOSED = _close_unreferenced(_SHARED_UNCLOSED)
+                _drain_shared_closes()
                 _retry_reply_closes()
                 retire = policy.eligible(affinity=is_affinity, retained=bool(_RESIDENT or _SHARED_OWNED))
                 connection.send(("result", (packed, retire)))
@@ -1119,13 +1233,8 @@ def _graph_worker(connection: Any, settings: Any, groups: tuple[PoolCounters, ..
             connection.send(("error", (error, trace)))
         except BaseException:
             # Unpicklable exceptions must not collapse into silent EOF / BrokenProcessPool.
-            fallback = RuntimeError(f"{type(error).__name__}: {error}")
-            for attr in ("publish_lock_wait_seconds", "publish_fsync_seconds"):
-                val = getattr(error, attr, None)
-                if val is not None:
-                    setattr(fallback, attr, val)
             try:
-                connection.send(("error", (fallback, trace)))
+                connection.send(("error", (bootstrap._fallback_failure(error, error), trace)))
             except BaseException:
                 pass
     finally:
@@ -1150,18 +1259,10 @@ def _fixed(array: np.ndarray) -> bool:
     views are read-only, down to immutable ``bytes`` or an owner declared immutable at birth) and ``dtype.str``, which
     a SharedArrayRef carries, names its dtype exactly (no fields, subarrays or metadata). Read-only flags alone prove
     nothing: a view made before a freeze stays writable, and a read-only memoryview of a bytearray changes with it."""
-    if not _plain_dtype(array.dtype):
+    base = _readonly_base(array)
+    if base is None:
         return False
-    item: Any = array
-    while isinstance(item, np.ndarray):
-        if item.flags.writeable:
-            return False
-        if item.base is None:
-            return declared_immutable(item)
-        item = item.base
-    if isinstance(item, memoryview):
-        item = item.obj
-    return type(item) is bytes
+    return declared_immutable(base) if isinstance(base, np.ndarray) else type(base) is bytes
 
 
 # Arrays attached from a transport segment in this process: id -> (weak reference, reference, owner, byte address at
@@ -1180,11 +1281,10 @@ _LIVE_TRANSPORT_SEGMENTS: set[str] = set()
 
 def _attach(reference: SharedArrayRef | MappedArrayRef, transposed: bool, owner: Any) -> np.ndarray:
     """Attach a transport segment read-only, register the array for pass-through and return it."""
-    global _SHARED_UNCLOSED
-    _SHARED_UNCLOSED = _close_unreferenced(_SHARED_UNCLOSED)
+    _drain_shared_closes()
     handle, array = _attach_array(reference)
     array.flags.writeable = False
-    _SHARED_UNCLOSED.append((handle, weakref.ref(array)))  # unmapped once no array refers to it
+    _track_shared_handle(handle, array)  # unmapped once no array refers to it
     result = array.T if transposed else array
     _register_attached(array, _pid(reference, False), owner)
     if result is not array:
@@ -1197,18 +1297,16 @@ def _attach(reference: SharedArrayRef | MappedArrayRef, transposed: bool, owner:
 
 
 def _register_attached(array: np.ndarray, reference: tuple, owner: Any) -> None:
-    key = id(array)
-
-    def forget(ref: weakref.ref, key: int = key) -> None:
-        entry = _ATTACHED.get(key)
-        if entry is not None and entry[0] is ref:
-            _ATTACHED.pop(key, None)
-
-    _ATTACHED[key] = (weakref.ref(array, forget), reference, owner, int(array.__array_interface__["data"][0]))
+    _register_array_ref(_ATTACHED, array, reference, owner)
 
 
 def _pid(reference: SharedArrayRef | MappedArrayRef, transposed: bool) -> tuple:
     return ("shared-array", reference, transposed)
+
+
+def _rebound_pid(reference: SharedArrayRef | MappedArrayRef, array: np.ndarray) -> tuple:
+    transposed = not array.flags.c_contiguous
+    return _pid(_array_reference(reference, array.T if transposed else array), transposed)
 
 
 def _passed_through(array: np.ndarray, owner: Any) -> tuple | None:
@@ -1223,16 +1321,13 @@ def _passed_through(array: np.ndarray, owner: Any) -> tuple | None:
         entry = _ATTACHED.get(id(item))
         if entry is not None and entry[0]() is item:
             reference = entry[1][1]
-            extent = math.prod(reference.shape) * np.dtype(reference.dtype).itemsize
             live = (
                 (entry[2] == _TASK_NUMBER or reference.name in _LIVE_TRANSPORT_SEGMENTS)
                 if owner is None
                 else entry[2] is owner and not owner.closed
             )
-            if live and address == entry[3] and array.nbytes == extent:
-                transposed = not array.flags.c_contiguous
-                contiguous = array.T if transposed else array
-                return _pid(_array_reference(reference, contiguous), transposed)
+            if live and address == entry[3] and array.nbytes == _ref_nbytes(reference):
+                return _rebound_pid(reference, array)
         item = item.base
     return None
 
@@ -1269,8 +1364,7 @@ class _TransportPickler(ForkingPickler):
         # The arrays referenced, alive until pack() has recorded their flight: a reducer may build temporary arrays,
         # whose segment would otherwise be released (the transport holds sources weakly) before then.
         self.kept: list[np.ndarray] = []
-        self._maps: list[tuple[int, int, str, int, int, int, str]] | None = None
-        self._maps_loaded = False
+        self._maps = _ProcMaps()
 
     def reducer_override(self, obj: Any) -> Any:
         # reducer_override, unlike persistent_id, is not called for atoms, strings or builtin containers: pickling
@@ -1280,13 +1374,7 @@ class _TransportPickler(ForkingPickler):
             if reference is None:
                 is_mapped = _read_only_mapping(obj)
                 if is_mapped or _fixed(obj):
-                    maps = None
-                    if is_mapped:
-                        if not self._maps_loaded:
-                            self._maps = _parse_proc_maps()
-                            self._maps_loaded = True
-                        maps = self._maps
-                    reference = self.transport.reference(obj, maps=maps)
+                    reference = self.transport.reference(obj, maps=self._maps if is_mapped else None)
             if reference is not None:
                 self.names.add(reference[1].name)
                 self.kept.append(obj)
@@ -1348,8 +1436,7 @@ class _ReplyPickler(ForkingPickler):
                     # Retain the source for this whole reply, including all packed
                     # children: its address cannot be reused for unrelated bytes.
                     self.kept.append(obj)
-                transposed = not obj.flags.c_contiguous
-                reference = _pid(_array_reference(reference[1], obj.T if transposed else obj), transposed)
+                reference = _rebound_pid(reference[1], obj)
             if reference is None:
                 if self.child:
                     raise _ByValue
@@ -1369,6 +1456,13 @@ def _close_reply_handle(handle: SharedMemory) -> bool:
         return True
     except BufferError:
         return False
+
+
+def _close_or_defer_handle(handle: SharedMemory) -> None:
+    if not _close_reply_handle(handle):
+        gc.collect()
+        if not _close_reply_handle(handle):
+            _REPLY_UNCLOSED.append(handle)
 
 
 def _retry_reply_closes() -> None:
@@ -1396,11 +1490,21 @@ def _reply_segment(array: np.ndarray, copy_threads: int = 1) -> tuple:
         try:
             return _pid(_fill_shared(array.T if transposed else array, handle, copy_threads, capped=False), transposed)
         finally:
-            if not _close_reply_handle(handle):
-                gc.collect()
-                if not _close_reply_handle(handle):
-                    _REPLY_UNCLOSED.append(handle)
+            _close_or_defer_handle(handle)
     raise FileExistsError("no free shared-memory segment name")
+
+
+def _packed_call_of(task: Task) -> PackedCall | None:
+    if task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall):
+        return task.args[0]
+    return None
+
+
+def _discard_segments(names: tuple[str, ...]) -> None:
+    for name in names:
+        _unlink_name(name)
+    if names:
+        _announce_shared("shared-", names)
 
 
 def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1, affinity: str | None = None) -> _PackedReply:
@@ -1414,40 +1518,43 @@ def _pack_reply(reply: WorkerReply, *, copy_threads: int = 1, affinity: str | No
             shared = _shared_arrays((*expansion.subtasks, expansion.gather))
             children = tuple(_packed_child(task, made, kept, shared, copy_threads) for task in expansion.subtasks)
             gather = _packed_child(expansion.gather, made, kept, shared, copy_threads)
-            child_used: set[str] = set()
             for task in (*children, gather):
-                if task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall):
-                    child_used.update(task.args[0].names)
-            if made and child_used:
-                used_made = {span: ref for span, ref in made.items() if ref[1].name in child_used}
-                if used_made:
-                    children = tuple(_attach_made_for_kept(task, used_made, affinity) for task in children)
-                    gather = _attach_made_for_kept(gather, used_made, affinity)
-            for task in (*children, gather):
-                if task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall):
-                    used.update(task.args[0].names)
+                packed_call = _packed_call_of(task)
+                if packed_call is not None:
+                    used.update(packed_call.names)
+            used_made = {span: ref for span, ref in made.items() if ref[1].name in used} if (made and used) else {}
+            if used_made:
+                children = tuple(_attach_made_for_kept(task, used_made, affinity) for task in children)
+                gather = _attach_made_for_kept(gather, used_made, affinity)
             reply = replace(reply, value=replace(expansion, subtasks=children, gather=gather))
         buffer = io.BytesIO()
         pickler = _ReplyPickler(buffer, made, kept, shared=shared, copy_threads=copy_threads)
         pickler.dump(reply)
         used.update(reference[1].name for reference in pickler.references)
     except BaseException:
-        names = tuple(reference[1].name for reference in made.values())
-        for name in names:
-            _unlink_name(name)
-        if names:
-            _announce_shared("shared-", names)
+        _discard_segments(tuple(reference[1].name for reference in made.values()))
         raise
-    orphaned = tuple(reference[1].name for reference in made.values() if reference[1].name not in used)
-    for name in orphaned:
-        _unlink_name(name)
-    if orphaned:
-        _announce_shared("shared-", orphaned)
+    _discard_segments(tuple(reference[1].name for reference in made.values() if reference[1].name not in used))
     return _PackedReply(buffer.getvalue())
 
 
 _KEPT_NUMBERS = count()
 _PRIMITIVE_TYPES = (str, bytes, int, float, complex, bool, type(None), np.generic)
+
+
+def _extend_transport_children(item: Any, pending: list[Any]) -> None:
+    if isinstance(item, functools.partial):
+        pending.append(item.args)
+        if item.keywords:
+            pending.append(item.keywords)
+        return
+    field_names = _field_names(item)
+    if field_names is not None:
+        pending.extend(getattr(item, name) for name in field_names)
+    elif isinstance(item, (list, tuple, set, frozenset)):
+        pending.extend(item)
+    elif isinstance(item, Mapping):
+        pending.extend(item.values())
 
 
 def _walk_transport_items(roots: tuple[Any, ...]):
@@ -1471,18 +1578,7 @@ def _walk_transport_items(roots: tuple[Any, ...]):
         if isinstance(item, PackedCall):
             yield item
             continue
-        if isinstance(item, functools.partial):
-            pending.append(item.args)
-            if item.keywords:
-                pending.append(item.keywords)
-            continue
-        field_names = _field_names(item)
-        if field_names is not None:
-            pending.extend(getattr(item, name) for name in field_names)
-        elif isinstance(item, (list, tuple, set, frozenset)):
-            pending.extend(item)
-        elif isinstance(item, Mapping):
-            pending.extend(item.values())
+        _extend_transport_children(item, pending)
 
 
 def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...]]:
@@ -1505,10 +1601,8 @@ def _kept_refs_and_names(root: Any) -> tuple[tuple[TaskKey, ...], tuple[str, ...
 def _attach_made_for_kept(task: Task, made: dict[tuple, tuple], affinity: str | None) -> Task:
     """Bind immutable arrays in a kept continuation to reply segments just created for sibling subtasks,
     so later levels expanded by that continuation pass the existing /dev/shm segments through without re-copying."""
-    if not (task.function is _call_packed and task.args and isinstance(task.args[0], PackedCall)):
-        return task
-    packed = task.args[0]
-    if packed.kept is None:
+    packed = _packed_call_of(task)
+    if packed is None or packed.kept is None:
         return task
     owner_affinity = task.affinity if task.affinity is not None else affinity
     if owner_affinity is None:
@@ -1523,9 +1617,7 @@ def _attach_made_for_kept(task: Task, made: dict[tuple, tuple], affinity: str | 
             span = (int(item.__array_interface__["data"][0]), item.nbytes)
             reference = made.get(span)
             if reference is not None:
-                transposed = not item.flags.c_contiguous
-                bound = _pid(_array_reference(reference[1], item.T if transposed else item), transposed)
-                _register_attached(item, bound, _TASK_NUMBER)
+                _register_attached(item, _rebound_pid(reference[1], item), _TASK_NUMBER)
                 extra.add(reference[1].name)
     if not extra:
         return task
@@ -1542,16 +1634,12 @@ def _kept_task(task: Task, affinity: str) -> Task:
     hundreds of megabytes that the coordinator never reads. Kept here, the coordinator carries only
     the result references (``refs``) and live transport segment names (``names``) so ``_passed_through``
     stays intact across levels, and the worker cannot retire while it holds one."""
-    if task.function is _call_packed:
-        return task
-    if getattr(task.function, "__module__", None) == "__main__" or "<locals>" in getattr(
-        task.function, "__qualname__", ""
-    ):
+    if task.function is _call_packed or not bootstrap._is_importable(task.function):
         return task
     kwargs = dict(task.kwargs)
     refs, names = _kept_refs_and_names((task.args, kwargs))
     name = f"continuation/{next(_KEPT_NUMBERS)}"
-    _RESIDENT[affinity, name] = (task.function, task.args, kwargs)
+    _resident_put((affinity, name), (task.function, task.args, kwargs))
     return replace(task, function=_call_packed, args=(PackedCall(b"", names, refs, kept=name),), kwargs={})
 
 
@@ -1562,16 +1650,34 @@ def _shared_arrays(tasks: tuple[Task, ...]) -> frozenset[int]:
     """Ids of the arrays of at least SHARED_CHILD_ARRAY_BYTES that two or more of ``tasks`` carry (through tuples,
     lists, mappings, sets, partials, dataclasses and object arrays): each packed call is pickled on its own, so such
     an array would otherwise be copied into every call that carries it (16 calls sharing 1 MiB made a 16 MiB reply)."""
-    seen: dict[int, int] = {}
+    if len(tasks) < 2:
+        return frozenset()
+    owner: dict[int, int] = {}  # id -> first task index, or -2 once reached by >= 2 distinct tasks
+    shared: set[int] = set()
     for number, task in enumerate(tasks):
-        for item in _walk_transport_items((task.args, task.kwargs)):
-            if (
-                isinstance(item, np.ndarray)
-                and item.nbytes >= SHARED_CHILD_ARRAY_BYTES
-                and seen.setdefault(id(item), number) != number
-            ):
-                seen[id(item)] = -1
-    return frozenset(key for key, number in seen.items() if number == -1)
+        pending: list[Any] = [task.args, task.kwargs]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, _PRIMITIVE_TYPES) or isinstance(item, PackedCall):
+                continue
+            item_id = id(item)
+            prev = owner.get(item_id)
+            if prev == -2 or prev == number:
+                continue
+            if prev is None:
+                owner[item_id] = number
+                is_second = False
+            else:
+                owner[item_id] = -2
+                is_second = True
+            if isinstance(item, np.ndarray):
+                if item.dtype.hasobject:
+                    pending.extend(item.flat)
+                elif is_second and item.nbytes >= SHARED_CHILD_ARRAY_BYTES:
+                    shared.add(item_id)
+                continue
+            _extend_transport_children(item, pending)
+    return frozenset(shared)
 
 
 def _packed_child(
@@ -1630,7 +1736,7 @@ def _call_packed(packed: PackedCall, values: tuple = (), /, **extra: Any) -> Any
         raise  # Retry the same kept continuation with the same original references.
     else:
         if kept_key is not None and not isinstance(value, Deferred):
-            _RESIDENT.pop(kept_key)
+            _resident_remove(kept_key)
         return value
 
 
@@ -1695,6 +1801,12 @@ class _Segment:
         self.flight = 0
 
 
+class _HoldSentinel:
+    """Shared weakrefable hold token collapsing M_sub x S_seg expansion holds into O(M_sub + S_seg)."""
+
+    __slots__ = ("__weakref__",)
+
+
 class _ArrayTransport:
     """The coordinator's shared copies of large immutable task arrays (TRANSPORT_SHARE_BYTES, _fixed).
 
@@ -1714,6 +1826,7 @@ class _ArrayTransport:
         self.filling: dict[str, SharedMemory | None] = {}  # by name, from before its creation until its entry
         self.in_flight: dict[int, set[str]] = {}
         self.copied: dict[tuple, list[int]] = {}  # large arrays sent by value: (shape, dtype) -> [tasks, bytes]
+        self._group_holders: dict[int, weakref.ref] = {}
 
     def pack(self, index: int, task: Task) -> _PackedTask:
         buffer = io.BytesIO()
@@ -1737,13 +1850,48 @@ class _ArrayTransport:
             return reply
         reply = reply.load(self, adopted=adopted)
         if isinstance(reply.value, Expansion):
+            groups: dict[tuple[str, ...], list[PackedCall]] = {}
             for child in (*reply.value.subtasks, reply.value.gather):
                 for packed in child.args:
-                    if isinstance(packed, PackedCall):
-                        for name in packed.names:
-                            self.hold(name, packed)
-                            if adopted is not None:
-                                adopted.add(name)
+                    if isinstance(packed, PackedCall) and packed.names:
+                        groups.setdefault(packed.names, []).append(packed)
+            with self.lock:
+                for names_tuple, packed_list in groups.items():
+                    if adopted is not None:
+                        adopted.update(names_tuple)
+                    if len(names_tuple) > 1 and len(packed_list) > 1:
+                        sentinel = _HoldSentinel()
+                        for name in names_tuple:
+                            self.hold(name, sentinel)
+                        box: list[_HoldSentinel | None] = [sentinel]
+                        remaining = [len(packed_list)]
+                        holders = self._group_holders
+                        lock = self.lock
+
+                        def _drop_member(
+                            ref: weakref.ref,
+                            rem: list[int] = remaining,
+                            holder_box: list[_HoldSentinel | None] = box,
+                            registry: dict[int, weakref.ref] = holders,
+                            guard: threading.RLock = lock,
+                        ) -> None:
+                            release_sentinel = None
+                            with guard:
+                                registry.pop(id(ref), None)
+                                rem[0] -= 1
+                                if rem[0] == 0:
+                                    release_sentinel = holder_box[0]
+                                    holder_box[0] = None
+                            del release_sentinel
+
+                        for packed in packed_list:
+                            ref = weakref.ref(packed, _drop_member)
+                            holders[id(ref)] = ref
+                        del sentinel
+                    else:
+                        for packed in packed_list:
+                            for name in names_tuple:
+                                self.hold(name, packed)
         return reply
 
     def done(self, index: int) -> None:
@@ -1773,7 +1921,7 @@ class _ArrayTransport:
             segment.holders[id(holder)] = holder
 
     def reference(
-        self, array: np.ndarray, *, maps: list[tuple[int, int, str, int, int, int, str]] | None = None
+        self, array: np.ndarray, *, maps: _ProcMaps | list[tuple[int, int, str, int, int, int, str]] | None = None
     ) -> tuple | None:
         if not (array.flags.c_contiguous or array.flags.f_contiguous):
             return None
@@ -1795,11 +1943,7 @@ class _ArrayTransport:
                 existing_name = self.file_pins.get(file_key)
                 if existing_name is not None and existing_name in self.segments:
                     reference = MappedArrayRef(existing_name, source[2], tuple(contiguous.shape), array.dtype.str)
-                    pid = _pid(reference, transposed)
-                    sources: dict[int, weakref.ref] = {}
-                    self.sources[key] = (sources, pid)
-                    self._source_hold(key, sources, array, existing_name)
-                    return pid
+                    return self._bind_source(key, array, reference, existing_name, transposed)
             handle = self._new_segment(array.nbytes) if source is None else _pin_file(source)
             if handle is None:
                 return None  # the ordinary by-value route still supports non-reopenable mappings
@@ -1808,13 +1952,10 @@ class _ArrayTransport:
                     reference = _fill_shared(contiguous, cast(SharedMemory, handle), 1)
                 else:
                     reference = MappedArrayRef(handle.name, source[2], tuple(contiguous.shape), array.dtype.str)
-                pid = _pid(reference, transposed)
                 self.segments[handle.name] = _Segment(handle, file_key=file_key)
                 if file_key is not None:
                     self.file_pins[file_key] = handle.name
-                sources = {}
-                self.sources[key] = (sources, pid)
-                self._source_hold(key, sources, array, handle.name)
+                pid = self._bind_source(key, array, reference, handle.name, transposed)
             except BaseException:
                 self.sources.pop(key, None)
                 self.segments.pop(handle.name, None)
@@ -1825,6 +1966,15 @@ class _ArrayTransport:
             finally:
                 self.filling.pop(handle.name, None)
             return pid
+
+    def _bind_source(
+        self, key: tuple, array: np.ndarray, reference: SharedArrayRef | MappedArrayRef, name: str, transposed: bool
+    ) -> tuple:
+        pid = _pid(reference, transposed)
+        sources: dict[int, weakref.ref] = {}
+        self.sources[key] = (sources, pid)
+        self._source_hold(key, sources, array, name)
+        return pid
 
     def _source_hold(self, key: tuple, sources: dict, array: np.ndarray, name: str) -> None:
         if id(array) in sources:
@@ -1885,6 +2035,7 @@ class _ArrayTransport:
             self.filling.clear()
             self.in_flight.clear()
             self.copied.clear()
+            self._group_holders.clear()
         for name, segment in segments:
             _unlink_segment(name, segment.handle)
         close_shared_memory(handles, unlink=True)
@@ -1936,6 +2087,10 @@ class _WorkerHandle:
     ready: bool = False
     announced: bool = False
     idle_released: bool = False
+
+    @property
+    def idle(self) -> bool:
+        return self.ready and self.busy is None
 
 
 class WorkerGroup:
@@ -2020,10 +2175,10 @@ class WorkerGroup:
         new affinity is pinned to it only when a task is sent (pin), not when admission may still refuse the task."""
         if affinity in self.affinities:
             index = self.affinities[affinity]
-            return index if self.handles[index].ready and self.handles[index].busy is None else None
+            return index if self.handles[index].idle else None
         mine = other = None
         for index, handle in enumerate(self.handles):
-            if handle.ready and handle.busy is None:
+            if handle.idle:
                 if index not in reserved:
                     return index
                 if index in own:
@@ -2041,7 +2196,7 @@ class WorkerGroup:
         """Take idle worker ``index`` for ``key``, which send() then transmits: a pass decides all its tasks before
         sending any (free_worker no longer offers a claimed worker)."""
         handle = self.handles[index]
-        if handle.busy is not None or not handle.ready:
+        if not handle.idle:
             raise InvariantError("worker already has a task or has not initialized")
         handle.busy = key
 
@@ -2060,8 +2215,7 @@ class WorkerGroup:
         Unlinking a segment frees its name; the pages stay charged until the final
         mapping closes. Live arrays are protected by the weak-view lifetime check.
         """
-        global _SHARED_UNCLOSED
-        _SHARED_UNCLOSED = _close_unreferenced(_SHARED_UNCLOSED)
+        _drain_shared_closes()
 
     def release_idle(self) -> None:
         """Pressure recovery: release reloadable caches and native heaps on idle workers.
@@ -2071,7 +2225,7 @@ class WorkerGroup:
         not retire. A maintenance worker is unavailable until its acknowledgement.
         """
         for handle in self.handles:
-            if handle.ready and handle.busy is None and not handle.idle_released:
+            if handle.idle and not handle.idle_released:
                 handle.ready = False
                 handle.idle_released = True
                 handle.connection.send("release-idle")
@@ -2079,6 +2233,7 @@ class WorkerGroup:
     def _retired(self, index: int, *, idle: bool = False) -> None:
         """Replace a worker that announced its retirement. A retiring worker owns no shared values or resident
         state. Its exit is checked now, or later by _reap_retiring when teardown takes longer."""
+        self._reap_retiring()
         handle = self.handles[index]
         handle.announced = True
         handle.process.join(timeout=RETIRE_JOIN_SECONDS)
@@ -2089,6 +2244,23 @@ class WorkerGroup:
             raise RuntimeError(f"retired worker {handle.process.pid} exited with status {status}")
         else:
             handle.connection.close()
+        cap = max(1, len(self.handles))
+        while len(self.retiring) > cap:
+            oldest, deadline = self.retiring[0]
+            remaining = max(0.0, deadline - time.monotonic())
+            wait_for = min(RETIRE_JOIN_SECONDS, remaining)
+            started_wait = time.monotonic()
+            if oldest.process.exitcode is None and wait_for > 0.0:
+                oldest.process.join(timeout=wait_for)
+            self._reap_retiring()
+            if (
+                self.retiring
+                and self.retiring[0][0] is oldest
+                and oldest.process.exitcode is None
+                and time.monotonic() <= deadline
+                and time.monotonic() - started_wait < wait_for * 0.5
+            ):
+                break
         self.shared.pop(index, None)
         self._spawn(index)
         self.handles[index].idle_released = idle
@@ -2133,11 +2305,13 @@ class WorkerGroup:
             remaining = max(0.0, timeout) if first_wait else max(0.0, deadline - time.monotonic())
             first_wait = False
             ready = wait([h.connection for h in self.handles], remaining)
+            ready_set = {id(conn) for conn in ready}
             saw_message = False
             for index in range(len(self.handles)):
                 handle = self.handles[index]
-                pending = handle.connection in ready
-                while pending or handle.connection.poll(0):
+                is_ready = id(handle.connection) in ready_set
+                pending = is_ready
+                while is_ready and (pending or handle.connection.poll(0)):
                     pending = False
                     saw_message = True
                     self.failed_task = handle.busy
@@ -2183,11 +2357,7 @@ class WorkerGroup:
                         if retire_override is not None and value.retire != retire_override:
                             value = replace(value, retire=retire_override)
                         if adopted_names:
-                            owned = self.shared.get(index)
-                            if owned is not None:
-                                owned.difference_update(adopted_names)
-                                if not owned:
-                                    self.shared.pop(index, None)
+                            self._record_shared(index, "shared-", tuple(adopted_names))
                         self._count("reply", value.key.stage, size, time.perf_counter() - received, received - began)
                         if value.key != handle.busy:
                             raise InvariantError("worker replied for a different task")
@@ -2238,7 +2408,10 @@ class WorkerGroup:
             return
         self.closed = True
         for group in self.authority.groups:
-            group.closed.get_obj().value = 1
+            if hasattr(group, "close"):
+                group.close()
+            else:
+                group.closed.get_obj().value = 1
         from .memory import process_alive
 
         retiring = [handle for handle, _ in self.retiring]
@@ -2273,11 +2446,7 @@ class WorkerGroup:
             try:
                 for index, handle in enumerate(self.handles):
                     self._drain_shared(index, handle)
-                    try:
-                        handle.connection.close()
-                    except OSError:
-                        pass
-                for handle in retiring:
+                for handle in all_handles:
                     try:
                         handle.connection.close()
                     except OSError:
@@ -2318,11 +2487,14 @@ class WorkerGroup:
             pass
 
     def _record_shared(self, index: int, kind: str, names: tuple[str, ...]) -> None:
-        owned = self.shared.setdefault(index, set())
         if kind == "shared+":
-            owned.update(names)
-        else:
+            self.shared.setdefault(index, set()).update(names)
+            return
+        owned = self.shared.get(index)
+        if owned is not None:
             owned.difference_update(names)
+            if not owned:
+                self.shared.pop(index, None)
 
     def _unlink_shared(self) -> None:
         """Unlink every announced segment that still exists (the workers have stopped; best effort)."""
@@ -2340,7 +2512,11 @@ class WorkerGroup:
 
 def release_local_state() -> None:
     """Release resident values and shared backing when an in-process graph closes."""
+    global _RESIDENT_TRACKED, _RESIDENT_AFFINITIES_CACHE
     _RESIDENT.clear()
+    _RESIDENT_COUNTS.clear()
+    _RESIDENT_TRACKED = 0
+    _RESIDENT_AFFINITIES_CACHE = ()
     _LIVE_TRANSPORT_SEGMENTS.clear()
     _OWNED_ARRAY_REFS.clear()
     _release_all_shared()

@@ -55,7 +55,7 @@ from haplotype_reconstruction.science.shared.emissions import (
 )
 
 from ...shared.symmetry import ceil_snap as _ceil_snap
-from ..pairs import emission_pair_index as pair_index
+from ..pairs import emission_pair_index as pair_index  # noqa: F401 (re-exported to join/ and tests)
 from ..parameters import JoinParameters, path_strength
 from .kernels import overloads_for
 
@@ -88,127 +88,354 @@ def _symmetric_coalesce_bins(
     genetic span is at most ``max_merge_morgans`` (within a coordinate-scaled ULP tolerance),
     guaranteeing exact invariance under chromosome reversal.
     """
-    if len(spans) <= 1 or min_sites <= 1 or max_merge_morgans <= 0.0:
+    m0 = len(spans)
+    if m0 <= 1 or min_sites <= 1 or max_merge_morgans <= 0.0:
+        return list(spans)
+    if not any(e - s < min_sites for s, e in spans):
         return list(spans)
 
     dm_tol = max(_CEIL_SNAP_TOLERANCE * max(max_merge_morgans, 1e-6), _COORD_ULP_SCALE * coord_scale)
+    max_dm = max_merge_morgans + dm_tol
 
-    def span_dm(s_lo: int, e_hi: int) -> float:
+    lo_site = [s for s, _ in spans]
+    hi_site = [e for _, e in spans]
+    lo_idx = np.fromiter(lo_site, dtype=np.int64, count=m0)
+    hi_idx = np.fromiter((e - 1 for e in hi_site), dtype=np.int64, count=m0)
+    lo_pos = pos[lo_idx].tolist()
+    hi_pos = pos[hi_idx].tolist()
+    lo_m = m[lo_idx].tolist() if has_map else None
+    hi_m = m[hi_idx].tolist() if has_map else None
+
+    def span_dm(u: int, v: int) -> float:
         if not has_map:
-            return float((pos[e_hi - 1] - pos[s_lo]) * fallback_rate)
-        return max(0.0, float(m[e_hi - 1] - m[s_lo]))
+            return float((hi_pos[v] - lo_pos[u]) * fallback_rate)
+        diff = hi_m[v] - lo_m[u]  # type: ignore[index]
+        return diff if diff > 0.0 else 0.0
 
-    def can_merge(s_lo: int, e_hi: int) -> tuple[bool, float, int, int]:
-        dm = span_dm(s_lo, e_hi)
-        if dm > max_merge_morgans + dm_tol:
-            return False, math.inf, 0, 0
-        return True, dm, e_hi - s_lo, int(pos[e_hi - 1] - pos[s_lo])
+    # Doubly-linked surviving bins; node u also indexes edge (u, nxt[u]) when nxt[u] != -1.
+    prev = [-1] + list(range(m0 - 1))
+    nxt = list(range(1, m0)) + [-1]
+    alive = [True] * m0
+    elig = [False] * m0
+    edm = [0.0] * m0
+    ecnt = [0] * m0
+    ebp = [0] * m0
+    is_best1 = [False] * m0
+    is_best2 = [False] * m0
+    in_stalled1 = [False] * m0
+    in_stalled2 = [False] * m0
+    stalled1_heads: set[int] = set()
+    stalled2_heads: set[int] = set()
+    active1_heads: set[int] = set()
+    dirty2: set[int] = set()
+    visit = [0] * m0
+    stamp = 0
 
-    current = list(spans)
-    while len(current) > 1:
-        m_bins = len(current)
-        under = [(e - s) < min_sites for s, e in current]
-        if not any(under):
-            break
+    def edge_less(a: int, b: int) -> bool:
+        if edm[a] < edm[b] - dm_tol:
+            return True
+        if abs(edm[a] - edm[b]) <= dm_tol:
+            return (ecnt[a], ebp[a]) < (ecnt[b], ebp[b])
+        return False
 
-        n_edges = m_bins - 1
-        eligible = [False] * n_edges
-        edge_dm = [0.0] * n_edges
-        edge_cnt = [0] * n_edges
-        edge_bp = [0] * n_edges
-        any_eligible = False
-        for i in range(n_edges):
-            if not (under[i] or under[i + 1]):
-                continue
-            ok, dm, cnt, bp = can_merge(current[i][0], current[i + 1][1])
-            if ok:
-                eligible[i] = True
-                edge_dm[i] = dm
-                edge_cnt[i] = cnt
-                edge_bp[i] = bp
-                any_eligible = True
-        if not any_eligible:
-            break
+    def recompute_elig(u: int) -> None:
+        v = nxt[u]
+        if v == -1 or (hi_site[u] - lo_site[u] >= min_sites and hi_site[v] - lo_site[v] >= min_sites):
+            elig[u] = False
+            return
+        dm = span_dm(u, v)
+        if dm > max_dm:
+            elig[u] = False
+            return
+        elig[u] = True
+        edm[u] = dm
+        ecnt[u] = hi_site[v] - lo_site[u]
+        ebp[u] = int(hi_pos[v] - lo_pos[u])
 
-        def edge_less(a: int, b: int) -> bool:
-            if edge_dm[a] < edge_dm[b] - dm_tol:
-                return True
-            if abs(edge_dm[a] - edge_dm[b]) <= dm_tol:
-                return (edge_cnt[a], edge_bp[a]) < (edge_cnt[b], edge_bp[b])
+    def compute_best1(u: int) -> bool:
+        if not elig[u]:
             return False
+        pu = prev[u]
+        if pu != -1 and elig[pu] and edge_less(pu, u):
+            return False
+        nu = nxt[u]
+        if nu != -1 and elig[nu] and edge_less(nu, u):
+            return False
+        return True
 
-        blocked = [False] * n_edges
-        merged_round = False
-        while True:
-            active = [eligible[i] and not blocked[i] for i in range(n_edges)]
-            if not any(active):
-                break
-            local_best = [False] * n_edges
-            for i in range(n_edges):
-                if not active[i]:
-                    continue
-                if i > 0 and active[i - 1] and edge_less(i - 1, i):
-                    continue
-                if i + 1 < n_edges and active[i + 1] and edge_less(i + 1, i):
-                    continue
-                local_best[i] = True
+    def compute_best2(u: int) -> bool:
+        if not elig[u] or in_stalled1[u]:
+            return False
+        has_blocked_nb = False
+        pu = prev[u]
+        if pu != -1:
+            if in_stalled1[pu]:
+                has_blocked_nb = True
+            elif elig[pu] and edge_less(pu, u):
+                return False
+        nu = nxt[u]
+        if nu != -1:
+            if in_stalled1[nu]:
+                has_blocked_nb = True
+            elif elig[nu] and edge_less(nu, u):
+                return False
+        return has_blocked_nb
 
-            runs: list[tuple[int, int]] = []
-            idx = 0
-            while idx < n_edges:
-                if local_best[idx]:
-                    lo = idx
-                    while idx + 1 < n_edges and local_best[idx + 1]:
-                        idx += 1
-                    runs.append((lo, idx))
+    def mark_dirty2(u: int) -> None:
+        dirty2.add(u)
+        pu = prev[u]
+        if pu != -1:
+            dirty2.add(pu)
+        nu = nxt[u]
+        if nu != -1:
+            dirty2.add(nu)
+
+    def clear_stalled1(u: int) -> tuple[int, int]:
+        h = u if u in stalled1_heads else prev[u]
+        stalled1_heads.remove(h)
+        v = nxt[h]
+        in_stalled1[h] = False
+        in_stalled1[v] = False
+        mark_dirty2(h)
+        mark_dirty2(v)
+        return h, v
+
+    def clear_stalled2(u: int) -> tuple[int, int]:
+        h = u if u in stalled2_heads else prev[u]
+        stalled2_heads.remove(h)
+        v = nxt[h]
+        in_stalled2[h] = False
+        in_stalled2[v] = False
+        return h, v
+
+    def classify_tier1_run(left: int, run_edges: int) -> None:
+        if run_edges == 2:
+            mid = nxt[left]
+            if span_dm(left, nxt[mid]) > max_dm:
+                stalled1_heads.add(left)
+                in_stalled1[left] = True
+                in_stalled1[mid] = True
+                mark_dirty2(left)
+                mark_dirty2(mid)
+                return
+        active1_heads.add(left)
+
+    def collect_merges(heads, is_best: list[bool], center_dirty: set[int]) -> list[tuple[int, int]]:
+        pending: list[tuple[int, int]] = []
+        for h in heads:
+            run_nodes: list[int] = []
+            cur = h
+            while cur != -1 and is_best[cur]:
+                run_nodes.append(cur)
+                cur = nxt[cur]
+            run_edges = len(run_nodes)
+            run_len = run_edges + 1
+            if run_len % 2 == 0:
+                for j in range(0, run_edges, 2):
+                    pending.append((run_nodes[j], 2))
+            elif run_len % 4 == 3:
+                half = run_len // 2
+                for j in range(0, half - 1, 2):
+                    pending.append((run_nodes[j], 2))
+                c_left = run_nodes[half - 1]
+                c_mid = run_nodes[half]
+                if span_dm(c_left, nxt[c_mid]) <= max_dm:
+                    pending.append((c_left, 3))
+                else:
+                    center_dirty.add(c_left)
+                    center_dirty.add(c_mid)
+                for j in range(half + 2, run_edges, 2):
+                    pending.append((run_nodes[j], 2))
+            else:
+                half = run_len // 2
+                for j in range(0, half, 2):
+                    pending.append((run_nodes[j], 2))
+                for j in range(half + 1, run_edges, 2):
+                    pending.append((run_nodes[j], 2))
+        return pending
+
+    any_elig = False
+    for u in range(m0 - 1):
+        recompute_elig(u)
+        if elig[u]:
+            any_elig = True
+    if not any_elig:
+        return list(spans)
+
+    for u in range(m0 - 1):
+        if elig[u]:
+            is_best1[u] = compute_best1(u)
+
+    idx = 0
+    while idx < m0 - 1:
+        if is_best1[idx]:
+            left = idx
+            while idx + 1 < m0 - 1 and is_best1[idx + 1]:
                 idx += 1
+            classify_tier1_run(left, idx - left + 1)
+        idx += 1
 
-            merges: dict[int, int] = {}
-            newly_blocked = False
-            for lo, hi in runs:
-                run_len = hi - lo + 2
-                if run_len % 2 == 0:
-                    for w in range(lo, hi + 1, 2):
-                        merges[w] = w + 1
-                elif run_len % 4 == 3:
-                    center = lo + run_len // 2
-                    for w in range(lo, center - 1, 2):
-                        merges[w] = w + 1
-                    if can_merge(current[center - 1][0], current[center + 1][1])[0]:
-                        merges[center - 1] = center + 1
-                    elif run_len == 3:
-                        blocked[lo] = True
-                        blocked[hi] = True
-                        newly_blocked = True
-                    for w in range(center + 2, hi + 1, 2):
-                        merges[w] = w + 1
-                else:  # run_len % 4 == 1 (run_len >= 5)
-                    center = lo + run_len // 2
-                    for w in range(lo, center, 2):
-                        merges[w] = w + 1
-                    for w in range(center + 1, hi + 1, 2):
-                        merges[w] = w + 1
-
-            if merges:
-                nxt: list[tuple[int, int]] = []
-                w = 0
-                while w < m_bins:
-                    if w in merges:
-                        end_w = merges[w]
-                        nxt.append((current[w][0], current[end_w][1]))
-                        w = end_w + 1
+    while True:
+        dirty_run1: set[int] = set()
+        if active1_heads:
+            heads1 = list(active1_heads)
+            active1_heads.clear()
+            pending = collect_merges(heads1, is_best1, dirty_run1)
+        elif stalled1_heads:
+            # Inner iteration 1 emitted no merges (all local_best runs are unmergeable triples, so
+            # every one is blocked). Any local_best edge of iteration 2 must touch a blocked triple,
+            # and any iteration-2 unmergeable triple is sealed on both sides so iteration 3 is empty.
+            if dirty2:
+                dirty_run2: set[int] = set()
+                for u in dirty2:
+                    if not alive[u]:
+                        continue
+                    if in_stalled2[u]:
+                        h2, v2 = clear_stalled2(u)
+                        dirty_run2.add(h2)
+                        dirty_run2.add(v2)
+                    old_b2 = is_best2[u]
+                    new_b2 = compute_best2(u)
+                    is_best2[u] = new_b2
+                    dirty_run2.add(u)
+                    if old_b2 and not new_b2:
+                        pu = prev[u]
+                        if pu != -1:
+                            dirty_run2.add(pu)
+                        nu = nxt[u]
+                        if nu != -1:
+                            dirty_run2.add(nu)
+                dirty2.clear()
+                stamp += 1
+                active2_heads: list[int] = []
+                for u in dirty_run2:
+                    if not alive[u] or not is_best2[u] or visit[u] == stamp:
+                        continue
+                    left = u
+                    while prev[left] != -1 and is_best2[prev[left]]:
+                        left = prev[left]
+                    cur = left
+                    run_edges = 0
+                    while cur != -1 and is_best2[cur]:
+                        visit[cur] = stamp
+                        if in_stalled2[cur]:
+                            clear_stalled2(cur)
+                        run_edges += 1
+                        cur = nxt[cur]
+                    if run_edges == 2 and span_dm(left, nxt[nxt[left]]) > max_dm:
+                        mid = nxt[left]
+                        stalled2_heads.add(left)
+                        in_stalled2[left] = True
+                        in_stalled2[mid] = True
                     else:
-                        nxt.append(current[w])
-                        w += 1
-                current = nxt
-                merged_round = True
+                        active2_heads.append(left)
+            else:
+                active2_heads = []
+            if not active2_heads:
                 break
-            if not newly_blocked:
-                break
-
-        if not merged_round:
+            pending = collect_merges(active2_heads, is_best2, dirty2)
+        else:
             break
-    return current
+
+        # Clear stalled triples touching any merged node while pre-merge links are still intact.
+        for a, span_cnt in pending:
+            b = nxt[a]
+            nodes = (a, b) if span_cnt == 2 else (a, b, nxt[b])
+            for w in nodes:
+                if in_stalled1[w]:
+                    h1, v1 = clear_stalled1(w)
+                    dirty_run1.add(h1)
+                    dirty_run1.add(v1)
+                if in_stalled2[w]:
+                    h2, v2 = clear_stalled2(w)
+                    dirty2.add(h2)
+                    dirty2.add(v2)
+
+        for a, span_cnt in pending:
+            b = nxt[a]
+            if span_cnt == 2:
+                last = b
+                dead = (b,)
+            else:
+                last = nxt[b]
+                dead = (b, last)
+            after = nxt[last]
+            hi_site[a] = hi_site[last]
+            hi_pos[a] = hi_pos[last]
+            if has_map:
+                hi_m[a] = hi_m[last]  # type: ignore[index]
+            nxt[a] = after
+            if after != -1:
+                prev[after] = a
+            for d in dead:
+                alive[d] = False
+                elig[d] = False
+                is_best1[d] = False
+                is_best2[d] = False
+                prev[d] = -1
+                nxt[d] = -1
+
+        dirty_elig: set[int] = set()
+        for a, _ in pending:
+            dirty_elig.add(a)
+            pa = prev[a]
+            if pa != -1:
+                dirty_elig.add(pa)
+
+        dirty_best1: set[int] = set()
+        for u in dirty_elig:
+            recompute_elig(u)
+            dirty_best1.add(u)
+            dirty2.add(u)
+            pu = prev[u]
+            if pu != -1:
+                dirty_best1.add(pu)
+                dirty2.add(pu)
+            nu = nxt[u]
+            if nu != -1:
+                dirty_best1.add(nu)
+                dirty2.add(nu)
+
+        for u in dirty_best1:
+            if in_stalled1[u]:
+                h1, v1 = clear_stalled1(u)
+                dirty_run1.add(h1)
+                dirty_run1.add(v1)
+            old_b1 = is_best1[u]
+            new_b1 = compute_best1(u)
+            is_best1[u] = new_b1
+            dirty_run1.add(u)
+            if old_b1 and not new_b1:
+                pu = prev[u]
+                if pu != -1:
+                    dirty_run1.add(pu)
+                nu = nxt[u]
+                if nu != -1:
+                    dirty_run1.add(nu)
+
+        stamp += 1
+        for u in dirty_run1:
+            if not alive[u] or not is_best1[u] or visit[u] == stamp:
+                continue
+            left = u
+            while prev[left] != -1 and is_best1[prev[left]]:
+                left = prev[left]
+            cur = left
+            run_edges = 0
+            while cur != -1 and is_best1[cur]:
+                visit[cur] = stamp
+                if in_stalled1[cur]:
+                    clear_stalled1(cur)
+                run_edges += 1
+                cur = nxt[cur]
+            classify_tier1_run(left, run_edges)
+
+    out: list[tuple[int, int]] = []
+    cur = 0
+    while cur != -1:
+        out.append((lo_site[cur], hi_site[cur]))
+        cur = nxt[cur]
+    return out
 
 
 def morgan_bin_count_bound(span_morgans: float, site_count: int, max_bin_morgans: float) -> int:
@@ -335,8 +562,10 @@ def morgan_join_bins(
                 half_max,
                 np.floor((m_right[right] / span) * n_int + _FLOOR_SNAP_TOLERANCE).astype(np.int64),
             )
-        # raw is non-decreasing in genomic order; compress empty intervals away.
-        _, first_idx, counts = np.unique(raw, return_index=True, return_counts=True)
+        # raw is non-decreasing in genomic order; compress empty intervals away in O(L).
+        change = np.flatnonzero(raw[1:] != raw[:-1]) + 1
+        first_idx = np.concatenate((np.zeros(1, dtype=np.int64), change))
+        counts = np.diff(first_idx, append=length)
         n_bins = int(len(counts))
         if n_bins > 1 and min_sites > 1 and max_merge > 0.0 and np.any(counts < min_sites):
             spans = [(int(f), int(f + c)) for f, c in zip(first_idx, counts, strict=True)]
@@ -535,6 +764,32 @@ class EmissionLayout:
         return self.flat, self.start, self.founders, self.bins
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _scatter_complete_row(acc, alleles, row_idx, founders, l0, l1, l2):
+    p = 0
+    for second in range(founders):
+        if alleles[row_idx, second] == 0:
+            v0, v1 = l0, l1
+        else:
+            v0, v1 = l1, l2
+        for first in range(second + 1):
+            acc[p] += v1 if alleles[row_idx, first] else v0
+            p += 1
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _scatter_incomplete_row(acc, alleles, src, row_idx, founders, p0, p1, p2, logs):
+    for code in range(7):
+        logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
+    p = 0
+    for second in range(founders):
+        a2 = alleles[row_idx, second]
+        s2 = src[row_idx, second]
+        for first in range(second + 1):
+            acc[p] += logs[pair_code(alleles[row_idx, first], a2, src[row_idx, first] == s2)]
+            p += 1
+
+
 @kernel(overloads=overloads_for(__name__, "_binned_log_emissions"), cache=True, parallel=True, nogil=True)
 def _binned_log_emissions(
     flat, start, likelihoods, offset, alleles, source_rows, usable, complete, site_bins, n_bins
@@ -614,7 +869,7 @@ def _binned_log_emissions(
             lo = comp_starts[b]
             hi = comp_starts[b + 1]
             if lo < hi:
-                order = np.argsort(comp_masks[lo:hi])
+                order = np.argsort(comp_masks[lo:hi], kind="mergesort")
                 local_pat = 0
                 prev_m = comp_masks[lo + order[0]]
                 pat_masks[n_pats] = prev_m
@@ -685,18 +940,7 @@ def _binned_log_emissions(
                             l2 = pl2[k_p]
                             if l0 == 0.0 and l1 == 0.0 and l2 == 0.0:
                                 continue
-                            g_pid = p_lo + k_p
-                            p = 0
-                            for second in range(founders):
-                                if pat_alleles[g_pid, second] == 0:
-                                    v0 = l0
-                                    v1 = l1
-                                else:
-                                    v0 = l1
-                                    v1 = l2
-                                for first in range(second + 1):
-                                    acc[p] += v1 if pat_alleles[g_pid, first] else v0
-                                    p += 1
+                            _scatter_complete_row(acc, pat_alleles, p_lo + k_p, founders, l0, l1, l2)
                 if i_lo < i_hi:
                     for u in range(i_lo, i_hi):
                         site = inc_sites[u]
@@ -708,15 +952,7 @@ def _binned_log_emissions(
                             for p in range(pairs):
                                 acc[p] = 0.0
                             dirty = True
-                        for code in range(7):
-                            logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
-                        p = 0
-                        for second in range(founders):
-                            a2 = inc_alleles[u, second]
-                            s2 = inc_src[u, second]
-                            for first in range(second + 1):
-                                acc[p] += logs[pair_code(inc_alleles[u, first], a2, inc_src[u, first] == s2)]
-                                p += 1
+                        _scatter_incomplete_row(acc, inc_alleles, inc_src, u, founders, p0, p1, p2, logs)
                 if dirty:
                     for p in range(pairs):
                         flat[base + p * n_bins + b] = acc[p]
@@ -781,27 +1017,9 @@ def _binned_log_emissions(
                     l0 = robust_log_likelihood(np.float64(p0)) - CENTER
                     l1 = robust_log_likelihood(np.float64(p1)) - CENTER
                     l2 = robust_log_likelihood(np.float64(p2)) - CENTER
-                    p = 0
-                    for second in range(founders):
-                        if alleles_t[u, second] == 0:
-                            v0 = l0
-                            v1 = l1
-                        else:
-                            v0 = l1
-                            v1 = l2
-                        for first in range(second + 1):
-                            acc[p] += v1 if alleles_t[u, first] else v0
-                            p += 1
+                    _scatter_complete_row(acc, alleles_t, u, founders, l0, l1, l2)
                 else:
-                    for code in range(7):
-                        logs[code] = robust_log_likelihood(predictive_likelihood(p0, p1, p2, code)) - CENTER
-                    p = 0
-                    for second in range(founders):
-                        a2 = alleles_t[u, second]
-                        s2 = src_t[u, second]
-                        for first in range(second + 1):
-                            acc[p] += logs[pair_code(alleles_t[u, first], a2, src_t[u, first] == s2)]
-                            p += 1
+                    _scatter_incomplete_row(acc, alleles_t, src_t, u, founders, p0, p1, p2, logs)
             if dirty:
                 for p in range(pairs):
                     flat[base + p * n_bins + b] = acc[p]

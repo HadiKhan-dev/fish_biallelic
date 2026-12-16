@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -265,17 +266,19 @@ class SourceSpec:
         from .genealogy import validate_population_tree
 
         names = tuple(p.name for p in self.populations)
-        if not names or len(set(names)) != len(names) or any(not n for n in names):
+        name_set = set(names)
+        if not names or len(name_set) != len(names) or any(not n for n in names):
             raise SettingsError("coalescent populations must have unique nonempty names")
-        if self.reference_population and self.reference_population not in names:
+        if self.reference_population and self.reference_population not in name_set:
             raise SettingsError("unknown source reference_population")
-        if any(p.parent and p.parent not in names for p in self.populations):
+        if any(p.parent and p.parent not in name_set for p in self.populations):
             raise SettingsError("unknown source population parent")
         if any(p.parent and p.split_generations is None for p in self.populations):
             raise SettingsError("each non-root population needs split_generations")
         if any(not p.parent and p.split_generations is not None for p in self.populations):
             raise SettingsError("the root population has no split_generations")
-        parent = np.array([names.index(p.parent) if p.parent else -1 for p in self.populations], np.int64)
+        name_index = {n: i for i, n in enumerate(names)}
+        parent = np.array([name_index[p.parent] if p.parent else -1 for p in self.populations], np.int64)
         split = np.array([p.split_generations if p.parent else np.inf for p in self.populations], float)
         size = np.array([p.size for p in self.populations], float)
         validate_population_tree(np.array([0, 0], np.int64), parent, split, size)
@@ -381,6 +384,8 @@ class SimulationConfig:
     sites: SiteSpec | None = None
     artefacts: ArtefactModel = field(default_factory=ArtefactModel)
     structure: StructureModel = field(default_factory=StructureModel)
+    _length_map: dict[str, int] | None = field(init=False, repr=False, compare=False, hash=False)
+    _length_map_valid: bool = field(init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self):
         if self.source is None:
@@ -389,8 +394,15 @@ class SimulationConfig:
         object.__setattr__(self, "cohorts", tuple(int(size) for size in self.cohorts))
         if self.generating_map is not None:
             object.__setattr__(self, "generating_map", Path(self.generating_map))
-        if not self.contigs or len(set(self.contigs)) != len(self.contigs):
+        contig_set = set(self.contigs)
+        if not self.contigs or len(contig_set) != len(self.contigs):
             raise SettingsError("simulation contigs must be unique and non-empty")
+        try:
+            length_map = None if isinstance(self.length_bp, int) else dict(self.length_bp)
+        except (TypeError, ValueError):
+            length_map = None
+        object.__setattr__(self, "_length_map", length_map)
+        object.__setattr__(self, "_length_map_valid", length_map is None or set(length_map) == contig_set)
         if self.design.pedigree is None and (not self.cohorts or any(size < 2 for size in self.cohorts)):
             raise SettingsError("each generated cohort must have at least two individuals")
         if not math.isfinite(self.depth) or self.depth <= 0:
@@ -413,13 +425,14 @@ class SimulationConfig:
             and self.artefacts.balance_dispersion
         ):
             raise SettingsError(generating.BALANCE_WITH_READS)
-        if any(v.contig not in self.contigs for v in self.structure.variants):
+        if any(v.contig not in contig_set for v in self.structure.variants):
             raise SettingsError("structural variants must name simulated contigs")
         if len({s.name for s in self.stocks}) != len(self.stocks):
             raise SettingsError("stock names must be unique")
         if self.source.kind == "coalescent":
             names, *_ = self.source.population_tree()
-            if not self.stocks or any(s.population not in names for s in self.stocks):
+            pop_set = set(names)
+            if not self.stocks or any(s.population not in pop_set for s in self.stocks):
                 raise SettingsError("coalescent stocks must name known source populations")
             if self.sites is None:
                 raise SettingsError("coalescent source requires simulation.sites")
@@ -439,19 +452,20 @@ class SimulationConfig:
         if self.design.pedigree is None:
             if self.design.observe_cohorts and max(self.design.observe_cohorts) > len(self.cohorts):
                 raise SettingsError("an observed cohort was not generated")
+            observe_set = set(self.design.observe_cohorts)
             candidates = sum(
                 n
                 for i, n in enumerate(self.cohorts, 1)
-                if not self.design.observe_cohorts or i in self.design.observe_cohorts
+                if not observe_set or i in observe_set
             )
             if int(candidates * self.design.observed_fraction) < 3:
                 raise SettingsError("observation selection retains fewer than three individuals")
 
     def contig_length(self, contig):
-        length = self.length_bp if isinstance(self.length_bp, int) else dict(self.length_bp).get(contig, 0)
+        length = self.length_bp if self._length_map is None else self._length_map.get(contig, 0)
         if isinstance(length, bool) or not isinstance(length, int) or length < 1:
             raise SettingsError(f"{contig}: genome length_bp must be a positive integer")
-        if not isinstance(self.length_bp, int) and set(dict(self.length_bp)) != set(self.contigs):
+        if not self._length_map_valid:
             raise SettingsError("genome length_bp must name exactly the configured contigs")
         return length
 
@@ -477,13 +491,15 @@ class SimulationConfig:
                 raise SettingsError("founders names an unknown stock")
             order = tuple(name for name in names for _ in range(requests.get(name, 0)))
         minimum = 1 if rows is not None else 2
-        if len(order) < minimum or any(name not in names for name in order):
+        name_set = set(names)
+        if len(order) < minimum or any(name not in name_set for name in order):
             raise SettingsError("cross founders require known stocks (stock column required with multiple stocks)")
+        counts = Counter(order)
         for stock in self.stocks:
             available = stock.size if stock.generations else stock.founders
-            if order.count(stock.name) > available:
+            if counts[stock.name] > available:
                 raise SettingsError(
-                    f"stock {stock.name}: requested {order.count(stock.name)} individuals, available {available}"
+                    f"stock {stock.name}: requested {counts[stock.name]} individuals, available {available}"
                 )
         return order
 

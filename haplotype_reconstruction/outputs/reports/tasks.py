@@ -225,13 +225,20 @@ def run_tasks(
         if name == "complete":
             # founder_refit emits no shared tie events; per-contig tie sources finish once painting publishes.
             sources = tuple(dependencies.get("painting", ())) or dependencies.get("science", after)
+            run_sources: list = []
+            by_scope: dict[str, list] = {}
+            for key in sources:
+                if key.scope == "run":
+                    run_sources.append(key)
+                else:
+                    by_scope.setdefault(key.scope, []).append(key)
             readers = tuple(
                 make_task(
                     "ties",
                     contig_ties,
                     (results, contig),
                     contig=contig,
-                    depends_on=tuple(dict.fromkeys(key for key in sources if key.scope in {contig, "run"})),
+                    depends_on=tuple(dict.fromkeys((*by_scope.get(contig, ()), *run_sources))),
                     working_set_bytes=_contig_working_set_bytes(results, contig, "ties"),
                 )
                 for contig in results.contigs

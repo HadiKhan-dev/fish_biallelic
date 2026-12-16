@@ -104,6 +104,60 @@ class WindowArray:
             yield slice(first, last)
             first = last
 
+    def _sample_ranges(self, start: int, stop: int, row_bytes: int, col_byte_offset: int):
+        """Yield contiguous ``range`` slices covering ``[start, stop)`` with already-cached chunks first.
+
+        Visiting currently resident chunks before triggering evictions breaks LRU/Belady thrashing when repeated
+        gathers sweep across a multi-chunk array larger than ``CACHE_BYTES``, while writing exact output rows.
+        """
+        n_rows = stop - start
+        if n_rows <= 1 or self.group is None or row_bytes <= 0:
+            yield range(start, stop)
+            return
+        cache = self.reader.cache
+        if not cache:
+            yield range(start, stop)
+            return
+        chunks, starts = self.reader.groups[self.group]
+        if len(chunks) <= 1:
+            yield range(start, stop)
+            return
+        if row_bytes < chunks[0][0]:
+            hits: list[range] = []
+            misses: list[range] = []
+            for tile in self.sample_tiles(slice(start, stop), n_rows):
+                t_start, t_stop = tile.start, tile.stop
+                probe = self.offset + t_start * row_bytes + col_byte_offset
+                chunk_idx = bisect.bisect_right(starts, probe) - 1
+                (hits if (self.group, chunk_idx) in cache else misses).append(range(t_start, t_stop))
+            yield from hits
+            yield from misses
+            return
+        first_idx = bisect.bisect_right(starts, self.offset + start * row_bytes + col_byte_offset) - 1
+        last_idx = bisect.bisect_right(starts, self.offset + (stop - 1) * row_bytes + col_byte_offset) - 1
+        if (self.group, last_idx) in cache and (self.group, first_idx) not in cache:
+            yield range(stop - 1, start - 1, -1)
+            return
+        yield range(start, stop)
+
+    def _normalize_columns(self, columns) -> np.ndarray:
+        if isinstance(columns, slice):
+            return np.arange(*columns.indices(self.shape[1]), dtype=np.int64)
+        raw_columns = np.asarray(columns)
+        if raw_columns.ndim != 1:
+            raise ValueError("window reads require a 1D column index array")
+        if raw_columns.dtype == np.bool_:
+            if len(raw_columns) != self.shape[1]:
+                raise IndexError(
+                    f"boolean column mask length {len(raw_columns)} does not match width {self.shape[1]}"
+                )
+            return np.flatnonzero(raw_columns).astype(np.int64, copy=False)
+        if raw_columns.size == 0 and not isinstance(columns, np.ndarray):
+            return np.empty(0, dtype=np.int64)
+        if raw_columns.dtype.kind not in "iu":
+            raise TypeError(f"window column indices must be integers or a boolean mask, not {raw_columns.dtype}")
+        return raw_columns.astype(np.int64, copy=False)
+
     def gather(self, samples, columns):
         """Contiguous sample slice x column indices (any order, duplicates allowed) x all trailing axes, in C order."""
         if self.reader.closed:
@@ -111,45 +165,41 @@ class WindowArray:
         start, stop, step = samples.indices(self.shape[0])
         if step != 1:
             raise ValueError("window reads require a contiguous sample slice")
-        if isinstance(columns, slice):
-            columns = np.arange(*columns.indices(self.shape[1]), dtype=np.int64)
-        else:
-            raw_columns = np.asarray(columns)
-            if raw_columns.ndim != 1:
-                raise ValueError("window reads require a 1D column index array")
-            if raw_columns.dtype == np.bool_:
-                if len(raw_columns) != self.shape[1]:
-                    raise IndexError(
-                        f"boolean column mask length {len(raw_columns)} does not match width {self.shape[1]}"
-                    )
-                columns = np.flatnonzero(raw_columns).astype(np.int64, copy=False)
-            elif raw_columns.size == 0 and not isinstance(columns, np.ndarray):
-                columns = np.empty(0, dtype=np.int64)
-            elif raw_columns.dtype.kind not in "iu":
-                raise TypeError(f"window column indices must be integers or a boolean mask, not {raw_columns.dtype}")
-            else:
-                columns = raw_columns.astype(np.int64, copy=False)
         n_rows = max(0, stop - start)
-        n_cols = len(columns)
         width = self.shape[1]
-        if n_cols:
-            if np.any(columns < 0):
-                columns = np.where(columns < 0, columns + width, columns)
-            if np.any((columns < 0) | (columns >= width)):
-                raise IndexError("window column index out of bounds")
+        contiguous_left: int | None = None
+        if isinstance(columns, slice) and columns.step in (None, 1):
+            c_left, c_right, _ = columns.indices(width)
+            n_cols = max(0, c_right - c_left)
+            contiguous_left = c_left
+        else:
+            columns = self._normalize_columns(columns)
+            n_cols = len(columns)
+            if n_cols:
+                if np.any(columns < 0):
+                    columns = np.where(columns < 0, columns + width, columns)
+                if np.any((columns < 0) | (columns >= width)):
+                    raise IndexError("window column index out of bounds")
         result = np.empty((n_rows, n_cols, *self.shape[2:]), dtype=self.dtype)
         if not result.nbytes:
             return result
         cell_bytes = self.dtype.itemsize * int(np.prod(self.shape[2:], dtype=np.int64))
-        row_bytes = self.shape[1] * cell_bytes
-        diffs = np.diff(columns)
-        strictly_increasing = bool(np.all(diffs > 0))
-        if strictly_increasing and int(columns[-1]) - int(columns[0]) + 1 == n_cols:
-            left = int(columns[0])
+        row_bytes = width * cell_bytes
+        if contiguous_left is None:
+            strictly_increasing = n_cols <= 1 or bool(np.all(np.diff(columns) > 0))
+            if strictly_increasing and int(columns[-1]) - int(columns[0]) + 1 == n_cols:
+                contiguous_left = int(columns[0])
+        else:
+            strictly_increasing = True
+        if contiguous_left is not None:
+            left_bytes = contiguous_left * cell_bytes
             span_bytes = n_cols * cell_bytes
-            for row, sample in enumerate(range(start, stop)):
-                begin = self.offset + sample * row_bytes + left * cell_bytes
-                self.reader.read_range(self.group, begin, begin + span_bytes, memoryview(result[row]).cast("B"))
+            for span in self._sample_ranges(start, stop, row_bytes, left_bytes):
+                for sample in span:
+                    begin = self.offset + sample * row_bytes + left_bytes
+                    self.reader.read_range(
+                        self.group, begin, begin + span_bytes, memoryview(result[sample - start]).cast("B")
+                    )
             return result
         if strictly_increasing:
             ordered = columns
@@ -161,21 +211,45 @@ class WindowArray:
         runs = _coalesce_column_runs(ordered, cell_bytes)
         max_scratch_cols = max((col_right - col_left for col_left, col_right, _, _, rel in runs if rel is not None), default=0)
         scratch = np.empty((max_scratch_cols, *self.shape[2:]), dtype=self.dtype) if max_scratch_cols else None
-        for row, sample in enumerate(range(start, stop)):
-            row_base = self.offset + sample * row_bytes
-            dest = result[row] if row_unique is None else row_unique
-            for col_left, col_right, out_lo, out_hi, rel in runs:
-                begin = row_base + col_left * cell_bytes
-                end_byte = row_base + col_right * cell_bytes
-                if rel is None:
-                    self.reader.read_range(self.group, begin, end_byte, memoryview(dest[out_lo:out_hi]).cast("B"))
-                else:
-                    buf = scratch[: col_right - col_left]
-                    self.reader.read_range(self.group, begin, end_byte, memoryview(buf).cast("B"))
-                    np.take(buf, rel, axis=0, out=dest[out_lo:out_hi])
-            if row_unique is not None:
-                np.take(row_unique, inverse, axis=0, out=result[row])
+        first_col_bytes = runs[0][0] * cell_bytes
+        for span in self._sample_ranges(start, stop, row_bytes, first_col_bytes):
+            for sample in span:
+                row = sample - start
+                row_base = self.offset + sample * row_bytes
+                dest = result[row] if row_unique is None else row_unique
+                for col_left, col_right, out_lo, out_hi, rel in runs:
+                    begin = row_base + col_left * cell_bytes
+                    end_byte = row_base + col_right * cell_bytes
+                    if rel is None:
+                        self.reader.read_range(self.group, begin, end_byte, memoryview(dest[out_lo:out_hi]).cast("B"))
+                    else:
+                        buf = scratch[: col_right - col_left]
+                        self.reader.read_range(self.group, begin, end_byte, memoryview(buf).cast("B"))
+                        np.take(buf, rel, axis=0, out=dest[out_lo:out_hi])
+                if row_unique is not None:
+                    np.take(row_unique, inverse, axis=0, out=result[row])
         return result
+
+    def gather_many(self, samples, column_groups) -> list[np.ndarray]:
+        """Gather multiple column selections in a single chunk-amortized pass; each returned array owns its storage."""
+        if self.reader.closed:
+            raise ValueError("window reader is closed")
+        groups = [self._normalize_columns(group) for group in column_groups]
+        if not groups:
+            return []
+        if len(groups) == 1:
+            return [self.gather(samples, groups[0])]
+        combined = self.gather(samples, np.concatenate(groups))
+        out: list[np.ndarray] = []
+        pos = 0
+        for group in groups:
+            nxt = pos + len(group)
+            part = np.ascontiguousarray(combined[:, pos:nxt])
+            if not part.flags.owndata:
+                part = part.copy()
+            out.append(part)
+            pos = nxt
+        return out
 
 
 class ArrayReader:

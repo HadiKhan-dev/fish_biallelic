@@ -782,16 +782,28 @@ def _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, p
     if m == 0 or K < 2 or n_samples == 0 or n_bins == 0:
         return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
 
-    bin_counts = np.zeros(n_bins, dtype=np.int64)
+    b_min = n_bins
+    b_max = np.int64(-1)
     for s in range(m):
         b = site_bin[s]
         if 0 <= b < n_bins and W_C[s] > 0.0:
-            bin_counts[b] += 1
+            if b < b_min:
+                b_min = b
+            if b > b_max:
+                b_max = b
+    if b_max < b_min:
+        return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
+    span_bins = b_max - b_min + 1
+    bin_counts = np.zeros(span_bins, dtype=np.int64)
+    for s in range(m):
+        b = site_bin[s]
+        if 0 <= b < n_bins and W_C[s] > 0.0:
+            bin_counts[b - b_min] += 1
     n_used = np.int64(0)
-    bin_to_ub = np.full(n_bins, -1, dtype=np.int64)
-    for b in range(n_bins):
-        if bin_counts[b] > 0:
-            bin_to_ub[b] = n_used
+    bin_to_ub = np.full(span_bins, -1, dtype=np.int64)
+    for bi in range(span_bins):
+        if bin_counts[bi] > 0:
+            bin_to_ub[bi] = n_used
             n_used += 1
     if n_used == 0:
         return rho_reg, f_stat, df1_out, df2_out, phi_out, exp_hap, iso_bip_pair
@@ -799,11 +811,11 @@ def _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, p
     used_bins = np.empty(n_used, dtype=np.int64)
     ub_off = np.empty(n_used + 1, dtype=np.int64)
     ub_off[0] = 0
-    for b in range(n_bins):
-        ub = bin_to_ub[b]
+    for bi in range(span_bins):
+        ub = bin_to_ub[bi]
         if ub >= 0:
-            used_bins[ub] = b
-            ub_off[ub + 1] = ub_off[ub] + bin_counts[b]
+            used_bins[ub] = b_min + bi
+            ub_off[ub + 1] = ub_off[ub] + bin_counts[bi]
     cursor = np.empty(n_used, dtype=np.int64)
     for ub in range(n_used):
         cursor[ub] = ub_off[ub]
@@ -811,7 +823,7 @@ def _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, p
     for s in range(m):
         b = site_bin[s]
         if 0 <= b < n_bins and W_C[s] > 0.0:
-            ub = bin_to_ub[b]
+            ub = bin_to_ub[b - b_min]
             pos = cursor[ub]
             ub_sites[pos] = s
             cursor[ub] = pos + 1
@@ -917,9 +929,9 @@ def _founder_yield_core(W_O, mu, W_C, x0, x1, site_bin, excluded, K, em_iters, p
         for s in prange(m):
             b = site_bin[s]
             wc = W_C[s]
-            if b < 0 or b >= n_bins or wc <= 0.0:
+            if b < b_min or b > b_max or wc <= 0.0:
                 continue
-            ub = bin_to_ub[b]
+            ub = bin_to_ub[b - b_min]
             if ub < 0:
                 continue
             n_valid = bin_n_valid[ub]
@@ -1096,6 +1108,7 @@ def estimate_component_yields(
     min_exposure: float = YIELD_MIN_EXPOSURE,
     gain_rho_min: float = COPY_GAIN_RHO_MIN,
     depth: np.ndarray | None = None,
+    median_site_dp: float | None = None,
 ) -> ComponentYieldEstimate:
     """Estimate multi-scale per-founder loss-clamped read yields for one painted component.
 
@@ -1136,9 +1149,12 @@ def estimate_component_yields(
     site_bin = (np.searchsorted(np.asarray(bin_edges, dtype=np.int64), pos_a, side="right") - 1).astype(np.int64)
 
     site_dp_arr = np.asarray(site_dp, dtype=np.int64)
-    positive_dp = site_dp_arr[site_dp_arr > 0]
-    # Contig median positive site depth (non-excluded samples): invariant under 0/1 swap, permutations and reversal.
-    med_site_dp = float(np.median(positive_dp)) if len(positive_dp) else 1.0
+    if median_site_dp is None:
+        positive_dp = site_dp_arr[site_dp_arr > 0]
+        # Contig median positive site depth (non-excluded samples): invariant under 0/1 swap, permutations and reversal.
+        med_site_dp = float(np.median(positive_dp)) if len(positive_dp) else 1.0
+    else:
+        med_site_dp = float(median_site_dp)
     mu_ro = _frozen(mu, np.float64)
     x0_ro = _frozen(x0, np.int64)
     x1_ro = _frozen(x1, np.int64)
@@ -1559,6 +1575,7 @@ def refit_yield_loss(
     mass_second: np.ndarray | None = None,
     excluded_rows=(),
     skip_ev_sites=(),
+    skip_sorted: bool = False,
     loss_threshold: float = YIELD_LOSS_THRESHOLD,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Loss-only founder refit at F-test-active sites not gated by Front-1A ``site_miss``.
@@ -1578,8 +1595,13 @@ def refit_yield_loss(
     has_loss = y_rho.min(axis=0) < float(loss_threshold)
     if len(skip_ev_sites):
         skip_arr = np.asarray(skip_ev_sites, dtype=np.int64)
+        if not skip_sorted and skip_arr.size > 1 and bool(np.any(skip_arr[1:] < skip_arr[:-1])):
+            skip_arr = np.sort(skip_arr)
         ev_cols = np.asarray(site_indices, dtype=np.int64)[y_sites]
-        has_loss = has_loss & ~np.isin(ev_cols, skip_arr)
+        pos = np.searchsorted(skip_arr, ev_cols, side="left")
+        in_skip = pos < len(skip_arr)
+        in_skip[in_skip] = skip_arr[pos[in_skip]] == ev_cols[in_skip]
+        has_loss = has_loss & ~in_skip
     eligible = np.flatnonzero(has_loss)
     if len(eligible) == 0:
         return released_base, inference_base

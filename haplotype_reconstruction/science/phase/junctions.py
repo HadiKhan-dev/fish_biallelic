@@ -145,24 +145,29 @@ def junction_candidates(model: JunctionInputs) -> list[tuple[int, int, int, int]
 
     if linked_active or cobroken:
         slots = [(n, k, int(par[n, k])) for n in range(N) for k in range(2) if par[n, k] >= 0]
-        for key in linked_active:
-            j, a, b = key
-            tracks = linked_pair_tracks[key]
-            n_elig = 0
+        linked_by_edge: dict[int, list[tuple[int, int]]] = {}
+        for j, a, b in linked_active:
+            linked_by_edge.setdefault(j, []).append((a, b))
+        for j, pairs in linked_by_edge.items():
+            elig: dict[tuple[int, int], int] = dict.fromkeys(pairs, 0)
             for n, k, p in slots:
                 if V[n, k, j - 1] < 2 and V[n, k, j] < 2:
                     p0_l, p1_l = int(X[p, 0, j - 1]), int(X[p, 1, j - 1])
+                    left_pair = (p0_l, p1_l) if p0_l <= p1_l else (p1_l, p0_l)
+                    if left_pair in elig:
+                        elig[left_pair] += 1
                     p0_r, p1_r = int(X[p, 0, j]), int(X[p, 1, j])
-                    if (
-                        (p0_l == a and p1_l == b)
-                        or (p0_l == b and p1_l == a)
-                        or (p0_r == a and p1_r == b)
-                        or (p0_r == b and p1_r == a)
-                    ):
-                        n_elig += 1
-            if _binom_upper_tail_logp(tracks, max(n_elig, tracks), float(theta_m[j - 1])) <= JUNCTION_LINKED_LOG_P:
-                total = len(linked_pair_samples[key] | free_pair.get(key, set()))
-                nominated[key] = max(nominated.get(key, 0), total)
+                    right_pair = (p0_r, p1_r) if p0_r <= p1_r else (p1_r, p0_r)
+                    if right_pair != left_pair and right_pair in elig:
+                        elig[right_pair] += 1
+            theta_j = float(theta_m[j - 1])
+            for a, b in pairs:
+                key = (j, a, b)
+                tracks = linked_pair_tracks[key]
+                n_elig = elig[(a, b)]
+                if _binom_upper_tail_logp(tracks, max(n_elig, tracks), theta_j) <= JUNCTION_LINKED_LOG_P:
+                    total = len(linked_pair_samples[key] | free_pair.get(key, set()))
+                    nominated[key] = max(nominated.get(key, 0), total)
         for j, k_edge, hot in cobroken:
             n_het = 0
             for n, k, p in slots:
@@ -190,22 +195,43 @@ def withheld_joins(
     alternative (``homologue_pinned``); the sample's own pair then fixes its other homologue. Children are not
     used: a child's copy rules out the alternative only through a meiosis switch at exactly edge j, whose odds
     depend on the interval (none at a protected reset) and on uncertainty the children share."""
-    X, V, par = model.X, model.V, model.par
-    out: dict[int, set[int]] = {}
+    if not candidates or model.N == 0:
+        return {}
+    by_edge: dict[int, set[tuple[int, int]]] = {}
     for _, j, a, b in candidates:
-        pair = {a, b}
+        ai, bi = int(a), int(b)
+        by_edge.setdefault(int(j), set()).add((ai, bi) if ai <= bi else (bi, ai))
+    X, V, par = model.X, model.V, model.par
+    out: dict[int, list[int]] = {}
+    pin_cache: dict[tuple[int, int, int, int], bool] = {}
+    for j in sorted(by_edge):
+        pairs = by_edge[j]
+        pin_cache.clear()
         for n in range(model.N):
-            if {int(X[n, 0, j - 1]), int(X[n, 1, j - 1])} != pair or {int(X[n, 0, j]), int(X[n, 1, j])} != pair:
+            l0, l1 = int(X[n, 0, j - 1]), int(X[n, 1, j - 1])
+            left_pair = (l0, l1) if l0 <= l1 else (l1, l0)
+            if left_pair not in pairs:
                 continue
+            r0, r1 = int(X[n, 0, j]), int(X[n, 1, j])
+            right_pair = (r0, r1) if r0 <= r1 else (r1, r0)
+            if right_pair != left_pair:
+                continue
+            a, b = left_pair
             pinned = False
             for k in range(2):
                 p, h = int(par[n, k]), int(V[n, k, j])
-                if p >= 0 and h < 2 and int(V[n, k, j - 1]) == h and homologue_pinned(model, p, h, j, a, b):
-                    pinned = True
-                    break
+                if p >= 0 and h < 2 and int(V[n, k, j - 1]) == h:
+                    ck = (p, h, a, b)
+                    res = pin_cache.get(ck)
+                    if res is None:
+                        res = homologue_pinned(model, p, h, j, a, b)
+                        pin_cache[ck] = res
+                    if res:
+                        pinned = True
+                        break
             if not pinned:
-                out.setdefault(n, set()).add(int(j))
-    return {n: sorted(v) for n, v in out.items()}
+                out.setdefault(n, []).append(j)
+    return out
 
 
 def homologue_pinned(model: JunctionInputs, p: int, h: int, j: int, a: int, b: int) -> bool:

@@ -18,10 +18,9 @@ from ...engine.cpu import TASK_THREADS, thread_team
 from ...science.pedigree import budget, budget_release
 from ...science.pedigree.precheck import precheck
 from ...store.namespace import StoreLocation
-from ...store.protocol import claim
 from ...store.store import CheckpointStore
 from ..evidence import records as evidence_records
-from ..framework import RecordKey, publish_product
+from ..framework import RecordKey, claim_and_publish, publish_product
 from . import model_data, prepare
 from .codec import PedigreeAdapter
 from .records import PRODUCT, BoundInputs, bound_inputs, published_identity
@@ -132,38 +131,28 @@ def run_stored(
     _validate_gather_inputs(bound, prepared)
     identity = bound.identity
     readers = store.with_threads(TASK_THREADS)
-    with claim(store.run, PRODUCT, identity) as needed:
-        if needed:
-            claims, bins = _predict(readers, bound, workers)
-            if np.any(claims.kind == 0):
-                n_samples = len(bound.sample_ids)
-                pair_parents = tuple(
-                    sorted({int(p) for p in claims.edges[claims.kind == 0].ravel() if 0 <= int(p) < n_samples})
+    def _build():
+        claims, bins = _predict(readers, bound, workers)
+        if np.any(claims.kind == 0):
+            n_samples = len(bound.sample_ids)
+            pair_parents = tuple(
+                sorted({int(p) for p in claims.edges[claims.kind == 0].ravel() if 0 <= int(p) < n_samples})
+            )
+            with thread_team(default=workers):
+                counts: Iterable[np.ndarray] = (
+                    _observed_counts_for_parents(readers, bound, pair_parents)
+                    if _observed_counts is _DEFAULT_OBSERVED_COUNTS
+                    else _observed_counts(readers, bound)
                 )
-                with thread_team(default=workers):
-                    counts: Iterable[np.ndarray] = (
-                        _observed_counts_for_parents(readers, bound, pair_parents)
-                        if _observed_counts is _DEFAULT_OBSERVED_COUNTS
-                        else _observed_counts(readers, bound)
-                    )
-                    product = budget_release.assemble(
-                        bound.sample_ids,
-                        bound.summary,
-                        bound.axis,
-                        bound.parameters,
-                        claims,
-                        counts,
-                        bins=bins,
-                    )
-            else:
-                product = budget_release.assemble(
-                    bound.sample_ids,
-                    bound.summary,
-                    bound.axis,
-                    bound.parameters,
-                    claims,
-                    (),
-                    bins=bins,
+                return budget_release.assemble(
+                    bound.sample_ids, bound.summary, bound.axis, bound.parameters, claims, counts, bins=bins,
                 )
-            publish_product(store.run, PRODUCT, identity, product, PedigreeAdapter())
+        return budget_release.assemble(
+            bound.sample_ids, bound.summary, bound.axis, bound.parameters, claims, (), bins=bins,
+        )
+
+    claim_and_publish(
+        store.run, PRODUCT, identity, _build, blocking=True,
+        writer=lambda f, k, i, product: publish_product(f, k, i, product, PedigreeAdapter()),
+    )
     return product_receipt(identity)

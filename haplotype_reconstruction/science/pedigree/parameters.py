@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ...core.errors import SettingsError
+from ...core.parameters import require_int
 from .material_parameters import MaterialParameters
 
 
@@ -21,20 +21,11 @@ class PreparationParameters:
     """Marker subsampling of the prepared painting components."""
 
     # At most this many evenly spaced selected markers per painting bin enter the prepared panel.
-    markers_per_bin: int = field(
-        default=10,
-        metadata={
-            "provenance": "PS01; select at most 10 evenly spaced markers per painting bin for pedigree preparation.",
-        },
-    )
+    markers_per_bin: int = field(default=10, metadata={
+        "provenance": "PS01; select at most 10 evenly spaced markers per painting bin for pedigree preparation."})
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.markers_per_bin, bool)
-            or not isinstance(self.markers_per_bin, int)
-            or self.markers_per_bin < 1
-        ):
-            raise SettingsError("pedigree preparation markers_per_bin must be a positive integer")
+        require_int(self.markers_per_bin, "pedigree preparation markers_per_bin", low=1, exact=True)
 
 
 @dataclass(frozen=True)
@@ -42,21 +33,9 @@ class PedigreeParameters:
     """Internal pedigree model and execution parameters."""
 
     # The run's explicit tie convention (reverses arbitrary orders); never read from the environment.
-    reverse_conventions: bool = field(
-        default=False,
-        metadata={
-            "provenance": "PD27; boolean false selects the default explicit arbitrary tie convention.",
-        },
-    )
-    preparation: PreparationParameters = field(
-        default_factory=PreparationParameters,
-        metadata={
-            "provenance": (
-                "PD27; internal marker-selection parameter group; units are declared by its fields."
-            ),
-        },
-    )
-    material: MaterialParameters = field(
-        default_factory=MaterialParameters,
-        metadata={"provenance": "DESIGN_417; material units on the working map, with units declared by each field."},
-    )
+    reverse_conventions: bool = field(default=False, metadata={
+        "provenance": "PD27; boolean false selects the default explicit arbitrary tie convention."})
+    preparation: PreparationParameters = field(default_factory=PreparationParameters, metadata={
+        "provenance": "PD27; internal marker-selection parameter group; units are declared by its fields."})
+    material: MaterialParameters = field(default_factory=MaterialParameters, metadata={
+        "provenance": "DESIGN_417; material units on the working map, with units declared by each field."})

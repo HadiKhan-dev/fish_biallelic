@@ -10,13 +10,16 @@ without whole-contig objective invalidation across ctx.l1 -> ctx.l2 -> final.
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
 from haplotype_reconstruction.contracts.assembly import JoinRecord, JoinTask, ReleaseFamily
+from haplotype_reconstruction.contracts.genetic_map import ChromosomeGeneticMap
 from haplotype_reconstruction.contracts.panels import PreparedPanel
 from haplotype_reconstruction.contracts.payload import to_payload
 from haplotype_reconstruction.contracts.roles import require_schema
@@ -35,10 +38,27 @@ JOIN_CODE_ROOTS = (
 )
 
 
+_MAP_IDENTITY_CACHE: WeakKeyDictionary[ChromosomeGeneticMap, dict[str, Any]] = WeakKeyDictionary()
+_MAP_IDENTITY_LOCK = threading.Lock()
+
+
 def identity_value(value: Any) -> Any:
     """Hash array leaves while preserving scalar/container structure and presence."""
     if isinstance(value, np.ndarray):
         return {"array": array_digest(value)}
+    if isinstance(value, ChromosomeGeneticMap):
+        with _MAP_IDENTITY_LOCK:
+            cached = _MAP_IDENTITY_CACHE.get(value)
+        if cached is not None:
+            return dict(cached)
+        computed = {
+            f.name: identity_value(getattr(value, f.name))
+            for f in fields(value)
+            if f.name not in ("schema",) and f.metadata.get("stored", True)
+        }
+        with _MAP_IDENTITY_LOCK:
+            _MAP_IDENTITY_CACHE[value] = computed
+        return dict(computed)
     if isinstance(value, ReleaseFamily):
         return {key: identity_value(item) for key, item in value.items()}
     if is_dataclass(value):
@@ -68,8 +88,31 @@ def normalise_join_task(task: JoinTask) -> tuple[JoinTask, int, int]:
     return local, first, stop
 
 
-def _prepared_join_identity(prepared: Sequence[PreparedPanel]) -> list[dict[str, Any]]:
+def prepared_field_digests(prepared: Sequence[PreparedPanel]) -> dict[int, dict[str, dict[str, str]]]:
+    """Hash each prepared panel's four join-bound arrays once, keyed by ``panel.block``, for reuse across levels."""
+    return {
+        int(p.block): dict(
+            positions={"array": array_digest(p.positions)},
+            kept={"array": array_digest(p.kept)},
+            released={"array": array_digest(p.released)},
+            inference={"array": array_digest(p.inference)},
+        )
+        for p in prepared
+    }
+
+
+def _prepared_join_identity(
+    prepared: Sequence[PreparedPanel],
+    *,
+    source_blocks: Sequence[int] | None = None,
+    field_digests: Mapping[int, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Hash the prepared-panel fields bound by join derivations (excluding unused alt_probability/support)."""
+    if field_digests is not None and source_blocks is not None:
+        return [
+            dict(block=int(p.block), site_start=int(p.site_start), **field_digests[int(src_block)])
+            for p, src_block in zip(prepared, source_blocks, strict=True)
+        ]
     return [
         dict(
             block=int(p.block),
@@ -116,6 +159,8 @@ def local_scoring_identity(
     samples: np.ndarray,
     first: int,
     stop: int,
+    *,
+    objective_digest: str | None = None,
 ) -> str:
     """Exact batch-local scoring identity for read-sharing-corrected scoring views (A20-01 / A35-02).
 
@@ -141,7 +186,11 @@ def local_scoring_identity(
             dict(
                 base=base_scoring_identity,
                 span=[first_i, stop_i],
-                objective=array_digest(np.ascontiguousarray(obj, dtype=np.bool_)),
+                objective=(
+                    array_digest(np.ascontiguousarray(obj, dtype=np.bool_))
+                    if objective_digest is None
+                    else objective_digest
+                ),
             )
         )
     obj_slice = np.ascontiguousarray(obj[first_i:stop_i], dtype=np.bool_)
@@ -202,6 +251,9 @@ def join_derivation(
     neutral: np.ndarray | None = None,
     numerical_policy: NumericalPolicy | None = None,
     code: CodeIdentity | None = None,
+    settings_identity: Mapping[str, Any] | None = None,
+    objective_digest: str | None = None,
+    prepared_digests: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> Derivation:
     """Identity of precisely the normalized batch data, masks, branches and sources.
 
@@ -214,12 +266,16 @@ def join_derivation(
     per-sample boundary float32 triples for exact bit-identical locality.
     """
     local, first, stop = normalise_join_task(task)
-    settings = identity_value(local.settings)
+    settings = identity_value(local.settings) if settings_identity is None else dict(settings_identity)
     if local.settings.level_one:
         settings["recombination_tolerance"] = None
     parameters: dict[str, Any] = dict(
         settings=settings,
-        prepared=_prepared_join_identity(local.prepared),
+        prepared=_prepared_join_identity(
+            local.prepared,
+            source_blocks=[int(p.block) for p in task.prepared] if prepared_digests is not None else None,
+            field_digests=prepared_digests,
+        ),
         components=identity_value(local.components),
         branches=identity_value(local.branches),
         branch_sources=identity_value(local.branch_sources),
@@ -235,7 +291,14 @@ def join_derivation(
             sc_arr = scoring if isinstance(scoring, np.ndarray) else None
             nu_arr = neutral if isinstance(neutral, np.ndarray) else None
             bound_scoring = local_scoring_identity(
-                scoring_identity, objective, sc_arr, nu_arr, task.samples, first, stop
+                scoring_identity,
+                objective,
+                sc_arr,
+                nu_arr,
+                task.samples,
+                first,
+                stop,
+                objective_digest=objective_digest,
             )
         else:
             bound_scoring = scoring_identity

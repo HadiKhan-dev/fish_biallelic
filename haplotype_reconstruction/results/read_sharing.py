@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from functools import partial
 
@@ -103,24 +103,55 @@ def pooled_sharing_scan(projections, sample_ids, seed, *, all_samples=False):
     return row
 
 
-def scan_libraries(contigs, sample_ids, published, parameters, seed, load_sharing, load_depth, map_work=map):
+_DEPTH_CACHE_BYTES = 256 << 20
+_MAX_CONCURRENT_DEPTH = 2
+
+
+def scan_libraries(
+    contigs,
+    sample_ids,
+    published,
+    parameters,
+    seed,
+    load_sharing,
+    load_depth,
+    map_work=map,
+    *,
+    load_groups=None,
+    max_cache_bytes: int = _DEPTH_CACHE_BYTES,
+):
     """Each distinct accepted membership is fixed across the analysed contigs, including its discovery contig."""
+    contig_set = frozenset(contigs)
     by_contig = defaultdict(list)
     for row in published:
-        if row["contig"] in contigs:
+        if row["contig"] in contig_set:
             by_contig[row["contig"]].append(row)
 
     split_contigs = [c for c in contigs if len(by_contig[c]) > 1]
-    cached_depth: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    cached_depth: OrderedDict[str, tuple[np.ndarray, np.ndarray, int]] = OrderedDict()
+    cached_bytes = 0
     cache_lock = threading.Lock()
+    depth_sem = threading.Semaphore(max(1, min(_MAX_CONCURRENT_DEPTH, max(1, len(contigs)))))
 
     def recover(contig):
+        nonlocal cached_bytes
         rows = sorted(by_contig[contig], key=lambda row: row["library"])
-        depth, positions = load_depth(contig)
-        with cache_lock:
-            cached_depth[contig] = (depth, positions)
         sizes = [row["samples"] for row in rows]
-        groups = read_library_records.published_groups(depth, positions, sizes, parameters)
+        groups = None if load_groups is None else load_groups(contig)
+        if groups is not None and (len(groups) != len(sizes) or [len(g) for g in groups] != sizes):
+            groups = None
+        if groups is None:
+            with depth_sem:
+                depth, positions = load_depth(contig)
+                groups = read_library_records.published_groups(depth, positions, sizes, parameters)
+            entry_bytes = int(getattr(depth, "nbytes", 0)) + int(getattr(positions, "nbytes", 0))
+            if max_cache_bytes > 0 and entry_bytes <= max_cache_bytes:
+                with cache_lock:
+                    while cached_depth and cached_bytes + entry_bytes > max_cache_bytes:
+                        _, (_, _, old_bytes) = cached_depth.popitem(last=False)
+                        cached_bytes -= old_bytes
+                    cached_depth[contig] = (depth, positions, entry_bytes)
+                    cached_bytes += entry_bytes
         return [(members, (contig, row["library"])) for members, row in zip(groups, rows, strict=True)]
 
     origins = defaultdict(list)
@@ -128,16 +159,27 @@ def scan_libraries(contigs, sample_ids, published, parameters, seed, load_sharin
         for members, origin in leaves:
             origins[members].append(origin)
     if not origins:
-        cached_depth.clear()
+        with cache_lock:
+            cached_depth.clear()
+            cached_bytes = 0
 
     def project_contig(contig):
+        nonlocal cached_bytes
         parts = [project(load_sharing(contig), parameters)]
         if origins:
             with cache_lock:
                 entry = cached_depth.pop(contig, None)
-            depth, positions = load_depth(contig) if entry is None else entry
-            curves = read_library_records.split_curves(depth, positions, origins)
-            parts.extend(project(curve, parameters) for curve in curves)
+                if entry is not None:
+                    cached_bytes -= entry[2]
+            if entry is not None:
+                depth, positions, _ = entry
+                curves = read_library_records.split_curves(depth, positions, origins)
+                parts.extend(project(curve, parameters) for curve in curves)
+            else:
+                with depth_sem:
+                    depth, positions = load_depth(contig)
+                    curves = read_library_records.split_curves(depth, positions, origins)
+                    parts.extend(project(curve, parameters) for curve in curves)
         return parts
 
     parts = list(map_work(project_contig, contigs))
@@ -200,8 +242,17 @@ def diagnostic(store, manifest, calibration, *, map_work=threaded_each):
                     out[sample, left:right] = total
         return out, positions
 
-    return scan_libraries(contigs, manifest["sample_ids"], calibration["read_libraries"], parameters, seed,
-                          sharing, depth, map_work)
+    return scan_libraries(
+        contigs,
+        manifest["sample_ids"],
+        calibration["read_libraries"],
+        parameters,
+        seed,
+        sharing,
+        depth,
+        map_work,
+        load_groups=lambda c: read_library_records.read_setup_groups(store, manifest, c),
+    )
 
 
 def calibration_report_inputs(results):

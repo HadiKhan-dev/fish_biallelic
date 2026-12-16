@@ -30,9 +30,9 @@ from .parameters import (
 def _build_raw_rle(raw, ends):
     """Per-sample canonicalized raw RLE within component boundaries."""
     n = len(raw)
-    run_off = np.zeros(n + 1, np.int32)
+    run_off = np.zeros(n + 1, np.int64)
     for i in range(n):
-        cnt = 0
+        cnt = np.int64(0)
         lo = 0
         for hi in ends:
             if hi <= lo:
@@ -212,58 +212,46 @@ def _score_donor_rle(ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, 
     return cov_j, conf_j, worst_j, wcov_j
 
 
-@kernel(overloads=OVERLOADS["second_set.profile"], cache=True, nogil=True)
-def profile(raw, ends, child, anchor):
-    """Residual raw-copy mismatches given a compatible anchor, per donor."""
-    n, b, _ = raw.shape
-    coverage = np.zeros(n, np.int64)
-    conflicts = np.zeros(n, np.int64)
-    worst = np.zeros(n, np.int64)
-    worst_cov = np.zeros(n, np.int64)
-    if n == 0 or b == 0:
-        return coverage, conflicts, worst, worst_cov
-    run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends)
-    ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca = _merge_child_anchor(
-        run_off, r_end, r_comp, r_a, r_b, child, anchor, b
-    )
-    for j in range(n):
-        if j == child or j == anchor:
-            continue
-        cov_j, conf_j, worst_j, wcov_j = _score_donor_rle(
-            ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, r_b, run_off[j], run_off[j + 1]
+def _make_profile(name: str, *, parallel: bool, doc: str):
+    """Build the serial and parallel donor-profile kernels from one body (prange lowers to range when serial)."""
+
+    def _impl(raw, ends, child, anchor):
+        n, b, _ = raw.shape
+        coverage = np.zeros(n, np.int64)
+        conflicts = np.zeros(n, np.int64)
+        worst = np.zeros(n, np.int64)
+        worst_cov = np.zeros(n, np.int64)
+        if n == 0 or b == 0:
+            return coverage, conflicts, worst, worst_cov
+        run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends)
+        ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca = _merge_child_anchor(
+            run_off, r_end, r_comp, r_a, r_b, child, anchor, b
         )
-        coverage[j] = cov_j
-        conflicts[j] = conf_j
-        worst[j] = worst_j
-        worst_cov[j] = wcov_j
-    return coverage, conflicts, worst, worst_cov
+        for j in prange(n):
+            if j == child or j == anchor:
+                continue
+            cov_j, conf_j, worst_j, wcov_j = _score_donor_rle(
+                ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, r_b, run_off[j], run_off[j + 1]
+            )
+            coverage[j] = cov_j
+            conflicts[j] = conf_j
+            worst[j] = worst_j
+            worst_cov[j] = wcov_j
+        return coverage, conflicts, worst, worst_cov
+
+    _impl.__name__ = name
+    _impl.__qualname__ = name
+    _impl.__doc__ = doc
+    _impl.__code__ = _impl.__code__.replace(co_name=name, co_qualname=name)
+    return kernel(overloads=OVERLOADS[f"second_set.{name}"], cache=True, nogil=True, parallel=parallel)(_impl)
 
 
-@kernel(overloads=OVERLOADS["second_set._profile_par"], cache=True, nogil=True, parallel=True)
-def _profile_par(raw, ends, child, anchor):
-    """Parallel per-donor variant of profile() for small kind==3 target counts."""
-    n, b, _ = raw.shape
-    coverage = np.zeros(n, np.int64)
-    conflicts = np.zeros(n, np.int64)
-    worst = np.zeros(n, np.int64)
-    worst_cov = np.zeros(n, np.int64)
-    if n == 0 or b == 0:
-        return coverage, conflicts, worst, worst_cov
-    run_off, r_end, r_comp, r_a, r_b = _build_raw_rle(raw, ends)
-    ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca = _merge_child_anchor(
-        run_off, r_end, r_comp, r_a, r_b, child, anchor, b
-    )
-    for j in prange(n):
-        if j == child or j == anchor:
-            continue
-        cov_j, conf_j, worst_j, wcov_j = _score_donor_rle(
-            ca_s, ca_e, ca_comp, ca_need1, ca_need2, n_ca, r_end, r_a, r_b, run_off[j], run_off[j + 1]
-        )
-        coverage[j] = cov_j
-        conflicts[j] = conf_j
-        worst[j] = worst_j
-        worst_cov[j] = wcov_j
-    return coverage, conflicts, worst, worst_cov
+profile = _make_profile(
+    "profile", parallel=False, doc="Residual raw-copy mismatches given a compatible anchor, per donor."
+)
+_profile_par = _make_profile(
+    "_profile_par", parallel=True, doc="Parallel per-donor variant of profile() for small kind==3 target counts."
+)
 
 
 @kernel(overloads=OVERLOADS["second_set._score_target"], cache=True, nogil=True)
@@ -318,11 +306,23 @@ def _score_target(
         eligible += 1
     if not available or eligible < 3:
         return
-    order = np.sort(rank)
     # A disjunction contains at least two alternatives, including every
     # tie at the boundary. Preserve competitors just as compatible as
     # the leader after one component's discordance is discounted.
-    first, second, third = order[0], order[1], order[2]
+    first = np.inf
+    second = np.inf
+    third = np.inf
+    for j in range(n):
+        rv = rank[j]
+        if rv < first:
+            third = second
+            second = first
+            first = rv
+        elif rv < second:
+            third = second
+            second = rv
+        elif rv < third:
+            third = rv
     width = 0
     dispersed = 0.0
     count = b

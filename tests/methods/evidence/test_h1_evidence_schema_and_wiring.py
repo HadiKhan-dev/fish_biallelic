@@ -219,8 +219,8 @@ def test_h1_evidence_schema_4_contract_roundtrip_and_schema_3_rejection(tmp_path
     prepared = prepare_contig(reads, _ev_params())
     ev = prepared.evidence
 
-    assert ev.schema == 4
-    assert evidence_records.SCHEMA == 4
+    assert ev.schema == 5
+    assert evidence_records.SCHEMA == 5
     assert not hasattr(ev, "block_spans")
     assert not hasattr(ev, "n_blocks")
     assert not hasattr(ev, "block")
@@ -238,34 +238,34 @@ def test_h1_evidence_schema_4_contract_roundtrip_and_schema_3_rejection(tmp_path
     ident = evidence_records.identity(_ev_params(), "pid-1", ev.sample_ids)
     evidence_records.write(file, prepared, ident, payload_identity="pid-1")
     loaded = evidence_records.load(file, expected_identity=ident)
-    assert loaded.schema == 4
+    assert loaded.schema == 5
     assert_array_equal(loaded.site_information, ev.site_information)  # stored array round trip
     assert not loaded.site_information.flags.writeable
 
-    # Legacy schema == 3 record is rejected before constructing ContigEvidence or reading items.
-    legacy = CheckpointFile(tmp_path / "legacy.ckpt", kind="contig", name="c1")
-    publish(
-        legacy,
-        evidence_records.EVIDENCE,
-        ident,
-        dict(
-            schema=3,
-            gl_encoding="dense",
-            contig="c1",
-            sample_ids=list(ev.sample_ids),
-            payload_identity="pid-1",
-            positions=ev.positions,
-            discovery_sites=ev.discovery_sites,
-            founder_excluded=ev.founder_excluded,
-            block_spans=np.array([[0, reads.n_sites]], dtype=np.int64),
-        ),
-    )
-    with pytest.raises(InputError, match="schema 3"):
-        evidence_records.complete(legacy, ident)
-    with pytest.raises(InputError, match="schema 3"):
-        evidence_records.load(legacy, expected_identity=ident)
-    with pytest.raises(InputError, match="schema 3"):
-        evidence_records.load_arrays(legacy, ("positions",), expected_identity=ident)
+    # Legacy schema == 3 and 4 records are rejected before constructing ContigEvidence or reading items.
+    for old_schema in (3, 4):
+        legacy = CheckpointFile(tmp_path / f"legacy_{old_schema}.ckpt", kind="contig", name="c1")
+        publish(
+            legacy,
+            evidence_records.EVIDENCE,
+            ident,
+            dict(
+                schema=old_schema,
+                gl_encoding="dense",
+                contig="c1",
+                sample_ids=list(ev.sample_ids),
+                payload_identity="pid-1",
+                positions=ev.positions,
+                discovery_sites=ev.discovery_sites,
+                founder_excluded=ev.founder_excluded,
+            ),
+        )
+        with pytest.raises(InputError, match=f"schema {old_schema}"):
+            evidence_records.complete(legacy, ident)
+        with pytest.raises(InputError, match=f"schema {old_schema}"):
+            evidence_records.load(legacy, expected_identity=ident)
+        with pytest.raises(InputError, match=f"schema {old_schema}"):
+            evidence_records.load_arrays(legacy, ("positions",), expected_identity=ident)
 
 
 def test_h1_site_information_degenerate_zeros_founder_exclusion_and_swap_invariance(monkeypatch):

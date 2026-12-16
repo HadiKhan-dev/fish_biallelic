@@ -7,10 +7,18 @@ Method: docs/methods/assembly.md.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
-from haplotype_reconstruction.core.errors import SettingsError
+from haplotype_reconstruction.core.parameters import (
+    require_bounds,
+    require_choice,
+    require_int,
+    require_nonneg,
+    require_positive,
+)
+from haplotype_reconstruction.core.parameters import state_float as _SF
+from haplotype_reconstruction.core.parameters import state_int as _SI
+from haplotype_reconstruction.core.parameters import state_meta as _sm
 from haplotype_reconstruction.core.ties import WIDE_CLASS_QUANTA as WIDE_CLASS_QUANTA
 
 from ..shared.parameters import PATH_DIVISOR, RELEASE_LOG_ODDS, TRACT_LENGTH_BP, TRACT_SHARE
@@ -43,138 +51,47 @@ class LinkerParameters:
         M-steps; smaller values retain damped iteration for numerical comparisons.
     """
 
-    max_sites: int = field(
-        default=2000,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "sites/component",
-            "provenance": "At most 2000 usable proxy sites per component, bounding each gap fit scan.",
-        },
-    )
-    endpoint_anchors: int = field(
-        default=200,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "sites/endpoint",
-            "provenance": (
-                "Anchor up to 200 usable proxy sites at each component boundary before Morgan-stratified "
-                "interior allocation (Wave 0B H7: protects boundary linkage across 20 Mb zero-recombination "
-                "coldspots while matching 4.39.0 top-1 accuracy 100.00% across L1-L4)."
-            ),
-        },
-    )
-    coldspot_cap: int = field(
-        default=64,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "sites/plateau",
-            "provenance": (
-                "Cap interior proxy sites per zero-recombination (Delta M = 0) plateau at 64 so dense "
-                "coldspots cannot crowd out recombining arms (Wave 0B H7)."
-            ),
-        },
-    )
-    max_iterations: int = field(
-        default=50,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "updates/gap fit",
-            "provenance": "At most 50 EM updates per gap fit; convergence may stop earlier.",
-        },
-    )
-    error_fraction: float = field(
-        default=TRACT_SHARE,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "probability",
-            "provenance": "Stationary error-tract copying fraction TRACT_SHARE (0.001) in the within-block model.",
-        },
-    )
-    error_tract_bp: float = field(
-        default=TRACT_LENGTH_BP,
-        metadata={
-            'role': 'state',
-            'axes': (),
-            'dtype': 'float64',
-            'stored': True,
-            'units': 'bp',
-            'provenance': 'Mean error-tract length 20000 bp in the within-block quality process.',
-        },
-    )
-    min_log_probability: float = field(
-        default=-10.0,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "nats",
-            "provenance": "Transition log floor -10 before row renormalisation, retaining support for every edge.",
-        },
-    )
-    pseudo_count: float = field(
-        default=0.1,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "expected edge counts",
-            "provenance": "Add 0.1 to each edge count before normalising the transition row.",
-        },
-    )
-    uniform_mix: float = field(
-        default=0.01,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "probability",
-            "provenance": "Mix each fitted transition row with uniform weight 0.01 to retain robust support.",
-        },
-    )
-    min_change: float = field(
-        default=0.001,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "absolute probability",
-            "provenance": "Stop when the maximum undamped M-step residual is at most 0.001.",
-        },
-    )
-    learning_rate_decay: float = field(
-        default=1.0,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "dimensionless",
-            "provenance": "Per-update damping decay 1 takes full M-steps at the default.",
-        },
-    )
-    minimum_learning_rate: float = field(
-        default=0.1,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "dimensionless",
-            "provenance": "Lower bound 0.1 on the M-step damping rate when decay is configured.",
-        },
-    )
+    max_sites: int = field(default=2000, metadata={**_SI, "units": "sites/component",
+        "provenance": "At most 2000 usable proxy sites per component, bounding each gap fit scan."})
+    endpoint_anchors: int = field(default=200, metadata={**_SI, "units": "sites/endpoint", "provenance": (
+        "Anchor up to 200 usable proxy sites at each component boundary before Morgan-stratified interior allocation "
+        "(Wave 0B H7: protects boundary linkage across 20 Mb zero-recombination coldspots while matching 4.39.0 top-1 "
+        "accuracy 100.00% across L1-L4).")})
+    coldspot_cap: int = field(default=64, metadata={**_SI, "units": "sites/plateau", "provenance": (
+        "Cap interior proxy sites per zero-recombination (Delta M = 0) plateau at 64 so dense coldspots cannot crowd "
+        "out recombining arms (Wave 0B H7).")})
+    max_iterations: int = field(default=50, metadata={**_SI, "units": "updates/gap fit",
+        "provenance": "At most 50 EM updates per gap fit; convergence may stop earlier."})
+    error_fraction: float = field(default=TRACT_SHARE, metadata={**_SF, "units": "probability",
+        "provenance": "Stationary error-tract copying fraction TRACT_SHARE (0.001) in the within-block model."})
+    error_tract_bp: float = field(default=TRACT_LENGTH_BP, metadata={**_SF, "units": "bp",
+        "provenance": "Mean error-tract length 20000 bp in the within-block quality process."})
+    min_log_probability: float = field(default=-10.0, metadata={**_SF, "units": "nats",
+        "provenance": "Transition log floor -10 before row renormalisation, retaining support for every edge."})
+    pseudo_count: float = field(default=0.1, metadata={**_SF, "units": "expected edge counts",
+        "provenance": "Add 0.1 to each edge count before normalising the transition row."})
+    uniform_mix: float = field(default=0.01, metadata={**_SF, "units": "probability",
+        "provenance": "Mix each fitted transition row with uniform weight 0.01 to retain robust support."})
+    min_change: float = field(default=0.001, metadata={**_SF, "units": "absolute probability",
+        "provenance": "Stop when the maximum undamped M-step residual is at most 0.001."})
+    learning_rate_decay: float = field(default=1.0, metadata={**_SF, "units": "dimensionless",
+        "provenance": "Per-update damping decay 1 takes full M-steps at the default."})
+    minimum_learning_rate: float = field(default=0.1, metadata={**_SF, "units": "dimensionless",
+        "provenance": "Lower bound 0.1 on the M-step damping rate when decay is configured."})
 
     def __post_init__(self) -> None:
-        if self.max_sites < 1:
-            raise SettingsError("max_sites must be >= 1")
-        if self.endpoint_anchors < 0:
-            raise SettingsError("endpoint_anchors must be >= 0")
-        if self.coldspot_cap < 0:
-            raise SettingsError("coldspot_cap must be >= 0")
-        if self.max_iterations < 1:
-            raise SettingsError("max_iterations must be >= 1")
-        if not math.isfinite(self.error_fraction) or not (0.0 <= self.error_fraction < 1.0):
-            raise SettingsError("error_fraction must be finite and in [0, 1)")
-        if not math.isfinite(self.error_tract_bp) or self.error_tract_bp <= 0.0:
-            raise SettingsError("error_tract_bp must be finite and positive")
-        if not math.isfinite(self.min_log_probability) or self.min_log_probability > 0.0:
-            raise SettingsError("min_log_probability must be finite and <= 0")
-        if not math.isfinite(self.pseudo_count) or self.pseudo_count < 0.0:
-            raise SettingsError("pseudo_count must be finite and >= 0")
-        if not math.isfinite(self.uniform_mix) or not (0.0 <= self.uniform_mix <= 1.0):
-            raise SettingsError("uniform_mix must be finite and in [0, 1]")
-        if not math.isfinite(self.min_change) or self.min_change < 0.0:
-            raise SettingsError("min_change must be finite and >= 0")
-        if not math.isfinite(self.learning_rate_decay) or not (0.0 < self.learning_rate_decay <= 1.0):
-            raise SettingsError("learning_rate_decay must be finite and in (0, 1]")
-        if not math.isfinite(self.minimum_learning_rate) or not (0.0 < self.minimum_learning_rate <= 1.0):
-            raise SettingsError("minimum_learning_rate must be finite and in (0, 1]")
+        for name in ("max_sites", "max_iterations"):
+            require_int(getattr(self, name), name, low=1)
+        for name in ("endpoint_anchors", "coldspot_cap"):
+            require_int(getattr(self, name), name, low=0)
+        require_bounds(self.error_fraction, "error_fraction", low=0.0, high=1.0, high_inclusive=False)
+        require_positive(self.error_tract_bp, "error_tract_bp")
+        require_bounds(self.min_log_probability, "min_log_probability", high=0.0)
+        for name in ("pseudo_count", "min_change"):
+            require_nonneg(getattr(self, name), name)
+        require_bounds(self.uniform_mix, "uniform_mix", low=0.0, high=1.0)
+        for name in ("learning_rate_decay", "minimum_learning_rate"):
+            require_bounds(getattr(self, name), name, low=0.0, high=1.0, low_inclusive=False)
 
 
 @dataclass(frozen=True)
@@ -200,113 +117,38 @@ class JoinParameters:
     tensor_budget_mb: memory of one chunk of painting back pointers (MiB).
     """
 
-    paths_per_endpoint: int = field(
-        default=16,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "paths/endpoint",
-            "provenance": "Initial endpoint quota 16; saturation doubles it to test pool adequacy.",
-        },
-    )
-    full_scores_per_kind: int = field(
-        default=16,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "proposals/kind/sweep",
-            "provenance": "Exactly score the top 16 proposals per kind in a tier-one sweep.",
-        },
-    )
-    max_bin_morgans: float = field(
-        default=0.0005,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "Morgans/bin",
-            "provenance": (
-                "Target at most 0.05 cM (0.0005 M) per equal-Morgan emission bin inside each input "
-                "component, omitting empty bins and dropping the legacy 2000-bin coarsening cap "
-                "(Wave 0B H8: 100.00% identical to 0.025 cM across all 16 simulated contig-levels "
-                "while 2-3x faster and 2.58 GB peak HWM at K = 30, S = 200, 1.5 M)."
-            ),
-        },
-    )
-    min_bin_sites: int = field(
-        default=5,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "sites/bin",
-            "provenance": (
-                "Minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically "
-                "within an input component (guarded by bin_merge_max_morgans); prevents 1-SNP bin "
-                "explosion on sparse 10-12 sites/cM arrays while remaining an exact no-op on dense WGS."
-            ),
-        },
-    )
-    bin_merge_max_morgans: float = field(
-        default=0.005,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "Morgans",
-            "provenance": (
-                "Genetic-span ceiling 0.50 cM (0.005 M) guarding mirror-symmetric coalescing of "
-                "sparse join bins with fewer than min_bin_sites sites within an input component."
-            ),
-        },
-    )
-    length_reference_morgans: float = field(
-        default=0.015,
-        metadata={
-            "role": "state", "axes": (), "dtype": "float64", "stored": True,
-            "units": "Morgans",
-            "provenance": (
-                "Reference span 1.5 cM (0.015 M) of the continuous Morgan batch-length factor "
-                "max(1, sqrt(min(L_M / 0.015, total_sites / length_reference_sites))), replacing "
-                "the discontinuous site-counted 5000-site cliff (Wave 0B H9: zero regressions across "
-                "22 contig-levels and -34.6% L3 errors on 2x depth)."
-            ),
-        },
-    )
-    length_reference_sites: int = field(
-        default=2000,
-        metadata={
-            "role": "state", "axes": (), "dtype": "int64", "stored": True,
-            "units": "sites",
-            "provenance": (
-                "Sparse-array site reference (2000 sites) matching the legacy 4.39 physical scale so "
-                "sparse 10-12 sites/cM arrays with < 2000 sites do not suffer 9-10x Morgan penalty "
-                "explosion while dense WGS and 20 Mb zero-recombination coldspots remain governed "
-                "purely by length_reference_morgans = 0.015."
-            ),
-        },
-    )
-    tensor_budget_mb: int = field(
-        default=256,
-        metadata={
-            'role': 'diagnostic',
-            'axes': (),
-            'dtype': 'int64',
-            'stored': True,
-            'units': 'MiB',
-            'provenance': 'Painting back-pointer chunks have a 256 MiB memory allowance.',
-        },
-    )
+    paths_per_endpoint: int = field(default=16, metadata={**_SI, "units": "paths/endpoint",
+        "provenance": "Initial endpoint quota 16; saturation doubles it to test pool adequacy."})
+    full_scores_per_kind: int = field(default=16, metadata={**_SI, "units": "proposals/kind/sweep",
+        "provenance": "Exactly score the top 16 proposals per kind in a tier-one sweep."})
+    max_bin_morgans: float = field(default=0.0005, metadata={**_SF, "units": "Morgans/bin", "provenance": (
+        "Target at most 0.05 cM (0.0005 M) per equal-Morgan emission bin inside each input component, omitting empty "
+        "bins and dropping the legacy 2000-bin coarsening cap (Wave 0B H8: 100.00% identical to 0.025 cM across all 16 "
+        "simulated contig-levels while 2-3x faster and 2.58 GB peak HWM at K = 30, S = 200, 1.5 M).")})
+    min_bin_sites: int = field(default=5, metadata={**_SI, "units": "sites/bin", "provenance": (
+        "Minimum sites per equal-Morgan join bin when coalescing sparse bins symmetrically within an input component "
+        "(guarded by bin_merge_max_morgans); prevents 1-SNP bin explosion on sparse 10-12 sites/cM arrays while "
+        "remaining an exact no-op on dense WGS.")})
+    bin_merge_max_morgans: float = field(default=0.005, metadata={**_SF, "units": "Morgans", "provenance": (
+        "Genetic-span ceiling 0.50 cM (0.005 M) guarding mirror-symmetric coalescing of sparse join bins with fewer "
+        "than min_bin_sites sites within an input component.")})
+    length_reference_morgans: float = field(default=0.015, metadata={**_SF, "units": "Morgans", "provenance": (
+        "Reference span 1.5 cM (0.015 M) of the continuous Morgan batch-length factor max(1, sqrt(min(L_M / 0.015, "
+        "total_sites / length_reference_sites))), replacing the discontinuous site-counted 5000-site cliff (Wave 0B "
+        "H9: zero regressions across 22 contig-levels and -34.6% L3 errors on 2x depth).")})
+    length_reference_sites: int = field(default=2000, metadata={**_SI, "units": "sites", "provenance": (
+        "Sparse-array site reference (2000 sites) matching the legacy 4.39 physical scale so sparse 10-12 sites/cM "
+        "arrays with < 2000 sites do not suffer 9-10x Morgan penalty explosion while dense WGS and 20 Mb "
+        "zero-recombination coldspots remain governed purely by length_reference_morgans = 0.015.")})
+    tensor_budget_mb: int = field(default=256, metadata={**_sm("int64", role="diagnostic"), "units": "MiB",
+        "provenance": "Painting back-pointer chunks have a 256 MiB memory allowance."})
 
     def __post_init__(self) -> None:
-        if self.paths_per_endpoint < 1:
-            raise SettingsError("paths_per_endpoint must be >= 1")
-        if self.full_scores_per_kind < 1:
-            raise SettingsError("full_scores_per_kind must be >= 1")
-        if not math.isfinite(self.max_bin_morgans) or self.max_bin_morgans <= 0.0:
-            raise SettingsError("max_bin_morgans must be finite and positive")
-        if self.min_bin_sites < 1:
-            raise SettingsError("min_bin_sites must be >= 1")
-        if not math.isfinite(self.bin_merge_max_morgans) or self.bin_merge_max_morgans <= 0.0:
-            raise SettingsError("bin_merge_max_morgans must be finite and positive")
-        if not math.isfinite(self.length_reference_morgans) or self.length_reference_morgans <= 0.0:
-            raise SettingsError("length_reference_morgans must be finite and positive")
-        if self.length_reference_sites < 1:
-            raise SettingsError("length_reference_sites must be >= 1")
-        if self.tensor_budget_mb < 1:
-            raise SettingsError("tensor_budget_mb must be >= 1")
+        for name in ("paths_per_endpoint", "full_scores_per_kind", "min_bin_sites", "length_reference_sites",
+                     "tensor_budget_mb"):
+            require_int(getattr(self, name), name, low=1)
+        for name in ("max_bin_morgans", "bin_merge_max_morgans", "length_reference_morgans"):
+            require_positive(getattr(self, name), name)
 
 
 @dataclass(frozen=True)
@@ -330,91 +172,39 @@ class AssemblyParameters:
         With 1 the scoring view is the centred view itself and both keep the shared path divisor.
     """
 
-    batch_size: int = field(
-        default=10,
-        metadata={
-            "units": "components/batch",
-            "provenance": "Join at most 10 adjacent components in each symmetric hierarchy batch.",
-        },
-    )
-    minimum_levels: int = field(
-        default=4,
-        metadata={
-            "units": "levels",
-            "provenance": "Run at least 4 reducing levels before the all-phase-breaks stopping condition applies.",
-        },
-    )
-    min_boundary_informative_samples: int = field(
-        default=4,
-        metadata={
-            "units": "samples",
-            "provenance": "A boundary with fewer than 4 informative samples on both sides is a phase break.",
-        },
-    )
-    recombination_tolerance: float = field(
-        default=0.5,
-        metadata={
-            'units': 'expected ancestry changes per homologue',
-            'provenance': (
-                'Transitions at levels >= 2 skip components holding at most half an expected ancestry change '
-                '(copying rate x Morgans). A search limit; with the copying rate at 2 in place of the former fixed '
-                'scale of 3, founder allele errors of four known-truth designs moved by +0.18 % in single paired '
-                'runs (lab429, release 4.29).'
-            ),
-        },
-    )
-    read_classes: int = field(
-        default=3,
-        metadata={
-            "units": "classes",
-            "provenance": (
-                "Three classes (reads of homologue 1 only, of both, of homologue 2 only) drive assembly's "
-                "bidirectional read-sharing correction on the scoring view (science.assembly.evidence); 1 "
-                "switches read-sharing off and keeps the shared path divisor. Retained at 3 (1, 3, 5, 7, 9 "
-                "accepted for compatibility) after retiring the post-refinement tail exchange (v4.45.0)."
-            ),
-        },
-    )
-    linker: LinkerParameters = field(
-        default_factory=LinkerParameters,
-        metadata={
-            "units": "parameter record",
-            "provenance": "Default transition-model and EM settings for the linking proxies.",
-        },
-    )
-    join: JoinParameters = field(
-        default_factory=JoinParameters,
-        metadata={
-            "units": "parameter record",
-            "provenance": "Default endpoint-beam and certified panel-search settings.",
-        },
-    )
-    count_rule: CountRuleParameters = field(
-        default_factory=CountRuleParameters,
-        metadata={
-            "units": "parameter record",
-            "provenance": "Default path-code and sequence-shadow founder-count settings.",
-        },
-    )
-    refinement: RefinementParameters = field(
-        default_factory=RefinementParameters,
-        metadata={
-            "units": "parameter record",
-            "provenance": "Default founder-refinement settings used between hierarchy levels.",
-        },
-    )
+    batch_size: int = field(default=10, metadata={"units": "components/batch",
+        "provenance": "Join at most 10 adjacent components in each symmetric hierarchy batch."})
+    minimum_levels: int = field(default=4, metadata={"units": "levels",
+        "provenance": "Run at least 4 reducing levels before the all-phase-breaks stopping condition applies."})
+    min_boundary_informative_samples: int = field(default=4, metadata={"units": "samples",
+        "provenance": "A boundary with fewer than 4 informative samples on both sides is a phase break."})
+    recombination_tolerance: float = field(default=0.5, metadata={"units": "expected ancestry changes per homologue",
+        "provenance": (
+            "Transitions at levels >= 2 skip components holding at most half an expected ancestry change (copying rate "
+            "x Morgans). A search limit; with the copying rate at 2 in place of the former fixed scale of 3, founder "
+            "allele errors of four known-truth designs moved by +0.18 % in single paired runs (lab429, release "
+            "4.29).")})
+    read_classes: int = field(default=3, metadata={"units": "classes", "provenance": (
+        "Three classes (reads of homologue 1 only, of both, of homologue 2 only) drive assembly's bidirectional "
+        "read-sharing correction on the scoring view (science.assembly.evidence); 1 switches read-sharing off and "
+        "keeps the shared path divisor. Retained at 3 (1, 3, 5, 7, 9 accepted for compatibility) after retiring the "
+        "post-refinement tail exchange (v4.45.0).")})
+    linker: LinkerParameters = field(default_factory=LinkerParameters, metadata={"units": "parameter record",
+        "provenance": "Default transition-model and EM settings for the linking proxies."})
+    join: JoinParameters = field(default_factory=JoinParameters, metadata={"units": "parameter record",
+        "provenance": "Default endpoint-beam and certified panel-search settings."})
+    count_rule: CountRuleParameters = field(default_factory=CountRuleParameters, metadata={"units": "parameter record",
+        "provenance": "Default path-code and sequence-shadow founder-count settings."})
+    refinement: RefinementParameters = field(default_factory=RefinementParameters, metadata={
+        "units": "parameter record",
+        "provenance": "Default founder-refinement settings used between hierarchy levels."})
 
     def __post_init__(self) -> None:
-        if self.batch_size < 3:
-            raise SettingsError("batch_size must be >= 3")
-        if self.minimum_levels < 1:
-            raise SettingsError("minimum_levels must be >= 1")
-        if self.min_boundary_informative_samples < 0:
-            raise SettingsError("min_boundary_informative_samples must be >= 0")
-        if not math.isfinite(self.recombination_tolerance) or self.recombination_tolerance < 0.0:
-            raise SettingsError("recombination_tolerance must be finite and >= 0")
-        if self.read_classes not in (1, 3, 5, 7, 9):
-            raise SettingsError("read_classes must be one of (1, 3, 5, 7, 9)")
+        require_int(self.batch_size, "batch_size", low=3)
+        require_int(self.minimum_levels, "minimum_levels", low=1)
+        require_int(self.min_boundary_informative_samples, "min_boundary_informative_samples", low=0)
+        require_nonneg(self.recombination_tolerance, "recombination_tolerance")
+        require_choice(self.read_classes, "read_classes", (1, 3, 5, 7, 9))
 
 
 # The path strength of assembly's binned objectives where their evidence carries the read-sharing correction
@@ -458,9 +248,6 @@ SPARSE_ABSOLUTE = 1e-6
 NOVELTY_TOLERANCE = 1e-9
 NOVELTY_FLOOR = 2.0**-19
 SWAP_PASSES = 20
-SEGMENT_MAXIMUM = 3
-SEGMENT_MINIMUM_SPAN = 2
-SEGMENT_WINDOW = 8
 # Complete joint input continuations (docs/methods/assembly.md#u13), separate from endpoint beam quotas.
 BRANCH_LIMIT = 16
 
@@ -500,6 +287,17 @@ SITE_EXCHANGE_PRICE_CHUNK_BYTES = 1 << 30
 SITE_EXCHANGE_SHORTLIST_PER_FOUNDER = 2
 # Relative/absolute tie-detection tolerance in exchange maximum-path painting triggering mirror-symmetric tie breaking.
 EXCHANGE_PAINT_TIE_TOL = 1e-11
+# Maximum transient trial-panel buffer bytes per batch in diplotype exchange_pass fallback scoring.
+EXCHANGE_TRIAL_BATCH_BYTES = 256 << 20
+# Maximum distinct anchors retained per locked run in diplotype exchange_pass (invariant count ranking; caps O(K^4)).
+EXCHANGE_MAX_ANCHORS_PER_RUN = 8
+# Maximum cumulative candidate-site span per founder per round as a multiple of component length L (caps extended runs).
+EXCHANGE_MAX_SITES_PER_FOUNDER = 16
+# Base and ceil(log2(K)) coefficient capping sequential commitment rounds in exchange_pass and site_exchange_pass.
+EXCHANGE_MAX_ROUNDS_BASE = 8
+EXCHANGE_MAX_ROUNDS_LOG_FACTOR = 4
+# Maximum outer (diplotype + site exchange + polish) passes per component in stages.assembly.exchange (O(1)).
+EXCHANGE_COMPONENT_MAX_PASSES = 8
 
 # --- Cavity-zipper unmasking and single-carrier non-dropout gap refit (release 4.38) -----------------------------
 # Shared by the final assembly's post-exchange gap refit (science.assembly.alleles.gap_refit) and local selection's
@@ -562,186 +360,80 @@ class GapRefitParameters:
     evidence over the replaced assembly row.
     """
 
-    unmask_log_odds: float = field(
-        default=GAP_REFIT_UNMASK_LOG_ODDS,
-        metadata={
-            "units": "nats",
-            "provenance": (
-                "Unmask a candidate cell when its cavity-weighted emission relative to the panel-mean uncalled "
-                "emission falls below -RELEASE_LOG_ODDS (-6.907 nats); matches the pipeline release error budget."
-            ),
-        },
-    )
-    established_carriers: float = field(
-        default=GAP_REFIT_ESTABLISHED_CARRIERS,
-        metadata={
-            "units": "expected carriers",
-            "provenance": (
-                "Require expected carrier mass >= 1.8 on at least one kept block before unmasking any block of a "
-                "founder row, excluding 1-sample foreign or contaminant haplotypes."
-            ),
-        },
-    )
-    zero_carrier_mass: float = field(
-        default=GAP_REFIT_ZERO_CARRIER_MASS,
-        metadata={
-            "units": "expected carriers",
-            "provenance": (
-                "Unmask a duplicated block (multiplicity >= 2) of an established founder when its cavity carrier "
-                "mass is below 0.25, wiping zero-carrier duplicate placeholders."
-            ),
-        },
-    )
-    rescue_flank_excess: float = field(
-        default=GAP_REFIT_RESCUE_FLANK_EXCESS,
-        metadata={
-            "units": "expected carriers",
-            "provenance": (
-                "Minimum symmetrized excess carrier mass on each flank (left and right) required alongside "
-                "whole-block cavity excess >= established_carriers and strictly positive whole-block delta_own "
-                "and delta_mix to rescue a trapped IBD duplicate after cavity-zipper convergence (14-run saved "
-                "benchmark + 54-case synthetic truth check: -36,575 missing alleles and +4,501 represented calls "
-                "across 14 real runs including 2 -> 0 unmasked on suite_core chr4, while cutting synthetic "
-                "false-unmasking FP from 112 to 14 with 0 added FN)."
-            ),
-        },
-    )
-    rescue_site_flip_floor: float = field(
-        default=GAP_REFIT_RESCUE_SITE_FLIP_FLOOR,
-        metadata={
-            "units": "nats per site",
-            "provenance": (
-                "Per-site noise floor (2.0 nats, e^2 ~= 7.4x odds) subtracted from each site's cavity allele-flip "
-                "log-odds before summing the whole-block site-flip opposition pos_flip_excess used by the "
-                "post-convergence trapped-IBD rescue guard (v4.45.0 M-B06 Part A founder gate), so diffuse "
-                "genotyping noise does not accumulate into an apparent contradiction on long blocks."
-            ),
-        },
-    )
-    rescue_hurt_mass_ratio: float = field(
-        default=GAP_REFIT_RESCUE_HURT_MASS_RATIO,
-        metadata={
-            "units": "fraction of whole-block cavity excess carrier mass",
-            "provenance": (
-                "A hurt_base cell with pos_flip_excess <= 0 and base carrier mass below 0.20 * max(C_exc, 1e-6) "
-                "is treated as a garbage-collector selection artifact rather than a chimeric contradiction and "
-                "does not veto the rescue (v4.45.0 M-B06 Part A strict hurt guard)."
-            ),
-        },
-    )
-    cavity_max_bin_morgans: float = field(
-        default=GAP_REFIT_CAVITY_MAX_BIN_MORGANS,
-        metadata={
-            "units": "Morgans",
-            "provenance": (
-                "Maximum own Morgan span per cavity HMM sub-bin (0.50 cM = 0.005 M; Wave 0A H5): dense WGS blocks "
-                "stay at 1 sub-bin (exact 4,224 == 4,224 ctx_refit errors and 54 == 54 unmasked cells on rc2_famhsd "
-                "chr2) while wide sparse blocks subdivide cleanly (suite_structure chr1 ctx_refit 5 -> 0 errors, chr2 "
-                "gap_refit 383 -> 282 errors)."
-            ),
-        },
-    )
-    zipper_reach_morgans: float = field(
-        default=GAP_REFIT_ZIPPER_REACH_MORGANS,
-        metadata={
-            "units": "Morgans",
-            "provenance": (
-                "Target genetic reach (5.0 cM = 0.05 M; Wave 0A H5) for cavity-zipper frontier expansion: sets the "
-                "iteration budget to ceil(reach / median_block_morgans) clamped to [zipper_min_iterations, "
-                "zipper_max_iterations]."
-            ),
-        },
-    )
-    zipper_min_iterations: int = field(
-        default=GAP_REFIT_ZIPPER_MIN_ITERATIONS,
-        metadata={
-            "units": "iterations",
-            "provenance": (
-                "Lower clamp (10 iterations; Wave 0A H5) on the Morgan-scaled cavity-zipper iteration budget so "
-                "sparse wide blocks still allow multi-block frontier unzipping."
-            ),
-        },
-    )
-    zipper_max_iterations: int = field(
-        default=GAP_REFIT_ZIPPER_MAX_ITERATIONS,
-        metadata={
-            "units": "iterations",
-            "provenance": (
-                "Upper clamp (40 iterations; Wave 0A H5) on the Morgan-scaled cavity-zipper iteration budget and "
-                "safe fallback on 0 cM coldspots (median_block_morgans <= 0)."
-            ),
-        },
-    )
-    max_iterations: int | None = field(
-        default=None,
-        metadata={
-            "units": "iterations",
-            "provenance": (
-                "Optional explicit hard cap on frontier-expansion cavity passes (None uses the Morgan-scaled "
-                "zipper reach clamped to [zipper_min_iterations, zipper_max_iterations]; an integer >= 0 overrides "
-                "the budget directly; exact cycle breaking stops earlier)."
-            ),
-        },
-    )
-    single_carrier_min_mass: float = field(
-        default=GAP_REFIT_SINGLE_CARRIER_MIN_MASS,
-        metadata={
-            "units": "expected carriers",
-            "provenance": "Lower bound 0.5 on total cavity carrier mass for single-carrier allele release.",
-        },
-    )
-    single_carrier_max_mass: float = field(
-        default=GAP_REFIT_SINGLE_CARRIER_MAX_MASS,
-        metadata={
-            "units": "expected carriers",
-            "provenance": "Upper bound 1.5 on total cavity carrier mass for single-carrier allele release.",
-        },
-    )
-    single_carrier_top_weight: float = field(
-        default=GAP_REFIT_SINGLE_CARRIER_TOP_WEIGHT,
-        metadata={
-            "units": "probability",
-            "provenance": (
-                "Require the top carrier's cavity weight to reach 0.70 so single-carrier calls come from one "
-                "confidently anchored sample."
-            ),
-        },
-    )
-    nondrop_posterior: float = field(
-        default=GAP_REFIT_NONDROP_POSTERIOR,
-        metadata={
-            "units": "probability",
-            "provenance": (
-                "Evaluate the non-dropout log-likelihood ratio on sites whose refitted allele posterior reaches 0.90 "
-                "on either allele (strictly REF/ALT symmetric)."
-            ),
-        },
-    )
-    nondrop_min_llr: float = field(
-        default=GAP_REFIT_NONDROP_MIN_LLR,
-        metadata={
-            "units": "nats",
-            "provenance": (
-                "Require strictly positive (> 0 nats) non-dropout log-likelihood ratio (HET_over_HOM + OPP_HOM) "
-                "against the replaced assembly row to block deletion-shadow false calls."
-            ),
-        },
-    )
-    posterior_threshold: float = field(
-        default=GAP_REFIT_POSTERIOR_THRESHOLD,
-        metadata={
-            "units": "probability",
-            "provenance": "Release single-carrier refitted alleles when the site posterior reaches 0.99.",
-        },
-    )
-    background_count_band: float = field(
-        default=GAP_REFIT_BACKGROUND_COUNT_BAND,
-        metadata={
-            "units": "relative probability",
-            "provenance": "Relative posterior band 2^-15 for conservative MAP background-copy counts.",
-        },
-    )
+    unmask_log_odds: float = field(default=GAP_REFIT_UNMASK_LOG_ODDS, metadata={"units": "nats", "provenance": (
+        "Unmask a candidate cell when its cavity-weighted emission relative to the panel-mean uncalled emission falls "
+        "below -RELEASE_LOG_ODDS (-6.907 nats); matches the pipeline release error budget.")})
+    established_carriers: float = field(default=GAP_REFIT_ESTABLISHED_CARRIERS, metadata={"units": "expected carriers",
+        "provenance": (
+            "Require expected carrier mass >= 1.8 on at least one kept block before unmasking any block of a founder "
+            "row, excluding 1-sample foreign or contaminant haplotypes.")})
+    zero_carrier_mass: float = field(default=GAP_REFIT_ZERO_CARRIER_MASS, metadata={"units": "expected carriers",
+        "provenance": (
+            "Unmask a duplicated block (multiplicity >= 2) of an established founder when its cavity carrier mass is "
+            "below 0.25, wiping zero-carrier duplicate placeholders.")})
+    rescue_flank_excess: float = field(default=GAP_REFIT_RESCUE_FLANK_EXCESS, metadata={"units": "expected carriers",
+        "provenance": (
+            "Minimum symmetrized excess carrier mass on each flank (left and right) required alongside whole-block "
+            "cavity excess >= established_carriers and strictly positive whole-block delta_own and delta_mix to rescue "
+            "a trapped IBD duplicate after cavity-zipper convergence (14-run saved benchmark + 54-case synthetic truth "
+            "check: -36,575 missing alleles and +4,501 represented calls across 14 real runs including 2 -> 0 unmasked "
+            "on suite_core chr4, while cutting synthetic false-unmasking FP from 112 to 14 with 0 added FN).")})
+    rescue_site_flip_floor: float = field(default=GAP_REFIT_RESCUE_SITE_FLIP_FLOOR, metadata={"units": "nats per site",
+        "provenance": (
+            "Per-site noise floor (2.0 nats, e^2 ~= 7.4x odds) subtracted from each site's cavity allele-flip log-odds "
+            "before summing the whole-block site-flip opposition pos_flip_excess used by the post-convergence "
+            "trapped-IBD rescue guard (v4.45.0 M-B06 Part A founder gate), so diffuse genotyping noise does not "
+            "accumulate into an apparent contradiction on long blocks.")})
+    rescue_hurt_mass_ratio: float = field(default=GAP_REFIT_RESCUE_HURT_MASS_RATIO, metadata={
+        "units": "fraction of whole-block cavity excess carrier mass", "provenance": (
+        "A hurt_base cell with pos_flip_excess <= 0 and base carrier mass below 0.20 * max(C_exc, 1e-6) is treated as "
+        "a garbage-collector selection artifact rather than a chimeric contradiction and does not veto the rescue "
+        "(v4.45.0 M-B06 Part A strict hurt guard).")})
+    cavity_max_bin_morgans: float = field(default=GAP_REFIT_CAVITY_MAX_BIN_MORGANS, metadata={"units": "Morgans",
+        "provenance": (
+            "Maximum own Morgan span per cavity HMM sub-bin (0.50 cM = 0.005 M; Wave 0A H5): dense WGS blocks stay at "
+            "1 sub-bin (exact 4,224 == 4,224 ctx_refit errors and 54 == 54 unmasked cells on rc2_famhsd chr2) while "
+            "wide sparse blocks subdivide cleanly (suite_structure chr1 ctx_refit 5 -> 0 errors, chr2 gap_refit 383 -> "
+            "282 errors).")})
+    zipper_reach_morgans: float = field(default=GAP_REFIT_ZIPPER_REACH_MORGANS, metadata={"units": "Morgans",
+        "provenance": (
+            "Target genetic reach (5.0 cM = 0.05 M; Wave 0A H5) for cavity-zipper frontier expansion: sets the "
+            "iteration budget to ceil(reach / median_block_morgans) clamped to [zipper_min_iterations, "
+            "zipper_max_iterations].")})
+    zipper_min_iterations: int = field(default=GAP_REFIT_ZIPPER_MIN_ITERATIONS, metadata={"units": "iterations",
+        "provenance": (
+            "Lower clamp (10 iterations; Wave 0A H5) on the Morgan-scaled cavity-zipper iteration budget so sparse "
+            "wide blocks still allow multi-block frontier unzipping.")})
+    zipper_max_iterations: int = field(default=GAP_REFIT_ZIPPER_MAX_ITERATIONS, metadata={"units": "iterations",
+        "provenance": (
+            "Upper clamp (40 iterations; Wave 0A H5) on the Morgan-scaled cavity-zipper iteration budget and safe "
+            "fallback on 0 cM coldspots (median_block_morgans <= 0).")})
+    max_iterations: int | None = field(default=None, metadata={"units": "iterations", "provenance": (
+        "Optional explicit hard cap on frontier-expansion cavity passes (None uses the Morgan-scaled zipper reach "
+        "clamped to [zipper_min_iterations, zipper_max_iterations]; an integer >= 0 overrides the budget directly; "
+        "exact cycle breaking stops earlier).")})
+    single_carrier_min_mass: float = field(default=GAP_REFIT_SINGLE_CARRIER_MIN_MASS, metadata={
+        "units": "expected carriers",
+        "provenance": "Lower bound 0.5 on total cavity carrier mass for single-carrier allele release."})
+    single_carrier_max_mass: float = field(default=GAP_REFIT_SINGLE_CARRIER_MAX_MASS, metadata={
+        "units": "expected carriers",
+        "provenance": "Upper bound 1.5 on total cavity carrier mass for single-carrier allele release."})
+    single_carrier_top_weight: float = field(default=GAP_REFIT_SINGLE_CARRIER_TOP_WEIGHT, metadata={
+        "units": "probability", "provenance": (
+        "Require the top carrier's cavity weight to reach 0.70 so single-carrier calls come from one confidently "
+        "anchored sample.")})
+    nondrop_posterior: float = field(default=GAP_REFIT_NONDROP_POSTERIOR, metadata={"units": "probability",
+        "provenance": (
+            "Evaluate the non-dropout log-likelihood ratio on sites whose refitted allele posterior reaches 0.90 on "
+            "either allele (strictly REF/ALT symmetric).")})
+    nondrop_min_llr: float = field(default=GAP_REFIT_NONDROP_MIN_LLR, metadata={"units": "nats", "provenance": (
+        "Require strictly positive (> 0 nats) non-dropout log-likelihood ratio (HET_over_HOM + OPP_HOM) against the "
+        "replaced assembly row to block deletion-shadow false calls.")})
+    posterior_threshold: float = field(default=GAP_REFIT_POSTERIOR_THRESHOLD, metadata={"units": "probability",
+        "provenance": "Release single-carrier refitted alleles when the site posterior reaches 0.99."})
+    background_count_band: float = field(default=GAP_REFIT_BACKGROUND_COUNT_BAND, metadata={
+        "units": "relative probability",
+        "provenance": "Relative posterior band 2^-15 for conservative MAP background-copy counts."})
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.rescue_flank_excess) or self.rescue_flank_excess <= 0.0:
-            raise SettingsError("rescue_flank_excess must be finite and > 0")
+        require_positive(self.rescue_flank_excess, "rescue_flank_excess")

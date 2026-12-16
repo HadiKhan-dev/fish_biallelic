@@ -7,14 +7,19 @@ founder label process comes from the painting's estimated copying model.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
-
-import numpy as np
+from dataclasses import dataclass, field
 
 from ...core.errors import SettingsError
+from ...core.parameters import (
+    is_finite_real,
+    is_int_value,
+    require_bounds,
+    require_int,
+    require_nonneg,
+    require_positive,
+)
 from ..shared.parameters import FAILURE_LENGTH, FAILURE_RATE, RELEASE_LOG_ODDS, RELEASE_POSTERIOR
-
 
 # Independent site blocks bound scoring scratch per worker. The prevalence solver uses
 # a fixed double-precision bracket and snaps its numerical endpoints to exact 0 and 1.
@@ -106,272 +111,108 @@ class PhaseParameters:
         probability is 1/2): reference-order breakpoints, and both ends of reversed segments.
     """
 
-    failure_rate: float = field(
-        default=FAILURE_RATE,
-        metadata={
-            "provenance": (
-                "FP02; the run's painting-failure rate (science.shared.parameters.FAILURE_RATE): a linked homologue "
-                "enters the free not-a-copy state at this rate per Morgan of the working map. Kept declared (lab444 "
-                "D-proc(b)(2), 10 designs + 2 false-pedigree-edge stress tests): (0.2 / M, 0.0025 M) sits at the "
-                "Pareto knee (occupancy 0.0005 = 0.5 * RELEASE_ERROR); raising to 0.6-2.0 / M cuts low-depth call "
-                "rate -5.2% to -20.0%, lowering to 0.02-0.06 / M worsens adq (+446..+751 GT errors) and low-depth "
-                "false-edge errors (54 -> 96, switches 2 -> 4), and empirical / fidelity-transferred estimators fail "
-                "falsification."
-            ),
-            "units": "1/Morgan",
-        },
-    )
-    failure_length: float = field(
-        default=FAILURE_LENGTH,
-        metadata={
-            "provenance": (
-                "FP02; the run's painting-failure length (science.shared.parameters.FAILURE_LENGTH): mean not-a-copy "
-                "run, which sets the exit rate. Kept declared (lab444 D-proc(b)(2)): shortening to 0.00025-0.00075 M "
-                "destroys false-pedigree-edge protection (core_false_edges 1 -> 257-493 errors, switches 1 -> 5-7; "
-                "lowdepth_false_edges 54 -> 84-112 errors, switches 2 -> 4), while lengthening to 0.0075-0.025 M "
-                "inflates adq errors (+955, 2,939 -> 3,894)."
-            ),
-            "units": "Morgan",
-        },
-    )
-    max_sweeps: int = field(
-        default=30,
-        metadata={
-            "provenance": (
-                "FP07-FP08; cap of 30 block-sweep passes; reaching it retains the current valid state as "
-                "unsettled."
-            ),
-            "units": "passes",
-        },
-    )
-    gain_quantum: float = field(
-        default=1e-6,
-        metadata={
-            "provenance": "FP07; strict minimum accepted local objective gain of 1e-6 nats.",
-            "units": "nats",
-        },
-    )
-    tie_quantum: float = field(
-        default=1e-9,
-        metadata={
-            "provenance": (
-                "FP04; absolute Viterbi tie band 1e-9 nats, preferring the incumbent then the explicit index "
-                "convention."
-            ),
-            "units": "nats",
-        },
-    )
-    junction_min_samples: int = field(
-        default=2,
-        metadata={
-            "provenance": "FP10; require 2 distinct switching samples to nominate a founder-identity junction.",
-            "units": "samples",
-        },
-    )
-    junction_pin_nats: float = field(
-        default=RELEASE_LOG_ODDS,
-        metadata={
-            "provenance": (
-                "FP10; pin a homologue at the release log odds ln((1 - e) / e) of the shared error budget "
-                "(science.shared.parameters.RELEASE_ERROR) of parental own-read evidence per flank."
-            ),
-            "units": "nats",
-        },
-    )
-    junction_pin_morgans: float = field(
-        default=0.02,
-        metadata={
-            "provenance": (
-                "FP10 / H14; inspect at least 2.0 cM (10 x 0.20 cM reference windows; matching baseline's ~2.2 cM "
-                "flank on TroMau chr6) per flank while parental labels stay put."
-            ),
-            "units": "Morgans",
-        },
-    )
-    junction_pin_max_bp: int = field(
-        default=2_000_000,
-        metadata={
-            "provenance": "FP10 / H14; 2 Mb physical flank cap preventing unbounded walks in Delta M = 0 coldspots.",
-            "units": "bp",
-        },
-    )
-    junction_pin_max_bins: int = field(
-        default=200,
-        metadata={
-            "provenance": "FP10 / H14; fine-bin cap on the Morgan flank walk.",
-            "units": "bins",
-        },
-    )
-    junction_pin_min_sites: int = field(
-        default=1000,
-        metadata={
-            "provenance": (
-                "FP10 / H14; sparse-map site floor matching baseline 10 x 100 painted sites per flank, recovering "
-                "all pinnable flanks on fine Morgan grids (TroMau chr6 audit: 88 -> 82 = unbounded)."
-            ),
-            "units": "sites",
-        },
-    )
-    junction_pin_max_morgans_sparse: float = field(
-        default=0.25,
-        metadata={
-            "provenance": "FP10 / H14; 25 cM genetic ceiling bounding the sparse-map site-floor flank extension.",
-            "units": "Morgans",
-        },
-    )
-    genotype_posterior: float = field(
-        default=RELEASE_POSTERIOR,
-        metadata={
-            "provenance": (
-                "FP17-FP19; release a genotype (and count a confidently heterozygous witness) at the shared release "
-                "posterior 1 - RELEASE_ERROR (science.shared.parameters)."
-            ),
-            "units": "probability",
-        },
-    )
-    phase_posterior: float = field(
-        default=RELEASE_POSTERIOR,
-        metadata={
-            "provenance": (
-                "FP17-FP21; release an ordered heterozygote and a meiosis chain at the shared release posterior "
-                "1 - RELEASE_ERROR, also requiring equivalently strong propagated noncopy support "
-                "in both solves for a local phase mask."
-            ),
-            "units": "probability",
-        },
-    )
-    set_posterior: float = field(
-        default=RELEASE_POSTERIOR,
-        metadata={
-            "provenance": (
-                "FP08/FP18-FP19; continue a phase set at the shared release posterior 1 - RELEASE_ERROR; its log "
-                "odds also gate parental pairing moves."
-            ),
-            "units": "probability",
-        },
-    )
-    prior_bounds: tuple[float, float] = field(
-        default=PRIOR_BOUNDS,
-        metadata={
-            "provenance": (
-                "FP14; bounds (0.01, 0.99) clipping the chromosome-wide empirical ALT allele share for panel-allele "
-                "flip uncertainty. Enforces min(p, 1 - p) >= 0.01 = 10 * RELEASE_ERROR so |logit_prior| <= 4.595 < "
-                "6.907 = RELEASE_LOG_ODDS and the chromosome-wide prior alone can never release a zero-other-carrier "
-                "founder allele. Kept declared (lab444 A-misc: contig ALT share lies in [0.2666, 0.3752] on 6/6 "
-                "saved runs, making [1e-4, 1-1e-4], [0.01, 0.99] and [0.05, 0.95] 100% bit-identical; on synthetic "
-                "skewed contigs at share = 0.0005, loosening to (1e-4, 1-1e-4) breaches RELEASE_ERROR = 0.001 with "
-                "zero carriers and halves low-carrier true-ALT recall from 24.3% to 12.0%)."
-            ),
-            "units": "probability",
-        },
-    )
-    site_error_rates: tuple[float, ...] = field(
-        default=(2.0**-10, 2.0**-9, 2.0**-8, 2.0**-7, 2.0**-6, 2.0**-5, 2.0**-4, 2.0**-3),
-        metadata={
-            "units": "probability",
-            "provenance": (
-                "D1 round 2; dyadic slab [2^-10, 2^-3] spans sparse to substantial recurrent wrong-allele reads "
-                "in either homozygote, with equal weight per direction and rate. Upper bound 2^-3 = 0.125 is a "
-                "heterozygote (h = 0.5) identifiability wall (4x separation below 0.5): extending to 2^-1 = 0.5 "
-                "regressed genotype errors on all 3 realistic high-accuracy arms (tc3:c1 +75 / +8.5%, f3c2:chr2 "
-                "+178 / +4.9%, d3p_f0:chr1 +83 / +7.0%). Lower bound 2^-10 is active on real TroMau (mode 2^-7, "
-                "110-323 sites/contig at 2^-9, 43 at 2^-10 genome-wide). Continuous 1D MLE is 39.3x-40.8x slower "
-                "in CPU; 8-point quadrature on [2^-10, 2^-3] matches 32-point exact integration (symdiff <= 1) "
-                "and dyadic phase accuracy; keeping site_error over refit override_sites (88.3%-99.7% overlap) "
-                "avoids +81 to +835 (+6.8% to +23.1%) genotype error regressions on standard-depth realistic arms."
-            ),
-        },
-    )
-    site_error_direction_posterior: float = field(
-        default=0.5,
-        metadata={
-            "units": "probability",
-            "provenance": "D1 round 2; use a strict posterior majority for one homozygote after marginalising the "
-                          "rate and including the no-excess state.",
-        },
-    )
-    protected_intervals: tuple[tuple[str, int, int], ...] = field(
-        default=(),
-        metadata={
-            "provenance": (
-                "FP02; supplied closed reference-order breakpoint intervals in bp; empty means no protected "
-                "intervals."
-            ),
-            "units": "bp",
-        },
-    )
+    failure_rate: float = field(default=FAILURE_RATE, metadata={"units": "1/Morgan", "provenance": (
+        "FP02; the run's painting-failure rate (science.shared.parameters.FAILURE_RATE): a linked homologue enters the "
+        "free not-a-copy state at this rate per Morgan of the working map. Kept declared (lab444 D-proc(b)(2), 10 "
+        "designs + 2 false-pedigree-edge stress tests): (0.2 / M, 0.0025 M) sits at the Pareto knee (occupancy 0.0005 "
+        "= 0.5 * RELEASE_ERROR); raising to 0.6-2.0 / M cuts low-depth call rate -5.2% to -20.0%, lowering to "
+        "0.02-0.06 / M worsens adq (+446..+751 GT errors) and low-depth false-edge errors (54 -> 96, switches 2 -> 4), "
+        "and empirical / fidelity-transferred estimators fail falsification.")})
+    failure_length: float = field(default=FAILURE_LENGTH, metadata={"units": "Morgan", "provenance": (
+        "FP02; the run's painting-failure length (science.shared.parameters.FAILURE_LENGTH): mean not-a-copy run, "
+        "which sets the exit rate. Kept declared (lab444 D-proc(b)(2)): shortening to 0.00025-0.00075 M destroys "
+        "false-pedigree-edge protection (core_false_edges 1 -> 257-493 errors, switches 1 -> 5-7; lowdepth_false_edges "
+        "54 -> 84-112 errors, switches 2 -> 4), while lengthening to 0.0075-0.025 M inflates adq errors (+955, 2,939 "
+        "-> 3,894).")})
+    max_sweeps: int = field(default=30, metadata={"units": "passes", "provenance": (
+        "FP07-FP08; cap of 30 block-sweep passes; reaching it retains the current valid state as unsettled.")})
+    gain_quantum: float = field(default=1e-6, metadata={"units": "nats",
+        "provenance": "FP07; strict minimum accepted local objective gain of 1e-6 nats."})
+    tie_quantum: float = field(default=1e-9, metadata={"units": "nats", "provenance": (
+        "FP04; absolute Viterbi tie band 1e-9 nats, preferring the incumbent then the explicit index convention.")})
+    junction_min_samples: int = field(default=2, metadata={"units": "samples",
+        "provenance": "FP10; require 2 distinct switching samples to nominate a founder-identity junction."})
+    junction_pin_nats: float = field(default=RELEASE_LOG_ODDS, metadata={"units": "nats", "provenance": (
+        "FP10; pin a homologue at the release log odds ln((1 - e) / e) of the shared error budget "
+        "(science.shared.parameters.RELEASE_ERROR) of parental own-read evidence per flank.")})
+    junction_pin_morgans: float = field(default=0.02, metadata={"units": "Morgans", "provenance": (
+        "FP10 / H14; inspect at least 2.0 cM (10 x 0.20 cM reference windows; matching baseline's ~2.2 cM flank on "
+        "TroMau chr6) per flank while parental labels stay put.")})
+    junction_pin_max_bp: int = field(default=2_000_000, metadata={"units": "bp",
+        "provenance": "FP10 / H14; 2 Mb physical flank cap preventing unbounded walks in Delta M = 0 coldspots."})
+    junction_pin_max_bins: int = field(default=200, metadata={"units": "bins",
+        "provenance": "FP10 / H14; fine-bin cap on the Morgan flank walk."})
+    junction_pin_min_sites: int = field(default=1000, metadata={"units": "sites", "provenance": (
+        "FP10 / H14; sparse-map site floor matching baseline 10 x 100 painted sites per flank, recovering all pinnable "
+        "flanks on fine Morgan grids (TroMau chr6 audit: 88 -> 82 = unbounded).")})
+    junction_pin_max_morgans_sparse: float = field(default=0.25, metadata={"units": "Morgans",
+        "provenance": "FP10 / H14; 25 cM genetic ceiling bounding the sparse-map site-floor flank extension."})
+    genotype_posterior: float = field(default=RELEASE_POSTERIOR, metadata={"units": "probability", "provenance": (
+        "FP17-FP19; release a genotype (and count a confidently heterozygous witness) at the shared release posterior "
+        "1 - RELEASE_ERROR (science.shared.parameters).")})
+    phase_posterior: float = field(default=RELEASE_POSTERIOR, metadata={"units": "probability", "provenance": (
+        "FP17-FP21; release an ordered heterozygote and a meiosis chain at the shared release posterior 1 - "
+        "RELEASE_ERROR, also requiring equivalently strong propagated noncopy support in both solves for a local phase "
+        "mask.")})
+    set_posterior: float = field(default=RELEASE_POSTERIOR, metadata={"units": "probability", "provenance": (
+        "FP08/FP18-FP19; continue a phase set at the shared release posterior 1 - RELEASE_ERROR; its log odds also "
+        "gate parental pairing moves.")})
+    prior_bounds: tuple[float, float] = field(default=PRIOR_BOUNDS, metadata={"units": "probability", "provenance": (
+        "FP14; bounds (0.01, 0.99) clipping the chromosome-wide empirical ALT allele share for panel-allele flip "
+        "uncertainty. Enforces min(p, 1 - p) >= 0.01 = 10 * RELEASE_ERROR so |logit_prior| <= 4.595 < 6.907 = "
+        "RELEASE_LOG_ODDS and the chromosome-wide prior alone can never release a zero-other-carrier founder allele. "
+        "Kept declared (lab444 A-misc: contig ALT share lies in [0.2666, 0.3752] on 6/6 saved runs, making [1e-4, "
+        "1-1e-4], [0.01, 0.99] and [0.05, 0.95] 100% bit-identical; on synthetic skewed contigs at share = 0.0005, "
+        "loosening to (1e-4, 1-1e-4) breaches RELEASE_ERROR = 0.001 with zero carriers and halves low-carrier true-ALT "
+        "recall from 24.3% to 12.0%).")})
+    site_error_rates: tuple[float, ...] = field(default=(2.0**-10, 2.0**-9, 2.0**-8, 2.0**-7, 2.0**-6, 2.0**-5, 2.0**-4, 2.0**-3), metadata={
+        "units": "probability", "provenance": (
+        "D1 round 2; dyadic slab [2^-10, 2^-3] spans sparse to substantial recurrent wrong-allele reads in either "
+        "homozygote, with equal weight per direction and rate. Upper bound 2^-3 = 0.125 is a heterozygote (h = 0.5) "
+        "identifiability wall (4x separation below 0.5): extending to 2^-1 = 0.5 regressed genotype errors on all 3 "
+        "realistic high-accuracy arms (tc3:c1 +75 / +8.5%, f3c2:chr2 +178 / +4.9%, d3p_f0:chr1 +83 / +7.0%). Lower "
+        "bound 2^-10 is active on real TroMau (mode 2^-7, 110-323 sites/contig at 2^-9, 43 at 2^-10 genome-wide). "
+        "Continuous 1D MLE is 39.3x-40.8x slower in CPU; 8-point quadrature on [2^-10, 2^-3] matches 32-point exact "
+        "integration (symdiff <= 1) and dyadic phase accuracy; keeping site_error over refit override_sites "
+        "(88.3%-99.7% overlap) avoids +81 to +835 (+6.8% to +23.1%) genotype error regressions on standard-depth "
+        "realistic arms.")})
+    site_error_direction_posterior: float = field(default=0.5, metadata={"units": "probability", "provenance": (
+        "D1 round 2; use a strict posterior majority for one homozygote after marginalising the rate and including the "
+        "no-excess state.")})
+    protected_intervals: tuple[tuple[str, int, int], ...] = field(default=(), metadata={"units": "bp", "provenance": (
+        "FP02; supplied closed reference-order breakpoint intervals in bp; empty means no protected intervals.")})
 
     def __post_init__(self):
-        def _is_finite_real(value) -> bool:
-            return not isinstance(value, (bool, np.bool_)) and isinstance(
-                value, (int, float, np.integer, np.floating)
-            ) and math.isfinite(float(value))
-
-        if (
-            not _is_finite_real(self.failure_rate)
-            or not _is_finite_real(self.failure_length)
-            or not self.failure_rate > 0
-            or not self.failure_length > 0
-        ):
-            raise SettingsError("family_phase failure_rate (per Morgan) and failure_length (Morgans) must be positive")
+        for name in ("failure_rate", "failure_length", "junction_pin_morgans", "junction_pin_max_morgans_sparse",
+                     "junction_pin_nats", "gain_quantum"):
+            require_positive(getattr(self, name), f"family_phase.{name}")
+        require_nonneg(self.tie_quantum, "family_phase.tie_quantum")
         for name in ("max_sweeps", "junction_min_samples", "junction_pin_max_bp", "junction_pin_max_bins",
                      "junction_pin_min_sites"):
-            value = getattr(self, name)
-            if not _is_finite_real(value) or int(value) != value or value < 1:
-                raise SettingsError(f"family_phase.{name} must be a positive integer")
-        if (
-            not _is_finite_real(self.junction_pin_morgans)
-            or not _is_finite_real(self.junction_pin_max_morgans_sparse)
-            or not self.junction_pin_morgans > 0
-            or not self.junction_pin_max_morgans_sparse > 0
-        ):
-            raise SettingsError("family_phase junction pin Morgan bounds must be positive")
-        if self.junction_pin_max_morgans_sparse < self.junction_pin_morgans:
-            raise SettingsError("family_phase.junction_pin_max_morgans_sparse must be at least junction_pin_morgans")
+            require_int(getattr(self, name), f"family_phase.{name}", low=1)
+        require_bounds(self.junction_pin_max_morgans_sparse, "family_phase.junction_pin_max_morgans_sparse",
+                       low=self.junction_pin_morgans)
         for name in ("genotype_posterior", "phase_posterior", "set_posterior"):
-            value = getattr(self, name)
-            if not _is_finite_real(value) or not 0.5 < value < 1:
-                raise SettingsError(f"family_phase.{name} must lie strictly between 0.5 and 1")
-        if self.set_posterior < self.phase_posterior:
-            raise SettingsError("family_phase.set_posterior must be at least phase_posterior")
-        if not _is_finite_real(self.junction_pin_nats) or not self.junction_pin_nats > 0:
-            raise SettingsError("family_phase.junction_pin_nats must be positive")
-        if (
-            not _is_finite_real(self.gain_quantum)
-            or not _is_finite_real(self.tie_quantum)
-            or not self.gain_quantum > 0
-            or not self.tie_quantum >= 0
-        ):
-            raise SettingsError("family_phase quanta must be positive")
-        if not self.site_error_rates or any(
-            not _is_finite_real(rate) or not (0.0 < rate < 0.5) for rate in self.site_error_rates
-        ):
+            require_bounds(getattr(self, name), f"family_phase.{name}", low=0.5, high=1.0,
+                           low_inclusive=False, high_inclusive=False)
+        require_bounds(self.set_posterior, "family_phase.set_posterior", low=self.phase_posterior)
+        if not self.site_error_rates:
             raise SettingsError("family_phase.site_error_rates must be non-empty finite probabilities in (0, 0.5)")
-        if not _is_finite_real(self.site_error_direction_posterior) or not (
-            0.5 <= self.site_error_direction_posterior < 1.0
-        ):
-            raise SettingsError("family_phase.site_error_direction_posterior must lie in [0.5, 1)")
-        if (
-            not isinstance(self.prior_bounds, tuple)
-            or len(self.prior_bounds) != 2
-            or any(not _is_finite_real(bound) for bound in self.prior_bounds)
-            or not (0.0 < self.prior_bounds[0] < self.prior_bounds[1] < 1.0)
-        ):
+        for rate in self.site_error_rates:
+            require_bounds(rate, "family_phase.site_error_rates", low=0.0, high=0.5,
+                           low_inclusive=False, high_inclusive=False)
+        require_bounds(self.site_error_direction_posterior, "family_phase.site_error_direction_posterior",
+                       low=0.5, high=1.0, high_inclusive=False)
+        if (not isinstance(self.prior_bounds, tuple) or len(self.prior_bounds) != 2
+                or not all(is_finite_real(b) for b in self.prior_bounds)
+                or not (0.0 < self.prior_bounds[0] < self.prior_bounds[1] < 1.0)):
             raise SettingsError("family_phase.prior_bounds must be two finite probabilities 0 < low < high < 1")
         for item in self.protected_intervals:
             if not isinstance(item, tuple) or len(item) != 3:
-                raise SettingsError(
-                    "family_phase.protected_intervals entries must be (contig, start, end) 3-tuples"
-                )
+                raise SettingsError("family_phase.protected_intervals entries must be (contig, start, end) 3-tuples")
             contig_name, start, end = item
-            if (
-                not isinstance(contig_name, str)
-                or not _is_finite_real(start)
-                or not _is_finite_real(end)
-                or int(start) != start
-                or int(end) != end
-                or int(start) > int(end)
-            ):
+            if (not isinstance(contig_name, str) or not is_int_value(start) or not is_int_value(end)
+                    or int(start) > int(end)):
                 raise SettingsError(
                     "family_phase.protected_intervals entries must have string contig and integer start <= end"
                 )

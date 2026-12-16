@@ -23,9 +23,10 @@ Computational omissions are recorded separately from complete fitted alternative
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
 
@@ -61,7 +62,12 @@ from .moves import (
 )
 from .panel import FixedKSolution, deduplicate, known_content_key, solution_tie_mask, unknown_alleles, whole_class_cut
 from ..shared.misfit import cohort_law, site_frequency, start_copy_mass
-from .parameters import DiscoveryParameters, SearchParameters
+from .parameters import (
+    ARCHIVE_TIED_SCIENCE_BASE,
+    ARCHIVE_TIED_SCIENCE_PER_FOUNDER,
+    DiscoveryParameters,
+    SearchParameters,
+)
 from .residual_births import ResidualInputs
 from .shadows import merge_dropout_shadows, shadow_drop_candidates
 
@@ -73,7 +79,133 @@ if TYPE_CHECKING:
 # Relative K of the moves a search step generates (death, same-K, birth, bridge).
 _MOVE_OFFSETS = (-1, 0, 1, 2)
 
+# Bounded LRU limits for SearchState caches (<= 64 MiB total, <= 2,048 entries each).
+SEARCH_CACHE_MAX_ENTRIES = 2048
+SEARCH_SCORE_CACHE_BYTES = 32 * 1024 * 1024
+SEARCH_SOFT_CACHE_BYTES = 16 * 1024 * 1024
+SEARCH_DATA_BIRTH_CACHE_BYTES = 16 * 1024 * 1024
+
 __all__ = ["SearchState", "SearchSummary", "BlockSearch", "natural_k_ceiling", "select_scores"]
+
+
+def _arr_bytes(obj: Any) -> int:
+    return int(obj.nbytes) if obj is not None and hasattr(obj, "nbytes") else 0
+
+
+def _solution_bytes(sol: Any) -> int:
+    if sol is None:
+        return 0
+    total = (
+        _arr_bytes(getattr(sol, "haplotypes", None))
+        + _arr_bytes(getattr(sol, "assignments", None))
+        + _arr_bytes(getattr(sol, "per_sample_cost", None))
+        + _arr_bytes(getattr(sol, "unknown_slots", None))
+        + _arr_bytes(getattr(sol, "tie_offsets", None))
+        + _arr_bytes(getattr(sol, "tie_states", None))
+        + len(getattr(sol, "key", b""))
+        + 256
+    )
+    rle = getattr(sol, "bin_assignments", None)
+    if rle is not None:
+        total += (
+            _arr_bytes(getattr(rle, "bin_starts", None))
+            + _arr_bytes(getattr(rle, "bin_stops", None))
+            + _arr_bytes(getattr(rle, "seg_offsets", None))
+            + _arr_bytes(getattr(rle, "seg_bstart", None))
+            + _arr_bytes(getattr(rle, "seg_bstop", None))
+            + _arr_bytes(getattr(rle, "seg_a", None))
+            + _arr_bytes(getattr(rle, "seg_b", None))
+            + _arr_bytes(getattr(rle, "seg_cat", None))
+            + _arr_bytes(getattr(rle, "tie_offsets", None))
+            + _arr_bytes(getattr(rle, "tie_states", None))
+            + _arr_bytes(getattr(rle, "unknown_float", None))
+            + 256
+        )
+    return total
+
+
+def _panel_score_bytes(key: Any, score: Any) -> int:
+    return (len(key) if isinstance(key, (bytes, bytearray)) else 64) + _solution_bytes(getattr(score, "solution", None)) + 128
+
+
+def _births_bytes(key: Any, outcome: Any) -> int:
+    k_len = len(key) if isinstance(key, (bytes, bytearray)) else 64
+    children = getattr(outcome, "children", ()) or ()
+    omissions = getattr(outcome, "omissions", ()) or ()
+    return k_len + sum(_solution_bytes(child) for child in children) + 256 * len(omissions) + 256
+
+
+class _BoundedLRUCache(OrderedDict):
+    """Entry- and byte-bounded LRU OrderedDict; ``get()`` refreshes recency, ``[]`` stays iteration-safe."""
+
+    def __init__(self, max_entries: int, max_bytes: int, sizer: Callable[[Any, Any], int], items=()):
+        self.max_entries = max(0, int(max_entries))
+        self.max_bytes = max(0, int(max_bytes))
+        self._sizer = sizer
+        self._sizes: dict[Any, int] = {}
+        self.nbytes = 0
+        super().__init__()
+        if items:
+            pairs = items.items() if hasattr(items, "items") else items
+            for key, value in pairs:
+                self[key] = value
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self:
+            self.move_to_end(key)
+            return super().__getitem__(key)
+        return default
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        size = int(self._sizer(key, value))
+        if self.max_entries <= 0 or self.max_bytes <= 0 or size > self.max_bytes:
+            if key in self:
+                del self[key]
+            return
+        old = self._sizes.get(key, 0)
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        self._sizes[key] = size
+        self.nbytes += size - old
+        while len(self) > self.max_entries or self.nbytes > self.max_bytes:
+            self.popitem(last=False)
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self.nbytes -= self._sizes.pop(key, 0)
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        existed = key in self
+        val = super().pop(key, *args)
+        if existed:
+            self.nbytes -= self._sizes.pop(key, 0)
+        return val
+
+    def popitem(self, last: bool = True):
+        key, val = super().popitem(last=last)
+        self.nbytes -= self._sizes.pop(key, 0)
+        return key, val
+
+    def clear(self) -> None:
+        super().clear()
+        self._sizes.clear()
+        self.nbytes = 0
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key in self:
+            return self.get(key)
+        self[key] = default
+        return default
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def copy(self) -> _BoundedLRUCache:
+        return _BoundedLRUCache(self.max_entries, self.max_bytes, self._sizer, list(self.items()))
+
+    def __reduce__(self):
+        return (_BoundedLRUCache, (self.max_entries, self.max_bytes, self._sizer, list(self.items())))
 
 
 class Omission(TypedDict):
@@ -235,6 +367,8 @@ class _Archive:
         self.beam_classes: dict[int, list] = {}
         self.omissions: list[Omission] = []
         self.science: dict[bytes, bytes] = {}
+        self.tied_science_keys = 0
+        self.heavy_science_skipped = False
         self.max_k = 0
 
     def known_key(self, solution) -> bytes:
@@ -257,10 +391,45 @@ class _Archive:
             self.science[solution.key] = key
         return key
 
+    @staticmethod
+    def _is_heavily_tied(solution) -> bool:
+        rle = solution.bin_assignments
+        return rle is not None and solution.k > 1 and len(rle.tie_states) > 4 * solution.k * max(1, int(rle.n_samples))
+
+    def _prefers(self, candidate, incumbent) -> bool:
+        if candidate.nll < incumbent.nll - self.quantum:
+            return True
+        if incumbent.nll < candidate.nll - self.quantum:
+            return False
+        return (candidate.key > incumbent.key) if self.reverse else (candidate.key < incumbent.key)
+
     def add(self, solutions) -> None:
         touched: dict[int, None] = {}
-        by_science_cache: dict[int, dict[bytes, FixedKSolution]] = {}
-        for solution in sorted(solutions, key=lambda panel: (panel.key, panel.nll)):
+        by_science_cache: dict[int, dict[tuple[bool, bytes], FixedKSolution]] = {}
+        ordered_in = sorted(solutions, key=lambda panel: (panel.key, panel.nll))
+        # Skip whole-batch heavily-tied _unknown_alleles_binned once past the O(K) archive cap so
+        # direct O(K^2) tied calls stay <= O(N B_hmm K^3) while preserving 0/1-swap/perm/mirror symmetry.
+        # Latch once triggered (saved in SearchState.snapshot) so later batches never flip back and
+        # re-evaluate skipped panels or split equivalent-science entries; tag keys so masked/raw never collide.
+        if self.heavy_science_skipped:
+            skip_heavy_science = True
+        else:
+            batch_max_k = max(self.max_k, max((panel.k for panel in ordered_in), default=0))
+            tied_cap = max(int(ARCHIVE_TIED_SCIENCE_BASE), int(ARCHIVE_TIED_SCIENCE_PER_FOUNDER) * max(1, batch_max_k))
+            seen_heavy: set[bytes] = set()
+            for panel in ordered_in:
+                if panel.key in seen_heavy or not self._is_heavily_tied(panel):
+                    continue
+                prev = self.fitted.get(panel.key)
+                if (prev is None and panel.key not in self.science) or (
+                    prev is not None and panel.nll < prev - self.quantum
+                ):
+                    seen_heavy.add(panel.key)
+            skip_heavy_science = (self.tied_science_keys + len(seen_heavy)) > tied_cap
+            if skip_heavy_science:
+                self.heavy_science_skipped = True
+        skipped_by_k: dict[int, int] = {}
+        for solution in ordered_in:
             previous = self.fitted.get(solution.key)
             if previous is not None and not solution.nll < previous - self.quantum:
                 continue
@@ -269,28 +438,74 @@ class _Archive:
             panels = self.beams.setdefault(solution.k, [])
             by_science = by_science_cache.get(solution.k)
             if by_science is None:
-                by_science = by_science_cache[solution.k] = {self.known_key(entry): entry for entry in panels}
+                by_science = {}
+                kept_panels: list | None = None
+                for idx, entry in enumerate(panels):
+                    cached_sci = self.science.get(entry.key)
+                    if cached_sci is not None:
+                        tag_key = (True, cached_sci)
+                    elif self._is_heavily_tied(entry) and skip_heavy_science:
+                        tag_key = (False, entry.key)
+                    else:
+                        tag_key = (True, self.known_key(entry))
+                        if self._is_heavily_tied(entry):
+                            self.tied_science_keys += 1
+                    prev_entry = by_science.get(tag_key)
+                    if prev_entry is None:
+                        by_science[tag_key] = entry
+                        if kept_panels is not None:
+                            kept_panels.append(entry)
+                    else:
+                        if kept_panels is None:
+                            kept_panels = list(panels[:idx])
+                        if self._prefers(entry, prev_entry):
+                            kept_panels = [p for p in kept_panels if p is not prev_entry]
+                            kept_panels.append(entry)
+                            by_science[tag_key] = entry
+                        touched[solution.k] = None
+                if kept_panels is not None:
+                    panels[:] = kept_panels
+                by_science_cache[solution.k] = by_science
             if previous is not None:
                 panels[:] = [entry for entry in panels if entry.key != solution.key]
                 old_science = self.science.pop(solution.key, None)
-                if old_science is not None and by_science.get(old_science) is not None:
-                    if by_science[old_science].key == solution.key:
-                        del by_science[old_science]
+                if old_science is not None:
+                    prev_entry = by_science.get((True, old_science))
+                    if prev_entry is not None and prev_entry.key == solution.key:
+                        del by_science[(True, old_science)]
+                prev_raw = by_science.get((False, solution.key))
+                if prev_raw is not None and prev_raw.key == solution.key:
+                    del by_science[(False, solution.key)]
             # Panels that differ only at alleles no assigned carrier observes are the same science: one archive
             # entry, the lower NLL beyond the quantum, else the canonical (smaller) key -- a label.
-            science = self.known_key(solution)
+            heavy = self._is_heavily_tied(solution)
+            if skip_heavy_science and heavy and solution.key not in self.science:
+                science = (False, solution.key)
+                skipped_by_k[solution.k] = skipped_by_k.get(solution.k, 0) + 1
+            else:
+                was_cached = solution.key in self.science
+                science = (True, self.known_key(solution))
+                if heavy and not was_cached:
+                    self.tied_science_keys += 1
             twin = by_science.get(science)
             if twin is not None:
-                preferred = (solution.key > twin.key) if self.reverse else (solution.key < twin.key)
-                if solution.nll < twin.nll - self.quantum or (
-                    not twin.nll < solution.nll - self.quantum and preferred
-                ):
+                if self._prefers(solution, twin):
                     panels[:] = [entry for entry in panels if entry is not twin]
                 else:
                     continue
             panels.append(solution)
             by_science[science] = solution
             touched[solution.k] = None
+        for k_skip in sorted(skipped_by_k):
+            self.omissions.append(
+                dict(
+                    kind="backstop",
+                    cause="archive_tied_science_key_fallback",
+                    count=int(skipped_by_k[k_skip]),
+                    scope=f"K={k_skip} archive heavily-tied science deduplication",
+                    count_kind="exact",
+                )
+            )
         for k in touched:
             ordered, classes = self._ordered(self.beams[k])
             kept, _ = whole_class_cut(
@@ -487,13 +702,20 @@ class SearchState:
         self.archive = _Archive(width, self.quanta, self.content, self.counter, observed, reverse=reverse)
         self.beam_width = int(search.beam_width)
         self.representatives: dict[int, FixedKSolution] = {}
-        self.score_cache: dict[bytes, PanelScore] = {}
+        self.score_cache: _BoundedLRUCache = _BoundedLRUCache(
+            SEARCH_CACHE_MAX_ENTRIES, SEARCH_SCORE_CACHE_BYTES, _panel_score_bytes
+        )
         self.scores: dict[int, PanelScore] = {}
         self.class_scores: dict[int, tuple[PanelScore, ...]] = {}
         self.scored_class_keys: dict[int, tuple[bytes, ...]] = {}
         self.omissions: list[Omission] = []
         self.omission_keys: set[tuple] = set()
-        self.soft_cache: dict[bytes, SoftBirths] = {}
+        self.soft_cache: _BoundedLRUCache = _BoundedLRUCache(
+            SEARCH_CACHE_MAX_ENTRIES, SEARCH_SOFT_CACHE_BYTES, _births_bytes
+        )
+        self.data_birth_cache: _BoundedLRUCache = _BoundedLRUCache(
+            SEARCH_CACHE_MAX_ENTRIES, SEARCH_DATA_BIRTH_CACHE_BYTES, _births_bytes
+        )
         self.limits: list[str] = []
         self.exact_scores = 0
         self.cache_hits = 0
@@ -535,7 +757,16 @@ class SearchState:
             keys = tuple(sorted(panel.key for panel in group))
             if keys == self.scored_class_keys.get(k):
                 continue
-            novel = [panel for panel in group if panel.key not in self.score_cache]
+            group_scores: dict[bytes, PanelScore] = {}
+            novel = []
+            for panel in group:
+                if panel.key in group_scores:
+                    continue
+                cached = self.score_cache.get(panel.key)
+                if cached is not None:
+                    group_scores[panel.key] = cached
+                else:
+                    novel.append(panel)
             if novel and (stopped or (self.exact_scores >= backstop and self.exact_scores > 0)):
                 self.omit(
                     "exact_score_ranked_truncation",
@@ -554,9 +785,10 @@ class SearchState:
             assert self.score_workspace is not None
             scored = score_solutions(self.score_workspace, novel, self.active)
             for score in scored:
+                group_scores[score.solution.key] = score
                 self.score_cache[score.solution.key] = score
             self.exact_scores += len(novel)
-            values = tuple(self.score_cache[panel.key] for panel in group)
+            values = tuple(group_scores[panel.key] for panel in group)
             finite_values = tuple(score for score in values if math.isfinite(score.log_score))
             if not finite_values:
                 self.class_scores.pop(k, None)
@@ -710,6 +942,7 @@ class SearchState:
                     self.cuts,
                     config,
                     counter=self.counter,
+                    birth_cache=self.data_birth_cache,
                 )
                 self.heuristic_cuts |= parent.k > 1 and self.cuts.heuristic(parent.k)
                 generated.extend(moves.children)
@@ -754,7 +987,13 @@ class SearchState:
             for bridge_score in bridges:
                 bridge = bridge_score.solution
                 result = data_births(
-                    self.workspace, bridge, self.growth, config.model.max_iterations, search, counter=self.counter
+                    self.workspace,
+                    bridge,
+                    self.growth,
+                    config.model.max_iterations,
+                    search,
+                    counter=self.counter,
+                    cache=self.data_birth_cache,
                 )
                 omissions.extend(contextual_omissions(result.omissions, bridge.k, "bridge"))
                 cast(list[FixedKSolution], paired).extend(child for child in result.children if child.k == parent_k + 2)
@@ -799,7 +1038,11 @@ class SearchState:
         clustering and score memos are exact (a resumed block refits what they held, with equal results and no
         tie decisions; only the diagnostic fit-schedule counts then count the refits too)."""
         return dict(
-            state={name: value for name, value in vars(self).items() if name not in _UNSAVED},
+            state={
+                name: (value.copy() if isinstance(value, _BoundedLRUCache) else value)
+                for name, value in vars(self).items()
+                if name not in _UNSAVED
+            },
             archive={name: value for name, value in vars(self.archive).items() if name not in _ARCHIVE_UNSAVED},
             fit_counts=(dict(self.workspace.fit_schedule_counts), dict(self.workspace.endpoint_family_counts)),
             cliques=None if self.diagnostics is None else list(self.diagnostics.clique_statistics),
@@ -807,9 +1050,18 @@ class SearchState:
 
     def restore(self, saved: dict) -> None:
         """Continue a snapshot on this search, freshly constructed from the same inputs (its start is not run)."""
+        cache_specs = {
+            "score_cache": (SEARCH_CACHE_MAX_ENTRIES, SEARCH_SCORE_CACHE_BYTES, _panel_score_bytes),
+            "soft_cache": (SEARCH_CACHE_MAX_ENTRIES, SEARCH_SOFT_CACHE_BYTES, _births_bytes),
+            "data_birth_cache": (SEARCH_CACHE_MAX_ENTRIES, SEARCH_DATA_BIRTH_CACHE_BYTES, _births_bytes),
+        }
         for name, value in saved["state"].items():
-            if name not in _UNSAVED:
-                setattr(self, name, value)
+            if name in _UNSAVED:
+                continue
+            if name in cache_specs:
+                max_entries, max_bytes, sizer = cache_specs[name]
+                value = _BoundedLRUCache(max_entries, max_bytes, sizer, value)
+            setattr(self, name, value)
         for name, value in saved["archive"].items():
             if name not in _ARCHIVE_UNSAVED:
                 setattr(self.archive, name, value)
@@ -947,6 +1199,7 @@ def _search(
         forward.counter.add("discovery.selection", classes)
         pre_merge_k = max(score.k for score in winners)
         clean_cache: dict[bytes, bool] = {}
+        shadow_omissions: list[dict] = []
         merged_winners, added_exact, added_hits, shadow_merged = merge_dropout_shadows(
             winners,
             likelihood=forward.likelihood,
@@ -962,7 +1215,15 @@ def _search(
             counter=forward.counter,
             archive_scores=forward.class_scores,
             clean_cache=clean_cache,
+            beam_width=forward.beam_width,
+            screen_width=config.search.death_screen_width,
+            exact_budget=max(24, config.search.exact_score_backstop(pre_merge_k)),
+            omissions=shadow_omissions,
         )
+        if shadow_omissions:
+            omissions.extend(cast(list[Omission], shadow_omissions))
+            limits.extend(item["cause"] for item in shadow_omissions if item.get("kind") != "ranked_truncation")
+            unique_limits = tuple(dict.fromkeys(limits))
         forward.exact_scores += added_exact
         forward.cache_hits += added_hits
         if shadow_merged:

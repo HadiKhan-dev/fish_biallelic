@@ -873,7 +873,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 
 | Field | Type | Role | Units | Stored | Default/schema |
 |---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | 1 | True | `4` |
+| `schema` | `int` | diagnostic | 1 | True | `5` |
 | `payload_identity` | `str` | obs | 1 | True | `required` |
 | `contig` | `str` | obs | 1 | True | `required` |
 | `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
@@ -1084,7 +1084,6 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 | `error_rate` | `float` | report | 1 | True | `required` |
 | `flagged` | `NDArray[np.bool_]` | call | 1 | True | `required` |
 | `lrt` | `NDArray[np.float64]` | report | nats | True | `required` |
-| `plain_lrt` | `NDArray[np.float64]` | report | nats | True | `required` |
 | `foreign_fraction` | `NDArray[np.float64]` | report | 1 | True | `required` |
 | `foreign_share` | `NDArray[np.float64]` | report | 1 | True | `required` |
 | `heterozygote_fit` | `NDArray[np.float64]` | report | 1 | True | `required` |
@@ -1256,7 +1255,7 @@ Source: [haplotype_reconstruction/contracts/evidence.py](../../haplotype_reconst
 
 | Field | Type | Role | Units | Stored | Default/schema |
 |---|---|---|---|---|---|
-| `schema` | `int` | diagnostic | 1 | True | `1` |
+| `schema` | `int` | diagnostic | 1 | True | `2` |
 | `contig` | `str` | obs | 1 | True | `required` |
 | `input_positions` | `NDArray[np.int64]` | obs | bp | True | `required` |
 | `dropped` | `Mapping[str, int]` | report | 1 | True | `required` |
@@ -1685,6 +1684,7 @@ Source: [haplotype_reconstruction/contracts/pedigree.py](../../haplotype_reconst
 | `sample_ids` | `tuple[str, ...]` | obs | 1 | True | `required` |
 | `children` | `np.ndarray` | state | 1 | True | `required` |
 | `parents` | `np.ndarray` | state | 1 | True | `required` |
+| `_unrestricted` | `bool` | state | 1 | False | `False` |
 
 ## pedigree.EligibilityRecord
 

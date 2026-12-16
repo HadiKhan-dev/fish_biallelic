@@ -537,7 +537,7 @@ def test_b072_mixed_search_alleles_reversed_contigs_and_full_swap_invariance(tmp
 
     c1, c2, dec, corr_c1, rows_c1, corr_c2, rows_c2 = _run_scenario(swap_all=False)
     # 1. Identical biological data on c1 (reflect=False) and c2 (reflect=True) MUST give identical cells & heterozygote!
-    for field in ("population_alt", "population_ref", "donor_alt", "donor_ref", "heterozygote", "fraction_sum"):
+    for field in ("population_alt", "population_ref", "pooled_donor_alt", "pooled_donor_ref", "heterozygote", "fraction_sum"):
         assert_allclose(c2[field], c1[field], rtol=RTOL, atol=ATOL, err_msg=field)
     assert_array_equal(c2["observed_count"], c1["observed_count"])
     # Pooled heterozygote remains 0.35 (never cancelled to 0.50 by opposite reflect flags!).

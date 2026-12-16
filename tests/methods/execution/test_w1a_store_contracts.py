@@ -25,7 +25,7 @@ import fcntl
 import json
 import os
 import struct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +75,6 @@ from haplotype_reconstruction.store.protocol import (
     publication_metadata,
     publish,
     publish_output,
-    read_items,
     read_output,
     resume,
 )
@@ -161,7 +160,7 @@ def test_b007_header_fsync_failure_does_not_poison_index(tmp_path, monkeypatch):
     def fail_on_header_fsync(fd):
         nonlocal calls
         calls += 1
-        if calls == 2:  # call 1 is payload+trailer fsync, call 2 is header fsync in _sync()
+        if calls == 1:  # Format-2 performs a single fdatasync per append inside _sync()
             raise OSError("simulated header fsync failure")
         return real_fsync(fd)
 
@@ -169,7 +168,7 @@ def test_b007_header_fsync_failure_does_not_poison_index(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="simulated header fsync failure"):
         file.put("k1", {"v": 1})
 
-    assert calls == 2
+    assert calls == 1
     assert "k1" not in idx.records
     assert idx.end == end_before
     assert idx.next_seq == seq_before
@@ -213,25 +212,29 @@ def test_b008_torn_truncated_partial_header_at_eof_recovers(tmp_path, k):
     assert file.get("after") == {"k": k}
 
 
-@pytest.mark.parametrize("k", [*range(1, 32), 32, 40, 73, 74, 78, 82])
-def test_b008_torn_partial_header_overwrite_over_zeros_with_durable_trailer_recovers(tmp_path, k):
+def test_b008_torn_truncated_every_byte_offset_and_zero_header_refused(tmp_path, monkeypatch):
+    """Format-2 recovers truncation at every byte offset 1..len(rec)-1 and rejects mid-header zeroing / payload bitflips."""
     base_bytes, rec_bytes, header_size = _sample_record_bytes(tmp_path)
-    if k >= header_size:
-        k = header_size - 1
-    # Simulate _append crashing after writing k bytes of header onto the pre-zeroed header slot
-    # (payload and durable trailer are already on disk).
-    torn_rec = rec_bytes[:k] + bytes(header_size - k) + rec_bytes[header_size:]
-    path = tmp_path / f"overwrite_{k}.ckpt"
-    path.write_bytes(base_bytes + torn_rec)
+    path = tmp_path / "trunc_all.ckpt"
+    monkeypatch.setattr(container, "_fsync", lambda _fd: None)
+    for k in range(1, len(rec_bytes)):
+        path.write_bytes(base_bytes + rec_bytes[:k])
+        file = CheckpointFile(path, kind="contig", name="src")
+        forget_index(file.path)
+        assert file.keys() == ("base",)
+        with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
+            added = file.put("after", {"k": k})
+        assert added.offset == len(base_bytes)
+        assert file.keys() == ("after", "base")
 
-    file = CheckpointFile(path, kind="contig", name="src")
-    forget_index(file.path)
-    assert file.keys() == ("base",)
-    with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
-        added = file.put("after", {"k": k})
-    assert added.offset == len(base_bytes)
-    assert file.keys() == ("after", "base")
-    assert file.get("after") == {"k": k}
+    # Format-2 never pre-zeroes a header before payload+trailer, so a zeroed header slot with durable trailer is refused.
+    for k in (0, 1, 8, header_size - 1):
+        corrupt_rec = rec_bytes[:k] + bytes(header_size - k) + rec_bytes[header_size:]
+        path.write_bytes(base_bytes + corrupt_rec)
+        file = CheckpointFile(path, kind="contig", name="src")
+        forget_index(file.path)
+        with pytest.raises(ValueError, match="refusing to truncate"):
+            file.put("after", {"k": k})
 
 
 def test_b008_real_corruption_still_refused(tmp_path):

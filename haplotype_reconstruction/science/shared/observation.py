@@ -180,6 +180,20 @@ def _column_indices(columns, length: int) -> np.ndarray:
     return np.where(indices < 0, indices + length, indices)
 
 
+def _take_override_gl(override_gl: np.ndarray, samples, sel: np.ndarray) -> np.ndarray:
+    """Gather ``override_gl[samples][:, sel]`` without materializing all override columns or rows."""
+    if isinstance(samples, slice):
+        return override_gl[samples, sel]
+    rows = np.asarray(samples)
+    if rows.dtype == np.bool_:
+        rows = np.flatnonzero(rows)
+    elif rows.ndim == 0:
+        return override_gl[int(rows), sel]
+    else:
+        rows = np.asarray(rows, dtype=np.int64)
+    return override_gl[rows[:, None], sel[None, :]]
+
+
 def apply_site_overrides(
     values: np.ndarray,
     columns,
@@ -223,7 +237,7 @@ def apply_site_overrides(
         return values
     out = np.array(values, dtype=np.float64, copy=True)
     hits = np.flatnonzero(matched)
-    patch = override_gl[samples][:, pos[hits]]
+    patch = _take_override_gl(override_gl, samples, pos[hits])
     use_mask = bool(np.isnan(patch).any()) if has_nan is None else has_nan
     if use_mask:
         out[:, hits] = np.where(np.isfinite(patch).all(axis=-1, keepdims=True), patch, out[:, hits])
@@ -326,7 +340,9 @@ class MissedLikelihoods(LikelihoodView):
                 matched[matched] = self.override_sites[pos[matched]] == columns[matched]
                 if np.any(matched):
                     sub_sites = np.flatnonzero(matched).astype(np.int64)
-                    sub_gl = np.ascontiguousarray(self.override_gl[samples][:, pos[sub_sites]], dtype=np.float64)
+                    sub_gl = np.ascontiguousarray(
+                        _take_override_gl(self.override_gl, samples, pos[sub_sites]), dtype=np.float64
+                    )
             return MissedLikelihoods(
                 copy(columns, samples),
                 self.rates[columns],

@@ -20,7 +20,10 @@ from .parameters import (
     H_SCALE,
     VOLATILITY_RUN_SCALE,
 )
-from .preprocessing import _gbdt_eval
+from .preprocessing import _DENSE_WIDTH_LIMIT, _gbdt_eval
+
+# Block width for dense K <= _DENSE_WIDTH_LIMIT per-bin allele counting (<= 256 KiB scratch).
+_COUNT_BLOCK_BINS = 256
 
 NAMES = (
     "obs local raw raw_dispersed components long local_het raw_het same exposure exposure_reverse "
@@ -42,14 +45,77 @@ def error_rates(r, ends):
     if b == 0 or n == 0:
         return stats
     K = max(1, int(r.max()) + 1)
-    count = np.zeros((b, K), np.int32)
-    for i in range(n):
-        for j in range(b):
-            a = r[i, j, 0]
-            c = r[i, j, 1]
-            if a >= 0 and c >= 0:
-                count[j, a] += 1
-                count[j, c] += 1
+    if K <= _DENSE_WIDTH_LIMIT:
+        block = _COUNT_BLOCK_BINS if b > _COUNT_BLOCK_BINS else b
+        count = np.zeros((block, K), np.int32)
+        lo = 0
+        for hi in ends:
+            if hi <= lo:
+                lo = hi
+                continue
+            for b0 in range(lo, hi, block):
+                b1 = b0 + block if b0 + block < hi else hi
+                width_b = b1 - b0
+                for jj in range(width_b):
+                    for a0 in range(K):
+                        count[jj, a0] = 0
+                for i in range(n):
+                    for j in range(b0, b1):
+                        a = r[i, j, 0]
+                        c = r[i, j, 1]
+                        if a >= 0 and c >= 0:
+                            jj = j - b0
+                            count[jj, a] += 1
+                            count[jj, c] += 1
+                for i in range(n):
+                    priv = 0
+                    for j in range(b0, b1):
+                        a = r[i, j, 0]
+                        c = r[i, j, 1]
+                        if a >= 0 and c >= 0:
+                            jj = j - b0
+                            if a == c:
+                                if count[jj, a] <= 2:
+                                    priv += 2
+                            else:
+                                if count[jj, a] <= 1:
+                                    priv += 1
+                                if count[jj, c] <= 1:
+                                    priv += 1
+                    stats[i, ER_PRIVATE] += priv
+            lo = hi
+    else:
+        # Sort-based sparse fallback (O(N) RAM, O(B N log N) time) avoiding O(B K) allocation.
+        buf = np.empty(2 * n, np.int64)
+        lo = 0
+        for hi in ends:
+            if hi <= lo:
+                lo = hi
+                continue
+            for j in range(lo, hi):
+                m = 0
+                for i in range(n):
+                    a = r[i, j, 0]
+                    c = r[i, j, 1]
+                    if a >= 0 and c >= 0:
+                        ii = np.int64(i)
+                        buf[m] = (np.int64(a) << np.int64(32)) | ii
+                        buf[m + 1] = (np.int64(c) << np.int64(32)) | ii
+                        m += 2
+                if m == 0:
+                    continue
+                order = np.argsort(buf[:m], kind="mergesort")
+                s_idx = 0
+                while s_idx < m:
+                    first_key = buf[order[s_idx]]
+                    allele = first_key >> np.int64(32)
+                    e_idx = s_idx + 1
+                    while e_idx < m and (buf[order[e_idx]] >> np.int64(32)) == allele:
+                        e_idx += 1
+                    if first_key == buf[order[e_idx - 1]]:
+                        stats[first_key & np.int64(0xFFFFFFFF), ER_PRIVATE] += e_idx - s_idx
+                    s_idx = e_idx
+            lo = hi
     for i in range(n):
         lo = 0
         for hi in ends:
@@ -62,8 +128,6 @@ def error_rates(r, ends):
                     continue
                 a, c = min(a, c), max(a, c)
                 stats[i, ER_COVERAGE] += 1.0
-                own = 1 + int(a == c)
-                stats[i, ER_PRIVATE] += int(count[j, a] <= own) + int(count[j, c] <= own)
                 if x == a and y == c:
                     run += 1
                 else:
@@ -84,8 +148,103 @@ def error_rates(r, ends):
     return stats
 
 
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _fill_rarity_bits(r, ends, rare1, rare3):
+    """Populate per-sample rarity bitsets (rm <= 1, rm < 3) in O(min(B, 256) * K) or O(N) RAM."""
+    n, b, _ = r.shape
+    if n == 0 or b == 0:
+        return
+    K = max(1, int(r.max()) + 1)
+    if K <= _DENSE_WIDTH_LIMIT:
+        block = _COUNT_BLOCK_BINS if b > _COUNT_BLOCK_BINS else b
+        counts = np.zeros((block, K), np.int32)
+        lo = 0
+        for hi in ends:
+            if hi <= lo:
+                lo = hi
+                continue
+            for b0 in range(lo, hi, block):
+                b1 = b0 + block if b0 + block < hi else hi
+                width_b = b1 - b0
+                for kk in range(width_b):
+                    for a0 in range(K):
+                        counts[kk, a0] = 0
+                for i in range(n):
+                    for k in range(b0, b1):
+                        a = r[i, k, 0]
+                        c0 = r[i, k, 1]
+                        if a >= 0 and c0 >= 0:
+                            kk = k - b0
+                            counts[kk, a] += 1
+                            counts[kk, c0] += 1
+                for i in range(n):
+                    for k in range(b0, b1):
+                        a = r[i, k, 0]
+                        c0 = r[i, k, 1]
+                        if a < 0 or c0 < 0:
+                            continue
+                        kk = k - b0
+                        if a == c0:
+                            rm = counts[kk, a] - 1
+                        else:
+                            ca = counts[kk, a]
+                            cb = counts[kk, c0]
+                            rm = ca if ca < cb else cb
+                        if rm <= 1:
+                            rare1[i, k >> 6] |= np.uint64(1) << np.uint64(k & 63)
+                        if rm < 3:
+                            rare3[i, k >> 6] |= np.uint64(1) << np.uint64(k & 63)
+            lo = hi
+        return
+    buf = np.empty(2 * n, np.int64)
+    lo = 0
+    for hi in ends:
+        if hi <= lo:
+            lo = hi
+            continue
+        for k in range(lo, hi):
+            m = 0
+            for i in range(n):
+                a = r[i, k, 0]
+                c0 = r[i, k, 1]
+                if a >= 0 and c0 >= 0:
+                    ii = np.int64(i)
+                    buf[m] = (np.int64(a) << np.int64(32)) | ii
+                    buf[m + 1] = (np.int64(c0) << np.int64(32)) | ii
+                    m += 2
+            if m == 0:
+                continue
+            order = np.argsort(buf[:m], kind="mergesort")
+            k_word = k >> 6
+            k_bit = np.uint64(1) << np.uint64(k & 63)
+            s_idx = 0
+            while s_idx < m:
+                allele = buf[order[s_idx]] >> np.int64(32)
+                e_idx = s_idx + 1
+                while e_idx < m and (buf[order[e_idx]] >> np.int64(32)) == allele:
+                    e_idx += 1
+                run_len = e_idx - s_idx
+                if run_len <= 3:
+                    t = s_idx
+                    while t < e_idx:
+                        key_t = buf[order[t]]
+                        samp = key_t & np.int64(0xFFFFFFFF)
+                        t2 = t + 1
+                        while t2 < e_idx and buf[order[t2]] == key_t:
+                            t2 += 1
+                        rm = run_len - 1 if (t2 - t) >= 2 else run_len
+                        if rm <= 1:
+                            rare1[samp, k_word] |= k_bit
+                        if rm < 3:
+                            rare3[samp, k_word] |= k_bit
+                        t = t2
+                s_idx = e_idx
+        lo = hi
+
+
 @kernel(overloads=OVERLOADS["directional.observations"], cache=True, nogil=True)
 def observations(r):
+    """Dense per-bin allele count table int32[B, K] (for direct observe() callers; _absence_core uses _fill_rarity_bits)."""
     n, b, _ = r.shape
     if b == 0 or n == 0:
         return np.zeros((b, 1), np.int32)
@@ -324,13 +483,13 @@ def _absence_core(d, r, ends, edges, base, trees, s):
         med[i] = np.median(row)
         best[i] = b_val
         second[i] = s_val
-    counts = observations(r)
     n_words = (b + 63) // 64
     rare1 = np.zeros((n, n_words), np.uint64)
     rare3 = np.zeros((n, n_words), np.uint64)
-    run_off = np.zeros(n + 1, np.int32)
+    _fill_rarity_bits(r, ends, rare1, rare3)
+    run_off = np.zeros(n + 1, np.int64)
     for i in range(n):
-        cnt = 0
+        cnt = np.int64(0)
         lo = 0
         for hi in ends:
             if hi <= lo:
@@ -344,23 +503,12 @@ def _absence_core(d, r, ends, edges, base, trees, s):
                 if a < 0 or c0 < 0:
                     sa = np.int16(-1)
                     sb = np.int16(-1)
+                elif a <= c0:
+                    sa = a
+                    sb = c0
                 else:
-                    if a <= c0:
-                        sa = a
-                        sb = c0
-                    else:
-                        sa = c0
-                        sb = a
-                    if sa == sb:
-                        rm = counts[k, sa] - 1
-                    else:
-                        ca = counts[k, sa]
-                        cb = counts[k, sb]
-                        rm = ca if ca < cb else cb
-                    if rm <= 1:
-                        rare1[i, k >> 6] |= np.uint64(1) << np.uint64(k & 63)
-                    if rm < 3:
-                        rare3[i, k >> 6] |= np.uint64(1) << np.uint64(k & 63)
+                    sa = c0
+                    sb = a
                 if k == lo or sa != pa or sb != pb:
                     cnt += 1
                     pa = sa

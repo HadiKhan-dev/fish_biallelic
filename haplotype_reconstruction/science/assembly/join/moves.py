@@ -19,8 +19,10 @@ from __future__ import annotations
 import numpy as np
 
 from ..parameters import IMPROVEMENT_ABSOLUTE, IMPROVEMENT_RELATIVE
-from .certify import structural_bounds
+from .certify import _KEPT_BOUNDS_BYTES, structural_bounds
 from .objective import column_sums
+from .splice import splice_scores_selected
+from .splice import splice_totals as compute_splice_totals
 
 KINDS = ("replace", "local", "onesided", "splice", "birth")
 REPLACE, LOCAL, ONESIDED, SPLICE, BIRTH = range(5)
@@ -58,6 +60,7 @@ class Moves:
         self._count = 0
         self.pool_paths = np.zeros((0, self.rows.shape[1]), dtype=np.int64)
         self.pool_births = False
+        self.pool_slots: np.ndarray | None = None
         self.pool_moves = 0
 
     def _add_paths(self, paths):
@@ -74,42 +77,68 @@ class Moves:
         if not count:
             return
         arrays = [
-            np.broadcast_to(np.asarray(value, dtype=np.int64), (count,)).copy()
+            value
+            if isinstance(value, np.ndarray)
+            and value.dtype == np.int64
+            and value.shape == (count,)
+            and value.flags.c_contiguous
+            and value.flags.writeable
+            else np.broadcast_to(np.asarray(value, dtype=np.int64), (count,)).copy()
             for value in (kind, first_removed, second_removed, first_new, second_new, size_change)
         ]
         self._parts.append((arrays, np.asarray(canonical, dtype=np.int64).reshape(count, 5)))
         self._count += count
 
-    def add_pool(self, pool, pool_offset=0):
+    def add_pool(self, pool, pool_offset=0, slots=None, *, include_births: bool | None = None):
         """birth(c) and replace(f, c) for every pool path c not in the panel.
 
-        Must be the first part added. Returns the number of pool paths tested.
+        slots: if given, emit replacements only for these panel rows (sorted ascending) and omit
+        birth moves by default unless ``include_births=True``. Must be the first part added.
+        Returns the number of eligible pool paths tested.
         """
         k, blocks = self.rows.shape
         pool = np.asarray(pool, dtype=np.int64).reshape(-1, blocks)
         eligible = np.flatnonzero(self._members(pool) < 0)
         if not len(eligible):
             return 0
+        if slots is None:
+            kept_slots = np.arange(k, dtype=np.int64)
+        else:
+            if isinstance(slots, np.ndarray) and slots.dtype == np.bool_:
+                raise TypeError("slots must contain integer panel indices, not booleans")
+            slot_list = []
+            for s in slots:
+                if isinstance(s, (bool, np.bool_)):
+                    raise TypeError("slots must contain integer panel indices, not booleans")
+                slot_list.append(int(s))
+            kept_slots = np.flatnonzero(np.isin(np.arange(k), slot_list)).astype(np.int64, copy=False)
+        births = (k + 1 <= self.capacity) and ((slots is None) if include_births is None else bool(include_births))
+        self.pool_births = births
+        self.pool_slots = None if slots is None else kept_slots
+        group = len(kept_slots) + int(births)
+        if not group:
+            self.pool_paths = np.zeros((0, blocks), dtype=np.int64)
+            self.pool_moves = 0
+            return len(eligible)
         eligible = eligible[np.lexsort(pool[eligible][:, ::-1].T)]
         paths = np.ascontiguousarray(pool[eligible])
         self.pool_paths = paths
-        self.pool_births = births = k + 1 <= self.capacity
-        group = k + int(births)
         shape = (len(eligible), group)
-        kind = np.full(shape, REPLACE)
-        first_removed = np.full(shape, -1)
+        kind = np.full(shape, REPLACE, dtype=np.int64)
+        first_removed = np.full(shape, -1, dtype=np.int64)
         change = np.zeros(shape, dtype=np.int64)
         canonical = np.full(shape + (5,), -1, dtype=np.int64)
         canonical[..., 4] = (pool_offset + eligible)[:, None]
         columns = slice(1, None) if births else slice(None)
-        first_removed[:, columns] = np.arange(k)[None, :]
-        canonical[:, columns, 0] = REPLACE
-        canonical[:, columns, 1] = np.arange(k)[None, :]
+        if len(kept_slots):
+            first_removed[:, columns] = kept_slots[None, :]
+            canonical[:, columns, 0] = REPLACE
+            canonical[:, columns, 1] = kept_slots[None, :]
         if births:
             kind[:, 0] = BIRTH
             change[:, 0] = 1
             canonical[:, 0, 0] = BIRTH
-        path_index = self._add_paths(paths) + np.arange(len(eligible))
+        path_index = self._add_paths(paths) + np.arange(len(eligible), dtype=np.int64)
         self._add(
             kind.ravel(),
             first_removed.ravel(),
@@ -186,7 +215,12 @@ class Moves:
 
     def finish(self):
         self.kernel_moves = self._count
-        if self._parts:
+        if len(self._parts) == 1:
+            arrays, canonical = self._parts[0]
+            for position, name in enumerate(self._FIELDS):
+                setattr(self, name, arrays[position])
+            self.canonical = canonical
+        elif self._parts:
             for position, name in enumerate(self._FIELDS):
                 setattr(self, name, np.concatenate([arrays[position] for arrays, _ in self._parts]))
             self.canonical = np.concatenate([canonical for _, canonical in self._parts])
@@ -194,9 +228,12 @@ class Moves:
             for name in self._FIELDS:
                 setattr(self, name, np.zeros(0, dtype=np.int64))
             self.canonical = np.zeros((0, 5), dtype=np.int64)
-        self.new_paths = (
-            np.concatenate(self._paths) if self._paths else np.zeros((0, self.rows.shape[1]), dtype=np.int64)
-        )
+        if len(self._paths) == 1:
+            self.new_paths = self._paths[0]
+        elif self._paths:
+            self.new_paths = np.concatenate(self._paths)
+        else:
+            self.new_paths = np.zeros((0, self.rows.shape[1]), dtype=np.int64)
         del self._parts, self._paths
         return self
 
@@ -228,25 +265,90 @@ def replaced_row(moves, move):
     return first
 
 
-def structural_move_bounds(forwards, moves, local_new, offsets, keep, limit=MOVES_PER_CHUNK):
+def structural_move_bounds(
+    forwards,
+    moves,
+    local_new,
+    offsets,
+    keep,
+    limit=MOVES_PER_CHUNK,
+    *,
+    splice_totals=None,
+    splice_wanted=None,
+    keep_splice=True,
+    max_kept_bytes: int = _KEPT_BOUNDS_BYTES,
+):
     """Summed bounds of the structural moves (local, onesided, splice) in move order, and the
     per-sample bounds of the moves whose sum keep(sums) retains ({position: vector}).
 
-    Moves are bounded by structural_bounds in groups of consecutive founders (the removed
-    row) holding at most ``limit`` moves where possible, so the per-sample values of one
-    group are held at a time."""
+    ``LOCAL`` and ``ONESIDED`` moves are bounded by :func:`structural_bounds` in groups of
+    consecutive founders (the removed row) holding at most ``limit`` moves where possible, so
+    the per-sample values of one group are held at a time. ``SPLICE`` moves are routed once
+    (outside founder chunking) to exact prefix+suffix suffix-exchange totals via :mod:`.splice`
+    in O(N m K^2 + N B |wanted| K^2) time and O(B K^2) working RAM."""
     lo, hi = moves.pool_moves, moves.kernel_moves
     result = np.empty(hi - lo)
     kept = {}
     if hi <= lo:
         return result, kept
+    kept_limit = max(0, int(max_kept_bytes))
+    kept_bytes = 0
+    vec_bytes = 8 * max(1, forwards.forward.shape[0])
     k, blocks = forwards.rows.shape
     kind = moves.kind[lo:hi]
     founder = moves.first_removed[lo:hi]
     partner = moves.canonical[lo:hi, 2]
     position = moves.canonical[lo:hi, 3]
     offsets = np.ascontiguousarray(offsets, dtype=np.int64)
-    per_founder = np.bincount(founder, minlength=k)
+    sp_mask = kind == SPLICE
+    sp_pos = np.flatnonzero(sp_mask)
+    if len(sp_pos):
+        sp_f = founder[sp_pos].astype(np.int64, copy=False)
+        sp_g = partner[sp_pos].astype(np.int64, copy=False)
+        sp_cuts = position[sp_pos] - 1
+        sp_cols = sp_f * (2 * k - sp_f - 1) // 2 + sp_g - sp_f - 1
+        g_last = (
+            np.ascontiguousarray(forwards.forward[:, forwards.total_bins - 1], dtype=np.float64)
+            if forwards.total_bins > 0
+            else None
+        )
+        if splice_totals is None:
+            table = compute_splice_totals(
+                forwards.layout, forwards.rows, forwards.penalty, g_last=g_last, wanted=splice_wanted
+            )
+        else:
+            table = splice_totals
+        sp_sums = table[sp_cuts, sp_cols]
+        result[sp_pos] = sp_sums
+        if keep_splice:
+            room = max(0, (kept_limit - kept_bytes) // vec_bytes)
+            want = np.flatnonzero(keep(sp_sums))[:room] if room > 0 else np.empty(0, dtype=np.int64)
+            if len(want):
+                if splice_totals is not None and splice_wanted is not None:
+                    fin = want[np.isfinite(sp_sums[want])]
+                    sel_wanted = np.zeros(k, dtype=np.bool_)
+                    if len(fin):
+                        sel_wanted[sp_f[fin]] = True
+                        sel_wanted[sp_g[fin]] = True
+                else:
+                    sel_wanted = splice_wanted
+                selected = splice_scores_selected(
+                    forwards.layout,
+                    forwards.rows,
+                    forwards.penalty,
+                    sp_cuts[want],
+                    sp_cols[want],
+                    g_last=g_last,
+                    wanted=sel_wanted,
+                )
+                for idx, pos in enumerate(sp_pos[want].tolist()):
+                    kept[int(pos)] = selected[:, idx].copy()
+                    kept_bytes += vec_bytes
+    lo_mask = ~sp_mask
+    if not np.any(lo_mask):
+        return result, kept
+    per_founder = np.bincount(founder[lo_mask], minlength=k)
+    empty_splice = np.full((k, k, blocks), -1, dtype=np.int64)
     start = 0
     while start < k:
         stop = start + 1
@@ -254,14 +356,14 @@ def structural_move_bounds(forwards, moves, local_new, offsets, keep, limit=MOVE
         while stop < k and size + per_founder[stop] <= limit:
             size += per_founder[stop]
             stop += 1
-        chosen = np.flatnonzero((founder >= start) & (founder < stop))
+        chosen = np.flatnonzero(lo_mask & (founder >= start) & (founder < stop))
         start = stop
         if not len(chosen):
             continue
         columns = np.arange(len(chosen))
         group_kind = kind[chosen]
         active = np.zeros(k, dtype=np.bool_)
-        active[founder[chosen][group_kind != SPLICE]] = True
+        active[founder[chosen]] = True
         local = group_kind == LOCAL
         moves_local = np.ascontiguousarray(
             np.stack(
@@ -278,9 +380,6 @@ def structural_move_bounds(forwards, moves, local_new, offsets, keep, limit=MOVE
         onesided = np.full((k, k, blocks), -1, dtype=np.int64)
         mask = group_kind == ONESIDED
         onesided[founder[chosen][mask], partner[chosen][mask], position[chosen][mask]] = columns[mask]
-        splice = np.full((k, k, blocks), -1, dtype=np.int64)
-        mask = group_kind == SPLICE
-        splice[founder[chosen][mask], partner[chosen][mask], position[chosen][mask]] = columns[mask]
         values = structural_bounds(
             *forwards.layout.arrays(),
             forwards.rows,
@@ -295,13 +394,16 @@ def structural_move_bounds(forwards, moves, local_new, offsets, keep, limit=MOVE
             active,
             moves_local,
             onesided,
-            splice,
+            empty_splice,
             len(chosen),
         )
         sums = column_sums(values)
         result[chosen] = sums
         for column in np.flatnonzero(keep(sums)).tolist():
+            if kept_bytes + vec_bytes > kept_limit:
+                break
             kept[int(chosen[column])] = values[:, column].copy()
+            kept_bytes += vec_bytes
     return result, kept
 
 
@@ -316,7 +418,9 @@ def improvement_cutoff(current_score: float) -> tuple[float, float]:
     return max(IMPROVEMENT_ABSOLUTE, IMPROVEMENT_RELATIVE * scale), _BOUND_RELATIVE * scale
 
 
-def lower_bounds(moves, forwards, likelihood, to_local, offsets, replaced=None):
+def lower_bounds(
+    moves, forwards, likelihood, to_local, offsets, replaced=None, *, splice_totals=None, include_flat: bool = False
+):
     """Lower bound of every move's change of the join score -2 LL: -2 (sum_s U_s - LL(P)).
 
     to_local maps paths to emission rows (int64 arrays); offsets are the first bin of every
@@ -324,26 +428,61 @@ def lower_bounds(moves, forwards, likelihood, to_local, offsets, replaced=None):
     size is decided by the count step. Also returns the per-sample bounds of every move
     best_improvement's exclusion test keeps ({move: vector}), with which the exact scores skip
     samples. replaced: bound only the replacements of these panel rows
-    (PanelForwards.pool_bounds); the caller excludes the others."""
+    (PanelForwards.pool_bounds); the caller excludes the others. splice_totals: optional
+    precomputed exact ``(B - 1, K(K - 1)/2)`` splice sums from :func:`splice.splice_totals`
+    (when supplied, per-sample splice vectors are omitted from ``sample_bounds``).
+    include_flat: also retain per-sample bounds (up to the kept-bounds byte cap) for flat
+    survivors in ``(-threshold + bound_eps, +bound_eps]`` when observing plateau neighbors."""
     totals = np.empty(len(moves))
     likelihood = float(likelihood)
     threshold, bound_eps = improvement_cutoff(-2.0 * likelihood)
+    keep_cutoff = bound_eps if include_flat else -threshold + bound_eps
 
     def keep(sums):
-        return -2.0 * (sums - likelihood) <= -threshold + bound_eps
+        return -2.0 * (sums - likelihood) <= keep_cutoff
 
     sample_bounds = {}
     pool = moves.pool_moves
     if pool:
-        values, kept = forwards.pool_bounds(to_local(moves.pool_paths), offsets, keep, replaced)
-        group = values.shape[1] - (0 if moves.pool_births else 1)
-        shift = 0 if moves.pool_births else 1
-        totals[:pool] = (values if moves.pool_births else values[:, 1:]).ravel()
-        for (path, column), vector in kept.items():
-            sample_bounds[path * group + column - shift] = vector
+        pool_slots = getattr(moves, "pool_slots", None)
+        if pool_slots is None:
+            pool_replaced = replaced
+        elif replaced is None:
+            pool_replaced = pool_slots
+        else:
+            allowed = {int(slot) for slot in replaced}
+            pool_replaced = [int(f) for f in pool_slots.tolist() if int(f) in allowed]
+        values, kept = forwards.pool_bounds(to_local(moves.pool_paths), offsets, keep, pool_replaced)
+        if pool_slots is None:
+            group = values.shape[1] - (0 if moves.pool_births else 1)
+            shift = 0 if moves.pool_births else 1
+            totals[:pool] = (values if moves.pool_births else values[:, 1:]).ravel()
+            for (path, column), vector in kept.items():
+                sample_bounds[path * group + column - shift] = vector
+        else:
+            offset = 1 if moves.pool_births else 0
+            cols = (
+                np.concatenate((np.zeros(1, dtype=np.int64), pool_slots + 1))
+                if moves.pool_births
+                else (pool_slots + 1)
+            )
+            group = len(cols)
+            totals[:pool] = values[:, cols].ravel()
+            slot_pos = {int(f) + 1: offset + pos for pos, f in enumerate(pool_slots.tolist())}
+            for (path, column), vector in kept.items():
+                mapped = slot_pos.get(column)
+                if mapped is not None:
+                    sample_bounds[path * group + mapped] = vector
     if moves.kernel_moves > pool:
         totals[pool : moves.kernel_moves], kept = structural_move_bounds(
-            forwards, moves, to_local(moves.new_paths), offsets, keep
+            forwards,
+            moves,
+            to_local(moves.new_paths),
+            offsets,
+            keep,
+            splice_totals=splice_totals,
+            splice_wanted=replaced,
+            keep_splice=splice_totals is None,
         )
         for position, vector in kept.items():
             sample_bounds[pool + position] = vector
@@ -353,7 +492,20 @@ def lower_bounds(moves, forwards, likelihood, to_local, offsets, replaced=None):
 
 
 def best_improvement(
-    bounds, canonical, materialize, score, current_score, *, signature, admissible, reach=0.0, choose=None, observe=None
+    bounds,
+    canonical,
+    materialize,
+    score,
+    current_score,
+    *,
+    signature,
+    admissible,
+    reach=0.0,
+    choose=None,
+    observe=None,
+    max_scores=None,
+    max_flat_scores=None,
+    caps=None,
 ):
     """Best-first exact scoring of the moves a bound cannot exclude.
 
@@ -391,31 +543,49 @@ def best_improvement(
     seen = {}
     best_change = None
     scored = 0
+    flat_scored = 0
+    improve_cut = -threshold + bound_eps
     for move in order.tolist():
         if best_change is None:
             limit = 0.0 if observe is not None else -threshold
         else:
             limit = min(-threshold, best_change + reach)
-        if bounds[move] > limit + bound_eps:
+        bound = bounds[move]
+        if bound > limit + bound_eps:
+            break
+        is_flat = bound > improve_cut
+        # Survivors are sorted ascending by bound, so every improving-eligible move runs before any flat move;
+        # breaking on the flat cap never skips an improving-eligible move, and breaking on max_scores preserves
+        # the best strictly improving move already discovered.
+        if is_flat and max_flat_scores is not None and flat_scored >= max_flat_scores:
+            if caps is not None:
+                caps["flat"] = True
+            break
+        if max_scores is not None and scored >= max_scores:
+            if caps is not None:
+                caps["flat" if is_flat else "scores"] = True
             break
         panel = materialize(move)
         key = signature(panel)
         canon = tuple(int(x) for x in canonical[move])
-        # Admissibility depends on the changed-slot witness, not just the panel.
+        entry = seen.get(key)
+        # An already-admissible panel whose recorded witness has an earlier (or equal) canonical key
+        # needs neither re-checking nor updating; admissibility is checked only for unseen panels or
+        # strictly earlier canonical witnesses so an inadmissible witness can never overwrite a valid one.
+        if entry is not None and canon >= entry[1]:
+            continue
         if not admissible(panel):
             continue
-        entry = seen.get(key)
         if entry is not None:
-            # The same panel (same paths with multiplicity) from an earlier move
-            # in canonical order: keep that move's description and path order.
-            if canon < entry[1]:
-                entry[1] = canon
-                entry[2] = move
-                if entry[3] is not None:
-                    entry[3] = panel
+            entry[1] = canon
+            entry[2] = move
+            if entry[3] is not None:
+                entry[3] = panel
             continue
         exact_score, payload = score(panel, move)
         scored += 1
+        if is_flat:
+            flat_scored += 1
         if observe is not None:
             observe(panel, float(exact_score), payload)
         change = float(exact_score) - float(current_score)

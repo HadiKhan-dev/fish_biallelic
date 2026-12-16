@@ -12,104 +12,34 @@ from dataclasses import dataclass, field
 class BudgetConstants:
     """Frozen scaling and normalization constants for budget pedigree feature builders and guards."""
 
-    h_scale: float = field(
-        default=10.0,
-        metadata={
-            "provenance": "PD18; rational scaling h / (h + h_scale) keeps contig and component counts bounded in [0, 1).",
-            "units": "contigs",
-        },
-    )
-    b_scale: float = field(
-        default=200.0,
-        metadata={
-            "provenance": "PD18; rational scaling b / (b + b_scale) keeps genome bin counts bounded in [0, 1).",
-            "units": "bins",
-        },
-    )
-    corrob_scale: float = field(
-        default=4.0,
-        metadata={
-            "provenance": "PD18; rational scaling cnt / (cnt + corrob_scale) bounds local family corroboration GBDT inputs.",
-            "units": "samples",
-        },
-    )
-    volatility_run_scale: float = field(
-        default=3.0,
-        metadata={
-            "provenance": "PD18; exponential run-length decay scale in mirror-symmetric directional volatility.",
-            "units": "bins",
-        },
-    )
-    exposure_reference_peers: float = field(
-        default=19.0,
-        metadata={
-            "provenance": "PD18; reference peer count (N_ref - 1 at N_ref = 20) anchoring N-invariant mean-pair exposure.",
-            "units": "samples",
-        },
-    )
-    generation_scale: float = field(
-        default=0.30 / 19.0,
-        metadata={
-            "provenance": "PD18; N-invariant generation-gap withholding scale in competition.withhold.",
-            "units": "dimensionless",
-        },
-    )
-    set_unexplained_scale: float = field(
-        default=0.16 / 19.0,
-        metadata={
-            "provenance": "PD18; N-invariant unexplained-exposure scale for second-parent-set risk inflation.",
-            "units": "dimensionless",
-        },
-    )
-    set_unexplained_weight: float = field(
-        default=3.0 * 19.0,
-        metadata={
-            "provenance": "PD18; N-invariant exponential decay rate for unexplained exposure in second-parent-set scoring.",
-            "units": "dimensionless",
-        },
-    )
-    reuse_scale: float = field(
-        default=0.45,
-        metadata={
-            "provenance": "PD18; per-donor intact-copy reuse penalty scale.",
-            "units": "dimensionless",
-        },
-    )
-    flat_reuse_weight: float = field(
-        default=11.0,
-        metadata={
-            "provenance": "PD18; flat-donor interaction weight for per-donor reuse downweighting.",
-            "units": "dimensionless",
-        },
-    )
-    overlap_weight: float = field(
-        default=18.0,
-        metadata={
-            "provenance": "PD18; normalized sibling-overlap weight in single.evidence.",
-            "units": "dimensionless",
-        },
-    )
-    flat_reference_samples: float = field(
-        default=16.0,
-        metadata={
-            "provenance": "PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass.",
-            "units": "samples",
-        },
-    )
-    diffuse_scale: float = field(
-        default=0.25,
-        metadata={
-            "provenance": "PD18; Herfindahl dominance concentration scale in postgraph link scoring.",
-            "units": "dimensionless",
-        },
-    )
-    panel_mass_scale: float = field(
-        default=2.0 / 19.0,
-        metadata={
-            "provenance": "PD18; normalized cohort support scale in uncertainty.account_for_noise.",
-            "units": "dimensionless",
-        },
-    )
+    h_scale: float = field(default=10.0, metadata={"units": "contigs",
+        "provenance": "PD18; rational scaling h / (h + h_scale) keeps contig and component counts bounded in [0, 1)."})
+    b_scale: float = field(default=200.0, metadata={"units": "bins",
+        "provenance": "PD18; rational scaling b / (b + b_scale) keeps genome bin counts bounded in [0, 1)."})
+    corrob_scale: float = field(default=4.0, metadata={"units": "samples", "provenance": (
+        "PD18; rational scaling cnt / (cnt + corrob_scale) bounds local family corroboration GBDT inputs.")})
+    volatility_run_scale: float = field(default=3.0, metadata={"units": "bins",
+        "provenance": "PD18; exponential run-length decay scale in mirror-symmetric directional volatility."})
+    exposure_reference_peers: float = field(default=19.0, metadata={"units": "samples",
+        "provenance": "PD18; reference peer count (N_ref - 1 at N_ref = 20) anchoring N-invariant mean-pair exposure."})
+    generation_scale: float = field(default=0.30 / 19.0, metadata={"units": "dimensionless",
+        "provenance": "PD18; N-invariant generation-gap withholding scale in competition.withhold."})
+    set_unexplained_scale: float = field(default=0.16 / 19.0, metadata={"units": "dimensionless",
+        "provenance": "PD18; N-invariant unexplained-exposure scale for second-parent-set risk inflation."})
+    set_unexplained_weight: float = field(default=3.0 * 19.0, metadata={"units": "dimensionless", "provenance": (
+        "PD18; N-invariant exponential decay rate for unexplained exposure in second-parent-set scoring.")})
+    reuse_scale: float = field(default=0.45, metadata={"units": "dimensionless",
+        "provenance": "PD18; per-donor intact-copy reuse penalty scale."})
+    flat_reuse_weight: float = field(default=11.0, metadata={"units": "dimensionless",
+        "provenance": "PD18; flat-donor interaction weight for per-donor reuse downweighting."})
+    overlap_weight: float = field(default=18.0, metadata={"units": "dimensionless",
+        "provenance": "PD18; normalized sibling-overlap weight in single.evidence."})
+    flat_reference_samples: float = field(default=16.0, metadata={"units": "samples",
+        "provenance": "PD18; reference cohort size mapping mean donor flatness to N-invariant effective flat mass."})
+    diffuse_scale: float = field(default=0.25, metadata={"units": "dimensionless",
+        "provenance": "PD18; Herfindahl dominance concentration scale in postgraph link scoring."})
+    panel_mass_scale: float = field(default=2.0 / 19.0, metadata={"units": "dimensionless",
+        "provenance": "PD18; normalized cohort support scale in uncertainty.account_for_noise."})
 
 
 BUDGET_CONSTANTS = BudgetConstants()
@@ -196,5 +126,10 @@ KIND_ZERO: int = 1  # zero sequenced parents (M0)
 KIND_SINGLE: int = 2  # exactly one sequenced parent named (M1)
 KIND_PARTIAL: int = 3  # one sequenced parent named, second parent left open
 
-# Packaged fitted-model `.npz` schema version (v2 embeds schema_version, n_features, feature_names).
-MODEL_SCHEMA_VERSION: int = 2
+# Packaged fitted-model `.npz` schema version (v3 prunes globally zero-split features; embeds schema_version, n_features, feature_names).
+MODEL_SCHEMA_VERSION: int = 3
+
+# Maximum candidate parents per focal sample scored in the phase-2 trio scan of ``budget.scan.scan``
+# (top half by oriented compatibility, remaining slots up to the cap by unoriented single-parent rate).
+# Exact whenever ``N - 1 <= TRIO_SCAN_CANDIDATE_CAP``; bounds trio scoring to ``O(N * M^2 * ceil(B_red / 64))``.
+TRIO_SCAN_CANDIDATE_CAP: int = 128

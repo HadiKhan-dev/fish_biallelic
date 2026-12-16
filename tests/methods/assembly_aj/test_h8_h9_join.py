@@ -20,7 +20,6 @@ from haplotype_reconstruction.science.assembly.hierarchy.costs import batch_memo
 from haplotype_reconstruction.science.assembly.join.certify import PanelForwards, move_bounds, structural_bounds
 from haplotype_reconstruction.science.assembly.join.emissions import (
     as_penalties,
-    base_switch_penalties,
     binned_emissions,
     length_factor,
     morgan_bin_count_bound,
@@ -42,7 +41,7 @@ from haplotype_reconstruction.science.assembly.join.objective import (
     painting,
     panel_scores,
 )
-from haplotype_reconstruction.science.assembly.join.pair_segments import pair_segment_dp, regions
+from haplotype_reconstruction.science.assembly.join.pair_segments import interval_values, pair_segment_dp
 from haplotype_reconstruction.science.assembly.join.proposals import (
     block_restart_scores,
     candidate_novelty,
@@ -55,7 +54,7 @@ from haplotype_reconstruction.science.assembly.parameters import (
     JoinParameters,
     LinkerParameters,
 )
-from haplotype_reconstruction.science.shared.copying import COPYING_RATE, RESET_PROBABILITY_FLOOR, switch_cost
+from haplotype_reconstruction.science.shared.copying import RESET_PROBABILITY_FLOOR, switch_cost
 from tests.methods.assembly_aj._builders import design, pair_index, random_layout, run_join, search_for, viterbi
 from tests.methods.assembly_aj.test_aj01_aj04_join_objective import component
 
@@ -93,7 +92,6 @@ def _brute_force_excluded_viterbi(
 def _brute_force_mate_hmm(layout, local: np.ndarray, candidate: np.ndarray, penalties: np.ndarray) -> np.ndarray:
     """Reference mate-HMM score: one strand fixed on ``candidate``, mate switching among panel rows + candidate."""
     k, blocks = local.shape
-    samples = layout.samples
     pen = as_penalties(penalties, layout.total_bins)
     dp = None
     global_t = 0
@@ -518,13 +516,17 @@ def test_all_six_join_modules_match_brute_force_viterbi(mode):
         rep_scores, _ = forwards.replacement_scores(f, pool[0], trial, removal)
         assert_allclose(rep_scores, viterbi(layout, trial, penalties), **DP_TOL)
 
-    # Direct pair_segments.regions check on every pair
+    # Direct pair_segments.interval_values check on pair exclusions (regions retired by J-EXACT).
     qa = np.array([0, 1, 2], dtype=np.int64)
     qb = np.array([3, 4, 5], dtype=np.int64)
-    seg = regions(*layout.arrays(), rows, penalties, 0, qa, qb)
+    p_first, p_second = pair_lists(np.ones(k, np.bool_))
+    weights = rng.normal(0.0, 2.0, size=len(p_first))
+    iv_out = np.empty(len(qa), dtype=np.float64)
+    interval_values(weights, p_first, p_second, qa, qb, iv_out)
     for idx in range(len(qa)):
-        kept_rows = np.delete(rows, [int(qa[idx]), int(qb[idx])], axis=0)
-        assert_allclose(seg[-1, idx], viterbi(layout, kept_rows, penalties)[0], **DP_TOL)
+        a_i, b_i = int(qa[idx]), int(qb[idx])
+        keep_z = (p_first != a_i) & (p_second != a_i) & (p_first != b_i) & (p_second != b_i)
+        assert_allclose(iv_out[idx], float(weights[keep_z].max()), **DP_TOL)
 
     # 4) proposals: block_restart_scores >= prefix_scores, candidate_novelty == brute-force mate-HMM
     offsets = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
@@ -588,9 +590,10 @@ def test_structural_and_replace_bounds_match_move_bounds_under_wild_asymmetric_p
     moves.add_structural(layout.founders.tolist())
     moves.finish()
 
-    # 1) structural_bounds == move_bounds for EVERY local, onesided, and splice move (per-sample exactness)
+    # 1) structural_bounds: local/onesided match move_bounds; splice matches exact splice_scores and <= move_bounds
     keep_all = lambda sums: np.ones(len(sums), dtype=bool)  # noqa: E731
     _, struct_per_sample = structural_move_bounds(forwards, moves, moves.new_paths, offsets, keep_all)
+    sp_table = splice_scores(layout, rows, penalties)
     checked_kinds = {LOCAL: 0, ONESIDED: 0, SPLICE: 0}
     lo = moves.pool_moves
     for pos, vec in struct_per_sample.items():
@@ -620,7 +623,13 @@ def test_structural_and_replace_bounds_match_move_bounds_under_wild_asymmetric_p
             b,
             sample_ids,
         )
-        assert_allclose(vec, direct, **DP_TOL)
+        if kind == SPLICE:
+            cut = int(moves.canonical[move, 3])
+            sp_ref = sp_table[:, cut - 1, pair_column(k, a, b)]
+            assert_allclose(vec, sp_ref, **DP_TOL)
+            assert np.all(vec <= direct + 2.5e-10 * (1.0 + np.abs(direct)))
+        else:
+            assert_allclose(vec, direct, **DP_TOL)
         checked_kinds[kind] += 1
     assert all(count > 0 for count in checked_kinds.values())
 
@@ -722,11 +731,13 @@ def test_p6a_structural_bounds_exhaustive_move_bounds_parity(k, founders_blk, bi
     gap_chunked = float(chunked_sums[c_ord[0]] - chunked_sums[c_ord[1]])
     assert_allclose(gap_chunked, gap_unchunked, **DP_TOL)
 
-    # Exhaustive per-sample move_bounds verification across every structural move.
+    # Exhaustive per-sample verification: local/onesided == move_bounds; splice == splice_scores <= move_bounds.
+    sp_table = splice_scores(layout, rows, penalties)
     ref_sums = np.empty(n_moves, dtype=np.float64)
     lo = moves.pool_moves
     for pos in range(n_moves):
         mv = lo + pos
+        kind = int(moves.kind[mv])
         a = int(moves.first_removed[mv])
         b = int(moves.second_removed[mv])
         n1 = int(moves.first_new[mv])
@@ -751,12 +762,19 @@ def test_p6a_structural_bounds_exhaustive_move_bounds_parity(k, founders_blk, bi
             b,
             sample_ids,
         )
-        # Prefix+suffix reassociation vs forward-only move_bounds agrees within DP_TOL.
-        assert_allclose(chunked_per[pos], direct, **DP_TOL)
-        ref_sums[pos] = float(direct.sum())
+        if kind == SPLICE:
+            cut = int(moves.canonical[mv, 3])
+            sp_ref = sp_table[:, cut - 1, pair_column(k, a, b)]
+            assert_allclose(chunked_per[pos], sp_ref, **DP_TOL)
+            assert np.all(chunked_per[pos] <= direct + 2.5e-10 * (1.0 + np.abs(direct)))
+            ref_sums[pos] = float(sp_ref.sum())
+        else:
+            # Prefix+suffix reassociation vs forward-only move_bounds agrees within DP_TOL.
+            assert_allclose(chunked_per[pos], direct, **DP_TOL)
+            ref_sums[pos] = float(direct.sum())
 
     r_ord = np.argsort(-ref_sums, kind="stable")
-    # Exact winner and exact second-best match exhaustive move_bounds, and top-2 gap agrees within DP_TOL.
+    # Exact winner and exact second-best match reference, and top-2 gap agrees within DP_TOL.
     assert int(c_ord[0]) == int(r_ord[0])
     assert int(c_ord[1]) == int(r_ord[1])
     gap_ref = float(ref_sums[r_ord[0]] - ref_sums[r_ord[1]])
@@ -802,13 +820,14 @@ def test_p6a_structural_bounds_zero_local_moves_and_partial_tables():
         sp_tab,
         4,
     )
+    sp_table = splice_scores(layout, rows, penalties)
     expected_specs = [
-        (np.array([[0, 1, 1]], np.int64), 0, -1),
-        (np.array([[2, 2, 3]], np.int64), 2, -1),
-        (np.array([[0, 0, 1], [1, 1, 0]], np.int64), 0, 1),
-        (np.array([[1, 3, 3], [3, 1, 1]], np.int64), 1, 3),
+        (np.array([[0, 1, 1]], np.int64), 0, -1, None),
+        (np.array([[2, 2, 3]], np.int64), 2, -1, None),
+        (np.array([[0, 0, 1], [1, 1, 0]], np.int64), 0, 1, 2),
+        (np.array([[1, 3, 3], [3, 1, 1]], np.int64), 1, 3, 1),
     ]
-    for col, (nr, a, b) in enumerate(expected_specs):
+    for col, (nr, a, b, cut) in enumerate(expected_specs):
         ref = move_bounds(
             *layout.arrays(),
             rows,
@@ -824,7 +843,11 @@ def test_p6a_structural_bounds_zero_local_moves_and_partial_tables():
             b,
             sample_ids,
         )
-        assert_allclose(got[:, col], ref, **DP_TOL)
+        if cut is not None:
+            assert_allclose(got[:, col], sp_table[:, cut - 1, pair_column(4, a, b)], **DP_TOL)
+            assert np.all(got[:, col] <= ref + 2.5e-10 * (1.0 + np.abs(ref)))
+        else:
+            assert_allclose(got[:, col], ref, **DP_TOL)
 
     # 2. Splice-only chunk (active all False, n_local == 0, onesided all -1)
     sp_only = np.full((4, 4, 3), -1, dtype=np.int64)
@@ -861,7 +884,8 @@ def test_p6a_structural_bounds_zero_local_moves_and_partial_tables():
         2,
         sample_ids,
     )
-    assert_allclose(got_sp[:, 0], ref_sp, **DP_TOL)
+    assert_allclose(got_sp[:, 0], sp_table[:, 0, pair_column(4, 0, 2)], **DP_TOL)
+    assert np.all(got_sp[:, 0] <= ref_sp + 2.5e-10 * (1.0 + np.abs(ref_sp)))
 
 
 @pytest.mark.method_unit("aj03")
@@ -1007,6 +1031,27 @@ def test_join_kernels_compile_only_declared_overloads():
             moves, forwards, float(panel_scores(layout, rows, pen).sum()), lambda x: np.asarray(x, np.int64), layout.offsets[:-1]
         )
     splice_scores(layout, rows, pen)
+    offs = np.ascontiguousarray(layout.offsets[:-1], dtype=np.int64)
+    structural_move_bounds(forwards, moves, moves.new_paths, offs, lambda sums: np.ones(len(sums), dtype=bool))
+    sp_tab = np.full((len(rows), len(rows), rows.shape[1]), -1, dtype=np.int64)
+    sp_tab[0, 1, 1] = 0
+    structural_bounds(
+        *layout.arrays(),
+        rows,
+        pen,
+        layout.total_bins,
+        forwards.forward,
+        forwards.index,
+        forwards.excluded,
+        forwards.second,
+        forwards.pairs,
+        offs,
+        np.zeros(len(rows), dtype=np.bool_),
+        np.zeros((0, 4), dtype=np.int64),
+        np.full((len(rows), len(rows), rows.shape[1]), -1, dtype=np.int64),
+        sp_tab,
+        1,
+    )
 
     first, second = pair_lists(np.ones(4, np.bool_))
     em = rng.normal(size=(5, len(first)))

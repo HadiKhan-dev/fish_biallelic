@@ -52,11 +52,13 @@ Invariant: Death precedes birth; bootstrap keys are shared, revisits freeze birt
 from __future__ import annotations
 
 import copy
-import re
+import math
 import threading
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -72,12 +74,12 @@ from ..count_rule.geometry import shadow_choices
 from ..count_rule.parameters import BIRTH_SETS
 from ..count_rule.shadow_family import SHADOW_PRIOR, shadow_family_decision
 from ..parameters import SPARSE_RELATIVE
-from .certify import PanelForwards
-from .diagnostics import append_event, ordered_refit_events
+from .certify import _BIRTH_CACHE_BYTES, _BIRTH_CHUNK, PanelForwards
+from .diagnostics import ordered_refit_events, record_family
 from .emissions import as_penalties
 from .moves import improves as _improves
-from .objective import column_sums, score_samples
-from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, SearchState, search_tie_policy
+from .objective import column_sums, panel_scores, score_samples
+from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, SearchState, choose_tie_order
 
 if TYPE_CHECKING:
     from ..count_rule.geometry import RowGeometry
@@ -88,6 +90,18 @@ if TYPE_CHECKING:
 # novelty flags; beyond it: recompute). Transient work (bootstrap draws while a decision resolves, copies returned
 # to the caller) and the search's own arrays are outside it.
 BIRTH_MEMO_BYTES = 256 << 20
+# Entry and byte caps on the shared refit_scores pure cache during duplicate-seed refits (beyond cap: recompute).
+_REFIT_SCORES_MAX = 4096
+_REFIT_SCORES_BYTES = 1 << 26
+# O(log K) per-call refit_seeds pass cap (never expected to bind on normal batches).
+_REFIT_SWEEP_BASE = 12
+_REFIT_SWEEP_PER_LOG = 4
+# O(1) cap on distinct settled seed endpoints routed to full PanelForwards + deletion():
+# top c plus whole cut tie class capped at 2 * c (keeps K distinct settled panels O(N m K^3 log K)).
+_SETTLE_ENDPOINT_CAP = 6
+# O(log K) cap on exact-scored novel birth survivors per birth() call (when none trigger early termination).
+_BIRTH_EXACT_CAP_BASE = 64
+_BIRTH_EXACT_CAP_PER_LOG = 16
 # Upper charges (bytes) of the memo's Python objects (CPython 3.14 sizes with margin; the memory probe checks
 # them against deep sizes): an object header (array, bytes, tuple, small record), one dict slot (key and value
 # references, index and growth slack), one sequence item, a float, a count-rule margin test (measured 1.5-1.6 KB),
@@ -106,6 +120,104 @@ def _test_record(test) -> dict:
     for name in ("top_samples", "top_differences", "top_shares"):
         record[name] = list(record[name])
     return record
+
+
+def _single_total(k: int, founder: int, scores: np.ndarray) -> np.ndarray:
+    """Length-k totals array with only ``founder`` populated by its sample-order sum (NaN elsewhere)."""
+    totals = np.full(k, np.nan, dtype=np.float64)
+    totals[founder] = float(column_sums(np.ascontiguousarray(scores, dtype=np.float64)[:, None])[0])
+    return totals
+
+
+def _unconditionally_pure(panel, novel: np.ndarray, pure: np.ndarray) -> list[int]:
+    """Indices in ``pure`` whose every cell is covered by novel (core) rows of ``panel``."""
+    core = np.flatnonzero(novel)
+    if not len(core):
+        return []
+    core_cover = count_geometry.covered_rows(np.asarray([panel[int(i)] for i in core], dtype=np.int64))
+    return [int(f) for f in pure if not count_geometry.has_novelty(panel[int(f)], core_cover)]
+
+
+def _safe_pure_drop_plan(
+    panel, ordered: list[int], step: int, class_of: Mapping[int, int] | None = None
+) -> tuple[list[int], list[int]]:
+    """Select up to ``step`` rows from ``ordered`` preserving every covered cell without splitting a
+    still-pure multi-member tie class past ``ordered[0]``; also return valid whole-class prefix lengths."""
+    max_drop = min(int(step), len(panel) - 1)
+    if max_drop <= 0 or not ordered:
+        return [], []
+    blocks = len(panel[0])
+    counts = [Counter(int(path[b]) for path in panel) for b in range(blocks)]
+    drop: list[int] = []
+    boundaries: list[int] = []
+    n = len(ordered)
+
+    def _can_drop_group(group: list[int]) -> bool:
+        if len(drop) + len(group) > max_drop:
+            return False
+        need: list[dict[int, int]] = [{} for _ in range(blocks)]
+        for f in group:
+            path = panel[f]
+            for b in range(blocks):
+                row = int(path[b])
+                nxt = need[b].get(row, 0) + 1
+                if counts[b][row] - nxt < 1:
+                    return False
+                need[b][row] = nxt
+        return True
+
+    def _commit(group: list[int]) -> None:
+        for f in group:
+            fi = int(f)
+            drop.append(fi)
+            path = panel[fi]
+            for b in range(blocks):
+                counts[b][int(path[b])] -= 1
+        boundaries.append(len(drop))
+
+    i = 0
+    while i < n and len(drop) < max_drop:
+        if class_of is None:
+            grp = [int(ordered[i])]
+            i += 1
+        else:
+            cid = class_of[int(ordered[i])]
+            j = i + 1
+            while j < n and class_of[int(ordered[j])] == cid:
+                j += 1
+            grp = [int(x) for x in ordered[i:j]]
+            i = j
+        if not drop:
+            # ordered[0] was already selected by choose_tie_order (including choose_panel on class 0).
+            first = grp[0]
+            if not _can_drop_group([first]):
+                continue
+            _commit([first])
+            rest = grp[1:]
+            if rest and len(drop) < max_drop:
+                still = [f for f in rest if all(counts[b][int(panel[f][b])] >= 2 for b in range(blocks))]
+                if still:
+                    if _can_drop_group(still):
+                        _commit(still)
+                    else:
+                        break
+        else:
+            still = [f for f in grp if all(counts[b][int(panel[f][b])] >= 2 for b in range(blocks))]
+            if not still:
+                continue
+            if _can_drop_group(still):
+                _commit(still)
+            else:
+                break
+    return drop, boundaries
+
+
+def _safe_pure_drop_batch(
+    panel, ordered: list[int], step: int, class_of: Mapping[int, int] | None = None
+) -> list[int]:
+    """Select up to ``step`` rows from ``ordered`` whose joint removal preserves every covered cell
+    and does not split a still-pure multi-member tie class past ``ordered[0]``."""
+    return _safe_pure_drop_plan(panel, ordered, step, class_of)[0]
 
 
 class PendingDecision:
@@ -333,36 +445,151 @@ class CountStep:
         """The tie-class winner of ``items`` by value(item) (descending; nats of the join log
         likelihood, quantum_kind's quantum at |scale|); inside a class link(item) (the batch linker's
         score, descending), then content(item)."""
-        items = list(items)
-        values = [float(value(item)) for item in items]
-        policy = search_tie_policy(kind, quantum_kind, self.tie_settings)
-        quantum = policy.quantum(scale)
-        contents = [content(item) for item in items]
-        result = ties.tie_classes(values, quantum, content=contents, descending=True, reverse=self.tie_settings.reverse)
-        with self._counts:
-            ties.add_decision(
-                self.tie_counter, kind, result, values, quantum, ties.motion(quantum_kind, scale), descending=True
-            )
-            if key is not None and self.label is not None and ties.census_enabled(sink=self.tie_settings.census):
-                ties.census(kind, f"{self.label}/{key}", [-v for v in values], sink=self.tie_settings.census)
-        links = None
-        if link is not None and self.linkage is not None and result.tied_winner:
-            links = [link(item) for item in items]
-        symmetric = (
-            tie_rules.symmetric_members(result, links, contents=contents, reverse=self.tie_settings.reverse)
-            if result.tied_winner
-            else []
+        ordered, _ = choose_tie_order(
+            kind,
+            items,
+            value,
+            content,
+            scale=scale,
+            tie_settings=self.tie_settings,
+            tie_counter=self.tie_counter,
+            lock=self._counts,
+            label=self.label,
+            key=key,
+            quantum_kind=quantum_kind,
+            link=link,
+            has_linkage=self.linkage is not None,
+            panel=panel,
+            choose_panel=self.choose_panel,
         )
-        if result.tied_winner and self.tie_counter is not None:
-            distinct_symmetric = bool(symmetric) and (
-                panel is None or len({tie_rules.panel_key(panel(items[i])) for i in symmetric}) > 1
-            )
-            with self._counts:
-                self.tie_counter.note(kind + ".symmetric", inside_tie=distinct_symmetric)
-        if symmetric and panel is not None and self.choose_panel is not None:
-            chosen = self.choose_panel(kind, [panel(items[i]) for i in symmetric], [values[i] for i in symmetric], key)
-            return items[symmetric[chosen]]
-        return items[tie_rules.linkage_order(result, links, contents, reverse=self.tie_settings.reverse)[0]]
+        return ordered[0]
+
+    def _order_deaths(self, panel, pool, totals, scale, key=None) -> tuple[list[int], ties.TieClasses]:
+        """Order candidate founder indices in ``pool`` using join_ll_wide tie classes."""
+        ordered, result = choose_tie_order(
+            "assembly.join_death",
+            pool.tolist(),
+            lambda f: totals[f],
+            lambda f: tie_rules.path_key(panel[f]),
+            scale=scale,
+            tie_settings=self.tie_settings,
+            tie_counter=self.tie_counter,
+            lock=self._counts,
+            label=self.label,
+            key=key,
+            quantum_kind="join_ll_wide",
+            link=lambda f: -self.linkage(panel[f]),
+            has_linkage=self.linkage is not None,
+            panel=lambda f: [path for i, path in enumerate(panel) if i != f],
+            choose_panel=self.choose_panel,
+        )
+        return [int(f) for f in ordered], result
+
+    def _choose_death(self, panel, pool, totals, scale, key=None) -> int:
+        """Select the founder index to delete from ``pool`` using join_ll_wide tie classes."""
+        return self._order_deaths(panel, pool, totals, scale, key)[0][0]
+
+    def _verified_pure_drop(
+        self, panel, pure, ordered, tc, forwards, base, removal, totals, step: int, *, allow_approx: bool = False
+    ) -> tuple[list[int], np.ndarray | None, bool]:
+        """Select a pure-mosaic batch proven identical in outcome to sequential 1-by-1 deletion.
+
+        Verifies disjoint single-cover ownership, exact joint additivity (and no subset cover on
+        uniquely owned samples), and that no remaining pure row can leapfrog a dropped row while still
+        pure, binary-halving along whole tie-class boundaries on any interaction. Beyond ``O(log K)``
+        rounds (``allow_approx=True``), commits a cell-cover-safe batch and flags ``used_approx=True``."""
+        if allow_approx:
+            drop, _ = _safe_pure_drop_plan(panel, ordered, step, None)
+            chosen = drop or [ordered[0]]
+            return chosen, None, len(chosen) > 1
+        pure_list = [int(f) for f in pure.tolist()]
+        class_of = {f: int(tc.classes[i]) for i, f in enumerate(pure_list)}
+        drop, boundaries = _safe_pure_drop_plan(panel, ordered, step, class_of)
+        if len(drop) <= 1:
+            return (drop or [ordered[0]]), None, False
+        base_arr = np.asarray(base, dtype=np.float64)
+        base_ll = float(np.sum(base_arr))
+        tol = SPARSE_RELATIVE * (1.0 + np.abs(base_arr))
+        tol_sum = float(np.sum(tol))
+        blocks = len(panel[0])
+        losses = np.maximum(0.0, base_arr[:, None] - removal)
+        hi_idx = len(boundaries) - 1
+        while hi_idx > 0:
+            m = boundaries[hi_idx]
+            cand = drop[:m]
+            cand_set = set(cand)
+            cand_scores = None
+            cov_mask = forwards.index[:, cand] >= 0
+            ok = not bool(np.any(np.sum(cov_mask, axis=1) > 1))
+            owner = np.full(len(base_arr), -1, dtype=np.int64)
+            if ok:
+                rest_panel = [path for i, path in enumerate(panel) if i not in cand_set]
+                cand_scores = panel_scores(self.layout, self.rows(rest_panel), self.penalty)
+                expected = base_arr.copy()
+                for j, d in enumerate(cand):
+                    s_d = np.flatnonzero(cov_mask[:, j])
+                    if len(s_d):
+                        expected[s_d] = removal[s_d, d]
+                        owner[s_d] = j
+                if np.any(cand_scores < expected - tol):
+                    ok = False
+            if ok and m >= 3:
+                for j, d in enumerate(cand):
+                    s_d = np.flatnonzero(owner == j).astype(np.int64, copy=False)
+                    if len(s_d):
+                        sub_set = cand_set - {d}
+                        sub_panel = [path for i, path in enumerate(panel) if i not in sub_set]
+                        with bounded_team(len(s_d)):
+                            keep_d = score_samples(*self.layout.arrays(), self.rows(sub_panel), self.penalty, s_d)
+                        if np.any(keep_d < base_arr[s_d] - tol[s_d]):
+                            ok = False
+                            break
+            if ok:
+                assert cand_scores is not None
+                cand_ll = float(np.sum(cand_scores))
+                q_margin = ties.quantum("join_ll_wide", max(abs(base_ll), abs(cand_ll))) + tol_sum
+                affected = np.flatnonzero(owner >= 0)
+                drop_loss = np.maximum(0.0, base_arr[affected] - cand_scores[affected]) if len(affected) else None
+                counts = [Counter(int(path[b]) for path in panel) for b in range(blocks)]
+                promoted_at: list[dict[int, int]] = [{} for _ in range(blocks)]
+                for step_j, d in enumerate(cand):
+                    path = panel[d]
+                    for b in range(blocks):
+                        row = int(path[b])
+                        counts[b][row] -= 1
+                        if counts[b][row] == 1 and row not in promoted_at[b]:
+                            promoted_at[b][row] = step_j
+                for x in pure_list:
+                    if x in cand_set:
+                        continue
+                    path_x = panel[x]
+                    first_prom = m
+                    for b in range(blocks):
+                        pj = promoted_at[b].get(int(path_x[b]))
+                        if pj is not None and pj < first_prom:
+                            first_prom = pj
+                    if first_prom == 0:
+                        continue
+                    ref_total = float(min(totals[d] for d in cand[: min(m, first_prom + 1)]))
+                    if drop_loss is None:
+                        ub = 0.0
+                    elif first_prom < m:
+                        sub_mask = owner[affected] < first_prom
+                        sub_aff = affected[sub_mask]
+                        ub = float(np.minimum(losses[sub_aff, x], drop_loss[sub_mask]).sum()) if len(sub_aff) else 0.0
+                    else:
+                        ub = float(np.minimum(losses[affected, x], drop_loss).sum())
+                    if float(totals[x]) + ub >= ref_total - q_margin:
+                        ok = False
+                        break
+            if ok:
+                return cand, cand_scores, False
+            target = m // 2
+            nxt_idx = hi_idx - 1
+            while nxt_idx > 0 and boundaries[nxt_idx] > target:
+                nxt_idx -= 1
+            hi_idx = nxt_idx
+        return [drop[0]], None, False
 
     @staticmethod
     def rows(paths) -> np.ndarray:
@@ -452,7 +679,7 @@ class CountStep:
                     if forwards is None:
                         values = self.score(tie_rules.sort_panel(panel))
                     else:
-                        bound = forwards.birth_values(self.rows([path_key]), self.offsets)[:, 0]
+                        bound = forwards.birth_values(self.rows([path_key]), self.offsets, cache=False)[:, 0]
                         values = self._sparse(tie_rules.sort_panel(panel), smaller, bound)
                     self._counted(scores=1)
                 decisions.append(self._decision(larger, smaller, values, kind, larger_panel, key, family))
@@ -531,45 +758,8 @@ class CountStep:
             self._counted(samples=len(need))
         return values
 
-    def deletion(self, panel, forwards, base, key=None):
-        """Delete a path without private cells, else decide the best-F death candidate.
-
-        Returns None (fewer than two paths) or (record, smaller panel or None when the founder
-        stays, the smaller panel's per-sample scores or None). key: the decision's census key."""
-        k = len(panel)
-        if k < 2:
-            return None
-        removal = forwards.removal_scores()
-        totals = column_sums(np.ascontiguousarray(removal))
-        pure = np.flatnonzero(~count_geometry.novel_paths(panel))
-        pool = pure if len(pure) else np.arange(k)
-        founder = int(
-            self._choose(
-                "assembly.join_death",
-                pool.tolist(),
-                lambda f, totals=totals: totals[f],
-                lambda f, panel=panel: tie_rules.path_key(panel[f]),
-                float(np.sum(base)),
-                key,
-                quantum_kind="join_ll_wide",
-                link=lambda f, panel=panel: -self.linkage(panel[f]),
-                panel=lambda f, panel=panel: [path for i, path in enumerate(panel) if i != f],
-            )
-        )
-        rest = [path for i, path in enumerate(panel) if i != founder]
-        # An owned copy: the column becomes the incumbent's scores (and may be held by the birth memo); a view
-        # would keep the whole samples x founders removal matrix alive.
-        smaller = removal[:, founder].copy()
-        shadow_details = None
-        if len(pure):
-            lost = 0
-            decision = self._decision(base, smaller, base, "deletion", panel, None if key is None else f"{key}/margin")
-        else:
-            decision, lost, shadow_details = self.shadow_decision(
-                panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin"
-            )
-            self._record_shadow_family(panel, rest, shadow_details, key)
-        if len(pure) and decision.cost.threshold > 0.0:
+    def _finalize_deletion(self, panel, rest, founder, smaller, is_pure, decision, lost, shadow_details):
+        if is_pure and decision.cost.threshold > 0.0:
             # Pure mosaics have q_s == 0 identically, so every replicate has min(m_d, m_q) <= -C_K < 0
             # and ambiguous is always False; skip the 2,000-draw bootstrap.
             band = [decision.margin, decision.margin]
@@ -580,10 +770,10 @@ class CountStep:
             ambiguous = decision.ambiguous
         record = dict(
             kind="death",
-            founder=founder,
-            pure_mosaic=bool(len(pure)),
+            founder=int(founder),
+            pure_mosaic=bool(is_pure),
             lost_cells=int(lost),
-            panel_size=k,
+            panel_size=len(panel),
             deleted=not decision.accept_larger,
             margin=decision.margin,
             band=band,
@@ -599,6 +789,39 @@ class CountStep:
         if decision.accept_larger:
             return record, None, None
         return record, rest, smaller
+
+    def pure_deletion_outcome(self, panel, founder, base, smaller, key=None):
+        """Build the deletion outcome for a pre-selected pure-mosaic row ``founder`` without PanelForwards."""
+        rest = [path for i, path in enumerate(panel) if i != founder]
+        decision = self._decision(base, smaller, base, "deletion", panel, None if key is None else f"{key}/margin")
+        return self._finalize_deletion(panel, rest, founder, smaller, True, decision, 0, None)
+
+    def deletion(self, panel, forwards, base, key=None):
+        """Delete a path without private cells, else decide the best-F death candidate.
+
+        Returns None (fewer than two paths) or (record, smaller panel or None when the founder
+        stays, the smaller panel's per-sample scores or None). key: the decision's census key."""
+        k = len(panel)
+        if k < 2:
+            return None
+        removal = forwards.removal_scores()
+        totals = column_sums(np.ascontiguousarray(removal))
+        pure = np.flatnonzero(~count_geometry.novel_paths(panel))
+        founder = self._choose_death(panel, pure if len(pure) else np.arange(k), totals, float(np.sum(base)), key)
+        rest = [path for i, path in enumerate(panel) if i != founder]
+        # An owned copy: the column becomes the incumbent's scores (and may be held by the birth memo); a view
+        # would keep the whole samples x founders removal matrix alive.
+        smaller = removal[:, founder].copy()
+        shadow_details = None
+        if len(pure):
+            lost = 0
+            decision = self._decision(base, smaller, base, "deletion", panel, None if key is None else f"{key}/margin")
+        else:
+            decision, lost, shadow_details = self.shadow_decision(
+                panel, rest, founder, base, smaller, "deletion", None if key is None else f"{key}/margin"
+            )
+            self._record_shadow_family(panel, rest, shadow_details, key)
+        return self._finalize_deletion(panel, rest, founder, smaller, bool(len(pure)), decision, lost, shadow_details)
 
     def _birth_memo(self, panel, base, forwards):
         """The birth memo of this panel: a dict reused only by births at an identical panel (path order),
@@ -643,9 +866,11 @@ class CountStep:
         self._memo_bytes += nbytes
         return True
 
-    def _scored_birth(self, memo, path, larger_panel, panel, base, bound, key, forwards, cover):
+    def _scored_birth(self, memo, path, larger_panel, panel, base, bound, key, forwards, cover, min_total=None):
         """(larger, decision, lost, shadow details) of one birth: _sparse then _shadow_decision, or their
-        memo entry (the counters advance as the computation would advance them; values are copies)."""
+        memo entry (the counters advance as the computation would advance them; values are copies).
+        When ``min_total`` is given (non-census) and the exact total gain is strictly below it, skip
+        ``shadow_decision`` and memo insertion and return ``(larger, None, 0, None)``."""
         entry = None if memo is None else memo.get(("birth", path, bound.tobytes()))
         if entry is not None:
             larger, decision, lost, details, scores, samples = entry
@@ -654,6 +879,8 @@ class CountStep:
             return larger.copy(), decision, lost, details
         before = (self.exact_scores, self.exact_sample_scores)
         larger = self._sparse(larger_panel, base, bound)
+        if min_total is not None and float((larger - base).sum()) < min_total:
+            return larger, None, 0, None
         decision, lost, details = self.shadow_decision(
             larger_panel, panel, len(panel), larger, base, "addition", key, forwards=forwards, cover=cover
         )
@@ -679,7 +906,7 @@ class CountStep:
                 return larger.copy(), decision, lost, details
         return larger, decision, lost, details
 
-    def birth(self, panel, pool, forwards, base, key=None):
+    def birth(self, panel, pool, forwards, base, key=None, *, max_exact: int | None = None):
         """The pool birth of largest total gain among those the rule accepts.
 
         Births without a private cell are pure mosaics (never accepted) and are not scored.
@@ -723,13 +950,22 @@ class CountStep:
         )
         if not outside:
             return record, None, None, 0
-        bounds_all = forwards.birth_values(self.rows(outside), self.offsets)
-        gain_all = np.maximum(bounds_all - base[:, None], 0.0)
-        totals_all = column_sums(gain_all)
+        n_out = len(outside)
+        n_samples = len(base)
+        base_col = base[:, None]
+        chunk = max(1, min(_BIRTH_CHUNK, _BIRTH_CACHE_BYTES // (8 * max(1, n_samples))))
+        totals_all = np.empty(n_out, dtype=np.float64)
+        single_part = None
+        for start in range(0, n_out, chunk):
+            stop = min(n_out, start + chunk)
+            part = forwards.birth_values(self.rows(outside[start:stop]), self.offsets)
+            totals_all[start:stop] = column_sums(np.maximum(part - base_col, 0.0))
+            if start == 0 and stop == n_out:
+                single_part = part
         # Float slack: a bound may undershoot the exact sum over S samples by the summation-order error.
-        slack = SPARSE_RELATIVE * (gain_all.shape[0] + float(np.abs(base).sum()))
+        slack = SPARSE_RELATIVE * (n_samples + float(np.abs(base).sum()))
         cost = self.code.at(k + 1)
-        passing = totals_all - gain_all.shape[0] * cost.start - cost.threshold > -slack
+        passing = totals_all - n_samples * cost.start - cost.threshold > -slack
         # Pure-mosaic pool births that could pass on their total gain: a panel path covers
         # their cells (the chimera-trap indicator); their presence triggers all selected seeds.
         trap = np.flatnonzero(passing & ~is_novel)
@@ -739,7 +975,6 @@ class CountStep:
         novel = [outside[i] for i in novel_index.tolist()]
         if not novel:
             return record, None, None, trap_count
-        bounds = bounds_all[:, novel_index]
         totals = totals_all[novel_index]
         survivors = np.flatnonzero(passing[novel_index])
         record["survivors"] = int(len(survivors))
@@ -750,26 +985,43 @@ class CountStep:
         # to preserve the width guard) plus float summation slack are scored too.
         scale = float(np.sum(base))
         reach = (ties.WIDE_CLASS_QUANTA + 1.0) * ties.quantum("join_ll", scale) + slack
+        census = self.label is not None and ties.census_enabled(sink=self.tie_settings.census)
+        birth_cap = (
+            _BIRTH_EXACT_CAP_BASE + _BIRTH_EXACT_CAP_PER_LOG * math.ceil(math.log2(max(2, k)))
+            if max_exact is None
+            else max(1, int(max_exact))
+        )
         best = None
         accepted = []
         unresolved_births = []
         for index in order.tolist():
             if best is not None and totals[index] < best[0] - reach:
                 break
+            if record["exact"] >= birth_cap:
+                record["birth_cap_reached"] = True
+                break
             path = novel[index]
             larger_panel = list(panel) + [path]
+            bound_vec = (
+                np.ascontiguousarray(single_part[:, int(novel_index[index])])
+                if single_part is not None
+                else np.ascontiguousarray(forwards.birth_values(self.rows([path]), self.offsets)[:, 0])
+            )
             larger, decision, lost, shadow_details = self._scored_birth(
                 memo,
                 path,
                 larger_panel,
                 panel,
                 base,
-                np.ascontiguousarray(bounds[:, index]),
+                bound_vec,
                 None if key is None else f"{key}/add{index}/margin",
                 forwards,
                 cover,
+                min_total=None if (best is None or census) else best[0] - reach,
             )
             record["exact"] += 1
+            if decision is None:
+                continue
             if shadow_details["unresolved"] or shadow_details.get("count_unverified", False):
                 unresolved_births.append((float((larger - base).sum()), larger_panel, shadow_details))
             if decision.accept_larger:
@@ -806,39 +1058,107 @@ class CountStep:
         )
         return record, list(panel) + [novel[index]], larger, trap_count
 
-    def settle(self, panel, scores, key=None):
+    def settle(self, panel, scores, key=None, *, panel_forwards=None):
         """A refitted seed panel: delete paths without private cells (best-F first), then the
         best-F candidate must pass the death test. Returns (panel, scores, record, survives)."""
         removed = 0
         panel = list(panel)
+        census = self.label is not None and ties.census_enabled(sink=self.tie_settings.census)
+
+        def _forwards(rows_panel, wanted=None):
+            if panel_forwards is not None:
+                return panel_forwards(rows_panel, wanted=wanted)
+            return PanelForwards(self.layout, self.rows(rows_panel), self.penalty, self.total_bins, wanted=wanted)
+        if not census and len(panel) > 1:
+            # Exact duplicate rows leave V_s(panel), cell cover, and every downstream deletion
+            # order unchanged; collapse to one copy per distinct path without re-scoring.
+            unique = list(dict.fromkeys(map(tuple, panel)))
+            if len(unique) < len(panel):
+                removed += len(panel) - len(unique)
+                panel = unique
+                scores = np.asarray(scores, np.float64).copy()
+        gallop_round = 0
+        pure_rounds = 0
+        max_exact_rounds = _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(panel))))
+        pure_drop_backstop = False
         while len(panel) > 1:
-            pure = np.flatnonzero(~count_geometry.novel_paths(panel))
+            novel = count_geometry.novel_paths(panel)
+            pure = np.flatnonzero(~novel)
             if not len(pure):
                 break
-            forwards = PanelForwards(self.layout, self.rows(panel), self.penalty, self.total_bins)
-            removal = forwards.removal_scores()
-            totals = column_sums(np.ascontiguousarray(removal))
-            founder = int(
-                self._choose(
-                    "assembly.join_death",
-                    pure.tolist(),
-                    lambda f, totals=totals: totals[f],
-                    lambda f, panel=panel: tie_rules.path_key(panel[f]),
+            if len(pure) == 1:
+                founder = int(pure[0])
+                rest = [path for i, path in enumerate(panel) if i != founder]
+                smaller = panel_scores(self.layout, self.rows(rest), self.penalty)
+                self._choose_death(
+                    panel,
+                    pure,
+                    _single_total(len(panel), founder, smaller),
                     float(np.sum(scores)),
                     None if key is None else f"{key}/pure{removed}",
-                    quantum_kind="join_ll_wide",
-                    link=lambda f, panel=panel: -self.linkage(panel[f]),
-                    panel=lambda f, panel=panel: [path for i, path in enumerate(panel) if i != f],
                 )
+                scores = smaller
+                panel = rest
+                removed += 1
+                continue
+            uncond = _unconditionally_pure(panel, novel, pure)
+            all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
+            if all_uncond and not census:
+                # Every pure mosaic is covered by novel (core) rows alone, so every deletion
+                # order removes all of them and leaves the exact same surviving core panel.
+                drop_set = set(uncond)
+                panel = [path for i, path in enumerate(panel) if i not in drop_set]
+                scores = panel_scores(self.layout, self.rows(panel), self.penalty)
+                removed += len(uncond)
+                break
+            wanted = np.zeros(len(panel), dtype=np.bool_)
+            wanted[pure] = True
+            forwards = _forwards(panel, wanted=wanted)
+            removal = forwards.removal_scores()
+            totals = column_sums(np.ascontiguousarray(removal))
+            ordered, tc = self._order_deaths(
+                panel, pure, totals, float(np.sum(scores)), None if key is None else f"{key}/pure{removed}"
             )
-            scores = removal[:, founder].copy()  # owned: a settled panel's scores outlive the removal matrix
-            panel = [path for i, path in enumerate(panel) if i != founder]
-            removed += 1
+            covered_pure = int(np.count_nonzero(np.any(forwards.index[:, pure] >= 0, axis=0)))
+            joint_scores = None
+            if (census and all_uncond) or covered_pure <= 2:
+                # Census logs every step of the provably order-invariant all_uncond case; otherwise keep
+                # galloping strictly independent of census so census remains purely observational.
+                drop = [ordered[0]]
+            else:
+                allow_approx = pure_rounds >= max_exact_rounds
+                step = 1 << ((pure_rounds - max_exact_rounds + 1) if allow_approx else gallop_round)
+                drop, joint_scores, used_approx = self._verified_pure_drop(
+                    panel, pure, ordered, tc, forwards, scores, removal, totals, step, allow_approx=allow_approx
+                )
+                pure_rounds += 1
+                pure_drop_backstop = pure_drop_backstop or used_approx
+                if len(drop) >= step:
+                    gallop_round += 1
+                else:
+                    gallop_round = max(0, len(drop).bit_length() - 1)
+            if len(drop) == 1:
+                founder = drop[0]
+                scores = removal[:, founder].copy()  # owned: a settled panel's scores outlive the removal matrix
+                panel = [path for i, path in enumerate(panel) if i != founder]
+                removed += 1
+            else:
+                drop_set = set(drop)
+                panel = [path for i, path in enumerate(panel) if i not in drop_set]
+                scores = (
+                    panel_scores(self.layout, self.rows(panel), self.penalty) if joint_scores is None else joint_scores
+                )
+                removed += len(drop)
         if len(panel) < 2:
-            return panel, scores, dict(removed_pure=removed, decided=None), True
-        forwards = PanelForwards(self.layout, self.rows(panel), self.penalty, self.total_bins)
+            record = dict(removed_pure=removed, decided=None)
+            if pure_drop_backstop:
+                record["pure_drop_backstop"] = True
+            return panel, scores, record, True
+        forwards = _forwards(panel)
         outcome = self.deletion(panel, forwards, scores, None if key is None else f"{key}/death")
         record = dict(removed_pure=removed, decided=None if outcome is None else outcome[0])
+        if pure_drop_backstop:
+            record["pure_drop_backstop"] = True
         survives = outcome is None or outcome[1] is None
         return panel, scores, record, survives
 
@@ -849,13 +1169,16 @@ class CountStep:
 def record_count_family(search: SearchState, family):
     """A count outcome left unresolved by equally near shadow rows."""
     source = family.get("source_decision")
-    with search.tie_lock:
-        append_event(search, dict(stage="count_shadow_ambiguity", **family), source)
-        if source is not None and re.search(r"/seed[0-9]+(?:/|$)", source) is not None:
-            key = source.split("/p")[0].split("/pure")[0].split("/death")[0]
-            search.seed_families.setdefault(key, []).append(family)
-        else:
-            search.release_families.append(family)
+    record_family(search, dict(stage="count_shadow_ambiguity", **family), family, source)
+
+
+def _update_born_tags(born: set[Path], old_panel, new_panel, *, is_birth: bool = False) -> None:
+    """Propagate cycle-guard ``born`` tags from ``old_panel`` to ``new_panel``."""
+    old, new = set(old_panel), set(new_panel)
+    inherited = is_birth or bool((old - new) & born)
+    born.intersection_update(new)
+    if inherited:
+        born.update(new - old)
 
 
 def apply_same_count(search: SearchState, new_panel, new_scores):
@@ -863,11 +1186,7 @@ def apply_same_count(search: SearchState, new_panel, new_scores):
     # unchanged paths; if a tagged path is replaced in a multi-path edit, every new
     # path is a possible descendant. Slot correspondence is not identifiable from
     # the target panel and must not make the guard depend on its edit witness.
-    old, new = set(search.selected), set(new_panel)
-    inherited = bool((old - new) & search.born)
-    search.born.intersection_update(new)
-    if inherited:
-        search.born.update(new - old)
+    _update_born_tags(search.born, search.selected, new_panel)
     search.set_panel(new_panel, new_scores, float(new_scores.sum()))
 
 
@@ -877,7 +1196,7 @@ class _LayeredRefitScores:
 
     __slots__ = ("_snapshot", "local")
 
-    def __init__(self, snapshot: dict[Any, Any]):
+    def __init__(self, snapshot: Mapping[Any, Any]):
         self._snapshot = snapshot
         self.local: dict[Any, Any] = {}
 
@@ -908,8 +1227,25 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
     active = list(range(len(states)))
     candidates = search.candidates
 
+    tie_settings = getattr(search, "tie_settings", DEFAULT_TIE_SETTINGS)
+    dedup_ok = not ties.census_enabled(sink=tie_settings.census)
     step = search.count_steps
     round_locals: dict[int, _LayeredRefitScores] = {}
+
+    def _trajectory_key(index: int):
+        # Two active refits have an identical future iff both their panel multiset AND their movable-slot
+        # multiset (plus exact panel_ll) agree and share no path with the fixed slots (so slot-canonical
+        # splice tie witnesses cannot move a duplicated path across the fixed/movable boundary).
+        # Keying on panel_key alone would be unsound when two seeds share P + q with different movable slots
+        # {seed_i, K} vs {seed_j, K}.
+        panel = cast("Panel", states[index][0])
+        slots = cast("frozenset[int]", states[index][3])
+        panel_counts = Counter(map(tuple, panel))
+        slot_counts = Counter(tuple(panel[s]) for s in slots)
+        fixed_counts = panel_counts - slot_counts
+        if set(slot_counts) & set(fixed_counts):
+            return None
+        return (tie_rules.panel_key(panel), tie_rules.panel_key(list(slot_counts.elements())), float(states[index][2]))
 
     def certify_pass(index):
         panel, _, panel_ll, slots, passes = states[index]
@@ -926,46 +1262,111 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
         )[:2]
 
     saved_forwards = getattr(search, "forwards_kept", 3)
+    refit_limit = min(
+        int(search.sweep_backstop),
+        _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(selected)))),
+    )
     try:
-        for _ in range(search.sweep_backstop):
+        for pass_idx in range(refit_limit):
             if not active:
                 break
-            panels: dict[PanelKey, Panel] = {}
-            for index in active:
+            run_active = active
+            aliases: dict[int, list[int]] = {}
+            if dedup_ok and pass_idx >= 1 and len(active) > 1:
+                groups: dict[Any, list[int]] = {}
+                unique_indices: list[int] = []
+                for index in active:
+                    tkey = _trajectory_key(index)
+                    if tkey is None:
+                        unique_indices.append(index)
+                    else:
+                        groups.setdefault(tkey, []).append(index)
+                reps = set(unique_indices)
+                for group in groups.values():
+                    rep = (
+                        group[0]
+                        if len(group) == 1
+                        else min(
+                            group,
+                            key=lambda idx: ties.conv_key(selected[seeds[idx]], reverse=tie_settings.reverse),
+                        )
+                    )
+                    reps.add(rep)
+                    if len(group) > 1:
+                        aliases[rep] = [idx for idx in group if idx != rep]
+                run_active = [index for index in active if index in reps]
+            # Group by canonical sorted distinct path_set (matching PanelSearch.forwards_cache) and union
+            # requested unique-slot exclusions across all seeds sharing each path_set (pass 0 is a single set
+            # with all-False wanted, so seeds 0..K-1 all reuse P's cached canonical PanelForwards).
+            wanted_by_set: dict[PanelKey, np.ndarray] = {}
+            for index in run_active:
                 panel = cast("Panel", states[index][0])  # state rows: [panel, scores, ll, slots, passes]
-                panels.setdefault(tuple(sorted(set(map(tuple, panel)))), panel)
-            search.birth_sets = max(BIRTH_SETS, len(panels))
-            search.forwards_kept = max(saved_forwards, len(active))
-            for path_set, panel in panels.items():
+                slots = cast("frozenset[int]", states[index][3])
+                pkey = tuple(map(tuple, panel))
+                path_set = tuple(sorted(set(pkey)))
+                mask = wanted_by_set.get(path_set)
+                if mask is None:
+                    mask = np.zeros(len(path_set), dtype=np.bool_)
+                    wanted_by_set[path_set] = mask
+                counts_here = Counter(pkey)
+                pos_of = {path: idx for idx, path in enumerate(path_set)}
+                for slot in slots:
+                    path = pkey[int(slot)]
+                    if counts_here[path] == 1:
+                        mask[pos_of[path]] = True
+            search.birth_sets = max(BIRTH_SETS, len(wanted_by_set))
+            search.forwards_kept = max(saved_forwards, len(wanted_by_set))
+            n_samples = len(search.baseline_scores)
+            max_birth_entries = (_BIRTH_CACHE_BYTES // (8 * n_samples)) if n_samples > 0 else 0
+            warm_chunk = max(1, min(_BIRTH_CHUNK, _BIRTH_CACHE_BYTES // (8 * max(1, n_samples))))
+            for path_set, canon_wanted in wanted_by_set.items():
                 members = set(path_set)
                 outside = [path for path in candidates if path not in members]
-                forwards = search.panel_forwards(panel)
+                forwards = search.panel_forwards(list(path_set), wanted=canon_wanted)
                 if outside:
+                    outside_rows = search.rows(outside)
+                    births_cache = getattr(forwards, "births", None)
+                    if births_cache is not None and len(outside_rows) > warm_chunk and outside_rows.ndim == 2 and outside_rows.shape[1]:
+                        outside_rows = outside_rows[np.lexsort(outside_rows.T[::-1])]
                     search.claim()
-                    forwards.birth_values(search.rows(outside), search.block_offsets)
+                    for start in range(0, len(outside_rows), warm_chunk):
+                        if births_cache is not None and len(births_cache) >= max_birth_entries:
+                            break
+                        forwards.birth_values(outside_rows[start : start + warm_chunk], search.block_offsets)
             moved = []
-            # Each concurrent seed reads a frozen snapshot of completed rounds and writes only to its
-            # own local buffer, then merges into refit_scores in deterministic active-seed order.
-            snapshot = dict(refit_scores)
-            round_locals = {index: _LayeredRefitScores(snapshot) for index in active}
-            outcomes = search.concurrent(certify_pass, active)
-            for index in active:
+            # Each concurrent seed reads a zero-copy read-only view of completed rounds and writes only to its
+            # own local buffer, then merges into refit_scores in deterministic active-seed order (capped).
+            snapshot = MappingProxyType(refit_scores)
+            round_locals = {index: _LayeredRefitScores(snapshot) for index in run_active}
+            outcomes = search.concurrent(certify_pass, run_active)
+            max_refit = max(
+                256, min(_REFIT_SCORES_MAX, _REFIT_SCORES_BYTES // (8 * max(1, len(search.baseline_scores))))
+            )
+            for index in run_active:
                 for shared_key, shared_value in round_locals[index].local.items():
-                    refit_scores.setdefault(shared_key, shared_value)
-            for index, (best_move, record) in zip(active, outcomes, strict=False):
-                state = states[index]
-                cast("list[dict[str, Any]]", state[4]).append(
-                    dict(
-                        accepted=record["accepted"],
-                        survivors=record["survivors"],
-                        exact=record["exact_scores"],
-                        change=record["accepted_likelihood_change"],
-                    )
+                    if shared_key not in refit_scores and len(refit_scores) < max_refit:
+                        refit_scores[shared_key] = shared_value
+            by_rep = dict(zip(run_active, outcomes, strict=False))
+            for index in run_active:
+                best_move, record = by_rep[index]
+                pass_entry = dict(
+                    accepted=record["accepted"],
+                    survivors=record["survivors"],
+                    exact=record["exact_scores"],
+                    change=record["accepted_likelihood_change"],
                 )
+                state = states[index]
+                cast("list[dict[str, Any]]", state[4]).append(pass_entry)
                 if best_move is not None:
                     state[0], state[2], state[1] = (list(best_move[3]), best_move[4][0], best_move[4][1])
                     moved.append(index)
-            active = moved
+                for follower in aliases.get(index, ()):
+                    fstate = states[follower]
+                    cast("list[dict[str, Any]]", fstate[4]).append(dict(pass_entry))
+                    if best_move is not None:
+                        fstate[0], fstate[2], fstate[1], fstate[3] = (list(state[0]), state[2], state[1], state[3])
+                        moved.append(follower)
+            active = sorted(moved)
     finally:
         search.birth_sets = BIRTH_SETS
         search.forwards_kept = saved_forwards
@@ -973,6 +1374,10 @@ def refit_seeds(search: SearchState, seeds, refit_scores):
         if cache is not None:
             while len(cache) > saved_forwards:
                 cache.pop(next(iter(cache)))
+        births_sets = getattr(search, "births_by_set", None)
+        if births_sets is not None:
+            while len(births_sets) > BIRTH_SETS:
+                births_sets.pop(next(iter(births_sets)))
     return [(state[0], state[1], state[2], state[4]) for state in states]
 
 
@@ -988,26 +1393,112 @@ def deaths(search: SearchState, forwards) -> bool:
     zero) and the cycle began with a decided deletion (count_criterion.pre_cycle_count;
     deleting a path without sequence of its own is not a decision)."""
     count = search.count
+    counter = search.counter
+    census = counter.label is not None and ties.census_enabled(sink=counter.tie_settings.census)
     changed = False
     deaths = 0
+    cur_forwards = forwards
+    pending_drops: list[tuple[Path, np.ndarray | None]] = []
+    gallop_round = 0
+    pure_rounds = 0
+    max_exact_rounds = _REFIT_SWEEP_BASE + _REFIT_SWEEP_PER_LOG * math.ceil(math.log2(max(2, len(search.selected))))
+    pure_drop_backstop = False
     while True:
-        outcome = search.counter.deletion(
-            search.selected, forwards, search.baseline_scores, key=f"c{search.count_steps}/death{deaths}"
-        )
+        panel = search.selected
+        if len(panel) < 2:
+            break
+        key = f"c{search.count_steps}/death{deaths}"
+        if pending_drops:
+            path, pre_scores = pending_drops.pop(0)
+            founder = panel.index(path)
+            if pre_scores is not None:
+                smaller = pre_scores
+            elif sum(1 for row in panel if row == path) >= 2:
+                smaller = np.asarray(search.baseline_scores, np.float64).copy()
+            else:
+                rest = [row for i, row in enumerate(panel) if i != founder]
+                smaller = panel_scores(counter.layout, counter.rows(rest), counter.penalty)
+            outcome = counter.pure_deletion_outcome(panel, founder, search.baseline_scores, smaller, key=key)
+        else:
+            novel = count_geometry.novel_paths(panel)
+            pure = np.flatnonzero(~novel)
+            if not len(pure):
+                if cur_forwards is None or not np.all(cur_forwards.wanted):
+                    cur_forwards = search.panel_forwards(panel)
+                outcome = counter.deletion(panel, cur_forwards, search.baseline_scores, key=key)
+            elif len(pure) == 1:
+                founder = int(pure[0])
+                if cur_forwards is not None and cur_forwards.wanted[founder]:
+                    smaller = cur_forwards.removal_scores()[:, founder].copy()
+                else:
+                    rest = [row for i, row in enumerate(panel) if i != founder]
+                    smaller = panel_scores(counter.layout, counter.rows(rest), counter.penalty)
+                counter._choose_death(
+                    panel, pure, _single_total(len(panel), founder, smaller), float(np.sum(search.baseline_scores)), key
+                )
+                outcome = counter.pure_deletion_outcome(panel, founder, search.baseline_scores, smaller, key=key)
+            else:
+                wanted = np.zeros(len(panel), dtype=np.bool_)
+                wanted[pure] = True
+                if cur_forwards is None or not np.all(cur_forwards.wanted[pure]):
+                    cur_forwards = search.panel_forwards(panel, wanted=wanted)
+                removal = cur_forwards.removal_scores()
+                totals = column_sums(np.ascontiguousarray(removal))
+                ordered, tc = counter._order_deaths(panel, pure, totals, float(np.sum(search.baseline_scores)), key)
+                uncond = _unconditionally_pure(panel, novel, pure)
+                all_uncond = len(uncond) == len(pure) and len(panel) - len(uncond) >= 1
+                covered_pure = int(np.count_nonzero(np.any(cur_forwards.index[:, pure] >= 0, axis=0)))
+                joint_scores = None
+                if all_uncond and not census:
+                    drop = ordered
+                elif (all_uncond and census) or covered_pure <= 2:
+                    drop = [ordered[0]]
+                else:
+                    allow_approx = pure_rounds >= max_exact_rounds
+                    step = 1 << ((pure_rounds - max_exact_rounds + 1) if allow_approx else gallop_round)
+                    drop, joint_scores, used_approx = counter._verified_pure_drop(
+                        panel,
+                        pure,
+                        ordered,
+                        tc,
+                        cur_forwards,
+                        search.baseline_scores,
+                        removal,
+                        totals,
+                        step,
+                        allow_approx=allow_approx,
+                    )
+                    pure_rounds += 1
+                    pure_drop_backstop = pure_drop_backstop or used_approx
+                    if len(drop) >= step:
+                        gallop_round += 1
+                    else:
+                        gallop_round = max(0, len(drop).bit_length() - 1)
+                if len(drop) == 1:
+                    pending_drops = [(panel[drop[0]], removal[:, drop[0]].copy())]
+                else:
+                    pending_drops = (
+                        [(panel[drop[0]], removal[:, drop[0]].copy())]
+                        + [(panel[f], None) for f in drop[1:-1]]
+                        + [(panel[drop[-1]], joint_scores)]
+                    )
+                continue
         deaths += 1
         if outcome is None:
             break
         record, rest, values = outcome
-        removed = search.selected[record["founder"]]
+        removed = panel[record["founder"]]
         record["tagged"] = bool(removed in search.born)
         if rest is not None and record["tagged"]:
             count["cycles"] += 1
             if not record["pure_mosaic"]:
-                origin = count_criterion.pre_cycle_count(search.sizes, len(search.selected), search.cleanup_steps)
+                origin = count_criterion.pre_cycle_count(search.sizes, len(panel), search.cleanup_steps)
                 record["cycle_start_size"] = origin
-                if origin >= len(search.selected) and record["ambiguous"]:
+                if origin >= len(panel) and record["ambiguous"]:
                     record["cycle_undecided"] = True
                     count["cycles_undecided"] += 1
+        if pure_drop_backstop and record["pure_mosaic"]:
+            record["pure_drop_backstop"] = True
         search.events.append(dict(stage="count_death", **record))
         if rest is None:
             break
@@ -1026,7 +1517,7 @@ def deaths(search: SearchState, forwards) -> bool:
         changed = True
         if not record["pure_mosaic"]:
             break
-        forwards = search.panel_forwards(search.selected)
+        cur_forwards = None
     return changed
 
 
@@ -1059,13 +1550,139 @@ def _run_seed_births(search: SearchState):
     # Every refit starts from P plus a copy, so the refits of one count step reach many of
     # the same one-path moves (above all replace(seed, c) = P + c): each is scored once
     # (its value does not depend on the refit that scored it).
-    with ordered_refit_events(search, chosen):
-        refits = refit_seeds(search, chosen, {})
-        step = search.count_steps
-        settles = search.concurrent(
-            lambda item: search.counter.settle(item[1][0], item[1][1], key=f"c{step}/seed{item[0]}"),
-            list(zip(chosen, refits, strict=False)),
-        )
+    tie_settings = getattr(search, "tie_settings", DEFAULT_TIE_SETTINGS)
+    has_cache = hasattr(search, "forwards_cache")
+    saved_forwards = getattr(search, "forwards_kept", None)
+    if has_cache and saved_forwards is not None:
+        # Keep forwards_cache alive across refit_seeds -> settle so settle extends cached canonical forwards
+        # instead of rebuilding PanelForwards from scratch after premature eviction.
+        search.forwards_kept = max(int(saved_forwards), len(chosen) + 1)
+    settle_fn = getattr(search.counter, "settle", None)
+    get_pf = getattr(search, "panel_forwards", None)
+    pass_pf = settle_fn is not None and get_pf is not None and getattr(settle_fn, "__func__", None) is CountStep.settle
+
+    def _call_settle(panel, scores, key):
+        if pass_pf:
+            return settle_fn(panel, scores, key=key, panel_forwards=get_pf)
+        return settle_fn(panel, scores, key=key)
+
+    try:
+        with ordered_refit_events(search, chosen):
+            refits = refit_seeds(search, chosen, {})
+            step = search.count_steps
+            if len(chosen) > 1 and not ties.census_enabled(sink=tie_settings.census):
+                # settle() ignores movable slots and depends only on canonical panel multiplicity and per-sample scores;
+                # settle each distinct (panel_key, scores) once in canonical panel order and reuse across converged seeds.
+                settle_groups: dict[tuple[PanelKey, bytes], list[int]] = {}
+                for idx, (panel, scores, _, _) in enumerate(refits):
+                    skey = (tie_rules.panel_key(panel), np.asarray(scores, np.float64).tobytes())
+                    settle_groups.setdefault(skey, []).append(idx)
+                group_list = list(settle_groups.values())
+                rep_items = [
+                    (group[0], False)
+                    if len(group) == 1
+                    else (
+                        min(
+                            group,
+                            key=lambda idx: ties.conv_key(search.selected[chosen[idx]], reverse=tie_settings.reverse),
+                        ),
+                        True,
+                    )
+                    for group in group_list
+                ]
+                selected_g = list(range(len(group_list)))
+                if len(group_list) > _SETTLE_ENDPOINT_CAP:
+                    # Screen distinct settled endpoints by pre-settle panel_scores LL (upper bound on
+                    # post-settle LL) keeping top c plus whole cut tie class up to 2 * c, or a palindromic
+                    # c-member subset if class 0 alone exceeds 2 * c (invariant under reverse=False/True).
+                    c_cap = _SETTLE_ENDPOINT_CAP
+                    max_cap = 2 * c_cap
+                    lls = [float(refits[rep][2]) for rep, _ in rep_items]
+                    pkeys = [tie_rules.panel_key(refits[rep][0]) for rep, _ in rep_items]
+                    scale = max(abs(float(getattr(search, "likelihood", 0.0))), max(abs(v) for v in lls))
+                    tc = ties.tie_classes(
+                        lls,
+                        ties.quantum("join_ll", scale),
+                        content=pkeys,
+                        descending=True,
+                        reverse=tie_settings.reverse,
+                    )
+                    ord_idx = np.asarray(tc.order, dtype=np.int64)
+                    ord_cls = np.asarray(tc.classes, dtype=np.int64)[ord_idx]
+                    cut_cls = int(ord_cls[c_cap - 1])
+                    first = int(np.searchsorted(ord_cls, cut_cls, side="left"))
+                    stop = int(np.searchsorted(ord_cls, cut_cls, side="right"))
+                    if stop <= max_cap:
+                        picked = [int(i) for i in ord_idx[:stop]]
+                    elif first > 0:
+                        picked = [int(i) for i in ord_idx[:first]]
+                    else:
+                        cls0_idx = ord_idx[:stop]
+                        span0 = float(tc.spans[0])
+                        if math.isfinite(span0) and span0 > ties.WIDE_CLASS_QUANTA * float(tc.quantum):
+                            cls0_vals = np.asarray([lls[int(i)] for i in cls0_idx], dtype=np.float64)
+                            cut_val = float(cls0_vals[c_cap - 1])
+                            neg = -cls0_vals
+                            v_first = int(np.searchsorted(neg, -cut_val, side="left"))
+                            v_stop = int(np.searchsorted(neg, -cut_val, side="right"))
+                            if v_stop <= max_cap:
+                                picked = [int(i) for i in cls0_idx[:v_stop]]
+                            elif v_first > 0:
+                                picked = [int(i) for i in cls0_idx[:v_first]]
+                            else:
+                                cls0 = sorted((int(i) for i in cls0_idx[:v_stop]), key=lambda i: pkeys[i])
+                                half = c_cap // 2
+                                picked = cls0[:half] + cls0[len(cls0) - half :]
+                        else:
+                            cls0 = sorted((int(i) for i in cls0_idx), key=lambda i: pkeys[i])
+                            half = c_cap // 2
+                            picked = cls0[:half] + cls0[len(cls0) - half :]
+                    picked_set = set(picked)
+                    selected_g = [gi for gi in range(len(group_list)) if gi in picked_set]
+                rep_results = search.concurrent(
+                    lambda item: _call_settle(
+                        tie_rules.sort_panel(refits[item[0]][0]) if item[1] else refits[item[0]][0],
+                        refits[item[0]][1],
+                        f"c{step}/seed{chosen[item[0]]}",
+                    ),
+                    [rep_items[gi] for gi in selected_g],
+                )
+                result_by_g = dict(zip(selected_g, rep_results, strict=True))
+                settles: list[Any] = [None] * len(chosen)
+                for gi, (group, (rep, _)) in enumerate(zip(group_list, rep_items, strict=True)):
+                    outcome = result_by_g.get(gi)
+                    if outcome is None:
+                        for idx in group:
+                            settles[idx] = (
+                                list(refits[idx][0]),
+                                np.asarray(refits[idx][1], np.float64).copy(),
+                                dict(removed_pure=0, decided=None, skipped_settle_cap=True),
+                                False,
+                            )
+                        continue
+                    settled, settled_scores, settle_record, survives = outcome
+                    for idx in group:
+                        if idx == rep:
+                            settles[idx] = outcome
+                        else:
+                            settles[idx] = (
+                                list(settled),
+                                np.asarray(settled_scores, np.float64).copy(),
+                                copy.deepcopy(settle_record),
+                                survives,
+                            )
+            else:
+                settles = search.concurrent(
+                    lambda item: _call_settle(item[1][0], item[1][1], f"c{step}/seed{item[0]}"),
+                    list(zip(chosen, refits, strict=False)),
+                )
+    finally:
+        if has_cache and saved_forwards is not None:
+            search.forwards_kept = saved_forwards
+            cache = getattr(search, "forwards_cache", None)
+            if cache is not None:
+                while len(cache) > int(saved_forwards):
+                    cache.pop(next(iter(cache)))
     candidates = []
     for seed, (_, _, _, used), (settled, settled_scores, settle_record, survives) in zip(
         chosen, refits, settles, strict=False
@@ -1138,22 +1755,22 @@ def _commit_count_move(search: SearchState, best, candidates) -> bool:
             for seed in accepted_seeds
             for family in search.seed_families.get(f"c{search.count_steps}/seed{seed}", ())
         )
-    old, new = set(search.selected), set(new_panel)
-    if len(new_panel) > len(search.selected):
+    is_birth = len(new_panel) > len(search.selected)
+    if is_birth:
         count["decisions"] += 1
         count["births"] += 1
         count["seed_births" if source == "seed" else "pool_births"] += 1
         count["ambiguous"] += bool(new_record.get("ambiguous"))
-        search.born.intersection_update(new)
-        search.born.update(new - old)
     else:
         count["seed_swaps"] += 1
-        inherited = bool((old - new) & search.born)
-        search.born.intersection_update(new)
-        if inherited:
-            search.born.update(new - old)
+    _update_born_tags(search.born, search.selected, new_panel, is_birth=is_birth)
     search.set_panel(new_panel, new_scores, new_ll)
-    search.count_states.add(tie_rules.panel_key(search.selected))
+    sel_key = tie_rules.panel_key(search.selected)
+    if sel_key not in search.count_states:
+        search.count_states.add(sel_key)
+        note_add = getattr(search, "_note_state_add", None)
+        if note_add is not None:
+            note_add("count_states", sel_key)
     if len(search.selected) != search.sizes[-1]:
         search.sizes.append(len(search.selected))
     return True
@@ -1211,7 +1828,11 @@ def note_count_state(search: SearchState, source):
         search.births_frozen = True
         search.count["state_revisits"] += 1
         search.events.append(dict(stage="count_revisit", source=source, panel_size=len(search.selected)))
-    search.count_states.add(key)
+    if key not in search.count_states:
+        search.count_states.add(key)
+        note_add = getattr(search, "_note_state_add", None)
+        if note_add is not None:
+            note_add("count_states", key)
 
 
 def final_census(search: SearchState, forwards) -> int:

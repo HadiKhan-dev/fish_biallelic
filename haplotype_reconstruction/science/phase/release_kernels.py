@@ -1,18 +1,54 @@
 """Exact conditional block and site posteriors for final-state release (FP15/FP16)."""
 
 import math
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from ...core.kernels import kernel, overload_table
-from ..shared.observation import misread_unordered
 from ...core.numerics import log_add
+from ..shared.observation import misread_unordered
 from .kernels import _read_E, gauge_children_terms, slot_init, slot_label, subtree_terms
 from .parameters import IMPOSSIBLE_LOG_WEIGHT, POSTERIOR_LOG_FLOOR
+from .transitions import (
+    LinSlot,
+    guarded_add,
+    lin_slot_from_packed,
+    log_slot_from_packed,
+    mix_gauge_log_pair,
+    namedtuple_type,
+    step_lin_bwd_2d,
+    step_lin_fwd_2d,
+    step_log_bwd_2d,
+    step_log_fwd_2d,
+)
 
 NEG = IMPOSSIBLE_LOG_WEIGHT
 _NEG_GUARD = NEG * 0.5
 _LINEAR_LOG_FLOOR = -250.0  # exp(-250) * exp(-250) = exp(-500) ≈ 7.1e-218 >> float64 subnormal 2.2e-308
+
+
+class _StepWorkspace(NamedTuple):
+    """Reusable per-call scratch buffers for factorized forward/backward transitions."""
+
+    step: Any
+    Bm: Any
+    buf0: Any
+    buf1: Any
+    buf2: Any
+    col_a: Any
+    col_b: Any
+    pref: Any
+    ubuf: Any
+    p_diag0: Any
+    p_move0: Any
+    p_enter0: Any
+    p_diag1: Any
+    p_move1: Any
+    p_enter1: Any
+
+
+_WS_T = namedtuple_type(_StepWorkspace, "f64[3]*2, f64[2]*3, f64[1]*10")
 
 _OVERLOADS = overload_table(
     {
@@ -21,13 +57,22 @@ _OVERLOADS = overload_table(
             "i64, i64[1], i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], i64[1], i8[1],"
             " i64, f64[2], f64[2], f64[1]*5, f64, f64, f64[1], omit(None)|none|f64[1]"
         ),
-        "_extract_linear_slot": "f64[2], i64, f64[1]*3",
-        "_step_lin_fwd_2d": "f64[2]*3, f64[1], f64[1], i64*3, f64*3, f64[1]*3, f64*3, f64[1]*3",
-        "_step_lin_bwd_2d": "f64[2]*3, f64[1], f64[1], i64*3, f64*3, f64[1]*3, f64*3, f64[1]*3",
-        "_step_log_fwd_2d": "f64[2]*3, f64[1], f64[2], f64[2], i64*4",
-        "_step_log_bwd_2d": "f64[2]*3, f64[1], f64[1], f64[2], f64[2], i64*4",
-        "_step_fwd_into": "f64[3], f64[2]*3, i64, i64, f64[3], f64[3], f64[2]*3, f64[1]*9",
-        "_step_bwd_into": "f64[3], f64[2]*3, i64, i64, f64[3], f64[2]*3, f64[1]*10",
+        "_alloc_step_workspace": "i64*4",
+        "_slice_max_g": "f64[3], i64",
+        "_slice_max_2g": "f64[3]",
+        "_fill_slice_g": "f64[3], i64, f64",
+        "_fill_slice_2g": "f64[3], f64",
+        "_exp_slice_g": "f64[3], i64, f64, f64[2]",
+        "_lin_gauge_safe": "f64*6",
+        "_gauge_lin_weights": "f64*7",
+        "_mix_gauge_lin_pair": "f64*7",
+        "_step_fwd_slice": (
+            "f64[3], i64, f64, b, f64[2]*2, i64*2,"
+            " i64, f64*3, f64[1]*3, i64, f64*3, f64[1]*3,"
+            " f64[2]*3, f64[1]*3, f64[3], b"
+        ),
+        "_step_fwd_into": "f64[3], f64[2]*3, i64*2, f64[3], WS",
+        "_step_bwd_into": "f64[3], f64[2]*3, i64*2, f64[3], WS",
         "_normalize_bin_posterior": "f64[3], f64[3], f64[2]",
         "forward_backward": "f64[4], f64[2], f64[2], f64[3], i64, b[2]",
         "chain_messages": "f64[4], f64[2], f64[2], f64[3]",
@@ -39,8 +84,10 @@ _OVERLOADS = overload_table(
         "site_posteriors": "f64[3], i64[1], i8[2]|i8[2]:F, f32[2], f64[2], f64, f64[2], i64[2], f64[2], f64",
         "site_calls": "f64[2], f64[2], f64, f64, i8[2], b[1], none|f32[2]|f32[2]:A",
         "label_pairs": "f64[3], i64[2], i64[2], i64",
+        "_median_inplace": "f64[1], i64",
         "orientation": "f64[2], i64[1], f64, i64",
-    }
+    },
+    WS=_WS_T,
 )
 
 
@@ -197,803 +244,272 @@ def block_tables(
     return em, T0, T1, TG, labs0, labs1
 
 
-@kernel(overloads=_OVERLOADS["_extract_linear_slot"], cache=True, nogil=True)
-def _extract_linear_slot(T, b, p_diag, p_move, p_enter):
-    """Extract non-negative diagonal + rank-1/rank-2 linear transition weights for bin b."""
-    kind = int(T[0, 0])
-    S = int(T[0, 1])
-    if kind == 0:
-        for l in range(S):
-            ls = T[b, 8 + l]
-            lm = T[b, 8 + S + l]
-            p_move[l] = math.exp(lm)
-            p_diag[l] = -math.expm1(lm - ls) * math.exp(ls)
-        return 0.0, 0.0, 0.0
-    p_cstay = math.exp(T[b, 1])
-    p_cswap = math.exp(T[b, 2])
-    p_ain = math.exp(T[b, 3])
-    p_exit = math.exp(T[b, 4])
-    p_bstay = math.exp(T[b, 5])
-    for l in range(S):
-        ls = T[b, 8 + l]
-        lm = T[b, 8 + S + l]
-        p_move[l] = p_bstay * math.exp(lm)
-        p_diag[l] = p_bstay * (-math.expm1(lm - ls) * math.exp(ls))
-        p_enter[l] = p_ain * T[0, 8 + S + l]
-    return p_cstay, p_cswap, p_exit
+@kernel(overloads=_OVERLOADS["_alloc_step_workspace"], cache=True, inline="always", nogil=True)
+def _alloc_step_workspace(n0, n1, G, S):
+    """Allocate reusable per-call scratch buffers for factorized chain transitions."""
+    return _StepWorkspace(
+        np.empty((n0, n1, G)),
+        np.empty((n0, n1, G)),
+        np.empty((n0, n1)),
+        np.empty((n0, n1)),
+        np.empty((n0, n1)),
+        np.empty(n1),
+        np.empty(n1),
+        np.empty(S),
+        np.empty(S),
+        np.empty(S),
+        np.empty(S),
+        np.empty(S),
+        np.empty(S),
+        np.empty(S),
+        np.empty(S),
+    )
 
 
-@kernel(overloads=_OVERLOADS["_step_lin_fwd_2d"], cache=True, nogil=True)
-def _step_lin_fwd_2d(
-    src,
-    tmp,
-    dst,
-    col_a,
-    col_b,
-    kind0,
-    kind1,
-    S,
-    p_cstay0,
-    p_cswap0,
-    p_exit0,
-    p_diag0,
-    p_move0,
-    p_enter0,
-    p_cstay1,
-    p_cswap1,
-    p_exit1,
-    p_diag1,
-    p_move1,
-    p_enter1,
-):
-    """Zero-allocation O(n0 * n1) linear-space forward transition (100% unit-stride inner loops)."""
-    n0, n1 = src.shape
-    # Pass 1: Axis 0 (r0 -> s0), unit-stride along r1
-    if kind0 == 0:
+@kernel(overloads=_OVERLOADS["_slice_max_g"], cache=True, inline="always", nogil=True)
+def _slice_max_g(arr, h):
+    """Return max(arr[:, :, h]) initialized at ``NEG``."""
+    n0, n1 = arr.shape[0], arr.shape[1]
+    m = NEG
+    for r0 in range(n0):
         for r1 in range(n1):
-            col_a[r1] = 0.0
-        for r0 in range(n0):
-            for r1 in range(n1):
-                col_a[r1] += src[r0, r1]
-        for s0 in range(n0):
-            pd = p_diag0[s0]
-            pm = p_move0[s0]
-            for r1 in range(n1):
-                tmp[s0, r1] = pd * src[s0, r1] + pm * col_a[r1]
-    else:
-        for r1 in range(n1):
-            col_a[r1] = 0.0
-        for r0 in range(2, n0):
-            for r1 in range(n1):
-                col_a[r1] += src[r0, r1]
-        for r1 in range(n1):
-            v0 = src[0, r1]
-            v1 = src[1, r1]
-            vf = col_a[r1]
-            tmp[0, r1] = p_cstay0 * v0 + p_cswap0 * v1 + p_exit0 * vf
-            tmp[1, r1] = p_cswap0 * v0 + p_cstay0 * v1 + p_exit0 * vf
-            col_b[r1] = v0 + v1
-        for l in range(S):
-            s0 = 2 + l
-            pd = p_diag0[l]
-            pm = p_move0[l]
-            pe = p_enter0[l]
-            for r1 in range(n1):
-                tmp[s0, r1] = pd * src[s0, r1] + pm * col_a[r1] + pe * col_b[r1]
-
-    # Pass 2: Axis 1 (r1 -> s1), unit-stride along s1
-    if kind1 == 0:
-        for s0 in range(n0):
-            tot = 0.0
-            for r1 in range(n1):
-                tot += tmp[s0, r1]
-            for s1 in range(n1):
-                dst[s0, s1] = p_diag1[s1] * tmp[s0, s1] + p_move1[s1] * tot
-    else:
-        for s0 in range(n0):
-            v0 = tmp[s0, 0]
-            v1 = tmp[s0, 1]
-            vf = 0.0
-            for r1 in range(2, n1):
-                vf += tmp[s0, r1]
-            vc = v0 + v1
-            dst[s0, 0] = p_cstay1 * v0 + p_cswap1 * v1 + p_exit1 * vf
-            dst[s0, 1] = p_cswap1 * v0 + p_cstay1 * v1 + p_exit1 * vf
-            for l in range(S):
-                dst[s0, 2 + l] = p_diag1[l] * tmp[s0, 2 + l] + p_move1[l] * vf + p_enter1[l] * vc
+            v = arr[r0, r1, h]
+            if v > m:
+                m = v
+    return m
 
 
-@kernel(overloads=_OVERLOADS["_step_lin_bwd_2d"], cache=True, nogil=True)
-def _step_lin_bwd_2d(
-    src,
-    tmp,
-    dst,
-    col_a,
-    col_b,
-    kind0,
-    kind1,
-    S,
-    p_cstay0,
-    p_cswap0,
-    p_exit0,
-    p_diag0,
-    p_move0,
-    p_enter0,
-    p_cstay1,
-    p_cswap1,
-    p_exit1,
-    p_diag1,
-    p_move1,
-    p_enter1,
-):
-    """Zero-allocation O(n0 * n1) linear-space backward (adjoint) transition (100% unit-stride inner loops)."""
-    n0, n1 = src.shape
-    # Pass 1: Axis 1 adjoint (s1 -> r1)
-    if kind1 == 0:
-        for s0 in range(n0):
-            wm = 0.0
-            for s1 in range(n1):
-                wm += p_move1[s1] * src[s0, s1]
-            for r1 in range(n1):
-                tmp[s0, r1] = p_diag1[r1] * src[s0, r1] + wm
-    else:
-        for s0 in range(n0):
-            w0 = src[s0, 0]
-            w1 = src[s0, 1]
-            wm = 0.0
-            we = 0.0
-            for l in range(S):
-                wl = src[s0, 2 + l]
-                wm += p_move1[l] * wl
-                we += p_enter1[l] * wl
-            tmp[s0, 0] = p_cstay1 * w0 + p_cswap1 * w1 + we
-            tmp[s0, 1] = p_cswap1 * w0 + p_cstay1 * w1 + we
-            mv = p_exit1 * (w0 + w1) + wm
-            for l in range(S):
-                tmp[s0, 2 + l] = p_diag1[l] * src[s0, 2 + l] + mv
-
-    # Pass 2: Axis 0 adjoint (s0 -> r0), unit-stride along r1
-    if kind0 == 0:
-        for r1 in range(n1):
-            col_a[r1] = 0.0
-        for s0 in range(n0):
-            pm = p_move0[s0]
-            for r1 in range(n1):
-                col_a[r1] += pm * tmp[s0, r1]
-        for r0 in range(n0):
-            pd = p_diag0[r0]
-            for r1 in range(n1):
-                dst[r0, r1] = pd * tmp[r0, r1] + col_a[r1]
-    else:
-        for r1 in range(n1):
-            col_a[r1] = 0.0
-            col_b[r1] = 0.0
-        for l in range(S):
-            s0 = 2 + l
-            pm = p_move0[l]
-            pe = p_enter0[l]
-            for r1 in range(n1):
-                v = tmp[s0, r1]
-                col_a[r1] += pm * v
-                col_b[r1] += pe * v
-        for r1 in range(n1):
-            w0 = tmp[0, r1]
-            w1 = tmp[1, r1]
-            dst[0, r1] = p_cstay0 * w0 + p_cswap0 * w1 + col_b[r1]
-            dst[1, r1] = p_cswap0 * w0 + p_cstay0 * w1 + col_b[r1]
-            col_a[r1] += p_exit0 * (w0 + w1)
-        for l in range(S):
-            r0 = 2 + l
-            pd = p_diag0[l]
-            for r1 in range(n1):
-                dst[r0, r1] = pd * tmp[r0, r1] + col_a[r1]
-
-
-@kernel(overloads=_OVERLOADS["_step_log_fwd_2d"], cache=True, nogil=True)
-def _step_log_fwd_2d(src, tmp, dst, pref, T0, T1, b, kind0, kind1, S):
-    """Exact O(n0 * n1) prefix/suffix log-space forward transition (zero underflow or cancellation)."""
-    n0, n1 = src.shape
-    # Pass 1: Axis 0 (r0 -> s0) for each r1
-    if kind0 == 0:
-        for r1 in range(n1):
-            pref[0] = NEG
-            for r0 in range(S - 1):
-                pref[r0 + 1] = log_add(pref[r0], src[r0, r1])
-            suff = NEG
-            for s0 in range(S - 1, -1, -1):
-                other = log_add(pref[s0], suff)
-                sv = src[s0, r1]
-                ls = T0[b, 8 + s0]
-                lm = T0[b, 8 + S + s0]
-                stay_v = sv + ls if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                move_v = other + lm if (other > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                tmp[s0, r1] = log_add(stay_v, move_v)
-                suff = log_add(suff, sv)
-    else:
-        c_stay = T0[b, 1]
-        c_swap = T0[b, 2]
-        l_ain = T0[b, 3]
-        l_exit = T0[b, 4]
-        l_bstay = T0[b, 5]
-        for r1 in range(n1):
-            a0 = src[0, r1]
-            a1 = src[1, r1]
-            l_c = log_add(a0, a1)
-            pref[0] = NEG
-            for k in range(S - 1):
-                pref[k + 1] = log_add(pref[k], src[2 + k, r1])
-            l_f = log_add(pref[S - 1], src[2 + S - 1, r1])
-            from_f = l_f + l_exit if (l_f > _NEG_GUARD and l_exit > _NEG_GUARD) else NEG
-            t00 = a0 + c_stay if (a0 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
-            t10 = a1 + c_swap if (a1 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
-            tmp[0, r1] = log_add(log_add(t00, t10), from_f)
-            t01 = a0 + c_swap if (a0 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
-            t11 = a1 + c_stay if (a1 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
-            tmp[1, r1] = log_add(log_add(t01, t11), from_f)
-            from_c = l_c + l_ain if (l_c > _NEG_GUARD and l_ain > _NEG_GUARD) else NEG
-            suff = NEG
-            for l in range(S - 1, -1, -1):
-                s0 = 2 + l
-                sv = src[s0, r1]
-                other = log_add(pref[l], suff)
-                ls = T0[b, 8 + l]
-                lm = T0[b, 8 + S + l]
-                ld = T0[0, 8 + l]
-                stay_v = sv + (l_bstay + ls) if (sv > _NEG_GUARD and l_bstay > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                move_v = (
-                    other + (l_bstay + lm) if (other > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                )
-                ent_v = from_c + ld if (from_c > _NEG_GUARD and ld > _NEG_GUARD) else NEG
-                tmp[s0, r1] = log_add(log_add(stay_v, move_v), ent_v)
-                suff = log_add(suff, sv)
-
-    # Pass 2: Axis 1 (r1 -> s1) for each s0
-    if kind1 == 0:
-        for s0 in range(n0):
-            pref[0] = NEG
-            for r1 in range(S - 1):
-                pref[r1 + 1] = log_add(pref[r1], tmp[s0, r1])
-            suff = NEG
-            for s1 in range(S - 1, -1, -1):
-                other = log_add(pref[s1], suff)
-                sv = tmp[s0, s1]
-                ls = T1[b, 8 + s1]
-                lm = T1[b, 8 + S + s1]
-                stay_v = sv + ls if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                move_v = other + lm if (other > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                dst[s0, s1] = log_add(stay_v, move_v)
-                suff = log_add(suff, sv)
-    else:
-        c_stay = T1[b, 1]
-        c_swap = T1[b, 2]
-        l_ain = T1[b, 3]
-        l_exit = T1[b, 4]
-        l_bstay = T1[b, 5]
-        for s0 in range(n0):
-            a0 = tmp[s0, 0]
-            a1 = tmp[s0, 1]
-            l_c = log_add(a0, a1)
-            pref[0] = NEG
-            for k in range(S - 1):
-                pref[k + 1] = log_add(pref[k], tmp[s0, 2 + k])
-            l_f = log_add(pref[S - 1], tmp[s0, 2 + S - 1])
-            from_f = l_f + l_exit if (l_f > _NEG_GUARD and l_exit > _NEG_GUARD) else NEG
-            t00 = a0 + c_stay if (a0 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
-            t10 = a1 + c_swap if (a1 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
-            dst[s0, 0] = log_add(log_add(t00, t10), from_f)
-            t01 = a0 + c_swap if (a0 > _NEG_GUARD and c_swap > _NEG_GUARD) else NEG
-            t11 = a1 + c_stay if (a1 > _NEG_GUARD and c_stay > _NEG_GUARD) else NEG
-            dst[s0, 1] = log_add(log_add(t01, t11), from_f)
-            from_c = l_c + l_ain if (l_c > _NEG_GUARD and l_ain > _NEG_GUARD) else NEG
-            suff = NEG
-            for l in range(S - 1, -1, -1):
-                s1 = 2 + l
-                sv = tmp[s0, s1]
-                other = log_add(pref[l], suff)
-                ls = T1[b, 8 + l]
-                lm = T1[b, 8 + S + l]
-                ld = T1[0, 8 + l]
-                stay_v = sv + (l_bstay + ls) if (sv > _NEG_GUARD and l_bstay > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                move_v = (
-                    other + (l_bstay + lm) if (other > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                )
-                ent_v = from_c + ld if (from_c > _NEG_GUARD and ld > _NEG_GUARD) else NEG
-                dst[s0, s1] = log_add(log_add(stay_v, move_v), ent_v)
-                suff = log_add(suff, sv)
-
-
-@kernel(overloads=_OVERLOADS["_step_log_bwd_2d"], cache=True, nogil=True)
-def _step_log_bwd_2d(src, tmp, dst, pref, ubuf, T0, T1, b, kind0, kind1, S):
-    """Exact O(n0 * n1) prefix/suffix log-space backward (adjoint) transition."""
-    n0, n1 = src.shape
-    # Pass 1: Axis 1 adjoint (s1 -> r1) for each s0
-    if kind1 == 0:
-        for s0 in range(n0):
-            pref[0] = NEG
-            for s1 in range(S):
-                v = src[s0, s1]
-                lm = T1[b, 8 + S + s1]
-                u = lm + v if (v > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                ubuf[s1] = u
-                if s1 < S - 1:
-                    pref[s1 + 1] = log_add(pref[s1], u)
-            suff = NEG
-            for r1 in range(S - 1, -1, -1):
-                move_v = log_add(pref[r1], suff)
-                sv = src[s0, r1]
-                ls = T1[b, 8 + r1]
-                stay_v = ls + sv if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                tmp[s0, r1] = log_add(stay_v, move_v)
-                suff = log_add(suff, ubuf[r1])
-    else:
-        c_stay = T1[b, 1]
-        c_swap = T1[b, 2]
-        l_ain = T1[b, 3]
-        l_exit = T1[b, 4]
-        l_bstay = T1[b, 5]
-        for s0 in range(n0):
-            w0 = src[s0, 0]
-            w1 = src[s0, 1]
-            l_c = log_add(w0, w1)
-            to_f = NEG
-            pref[0] = NEG
-            for l in range(S):
-                v = src[s0, 2 + l]
-                ld = T1[0, 8 + l]
-                if v > _NEG_GUARD and l_ain > _NEG_GUARD and ld > _NEG_GUARD:
-                    to_f = log_add(to_f, (l_ain + ld) + v)
-                lm = T1[b, 8 + S + l]
-                u = (l_bstay + lm) + v if (v > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                ubuf[l] = u
-                if l < S - 1:
-                    pref[l + 1] = log_add(pref[l], u)
-            t00 = c_stay + w0 if (c_stay > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
-            t01 = c_swap + w1 if (c_swap > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            tmp[s0, 0] = log_add(log_add(t00, t01), to_f)
-            t10 = c_swap + w0 if (c_swap > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
-            t11 = c_stay + w1 if (c_stay > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            tmp[s0, 1] = log_add(log_add(t10, t11), to_f)
-            exit_c = l_exit + l_c if (l_exit > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
-            suff = NEG
-            for k in range(S - 1, -1, -1):
-                r1 = 2 + k
-                move_v = log_add(pref[k], suff)
-                sv = src[s0, r1]
-                ls = T1[b, 8 + k]
-                stay_v = (l_bstay + ls) + sv if (sv > _NEG_GUARD and l_bstay > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                tmp[s0, r1] = log_add(log_add(stay_v, move_v), exit_c)
-                suff = log_add(suff, ubuf[k])
-
-    # Pass 2: Axis 0 adjoint (s0 -> r0) for each r1
-    if kind0 == 0:
-        for r1 in range(n1):
-            pref[0] = NEG
-            for s0 in range(S):
-                v = tmp[s0, r1]
-                lm = T0[b, 8 + S + s0]
-                u = lm + v if (v > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                ubuf[s0] = u
-                if s0 < S - 1:
-                    pref[s0 + 1] = log_add(pref[s0], u)
-            suff = NEG
-            for r0 in range(S - 1, -1, -1):
-                move_v = log_add(pref[r0], suff)
-                sv = tmp[r0, r1]
-                ls = T0[b, 8 + r0]
-                stay_v = ls + sv if (sv > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                dst[r0, r1] = log_add(stay_v, move_v)
-                suff = log_add(suff, ubuf[r0])
-    else:
-        c_stay = T0[b, 1]
-        c_swap = T0[b, 2]
-        l_ain = T0[b, 3]
-        l_exit = T0[b, 4]
-        l_bstay = T0[b, 5]
-        for r1 in range(n1):
-            w0 = tmp[0, r1]
-            w1 = tmp[1, r1]
-            l_c = log_add(w0, w1)
-            to_f = NEG
-            pref[0] = NEG
-            for l in range(S):
-                v = tmp[2 + l, r1]
-                ld = T0[0, 8 + l]
-                if v > _NEG_GUARD and l_ain > _NEG_GUARD and ld > _NEG_GUARD:
-                    to_f = log_add(to_f, (l_ain + ld) + v)
-                lm = T0[b, 8 + S + l]
-                u = (l_bstay + lm) + v if (v > _NEG_GUARD and l_bstay > _NEG_GUARD and lm > _NEG_GUARD) else NEG
-                ubuf[l] = u
-                if l < S - 1:
-                    pref[l + 1] = log_add(pref[l], u)
-            t00 = c_stay + w0 if (c_stay > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
-            t01 = c_swap + w1 if (c_swap > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            dst[0, r1] = log_add(log_add(t00, t01), to_f)
-            t10 = c_swap + w0 if (c_swap > _NEG_GUARD and w0 > _NEG_GUARD) else NEG
-            t11 = c_stay + w1 if (c_stay > _NEG_GUARD and w1 > _NEG_GUARD) else NEG
-            dst[1, r1] = log_add(log_add(t10, t11), to_f)
-            exit_c = l_exit + l_c if (l_exit > _NEG_GUARD and l_c > _NEG_GUARD) else NEG
-            suff = NEG
-            for k in range(S - 1, -1, -1):
-                r0 = 2 + k
-                move_v = log_add(pref[k], suff)
-                sv = tmp[r0, r1]
-                ls = T0[b, 8 + k]
-                stay_v = (l_bstay + ls) + sv if (sv > _NEG_GUARD and l_bstay > _NEG_GUARD and ls > _NEG_GUARD) else NEG
-                dst[r0, r1] = log_add(log_add(stay_v, move_v), exit_c)
-                suff = log_add(suff, ubuf[k])
-
-
-@kernel(overloads=_OVERLOADS["_step_fwd_into"], cache=True, nogil=True)
-def _step_fwd_into(
-    prev,
-    T0,
-    T1,
-    TGb,
-    b,
-    G,
-    out,
-    Bm,
-    buf0,
-    buf1,
-    buf2,
-    col_a,
-    col_b,
-    pref,
-    p_diag0,
-    p_move0,
-    p_enter0,
-    p_diag1,
-    p_move1,
-    p_enter1,
-):
-    """Zero-allocation forward transition: out[s0, s1, g] = logsumexp (prev + T0 + T1 + TG)."""
-    n0, n1 = prev.shape[0], prev.shape[1]
-    kind0 = int(T0[0, 0])
-    kind1 = int(T1[0, 0])
-    S = int(T0[0, 1])
-    use_lin = T0[b, 0] > 0.5 and T1[b, 0] > 0.5
-    p_cstay0 = p_cswap0 = p_exit0 = 0.0
-    p_cstay1 = p_cswap1 = p_exit1 = 0.0
-    if use_lin:
-        p_cstay0, p_cswap0, p_exit0 = _extract_linear_slot(T0, b, p_diag0, p_move0, p_enter0)
-        p_cstay1, p_cswap1, p_exit1 = _extract_linear_slot(T1, b, p_diag1, p_move1, p_enter1)
-    if G == 1:
-        m_0 = NEG
-        for r0 in range(n0):
-            for r1 in range(n1):
-                v = prev[r0, r1, 0]
-                if v > m_0:
-                    m_0 = v
-        if m_0 <= _NEG_GUARD:
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    out[s0, s1, 0] = NEG
-            return
-        if use_lin:
-            for r0 in range(n0):
-                for r1 in range(n1):
-                    d = prev[r0, r1, 0] - m_0
-                    buf0[r0, r1] = math.exp(d) if d > -745.0 else 0.0
-            _step_lin_fwd_2d(
-                buf0,
-                buf1,
-                buf2,
-                col_a,
-                col_b,
-                kind0,
-                kind1,
-                S,
-                p_cstay0,
-                p_cswap0,
-                p_exit0,
-                p_diag0,
-                p_move0,
-                p_enter0,
-                p_cstay1,
-                p_cswap1,
-                p_exit1,
-                p_diag1,
-                p_move1,
-                p_enter1,
-            )
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    v = buf2[s0, s1]
-                    out[s0, s1, 0] = m_0 + math.log(v) if v > 0.0 else NEG
-        else:
-            for r0 in range(n0):
-                for r1 in range(n1):
-                    buf0[r0, r1] = prev[r0, r1, 0]
-            _step_log_fwd_2d(buf0, buf1, buf2, pref, T0, T1, b, kind0, kind1, S)
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    out[s0, s1, 0] = buf2[s0, s1]
-        return
-
-    # G == 2
+@kernel(overloads=_OVERLOADS["_slice_max_2g"], cache=True, inline="always", nogil=True)
+def _slice_max_2g(arr):
+    """Return ``(max(arr[:, :, 0]), max(arr[:, :, 1]))`` in one contiguous pass initialized at ``NEG``."""
+    n0, n1 = arr.shape[0], arr.shape[1]
     m_0 = NEG
     m_1 = NEG
     for r0 in range(n0):
         for r1 in range(n1):
-            v0 = prev[r0, r1, 0]
+            v0 = arr[r0, r1, 0]
             if v0 > m_0:
                 m_0 = v0
-            v1 = prev[r0, r1, 1]
+            v1 = arr[r0, r1, 1]
             if v1 > m_1:
                 m_1 = v1
-    t00 = TGb[0, 0]
-    t01 = TGb[0, 1]
-    t10 = TGb[1, 0]
-    t11 = TGb[1, 1]
-    # Fast linear path for both gauges + 2x2 gauge mix without per-cell _lse when scales are safe.
+    return m_0, m_1
+
+
+@kernel(overloads=_OVERLOADS["_fill_slice_g"], cache=True, inline="always", nogil=True)
+def _fill_slice_g(arr, h, val):
+    """Fill ``arr[:, :, h] = val``."""
+    n0, n1 = arr.shape[0], arr.shape[1]
+    for r0 in range(n0):
+        for r1 in range(n1):
+            arr[r0, r1, h] = val
+
+
+@kernel(overloads=_OVERLOADS["_fill_slice_2g"], cache=True, inline="always", nogil=True)
+def _fill_slice_2g(arr, val):
+    """Fill ``arr[:, :, 0] = arr[:, :, 1] = val`` in one contiguous pass."""
+    n0, n1 = arr.shape[0], arr.shape[1]
+    for r0 in range(n0):
+        for r1 in range(n1):
+            arr[r0, r1, 0] = val
+            arr[r0, r1, 1] = val
+
+
+@kernel(overloads=_OVERLOADS["_exp_slice_g"], cache=True, inline="always", nogil=True)
+def _exp_slice_g(src, h, m_h, dst):
+    """Fill ``dst[r0, r1] = exp(src[r0, r1, h] - m_h)`` (0.0 below -745.0) in one pass."""
+    n0, n1 = src.shape[0], src.shape[1]
+    for r0 in range(n0):
+        for r1 in range(n1):
+            d = src[r0, r1, h] - m_h
+            dst[r0, r1] = math.exp(d) if d > -745.0 else 0.0
+
+
+@kernel(overloads=_OVERLOADS["_lin_gauge_safe"], cache=True, inline="always", nogil=True)
+def _lin_gauge_safe(m_0, m_1, t00, t01, t10, t11):
+    """Return ``(safe, tg_max)`` for combining two gauges in linear space without underflow."""
+    tg_max = max(max(t00, t01), max(t10, t11))
+    tg_min = min(min(t00, t01), min(t10, t11))
+    both_live = m_0 > _NEG_GUARD and m_1 > _NEG_GUARD
+    safe = (
+        tg_max > _NEG_GUARD
+        and (tg_min - tg_max) >= -200.0
+        and (not both_live or abs(m_0 - m_1) <= 200.0)
+    )
+    return safe, tg_max
+
+
+@kernel(overloads=_OVERLOADS["_gauge_lin_weights"], cache=True, inline="always", nogil=True)
+def _gauge_lin_weights(m_0, m_1, a00, a10, a01, a11, tg_max):
+    """Return ``(shift, k00, k10, k01, k11)`` for the 2x2 linear gauge mix."""
+    m_base = m_0 if m_0 >= m_1 else m_1
+    k00 = math.exp((m_0 - m_base) + (a00 - tg_max)) if m_0 > _NEG_GUARD else 0.0
+    k10 = math.exp((m_1 - m_base) + (a10 - tg_max)) if m_1 > _NEG_GUARD else 0.0
+    k01 = math.exp((m_0 - m_base) + (a01 - tg_max)) if m_0 > _NEG_GUARD else 0.0
+    k11 = math.exp((m_1 - m_base) + (a11 - tg_max)) if m_1 > _NEG_GUARD else 0.0
+    return m_base + tg_max, k00, k10, k01, k11
+
+
+@kernel(overloads=_OVERLOADS["_mix_gauge_lin_pair"], cache=True, inline="always", nogil=True)
+def _mix_gauge_lin_pair(b0, b1, k00, k10, k01, k11, shift):
+    """Mix two scaled linear gauge slices and return log-space ``(o0, o1)``."""
+    c0 = k00 * b0 + k10 * b1
+    c1 = k01 * b0 + k11 * b1
+    return (shift + math.log(c0) if c0 > 0.0 else NEG), (shift + math.log(c1) if c1 > 0.0 else NEG)
+
+
+@kernel(overloads=_OVERLOADS["_step_fwd_slice"], cache=True, inline="always", nogil=True)
+def _step_fwd_slice(
+    prev, h, m_h, use_lin, T0, T1, b, S,
+    k0, cs0, cw0, ex0, pd0, pm0, pe0,
+    k1, cs1, cw1, ex1, pd1, pm1, pe1,
+    buf0, buf1, buf2, col_a, col_b, pref, dst, log_out,
+):
+    """Advance one gauge slice ``prev[:, :, h]`` forward into ``dst[:, :, h]`` (linear or log)."""
+    n0, n1 = prev.shape[0], prev.shape[1]
+    if m_h <= _NEG_GUARD:
+        _fill_slice_g(dst, h, NEG if log_out else 0.0)
+        return
     if use_lin:
-        tg_max = max(max(t00, t01), max(t10, t11))
-        tg_min = min(min(t00, t01), min(t10, t11))
-        both_live = m_0 > _NEG_GUARD and m_1 > _NEG_GUARD
-        lin_gauge = (
-            tg_max > _NEG_GUARD
-            and (tg_min - tg_max) >= -200.0
-            and (not both_live or abs(m_0 - m_1) <= 200.0)
-        )
-        if lin_gauge:
-            if m_0 <= _NEG_GUARD and m_1 <= _NEG_GUARD:
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        out[s0, s1, 0] = NEG
-                        out[s0, s1, 1] = NEG
-                return
-            for h in range(2):
-                m_h = m_0 if h == 0 else m_1
-                if m_h <= _NEG_GUARD:
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            Bm[s0, s1, h] = 0.0
-                else:
-                    for r0 in range(n0):
-                        for r1 in range(n1):
-                            d = prev[r0, r1, h] - m_h
-                            buf0[r0, r1] = math.exp(d) if d > -745.0 else 0.0
-                    _step_lin_fwd_2d(
-                        buf0,
-                        buf1,
-                        buf2,
-                        col_a,
-                        col_b,
-                        kind0,
-                        kind1,
-                        S,
-                        p_cstay0,
-                        p_cswap0,
-                        p_exit0,
-                        p_diag0,
-                        p_move0,
-                        p_enter0,
-                        p_cstay1,
-                        p_cswap1,
-                        p_exit1,
-                        p_diag1,
-                        p_move1,
-                        p_enter1,
-                    )
-                    for s0 in range(n0):
-                        for s1 in range(n1):
-                            Bm[s0, s1, h] = buf2[s0, s1]
-            m_base = m_0 if m_0 >= m_1 else m_1
-            w00 = math.exp((m_0 - m_base) + (t00 - tg_max)) if m_0 > _NEG_GUARD else 0.0
-            w01 = math.exp((m_0 - m_base) + (t01 - tg_max)) if m_0 > _NEG_GUARD else 0.0
-            w10 = math.exp((m_1 - m_base) + (t10 - tg_max)) if m_1 > _NEG_GUARD else 0.0
-            w11 = math.exp((m_1 - m_base) + (t11 - tg_max)) if m_1 > _NEG_GUARD else 0.0
-            shift = m_base + tg_max
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    b0 = Bm[s0, s1, 0]
-                    b1 = Bm[s0, s1, 1]
-                    c0 = w00 * b0 + w10 * b1
-                    c1 = w01 * b0 + w11 * b1
-                    out[s0, s1, 0] = shift + math.log(c0) if c0 > 0.0 else NEG
-                    out[s0, s1, 1] = shift + math.log(c1) if c1 > 0.0 else NEG
-            return
-    for h in range(2):
-        m_h = m_0 if h == 0 else m_1
-        if m_h <= _NEG_GUARD:
-            for s0 in range(n0):
-                for s1 in range(n1):
-                    Bm[s0, s1, h] = NEG
-            continue
-        if use_lin:
-            for r0 in range(n0):
-                for r1 in range(n1):
-                    d = prev[r0, r1, h] - m_h
-                    buf0[r0, r1] = math.exp(d) if d > -745.0 else 0.0
-            _step_lin_fwd_2d(
-                buf0,
-                buf1,
-                buf2,
-                col_a,
-                col_b,
-                kind0,
-                kind1,
-                S,
-                p_cstay0,
-                p_cswap0,
-                p_exit0,
-                p_diag0,
-                p_move0,
-                p_enter0,
-                p_cstay1,
-                p_cswap1,
-                p_exit1,
-                p_diag1,
-                p_move1,
-                p_enter1,
-            )
+        _exp_slice_g(prev, h, m_h, buf0)
+        lin0 = LinSlot(k0, cs0, cw0, ex0, pd0, pm0, pe0)
+        lin1 = LinSlot(k1, cs1, cw1, ex1, pd1, pm1, pe1)
+        step_lin_fwd_2d(buf0, buf1, buf2, col_a, col_b, S, lin0, lin1)
+        if log_out:
             for s0 in range(n0):
                 for s1 in range(n1):
                     v = buf2[s0, s1]
-                    Bm[s0, s1, h] = m_h + math.log(v) if v > 0.0 else NEG
+                    dst[s0, s1, h] = m_h + math.log(v) if v > 0.0 else NEG
         else:
-            for r0 in range(n0):
-                for r1 in range(n1):
-                    buf0[r0, r1] = prev[r0, r1, h]
-            _step_log_fwd_2d(buf0, buf1, buf2, pref, T0, T1, b, kind0, kind1, S)
             for s0 in range(n0):
                 for s1 in range(n1):
-                    Bm[s0, s1, h] = buf2[s0, s1]
+                    dst[s0, s1, h] = buf2[s0, s1]
+    else:
+        for r0 in range(n0):
+            for r1 in range(n1):
+                buf0[r0, r1] = prev[r0, r1, h]
+        log0 = log_slot_from_packed(T0, b)
+        log1 = log_slot_from_packed(T1, b)
+        step_log_fwd_2d(buf0, buf1, buf2, pref, S, log0, log1, _NEG_GUARD)
+        for s0 in range(n0):
+            for s1 in range(n1):
+                dst[s0, s1, h] = buf2[s0, s1]
+
+
+@kernel(overloads=_OVERLOADS["_step_fwd_into"], cache=True, nogil=True)
+def _step_fwd_into(prev, T0, T1, TGb, b, G, out, ws):
+    """Zero-allocation forward transition: ``out[s0, s1, g] = logsumexp (prev + T0 + T1 + TG)``."""
+    # Unpack workspace once so inlined helpers and loops emit zero per-attribute NRT refcount traffic.
+    Bm, buf0, buf1, buf2 = ws.Bm, ws.buf0, ws.buf1, ws.buf2
+    col_a, col_b, pref = ws.col_a, ws.col_b, ws.pref
+    pd0, pm0, pe0 = ws.p_diag0, ws.p_move0, ws.p_enter0
+    pd1, pm1, pe1 = ws.p_diag1, ws.p_move1, ws.p_enter1
+    n0, n1 = prev.shape[0], prev.shape[1]
+    S = np.int64(int(T0[0, 1]))
+    use_lin = bool(T0[b, 0] > 0.5 and T1[b, 0] > 0.5)
+    k0 = k1 = np.int64(0)
+    cs0 = cw0 = ex0 = cs1 = cw1 = ex1 = 0.0
+    if use_lin:
+        lin0 = lin_slot_from_packed(T0, b, pd0, pm0, pe0)
+        lin1 = lin_slot_from_packed(T1, b, pd1, pm1, pe1)
+        k0, cs0, cw0, ex0 = lin0.kind, lin0.c_stay, lin0.c_swap, lin0.exit_w
+        k1, cs1, cw1, ex1 = lin1.kind, lin1.c_stay, lin1.c_swap, lin1.exit_w
+    if G == 1:
+        m_0 = _slice_max_g(prev, np.int64(0))
+        _step_fwd_slice(
+            prev, np.int64(0), m_0, use_lin, T0, T1, b, S,
+            k0, cs0, cw0, ex0, pd0, pm0, pe0, k1, cs1, cw1, ex1, pd1, pm1, pe1,
+            buf0, buf1, buf2, col_a, col_b, pref, out, np.bool_(True),
+        )
+        return
+
+    m_0, m_1 = _slice_max_2g(prev)
+    t00, t01, t10, t11 = TGb[0, 0], TGb[0, 1], TGb[1, 0], TGb[1, 1]
+    if use_lin:
+        lin_gauge, tg_max = _lin_gauge_safe(m_0, m_1, t00, t01, t10, t11)
+        if lin_gauge:
+            if m_0 <= _NEG_GUARD and m_1 <= _NEG_GUARD:
+                _fill_slice_2g(out, NEG)
+                return
+            for h in range(2):
+                m_h = m_0 if h == 0 else m_1
+                _step_fwd_slice(
+                    prev, np.int64(h), m_h, np.bool_(True), T0, T1, b, S,
+                    k0, cs0, cw0, ex0, pd0, pm0, pe0, k1, cs1, cw1, ex1, pd1, pm1, pe1,
+                    buf0, buf1, buf2, col_a, col_b, pref, Bm, np.bool_(False),
+                )
+            shift, k00, k10, k01, k11 = _gauge_lin_weights(m_0, m_1, t00, t10, t01, t11, tg_max)
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    o0, o1 = _mix_gauge_lin_pair(Bm[s0, s1, 0], Bm[s0, s1, 1], k00, k10, k01, k11, shift)
+                    out[s0, s1, 0] = o0
+                    out[s0, s1, 1] = o1
+            return
+    for h in range(2):
+        m_h = m_0 if h == 0 else m_1
+        _step_fwd_slice(
+            prev, np.int64(h), m_h, use_lin, T0, T1, b, S,
+            k0, cs0, cw0, ex0, pd0, pm0, pe0, k1, cs1, cw1, ex1, pd1, pm1, pe1,
+            buf0, buf1, buf2, col_a, col_b, pref, Bm, np.bool_(True),
+        )
     for s0 in range(n0):
         for s1 in range(n1):
-            b0 = Bm[s0, s1, 0]
-            b1 = Bm[s0, s1, 1]
-            v00 = b0 + t00 if (b0 > _NEG_GUARD and t00 > _NEG_GUARD) else NEG
-            v10 = b1 + t10 if (b1 > _NEG_GUARD and t10 > _NEG_GUARD) else NEG
-            out[s0, s1, 0] = log_add(v00, v10)
-            v01 = b0 + t01 if (b0 > _NEG_GUARD and t01 > _NEG_GUARD) else NEG
-            v11 = b1 + t11 if (b1 > _NEG_GUARD and t11 > _NEG_GUARD) else NEG
-            out[s0, s1, 1] = log_add(v01, v11)
+            o0, o1 = mix_gauge_log_pair(Bm[s0, s1, 0], Bm[s0, s1, 1], t00, t10, t01, t11, _NEG_GUARD)
+            out[s0, s1, 0] = o0
+            out[s0, s1, 1] = o1
 
 
 @kernel(overloads=_OVERLOADS["_step_bwd_into"], cache=True, nogil=True)
-def _step_bwd_into(
-    nxt,
-    T0,
-    T1,
-    TGb,
-    b,
-    G,
-    out,
-    buf0,
-    buf1,
-    buf2,
-    col_a,
-    col_b,
-    pref,
-    ubuf,
-    p_diag0,
-    p_move0,
-    p_enter0,
-    p_diag1,
-    p_move1,
-    p_enter1,
-):
-    """Zero-allocation backward transition: out[r0, r1, h] = logsumexp (T0 + T1 + TG + nxt)."""
+def _step_bwd_into(nxt, T0, T1, TGb, b, G, out, ws):
+    """Zero-allocation backward transition: ``out[r0, r1, h] = logsumexp (T0 + T1 + TG + nxt)``."""
+    buf0, buf1, buf2 = ws.buf0, ws.buf1, ws.buf2
+    col_a, col_b, pref, ubuf = ws.col_a, ws.col_b, ws.pref, ws.ubuf
+    pd0, pm0, pe0 = ws.p_diag0, ws.p_move0, ws.p_enter0
+    pd1, pm1, pe1 = ws.p_diag1, ws.p_move1, ws.p_enter1
     n0, n1 = nxt.shape[0], nxt.shape[1]
-    kind0 = int(T0[0, 0])
-    kind1 = int(T1[0, 0])
-    S = int(T0[0, 1])
-    use_lin = T0[b, 0] > 0.5 and T1[b, 0] > 0.5
-    p_cstay0 = p_cswap0 = p_exit0 = 0.0
-    p_cstay1 = p_cswap1 = p_exit1 = 0.0
+    S = np.int64(int(T0[0, 1]))
+    use_lin = bool(T0[b, 0] > 0.5 and T1[b, 0] > 0.5)
+    k0 = k1 = np.int64(0)
+    cs0 = cw0 = ex0 = cs1 = cw1 = ex1 = 0.0
     if use_lin:
-        p_cstay0, p_cswap0, p_exit0 = _extract_linear_slot(T0, b, p_diag0, p_move0, p_enter0)
-        p_cstay1, p_cswap1, p_exit1 = _extract_linear_slot(T1, b, p_diag1, p_move1, p_enter1)
+        lin0 = lin_slot_from_packed(T0, b, pd0, pm0, pe0)
+        lin1 = lin_slot_from_packed(T1, b, pd1, pm1, pe1)
+        k0, cs0, cw0, ex0 = lin0.kind, lin0.c_stay, lin0.c_swap, lin0.exit_w
+        k1, cs1, cw1, ex1 = lin1.kind, lin1.c_stay, lin1.c_swap, lin1.exit_w
     if use_lin and G == 2:
-        m_0 = NEG
-        m_1 = NEG
-        for s0 in range(n0):
-            for s1 in range(n1):
-                v0 = nxt[s0, s1, 0]
-                if v0 > m_0:
-                    m_0 = v0
-                v1 = nxt[s0, s1, 1]
-                if v1 > m_1:
-                    m_1 = v1
-        t00 = TGb[0, 0]
-        t01 = TGb[0, 1]
-        t10 = TGb[1, 0]
-        t11 = TGb[1, 1]
-        tg_max = max(max(t00, t01), max(t10, t11))
-        tg_min = min(min(t00, t01), min(t10, t11))
-        both_live = m_0 > _NEG_GUARD and m_1 > _NEG_GUARD
-        if tg_max > _NEG_GUARD and (tg_min - tg_max) >= -200.0 and (not both_live or abs(m_0 - m_1) <= 200.0):
+        m_0, m_1 = _slice_max_2g(nxt)
+        t00, t01, t10, t11 = TGb[0, 0], TGb[0, 1], TGb[1, 0], TGb[1, 1]
+        lin_gauge, tg_max = _lin_gauge_safe(m_0, m_1, t00, t01, t10, t11)
+        if lin_gauge:
             if m_0 <= _NEG_GUARD and m_1 <= _NEG_GUARD:
-                for r0 in range(n0):
-                    for r1 in range(n1):
-                        out[r0, r1, 0] = NEG
-                        out[r0, r1, 1] = NEG
+                _fill_slice_2g(out, NEG)
                 return
-            m_base = m_0 if m_0 >= m_1 else m_1
-            w00 = math.exp((m_0 - m_base) + (t00 - tg_max)) if m_0 > _NEG_GUARD else 0.0
-            w01 = math.exp((m_1 - m_base) + (t01 - tg_max)) if m_1 > _NEG_GUARD else 0.0
-            w10 = math.exp((m_0 - m_base) + (t10 - tg_max)) if m_0 > _NEG_GUARD else 0.0
-            w11 = math.exp((m_1 - m_base) + (t11 - tg_max)) if m_1 > _NEG_GUARD else 0.0
-            shift = m_base + tg_max
+            shift, k00, k10, k01, k11 = _gauge_lin_weights(m_0, m_1, t00, t01, t10, t11, tg_max)
+            s0_lin = LinSlot(k0, cs0, cw0, ex0, pd0, pm0, pe0)
+            s1_lin = LinSlot(k1, cs1, cw1, ex1, pd1, pm1, pe1)
             # By linearity of the adjoint transition, transform g=0 and g=1 once each then mix 2x2.
             if m_0 > _NEG_GUARD:
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        d = nxt[s0, s1, 0] - m_0
-                        buf0[s0, s1] = math.exp(d) if d > -745.0 else 0.0
-                _step_lin_bwd_2d(
-                    buf0,
-                    buf1,
-                    buf2,
-                    col_a,
-                    col_b,
-                    kind0,
-                    kind1,
-                    S,
-                    p_cstay0,
-                    p_cswap0,
-                    p_exit0,
-                    p_diag0,
-                    p_move0,
-                    p_enter0,
-                    p_cstay1,
-                    p_cswap1,
-                    p_exit1,
-                    p_diag1,
-                    p_move1,
-                    p_enter1,
-                )
+                _exp_slice_g(nxt, np.int64(0), m_0, buf0)
+                step_lin_bwd_2d(buf0, buf1, buf2, col_a, col_b, S, s0_lin, s1_lin)
                 for r0 in range(n0):
                     for r1 in range(n1):
                         out[r0, r1, 0] = buf2[r0, r1]
             else:
-                for r0 in range(n0):
-                    for r1 in range(n1):
-                        out[r0, r1, 0] = 0.0
+                _fill_slice_g(out, np.int64(0), 0.0)
             if m_1 > _NEG_GUARD:
-                for s0 in range(n0):
-                    for s1 in range(n1):
-                        d = nxt[s0, s1, 1] - m_1
-                        buf0[s0, s1] = math.exp(d) if d > -745.0 else 0.0
-                _step_lin_bwd_2d(
-                    buf0,
-                    buf1,
-                    buf2,
-                    col_a,
-                    col_b,
-                    kind0,
-                    kind1,
-                    S,
-                    p_cstay0,
-                    p_cswap0,
-                    p_exit0,
-                    p_diag0,
-                    p_move0,
-                    p_enter0,
-                    p_cstay1,
-                    p_cswap1,
-                    p_exit1,
-                    p_diag1,
-                    p_move1,
-                    p_enter1,
-                )
+                _exp_slice_g(nxt, np.int64(1), m_1, buf0)
+                step_lin_bwd_2d(buf0, buf1, buf2, col_a, col_b, S, s0_lin, s1_lin)
                 for r0 in range(n0):
                     for r1 in range(n1):
-                        e0 = out[r0, r1, 0]
-                        e1 = buf2[r0, r1]
-                        c0 = w00 * e0 + w01 * e1
-                        c1 = w10 * e0 + w11 * e1
-                        out[r0, r1, 0] = shift + math.log(c0) if c0 > 0.0 else NEG
-                        out[r0, r1, 1] = shift + math.log(c1) if c1 > 0.0 else NEG
+                        o0, o1 = _mix_gauge_lin_pair(out[r0, r1, 0], buf2[r0, r1], k00, k10, k01, k11, shift)
+                        out[r0, r1, 0] = o0
+                        out[r0, r1, 1] = o1
             else:
                 for r0 in range(n0):
                     for r1 in range(n1):
-                        e0 = out[r0, r1, 0]
-                        c0 = w00 * e0
-                        c1 = w10 * e0
-                        out[r0, r1, 0] = shift + math.log(c0) if c0 > 0.0 else NEG
-                        out[r0, r1, 1] = shift + math.log(c1) if c1 > 0.0 else NEG
+                        o0, o1 = _mix_gauge_lin_pair(out[r0, r1, 0], 0.0, k00, k10, k01, k11, shift)
+                        out[r0, r1, 0] = o0
+                        out[r0, r1, 1] = o1
             return
     for h in range(G):
         m_h = NEG
@@ -1005,60 +521,35 @@ def _step_bwd_into(
                     if v > m_h:
                         m_h = v
         else:
-            th0 = TGb[h, 0]
-            th1 = TGb[h, 1]
+            th0, th1 = TGb[h, 0], TGb[h, 1]
             for s0 in range(n0):
                 for s1 in range(n1):
-                    n_0 = nxt[s0, s1, 0]
-                    n_1 = nxt[s0, s1, 1]
-                    v0 = n_0 + th0 if (n_0 > _NEG_GUARD and th0 > _NEG_GUARD) else NEG
-                    v1 = n_1 + th1 if (n_1 > _NEG_GUARD and th1 > _NEG_GUARD) else NEG
-                    v = log_add(v0, v1)
+                    v = log_add(guarded_add(nxt[s0, s1, 0], th0, _NEG_GUARD), guarded_add(nxt[s0, s1, 1], th1, _NEG_GUARD))
                     buf0[s0, s1] = v
                     if v > m_h:
                         m_h = v
         if m_h <= _NEG_GUARD:
-            for r0 in range(n0):
-                for r1 in range(n1):
-                    out[r0, r1, h] = NEG
+            _fill_slice_g(out, np.int64(h), NEG)
             continue
         if use_lin:
             for s0 in range(n0):
                 for s1 in range(n1):
                     d = buf0[s0, s1] - m_h
                     buf0[s0, s1] = math.exp(d) if d > -745.0 else 0.0
-            _step_lin_bwd_2d(
-                buf0,
-                buf1,
-                buf2,
-                col_a,
-                col_b,
-                kind0,
-                kind1,
-                S,
-                p_cstay0,
-                p_cswap0,
-                p_exit0,
-                p_diag0,
-                p_move0,
-                p_enter0,
-                p_cstay1,
-                p_cswap1,
-                p_exit1,
-                p_diag1,
-                p_move1,
-                p_enter1,
-            )
+            s0_lin = LinSlot(k0, cs0, cw0, ex0, pd0, pm0, pe0)
+            s1_lin = LinSlot(k1, cs1, cw1, ex1, pd1, pm1, pe1)
+            step_lin_bwd_2d(buf0, buf1, buf2, col_a, col_b, S, s0_lin, s1_lin)
             for r0 in range(n0):
                 for r1 in range(n1):
                     v = buf2[r0, r1]
                     out[r0, r1, h] = m_h + math.log(v) if v > 0.0 else NEG
         else:
-            _step_log_bwd_2d(buf0, buf1, buf2, pref, ubuf, T0, T1, b, kind0, kind1, S)
+            log0 = log_slot_from_packed(T0, b)
+            log1 = log_slot_from_packed(T1, b)
+            step_log_bwd_2d(buf0, buf1, buf2, pref, ubuf, S, log0, log1, _NEG_GUARD)
             for r0 in range(n0):
                 for r1 in range(n1):
                     out[r0, r1, h] = buf2[r0, r1]
-
 
 @kernel(overloads=_OVERLOADS["_normalize_bin_posterior"], cache=True, nogil=True)
 def _normalize_bin_posterior(alpha_b, beta_b, post_b):
@@ -1133,44 +624,10 @@ def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
                 v = NEG
             chk[0, s0, s1, 0] = v
             cur_a[s0, s1, 0] = v
-    step = np.empty((n0, n1, G))
-    Bm = np.empty((n0, n1, G))
-    buf0 = np.empty((n0, n1))
-    buf1 = np.empty((n0, n1))
-    buf2 = np.empty((n0, n1))
-    col_a = np.empty(n1)
-    col_b = np.empty(n1)
-    pref = np.empty(S)
-    ubuf = np.empty(S)
-    p_diag0 = np.empty(S)
-    p_move0 = np.empty(S)
-    p_enter0 = np.empty(S)
-    p_diag1 = np.empty(S)
-    p_move1 = np.empty(S)
-    p_enter1 = np.empty(S)
+    ws = _alloc_step_workspace(n0, n1, G, S)
+    step = ws.step
     for b in range(1, B):
-        _step_fwd_into(
-            cur_a,
-            T0,
-            T1,
-            TG[b],
-            b,
-            G,
-            step,
-            Bm,
-            buf0,
-            buf1,
-            buf2,
-            col_a,
-            col_b,
-            pref,
-            p_diag0,
-            p_move0,
-            p_enter0,
-            p_diag1,
-            p_move1,
-            p_enter1,
-        )
+        _step_fwd_into(cur_a, T0, T1, TG[b], b, G, step, ws)
         save_chk = (b % stride) == 0
         ci = b // stride
         for s0 in range(n0):
@@ -1197,28 +654,7 @@ def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
                     seg[0, s0, s1, g] = chk[ci, s0, s1, g]
         for b in range(seg_lo + 1, seg_hi):
             off = b - seg_lo
-            _step_fwd_into(
-                seg[off - 1],
-                T0,
-                T1,
-                TG[b],
-                b,
-                G,
-                step,
-                Bm,
-                buf0,
-                buf1,
-                buf2,
-                col_a,
-                col_b,
-                pref,
-                p_diag0,
-                p_move0,
-                p_enter0,
-                p_diag1,
-                p_move1,
-                p_enter1,
-            )
+            _step_fwd_into(seg[off - 1], T0, T1, TG[b], b, G, step, ws)
             for s0 in range(n0):
                 for s1 in range(n1):
                     masked = b == anchor_bin and not anchor_mask[s0, s1]
@@ -1233,28 +669,7 @@ def forward_backward(em, T0, T1, TG, anchor_bin, anchor_mask):
                     masked = b == anchor_bin and not anchor_mask[s0, s1]
                     for g in range(G):
                         nxt[s0, s1, g] = NEG if masked else (beta_cur[s0, s1, g] + em[b, s0, s1, g])
-            _step_bwd_into(
-                nxt,
-                T0,
-                T1,
-                TG[b],
-                b,
-                G,
-                beta_cur,
-                buf0,
-                buf1,
-                buf2,
-                col_a,
-                col_b,
-                pref,
-                ubuf,
-                p_diag0,
-                p_move0,
-                p_enter0,
-                p_diag1,
-                p_move1,
-                p_enter1,
-            )
+            _step_bwd_into(nxt, T0, T1, TG[b], b, G, beta_cur, ws)
     return post
 
 
@@ -1286,44 +701,10 @@ def chain_messages(em, T0, T1, TG):
     for s0 in range(n0):
         for s1 in range(n1):
             alpha[0, s0, s1, 0] = em[0, s0, s1, 0]
-    step = np.empty((n0, n1, G))
-    Bm = np.empty((n0, n1, G))
-    buf0 = np.empty((n0, n1))
-    buf1 = np.empty((n0, n1))
-    buf2 = np.empty((n0, n1))
-    col_a = np.empty(n1)
-    col_b = np.empty(n1)
-    pref = np.empty(S)
-    ubuf = np.empty(S)
-    p_diag0 = np.empty(S)
-    p_move0 = np.empty(S)
-    p_enter0 = np.empty(S)
-    p_diag1 = np.empty(S)
-    p_move1 = np.empty(S)
-    p_enter1 = np.empty(S)
+    ws = _alloc_step_workspace(n0, n1, G, S)
+    step = ws.step
     for b in range(1, B):
-        _step_fwd_into(
-            alpha[b - 1],
-            T0,
-            T1,
-            TG[b],
-            b,
-            G,
-            step,
-            Bm,
-            buf0,
-            buf1,
-            buf2,
-            col_a,
-            col_b,
-            pref,
-            p_diag0,
-            p_move0,
-            p_enter0,
-            p_diag1,
-            p_move1,
-            p_enter1,
-        )
+        _step_fwd_into(alpha[b - 1], T0, T1, TG[b], b, G, step, ws)
         for s0 in range(n0):
             for s1 in range(n1):
                 for g in range(G):
@@ -1334,28 +715,7 @@ def chain_messages(em, T0, T1, TG):
             for s1 in range(n1):
                 for g in range(G):
                     nxt[s0, s1, g] = beta[b + 1, s0, s1, g] + em[b + 1, s0, s1, g]
-        _step_bwd_into(
-            nxt,
-            T0,
-            T1,
-            TG[b + 1],
-            b + 1,
-            G,
-            beta[b],
-            buf0,
-            buf1,
-            buf2,
-            col_a,
-            col_b,
-            pref,
-            ubuf,
-            p_diag0,
-            p_move0,
-            p_enter0,
-            p_diag1,
-            p_move1,
-            p_enter1,
-        )
+        _step_bwd_into(nxt, T0, T1, TG[b + 1], b + 1, G, beta[b], ws)
     return alpha, beta
 
 
@@ -1381,44 +741,11 @@ def forward_from(prev, em, T0, T1, TG, lo, hi):
     if hi <= lo:
         return out
     S = int(T0[0, 1])
-    step = np.empty((n0, n1, G))
-    Bm = np.empty((n0, n1, G))
-    buf0 = np.empty((n0, n1))
-    buf1 = np.empty((n0, n1))
-    buf2 = np.empty((n0, n1))
-    col_a = np.empty(n1)
-    col_b = np.empty(n1)
-    pref = np.empty(S)
-    p_diag0 = np.empty(S)
-    p_move0 = np.empty(S)
-    p_enter0 = np.empty(S)
-    p_diag1 = np.empty(S)
-    p_move1 = np.empty(S)
-    p_enter1 = np.empty(S)
+    ws = _alloc_step_workspace(n0, n1, G, S)
+    step = ws.step
     last = prev
     for b in range(lo, hi):
-        _step_fwd_into(
-            last,
-            T0,
-            T1,
-            TG[b],
-            b,
-            G,
-            step,
-            Bm,
-            buf0,
-            buf1,
-            buf2,
-            col_a,
-            col_b,
-            pref,
-            p_diag0,
-            p_move0,
-            p_enter0,
-            p_diag1,
-            p_move1,
-            p_enter1,
-        )
+        _step_fwd_into(last, T0, T1, TG[b], b, G, step, ws)
         for s0 in range(n0):
             for s1 in range(n1):
                 for g in range(G):
@@ -1436,20 +763,8 @@ def backward_to(beta_anchor, em, T0, T1, TG, lo, anchor, anchor_mask):
     if anchor <= lo:
         return out
     S = int(T0[0, 1])
-    nxt = np.empty((n0, n1, G))
-    buf0 = np.empty((n0, n1))
-    buf1 = np.empty((n0, n1))
-    buf2 = np.empty((n0, n1))
-    col_a = np.empty(n1)
-    col_b = np.empty(n1)
-    pref = np.empty(S)
-    ubuf = np.empty(S)
-    p_diag0 = np.empty(S)
-    p_move0 = np.empty(S)
-    p_enter0 = np.empty(S)
-    p_diag1 = np.empty(S)
-    p_move1 = np.empty(S)
-    p_enter1 = np.empty(S)
+    ws = _alloc_step_workspace(n0, n1, G, S)
+    nxt = ws.step
     for b in range(anchor - 1, lo - 1, -1):
         for s0 in range(n0):
             for s1 in range(n1):
@@ -1461,28 +776,7 @@ def backward_to(beta_anchor, em, T0, T1, TG, lo, anchor, anchor_mask):
                     else:
                         v = out[b + 1 - lo, s0, s1, g] + em[b + 1, s0, s1, g]
                     nxt[s0, s1, g] = v
-        _step_bwd_into(
-            nxt,
-            T0,
-            T1,
-            TG[b + 1],
-            b + 1,
-            G,
-            out[b - lo],
-            buf0,
-            buf1,
-            buf2,
-            col_a,
-            col_b,
-            pref,
-            ubuf,
-            p_diag0,
-            p_move0,
-            p_enter0,
-            p_diag1,
-            p_move1,
-            p_enter1,
-        )
+        _step_bwd_into(nxt, T0, T1, TG[b + 1], b + 1, G, out[b - lo], ws)
     return out
 
 
@@ -1767,6 +1061,54 @@ def label_pairs(post, labels0, labels1, S):
     return out
 
 
+@kernel(overloads=_OVERLOADS["_median_inplace"], cache=True, inline="always", nogil=True)
+def _median_inplace(arr, n):
+    """Exact O(n log n) worst-case in-place median of ``arr[:n]`` (``n >= 1``) via partial heapsort."""
+    if n == 1:
+        return arr[0]
+    if n == 2:
+        return 0.5 * (arr[0] + arr[1])
+    for i in range(n):
+        if math.isnan(arr[i]):
+            return np.nan
+    for start in range(n // 2 - 1, -1, -1):
+        root = start
+        val = arr[root]
+        while True:
+            child = 2 * root + 1
+            if child >= n:
+                break
+            if child + 1 < n and arr[child] < arr[child + 1]:
+                child += 1
+            if val < arr[child]:
+                arr[root] = arr[child]
+                root = child
+            else:
+                break
+        arr[root] = val
+    stop = (n - 1) // 2
+    for end in range(n - 1, stop - 1, -1):
+        val = arr[end]
+        arr[end] = arr[0]
+        root = 0
+        while True:
+            child = 2 * root + 1
+            if child >= end:
+                break
+            if child + 1 < end and arr[child] < arr[child + 1]:
+                child += 1
+            if val < arr[child]:
+                arr[root] = arr[child]
+                root = child
+            else:
+                break
+        arr[root] = val
+    mid = n // 2
+    if n % 2 == 1:
+        return arr[mid]
+    return 0.5 * (arr[mid - 1] + arr[mid])
+
+
 @kernel(overloads=_OVERLOADS["orientation"], cache=True, nogil=True)
 def orientation(ordered, site_bin, tau_g, B):
     """float64 [B]: per bin, the median over its sites (``site_bin``, a bin's sites consecutive) with P(heterozygous)
@@ -1781,13 +1123,13 @@ def orientation(ordered, site_bin, tau_g, B):
         if het >= tau_g:
             b = site_bin[i]
             if b != last and used:
-                out[last] = np.median(certainty[:used])
+                out[last] = _median_inplace(certainty, used)
                 used = 0
             last = b
             certainty[used] = max(ordered[1, i], ordered[2, i]) / het
             used += 1
     if used:
-        out[last] = np.median(certainty[:used])
+        out[last] = _median_inplace(certainty, used)
     return out
 
 

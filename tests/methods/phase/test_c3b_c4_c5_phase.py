@@ -1233,10 +1233,15 @@ def test_c5_k30_scaling_memory_and_numba_overload_audit():
         for a1 in (hw, hr):
             contract_site_zone_meiosis(z_out, 0, pw, 1, 1, a0, a0, True, a1, a1, True, 3)
 
-    # Audit EVERY kernel in science.phase.switch_refine: compiled - declared == set()
+    # Audit EVERY kernel in science.phase.{switch_refine,gauge_fb,transitions}: compiled - declared == set()
+    phase_mods = {
+        "haplotype_reconstruction.science.phase.switch_refine",
+        "haplotype_reconstruction.science.phase.gauge_fb",
+        "haplotype_reconstruction.science.phase.transitions",
+    }
     checked = 0
     for decl in declarations():
-        if decl.module != "haplotype_reconstruction.science.phase.switch_refine":
+        if decl.module not in phase_mods:
             continue
         compiled = set(decl.dispatcher.signatures)
         declared = set(decl.overloads)

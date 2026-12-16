@@ -48,7 +48,7 @@ __all__ = [
     "result_reader",
 ]
 EVIDENCE = "evidence"
-SCHEMA = 4
+SCHEMA = 5
 GL_FIELDS = tuple(CodedLikelihoods.__dataclass_fields__)
 GL_WINDOWS = ("pairs", "values", "codes8", "codes16", "codes32", "dense")
 ARRAYS = (
@@ -373,6 +373,16 @@ class _TableWindows:
     def __init__(self, array: Any) -> None:
         self.array = array
 
+    def read_span(self, first: int, last: int) -> np.ndarray:
+        """Read contiguous rows ``[first, last)`` directly without an intermediate index or copy."""
+        size = max(0, int(last) - int(first))
+        block = np.empty((size, *self.array.shape[1:]), dtype=self.array.dtype)
+        if size:
+            row_bytes = self.array.dtype.itemsize * int(np.prod(self.array.shape[1:]))
+            begin = self.array.offset + int(first) * row_bytes
+            self.array.reader.read_range(self.array.group, begin, begin + block.nbytes, memoryview(block).cast("B"))
+        return block
+
     def gather_rows(self, first: int, last: int, indices: np.ndarray) -> np.ndarray:
         indices = np.asarray(indices)
         size = int(last) - int(first)
@@ -470,14 +480,13 @@ class LikelihoodWindows:
             arrays[name] = _window_rows(getattr(self, name), source_rows[members], columns)
         offsets = np.array(self.offsets[first : stop + 1], dtype=np.int64)
         low, high = int(offsets[0]), int(offsets[-1])
-        local = np.arange(high - low, dtype=np.int64)
         return CodedLikelihoods(
             sites=len(columns),
             widths=widths,
             rows=rows,
             offsets=offsets - low,
-            pairs=self.pairs.gather_rows(low, high, local),
-            values=self.values.gather_rows(low, high, local),
+            pairs=self.pairs.read_span(low, high),
+            values=self.values.read_span(low, high),
             **arrays,
         )
 

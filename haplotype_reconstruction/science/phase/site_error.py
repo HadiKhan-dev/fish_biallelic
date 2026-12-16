@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import math
 from dataclasses import dataclass
 
@@ -47,7 +48,7 @@ class SiteErrorFit:
     gain: float
 
 
-def _project(painting, positions):
+def _project(painting, positions, *, components=None):
     """(weights float64 [N, L, 3], redraw float): each cell's painted dosage masses (dosage 0, 1, 2) and the
     uniform redraw weight ``painting.robustness_epsilon`` of a painted genotype (4.36).
 
@@ -60,15 +61,33 @@ def _project(painting, positions):
     """
     shape = (len(painting.sample_ids), len(positions))
     weights = np.zeros((*shape, 3))
-    for component in painting.components:
+    n_pos = len(positions)
+    if not n_pos:
+        return weights, float(painting.robustness_epsilon)
+    pos_lo = positions[0]
+    pos_hi = positions[-1]
+    for component in painting.components if components is None else components:
         if not component.bins.n_bins:
             continue
         panel = component.panel
-        left = np.searchsorted(panel.positions, positions[0], side="left")
-        right = np.searchsorted(panel.positions, positions[-1], side="right")
-        _, sites, columns = np.intersect1d(
-            positions, panel.positions[left:right], assume_unique=True, return_indices=True,
-        )
+        panel_pos = panel.positions
+        if not len(panel_pos) or panel_pos[-1] < pos_lo or panel_pos[0] > pos_hi:
+            continue
+        left = int(np.searchsorted(panel_pos, pos_lo, side="left"))
+        right = int(np.searchsorted(panel_pos, pos_hi, side="right"))
+        if left >= right:
+            continue
+        p_slice = panel_pos[left:right]
+        if len(p_slice) <= n_pos:
+            pos_idx = np.searchsorted(positions, p_slice)
+            hit = (pos_idx < n_pos) & (positions[np.minimum(pos_idx, n_pos - 1)] == p_slice)
+            sites = pos_idx[hit]
+            columns = np.flatnonzero(hit)
+        else:
+            col_idx = np.searchsorted(p_slice, positions)
+            hit = (col_idx < len(p_slice)) & (p_slice[np.minimum(col_idx, len(p_slice) - 1)] == positions)
+            sites = np.flatnonzero(hit)
+            columns = col_idx[hit]
         if not len(sites):
             continue
         bins = np.searchsorted(component.bins.edges, positions[sites], side="right") - 1
@@ -889,9 +908,27 @@ def fit_site_error(painting, positions, counts, cohort, eligible, read_model, pa
     probability = np.empty((n_sites, 2))
     mean_rate = np.empty((n_sites, 2))
     blocks = tuple(slice(left, min(left + SITE_ERROR_BATCH, n_sites)) for left in range(0, n_sites, SITE_ERROR_BATCH))
+    indexed = sorted(
+        (
+            (int(comp.panel.positions[0]), int(comp.panel.positions[-1]), idx, comp)
+            for idx, comp in enumerate(painting.components)
+            if comp.bins.n_bins and len(comp.panel.positions)
+        ),
+        key=lambda item: (item[0], item[1], item[2]),
+    )
+    comp_disjoint = all(indexed[i][0] > indexed[i - 1][1] for i in range(1, len(indexed)))
+    if comp_disjoint:
+        comp_starts = [item[0] for item in indexed]
+        comp_ends = [item[1] for item in indexed]
+        comp_objs = [item[3] for item in indexed]
 
     def score(block):
-        weights, redraw = _project(painting, positions[block])
+        if comp_disjoint:
+            c_lo = bisect_left(comp_ends, int(positions[block.start]))
+            c_hi = bisect_right(comp_starts, int(positions[block.stop - 1]), c_lo)
+            weights, redraw = _project(painting, positions[block], components=comp_objs[c_lo:c_hi])
+        else:
+            weights, redraw = _project(painting, positions[block])
         ref, alt = counts[:, block].transpose(2, 0, 1)
         columns = np.arange(block.start, block.stop, dtype=np.int64)
         law = dosage_frequencies(gather_laws(cohort, columns))

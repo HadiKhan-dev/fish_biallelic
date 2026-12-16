@@ -19,6 +19,7 @@ the contig's inputs and builds this builder."""
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import OrderedDict
 from dataclasses import replace
@@ -28,6 +29,7 @@ import numpy as np
 from numba import prange
 
 from ...core.concurrency import threaded_each
+from ...core.digest import array_digest
 from ...core.kernels import bounded_team, kernel
 from ..shared import reads
 from ..shared.cohort import gather_laws
@@ -42,7 +44,7 @@ from .parameters import (
 )
 from .read_chain import working_set_bytes
 from .read_decode import ReadEmissions
-from .read_factor import swap_classes
+from .read_factor import full_swap_classes
 from .read_operator import (
     ALLELE_FACTOR_ROWS,
     bin_matrices,
@@ -80,10 +82,24 @@ def _gather_counts(counts, rows, sites, out):
                 out[i, j, k] = np.float64(counts[r, t, k])
 
 
-def _unit_read_state(n_samples: int, n_pairs: int, n_bins: int):
-    """(read matrices float32[n, U, B, 1, 1] = 1, log scales 0, class law [n, 1] = 1): the read state of one class."""
-    return (np.ones((n_samples, n_pairs, n_bins, 1, 1), dtype=np.float32), np.zeros((n_samples, n_pairs, n_bins)),
-            np.ones((n_samples, 1)))
+def _unit_read_emissions(raw, n_named: int, n_samples: int, n_bins: int, *,
+                         confidence_ratio=None, label_ratio=None) -> ReadEmissions:
+    """Bypassed single-class ReadEmissions (unit matrices, zero log scales, class law 1)."""
+    n_pairs = (n_named + 1) * (n_named + 2) // 2
+    return ReadEmissions(
+        raw, np.ones((n_samples, n_pairs, n_bins, 1, 1), dtype=np.float32),
+        np.zeros((n_samples, n_pairs, n_bins)), np.ones((n_samples, 1)), UNIT_MINOR,
+        bypass=np.ones(n_samples, dtype=np.bool_),
+        confidence_ratio=confidence_ratio, label_ratio=label_ratio,
+    )
+
+
+def _blank_chain(n_sites: int, n_rows: int, n_classes: int):
+    composed = np.zeros((n_sites, n_rows, n_classes, n_classes))
+    composed[..., np.arange(n_classes), np.arange(n_classes)] = 1.0
+    laws = np.zeros((n_sites, n_rows, n_classes))
+    laws[..., 0] = 1.0
+    return composed, laws
 
 
 def split_minor(read_classes: int) -> int:
@@ -178,6 +194,16 @@ def _override_site_mask(likelihoods, sites: np.ndarray) -> np.ndarray:
     return mask
 
 
+def _gather_site_inputs(likelihoods, observed, sites, samples, flags, alt_probability, background_frequency):
+    gl, seen = gather_sites(likelihoods, observed, sites, samples)
+    miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
+    alt_rows = np.vstack([
+        np.asarray(alt_probability, dtype=np.float64),
+        np.asarray(background_frequency, dtype=np.float64)[None, :],
+    ])
+    return gl, seen & flags, miss, homozygote_factor, _override_site_mask(likelihoods, sites), alt_rows
+
+
 class ReadEmissionBuilder:
     """An EmissionBuilder (emissions.EmissionBuilder) adding the read state to ``base``'s emissions.
 
@@ -257,8 +283,11 @@ class ReadEmissionBuilder:
         self.confidence_correlation = confidence_correlation
         self.label_correlation = label_correlation
         self.cache_bytes = int(cache_bytes)
-        self._parts = OrderedDict()             # (rows, contig columns) -> (composed, laws, class_lik, cond_loss)
+        self._parts = OrderedDict()             # (rows_digest, sites_digest) -> (composed, laws, class_lik, cond_loss)
         self._parts_bytes = 0
+        self._part_seq = 0
+        self._site_entries: dict[str, OrderedDict[tuple[str, str], int]] = {}
+        self._site_heap: list[tuple[int, str]] = []
         self._last = None                       # (key, parts) of the latest computed batch
         self._deep = {}                         # (rows, first, last) -> bool[n]
         self._statistics = dict(hits=0, misses=0, stored=0, evicted=0, uncached=0)
@@ -341,10 +370,7 @@ class ReadEmissionBuilder:
 
     def _swap_perm(self, width: int) -> np.ndarray:
         """int64[width]: homologue-swap class permutation (own classes swapped, foreign class fixed)."""
-        if width < 2 * self.minor + 3:
-            return np.arange(width, dtype=np.int64)
-        own = swap_classes(self.minor)
-        return np.ascontiguousarray(np.concatenate((own, np.arange(len(own), width))), dtype=np.int64)
+        return full_swap_classes(self.minor, width)
 
     def _sample_carry_bp(self, rows: np.ndarray) -> np.ndarray:
         """float64[n]: fitted read-survival carry length (bp) per sample (0.0 when absent or non-finite)."""
@@ -433,25 +459,15 @@ class ReadEmissionBuilder:
             label_ratio = np.ascontiguousarray(de_cur / de_label, dtype=np.float64)
 
         if self._unit_batch(rows, contig):
-            n_labels = len(alt_probability) + 1
-            n_pairs = n_labels * (n_labels + 1) // 2
-            read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bin_starts))
-            bypass = np.ones(len(rows), dtype=np.bool_)
-            return (
-                ReadEmissions(
-                    raw, read, read_log, initial, UNIT_MINOR, bypass=bypass,
-                    confidence_ratio=conf_ratio, label_ratio=label_ratio,
-                ),
-                flags,
-                informative,
+            unit = _unit_read_emissions(
+                raw, len(alt_probability), len(rows), len(bin_starts),
+                confidence_ratio=conf_ratio, label_ratio=label_ratio,
             )
+            return unit, flags, informative
         weight = np.ascontiguousarray(1.0 / de_cur, dtype=np.float64)
-        gl, seen = gather_sites(likelihoods, observed, sites, samples)
-        miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
-        seen = seen & flags
-        is_override = _override_site_mask(likelihoods, sites)
-        alt_rows = np.vstack([np.asarray(alt_probability, dtype=np.float64),
-                              np.asarray(background_frequency, dtype=np.float64)[None, :]])
+        gl, seen, miss, homozygote_factor, is_override, alt_rows = _gather_site_inputs(
+            likelihoods, observed, sites, samples, flags, alt_probability, background_frequency,
+        )
 
         if self.foreign_read_share:
             ctape, initial, bypass = self._build_coherent_tape(
@@ -480,16 +496,9 @@ class ReadEmissionBuilder:
             )
             return emissions, flags, informative
 
-        op_inputs = self._operator_inputs(
-            rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops, miss, homozygote_factor,
-        )
-        bypass = op_inputs[12]
-        apply_gamma = self._apply_gamma_mask(rows, bypass)
-        if bool(np.any(apply_gamma)) and op_inputs[8].size == 0:
-            op_inputs = (*op_inputs[:8], self.foreign_counts(rows, contig), *op_inputs[9:])
-        tape, initial = site_tape(
-            *op_inputs, het_q=self.heterozygote[rows], het_inv=self.het_inverse,
-            apply_gamma=apply_gamma, is_override=is_override,
+        tape, initial = self._build_own_tape(
+            rows, contig, gl, seen, alt_rows, robustness_epsilon, bin_starts, bin_stops,
+            miss, homozygote_factor, is_override,
         )
         perm = self._swap_perm(initial.shape[1])
         # Share unordered pair representatives whenever > 1 build shares a tape; retain shared D5P rows only
@@ -562,10 +571,7 @@ class ReadEmissionBuilder:
         if len(sites) == 0 or len(bin_starts) == 0:
             raw_arr = np.asarray(raw_untemp)
             raw = np.ascontiguousarray(raw_arr[:, :, bins]) if raw_arr.size else raw_untemp
-            n_pairs = (len(alt_probability) + 1) * (len(alt_probability) + 2) // 2
-            read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bins))
-            bypass = np.ones(len(rows), dtype=np.bool_)
-            return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR, bypass=bypass), flags, informative
+            return _unit_read_emissions(raw, len(alt_probability), len(rows), len(bins)), flags, informative
         carry_bp = self._sample_carry_bp(rows)
         de_cur = read_design_effect(
             self.positions[contig], informative, bin_starts, bin_stops, w_idx, site_correlation, carry_bp,
@@ -573,17 +579,11 @@ class ReadEmissionBuilder:
         raw_arr = np.asarray(raw_untemp)
         raw = np.ascontiguousarray(raw_arr[:, :, bins]) / de_cur[:, None, bins] if raw_arr.size else raw_untemp
         if self._unit_batch(rows, contig):
-            n_pairs = (len(alt_probability) + 1) * (len(alt_probability) + 2) // 2
-            read, read_log, initial = _unit_read_state(len(rows), n_pairs, len(bins))
-            bypass = np.ones(len(rows), dtype=np.bool_)
-            return ReadEmissions(raw, read, read_log, initial, UNIT_MINOR, bypass=bypass), flags, informative
+            return _unit_read_emissions(raw, len(alt_probability), len(rows), len(bins)), flags, informative
         full_weight = np.ascontiguousarray(1.0 / de_cur, dtype=np.float64)
-        gl, seen = gather_sites(likelihoods, observed, sites, samples)
-        miss, homozygote_factor = miss_rates(likelihoods, sites)  # the allele-loss channel's rates (gl is already L_m)
-        seen = seen & flags
-        is_override = _override_site_mask(likelihoods, sites)
-        alt_rows = np.vstack([np.asarray(alt_probability, dtype=np.float64),
-                              np.asarray(background_frequency, dtype=np.float64)[None, :]])
+        gl, seen, miss, homozygote_factor, is_override, alt_rows = _gather_site_inputs(
+            likelihoods, observed, sites, samples, flags, alt_probability, background_frequency,
+        )
         if self.foreign_read_share:
             # Coherent pass is forward-only; keep at least bin 0 for empty requests so carry initializes cleanly.
             prefix_stop = bins.max(initial=0) + 1
@@ -617,16 +617,8 @@ class ReadEmissionBuilder:
             )
             matrices, log_scale = coherent_bin_matrices(ctape, initial, weight, bins=bins)
             return matrices, log_scale, initial
-        op_inputs = self._operator_inputs(
-            rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss, homozygote_factor,
-        )
-        bypass = op_inputs[12]
-        apply_gamma = self._apply_gamma_mask(rows, bypass)
-        if bool(np.any(apply_gamma)) and op_inputs[8].size == 0:
-            op_inputs = (*op_inputs[:8], self.foreign_counts(rows, sites), *op_inputs[9:])
-        tape, initial = site_tape(
-            *op_inputs, het_q=self.heterozygote[rows], het_inv=self.het_inverse,
-            apply_gamma=apply_gamma, is_override=is_override,
+        tape, initial = self._build_own_tape(
+            rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss, homozygote_factor, is_override,
         )
         matrices, log_scale = bin_matrices(
             tape, initial, weight, bins, swap_perm=self._swap_perm(initial.shape[1]),
@@ -642,10 +634,7 @@ class ReadEmissionBuilder:
                 composed, laws, class_lik, cond_loss = self._label_independent(rows, contig, self.survivals[library])
                 return np.zeros(len(rows), dtype=bool), composed, laws, class_lik, cond_loss
         deep = np.zeros(len(rows), dtype=bool)
-        composed = np.zeros((len(contig), len(rows), n_classes, n_classes))
-        composed[..., np.arange(n_classes), np.arange(n_classes)] = 1.0
-        laws = np.zeros((len(contig), len(rows), n_classes))
-        laws[..., 0] = 1.0
+        composed, laws = _blank_chain(len(contig), len(rows), n_classes)
         class_lik = np.ones((len(rows), len(contig), 4, n_classes))
         cond_loss = np.zeros((len(rows), len(contig)), dtype=np.float64)
         if not len(contig) or not len(rows):
@@ -705,20 +694,13 @@ class ReadEmissionBuilder:
         def result(composed, class_laws):
             return (deep, composed, class_laws) if laws else (deep, composed)
 
-        def blank():
-            composed = np.zeros((len(sites), len(rows), n_classes, n_classes))
-            composed[..., np.arange(n_classes), np.arange(n_classes)] = 1.0
-            class_laws = np.zeros((len(sites), len(rows), n_classes))
-            class_laws[..., 0] = 1.0
-            return composed, class_laws
-
         if not len(sites) or not len(rows):
-            return result(*blank())
+            return result(*_blank_chain(len(sites), len(rows), n_classes))
         first, last = int(contig[0]), int(contig[-1]) + 1
         libraries = np.unique(self.library[rows])
         if len(libraries) == 1 and not self._bypassed(rows, first, last).any():
             return result(*chain(rows, self.survivals[int(libraries[0])]))
-        composed, class_laws = blank()
+        composed, class_laws = _blank_chain(len(sites), len(rows), n_classes)
         for library in libraries:
             local = np.flatnonzero(self.library[rows] == library)           # positions within the batch
             bypassed = self._bypassed(rows[local], first, last)
@@ -808,6 +790,19 @@ class ReadEmissionBuilder:
         survival, _ = self._foreign_survival(rows, contig)
         return (deep, *foreign_chain(composed, laws, survival, depth))
 
+    def _build_own_tape(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops,
+                        miss, homozygote_factor, is_override):
+        op_inputs = self._operator_inputs(
+            rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss, homozygote_factor,
+        )
+        apply_gamma = self._apply_gamma_mask(rows, op_inputs[12])
+        if bool(np.any(apply_gamma)) and op_inputs[8].size == 0:
+            op_inputs = (*op_inputs[:8], self.foreign_counts(rows, sites), *op_inputs[9:])
+        return site_tape(
+            *op_inputs, het_q=self.heterozygote[rows], het_inv=self.het_inverse,
+            apply_gamma=apply_gamma, is_override=is_override,
+        )
+
     def _operator_inputs(self, rows, sites, gl, observed, alt_rows, epsilon, starts, stops, miss=None,
                          homozygote_factor=0.0):
         rows = np.asarray(rows, dtype=np.int64)
@@ -853,11 +848,24 @@ class ReadEmissionBuilder:
         contig columns ``sites``: cached (class docstring), else computed."""
         return self._cached_parts(rows, sites, survival)
 
+    def _touch_site_entry(self, key: tuple[str, str]) -> None:
+        self._part_seq += 1
+        od = self._site_entries[key[1]]
+        was_oldest = next(iter(od)) == key
+        od.move_to_end(key)
+        od[key] = self._part_seq
+        if was_oldest:
+            heapq.heappush(self._site_heap, (next(iter(od.values())), key[1]))
+            if len(self._site_heap) > 4 * len(self._site_entries) + 64:
+                self._site_heap = [(next(iter(entries.values())), sd) for sd, entries in self._site_entries.items()]
+                heapq.heapify(self._site_heap)
+
     def _cached_parts(self, rows, sites, survival):
-        key = (rows.tobytes(), sites.tobytes())
+        key = (array_digest(rows), array_digest(sites))
         hit = self._parts.get(key)
         if hit is not None:
             self._parts.move_to_end(key)
+            self._touch_site_entry(key)
             self._statistics["hits"] += 1
             return hit
         if self._last is not None and self._last[0] == key:
@@ -916,15 +924,37 @@ class ReadEmissionBuilder:
 
     def _store(self, key, parts):
         size = sum(int(a.nbytes) for a in parts)
-        if size <= self.cache_bytes:
-            for old in [k for k in self._parts if k[1] != key[1]]:      # least recently used first
-                if self._parts_bytes + size <= self.cache_bytes:
-                    break
+        site_key = key[1]
+        if size <= self.cache_bytes and self._parts_bytes + size > self.cache_bytes:
+            # Evict least recently used entries of other site spans first in O(log C_sites) per eviction.
+            skipped: tuple[int, str] | None = None
+            while self._parts_bytes + size > self.cache_bytes and self._site_heap:
+                oldest_seq, sd = heapq.heappop(self._site_heap)
+                od = self._site_entries.get(sd)
+                if not od or next(iter(od.values())) != oldest_seq:
+                    continue
+                if sd == site_key:
+                    skipped = (oldest_seq, sd)
+                    continue
+                old, _ = od.popitem(last=False)
                 self._parts_bytes -= sum(int(a.nbytes) for a in self._parts.pop(old))
                 self._statistics["evicted"] += 1
+                if od:
+                    heapq.heappush(self._site_heap, (next(iter(od.values())), sd))
+                else:
+                    del self._site_entries[sd]
+            if skipped is not None:
+                heapq.heappush(self._site_heap, skipped)
         if self._parts_bytes + size <= self.cache_bytes:
             self._parts[key] = parts
             self._parts_bytes += size
+            self._part_seq += 1
+            od = self._site_entries.get(site_key)
+            if od is None:
+                self._site_entries[site_key] = OrderedDict(((key, self._part_seq),))
+                heapq.heappush(self._site_heap, (self._part_seq, site_key))
+            else:
+                od[key] = self._part_seq
             self._statistics["stored"] += 1
         else:
             self._statistics["uncached"] += 1

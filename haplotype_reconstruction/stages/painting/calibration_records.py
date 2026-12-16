@@ -12,7 +12,6 @@ from typing import Any
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.payload import from_payload
 from ...core.concurrency import threaded_each
-from ...core.digest import json_digest
 from ...core.errors import InputError, InvariantError
 from ...science.painting.parameters import PaintingParameters
 from ...store.identity import code_dependency_identity
@@ -111,20 +110,27 @@ def expected(
     # Pooled over the analysed contigs (the reconstruction axis), like the pedigree.
     from .records import bound_upstream
 
-    inputs: dict[str, str] = {}
-    for c, bound in zip(contigs, threaded_each(lambda c: bound_upstream(store, manifest, c), contigs), strict=True):
-        if bound is None:
-            raise InvariantError("painting calibration requires every final assembly and evidence product")
-        inputs[c + "/assembly"], inputs[c + "/evidence"], inputs[c + "/map"] = bound[1], bound[3], bound[4]
     code = code_dependency_identity(_CODE_ROOTS)
     scope = (product, contig, fold, None if divisor is None else float(divisor))
+
+    def _compute() -> RecordReader[dict[str, Any]]:
+        inputs: dict[str, str] = {}
+        for c, bound in zip(contigs, threaded_each(lambda c: bound_upstream(store, manifest, c), contigs), strict=True):
+            if bound is None:
+                raise InvariantError("painting calibration requires every final assembly and evidence product")
+            inputs[c + "/assembly"], inputs[c + "/evidence"], inputs[c + "/map"] = bound[1], bound[3], bound[4]
+        return _derive(manifest, contigs, inputs, code, product, contig, fold, divisor)
+
+    from ..relatedness.working_map import infers_rate
+
+    stamp_contigs = tuple(manifest.get("contigs", contigs)) if infers_rate(manifest) else contigs
     found = _EXPECTED.get_or_compute(
         store,
         manifest,
         scope,
-        lambda: _derive(manifest, contigs, inputs, code, product, contig, fold, divisor),
-        contigs=contigs,
-        extra=(code.digest, json_digest(inputs)),
+        _compute,
+        contigs=stamp_contigs,
+        extra=(code.digest,),
     )
     assert found is not None
     return found

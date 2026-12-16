@@ -10,7 +10,7 @@ from math import fsum
 import numpy as np
 from ...contracts.observations import gather_observed
 from ..shared.cohort import gather_laws
-from ..shared.observation import background_likelihoods, misread_matrix
+from ..shared.observation import _column_indices, background_likelihoods, misread_matrix
 from . import emissions, fidelity
 from .genotype_laws import dosage_laws, unnormalized_dosage_laws
 from .parameters import EMISSION_CACHE_MAX_BYTES, NOMINAL_WINDOW_SITES
@@ -30,7 +30,19 @@ class HiddenObserved:
 
     def gather(self, samples, columns):
         flags = gather_observed(self.source, columns, samples).copy()
-        flags[:, self.hidden[columns]] = False
+        if self.hidden.dtype == np.bool_:
+            flags[:, self.hidden[columns]] = False
+            return flags
+        if self.hidden.size == 0:
+            return flags
+        cols = _column_indices(columns, self.source.shape[1])
+        if cols.size == 0:
+            return flags
+        pos = np.searchsorted(self.hidden, cols, side="left")
+        hit = pos < self.hidden.size
+        hit[hit] = self.hidden[pos[hit]] == cols[hit]
+        if np.any(hit):
+            flags[:, hit] = False
         return flags
 
 
@@ -156,9 +168,11 @@ def _fold_view(states, bins, sites, evidence, fold, folds, batch_samples, emissi
             else np.zeros(0, dtype=np.int64)
         )
         site_bin = np.repeat(np.arange(bins.n_bins, dtype=np.int64), [high - low for low, high in parts])
-    hidden_columns = sites[states.site_indices][hidden_sites]
-    hidden = np.zeros(evidence.observed.shape[1], dtype=np.bool_)
-    hidden[hidden_columns] = True
+    hidden_columns = np.asarray(sites[states.site_indices][hidden_sites], dtype=np.int64)
+    if hidden_columns.size > 1 and bool(np.any(hidden_columns[1:] < hidden_columns[:-1])):
+        hidden = np.sort(hidden_columns)
+    else:
+        hidden = hidden_columns
     held = {}
     n_samples = evidence.observed.shape[0]
     for start in range(0, n_samples, batch_samples) if collect_scores and len(hidden_columns) else ():

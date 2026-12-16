@@ -8,10 +8,13 @@ Method: docs/methods/assembly.md#u16.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from functools import cache
+from heapq import heappop, heappush
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -264,8 +267,6 @@ def _overflow_content(family, lo, hi, panel, prepared_alleles, nominal_component
     """
     start = int(family["start"])
     eligible, prior = _overflow_prior_family(family)
-    canonical = sorted(tuple(sorted(tuple(map(int, row)) for row in value)) for value in eligible)
-    paths = tuple(np.asarray(value, dtype=np.int32)[:, lo - start : hi - start] for value in canonical)
     diagnostic = dict(
         status=OBSERVED_SOURCE_CONTENT_MEET,
         prior_evaluation=prior,
@@ -277,74 +278,168 @@ def _overflow_content(family, lo, hi, panel, prepared_alleles, nominal_component
     if prepared_alleles is None:
         diagnostic["status"] = PREPARED_ALLELES_UNAVAILABLE
         return (), diagnostic
-    if len(paths) < 2:
+    if len(eligible) < 2:
         diagnostic["status"] = prior["status"]
         return (), diagnostic
+    width = hi - lo
+    clip_lo, clip_hi = lo - start, hi - start
+    canonical = sorted(tuple(sorted(map(tuple, np.asarray(value, dtype=np.int32).tolist()))) for value in eligible)
+    n_paths = len(canonical)
+    clipped_rows = [tuple(row[clip_lo:clip_hi] for row in value) for value in canonical]
+    paths = tuple(np.asarray(value, dtype=np.int32).reshape(len(value), width) for value in clipped_rows)
     source_cuts, intervals, bad = continuity(paths)
-    nominal_paths = np.asarray(nominal_component.rows)[:, lo - panel.start : hi - panel.start]
-    final_key = sorted(map(tuple, nominal_paths.tolist()))
-    direct = any(final_key == sorted(map(tuple, path.tolist())) for path in paths)
+    nominal_paths = np.asarray(nominal_component.rows, dtype=np.int32)[:, lo - panel.start : hi - panel.start]
+    final_key = tuple(sorted(map(tuple, nominal_paths.tolist())))
+    full_span = clip_lo == 0 and (not canonical[0] or clip_hi == len(canonical[0][0]))
+    direct = any((value if full_span else tuple(sorted(value))) == final_key for value in clipped_rows)
     # A whole-row permutation gives an exact final correspondence for continuity.
     # Without it, local ID content remains measurable but long-range rows do not.
     diagnostic["continuity_cuts"] = [lo + cut for cut in source_cuts] if direct else []
     diagnostic["continuity_intervals"] = [[lo + a, lo + b] for a, b in intervals] if direct else []
+    if not bad:
+        return (), diagnostic
     bad_set = set(bad)
-    anchors = [block for block in range(hi - lo) if block not in bad_set]
-    groups = {}
-    for index, path in enumerate(paths):
-        for row in path:
-            key = tuple(map(int, row[anchors]))
-            groups.setdefault(key, [[] for _ in paths])[index].append(row)
-    nominal = np.asarray(panel.rows)[:, lo - panel.start : hi - panel.start]
+    anchors = [block for block in range(width) if block not in bad_set]
+    groups: dict[tuple[int, ...], dict[int, list[tuple[int, ...]]]] = {}
+    if anchors:
+        for index, value in enumerate(clipped_rows):
+            for row in value:
+                key = tuple(row[block] for block in anchors)
+                groups.setdefault(key, {}).setdefault(index, []).append(row)
+    else:
+        empty_group = {index: list(value) for index, value in enumerate(clipped_rows) if value}
+        if empty_group:
+            groups[()] = empty_group
+    # Hoist anchor ordering, integer group index, and multiplicity slots once outside the bad-block loop.
+    ordered_groups = []
+    anchor_to_gidx: dict[tuple[int, ...], int] = {}
+    for g_idx, (anchor, by_panel) in enumerate(sorted(groups.items())):
+        anchor_to_gidx[anchor] = g_idx
+        per_panel = list(by_panel.items())
+        if len(per_panel) < n_paths:
+            missing = True
+        else:
+            first_len = len(per_panel[0][1])
+            missing = any(len(rows) != first_len for _, rows in per_panel[1:])
+        ordered_groups.append((list(anchor), per_panel, missing, [None]))
+    n_groups = len(ordered_groups)
+    nominal_rows = np.asarray(panel.rows, dtype=np.int32)[:, lo - panel.start : hi - panel.start].tolist()
+    nominal_gidx = [
+        anchor_to_gidx.get(tuple(row[block] for block in anchors) if anchors else (), -1)
+        for row in nominal_rows
+    ]
     updates = []
+    unmapped: set[tuple[int, int]] = set()
     for local in bad:
         block = lo + local
-        observed_ids = {int(row) for path in paths for row in path[:, local]}
-        variants = []
         alleles = np.asarray(prepared_alleles[block], dtype=np.int8)
-        for anchor, values in sorted(groups.items()):
-            counts = [Counter(int(row[local]) for row in value) for value in values]
-            ids = sorted({row for count in counts for row in count if len({other[row] for other in counts}) > 1})
+        n_sites = alleles.shape[1]
+        all_true = np.ones(n_sites, dtype=bool)
+        observed_ids: set[int] = set()
+        anchor_ids: list[set[int]] = []
+        variant_by_anchor: list[tuple[set[int], np.ndarray] | None] = [None] * n_groups
+        by_id: dict[int, np.ndarray | list[np.ndarray]] = {}
+        for g_idx, (anchor_list, per_panel, missing, mult_slot) in enumerate(ordered_groups):
+            first_cnt: dict[int, int] = {}
+            seen_panels: dict[int, int] = {}
+            varying: set[int] = set()
+            for _, rows in per_panel:
+                if len(rows) == 1:
+                    rid = rows[0][local]
+                    prev = first_cnt.get(rid)
+                    if prev is None:
+                        first_cnt[rid] = 1
+                        seen_panels[rid] = 1
+                    else:
+                        seen_panels[rid] += 1
+                        if prev != 1:
+                            varying.add(rid)
+                else:
+                    for rid, cnt in Counter(r[local] for r in rows).items():
+                        prev = first_cnt.get(rid)
+                        if prev is None:
+                            first_cnt[rid] = cnt
+                            seen_panels[rid] = 1
+                        else:
+                            seen_panels[rid] += 1
+                            if cnt != prev:
+                                varying.add(rid)
+            group_rids = set(seen_panels)
+            anchor_ids.append(group_rids)
+            observed_ids.update(group_rids)
+            ids = sorted(rid for rid, seen in seen_panels.items() if seen < n_paths or rid in varying)
             if not ids:
                 continue
             # A missing member is observed biological count/content ambiguity,
             # not a missing computation. Equal-size groups compare actual alleles.
-            missing = len({len(value) for value in values}) > 1
-            data = alleles[ids]
-            disagree = np.ones(alleles.shape[1], dtype=bool) if missing else np.any(data != data[0], axis=0)
-            variants.append((anchor, frozenset(ids), disagree))
+            if missing:
+                disagree = all_true
+                n_disagree = n_sites
+            else:
+                data = alleles[ids]
+                disagree = np.any(data != data[0], axis=0)
+                n_disagree = int(np.count_nonzero(disagree))
+            variant_by_anchor[g_idx] = (set(ids), disagree)
+            for rid in ids:
+                cur = by_id.get(rid)
+                if cur is all_true:
+                    continue
+                if disagree is all_true:
+                    by_id[rid] = all_true
+                elif cur is None:
+                    by_id[rid] = [disagree]
+                else:
+                    cur.append(disagree)
+            mult = mult_slot[0]
+            if mult is None:
+                if not missing:
+                    mult = [len(per_panel[0][1])] * n_paths
+                else:
+                    mult = [0] * n_paths
+                    for idx, rows in per_panel:
+                        mult[idx] = len(rows)
+                mult_slot[0] = mult
             diagnostic["local_groups"].append(
                 dict(
                     block=block,
-                    source_anchor=list(anchor),
+                    source_anchor=anchor_list,
                     varying_prepared_ids=ids,
-                    source_multiplicities=[len(value) for value in values],
+                    source_multiplicities=mult,
                     evaluated_absence=missing,
-                    disagreeing_sites=int(np.count_nonzero(disagree)),
+                    disagreeing_sites=n_disagree,
                 )
             )
-        mask = np.zeros((len(nominal), alleles.shape[1]), dtype=bool)
-        for row, path in enumerate(nominal):
-            identity, anchor = int(path[local]), tuple(map(int, path[anchors]))
+        merged_by_id: dict[int, np.ndarray] = {}
+        mask = np.zeros((len(nominal_rows), n_sites), dtype=bool)
+        for row_idx, (path_row, g_idx) in enumerate(zip(nominal_rows, nominal_gidx, strict=True)):
+            identity = path_row[local]
             if identity not in observed_ids:
-                diagnostic["unmapped_local_ids"].append(dict(block=block, prepared_id=identity))
+                unmapped.add((block, identity))
                 continue
-            exact = [entry for entry in variants if entry[0] == anchor and identity in entry[1]]
             # An exact source anchor that contains this ID establishes its own
             # group, even when that group is invariant and another group is not.
-            anchored = anchor in groups and any(
-                int(source[local]) == identity for value in groups[anchor] for source in value
-            )
-            eligible = exact if anchored else [entry for entry in variants if identity in entry[1]]
-            for _, _, disagree in eligible:
-                mask[row] |= disagree
+            if g_idx >= 0 and identity in anchor_ids[g_idx]:
+                entry = variant_by_anchor[g_idx]
+                if entry is not None and identity in entry[0]:
+                    mask[row_idx] |= entry[1]
+                continue
+            merged = merged_by_id.get(identity)
+            if merged is None:
+                raw = by_id.get(identity)
+                if raw is None:
+                    continue
+                if raw is all_true:
+                    merged = all_true
+                elif len(raw) == 1:
+                    merged = raw[0]
+                else:
+                    merged = np.logical_or.reduce(raw)
+                merged_by_id[identity] = merged
+            mask[row_idx] |= merged
         if np.any(mask):
             updates.append((block, mask))
     diagnostic["unmapped_local_ids"] = [
-        dict(block=block, prepared_id=identity)
-        for block, identity in sorted(
-            {(item["block"], item["prepared_id"]) for item in diagnostic["unmapped_local_ids"]}
-        )
+        dict(block=block, prepared_id=identity) for block, identity in sorted(unmapped)
     ]
     if diagnostic["unmapped_local_ids"]:
         diagnostic["status"] = OBSERVED_CONTENT_MEET_WITH_UNMAPPED_RESIDUAL
@@ -366,25 +461,35 @@ def _terminal_anchor_masks(paths, panel, lo, hi, bad, prepared_alleles):
     good = [block for block in range(hi - lo) if block not in bad_set]
     if not good:
         return {}
-    by_anchor = []
-    for path in paths:
-        keys = [tuple(map(int, row[good])) for row in path]
-        if len(set(keys)) != len(keys):
+    n_rows = len(paths[0])
+    aligned_rows: list[list[np.ndarray]] = [[row] for row in paths[0]]
+    anchor_id: dict[tuple[int, ...], int] = {}
+    for idx, row in enumerate(paths[0]):
+        anchor = tuple(map(int, row[good]))
+        if anchor in anchor_id:
             return {}
-        by_anchor.append(dict(zip(keys, path, strict=False)))
-    if any(set(value) != set(by_anchor[0]) for value in by_anchor[1:]):
-        return {}
+        anchor_id[anchor] = idx
+    for path_num, path in enumerate(paths[1:], start=1):
+        for row in path:
+            idx = anchor_id.get(tuple(map(int, row[good])))
+            if idx is None or len(aligned_rows[idx]) != path_num:
+                return {}
+            aligned_rows[idx].append(row)
+    aligned_tuples = [tuple(group) for group in aligned_rows]
     displayed = np.asarray(panel.rows)[:, lo - panel.start : hi - panel.start]
+    displayed_rows = [
+        aligned_tuples[idx] if n_rows and (idx := anchor_id.get(tuple(map(int, row[good])))) is not None else None
+        for row in displayed
+    ]
     result = {}
     for local in bad:
         alleles = np.asarray(prepared_alleles[lo + local], dtype=np.int8)
         matched = np.zeros(len(displayed), dtype=bool)
         mask = np.zeros((len(displayed), alleles.shape[1]), dtype=bool)
-        for index, row in enumerate(displayed):
-            anchor = tuple(map(int, row[good]))
-            if anchor not in by_anchor[0]:
+        for index, (row, aligned) in enumerate(zip(displayed, displayed_rows, strict=True)):
+            if aligned is None:
                 continue
-            identities = [int(value[anchor][local]) for value in by_anchor]
+            identities = [int(src[local]) for src in aligned]
             if int(row[local]) not in identities:
                 continue
             data = alleles[identities]
@@ -407,6 +512,94 @@ def _terminal_shared_rows(paths, panel, lo, hi):
     shared = {row for row, count in counts[0].items() if count == 1 and all(other[row] == 1 for other in counts[1:])}
     displayed = np.asarray(panel.rows)[:, lo - panel.start : hi - panel.start]
     return np.asarray([tuple(map(int, row)) in shared for row in displayed], dtype=bool)
+
+
+def _sweep_overlaps(spans, entries, *, include_empty_points: bool = False):
+    """Return entries overlapping each ``(start, stop)`` span in original entry order."""
+    n_spans = len(spans)
+    if n_spans == 0 or not entries:
+        return [[] for _ in range(n_spans)]
+    nonempty = []
+    points = []
+    for order_idx, a, b, payload in entries:
+        if a < b:
+            nonempty.append((a, b, order_idx, payload))
+        elif include_empty_points and a == b:
+            points.append((a, order_idx, payload))
+    nonempty.sort(key=lambda item: (item[0], item[2]))
+    if points:
+        points.sort(key=lambda item: (item[0], item[1]))
+    span_order = sorted(range(n_spans), key=lambda i: (spans[i][0], spans[i][1], i))
+    results: list[list[Any]] = [[] for _ in range(n_spans)]
+    active: list[tuple[int, int, Any]] = []
+    cursor = 0
+    pt_cursor = 0
+    n_nonempty = len(nonempty)
+    n_points = len(points)
+    for s_idx in span_order:
+        start, stop = spans[s_idx]
+        if start >= stop:
+            continue
+        while active and active[0][0] <= start:
+            heappop(active)
+        while cursor < n_nonempty and nonempty[cursor][0] < start:
+            _, b, order_idx, payload = nonempty[cursor]
+            cursor += 1
+            if b > start:
+                heappush(active, (b, order_idx, payload))
+        hits = [(order_idx, payload) for _, order_idx, payload in active]
+        j = cursor
+        while j < n_nonempty and nonempty[j][0] < stop:
+            hits.append((nonempty[j][2], nonempty[j][3]))
+            j += 1
+        if points:
+            while pt_cursor < n_points and points[pt_cursor][0] < start:
+                pt_cursor += 1
+            pj = pt_cursor
+            while pj < n_points and points[pj][0] <= stop:
+                hits.append((points[pj][1], points[pj][2]))
+                pj += 1
+        if len(hits) > 1:
+            hits.sort(key=itemgetter(0))
+        results[s_idx] = [payload for _, payload in hits]
+    return results
+
+
+def _sort_continuation(continuation: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort continuation records by scalar keys first, calling ``repr`` on panels only for ties."""
+    if len(continuation) <= 1:
+        return continuation
+    keyed = [
+        (
+            (
+                entry["source_start"],
+                entry["source_stop"],
+                str(entry["source_level"]),
+                str(entry["source_decision"]),
+                entry["cause"],
+                str(entry["source_fit"]),
+                str(entry["representative_prior"]),
+            ),
+            idx,
+            entry,
+        )
+        for idx, entry in enumerate(continuation)
+    ]
+    keyed.sort(key=lambda item: (item[0], item[1]))
+    run_start = 0
+    n_items = len(keyed)
+    while run_start < n_items:
+        base_key = keyed[run_start][0]
+        run_end = run_start + 1
+        while run_end < n_items and keyed[run_end][0] == base_key:
+            run_end += 1
+        if run_end - run_start > 1:
+            keyed[run_start:run_end] = sorted(
+                keyed[run_start:run_end],
+                key=lambda item: (repr(item[2]["evaluated_source_panels"]), item[1]),
+            )
+        run_start = run_end
+    return [item[2] for item in keyed]
 
 
 def release_founders(
@@ -439,6 +632,11 @@ def release_founders(
     total_breaks = total_hidden = 0
     unverified_sources = set()
     alternatives = tuple(ReleaseFamily.from_mapping(f) for f in alternatives)
+    n_components = min(len(component_panels), len(panels))
+    comp_alts = _sweep_overlaps(
+        [(int(component_panels[i].start), int(component_panels[i].stop)) for i in range(n_components)],
+        [(i, int(f["start"]), int(f["stop"]), (i, f)) for i, f in enumerate(alternatives)],
+    )
     for source, (panel, (positions, calls)) in enumerate(zip(component_panels, panels, strict=False)):
         positions, calls = np.asarray(positions), np.asarray(calls)
         offsets = np.append(np.asarray(panel.atomic_offsets, dtype=np.int64), len(positions))
@@ -453,11 +651,9 @@ def release_founders(
             nominal_component = entry_component
         displayed = None if source_rows is None else source_rows[source]
         family_panel = panel if displayed is None else replace(panel, rows=displayed)
-        for family_index, family in enumerate(alternatives):
+        for family_index, family in comp_alts[source]:
             source_start, source_stop = int(family["start"]), int(family["stop"])
             lo, hi = max(panel.start, source_start), min(panel.stop, source_stop)
-            if lo >= hi:
-                continue
             if family.get(COUNT_UNVERIFIED, False) or family.get("status") == COUNT_UNVERIFIED:
                 a, b = offsets[lo - panel.start], offsets[hi - panel.start]
                 verification.append(
@@ -640,21 +836,24 @@ def release_founders(
                 str(entry["evaluated"]),
             )
         )
-        continuation.sort(
-            key=lambda entry: (
-                entry["source_start"],
-                entry["source_stop"],
-                str(entry["source_level"]),
-                str(entry["source_decision"]),
-                entry["cause"],
-                str(entry["source_fit"]),
-                str(entry["representative_prior"]),
-                repr(entry["evaluated_source_panels"]),
-            )
-        )
+        continuation = _sort_continuation(continuation)
         ordered = sorted(cuts)
+        seg_spans = list(zip(ordered[:-1], ordered[1:], strict=False))
+        seg_details = _sweep_overlaps(
+            seg_spans,
+            [(i, entry["block_start"], entry["block_stop"], entry) for i, entry in enumerate(details)],
+            include_empty_points=True,
+        )
+        seg_continuation = _sweep_overlaps(
+            seg_spans,
+            [(i, entry["block_start"], entry["block_stop"], entry) for i, entry in enumerate(continuation)],
+        )
+        seg_verification = _sweep_overlaps(
+            seg_spans,
+            [(i, entry["block_start"], entry["block_stop"], entry) for i, entry in enumerate(verification)],
+        )
         total_breaks += len(ordered) - 2
-        for segment, (start, stop) in enumerate(zip(ordered[:-1], ordered[1:], strict=False)):
+        for segment, (start, stop) in enumerate(seg_spans):
             a, b = offsets[start - panel.start], offsets[stop - panel.start]
             segment_calls = calls[:, a:b]
             mask = hidden[:, a:b]
@@ -678,15 +877,6 @@ def release_founders(
                 )
                 segment_calls = segment_calls[row_order]
                 no_fill = no_fill[row_order]
-            relevant = [
-                entry
-                for entry in details
-                if (
-                    start <= entry["block_start"] <= stop
-                    if entry["block_start"] == entry["block_stop"]
-                    else entry["block_start"] < stop and entry["block_stop"] > start
-                )
-            ]
             released.append((positions[a:b], segment_calls))
             counts.append(unobserved)
             metadata.append(
@@ -696,13 +886,9 @@ def release_founders(
                     block_start=int(start),
                     block_stop=int(stop),
                     source_founder_rows=row_order,
-                    ambiguity=relevant,
-                    continuation_unverified=[
-                        entry for entry in continuation if entry["block_start"] < stop and entry["block_stop"] > start
-                    ],
-                    count_unverified=[
-                        entry for entry in verification if entry["block_start"] < stop and entry["block_stop"] > start
-                    ],
+                    ambiguity=seg_details[segment],
+                    continuation_unverified=seg_continuation[segment],
+                    count_unverified=seg_verification[segment],
                     withheld_ambiguous_alleles=newly_hidden,
                     r5_withheld_rows=np.flatnonzero(no_fill).tolist(),
                 )
@@ -801,6 +987,12 @@ def identity_flags(identity_paths, segments=None) -> tuple[FounderIdentityFlag, 
     skip a flag; a missing left owner falls back to the right owner.
     A segment with an incomplete source row permutation is an invariant error.
     """
+    by_source: dict[int, list[tuple[int, int, int, tuple[int, ...]]]] = {}
+    if segments is not None:
+        for index, seg in enumerate(segments):
+            by_source.setdefault(seg.source_component, []).append(
+                (index, seg.block_start, seg.block_stop, tuple(seg.source_founder_rows))
+            )
     output = []
     for source, (first_block, positions, offsets, rows) in enumerate(identity_paths):
         positions = np.asarray(positions, dtype=np.int64)
@@ -808,15 +1000,35 @@ def identity_flags(identity_paths, segments=None) -> tuple[FounderIdentityFlag, 
         if segments is None:
             owners = [(source, first_block, first_block + len(offsets), tuple(range(len(rows))))]
         else:
-            owners = [
-                (index, s.block_start, s.block_stop, tuple(s.source_founder_rows))
-                for index, s in enumerate(segments)
-                if s.source_component == source
-            ]
+            owners = by_source.get(source, [])
+        ordered_owners = (
+            owners
+            if all(
+                owners[i][1] < owners[i][2] and (i + 1 == len(owners) or owners[i][2] <= owners[i + 1][1])
+                for i in range(len(owners))
+            )
+            else None
+        )
+        if ordered_owners is None:
+            candidate = sorted((item for item in owners if item[1] < item[2]), key=lambda item: (item[1], item[0]))
+            if all(candidate[i][2] <= candidate[i + 1][1] for i in range(len(candidate) - 1)):
+                ordered_owners = candidate
+        if ordered_owners is not None:
+            owner_starts = [item[1] for item in ordered_owners]
 
-        @cache
-        def owner(block, *, owners=owners, first_block=first_block):
-            return next((item for item in owners if item[1] <= first_block + block < item[2]), None)
+            @cache
+            def owner(block, *, owners=ordered_owners, starts=owner_starts, first_block=first_block):
+                target = first_block + block
+                pos = bisect_right(starts, target) - 1
+                if pos >= 0 and target < owners[pos][2]:
+                    return owners[pos]
+                return None
+        else:
+
+            @cache
+            def owner(block, *, owners=owners, first_block=first_block):
+                target = first_block + block
+                return next((item for item in owners if item[1] <= target < item[2]), None)
 
         @cache
         def columns(item, *, rows=rows):

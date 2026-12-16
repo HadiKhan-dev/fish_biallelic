@@ -77,8 +77,8 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     with their static totals (counted 1.25 times: the batch's peak is close to it when it dominates),
     an int32 painting (S, sum m_b), painting back pointers bounded by tensor_budget_mb, up to
     FORWARDS_KEPT cached exclusion-forward entries (S, sum m_b) per excluded row (at most K + 1),
-    certify per-thread structural-bound scratch (prefix/suffix, capped S_cov_block/sp_prefix,
-    pair_regions/scores_q) plus bounded replace_bounds chunk/scratch, one chunk of per-sample bounds,
+    certify per-thread structural-bound scratch (prefix/suffix, B_os_cur, and bounded
+    exact-splice totals buffer/prefixes) plus bounded replace_bounds chunk/scratch, one chunk of per-sample bounds,
     and move arrays and beam lists of O(B q K^2) entries up to the saturation ladder's normal top
     (quota 16 x 2^4); a search whose ladder climbs on to the backstop, and its concurrent seed refits,
     reserve their own bytes (join.search). The linker's concurrent steps reserve nothing beyond this
@@ -96,6 +96,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     from ..count_rule.founder_gate import working_bytes as founder_gate_bytes
     from ..join import certify as join_certify
     from ..join import moves as join_moves
+    from ..join import splice as join_splice
     from ..join.search import FORWARDS_KEPT
     from ..parameters import POOL_QUOTA_DOUBLINGS
 
@@ -137,23 +138,19 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
     b_slots = max(1, blocks - 1)
     n_pairs = rows * (rows + 1) // 2
     queries = rows * (rows - 1) // 2
-    # Certify per-thread scratch in _structural_bounds_sample + bounded replace_bounds chunk/scratch (A36-16).
-    scov_bytes = (
-        min(rows * b_slots * n_pairs * 8, max(b_slots * n_pairs * 8, join_certify._STRUCTURAL_SCOV_BYTES))
-        if rows > 1
+    widest_bins = max(bin_counts) if bin_counts else 1
+    # Certify per-thread scratch in _structural_bounds_sample + exact-splice totals buffer + replace_bounds (A36-16).
+    dp_tables_bytes = 8 * blocks * (rows * rows + 2 * rows * (rows + 1)) + 8 * rows * n_pairs
+    splice_row_bytes = 8 * b_slots * queries
+    splice_buf_bytes = (
+        min(samples * splice_row_bytes, max(splice_row_bytes, join_splice._SPLICE_BUFFER_BYTES)) + splice_row_bytes
+        if blocks > 1 and queries > 0
         else 0
     )
-    sp_bytes = (
-        min(
-            queries * b_slots * (2 * rows + 1) * 8,
-            max(b_slots * (2 * rows + 1) * 8, join_certify._STRUCTURAL_SP_BYTES),
-        )
-        if queries > 0
-        else 0
+    splice_per_thread = (
+        8 * (b_slots + widest_bins) * n_pairs + splice_row_bytes if blocks > 1 and queries > 0 else 0
     )
-    pair_region_bytes = 8 * queries * (total_bins + n_pairs)
-    dp_tables_bytes = 8 * blocks * (rows * rows + 2 * rows * (rows + 1))
-    certify_per_thread = dp_tables_bytes + scov_bytes + sp_bytes + pair_region_bytes
+    certify_per_thread = dp_tables_bytes + splice_per_thread
     replace_chunk_bytes = (
         min(8 * samples * quota * rows, join_certify._REPLACE_CHUNK_BYTES) if blocks > 1 else 0
     )
@@ -163,7 +160,7 @@ def batch_memory_bytes(task: JoinTask, *, max_cores: int | None = None) -> int:
         if blocks > 1
         else 0
     )
-    certify_bytes = threads * certify_per_thread + replace_chunk_bytes + replace_scratch_bytes
+    certify_bytes = threads * certify_per_thread + splice_buf_bytes + replace_chunk_bytes + replace_scratch_bytes
     total += (
         FORWARDS_KEPT * 8 * samples * total_bins * (rows + 2)
         + certify_bytes

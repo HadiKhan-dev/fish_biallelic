@@ -138,9 +138,15 @@ software never substitutes for missing biological or mathematical justification.
 ### 2.5 Design requirements
 
 One pipeline that works up to K = 30 founders [5 Oct]: no caps sized for small K that break or decide results at
-larger K, nothing exponential in K, no stage above O(K^3); prefer better algorithms to budgets. Check K-dependence
-(caps, budgets, costs, integer widths) by code analysis and synthetic kernel benchmarks, not full simulations unless
-asked. Keep one unified route: remove superseded modes and relict code after the checks in §2.3.
+larger K, nothing exponential in K, no stage above O(K^3 log K) [relaxed from O(K^3), 15 Dec]; prefer better algorithms
+to budgets. Check K-dependence (caps, budgets, costs, integer widths) by code analysis and synthetic kernel benchmarks,
+not full simulations unless asked. Keep one unified route: remove superseded modes and relict code after the checks in
+§2.3.
+
+Complexity and scaling audits [15 Dec]: must trace call graphs line by line across outer loops, backstops, chunk
+restarts, and RAM with a per-file sign-off table; AST/regex scans are triage only and may never be cited as proving a
+bound or an all-clear. Target bounds: `<= O(K^3 log K)` in `K`, `O(L)` in chromosome length `L`, and no `> O(N^2)` in
+`N` without explicit owner approval.
 
 ### 2.6 Validation
 

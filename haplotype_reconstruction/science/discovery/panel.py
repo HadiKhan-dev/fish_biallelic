@@ -76,9 +76,17 @@ class BinAssignments:
     seg_a: np.ndarray = record_field("state", axes=("E",), dtype="int16")
     seg_b: np.ndarray = record_field("state", axes=("E",), dtype="int16")
     seg_cat: np.ndarray = record_field("state", axes=("E",), dtype="int8")
-    tie_offsets: np.ndarray = record_field("state", axes=("E+1",), dtype="int32")
+    tie_offsets: np.ndarray = record_field("state", axes=("E+1",), dtype="int64")
     tie_states: np.ndarray = record_field("state", axes=("T",), dtype="int32")
     unknown_float: np.ndarray = record_field("state", axes=("N",), dtype="float64")
+
+    def __post_init__(self) -> None:
+        if self.tie_offsets.dtype != np.int64:
+            readonly = not self.tie_offsets.flags.writeable
+            promoted = np.ascontiguousarray(self.tie_offsets, dtype=np.int64)
+            if readonly:
+                promoted.setflags(write=False)
+            object.__setattr__(self, "tie_offsets", promoted)
 
 
 FitResult = tuple[object, ...]
@@ -154,32 +162,15 @@ def _readonly(array):
     cache=True, nogil=True,
 )
 def _canonical_panel_kernel(haplotypes, assignments):
-    """Stable insertion sort of the rows by their int8 bytes compared as unsigned values
+    """Stable O(K L log K) sort of the rows by their int8 bytes compared as unsigned values
     (NumPy's stable sort order of the rows' void keys) and the remapped, sorted assignments."""
     k = haplotypes.shape[0]
     n_sites = haplotypes.shape[1]
-    byte_rows = np.empty((k, n_sites), dtype=np.int8)
+    u8_rows = np.empty((k, n_sites), dtype=np.uint8)
     for row in range(k):
         for site in range(n_sites):
-            byte_rows[row, site] = np.int8(haplotypes[row, site] & 0xFF)
-    order = np.arange(k)
-    for index in range(1, k):
-        current = order[index]
-        position = index
-        while position > 0:
-            previous = order[position - 1]
-            less = False
-            for site in range(n_sites):
-                a = np.uint8(byte_rows[current, site])
-                b = np.uint8(byte_rows[previous, site])
-                if a != b:
-                    less = a < b
-                    break
-            if not less:
-                break
-            order[position] = previous
-            position -= 1
-        order[position] = current
+            u8_rows[row, site] = np.uint8(haplotypes[row, site] & 0xFF)
+    order = lexicographic_row_order(u8_rows)
     inverse = np.empty(k, dtype=np.int64)
     for index in range(k):
         inverse[order[index]] = index
@@ -199,35 +190,61 @@ def _canonical_panel_kernel(haplotypes, assignments):
         source = order[index]
         for site in range(n_sites):
             canonical_haplotypes[index, site] = haplotypes[source, site]
-            canonical_bytes[index, site] = byte_rows[source, site]
+            canonical_bytes[index, site] = np.int8(u8_rows[source, site])
     return canonical_haplotypes, canonical_assignments, canonical_bytes, inverse
 
 
 @kernel(overloads="b[2]|i64[2]|u8[2]|i64[2]:ro", cache=True, nogil=True)
 def lexicographic_row_order(rows):
     """The stable lexicographic order of a panel's rows compared numerically, first site most significant: the
-    permutation ``np.lexsort(rows.T[::-1])``, computed by one compiled insertion sort."""
+    permutation ``np.lexsort(rows.T[::-1])``, computed by bottom-up stable merge sort in O(K L log K)."""
     k = rows.shape[0]
     n_sites = rows.shape[1]
-    order = np.arange(k)
-    for index in range(1, k):
-        current = order[index]
-        position = index
-        while position > 0:
-            previous = order[position - 1]
-            less = False
-            for site in range(n_sites):
-                a = rows[current, site]
-                b = rows[previous, site]
-                if a != b:
-                    less = a < b
-                    break
-            if not less:
-                break
-            order[position] = previous
-            position -= 1
-        order[position] = current
-    return order
+    src = np.arange(k, dtype=np.int64)
+    if k <= 1:
+        return src
+    dst = np.empty(k, dtype=np.int64)
+    width = 1
+    while width < k:
+        step = width * 2
+        for left in range(0, k, step):
+            mid = left + width
+            if mid > k:
+                mid = k
+            right = left + step
+            if right > k:
+                right = k
+            i = left
+            j = mid
+            out = left
+            while i < mid and j < right:
+                ri = src[i]
+                rj = src[j]
+                take_left = True
+                for site in range(n_sites):
+                    a = rows[ri, site]
+                    b = rows[rj, site]
+                    if a != b:
+                        take_left = a < b
+                        break
+                if take_left:
+                    dst[out] = ri
+                    i += 1
+                else:
+                    dst[out] = rj
+                    j += 1
+                out += 1
+            while i < mid:
+                dst[out] = src[i]
+                i += 1
+                out += 1
+            while j < right:
+                dst[out] = src[j]
+                j += 1
+                out += 1
+        src, dst = dst, src
+        width = step
+    return src
 
 
 @lru_cache(maxsize=64)
@@ -269,8 +286,8 @@ def _remap_tie_states(offsets, states, inverse, first, second, k):
 
 @kernel(
     overloads=(
-        "i16[1], i16[1], i32[1], i32[1], i64[1]:?, i64[1]:ro, i64[1]:ro, i64",
-        "i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro, i64[1]:?, i64[1]:ro, i64[1]:ro, i64",
+        "i16[1], i16[1], i64[1], i32[1], i64[1]:?, i64[1]:ro, i64[1]:ro, i64",
+        "i16[1]:ro, i16[1]:ro, i64[1]:ro, i32[1]:ro, i64[1]:?, i64[1]:ro, i64[1]:ro, i64",
     ),
     cache=True, nogil=True,
 )
@@ -340,8 +357,8 @@ def remap_bin_assignments(rle: BinAssignments, inverse: np.ndarray) -> BinAssign
 
 @kernel(
     overloads=(
-        "i32[1]*3, i16[1], i16[1], i8[1], i32[1], i32[1], i64[1]:?",
-        "i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i8[1]:ro, i32[1]:ro, i32[1]:ro, i64[1]:?",
+        "i32[1]*3, i16[1], i16[1], i8[1], i64[1], i32[1], i64[1]:?",
+        "i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i8[1]:ro, i64[1]:ro, i32[1]:ro, i64[1]:?",
     ),
     cache=True, nogil=True,
 )
@@ -365,7 +382,7 @@ def _subset_bin_assignments_kernel(
     new_a = np.empty(total_segs, dtype=np.int16)
     new_b = np.empty(total_segs, dtype=np.int16)
     new_cat = np.empty(total_segs, dtype=np.int8)
-    new_tie_off = np.zeros(total_segs + 1, dtype=np.int32)
+    new_tie_off = np.zeros(total_segs + 1, dtype=np.int64)
     new_ties = np.empty(total_ties, dtype=np.int32)
     seg_pos = 0
     tie_pos = 0
@@ -648,7 +665,7 @@ def whole_block_bin_assignments(
         seg_a = _readonly(np.ascontiguousarray(a, dtype=np.int16))
         seg_b = _readonly(np.ascontiguousarray(b, dtype=np.int16))
         seg_cat = _readonly(np.ascontiguousarray((a >= k).astype(np.int8) + (b >= k).astype(np.int8)))
-        tie_offsets = _readonly(np.zeros(n + 1, dtype=np.int32))
+        tie_offsets = _readonly(np.zeros(n + 1, dtype=np.int64))
         tie_states = _readonly(np.empty(0, dtype=np.int32))
         unknown_float = _readonly(np.ascontiguousarray(seg_cat, dtype=np.float64))
         return BinAssignments(
@@ -673,7 +690,7 @@ def whole_block_bin_assignments(
     seg_a_arr = np.empty(n, dtype=np.int16)
     seg_b_arr = np.empty(n, dtype=np.int16)
     seg_cat_arr = np.empty(n, dtype=np.int8)
-    tie_off_arr = np.zeros(n + 1, dtype=np.int32)
+    tie_off_arr = np.zeros(n + 1, dtype=np.int64)
     unk_arr = np.empty(n, dtype=np.float64)
     tie_chunks: list[np.ndarray] = []
     tie_cursor = 0
@@ -766,7 +783,7 @@ def _unknown_alleles_from_membership(observed, k, mask):
 
 @kernel(
     overloads=(
-        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i32[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, "
+        "i64, i64[1]:ro, i64[1]:ro, i32[1]:ro*3, i16[1]:ro, i16[1]:ro, i64[1]:ro, i32[1]:ro, i64[1]:ro, i64[1]:ro, "
         "b[2]:?"
     ),
     cache=True, nogil=True,
@@ -778,6 +795,9 @@ def _unknown_alleles_binned(
     seen = np.zeros((k, length), dtype=np.bool_)
     if k == 0 or len(bin_starts) == 0:
         return ~seen
+    seen_f = np.zeros(k, dtype=np.int64)
+    active_f = np.empty(k, dtype=np.int32)
+    stamp = np.int64(0)
     for s in range(n):
         for seg in range(seg_offsets[s], seg_offsets[s + 1]):
             lo = bin_starts[seg_bstart[seg]]
@@ -797,19 +817,26 @@ def _unknown_alleles_binned(
                         if observed[s, l]:
                             seen[a, l] = True
             else:
+                stamp += np.int64(1)
+                n_act = 0
                 for ti in range(t0, t1):
                     st = tie_states[ti]
                     a = int(first[st])
                     b = int(second[st])
-                    if a < k and b < k and a != b:
-                        for l in range(lo, hi):
-                            if observed[s, l]:
-                                seen[a, l] = True
-                                seen[b, l] = True
-                    elif a < k:
-                        for l in range(lo, hi):
-                            if observed[s, l]:
-                                seen[a, l] = True
+                    if a < k and seen_f[a] != stamp:
+                        seen_f[a] = stamp
+                        active_f[n_act] = np.int32(a)
+                        n_act += 1
+                    if b < k and seen_f[b] != stamp:
+                        seen_f[b] = stamp
+                        active_f[n_act] = np.int32(b)
+                        n_act += 1
+                    if n_act == k:
+                        break
+                for l in range(lo, hi):
+                    if observed[s, l]:
+                        for ai in range(n_act):
+                            seen[active_f[ai], l] = True
     return ~seen
 
 
@@ -975,6 +1002,114 @@ def panel_key(haplotypes: np.ndarray) -> bytes:
     return np.ascontiguousarray(matrix[order]).tobytes()
 
 
+def symmetric_panel_key(haplotypes: np.ndarray) -> bytes:
+    """Canonical key invariant under row permutation, 0/1 REF/ALT swap, and chromosome mirror."""
+    arr = np.ascontiguousarray(haplotypes, dtype=np.int8)
+    if arr.size == 0:
+        return b""
+    comp = np.ascontiguousarray(1 - arr, dtype=np.int8)
+    rev_arr = np.ascontiguousarray(arr[:, ::-1], dtype=np.int8)
+    rev_comp = np.ascontiguousarray(comp[:, ::-1], dtype=np.int8)
+    return min(panel_key(arr), panel_key(comp), panel_key(rev_arr), panel_key(rev_comp))
+
+
+def symmetric_orbit_cap(
+    items: Sequence[_T],
+    matrix_of,
+    cap: int,
+    *,
+    reverse: bool = False,
+    allow_overflow_orbit: bool = False,
+) -> tuple[list[_T], int]:
+    """Deterministically cap a tied class by whole (row-perm, 0/1-swap, mirror) orbits of size <= 4.
+
+    Preserves the input relative order of retained items and returns ``(kept, omitted_count)``.
+    For ``cap >= 4`` (or ``allow_overflow_orbit=True``), every distinct binary-panel orbit of size <= 4
+    is kept or dropped whole, so the retained set is strictly equivariant under row permutation, 0/1 swap,
+    and chromosome mirror regardless of ``reverse``.
+    """
+    n = len(items)
+    if n <= cap:
+        return list(items), 0
+    by_orbit: dict[bytes, list[int]] = {}
+    for idx, item in enumerate(items):
+        by_orbit.setdefault(symmetric_panel_key(matrix_of(item)), []).append(idx)
+    chosen: list[int] = []
+    for orbit in sorted(by_orbit):
+        group = by_orbit[orbit]
+        if len(chosen) + len(group) <= cap:
+            chosen.extend(group)
+        elif not chosen:
+            if allow_overflow_orbit:
+                chosen.extend(group)
+            else:
+                ordered = sorted(group, key=lambda idx: panel_key(matrix_of(items[idx])), reverse=reverse)
+                chosen.extend(ordered[: max(1, cap)])
+            break
+        else:
+            break
+    chosen.sort()
+    return [items[idx] for idx in chosen], n - len(chosen)
+
+
+def symmetric_class_cut(
+    ordered: Sequence[_T],
+    classes: Sequence[int],
+    width: int,
+    matrix_of,
+    omissions: list[dict] | None = None,
+    *,
+    cause: str = "beam",
+    scope: str = "NLL classes",
+    reverse: bool = False,
+) -> tuple[list[_T], bool]:
+    """Like :func:`whole_class_cut`, except an overlarge leading tie class is trimmed via
+    :func:`symmetric_orbit_cap` so the retained prefix is equivariant under row permutation,
+    0/1 REF/ALT swap, and chromosome mirror."""
+    kept: list[_T] = []
+    position = 0
+    cut = False
+    cap = max(1, 2 * int(width))
+    while position < len(ordered):
+        stop = position + 1
+        while stop < len(ordered) and classes[stop] == classes[position]:
+            stop += 1
+        if position and len(kept) >= width:
+            break
+        if len(kept) + stop - position > 2 * width:
+            cut = True
+            if not kept:
+                block, dropped = symmetric_orbit_cap(ordered[position:stop], matrix_of, cap, reverse=reverse)
+                kept.extend(block)
+            else:
+                dropped = stop - position
+            if omissions is not None and dropped > 0:
+                omissions.append(
+                    dict(
+                        kind="tie_class_at_budget",
+                        cause=cause + "_tie_class_at_budget",
+                        count=dropped,
+                        scope=scope,
+                        count_kind="exact",
+                    )
+                )
+            position = stop
+            break
+        kept.extend(ordered[position:stop])
+        position = stop
+    if position < len(ordered) and omissions is not None:
+        omissions.append(
+            dict(
+                kind="ranked_truncation",
+                cause=cause + "_ranked_truncation",
+                count=len(ordered) - position,
+                scope=scope,
+                count_kind="exact",
+            )
+        )
+    return kept, cut
+
+
 _LOG_TWO = math.log(2.0)
 
 
@@ -1045,6 +1180,9 @@ __all__ = [
     "whole_class_cut",
     "unique_rows",
     "panel_key",
+    "symmetric_panel_key",
+    "symmetric_orbit_cap",
+    "symmetric_class_cut",
     "log_haplotype_set_count",
     "lexicographic_row_order",
     "state_membership",

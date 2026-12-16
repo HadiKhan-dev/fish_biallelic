@@ -19,6 +19,8 @@ task's whole team.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -32,14 +34,12 @@ from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.engine.records import record_diagnostic
 from haplotype_reconstruction.science.assembly import orders
 from haplotype_reconstruction.science.assembly.exchange import (
+    LEAF_ROW_CAPACITY,
     exchange_pass,
-    extended_identity,
     offers_site_exchange,
     site_exchange_pass,
-    spliced_identity,
-    with_exchange_row,
-    with_splice_row,
 )
+from haplotype_reconstruction.science.assembly.parameters import EXCHANGE_COMPONENT_MAX_PASSES
 from haplotype_reconstruction.science.assembly.refinement.component_workspace import (
     ComponentWorkspace,
     coded_leaf,
@@ -114,23 +114,44 @@ def _site_eligible(
     families: Sequence[ReleaseFamily], component: FounderComponent, offsets: np.ndarray
 ) -> np.ndarray:
     """bool[L] mask excluding strict interiors of release families with panels other than equal-F."""
-    eligible = np.ones(int(offsets[-1]), dtype=bool)
+    n_sites = int(offsets[-1])
+    diff = np.zeros(n_sites + 1, dtype=np.int32)
+    c_start = int(component.start)
+    has_any = False
     for family in families:
         if family.get("panels") and family.get("reason") != _EQUAL_F:
-            lo = int(family["start"]) - int(component.start)
-            hi = int(family["stop"]) - int(component.start)
-            eligible[offsets[lo] + 1 : offsets[hi]] = False
-    return eligible
+            lo = int(family["start"]) - c_start
+            hi = int(family["stop"]) - c_start
+            s0 = int(offsets[lo]) + 1
+            s1 = int(offsets[hi])
+            if s0 < s1:
+                diff[s0] += 1
+                diff[s1] -= 1
+                has_any = True
+    if not has_any:
+        return np.ones(n_sites, dtype=bool)
+    return np.cumsum(diff[:-1]) == 0
 
 
 def _family_rows_changed(families, component, before, after) -> bool:
     """Whether a retained family's multiset of whole prepared-row paths changed within its span."""
-    for family in families:
-        if family.get("panels"):
-            lo = int(family["start"]) - int(component.start)
-            hi = int(family["stop"]) - int(component.start)
-            if orders.panel_key(before[:, lo:hi]) != orders.panel_key(after[:, lo:hi]):
-                return True
+    active = [family for family in families if family.get("panels")]
+    if not active:
+        return False
+    col_diff: np.ndarray | None = None
+    if before.shape == after.shape:
+        col_diff = np.empty(before.shape[1] + 1, dtype=np.int64)
+        col_diff[0] = 0
+        if before.shape[1]:
+            np.cumsum(np.any(before != after, axis=0), out=col_diff[1:])
+    c_start = int(component.start)
+    for family in active:
+        lo = int(family["start"]) - c_start
+        hi = int(family["stop"]) - c_start
+        if col_diff is not None and 0 <= lo <= hi <= before.shape[1] and col_diff[hi] == col_diff[lo]:
+            continue
+        if orders.panel_key(before[:, lo:hi]) != orders.panel_key(after[:, lo:hi]):
+            return True
     return False
 
 
@@ -183,19 +204,25 @@ def _update_windows(
             if np.any(added):
                 delta_pmap = np.full(sites, -1, np.int64)
                 delta_pmap[added] = new_pmap[added]
-                idx = np.flatnonzero(added)
-                _fill_partial(
-                    updated.evidence,
-                    updated.kept,
-                    updated.partial,
-                    new_plogs,
-                    delta_pmap,
-                    0,
-                    0,
-                    samples,
-                    int(idx[0]),
-                    int(idx[-1]) + 1,
-                )
+                padded = np.empty(sites + 2, dtype=np.bool_)
+                padded[0] = False
+                padded[-1] = False
+                padded[1:-1] = added
+                run_starts = np.flatnonzero(~padded[:-1] & padded[1:])
+                run_ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+                for r_lo, r_hi in zip(run_starts.tolist(), run_ends.tolist(), strict=True):
+                    _fill_partial(
+                        updated.evidence,
+                        updated.kept,
+                        updated.partial,
+                        new_plogs,
+                        delta_pmap,
+                        0,
+                        0,
+                        samples,
+                        r_lo,
+                        r_hi,
+                    )
         updated._logs = (old_logs, new_plogs, new_pmap)
         for key, view in base_windows._costs.items():
             updated._costs[key] = (
@@ -218,13 +245,14 @@ class _ExchangeScorer:
     """Exact per-sample scorer for both exchange passes without surrogate emissions or a window solver."""
 
     def __init__(self, panels, latent, offsets, samples, windows, normalisers, *, leaves=None):
-        self._leaves = (
-            List(leaves)
-            if leaves is not None
-            else List(
+        if leaves is None:
+            self._leaves = List(
                 [coded_leaf(panel, None if latent is None else latent[block]) for block, panel in enumerate(panels)]
             )
-        )
+        elif isinstance(leaves, List):
+            self._leaves = leaves
+        else:
+            self._leaves = List(leaves)
         self._offsets = offsets
         self._samples = int(samples)
         self._windows = windows
@@ -269,6 +297,7 @@ class _ExchangeBuilder:
         self._base_leaves = [
             coded_leaf(panel, self._base_latent[block]) for block, panel in enumerate(self._base_panels)
         ]
+        self._base_typed_leaves: List | None = List(self._base_leaves) if self._base_leaves else None
         self._base_partial = (
             np.concatenate(self._base_block_partial) if self._base_block_partial else np.empty(0, np.bool_)
         )
@@ -278,12 +307,20 @@ class _ExchangeBuilder:
         lo, hi = int(self._offsets[block]), int(self._offsets[block + 1])
         return self._kept[lo:hi] & np.any(panel.inference < 0, axis=0)
 
-    def _diff(self, trial_panels, trial_latent):
-        changed = [
-            block
-            for block, (panel, lat) in enumerate(zip(trial_panels, trial_latent, strict=True))
-            if panel is not self._base_panels[block] or lat is not self._base_latent[block]
-        ]
+    def _diff(self, trial_panels, trial_latent, *, changed_blocks: Sequence[int] | None = None):
+        if changed_blocks is not None:
+            changed = [
+                block
+                for block in dict.fromkeys(changed_blocks)
+                if trial_panels[block] is not self._base_panels[block]
+                or trial_latent[block] is not self._base_latent[block]
+            ]
+        else:
+            changed = [
+                block
+                for block, (panel, lat) in enumerate(zip(trial_panels, trial_latent, strict=True))
+                if panel is not self._base_panels[block] or lat is not self._base_latent[block]
+            ]
         if not changed:
             return changed, self._base_leaves, self._base_partial, {}
         leaves = list(self._base_leaves)
@@ -309,8 +346,8 @@ class _ExchangeBuilder:
                 self._base_windows, self._evidence, self._kept, self._base_partial, partial, self._hazards
             )
 
-    def commit(self, panels, latent) -> None:
-        changed, leaves, new_partial, partial_updates = self._diff(panels, latent)
+    def commit(self, panels, latent, *, changed_blocks: Sequence[int] | None = None) -> None:
+        changed, leaves, new_partial, partial_updates = self._diff(panels, latent, changed_blocks=changed_blocks)
         if not changed:
             return
         if partial_updates:
@@ -322,12 +359,16 @@ class _ExchangeBuilder:
             self._base_panels[block] = panels[block]
             self._base_latent[block] = latent[block]
         self._base_leaves = leaves
+        self._base_typed_leaves = List(leaves) if leaves else None
 
-    def __call__(self, trial_panels, trial_latent) -> _ExchangeScorer:
-        _, leaves, trial_partial, partial_updates = self._diff(trial_panels, trial_latent)
+    def __call__(self, trial_panels, trial_latent, *, changed_blocks: Sequence[int] | None = None) -> _ExchangeScorer:
+        changed, leaves, trial_partial, partial_updates = self._diff(
+            trial_panels, trial_latent, changed_blocks=changed_blocks
+        )
         windows = self.windows_for(trial_partial) if partial_updates else self._base_windows
+        scorer_leaves = self._base_typed_leaves if not changed and self._base_typed_leaves is not None else leaves
         return _ExchangeScorer(
-            trial_panels, trial_latent, self._offsets, self._samples, windows, self._normalisers, leaves=leaves
+            trial_panels, trial_latent, self._offsets, self._samples, windows, self._normalisers, leaves=scorer_leaves
         )
 
 
@@ -340,6 +381,8 @@ def exchange_component(
     settings: RefinementSettings,
     families: Sequence[ReleaseFamily],
     team: Any,
+    *,
+    max_passes: int | None = None,
 ) -> tuple[FounderComponent, list[tuple], tuple[ReleaseFamily, ...], dict[str, Any]]:
     """One component's exchange step: (component, exchange rows, the component's release families, report).
 
@@ -388,8 +431,11 @@ def exchange_component(
 
     build = _ExchangeBuilder(panels, latent, evidence, kept, offsets, hazards, normalisers, team)
 
+    base_eligible = _site_eligible(retained, component, offsets)
+    eligible = base_eligible
+    pass_cap = int(EXCHANGE_COMPONENT_MAX_PASSES) if max_passes is None else max(0, int(max_passes))
     with team.scope():
-        while True:
+        for _ in range(pass_cap):
             start = rows.copy()
             snapshot = (panels, latent, len(entries), active_families, report["commitments"])
             rows, panels, latent, added, outcome = exchange_pass(
@@ -397,7 +443,7 @@ def exchange_component(
             )
             entries.extend(added)
             rows, panels, latent, added, site_outcome = site_exchange_pass(
-                rows, panels, latent, evidence, kept, hazards, _site_eligible(active_families, component, offsets),
+                rows, panels, latent, evidence, kept, hazards, eligible,
                 build, team, reset_rate=config.reset_rate,
             )
             for round_ in site_outcome["rounds"]:
@@ -499,6 +545,15 @@ def exchange_component(
                 for family in live
             )
             active_families = (*retained, *fresh)
+            eligible = (
+                _site_eligible(active_families, component, offsets)
+                if any(f.get("panels") and f.get("reason") != _EQUAL_F for f in fresh)
+                else base_eligible
+            )
+        else:
+            if pass_cap > 0:
+                report["pass_cap_reached"] = True
+                record_diagnostic(f"[exchange component {number}] stopped at outer pass cap ({pass_cap})")
     if not report["commitments"]:
         return component, [], families, report
     rows, _ = orders.canonical_rows(rows)
@@ -525,30 +580,71 @@ def exchange_components(
     settings; families: the level's release families; team: the task's thread team.
     """
     result, reports, rows = [], [], []
-    remaining = list(families)
-    for number, component in enumerate(components):
-        panels = tuple(prepared[component.start : component.stop])
-        if not has_candidates(component, panels):
-            result.append(component)
-            reports.append(_empty_report(number, component))
-            continue
-        own = [f for f in remaining if int(f["start"]) >= component.start and int(f["stop"]) <= component.stop]
-        team.sample_work = int(sum(panel.sites for panel in panels)) * int(component.founders) ** 2
-        changed, added, own_after, report = exchange_component(
-            number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team
-        )
-        if report["commitments"]:
-            # the component's families, replaced in place (families are compared by identity: they hold arrays)
-            held = [index for index, f in enumerate(remaining) if any(f is g for g in own)]
-            position = held[0] if held else len(remaining)
-            remaining = [f for f in remaining if not any(f is g for g in own)]
-            remaining[position:position] = list(own_after)
-        result.append(changed)
-        reports.append(report)
-        rows.extend(
-            (component.start + block, source, start, stop, donor, alleles, released)
-            for block, source, start, stop, donor, alleles, released in added
-        )
+    is_disjoint_sorted = all(c.start < c.stop for c in components) and all(
+        components[i].stop <= components[i + 1].start for i in range(len(components) - 1)
+    )
+    if is_disjoint_sorted and components:
+        comp_starts = [int(c.start) for c in components]
+        comp_own_idx: list[list[int]] = [[] for _ in components]
+        slots: list[list[ReleaseFamily]] = [[f] for f in families]
+        for fi, family in enumerate(families):
+            f_start = int(family["start"])
+            pos = bisect_right(comp_starts, f_start) - 1
+            if pos >= 0 and int(family["stop"]) <= int(components[pos].stop):
+                comp_own_idx[pos].append(fi)
+        tail: list[ReleaseFamily] = []
+        for number, component in enumerate(components):
+            panels = tuple(prepared[component.start : component.stop])
+            if not has_candidates(component, panels):
+                result.append(component)
+                reports.append(_empty_report(number, component))
+                continue
+            held = comp_own_idx[number]
+            own = [slots[fi][0] for fi in held]
+            team.sample_work = int(sum(panel.sites for panel in panels)) * int(component.founders) ** 2
+            changed, added, own_after, report = exchange_component(
+                number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team
+            )
+            if report["commitments"]:
+                if held:
+                    slots[held[0]] = list(own_after)
+                    for fi in held[1:]:
+                        slots[fi] = []
+                else:
+                    tail.extend(own_after)
+            result.append(changed)
+            reports.append(report)
+            rows.extend(
+                (component.start + block, source, start, stop, donor, alleles, released)
+                for block, source, start, stop, donor, alleles, released in added
+            )
+        remaining = [f for chunk in slots for f in chunk]
+        remaining.extend(tail)
+    else:
+        remaining = list(families)
+        for number, component in enumerate(components):
+            panels = tuple(prepared[component.start : component.stop])
+            if not has_candidates(component, panels):
+                result.append(component)
+                reports.append(_empty_report(number, component))
+                continue
+            own = [f for f in remaining if int(f["start"]) >= component.start and int(f["stop"]) <= component.stop]
+            team.sample_work = int(sum(panel.sites for panel in panels)) * int(component.founders) ** 2
+            changed, added, own_after, report = exchange_component(
+                number, component, panels, component_evidence(scoring, panels), contexts[number], settings, own, team
+            )
+            if report["commitments"]:
+                # the component's families, replaced in place (families are compared by identity: they hold arrays)
+                own_ids = {id(g) for g in own}
+                position = next((index for index, f in enumerate(remaining) if id(f) in own_ids), len(remaining))
+                remaining = [f for f in remaining if id(f) not in own_ids]
+                remaining[position:position] = list(own_after)
+            result.append(changed)
+            reports.append(report)
+            rows.extend(
+                (component.start + block, source, start, stop, donor, alleles, released)
+                for block, source, start, stop, donor, alleles, released in added
+            )
     record = encode_exchange(rows)
     record["report"] = dict(components=reports, commitments=sum(r["commitments"] for r in reports))
     return tuple(result), record, tuple(remaining)
@@ -604,15 +700,75 @@ def exchange_rows(
     return rows
 
 
+def _append_panel_rows(
+    panel: PreparedPanel,
+    entries: Sequence[tuple[int, int, int, int, np.ndarray | None, np.ndarray | None]],
+) -> PreparedPanel:
+    """Append a block's exchange and splice rows in one preallocated copy (preserving sequential source/donor refs)."""
+    if not entries:
+        return panel
+    r0 = panel.rows
+    sites = panel.sites
+    total = r0 + len(entries)
+    if total > LEAF_ROW_CAPACITY:
+        raise InvariantError("a block cannot hold more prepared rows than the int16 code of uncalled alleles")
+    rel_src = np.asarray(panel.released)
+    inf_src = np.asarray(panel.inference)
+    alt_src = np.asarray(panel.alt_probability)
+    sup_src = np.asarray(panel.support)
+    released_out = np.empty((total, rel_src.shape[1]), dtype=rel_src.dtype)
+    inference_out = np.empty((total, inf_src.shape[1]), dtype=inf_src.dtype)
+    alt_out = np.empty((total, alt_src.shape[1]), dtype=alt_src.dtype)
+    support_out = np.empty((total, sup_src.shape[1]), dtype=sup_src.dtype)
+    released_out[:r0] = rel_src
+    inference_out[:r0] = inf_src
+    alt_out[:r0] = alt_src
+    support_out[:r0] = sup_src
+    for offset, (source, start, stop, donor, alleles, released) in enumerate(entries):
+        cur = r0 + offset
+        if donor == -1:
+            alleles_arr = np.asarray(alleles, np.int8)
+            released_arr = np.asarray(released, np.int8)
+            if (
+                alleles_arr.shape != (stop - start,)
+                or released_arr.shape != alleles_arr.shape
+                or not 0 <= start < stop <= sites
+                or not 0 <= source < cur
+            ):
+                raise ValueError("exchange row needs a source row and the read and released alleles of its site range")
+            released_out[cur] = released_out[source]
+            released_out[cur, start:stop] = released_arr
+            inference_out[cur] = inference_out[source]
+            inference_out[cur, start:stop] = alleles_arr
+            alt_out[cur] = alt_out[source]
+            alt_out[cur, start:stop] = np.where(alleles_arr >= 0, alleles_arr, 0.5)
+            support_out[cur] = support_out[source]
+            support_out[cur, start:stop] = 0.0
+        else:
+            if not 0 <= start < stop <= sites or not (0 <= source < cur and 0 <= donor < cur):
+                raise ValueError("splice row needs source and donor rows and a block-local site range")
+            released_out[cur] = released_out[source]
+            released_out[cur, start:stop] = released_out[donor, start:stop]
+            inference_out[cur] = inference_out[source]
+            inference_out[cur, start:stop] = inference_out[donor, start:stop]
+            alt_out[cur] = alt_out[source]
+            alt_out[cur, start:stop] = alt_out[donor, start:stop]
+            support_out[cur] = support_out[source]
+            support_out[cur, start:stop] = support_out[donor, start:stop]
+    return replace(
+        panel, released=released_out, inference=inference_out, alt_probability=alt_out, support=support_out
+    )
+
+
 def apply_exchange(prepared: Sequence[PreparedPanel], record: Mapping[str, Any] | None) -> tuple[PreparedPanel, ...]:
     """The completion's prepared panels with the record's exchange rows appended, in commitment order (a later row
     may use an earlier exchange row as its source or donor)."""
     panels = list(prepared)
+    by_block: dict[int, list[tuple[int, int, int, int, np.ndarray | None, np.ndarray | None]]] = defaultdict(list)
     for block, source, start, stop, donor, alleles, released in exchange_rows(record):
-        if donor == -1:
-            panels[block] = with_exchange_row(panels[block], source, start, stop, alleles, released)
-        else:
-            panels[block] = with_splice_row(panels[block], source, donor, start, stop)
+        by_block[block].append((source, start, stop, donor, alleles, released))
+    for block, entries in by_block.items():
+        panels[block] = _append_panel_rows(panels[block], entries)
     return tuple(panels)
 
 
@@ -622,15 +778,23 @@ def latent_identities(
     """Per prepared panel of the completion: the latent identities its exchange rows give the extended panel
     (None for a panel without exchange rows); what a refinement workspace on the product's panels needs
     (ComponentWorkspace(latent=...))."""
-    counts = [panel.rows for panel in prepared]
-    latent: list[np.ndarray | None] = [None] * len(counts)
+    by_block: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
     for block, source, start, stop, donor, _, _ in exchange_rows(record):
+        by_block[block].append((source, start, stop, donor))
+    latent: list[np.ndarray | None] = [None] * len(prepared)
+    for block, entries in by_block.items():
+        r0 = prepared[block].rows
         sites = prepared[block].sites
-        if donor == -1:
-            latent[block] = extended_identity(latent[block], counts[block], sites, source, start, stop)
-        else:
-            latent[block] = spliced_identity(latent[block], counts[block], sites, source, donor, start, stop)
-        counts[block] += 1
+        arr = np.empty((r0 + len(entries), sites), dtype=np.int16)
+        arr[:r0] = np.arange(r0, dtype=np.int16)[:, None]
+        for offset, (source, start, stop, donor) in enumerate(entries):
+            cur = r0 + offset
+            arr[cur] = arr[source]
+            if donor == -1:
+                arr[cur, start:stop] = cur
+            else:
+                arr[cur, start:stop] = arr[donor, start:stop]
+        latent[block] = arr
     return tuple(latent)
 
 

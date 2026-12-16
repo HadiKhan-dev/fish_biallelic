@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 
 import numba
 import numpy as np
+from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigsh
 
 from ...core.kernels import bounded_team, kernel
 from ..shared.symmetry import symmetric_stride
@@ -325,6 +326,131 @@ def _het_shares(q: np.ndarray, h_norm: np.ndarray) -> np.ndarray:
     return np.stack((rem * (1.0 - qc), w1, rem * qc), axis=1)
 
 
+_SPECTRAL_PROBE_SEED = 20260446
+
+
+def _orthonormalize_cols(basis: np.ndarray, *, rel_tol: float = 1e-13) -> np.ndarray:
+    """Reduced-QR orthonormal basis of ``basis`` [N, b] dropping numerically dependent columns."""
+    q, r = np.linalg.qr(basis, mode="reduced")
+    diag_r = np.abs(np.diag(r))
+    if diag_r.size == 0:
+        return np.empty((basis.shape[0], 0), dtype=np.float64)
+    r_max = float(diag_r.max())
+    if r_max <= 0.0:
+        return np.empty((basis.shape[0], 0), dtype=np.float64)
+    return q[:, diag_r > rel_tol * r_max]
+
+
+def _rayleigh_ritz_top2(c: np.ndarray, scale: float, basis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Top-2 ascending Ritz pairs of ``K = (c @ c.T) / scale`` restricted to ``span(basis)`` (small fixed width)."""
+    n = c.shape[0]
+    q = _orthonormalize_cols(basis)
+    if q.shape[1] == 0:
+        return np.zeros(2, dtype=np.float64), np.zeros((n, 2), dtype=np.float64)
+    w = (c @ (c.T @ q)) / scale
+    h = q.T @ w
+    h = 0.5 * (h + h.T)
+    vals, u = np.linalg.eigh(h)
+    vecs = q @ u
+    if vals.size >= 2:
+        return vals[-2:], vecs[:, -2:]
+    return (
+        np.array([0.0, float(vals[0])], dtype=np.float64),
+        np.column_stack((np.zeros(n, dtype=np.float64), vecs[:, 0])),
+    )
+
+
+def _max_orth_rayleigh(
+    c: np.ndarray, scale: float, vecs: np.ndarray, probes: np.ndarray, *, steps: int = 2, min_norm: float = 1e-30
+) -> float:
+    """Largest Rayleigh quotient of ``probes`` after ``steps`` deflated power iterations orthogonal to ``vecs``."""
+    if probes.shape[1] == 0:
+        return -1.0
+    p_norm = np.linalg.norm(probes, axis=0)
+    r = probes - vecs @ (vecs.T @ probes)
+    r_norm = np.linalg.norm(r, axis=0)
+    keep = (r_norm > 1e-12 * p_norm) & (r_norm > 1e-30)
+    if not np.any(keep):
+        return -1.0
+    r = r[:, keep] / r_norm[keep][None, :]
+    best = -1.0
+    for step in range(max(1, steps)):
+        kr = (c @ (c.T @ r)) / scale
+        rq = np.sum(r * kr, axis=0)
+        cur = float(np.max(rq, initial=-1.0))
+        if cur > best:
+            best = cur
+        if step + 1 >= steps:
+            break
+        r_next = kr - vecs @ (vecs.T @ kr)
+        rn = np.linalg.norm(r_next, axis=0)
+        keep_n = rn > min_norm
+        if not np.any(keep_n):
+            break
+        r = r_next[:, keep_n] / rn[keep_n][None, :]
+    return best
+
+
+def _block_subspace_top2(
+    c: np.ndarray,
+    scale: float,
+    active: np.ndarray,
+    het: np.ndarray,
+    diag: np.ndarray,
+    d_max: float,
+    trace: float,
+    top_cols: np.ndarray,
+    seed_vecs: np.ndarray | None = None,
+    *,
+    tol: float = 1e-10,
+    max_iter: int = 200,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic matrix-free block subspace iteration for top-2 eigenpairs of ``(c @ c.T) / scale`` (O(N M))."""
+    n = c.shape[0]
+    alt = np.where(active, 1.0 - 2.0 * (np.arange(n) & 1), 0.0)
+    rng_block = np.random.default_rng(_SPECTRAL_PROBE_SEED + 1).standard_normal((n, 8))
+    rng_block[~active] = 0.0
+    parts = [
+        np.where(active, 1.0 + het + diag / d_max, 0.0)[:, None],
+        np.where(active, het, 0.0)[:, None],
+        np.where(active, diag / d_max, 0.0)[:, None],
+        alt[:, None],
+        rng_block,
+    ]
+    if top_cols.size > 0:
+        parts.append(c[:, top_cols])
+    if seed_vecs is not None and seed_vecs.size > 0:
+        parts.append(seed_vecs)
+    q = _orthonormalize_cols(np.hstack(parts))
+    best_vals = np.zeros(2, dtype=np.float64)
+    best_vecs = np.zeros((n, 2), dtype=np.float64)
+    if q.shape[1] == 0:
+        return best_vals, best_vecs
+    res_tol = tol * max(trace, 1e-12)
+    for _ in range(max_iter):
+        w = (c @ (c.T @ q)) / scale
+        h = q.T @ w
+        h = 0.5 * (h + h.T)
+        vals, u = np.linalg.eigh(h)
+        vecs = q @ u
+        if vals.size >= 2:
+            best_vals, best_vecs = vals[-2:], vecs[:, -2:]
+            res = np.linalg.norm(w @ u[:, -2:] - best_vecs * best_vals[None, :], axis=0)
+        else:
+            best_vals = np.array([0.0, float(vals[0])], dtype=np.float64)
+            best_vecs = np.column_stack((np.zeros(n, dtype=np.float64), vecs[:, 0]))
+            res = np.linalg.norm(w @ u - vecs * vals[None, :], axis=0)
+        if float(res.max()) <= res_tol:
+            break
+        q_next, r_next = np.linalg.qr(w, mode="reduced")
+        diag_r = np.abs(np.diag(r_next))
+        r_max = float(diag_r.max()) if diag_r.size else 0.0
+        if r_max <= 1e-14 * max(1e-30, trace):
+            break
+        q = q_next[:, diag_r > 1e-15 * r_max]
+    return best_vals, best_vecs
+
+
 def _spectral_starts(g: np.ndarray, observed: np.ndarray, weight: np.ndarray, calls: np.ndarray,
                      unobserved: np.ndarray, starts: int) -> tuple[list[np.ndarray], np.ndarray]:
     """Deterministic sample-order-, 0/1-swap-, and mirror-invariant initial state shares from the centered
@@ -341,9 +467,97 @@ def _spectral_starts(g: np.ndarray, observed: np.ndarray, weight: np.ndarray, ca
     active = ~unobserved
     if n_samples == 0:
         return [np.empty((0, 3), dtype=np.float64) for _ in range(n_starts)], d
-    gram = (c @ c.T) / float(max(1, n_sites))
-    gram = 0.5 * (gram + gram.T)
-    eigvals, eigvecs = np.linalg.eigh(gram)
+    scale = float(max(1, n_sites))
+    if n_samples <= 64:
+        gram = (c @ c.T) / scale
+        gram = 0.5 * (gram + gram.T)
+        eigvals, eigvecs = np.linalg.eigh(gram)
+    else:
+        diag = np.einsum("ij,ij->i", c, c) / scale
+        trace = float(diag.sum())
+        rank_bound = max(1, min(int(active.sum()), n_sites))
+        if trace <= 0.0:
+            eigvals = np.zeros(2, dtype=np.float64)
+            eigvecs = np.zeros((n_samples, 2), dtype=np.float64)
+        else:
+            d_max = float(diag.max())
+            op = LinearOperator(
+                (n_samples, n_samples),
+                matvec=lambda v: (c @ (c.T @ v)) / scale,
+                dtype=np.float64,
+            )
+            tol_tr = 1e-9 * max(trace, 1e-12)
+            norm_scale = math.sqrt(d_max * scale)
+
+            def _non_null(vec: np.ndarray) -> np.ndarray | None:
+                vn = float(np.linalg.norm(vec))
+                if vn == 0.0 or float(np.linalg.norm(c.T @ vec)) <= 1e-12 * vn * norm_scale:
+                    return None
+                return vec
+
+            def _try_eigsh(vec: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+                try:
+                    vals, vecs = eigsh(op, k=2, which="LA", v0=vec, tol=1e-10, maxiter=1000)
+                except (ArpackNoConvergence, ArpackError, RuntimeError, ValueError):
+                    return None
+                if not (np.all(np.isfinite(vals)) and np.all(np.isfinite(vecs))):
+                    return None
+                order = np.argsort(vals)
+                return vals[order], vecs[:, order]
+
+            # Try the symmetry-invariant seed first, then a deterministic probe seed to escape invariant subspaces
+            # (keeping the invariant seed's result on ties so degenerate spectra remain sample-order invariant).
+            v0_inv = _non_null(np.where(active, 1.0 + het + diag / d_max, 0.0))
+            if v0_inv is None:
+                v0_inv = _non_null(np.where(active, c.sum(axis=1), 0.0))
+            v0_rng = np.random.default_rng(_SPECTRAL_PROBE_SEED).standard_normal(n_samples)
+            v0_rng[~active] = 0.0
+            v0_rng_ok = _non_null(v0_rng)
+
+            eigvals = eigvecs = None
+            for seed_v in (v0_inv, v0_rng_ok):
+                if seed_v is None:
+                    continue
+                cand = _try_eigsh(seed_v)
+                if cand is None:
+                    continue
+                c_vals, c_vecs = cand
+                if eigvals is None or eigvecs is None:
+                    eigvals, eigvecs = c_vals, c_vecs
+                elif (
+                    float(c_vals[-1]) > float(eigvals[-1]) + tol_tr
+                    or float(c_vals[-2]) > float(eigvals[-2]) + tol_tr
+                    or _max_orth_rayleigh(c, scale, eigvecs, c_vecs, steps=1) > float(eigvals[-2]) + tol_tr
+                ):
+                    eigvals, eigvecs = _rayleigh_ritz_top2(c, scale, np.hstack((eigvecs, c_vecs)))
+
+            col_norm2 = np.einsum("ij,ij->j", c, c)
+            k_col = min(4, n_sites)
+            if k_col == 0:
+                top_cols = np.empty(0, dtype=np.int64)
+            else:
+                raw_top = np.argpartition(-col_norm2, k_col - 1)[:k_col] if n_sites > k_col else np.arange(n_sites)
+                raw_top = raw_top[col_norm2[raw_top] > 0.0]
+                top_cols = raw_top[np.argsort(-col_norm2[raw_top], kind="stable")].astype(np.int64)
+
+            valid = False
+            if eigvals is not None and eigvecs is not None:
+                l1_floor = trace / rank_bound
+                l2_floor = max(0.0, trace - float(eigvals[-1])) / max(1, rank_bound - 1) if rank_bound >= 2 else 0.0
+                if float(eigvals[-1]) >= l1_floor - tol_tr and float(eigvals[-2]) >= l2_floor - tol_tr:
+                    alt = np.where(active, 1.0 - 2.0 * (np.arange(n_samples) & 1), 0.0)
+                    probe_parts = [alt[:, None], v0_rng[:, None]]
+                    if top_cols.size > 0:
+                        probe_parts.append(c[:, top_cols])
+                    probes = np.hstack(probe_parts)
+                    valid = (
+                        _max_orth_rayleigh(c, scale, eigvecs, probes, steps=2, min_norm=1e-11 * max(trace, 1e-30))
+                        <= float(eigvals[-2]) + tol_tr
+                    )
+            if not valid:
+                eigvals, eigvecs = _block_subspace_top2(
+                    c, scale, active, het, diag, d_max, trace, top_cols, seed_vecs=eigvecs
+                )
     u1 = _canonical_sign(eigvecs[:, -1], het, active)
     has_u2 = n_samples >= 2 and float(eigvals[-2]) > 1e-12
     u2 = _canonical_sign(eigvecs[:, -2], het, active) if has_u2 else u1

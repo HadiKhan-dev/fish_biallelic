@@ -38,6 +38,8 @@ not a calibrated posterior of the pairing.
 
 from __future__ import annotations
 
+from collections import deque
+import math
 import threading
 
 import numpy as np
@@ -47,6 +49,11 @@ from ...core.numerics import ordered_sum
 from . import kernels
 from .parameters import IMPOSSIBLE_LOG_WEIGHT
 
+# Bounded per-parent per-pass exact re-solve caps keeping pairing_pass strictly O(M N B S^2) when K_acc = Theta(B).
+_PAIRING_EXACT_ACCEPT_CAP = 8
+_PAIRING_EXACT_RECHECK_CAP = 8
+_PAIRING_INBRED_EXACT_CAP = 32
+
 
 def pedigree_depths(par: np.ndarray) -> np.ndarray:
     """int64[N]: topological generation depth per sample (0 for unlinked roots, 1 + max parent depth).
@@ -55,19 +62,33 @@ def pedigree_depths(par: np.ndarray) -> np.ndarray:
     """
     n_samples = len(par)
     depth = np.zeros(n_samples, dtype=np.int64)
-    for _ in range(n_samples):
-        changed = False
-        for c in range(n_samples):
-            for k in range(2):
-                p = int(par[c, k])
-                if p >= 0 and depth[c] < depth[p] + 1:
-                    depth[c] = depth[p] + 1
-                    changed = True
-        if not changed:
-            break
-    else:
-        if n_samples:
-            raise InvariantError("phase pedigree depth did not converge: directed cycle")
+    if n_samples == 0:
+        return depth
+    children: list[list[int]] = [[] for _ in range(n_samples)]
+    indeg = [0] * n_samples
+    for c in range(n_samples):
+        p0 = int(par[c, 0])
+        p1 = int(par[c, 1])
+        if p0 >= 0:
+            children[p0].append(c)
+            indeg[c] += 1
+        if p1 >= 0:
+            children[p1].append(c)
+            indeg[c] += 1
+    queue = deque(n for n in range(n_samples) if indeg[n] == 0)
+    visited = 0
+    while queue:
+        u = queue.popleft()
+        visited += 1
+        du = int(depth[u]) + 1
+        for c in children[u]:
+            if depth[c] < du:
+                depth[c] = du
+            indeg[c] -= 1
+            if indeg[c] == 0:
+                queue.append(c)
+    if visited != n_samples:
+        raise InvariantError("phase pedigree depth did not converge: directed cycle")
     return depth
 
 
@@ -483,28 +504,308 @@ class LabelModel:
         gain, changed = self._gain(rows, X0, V0)
         return gain, rows, X0, V0, changed
 
+    def _parent_swap_delta(self, p, j, suf_p_em, fin_lim):
+        """(delta, ok): parent p's own transition + emission change from swapping X[p, :, j:]."""
+        xp0, xp1 = self.X[p, 0], self.X[p, 1]
+        x0_l, x1_l = int(xp0[j - 1]), int(xp1[j - 1])
+        x0_r, x1_r = int(xp0[j]), int(xp1[j])
+        before = (
+            float(self.lstay[j - 1, x0_r] if x0_l == x0_r else self.lmove[j - 1, x0_r])
+            + float(self.lstay[j - 1, x1_r] if x1_l == x1_r else self.lmove[j - 1, x1_r])
+        )
+        after = (
+            float(self.lstay[j - 1, x1_r] if x0_l == x1_r else self.lmove[j - 1, x1_r])
+            + float(self.lstay[j - 1, x0_r] if x1_l == x0_r else self.lmove[j - 1, x0_r])
+        )
+        if not (math.isfinite(before) and math.isfinite(after) and abs(before) < fin_lim and abs(after) < fin_lim):
+            return 0.0, False
+        dt = 0.0 if after == before else after - before
+        de = float(suf_p_em[j]) if suf_p_em is not None else 0.0
+        if not math.isfinite(de) or abs(de) >= fin_lim:
+            return 0.0, False
+        return dt + de, True
+
+    def _parent_suffix_em_diff(self, p, fin_lim):
+        """Suffix sum of E[p, x1, x0, b] - E[p, x0, x1, b] (None when E[p] is symmetric on p's path)."""
+        b_idx = np.arange(self.B, dtype=np.int64)
+        xp0, xp1 = self.X[p, 0], self.X[p, 1]
+        e_orig = self.E[p, xp0, xp1, b_idx].astype(np.float64, copy=False)
+        e_swap = self.E[p, xp1, xp0, b_idx].astype(np.float64, copy=False)
+        if np.array_equal(e_orig, e_swap):
+            return None
+        if self.E.itemsize == 4:
+            e_orig = np.where((e_orig <= -1e29) & np.isfinite(e_orig), IMPOSSIBLE_LOG_WEIGHT, e_orig)
+            e_swap = np.where((e_swap <= -1e29) & np.isfinite(e_swap), IMPOSSIBLE_LOG_WEIGHT, e_swap)
+        neq = e_orig != e_swap
+        bad = neq & (
+            ~np.isfinite(e_orig) | ~np.isfinite(e_swap) | (np.abs(e_orig) >= fin_lim) | (np.abs(e_swap) >= fin_lim)
+        )
+        diff = np.subtract(e_swap, e_orig, out=np.zeros_like(e_orig), where=neq & ~bad)
+        suf = np.cumsum(diff[::-1])[::-1]
+        if np.any(bad):
+            # Prevent opposing sentinel terms (e.g. +1e300 and -1e300) from cancelling in the reverse cumsum.
+            suf_bad = np.logical_or.accumulate(bad[::-1])[::-1]
+            suf = np.where(suf_bad, np.nan, suf)
+        return suf
+
+    def _flip_edge_gain(self, p, j, tracks, suf_p_em, parity, fin_lim):
+        """(gain, ok): exact local gain of swapping X[p, :, j:] and flipping copied child V[c, k, j:] only."""
+        dp, dp_ok = self._parent_swap_delta(p, j, None, fin_lim)
+        if not dp_ok:
+            return 0.0, False
+        if suf_p_em is not None:
+            de = float(suf_p_em[j])
+            if not math.isfinite(de) or abs(de) >= fin_lim:
+                return 0.0, False
+            dp += -de if parity else de
+        V = self.V
+        mstay, mmove = self.mstay, self.mmove
+        dc = 0.0
+        for c, k in tracks:
+            v0 = int(V[c, k, j - 1])
+            v1 = int(V[c, k, j])
+            if v0 < 2 and v1 < 2:
+                dc += float(mstay[j - 1] - mmove[j - 1]) if v0 != v1 else float(mmove[j - 1] - mstay[j - 1])
+        gain = dp + dc
+        if not math.isfinite(gain):
+            return 0.0, False
+        return float(gain), True
+
+    def _pairing_homozygous_tail(self, p, tail, keep, margin):
+        """Evaluate pairing edges strictly past parent p's last heterozygous bin in O(deg(p) * B)."""
+        records, kept = [], []
+        for t_idx, j in enumerate(tail):
+            # X[p, :, j:] is homozygous: swapping p is a no-op, so every remaining tail edge matches identically.
+            gain, rows, X0, V0, changed = self._pairing_move(p, j)
+            if not len(changed):
+                break
+            record = (p, j, float(gain))
+            records.append(record)
+            if keep and t_idx < _PAIRING_EXACT_ACCEPT_CAP and gain > margin:
+                kept.append(record)
+            else:
+                self._restore(rows, X0, V0, changed)
+                for j_rest in tail[t_idx + 1 :]:
+                    records.append((p, j_rest, float(gain)))
+                break
+        return records, kept
+
+    def _pairing_flip_tail(self, p, remaining, keep, margin, last_het, fin_lim):
+        """O(deg(p) * B) strictly monotone fallback once exact per-parent re-solve caps are hit.
+
+        Evaluates swapping X[p, :, j:] together with flipping V[c, k, j:] on every copied child track of p (leaving
+        every descendant's labels X unchanged, so the exact change in J is local to edge j - 1 plus p's suffix
+        emission symmetry difference). Applies accepted swaps in one O(deg(p) * B) cumulative-XOR pass. Unaccepted
+        or non-finite edges with lower bound ``<= -pairing_odds`` are recorded as ``0.0`` so ``ambiguous_pairings``
+        stays conservative when exact Viterbi re-solves are capped.
+        """
+        records, kept = [], []
+        if not remaining:
+            return records, kept
+        suf_p_em = self._parent_suffix_em_diff(p, fin_lim)
+        tracks = [(int(t // 2), int(t % 2)) for t in self.child_tracks[p]]
+        V = self.V
+        parity = 0
+        flip_edges: list[int] = []
+        for j in remaining:
+            if j > last_het:
+                continue
+            gain, ok = self._flip_edge_gain(p, j, tracks, suf_p_em, parity, fin_lim)
+            if not ok:
+                records.append((p, j, 0.0))
+                continue
+            if keep and gain > margin:
+                record = (p, j, gain)
+                records.append(record)
+                kept.append(record)
+                parity ^= 1
+                flip_edges.append(j)
+            else:
+                records.append((p, j, 0.0 if gain <= -self.pairing_odds else gain))
+        if flip_edges:
+            diff = np.zeros(self.B, dtype=np.int8)
+            np.add.at(diff, flip_edges, 1)
+            flip = (np.cumsum(diff) & 1).astype(np.bool_)
+            x0_new = self.X[p, 1, flip].copy()
+            self.X[p, 1, flip] = self.X[p, 0, flip]
+            self.X[p, 0, flip] = x0_new
+            for c, k in tracks:
+                mask = flip & (V[c, k] < 2)
+                V[c, k, mask] ^= 1
+        return records, kept
+
     def pairing_pass(self, keep=True):
         """One pass over pairing_candidates: each move is kept when it raises J by more than ``pairing_odds`` (and
         ``keep``), else undone. Records (p, j, gain) of every candidate in ``pairings``; returns the number kept. A move
         that leaves every label and chain as it was (the parent's swapped suffix is the same configuration, e.g. a
         homozygous pair on both sides) is no competing pairing and is not recorded."""
         margin = max(self.pairing_odds, self.config.gain_quantum)
+        fin_lim = 1.0e100
         by_parent = {}
         for p, j in self.pairing_candidates():
             by_parent.setdefault(p, []).append(j)
 
         def evaluate(p):
+            cands = by_parent[p]
             records, kept = [], []
-            for j in by_parent[p]:
-                gain, rows, X0, V0, changed = self._pairing_move(p, j)
-                if not len(changed):
-                    continue  # the same state: nothing to choose between
-                record = (p, j, float(gain))
-                records.append(record)
-                if keep and gain > margin:
-                    kept.append(record)
-                else:
-                    self._restore(rows, X0, V0, changed)
+            children = self.children_of(p)
+            # block_viterbi can drift <= 2 * tie_quantum per stage (<= 6 * tie_quantum per bin) per child;
+            # 8 * C * B * tie_quantum keeps a 2 * C * B * tie_quantum margin across C children.
+            tol = max(1e-6, 8.0 * float(self.config.tie_quantum) * self.B * max(1, len(children)))
+            disjoint = sum(len(self.affected[c]) for c in children) == len(self.desc[p])
+            if not disjoint or len(cands) <= 2:
+                for idx, j in enumerate(cands):
+                    if not disjoint and idx >= _PAIRING_INBRED_EXACT_CAP:
+                        het_idx = np.flatnonzero(self.X[p, 0] != self.X[p, 1])
+                        last_het = int(het_idx[-1]) if len(het_idx) else -1
+                        rem_tail = cands[idx:]
+                        t_split = 0
+                        while t_split < len(rem_tail) and rem_tail[t_split] <= last_het:
+                            t_split += 1
+                        t_rec, t_kept = self._pairing_flip_tail(p, rem_tail[:t_split], keep, margin, last_het, fin_lim)
+                        records.extend(t_rec)
+                        kept.extend(t_kept)
+                        h_rec, h_kept = self._pairing_homozygous_tail(p, rem_tail[t_split:], keep, margin)
+                        records.extend(h_rec)
+                        kept.extend(h_kept)
+                        break
+                    gain, rows, X0, V0, changed = self._pairing_move(p, j)
+                    if not len(changed):
+                        continue  # the same state: nothing to choose between
+                    record = (p, j, float(gain))
+                    records.append(record)
+                    if keep and gain > margin:
+                        kept.append(record)
+                    else:
+                        self._restore(rows, X0, V0, changed)
+                return p, (records, kept)
+
+            het_idx = np.flatnonzero(self.X[p, 0] != self.X[p, 1])
+            last_het = int(het_idx[-1]) if len(het_idx) else -1
+            split = 0
+            while split < len(cands) and cands[split] <= last_het:
+                split += 1
+            active = cands[:split]
+            tail = cands[split:]
+
+            pos = 0
+            accepts = 0
+            rechecks = 0
+            tracks = None
+            mark = self._mark()
+            while pos < len(active):
+                rem = active[pos:]
+                if accepts >= _PAIRING_EXACT_ACCEPT_CAP:
+                    t_rec, t_kept = self._pairing_flip_tail(p, rem, keep, margin, last_het, fin_lim)
+                    records.extend(t_rec)
+                    kept.extend(t_kept)
+                    break
+                if len(rem) <= 2:
+                    for j in rem:
+                        gain, rows, X0, V0, changed = self._pairing_move(p, j)
+                        if not len(changed):
+                            continue
+                        record = (p, j, float(gain))
+                        records.append(record)
+                        if keep and gain > margin:
+                            kept.append(record)
+                            accepts += 1
+                        else:
+                            self._restore(rows, X0, V0, changed)
+                    break
+                rem_arr = np.asarray(rem, dtype=np.int64)
+                deltas = np.zeros(len(rem), dtype=np.float64)
+                ok = np.ones(len(rem), dtype=np.bool_)
+                for c in children:
+                    kinds = self.kinds(c)
+                    cur = self._current(c, kinds)
+                    d_c, ok_c = kernels.pairing_child_scores(
+                        c,
+                        kinds,
+                        self.parents(c),
+                        bool(self.par[c, 0] == p),
+                        bool(self.par[c, 1] == p),
+                        rem_arr,
+                        self.E,
+                        self.X,
+                        self.V,
+                        self.par,
+                        self.desc[c],
+                        self.child_tracks[c],
+                        mark,
+                        self.S,
+                        self.lstay,
+                        self.lmove,
+                        self.mstay,
+                        self.mmove,
+                        self.ain,
+                        self.astay,
+                        self.bout,
+                        self.init_copy,
+                        self.init_bottom,
+                        self.ldest,
+                        cur[0],
+                        cur[1],
+                        self.bstay,
+                    )
+                    deltas += d_c
+                    ok &= ok_c
+                suf_p_em = self._parent_suffix_em_diff(p, fin_lim)
+                accepted_here = False
+                for idx, j in enumerate(rem):
+                    dp, dp_ok = self._parent_swap_delta(p, j, suf_p_em, fin_lim)
+                    use_est = bool(ok[idx]) and dp_ok
+                    gain_est = dp + float(deltas[idx]) if use_est else float("nan")
+                    bad_est = not use_est or not math.isfinite(gain_est)
+                    above_band = keep and not bad_est and gain_est > margin + tol
+                    in_band = (not bad_est and not above_band) and (
+                        (keep and gain_est > margin - tol)
+                        or abs(gain_est - margin) <= tol
+                        or abs(gain_est + self.pairing_odds) <= tol
+                    )
+                    if bad_est or above_band or in_band:
+                        if rechecks >= _PAIRING_EXACT_RECHECK_CAP:
+                            hint = 0.0 if bad_est else float(gain_est)
+                            if keep and (bad_est or gain_est > margin - tol):
+                                if tracks is None:
+                                    tracks = [(int(t // 2), int(t % 2)) for t in self.child_tracks[p]]
+                                f_gain, f_ok = self._flip_edge_gain(p, j, tracks, suf_p_em, 0, fin_lim)
+                                if f_ok and f_gain > margin:
+                                    t_rec, t_kept = self._pairing_flip_tail(
+                                        p, rem[idx:], keep, margin, last_het, fin_lim
+                                    )
+                                    records.extend(t_rec)
+                                    kept.extend(t_kept)
+                                    break
+                                if f_ok:
+                                    hint = f_gain
+                            records.append((p, j, 0.0 if hint <= -self.pairing_odds else hint))
+                            continue
+                        charged = bad_est or in_band
+                        if charged:
+                            rechecks += 1
+                        gain, rows, X0, V0, changed = self._pairing_move(p, j)
+                        if len(changed):
+                            record = (p, j, float(gain))
+                            records.append(record)
+                            if keep and gain > margin:
+                                kept.append(record)
+                                accepts += 1
+                                pos += idx + 1
+                                accepted_here = True
+                                break
+                            self._restore(rows, X0, V0, changed)
+                        if not charged:
+                            rechecks += 1
+                    else:
+                        # j <= last_het guarantees X[p] itself changes under the suffix swap.
+                        records.append((p, j, float(gain_est)))
+                if not accepted_here:
+                    break
+
+            h_rec, h_kept = self._pairing_homozygous_tail(p, tail, keep, margin)
+            records.extend(h_rec)
+            kept.extend(h_kept)
             return p, (records, kept)
 
         # Each move can update only the parent's affected rows. Re-solving its children

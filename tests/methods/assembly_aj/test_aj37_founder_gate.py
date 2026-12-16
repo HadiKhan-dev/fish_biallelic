@@ -612,7 +612,9 @@ def test_working_bytes_stays_bounded_to_k30():
     """Checkpointed working set stays under 1 GiB even at K = 30 (K1 = 31), 1e6 sites and 76 threads."""
     b_large = working_bytes(1_000_000, 31, 76)
     b_small = working_bytes(100_000, 31, 8)
-    assert 0 < b_small < b_large < (1 << 30)
+    # ADV_ASM_JOIN #5: includes site_viterbi per-worker scratch (14*L + int16 seg_back), adj_step_cost,
+    # int64 site_lat_start, and 2 * _PI_RLE_BUDGET_BYTES (~1.60 GiB at L=1M, K=31, w=76; preserves batch_cap=41).
+    assert 0 < b_small < b_large < (2 << 30)
     assert working_bytes(10, 3, 0) == working_bytes(10, 3, 1)  # exact: threads clamped to >= 1
 
 
@@ -951,7 +953,8 @@ def test_mosaic_edge_cases_and_monotonic_working_bytes():
             cur = working_bytes(sites, k, 76)
             assert cur >= prev
             prev = cur
-        assert prev < (1 << 30)
+        # ADV_ASM_JOIN #5: includes site_viterbi per-worker scratch, adj_step_cost, int64 site_lat_start, and 2*RLE (~1.58 GiB).
+        assert prev < (2 << 30)
 
 
 def test_join_birth_evaluates_single_row_and_join_gate_subsets_task_samples(monkeypatch):

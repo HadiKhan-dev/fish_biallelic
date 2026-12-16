@@ -20,7 +20,10 @@ from ...science.painting import calibration as science
 from ...science.painting import observation_fit
 from ...science.shared.cohort import GenotypePredictions
 from ...store.protocol import claim, publish, read_items, resume
-from ..framework import Expansion, RecordKey, ResourceRequest, Task, TaskKey
+from ..framework import (
+    Expansion, RecordKey, ResourceRequest, Task, TaskKey,
+    claim_and_publish, gather_expansion, read_matching_header, record_keys, require_record,
+)
 from ..inputs.products import required_product, task_inputs
 from . import calibration_records as records
 
@@ -48,7 +51,6 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, *
 
     ``cores`` sets the requested sample batch. The scheduler controls the kernel team.
     """
-    from ...contracts.roles import require_schema
     from ..assembly import records as assembly_records
     from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
@@ -65,13 +67,12 @@ def _fit(root, contig, resolved, maps, cores, function, *, allele_misread=0.0, *
     file = store.contig(contig)
     panels = materialise_released(assembled.components, assembled.prepared)
     # A23-S3: read compact header + resident likelihoods/observed directly without opening unused WindowArrays.
-    found = read_items(
-        file, "evidence", ev.identity, ("schema", "contig", "sample_ids", "payload_identity", "loo_frequencies")
+    payload = read_matching_header(
+        file, "evidence", ev.identity, ("contig", "sample_ids", "payload_identity", "loo_frequencies"),
+        schemas=evidence_records.SCHEMA,
     )
-    if found is None:
+    if payload is None:
         raise InvariantError("painting calibration requires the evidence record")
-    payload = found.payload
-    require_schema(payload, evidence_records.SCHEMA)
     likelihoods = evidence_records.load_likelihoods(file, expected_identity=ev.identity)
     observed = evidence_records.load_observed(file, expected_identity=ev.identity, likelihoods=likelihoods)
     source = WindowEvidence(
@@ -186,25 +187,25 @@ def gather_divisor(root, contig, grid, folds):
     manifest = reader.manifest
     file = store.contig(contig)
     request = records.expected(store, manifest, product="divisor", contig=contig)
-    with claim(file, request.key, request.identity, blocking=False) as needed:
-        if needed:
-            began = perf_counter()
-            rows, times = [], []
-            for value in grid:
-                for fold in folds:
-                    fit = records.expected(
-                        store, manifest, product="divisor_fit", contig=contig, fold=fold, divisor=value,
-                    )
-                    saved = resume(file, fit.key, fit.identity)
-                    if saved is None:
-                        raise SettingsError(f"{contig}: divisor fit missing for --fold {fold} --divisor {value}")
-                    payload = saved.payload
-                    rows.append((value, fold, payload["density"], payload["cells"], payload["path"]))
-                    times.append(payload["seconds"])
-            payload = dict(schema=1, contig=contig, rows=tuple(rows), skipped=not grid,
-                           seconds=fsum(times) if grid else perf_counter() - began)
-            publish(file, request.key, request.identity, payload)
-    return request.identity
+
+    def _build():
+        began = perf_counter()
+        rows, times = [], []
+        for value in grid:
+            for fold in folds:
+                fit = records.expected(
+                    store, manifest, product="divisor_fit", contig=contig, fold=fold, divisor=value,
+                )
+                saved = resume(file, fit.key, fit.identity)
+                if saved is None:
+                    raise SettingsError(f"{contig}: divisor fit missing for --fold {fold} --divisor {value}")
+                payload = saved.payload
+                rows.append((value, fold, payload["density"], payload["cells"], payload["path"]))
+                times.append(payload["seconds"])
+        return dict(schema=1, contig=contig, rows=tuple(rows), skipped=not grid,
+                    seconds=fsum(times) if grid else perf_counter() - began)
+
+    return claim_and_publish(file, request.key, request.identity, _build)
 
 
 def _divisor_task(key, root, resolved, maps, ties, pilot, fold, grid, cores=1):
@@ -214,7 +215,7 @@ def _divisor_task(key, root, resolved, maps, ties, pilot, fold, grid, cores=1):
     return Task(
         key, publish_divisor_fits,
         (root, key.scope, resolved, maps, ties, pilot, 0.0, fold, grid),
-        outputs=tuple(RecordKey(key.scope, records.fit_key(fold, value)) for value in grid),
+        outputs=record_keys(key.scope, [records.fit_key(fold, value) for value in grid]),
         resources=ResourceRequest(width, width),
         thread_argument="team",
     )
@@ -295,40 +296,52 @@ def _reference_fold(root, contig, resolved, maps, ties, fold, divisor, *, team=1
     manifest = reader.manifest
     file = store.contig(contig)
     request = records.expected(store, manifest, product="reference_fold", contig=contig, fold=fold)
-    with claim(file, request.key, request.identity, blocking=False) as needed:
-        if needed:
-            cpu = process_time()
-            epsilon = observation_records.outlier_rate_blocks(reader, store)
-            (sites, own), seconds = _fit(
-                root, contig, resolved, maps, team, science.reference_fold, epsilon=epsilon,
-                fold=fold, folds=resolved.parameters.painting.observation_fit_folds, reverse=ties.reverse,
-                divisor=divisor,
-            )
-            publish(file, request.key, request.identity, dict(
-                schema=1, sites=sites, own=own, seconds=seconds, cpu_seconds=process_time() - cpu,
-            ))
-    return request.identity
+
+    def _build():
+        cpu = process_time()
+        epsilon = observation_records.outlier_rate_blocks(reader, store)
+        (sites, own), seconds = _fit(
+            root, contig, resolved, maps, team, science.reference_fold, epsilon=epsilon,
+            fold=fold, folds=resolved.parameters.painting.observation_fit_folds, reverse=ties.reverse,
+            divisor=divisor,
+        )
+        return dict(schema=1, sites=sites, own=own, seconds=seconds, cpu_seconds=process_time() - cpu)
+
+    return claim_and_publish(file, request.key, request.identity, _build)
 
 
 def _stored(store, manifest, product, contig=None, *, fold=None, fields=None):
     request = records.expected(store, manifest, product=product, contig=contig, fold=fold)
     file = store.run if contig is None else store.contig(contig)
-    saved = resume(file, request.key, request.identity) if fields is None else read_items(
-        file, request.key, request.identity, fields,
-    )
+    error = f"calibration prerequisite missing: {product}/{contig}"
+    if fields is None:
+        return require_record(file, request.key, request.identity, error=error)
+    saved = read_items(file, request.key, request.identity, fields)
     if saved is None:
-        raise InvariantError(f"calibration prerequisite missing: {product}/{contig}")
+        raise InvariantError(error)
     return saved.payload
 
 
 def gather_reference_predictions(parts, contig):
-    """Gather the dosage predictions of disjoint reference folds."""
+    """Gather the dosage predictions of disjoint reference folds without a 2x concatenate copy (R-06)."""
     columns = np.concatenate([part["sites"] for part in parts])
     order = np.argsort(columns, kind="stable")
     sites = columns[order]
     if np.any(sites[1:] == sites[:-1]):
         raise InvariantError(f"{contig}: a selected site was predicted twice")
-    own = np.ascontiguousarray(np.concatenate([part["own"] for part in parts], axis=1)[:, order])
+    first_own = parts[0]["own"]
+    own_dtype = np.result_type(*(part["own"].dtype for part in parts))
+    own = np.empty((first_own.shape[0], len(sites), *first_own.shape[2:]), dtype=own_dtype)
+    if len(sites):
+        inv_order = np.empty_like(order)
+        inv_order[order] = np.arange(len(order), dtype=order.dtype)
+        cursor = 0
+        for part in parts:
+            part_own = part["own"]
+            width = part_own.shape[1]
+            if width:
+                own[:, inv_order[cursor : cursor + width]] = part_own
+                cursor += width
     sums = own.sum(axis=0, dtype=np.float64)
     return GenotypePredictions(sites, own, sums)
 
@@ -340,26 +353,27 @@ def _gather_reference(root, contig, folds, *, team=1):
     manifest = reader.manifest
     file = store.contig(contig)
     request = records.expected(store, manifest, product="reference", contig=contig)
-    with claim(file, request.key, request.identity, blocking=False) as needed:
-        if needed:
-            wall, cpu = perf_counter(), process_time()
-            parts = [_stored(store, manifest, "reference_fold", contig, fold=fold) for fold in folds]
-            predictions = gather_reference_predictions(parts, contig)
-            sites, own, sums = predictions.sites, predictions.own, predictions.sums
-            fold_seconds = tuple((float(part["seconds"]), float(part["cpu_seconds"])) for part in parts)
-            del parts
-            evidence_id = evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
-            gl = evidence_records.load_likelihoods(file, expected_identity=evidence_id)
-            observed = evidence_records.load_observed(file, expected_identity=evidence_id, likelihoods=gl)
-            # A23-P5: omit redundant 193.5 MB/chr int64 positions array; _pooled_cells reconstructs positions
-            # directly from compact int32 markers + evidence/positions.
-            cells = observation_fit.collect_cells(gl, observed, sites, own, sums, team, positions=None)
-            publish(file, request.key, request.identity, dict(
-                schema=1, sites=sites, own=own, sums=sums, coefficients=cells.coefficients, offsets=cells.offsets,
-                markers=cells.markers, fold_seconds=fold_seconds,
-                seconds=perf_counter() - wall, cpu_seconds=process_time() - cpu,
-            ))
-    return request.identity
+
+    def _build():
+        wall, cpu = perf_counter(), process_time()
+        parts = [_stored(store, manifest, "reference_fold", contig, fold=fold) for fold in folds]
+        predictions = gather_reference_predictions(parts, contig)
+        sites, own, sums = predictions.sites, predictions.own, predictions.sums
+        fold_seconds = tuple((float(part["seconds"]), float(part["cpu_seconds"])) for part in parts)
+        del parts
+        evidence_id = evidence_records.expected(store, manifest, product="evidence", contig=contig).identity
+        gl = evidence_records.load_likelihoods(file, expected_identity=evidence_id)
+        observed = evidence_records.load_observed(file, expected_identity=evidence_id, likelihoods=gl)
+        # A23-P5: omit redundant 193.5 MB/chr int64 positions array; _pooled_cells reconstructs positions
+        # directly from compact int32 markers + evidence/positions.
+        cells = observation_fit.collect_cells(gl, observed, sites, own, sums, team, positions=None)
+        return dict(
+            schema=1, sites=sites, own=own, sums=sums, coefficients=cells.coefficients, offsets=cells.offsets,
+            markers=cells.markers, fold_seconds=fold_seconds,
+            seconds=perf_counter() - wall, cpu_seconds=process_time() - cpu,
+        )
+
+    return claim_and_publish(file, request.key, request.identity, _build)
 
 
 def _reference_expansion(root, contig, resolved, maps, ties, cores):
@@ -387,11 +401,10 @@ def _reference_expansion(root, contig, resolved, maps, ties, cores):
     ) for fold in folds)
     # A23-P6: gather is mostly I/O + single-contig collect_cells; keep ResourceRequest elastic instead of fixed (team, team).
     gather_cap = max(1, min(4, team))
-    gather = Task(
-        TaskKey("calibration_reference", "gather", contig), _gather_reference, (root, contig, folds),
-        depends_on=tuple(task.key for task in tasks), resources=ResourceRequest(1, gather_cap), thread_argument="team",
+    return gather_expansion(
+        tasks, TaskKey("calibration_reference", "gather", contig), _gather_reference, (root, contig, folds),
+        resources=ResourceRequest(1, gather_cap), thread_argument="team",
     )
-    return Expansion(tasks, gather)
 
 
 OUTLIER_STREAM_THRESHOLD_BYTES = 2 << 30
@@ -467,15 +480,17 @@ def _pooled_cells(store, manifest, contigs, *, stream_threshold_bytes: int = OUT
             lo_all, hi_all = int(local_offsets[0]), int(local_offsets[-1])
             if "positions" in shard:
                 active_pos = np.asarray(shard["positions"][lo_all:hi_all], dtype=np.int64)
+                pos_min, pos_max = int(active_pos.min()), int(active_pos.max())
                 full_pos = np.asarray(shard["positions"], dtype=np.int64)
                 ev_pos = None
                 shard_markers = None
             else:
                 ev_pos = np.asarray(shard["evidence_positions"], dtype=np.int64)
                 shard_markers = shard["markers"]
-                active_pos = ev_pos[shard_markers[lo_all:hi_all]]
+                active_markers = shard_markers[lo_all:hi_all]
+                pos_min = int(ev_pos[int(active_markers.min())])
+                pos_max = int(ev_pos[int(active_markers.max())])
                 full_pos = None
-            pos_min, pos_max = int(active_pos.min()), int(active_pos.max())
             n_slots = ratio * ((pos_max - pos_min) // coarse_width + 1)
             if n_slots - 1 > int32_max:
                 raise OverflowError(
@@ -546,11 +561,13 @@ def _pooled_cells(store, manifest, contigs, *, stream_threshold_bytes: int = OUT
             if hi_all > lo_all:
                 if "positions" in shard:
                     active_pos = shard["positions"][lo_all:hi_all]
+                    pos_min = int(active_pos.min())
+                    pos_max = int(active_pos.max())
                 else:
                     ev_pos = np.asarray(shard["evidence_positions"], dtype=np.int64)
-                    active_pos = ev_pos[shard["markers"][lo_all:hi_all]]
-                pos_min = int(active_pos.min())
-                pos_max = int(active_pos.max())
+                    active_markers = shard["markers"][lo_all:hi_all]
+                    pos_min = int(ev_pos[int(active_markers.min())])
+                    pos_max = int(ev_pos[int(active_markers.max())])
                 span_bp = pos_max - pos_min
                 # Align each contig to the coarse physical sandwich width so no block crosses a contig boundary.
                 next_origin = fine_origin + ratio * (span_bp // coarse_width + 1)
@@ -585,113 +602,101 @@ def run(root, product, contig, resolved, maps, ties, *, cores=1):
     if product == "reference":
         return _reference_expansion(root, contig, resolved, maps, ties, cores)
     request = records.expected(store, manifest, product=product, contig=contig)
-    with claim(file, request.key, request.identity, blocking=False) as needed:
-        if needed:
-            began = perf_counter()
-            analysed = tuple(AnalysisContigs.from_manifest(manifest).included)
 
-            def get(which, c=None):
-                return _stored(store, manifest, which, c)
+    def _build():
+        began = perf_counter()
+        analysed = tuple(AnalysisContigs.from_manifest(manifest).included)
 
-            if product == "read_setup":
-                payload = dict(schema=1, **_read_sharing(store, manifest, contig))
-            elif product == "outlier":
-                from ..observation import records as observation_records
+        def get(which, c=None):
+            return _stored(store, manifest, which, c)
 
-                small_cohort = len(manifest["sample_ids"]) <= 128
-                # Pooling has at most four resident contig readers. With 116
-                # libraries, 24 fit threads used 86% of their lease and 268 CPU s
-                # versus 66% and 378 CPU s at 76 threads on the same node.
-                with thread_team(cap=4 if small_cohort else None) as width, budget_context(CpuBudget.fixed(width)):
-                    setups = (
-                        dict(zip(analysed, threaded_each(lambda c: get("read_setup", c), analysed), strict=True))
-                        if config.read_classes > 1
-                        else {}
-                    )
-                    pilot = observation_records.outlier_rate_blocks(reader, store)
-                    cells, references = _pooled_cells(store, manifest, analysed)
-                with thread_team(cap=24 if small_cohort else None):
-                    fitted = observation_fit.fit(cells, pilot, start_fit=_timed_observation_start)
-                del cells
-                rates = fitted.pop("sample_rates")
-                rates = () if rates is None else tuple(map(float, rates))
-                epsilon = fitted.pop("epsilon")
-                # the run's read-state route follows read_classes alone (owner, 29 Nov): a run whose libraries show
-                # no read sharing is the zero-survival case of the same chain, not a route without read state
-                from .read_state import read_state_route
+        if product == "read_setup":
+            return dict(schema=1, **_read_sharing(store, manifest, contig))
+        if product == "outlier":
+            from ..observation import records as observation_records
+            from .read_state import read_state_route, run_detection
 
-                read_state = read_state_route(config)
-                from .read_state import run_detection
-
-                # the family-wise detection the contigs' read_sharing used (alpha, tests M, z*): recorded for the run
-                detection = run_detection(store, manifest, config.read_state) if config.read_classes > 1 else None
-                libraries, splits, warnings = [], [], []
-                if detection is not None:
-                    from .read_state import detection_margins
-
-                    # each library's largest excess / SE and each candidate split's contrast against z* (signed
-                    # margins); a warning line for any decision within a factor of two of z*
-                    found = [(c, setups[c].get("read_libraries") or {}) for c in analysed]
-                    libraries, splits, warnings = detection_margins(
-                        [(c, v.get("libraries"), v.get("splits")) for c, v in found], detection, read_state,
-                        config.read_state.library_survival_tolerance)
-                    for line in warnings:
-                        record_diagnostic("WARNING " + line)
-                payload = dict(
-                    schema=1, robustness_epsilon=epsilon, **fitted, reference_epsilon=pilot,
-                    reference_folds={c: {k: v for k, v in header.items() if k != "offsets"}
-                                     for c, header in zip(analysed, references, strict=True)},
-                    read_state=read_state, read_detection=detection, read_libraries=tuple(libraries),
-                    read_splits=tuple(splits), read_warnings=tuple(warnings),
-                    sample_rates=rates, sample_rate_at_top=tuple(
-                        high >= config.exclusion_epsilon_flag for _, high in fitted["sample_rate_profile"]
-                    ),
-                    seconds=perf_counter() - began,
+            small_cohort = len(manifest["sample_ids"]) <= 128
+            # Pooling has at most four resident contig readers. With 116
+            # libraries, 24 fit threads used 86% of their lease and 268 CPU s
+            # versus 66% and 378 CPU s at 76 threads on the same node.
+            with thread_team(cap=4 if small_cohort else None) as width, budget_context(CpuBudget.fixed(width)):
+                setups = (
+                    dict(zip(analysed, threaded_each(lambda c: get("read_setup", c), analysed), strict=True))
+                    if config.read_classes > 1
+                    else {}
                 )
-            else:
-                outlier = get("outlier")
-                contigs = [get("divisor", c) for c in analysed]
-                read = outlier.get("read_state", "on") == "on" and config.read_classes > 1
-                divisor, path, pooled = _strengths(config, read, contigs)
-                payload = dict(
-                    schema=1,
-                    robustness_epsilon=outlier["robustness_epsilon"],
-                    allele_misread=outlier["allele_misread"],
-                    # declared, never estimated: one share for every library ([painting] foreign_read_share)
-                    foreign_read_share=float(config.foreign_read_share),
-                    read_state=outlier.get("read_state", "on"),
-                    read_detection=outlier.get("read_detection"),
-                    read_libraries=tuple(outlier.get("read_libraries", ())),
-                    read_splits=tuple(outlier.get("read_splits", ())),
-                    read_warnings=tuple(outlier.get("read_warnings", ())),
-                    allele_misread_se=outlier["allele_misread_se"],
-                    eps_d_correlation=outlier["eps_d_correlation"],
-                    sandwich=outlier["sandwich"],
-                    starts=outlier["starts"],
-                    starts_agreement=outlier["starts_agreement"],
-                    observed_cells=outlier["observed_cells"],
-                    unresolved=outlier["unresolved"],
-                    sample_rate_unresolved=outlier["sample_rate_unresolved"],
-                    allele_misread_at_bound=outlier["allele_misread_at_bound"],
-                    epsilon_at_bound=outlier["epsilon_at_bound"],
-                    # Nominal independent-cell likelihood limits. Shared reads can severely reduce coverage.
-                    boundary_profile=outlier["boundary_profile"],
-                    sample_rate_profile=outlier["sample_rate_profile"],
-                    reference_epsilon=outlier["reference_epsilon"],
-                    reference_folds=outlier["reference_folds"],
-                    sample_ids=tuple(manifest["sample_ids"]),
-                    sample_rates=tuple(outlier.get("sample_rates", ())),
-                    sample_rate_at_top=tuple(outlier.get("sample_rate_at_top", ())),
-                    confidence_divisor=divisor,
-                    path_divisor=path,
-                    confidence_correlation=science.correlation(divisor),
-                    path_correlation=science.correlation(path),
-                    divisor_pooled=pooled,
-                    divisor_contigs=contigs,
-                    seconds=perf_counter() - began,
-                )
-            publish(file, request.key, request.identity, payload)
-    return request.identity
+                pilot = observation_records.outlier_rate_blocks(reader, store)
+                cells, references = _pooled_cells(store, manifest, analysed)
+            with thread_team(cap=24 if small_cohort else None):
+                fitted = observation_fit.fit(cells, pilot, start_fit=_timed_observation_start)
+            del cells
+            rates = fitted.pop("sample_rates")
+            rates = () if rates is None else tuple(map(float, rates))
+            epsilon = fitted.pop("epsilon")
+            # the run's read-state route follows read_classes alone (owner, 29 Nov): a run whose libraries show
+            # no read sharing is the zero-survival case of the same chain, not a route without read state
+            read_state = read_state_route(config)
+            # the family-wise detection the contigs' read_sharing used (alpha, tests M, z*): recorded for the run
+            detection = run_detection(store, manifest, config.read_state) if config.read_classes > 1 else None
+            libraries, splits, warnings = [], [], []
+            if detection is not None:
+                from .read_state import detection_margins
+
+                # each library's largest excess / SE and each candidate split's contrast against z* (signed
+                # margins); a warning line for any decision within a factor of two of z*
+                found = [(c, setups[c].get("read_libraries") or {}) for c in analysed]
+                libraries, splits, warnings = detection_margins(
+                    [(c, v.get("libraries"), v.get("splits")) for c, v in found], detection, read_state,
+                    config.read_state.library_survival_tolerance)
+                for line in warnings:
+                    record_diagnostic("WARNING " + line)
+            return dict(
+                schema=1, robustness_epsilon=epsilon, **fitted, reference_epsilon=pilot,
+                reference_folds={c: {k: v for k, v in header.items() if k != "offsets"}
+                                 for c, header in zip(analysed, references, strict=True)},
+                read_state=read_state, read_detection=detection, read_libraries=tuple(libraries),
+                read_splits=tuple(splits), read_warnings=tuple(warnings),
+                sample_rates=rates, sample_rate_at_top=tuple(
+                    high >= config.exclusion_epsilon_flag for _, high in fitted["sample_rate_profile"]
+                ),
+                seconds=perf_counter() - began,
+            )
+        outlier = get("outlier")
+        contigs = [get("divisor", c) for c in analysed]
+        read = outlier.get("read_state", "on") == "on" and config.read_classes > 1
+        divisor, path, pooled = _strengths(config, read, contigs)
+        copied = {
+            k: outlier[k] for k in (
+                "robustness_epsilon", "allele_misread", "allele_misread_se", "eps_d_correlation",
+                "sandwich", "starts", "starts_agreement", "observed_cells", "unresolved",
+                "sample_rate_unresolved", "allele_misread_at_bound", "epsilon_at_bound",
+                "boundary_profile", "sample_rate_profile", "reference_epsilon", "reference_folds",
+            )
+        }
+        return dict(
+            schema=1,
+            **copied,
+            # declared, never estimated: one share for every library ([painting] foreign_read_share)
+            foreign_read_share=float(config.foreign_read_share),
+            read_state=outlier.get("read_state", "on"),
+            read_detection=outlier.get("read_detection"),
+            read_libraries=tuple(outlier.get("read_libraries", ())),
+            read_splits=tuple(outlier.get("read_splits", ())),
+            read_warnings=tuple(outlier.get("read_warnings", ())),
+            sample_ids=tuple(manifest["sample_ids"]),
+            sample_rates=tuple(outlier.get("sample_rates", ())),
+            sample_rate_at_top=tuple(outlier.get("sample_rate_at_top", ())),
+            confidence_divisor=divisor,
+            path_divisor=path,
+            confidence_correlation=science.correlation(divisor),
+            path_correlation=science.correlation(path),
+            divisor_pooled=pooled,
+            divisor_contigs=contigs,
+            seconds=perf_counter() - began,
+        )
+
+    return claim_and_publish(file, request.key, request.identity, _build)
 
 
 def task(key, context, *, gather_only=False):

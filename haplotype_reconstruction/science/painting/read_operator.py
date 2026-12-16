@@ -9,6 +9,7 @@ from numba import prange
 
 from ...core.kernels import bounded_team, kernel, sigs
 from ..shared.observation import misread_ordered, miss_class_ratios
+from .hmm_core import apply_bin as apply_bin
 from .parameters import FOREIGN_BACKGROUND_PRIOR
 from .read_factor import (
     MATRIX_CHUNK_BINS,
@@ -342,34 +343,6 @@ def _walk_forward(tape, s, p, b, v, out, work):
         current, moved = moved, current
     out[:] = current
     return lg
-
-
-@kernel(overloads="f32[5], i64*3, b, i64[1], f64[1]*2, f64[2], b", cache=True, inline="always", nogil=True)
-def apply_bin(matrix, s, p, b, swap, perm, v, out, work, backward):
-    """Apply one bin's read matrix (backward) or its transpose (forward) in track orientation: with ``swap`` the
-    class axis is permuted by ``perm`` on the way in and out."""
-    width = len(v)
-    oriented, target = v, out
-    if swap:
-        oriented, target = work[3], work[2]
-        for j in range(width):
-            oriented[j] = v[perm[j]]
-    block = matrix[s, p, b]
-    if backward:
-        for i in range(width):
-            value = 0.0
-            for j in range(width):
-                value += block[i, j] * oriented[j]
-            target[i] = value
-    else:
-        for i in range(width):
-            target[i] = 0.0
-        for j in range(width):
-            for i in range(width):
-                target[i] += block[j, i] * oriented[j]
-    if swap:
-        for i in range(width):
-            out[i] = target[perm[i]]
 
 
 @kernel(overloads=sigs("TAPE, i64[2], b[2], i64[1], f64[4], f64[3]", TAPE=_TAPE), cache=True, parallel=True, nogil=True)

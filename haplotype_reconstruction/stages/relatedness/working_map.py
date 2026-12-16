@@ -14,11 +14,17 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...contracts.genetic_map import GeneticMapSet
+from ...contracts.payload import from_payload
 from ...contracts.relatedness import RecombinationRateEstimate
+from ...contracts.roles import require_schema
 from ...core.digest import json_digest
 from ...core.errors import InvariantError
+from ...store.protocol import read_items
+from ..record_support import DerivationCache
 
 __all__ = ["infers_rate", "rate_decision", "working_maps", "map_identity"]
+
+_RATE_CACHE: DerivationCache[RecombinationRateEstimate] = DerivationCache(require_fixed=False, maxsize=64)
 
 
 def infers_rate(manifest: Mapping[str, Any]) -> bool:
@@ -26,15 +32,35 @@ def infers_rate(manifest: Mapping[str, Any]) -> bool:
     return manifest.get("parameters", {}).get("relatedness", {}).get("rate_estimate", "veto") == "adopt"
 
 
-def rate_decision(store: Any, manifest: Mapping[str, Any]) -> RecombinationRateEstimate:
-    """The published relatedness rate decision of this run (its record must exist)."""
+def _read_rate_decision(store: Any, manifest: Mapping[str, Any]) -> RecombinationRateEstimate:
     from . import families_records
 
     reader = families_records.result_reader(store, manifest, product="families")
-    product = None if reader is None else families_records.load(store.run, reader.identity)
-    if product is None or product.rate is None:
+    if reader is None:
         raise InvariantError("the working map of a run with rate_estimate = adopt needs the published relatedness record")
-    return product.rate
+    saved = read_items(store.run, families_records.KEY, reader.identity, ("schema", "rate"))
+    if saved is None:
+        raise InvariantError("the working map of a run with rate_estimate = adopt needs the published relatedness record")
+    require_schema(saved.payload, families_records.SCHEMA)
+    raw_rate = saved.payload.get("rate")
+    if raw_rate is None:
+        raise InvariantError("the working map of a run with rate_estimate = adopt needs the published relatedness record")
+    return from_payload(RecombinationRateEstimate, raw_rate)
+
+
+def rate_decision(store: Any, manifest: Mapping[str, Any]) -> RecombinationRateEstimate:
+    """The published relatedness rate decision of this run (its record must exist)."""
+    if hasattr(store, "root") and hasattr(store, "run") and hasattr(store.run, "path"):
+        found = _RATE_CACHE.get_or_compute(
+            store,
+            manifest,
+            ("rate_decision",),
+            lambda: _read_rate_decision(store, manifest),
+            contigs=tuple(manifest.get("contigs", ())),
+        )
+        assert found is not None
+        return found
+    return _read_rate_decision(store, manifest)
 
 
 def working_maps(store: Any, manifest: Mapping[str, Any], maps: GeneticMapSet) -> GeneticMapSet:

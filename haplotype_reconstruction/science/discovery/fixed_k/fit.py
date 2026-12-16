@@ -30,7 +30,7 @@ from numba import prange
 from ....core.concurrency import ThreadSource
 from ....core.errors import InvariantError
 from ....core.kernels import kernel
-from ....core.ties import BlockQuanta
+from ....core.ties import BlockQuanta, fixed_policy, tie_classes
 from ...shared.misfit import start_copy_mass
 from ..panel import (
     BinAssignments,
@@ -41,11 +41,16 @@ from ..panel import (
     deduplicate,
     lexicographic_row_order,
     panel_key,
+    symmetric_orbit_cap,
     unique_rows,
 )
-from ..parameters import FixedKModelParameters
+from ..parameters import (
+    FIT_PANELS_COLLAPSE_BASE,
+    FIT_PANELS_COLLAPSE_FACTOR,
+    FIT_PANELS_MIN_COLLAPSE_DEPTH,
+    FixedKModelParameters,
+)
 from .assign import (
-    _EMPTY_SLOTS,
     _EMPTY_TABLE,
     _build_bin_assignments,
     _emission_mode,
@@ -196,7 +201,7 @@ def _batch_chunk_slots(workspace: FixedKWorkspace, batch: np.ndarray, first: np.
 
 @kernel(
     overloads=(
-        "i64[3], i64[1]:ro, i64[1]:ro, i32[2], i64[1], i32[1], i32[1], i16[1], i16[1], i64[1], i32[1], i64[1], "
+        "i64[3], i64[1]:ro, i64[1]:ro, i32[2], i64[1], i32[1], i32[1], i16[1], i16[1], i64[1], i64[1], i64[1], "
         "i32[1], i64[1]:ro, i64[1]:ro, b[1]:ro, f64[3]:ro, f64[3]:ro, f64, b, f64"
     ),
     cache=True, parallel=True, nogil=True,
@@ -286,20 +291,22 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
     k = matrices[0].shape[0]
     n_states = k * (k + 1) // 2 + k + 1
     threads = workspace.refresh_threads()
-    per_panel_bytes = max(1, workspace.samples * (64 + n_states))
+    per_panel_bytes = max(1, workspace.samples * (64 + n_states) + workspace.n_chunks * n_states * 4)
     frontier_budget = max(_FRONTIER_BUFFER_BYTES, _FRONTIER_BUFFER_BYTES_PER_THREAD * threads)
     max_panels = max(1, frontier_budget // per_panel_bytes)
     if b_count > 1 and b_count > max_panels:
+        out: dict[tuple, tuple] = {}
         for start in range(0, b_count, max_panels):
             stop = min(b_count, start + max_panels)
-            _assignment_batch(workspace, matrices[start:stop], keys[start:stop])
-        return
+            out.update(_assignment_batch(workspace, matrices[start:stop], keys[start:stop]))
+        return out
 
     batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
     first, second = pair_indices(k)
     all_row_slots, all_pair_slots = _batch_chunk_slots(workspace, batch, first, second)
 
     if threads == 1:
+        out = {}
         for index, key in enumerate(keys):
             workspace.fit_schedule_counts["a_evaluations"] += 1
             res = assign_from_slots(
@@ -310,8 +317,10 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
                 parallel=False,
                 slots_transposed=True,
             )
-            workspace.remember_assignment(key, _assignment_record(*res))
-        return
+            record = _assignment_record(*res)
+            workspace.remember_assignment(key, record)
+            out[key] = record
+        return out
 
     workspace.fit_schedule_counts["a_evaluations"] += b_count
     em_mode = _emission_mode(workspace)
@@ -372,6 +381,7 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
     workspace.fit_schedule_counts["cert_hits"] += int(cert_hits)
     workspace.fit_schedule_counts["cert_total"] += int(active_cnt)
 
+    out = {}
     for index, key in enumerate(keys):
         s0 = int(panel_seg_ptr[index])
         s1 = int(panel_seg_ptr[index + 1])
@@ -400,25 +410,40 @@ def _assignment_batch(workspace: FixedKWorkspace, matrices, keys):
             bin_rle,
         )
         workspace.remember_assignment(key, record)
+        out[key] = record
+    return out
 
 
 def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_reverse=False):
     """Share each exact A(H); run RLE H sweeps serially or panel-parallel."""
     b_count = len(matrices)
     k = matrices[0].shape[0]
-    missing = [
-        (matrix, key) for matrix, key in zip(matrices, keys, strict=False) if workspace.cached_assignment(key) is None
-    ]
-    workspace.fit_schedule_counts["a_reuses_for_h"] += b_count - len(missing)
+    found: dict[tuple, tuple] = {}
+    missing = []
+    missing_keys: set[tuple] = set()
+    reused = 0
+    for matrix, key in zip(matrices, keys, strict=False):
+        if key in found:
+            reused += 1
+            continue
+        cached = workspace.cached_assignment(key)
+        if cached is not None:
+            found[key] = cached
+            reused += 1
+        elif key not in missing_keys:
+            missing.append((matrix, key))
+            missing_keys.add(key)
+    workspace.fit_schedule_counts["a_reuses_for_h"] += reused
     if len(missing) == 1:
-        _assignment_scalar(workspace, missing[0][0], missing[0][1])
+        found[missing[0][1]] = _assignment_scalar(workspace, missing[0][0], missing[0][1])
     elif missing:
-        _assignment_batch(workspace, [item[0] for item in missing], [item[1] for item in missing])
+        found.update(_assignment_batch(workspace, [item[0] for item in missing], [item[1] for item in missing]))
 
-    records = [workspace.cached_assignment(key) for key in keys]
+    records = [found[key] for key in keys]
     threads = workspace.refresh_threads()
 
     if threads == 1 or b_count < threads:
+        transitions_out: dict[tuple, tuple] = {}
         for matrix, key, record in zip(matrices, keys, records, strict=False):
             following = np.array(matrix, dtype=np.int64, order="C", copy=True)
             changes, tied, commuting = update_founders(
@@ -434,10 +459,10 @@ def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_rever
             workspace.fit_schedule_counts["tied_h_sweeps"] += int(tied)
             workspace.fit_schedule_counts["commuting_tied_h_sweeps"] += int(tied and commuting)
             workspace.fit_schedule_counts["stationary_tied_h_sweeps"] += int(tied and not commuting and changes == 0)
-            workspace.remember_transition(
+            transitions_out[key] = workspace.remember_transition(
                 key, record, workspace.state_key(following), int(changes), schedule_reverse, bool(tied), bool(commuting)
             )
-        return
+        return transitions_out
 
     # Pack RLE segments across panels and run panel-parallel RLE H sweeps.
     batch = np.ascontiguousarray(np.stack(matrices), dtype=np.int64)
@@ -454,7 +479,7 @@ def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_rever
     tie_off_lens = [len(r.tie_offsets) for r in rles]
     panel_tie_off_ptr = np.zeros(b_count + 1, dtype=np.int64)
     np.cumsum(tie_off_lens, out=panel_tie_off_ptr[1:])
-    all_tie_offsets = np.concatenate([r.tie_offsets for r in rles]).astype(np.int32, copy=False)
+    all_tie_offsets = np.concatenate([r.tie_offsets for r in rles]).astype(np.int64, copy=False)
 
     tie_st_lens = [len(r.tie_states) for r in rles]
     panel_tie_st_ptr = np.zeros(b_count + 1, dtype=np.int64)
@@ -495,8 +520,9 @@ def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_rever
     workspace.fit_schedule_counts["stationary_tied_h_sweeps"] += int(
         np.count_nonzero(usage_ties & ~commuting & (changes == 0))
     )
+    transitions_out = {}
     for index, key in enumerate(keys):
-        workspace.remember_transition(
+        transitions_out[key] = workspace.remember_transition(
             key,
             records[index],
             workspace.state_key(following[index]),
@@ -505,6 +531,7 @@ def _transition_batch(workspace: FixedKWorkspace, matrices, keys, schedule_rever
             bool(usage_ties[index]),
             bool(commuting[index]),
         )
+    return transitions_out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -596,36 +623,51 @@ def _frontier_fits(workspace, starts, max_iterations, with_initial, schedule_rev
     assignment_only = limit == 0
     while active:
         only_assignments = assignment_only or completed[active[0]] >= limit
+        step_assign: dict[tuple, tuple] = {}
+        step_trans: dict[tuple, tuple] = {}
         missing_assign: dict[tuple, None] = {}
         missing_trans: dict[tuple, None] = {}
         for index in active:
             key = state_keys[index]
             if only_assignments or cached_finals[index] is not None:
-                if workspace.cached_assignment(key) is None:
-                    missing_assign.setdefault(key, None)
-            elif workspace.cached_transition(key, schedule_reverse) is None:
-                missing_trans.setdefault(key, None)
+                if key not in step_assign and key not in missing_assign:
+                    hit = workspace.cached_assignment(key)
+                    if hit is not None:
+                        step_assign[key] = hit
+                    else:
+                        missing_assign[key] = None
+            elif key not in step_trans and key not in missing_trans:
+                hit = workspace.cached_transition(key, schedule_reverse)
+                if hit is not None:
+                    step_trans[key] = hit
+                else:
+                    missing_trans[key] = None
         for key in missing_trans:
             missing_assign.pop(key, None)
         if missing_assign:
             matrices = [workspace.state_from_key(key) for key in missing_assign]
             if len(matrices) == 1:
-                _assignment_scalar(workspace, matrices[0], next(iter(missing_assign)))
+                only_key = next(iter(missing_assign))
+                step_assign[only_key] = _assignment_scalar(workspace, matrices[0], only_key)
             else:
-                _assignment_batch(workspace, matrices, tuple(missing_assign))
+                step_assign.update(_assignment_batch(workspace, matrices, tuple(missing_assign)))
         if missing_trans:
             matrices = [workspace.state_from_key(key) for key in missing_trans]
             if len(matrices) == 1:
-                _transition_scalar(workspace, matrices[0], next(iter(missing_trans)), schedule_reverse)
+                only_key = next(iter(missing_trans))
+                step_trans[only_key] = _transition_scalar(workspace, matrices[0], only_key, schedule_reverse)
             else:
-                _transition_batch(workspace, matrices, tuple(missing_trans), schedule_reverse)
+                step_trans.update(_transition_batch(workspace, matrices, tuple(missing_trans), schedule_reverse))
         next_active = []
         for index in active:
             key = state_keys[index]
             if only_assignments or cached_finals[index] is not None:
-                record, next_key, changes, tied = workspace.cached_assignment(key), None, 0, False
+                rec = step_assign.get(key)
+                if rec is None:
+                    rec = step_trans[key][0]
+                record, next_key, changes, tied = rec, None, 0, False
             else:
-                record, next_key, changes, tied = workspace.cached_transition(key, schedule_reverse)
+                record, next_key, changes, tied = step_trans[key]
             if with_initial and initials[index] is None:
                 initials[index] = _fit_result(starts[index].copy(), record, 0)
             if cached_finals[index] is not None:
@@ -883,6 +925,11 @@ def fit_panels(
         roots.append(key)
         pending.append((rows, key))
         certified_before[key] = workspace.certifies_fixed_point_key(key)
+    max_k = max((int(rows.shape[0]) for rows, _ in pending), default=0)
+    max_collapse_depth = max(int(FIT_PANELS_MIN_COLLAPSE_DEPTH), max_k.bit_length())
+    collapse_budget = max(int(FIT_PANELS_COLLAPSE_BASE), int(FIT_PANELS_COLLAPSE_FACTOR) * len(roots))
+    collapsed_used = 0
+    depth = 0
     synchronized, refitted = [], []
     initial_keys: dict[tuple, bytes] = {}
     endpoints: dict[tuple, set[bytes]] = {}
@@ -892,7 +939,8 @@ def fit_panels(
         grouped: dict[int, list[tuple[np.ndarray, tuple]]] = {}
         for item in pending:
             grouped.setdefault(len(item[0]), []).append(item)
-        pending = []
+        next_candidates: dict[tuple, tuple[np.ndarray, float]] = {}
+        pending_edges: list[tuple[tuple, tuple]] = []
         for k in sorted(grouped):
             items = grouped[k]
             group = [item[0] for item in items]
@@ -902,7 +950,7 @@ def fit_panels(
             else:
                 records = [(None, family) for family in fit_families(workspace, group, max_iterations)]
             # Per-k-group canonical_solution memo: `records` keeps every `fit[1]` alive for the
-            # whole loop and `workspace.fixed_point_keys` is constant within the loop.
+            # whole loop and `workspace.fixed_point_keys` membership is constant within the loop.
             canon_cache: dict[tuple[int, int, bool], FixedKSolution] = {}
             for (_, source_key), (initial, family) in zip(items, records, strict=False):
                 endpoints.setdefault(source_key, set())
@@ -928,11 +976,58 @@ def fit_panels(
                         endpoints[source_key].add(solution.key)
                         continue
                     key = workspace.state_key(rows)
-                    collapsed[source_key].add(key)
-                    if key not in seen:
-                        seen.add(key)
-                        pending.append((rows, key))
+                    if key in seen:
+                        collapsed[source_key].add(key)
+                    else:
+                        pending_edges.append((source_key, key))
+                        prev = next_candidates.get(key)
+                        if prev is None or solution.nll < prev[1]:
+                            next_candidates[key] = (rows, float(solution.nll))
         capture_initial = False
+        remaining = collapse_budget - collapsed_used
+        if not next_candidates or depth >= max_collapse_depth or remaining <= 0:
+            pending = []
+            break
+        candidates = [(rows, key, nll) for key, (rows, nll) in sorted(next_candidates.items())]
+        if len(candidates) <= remaining:
+            admitted = candidates
+        else:
+            cls_res = tie_classes(
+                [item[2] for item in candidates],
+                fixed_policy("discovery.panel.order", quanta.nll, reverse=workspace.reverse).quantum(),
+                content=[panel_key(item[0]) for item in candidates],
+                reverse=workspace.reverse,
+            )
+            ordered = [candidates[int(idx)] for idx in cls_res.order]
+            cls_ids = [int(cls_res.classes[int(idx)]) for idx in cls_res.order]
+            admitted = []
+            pos = 0
+            while pos < len(ordered) and len(admitted) < remaining:
+                stop = pos + 1
+                while stop < len(ordered) and cls_ids[stop] == cls_ids[pos]:
+                    stop += 1
+                block = ordered[pos:stop]
+                if len(admitted) + len(block) <= remaining:
+                    admitted.extend(block)
+                else:
+                    kept, _ = symmetric_orbit_cap(
+                        block,
+                        lambda item: item[0],
+                        remaining - len(admitted),
+                        reverse=workspace.reverse,
+                        allow_overflow_orbit=not admitted,
+                    )
+                    admitted.extend(kept)
+                    break
+                pos = stop
+        admitted_keys = {key for _, key, _ in admitted}
+        seen.update(admitted_keys)
+        for source_key, key in pending_edges:
+            if key in admitted_keys:
+                collapsed[source_key].add(key)
+        pending = [(rows, key) for rows, key, _ in admitted]
+        collapsed_used += len(pending)
+        depth += 1
     synchronized_unique = deduplicate(synchronized, quanta=quanta, reverse=workspace.reverse)
     refitted_unique = deduplicate(refitted, quanta=quanta, reverse=workspace.reverse)
     if not with_families:
@@ -946,8 +1041,8 @@ def fit_panels(
             if source in reached:
                 continue
             reached.add(source)
-            keys.update(endpoints[source])
-            queue.extend(collapsed[source])
+            keys.update(endpoints.get(source, ()))
+            queue.extend(collapsed.get(source, ()))
         families.append(tuple(sorted(keys)))
     return synchronized_unique, refitted_unique, tuple(families)
 

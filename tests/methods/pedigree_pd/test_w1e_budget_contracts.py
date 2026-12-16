@@ -460,8 +460,8 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
     sig_n = cluster.signatures(empty_n)
     assert sig_n.shape == (0, 18)
     d4 = np.zeros((4, 4, 8), dtype=np.int32)
-    assert_array_equal(cluster._describe_core(d4, sig_b, 1, 0), np.zeros((4, 99)))
-    assert cluster._describe_core(np.zeros((0, 0, 8), np.int32), sig_n, 1, 5).shape == (0, 99)
+    assert_array_equal(cluster._describe_core(d4, sig_b, 1, 0), np.zeros((4, 92)))
+    assert cluster._describe_core(np.zeros((0, 0, 8), np.int32), sig_n, 1, 5).shape == (0, 92)
 
     # directional.error_rates & observations
     assert_array_equal(directional.error_rates(empty_b, empty_ends), np.zeros((4, 5)))
@@ -518,10 +518,10 @@ def test_b211_b216_degenerate_zero_empty_nan_and_inf_guards():
     assert np.isfinite(scale_zero[3]) and scale_zero[3] <= scale_obs[3]
 
     # nonpair_scoring.combine with h == 0 -> finite, no ZeroDivisionError.
-    a_zero_h = np.zeros(26)
-    a_zero_h[9] = 4.0
-    a_zero_h[14] = 1.0
-    a_zero_h[19] = 0.5
+    a_zero_h = np.zeros(24)
+    a_zero_h[8] = 4.0
+    a_zero_h[13] = 1.0
+    a_zero_h[18] = 0.5
     assert np.isfinite(nonpair_scoring.combine(1.0, 0.0, 5, 10, 0, a_zero_h))
 
     # scan.metrics with b == 0 -> all zeros, no ZeroDivisionError.

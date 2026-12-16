@@ -17,8 +17,8 @@ import numpy as np
 
 from haplotype_reconstruction.contracts.assembly import JoinRecord, JoinSettings, JoinTask, ReleaseFamily
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
+from haplotype_reconstruction.core.digest import array_digest
 from haplotype_reconstruction.engine.cpu import thread_team
-from haplotype_reconstruction.engine.graph import ResourceRequest, ResultRef, Task, TaskKey
 from haplotype_reconstruction.engine.lanes import minimum_teams
 from haplotype_reconstruction.engine.workers import SharedArrayRef, owned_shared_ref
 from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence
@@ -30,16 +30,19 @@ from haplotype_reconstruction.science.assembly.hierarchy.costs import (
     batch_work,
 )
 from haplotype_reconstruction.science.assembly.hierarchy.level import LevelOutput, LevelPlan, compose_level, plan_level
-from haplotype_reconstruction.stages.framework import Expansion, close_progress, unit_progress
-from haplotype_reconstruction.store.protocol import claim
+from haplotype_reconstruction.stages.framework import (
+    Expansion, ResourceRequest, ResultRef, Task, TaskKey, claim_with_progress, gather_expansion,
+)
 
 from .completion import attached_scoring
 from .join_records import (
     JOINS,
+    identity_value,
     join_code,
     join_derivation,
     load_join,
     objective_sites_mask,
+    prepared_field_digests,
     save_join,
 )
 from .join_team import JoinTeam
@@ -71,16 +74,17 @@ def execute_join(
     A recorded batch snapshots its search (store.progress) at its sweep boundaries, so that a stopped run resumes
     inside it; the snapshot is removed once the join is published."""
     if records is not None:
-        with claim(records.file, JOINS + identity, identity, blocking=False) as needed:
-            if not needed:
-                stored = load_join(records.file, identity, index=task.index)
-                assert stored is not None
-                return stored
-            progress = unit_progress(records.file, JOINS + identity, identity)
-            result = _execute(task, scoring, cores, progress, cohort, plain)
-            save_join(records.file, identity, result)
-            close_progress(progress)
-            return result
+        def _load() -> JoinRecord:
+            stored = load_join(records.file, identity, index=task.index)
+            assert stored is not None
+            return stored
+
+        return claim_with_progress(
+            records.file, JOINS + identity, identity,
+            load=_load,
+            compute=lambda progress: _execute(task, scoring, cores, progress, cohort, plain),
+            save=lambda result: save_join(records.file, identity, result),
+        )
     return _execute(task, scoring, cores, None, cohort, plain)
 
 
@@ -131,6 +135,8 @@ def expand_level(
     max_cores: int = 1,
     cores: int = 1,
     scoring_ref: SharedArrayRef | None = None,
+    objective: np.ndarray | None = None,
+    prepared_digests: Mapping[int, Mapping[str, object]] | None = None,
 ) -> T | Expansion:
     """Create one engine task per missing join, preserving input-order gathering."""
     with thread_team(default=cores):
@@ -144,11 +150,18 @@ def expand_level(
             release_alternatives=release_alternatives,
         )
     code = join_code()
-    objective = (
-        objective_sites_mask(prepared, evidence.scoring.shape[1])
-        if (evidence.corrected and evidence.scoring_identity is not None)
+    if objective is None and evidence.corrected and evidence.scoring_identity is not None:
+        objective = objective_sites_mask(prepared, evidence.scoring.shape[1])
+    settings_id = identity_value(settings) if planned.tasks else None
+    objective_digest = (
+        array_digest(np.ascontiguousarray(objective, dtype=np.bool_))
+        if (objective is not None and not isinstance(evidence.scoring, np.ndarray) and planned.tasks)
         else None
     )
+    if prepared_digests is None and len(planned.tasks) > 1:
+        by_block = prepared_field_digests(prepared)
+        if len(by_block) == len(prepared):
+            prepared_digests = by_block
     identities = {
         t.index: join_derivation(
             t,
@@ -158,6 +171,9 @@ def expand_level(
             objective=objective,
             neutral=evidence.neutral if evidence.corrected else None,
             code=code,
+            settings_identity=settings_id if t.settings is settings else None,
+            objective_digest=objective_digest,
+            prepared_digests=prepared_digests,
         ).identity
         for t in planned.tasks
     }
@@ -211,11 +227,8 @@ def expand_level(
         )
     if not pending:
         return gather_level(planned, cached, (), identities, callback)
-    gather = Task(
-        replace(parent, unit=parent.unit + ".gather"),
-        gather_level,
+    return gather_expansion(
+        pending, replace(parent, unit=parent.unit + ".gather"), gather_level,
         args=(planned, cached, tuple(ResultRef(t.key) for t in pending), identities, callback),
-        depends_on=tuple(t.key for t in pending),
         affinity=parent.scope,
     )
-    return Expansion(tuple(pending), gather)

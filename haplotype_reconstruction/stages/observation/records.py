@@ -23,7 +23,7 @@ from ...core.errors import InvariantError
 from ...science.discovery.parameters import DiscoveryParameters
 from ...science.observation.parameters import ObservationParameters
 from ...store.identity import code_dependency_identity
-from ...store.protocol import bound_payload_identity, resume
+from ...store.protocol import resume
 from ..record_support import (
     DerivationCache,
     RecordReader,
@@ -114,16 +114,14 @@ _CACHE: DerivationCache[dict] = DerivationCache(require_fixed=False)
 
 
 def identities(store, manifest) -> dict:
-    """_identities, cached per process (keyed by store binding, contig payload bindings and manifest)."""
+    """_identities, cached per process (keyed by store binding, contig stat stamps and manifest)."""
     contigs = tuple(AnalysisContigs.from_manifest(manifest).included)
-    payloads = tuple(bound_payload_identity(store.contig(c)) for c in contigs)
     found = _CACHE.get_or_compute(
         store,
         manifest,
         ("identities",),
         lambda: _identities(store, manifest),
         contigs=contigs,
-        extra=(payloads,),
     )
     assert found is not None
     return found

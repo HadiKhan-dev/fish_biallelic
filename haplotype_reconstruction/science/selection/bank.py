@@ -13,10 +13,12 @@ result identity and are reported.
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import math
 import warnings
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -29,6 +31,7 @@ from ...core.ties import (
     census_enabled,
     fixed_policy,
     improves,
+    reverse_conventions,
     tie_classes,
 )
 from ..discovery.api import (
@@ -42,7 +45,6 @@ from ..discovery.api import (
     score_solutions,
     solution_tie_mask,
     uniform_intervals,
-    unique_rows,
 )
 from ..shared.copying import COPYING_RATE
 from ..shared.copying_model import PreparedBlock
@@ -50,9 +52,16 @@ from ..shared.misfit import cohort_law, site_frequency
 from .fit import canonical as canonical_start
 from .fit import unique_rows as unique_integer_rows
 from .parameters import (
+    BANK_COMPLETION_ROW_FACTOR,
+    BANK_FIT_K_EXTRA,
+    BANK_FIT_K_FACTOR,
+    BANK_MAX_ROWS_FACTOR,
+    BANK_MAX_ROWS_FLOOR,
+    BANK_MAX_SOURCES,
+    BANK_TIE_SET_CAP,
     RACE_KEEP,
-    RACE_MIN_STARTS,
     RACE_PROBE_ITERATIONS,
+    SEARCH_MAX_STARTS,
     CandidateBankParameters,
     race_keep,
     race_min_starts,
@@ -61,27 +70,130 @@ from .parameters import (
 __all__ = ["complete_proposals", "nested_tie_set", "candidate_bank"]
 
 
+def _pack_binary_rows(matrix: np.ndarray) -> tuple[np.ndarray, list[bytes]] | None:
+    """Bit-packed ``uint8[R, ceil(L/8)]`` and per-row bytes when ``matrix`` is binary 0/1 with ``L > 0``."""
+    arr = np.asarray(matrix)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        return None
+    if arr.shape[0] == 0:
+        return np.empty((0, (arr.shape[1] + 7) // 8), dtype=np.uint8), []
+    if int(arr.min()) < 0 or int(arr.max()) > 1:
+        return None
+    packed = np.packbits(arr.astype(np.uint8, copy=False), axis=1)
+    return packed, [row.tobytes() for row in packed]
+
+
+def _unique_binary_rows(matrix) -> np.ndarray:
+    """Distinct rows in exact lexicographic order as C-contiguous ``int64`` in O(R L log R) (no insertion sort)."""
+    arr = np.asarray(matrix, dtype=np.int64)
+    n = arr.shape[0]
+    if n <= 1 or arr.shape[1] == 0:
+        return np.array(arr[: min(n, 1)], dtype=np.int64, order="C", copy=True)
+    packed_info = _pack_binary_rows(arr)
+    if packed_info is None:
+        return np.ascontiguousarray(unique_integer_rows(arr), dtype=np.int64)
+    _packed, keys = packed_info
+    order = sorted(range(n), key=keys.__getitem__)
+    keep = [order[0]]
+    prev = keys[order[0]]
+    for idx in order[1:]:
+        cur = keys[idx]
+        if cur != prev:
+            keep.append(idx)
+            prev = cur
+    return np.ascontiguousarray(arr[keep], dtype=np.int64)
+
+
+def _row_key_list(matrix: np.ndarray, *, pack: bool = True) -> list[bytes]:
+    """Exact lexicographic byte key per row (bit-packed when ``pack`` and binary 0/1 with ``L > 0``)."""
+    arr = np.asarray(matrix)
+    if pack:
+        info = _pack_binary_rows(arr)
+        if info is not None:
+            return info[1]
+    return [row.astype(np.int8, copy=False).tobytes() for row in arr]
+
+
+def _cap_bank_rows(
+    priority_panels: list[np.ndarray],
+    extra_panels: list[np.ndarray],
+    cap: int,
+    length: int,
+    *,
+    reverse: bool,
+) -> tuple[np.ndarray, bool]:
+    """Deduplicate and cap candidate-bank rows to ``<= cap``, keeping ``priority_panels`` rows first and trimming
+    excess sorted rows deterministically via ``reverse_conventions``."""
+    nonempty_prio = [np.asarray(p, dtype=np.int64) for p in priority_panels if len(p)]
+    prio = _unique_binary_rows(np.vstack(nonempty_prio)) if nonempty_prio else np.empty((0, length), dtype=np.int64)
+    rev = reverse_conventions(reverse)
+    if len(prio) > cap:
+        kept = prio[-cap:] if (rev and cap > 0) else prio[: max(0, cap)]
+        return np.ascontiguousarray(kept, dtype=np.int64), True
+    nonempty_extra = [np.asarray(p, dtype=np.int64) for p in extra_panels if len(p)]
+    if not nonempty_extra:
+        return prio, False
+    extra = _unique_binary_rows(np.vstack(nonempty_extra))
+    prio_pack = _pack_binary_rows(prio)
+    extra_pack = _pack_binary_rows(extra) if prio_pack is not None else None
+    if prio_pack is not None and extra_pack is not None:
+        prio_keys = set(prio_pack[1])
+        extra_keys = extra_pack[1]
+    else:
+        prio_keys = set(_row_key_list(prio, pack=False))
+        extra_keys = _row_key_list(extra, pack=False)
+    novel_idx = [i for i, key in enumerate(extra_keys) if key not in prio_keys]
+    if not novel_idx:
+        return prio, False
+    room = cap - len(prio)
+    capped = len(novel_idx) > room
+    if capped:
+        novel_idx = novel_idx[-room:] if (rev and room > 0) else novel_idx[:room]
+    if not novel_idx:
+        return prio, capped
+    return _unique_binary_rows(np.vstack((prio, extra[novel_idx]))), capped
+
+
 def complete_proposals(
-    original_latent, proposal_panels, variant_cap: int = CandidateBankParameters.completion_variant_cap
+    original_latent,
+    proposal_panels,
+    variant_cap: int = CandidateBankParameters.completion_variant_cap,
+    *,
+    reverse: bool = False,
 ):
     """(sources, bank rows, missing cells, overflow): the latent panel and each proposal panel's
-    completed rows as search sources, and every distinct completion as a bank row.
+    completed rows as search sources, and every distinct completion as a bank row (capped at O(K)).
 
     A partial row takes the alleles of its nearest latent rows on its uncalled sites. When equally near
     donors give different completions, the panel makes one source per
     combination of its tied rows' completions (no donor is preferred; the score tie sets and the
     path objective decide). A panel with more than ``variant_cap`` combinations keeps only the rows
-    with a unique completion as its source (overflow: counted, the tied completions stay bank
-    rows)."""
-    original = unique_rows(original_latent).astype(np.int64)
+    with a unique completion as its source (overflow: counted). Tied donor completions are admitted
+    to the bank in ascending tie-size whole classes up to ``BANK_COMPLETION_ROW_FACTOR * max(1, K)``
+    (never preferring one equidistant donor over another), and total bank rows are capped at
+    ``max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, K))``."""
+    original = _unique_binary_rows(original_latent)
+    k0, length = original.shape
+    alt_cap = BANK_COMPLETION_ROW_FACTOR * max(1, k0)
+    bank_cap = max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, k0))
+    proposals = [np.asarray(panel) for panel in proposal_panels]
+    # Pack row keys only when every compared matrix is strictly binary 0/1 so identical rows hash identically.
+    all_binary = (
+        length > 0
+        and (k0 == 0 or (int(original.min()) >= 0 and int(original.max()) <= 1))
+        and all(p.size == 0 or int(p.max()) <= 1 for p in proposals)
+    )
+    orig_keys = set(_row_key_list(original, pack=all_binary))
     sources: list[np.ndarray] = [original]
-    bank: list[np.ndarray] = [original]
-    missing = overflow = 0
-    for panel in proposal_panels:
-        panel = np.asarray(panel)
+    base_rows: list[np.ndarray] = [original]
+    class_rows: dict[int, dict[bytes, np.ndarray]] = {}
+    class_panels: dict[int, set[int]] = {}
+    overflowed_size: int | None = None
+    panel_overflowed: set[int] = set()
+    missing = 0
+    for panel_idx, panel in enumerate(proposals):
         fixed: list[np.ndarray] = []
         options: list[np.ndarray] = []
-        alternatives: list[np.ndarray] = []
         for row in panel:
             known = row >= 0
             missing += int((~known).sum())
@@ -90,33 +202,73 @@ def complete_proposals(
             if known.all():
                 fixed.append(row.astype(np.int64))
                 continue
+            if k0 == 0:
+                continue
             distance = np.sum(original[:, known] != row[known], axis=1)
             donors = original[distance == distance.min()].copy()
             donors[:, known] = row[known]
-            donors = unique_rows(donors)
-            alternatives.extend(donors)
+            donors = _unique_binary_rows(donors)
             if len(donors) == 1:
                 fixed.append(donors[0])
             else:
                 options.append(donors)
+                tie_size = len(donors)
+                class_panels.setdefault(tie_size, set()).add(panel_idx)
+                if overflowed_size is not None and tie_size >= overflowed_size:
+                    panel_overflowed.add(panel_idx)
+                    continue
+                bucket = class_rows.setdefault(tie_size, {})
+                for d_row, d_key in zip(donors, _row_key_list(donors, pack=all_binary), strict=True):
+                    if d_key not in orig_keys:
+                        bucket.setdefault(d_key, d_row)
+                if len(bucket) > alt_cap:
+                    overflowed_size = tie_size
+                    for drop_size in [s for s in class_rows if s >= tie_size]:
+                        del class_rows[drop_size]
+                        panel_overflowed.update(class_panels.get(drop_size, ()))
         if options and math.prod(len(choices) for choices in options) > variant_cap:
-            overflow += 1
+            panel_overflowed.add(panel_idx)
             options = []
         variants: dict[bytes, np.ndarray] = {}
         for choice in itertools.product(*options):
             rows = fixed + list(choice)
             if rows:
-                variant = unique_rows(np.asarray(rows))
+                variant = _unique_binary_rows(np.asarray(rows))
                 variants.setdefault(variant.astype(np.int8).tobytes(), variant)
         if variants:
             for key in sorted(variants):
                 sources.append(variants[key])
-                bank.append(variants[key])
+                base_rows.append(variants[key])
         else:
-            sources.append(np.empty((0, original.shape[1]), np.int64))
-        if alternatives:
-            bank.append(np.asarray(alternatives))
-    return tuple(sources), unique_rows(np.vstack(bank)).astype(np.int64), missing, overflow
+            sources.append(np.empty((0, length), np.int64))
+            if fixed:
+                base_rows.append(np.asarray(fixed, dtype=np.int64))
+    base_panel = _unique_binary_rows(np.vstack(base_rows)) if base_rows else np.empty((0, length), np.int64)
+    base_keys = set(_row_key_list(base_panel, pack=all_binary))
+    kept_alts: list[np.ndarray] = []
+    kept_alt_keys: set[bytes] = set()
+    for tie_size in sorted(class_rows):
+        if overflowed_size is not None and tie_size >= overflowed_size:
+            panel_overflowed.update(class_panels.get(tie_size, ()))
+            continue
+        new_items = [
+            (key, row) for key, row in class_rows[tie_size].items() if key not in base_keys and key not in kept_alt_keys
+        ]
+        if len(kept_alt_keys) + len(new_items) <= alt_cap:
+            for key, row in new_items:
+                kept_alt_keys.add(key)
+                kept_alts.append(row)
+        else:
+            for drop_size in sorted(class_rows):
+                if drop_size >= tie_size:
+                    panel_overflowed.update(class_panels.get(drop_size, ()))
+            break
+    extra = [base_panel]
+    if kept_alts:
+        extra.append(np.asarray(kept_alts, dtype=np.int64))
+    bank_panel, bank_capped = _cap_bank_rows([original], extra, bank_cap, length, reverse=reverse)
+    overflow = len(panel_overflowed) + (1 if bank_capped and not panel_overflowed else 0)
+    return tuple(sources), bank_panel, missing, overflow
 
 
 def _race(
@@ -128,6 +280,8 @@ def _race(
     keep: int = RACE_KEEP,
     quantum: float | None = None,
     reverse: bool = False,
+    cap: int | None = None,
+    on_cap=None,
 ):
     """The ``keep`` starts whose short fits (RACE_PROBE_ITERATIONS fixed-K iterations) reach the best
     selection score (the panel's marginal likelihood), in start order; ties at the cut are kept whole
@@ -173,11 +327,82 @@ def _race(
         kept = {index for index in range(len(starts)) if scores[index] >= cut_score - quantum}
     else:
         kept = {index for index in range(len(starts)) if int(classes.classes[index]) <= cut_class}
+    max_keep = 2 * keep if cap is None else int(cap)
+    if max_keep >= 0 and len(kept) > max_keep:
+        # Cap massive straddling tie classes along the convention-ordered ``classes.order`` (reverses under reverse).
+        ordered_kept = [int(index) for index in order if int(index) in kept]
+        kept = set(ordered_kept[:max_keep])
+        if on_cap is not None:
+            on_cap()
     return [start for index, start in enumerate(starts) if index in kept]
+
+
+def _neighbour_descriptors_binary(
+    p_pack: np.ndarray,
+    p_keys: list[bytes],
+    b_pack: np.ndarray,
+    b_keys: list[bytes],
+    *,
+    bank_sorted: bool = False,
+):
+    """Yield ``(kind, i, e)`` descriptors (0=drop, 1=add, 2=replace) in exact ``_neighbours`` order without copying
+    ``(K, L)`` arrays. Replacements are sorted by ``(hamming_distance, i, lex_rank(bank[e]))``."""
+    k = len(p_keys)
+    present = set(p_keys)
+    extra_idx = [e for e, key in enumerate(b_keys) if key not in present]
+    if k > 1:
+        for i in range(k):
+            yield 0, i, -1
+    for e in extra_idx:
+        yield 1, -1, e
+    n_extra = len(extra_idx)
+    if k == 0 or n_extra == 0:
+        return
+    if bank_sorted:
+        extra_rank = list(range(n_extra))
+    else:
+        order = sorted(range(n_extra), key=lambda ei: b_keys[extra_idx[ei]])
+        extra_rank = [0] * n_extra
+        for pos in range(1, n_extra):
+            cur, prev = order[pos], order[pos - 1]
+            extra_rank[cur] = extra_rank[prev] + (1 if b_keys[extra_idx[cur]] != b_keys[extra_idx[prev]] else 0)
+    extra_pack = b_pack[extra_idx]
+    n_bytes = max(1, p_pack.shape[1])
+    chunk = max(1, min(n_extra, (256 * 1024) // max(1, k * n_bytes)))
+    replacements: list[tuple[int, int, int, int]] = []
+    for start in range(0, n_extra, chunk):
+        stop = min(n_extra, start + chunk)
+        dists = np.bitwise_count(extra_pack[start:stop, None, :] ^ p_pack[None, :, :]).sum(axis=2, dtype=np.int64)
+        for off in range(stop - start):
+            ei = start + off
+            e = extra_idx[ei]
+            er = extra_rank[ei]
+            row_d = dists[off].tolist()
+            for i in range(k):
+                replacements.append((row_d[i], i, er, e))
+    replacements.sort(key=lambda value: value[:3])
+    for _dist, i, _er, e in replacements:
+        yield 2, i, e
 
 
 def _neighbours(panel, bank):
     """Drops, adds of every bank row not in the panel, then replacements (closest first)."""
+    panel = np.asarray(panel)
+    bank = np.asarray(bank)
+    p_info = _pack_binary_rows(panel)
+    b_info = _pack_binary_rows(bank)
+    if p_info is not None and b_info is not None:
+        proposals = []
+        for kind, i, e in _neighbour_descriptors_binary(p_info[0], p_info[1], b_info[0], b_info[1]):
+            if kind == 0:
+                proposals.append(np.delete(panel, i, axis=0))
+            elif kind == 1:
+                proposals.append(np.vstack((panel, bank[e])))
+            else:
+                new = panel.copy()
+                new[i] = bank[e]
+                proposals.append(new)
+        return proposals
     k = len(panel)
     proposals = []
     present = {row.tobytes() for row in panel}
@@ -205,7 +430,16 @@ class _Deferred:
     solution: object
 
 
-def nested_tie_set(entries, levels, *, counter=None, kind="", reverse: bool):
+def nested_tie_set(
+    entries,
+    levels,
+    *,
+    counter=None,
+    kind="",
+    reverse: bool,
+    cap: int | None = BANK_TIE_SET_CAP,
+    on_cap=None,
+):
     """Every scored bank entry tied with the best under nested anchored tie classes (``levels`` as
     (value, quantum, motion) triples), after the stated prior fewer founders: at each level the best class
     goes on to the next (a class wider than the width guard keeps only the entries exactly at its
@@ -233,7 +467,14 @@ def nested_tie_set(entries, levels, *, counter=None, kind="", reverse: bool):
     fewest = min(entry.solution.k for entry in candidates)
     if counter is not None:
         counter.note(kind, inside_tie=inside, wide=wide, boundary=boundary)
-    return [entry for entry in candidates if entry.solution.k == fewest]
+    result = [entry for entry in candidates if entry.solution.k == fewest]
+    if cap is not None and cap > 0 and len(result) > cap:
+        result = result[-cap:] if reverse_conventions(reverse) else result[:cap]
+        if counter is not None:
+            counter.note(f"{kind}.overflow" if kind else "ls.bank.tie.overflow", inside_tie=True)
+        if on_cap is not None:
+            on_cap()
+    return result
 
 
 def _admit_endpoint_families(solutions, families, scored_keys, room, quanta, *, reverse: bool):
@@ -312,8 +553,18 @@ def _bank_search(
     active = observed.any(axis=1)
     likelihood[~observed] = 1.0 / 3.0
     sources, bank, _missing, overflow = complete_proposals(
-        original_latent, proposal_panels, bank_config.completion_variant_cap
+        original_latent, proposal_panels, bank_config.completion_variant_cap, reverse=reverse
     )
+    sources_capped = False
+    if len(sources) > BANK_MAX_SOURCES:
+        sources_capped = True
+        head = sources[0]
+        rest = sorted(sources[1:], key=lambda p: (len(p), _unique_binary_rows(p).astype(np.int8).tobytes()))
+        room_src = BANK_MAX_SOURCES - 1
+        kept_rest = rest[-room_src:] if reverse_conventions(reverse) else rest[:room_src]
+        sources = (head, *kept_rest)
+        if ties is not None:
+            ties.note("ls.bank.source.overflow", inside_tie=True)
     if ties is not None:
         ties.note("ls.bank.completion.overflow", inside_tie=overflow > 0)
     workspace = prepare_workspace(
@@ -381,10 +632,31 @@ def _bank_search(
             map_work=threaded_each if map_work is None else map_work,
         )
     scored: dict = {}
-    fitted_starts: set = set()
-    endpoint_keys: dict = {}
-    state = dict(budget_bound=False, selected=None)
+    row_ids: dict[bytes, int] = {}
+
+    def _intern(key: bytes) -> int:
+        rid = row_ids.get(key)
+        if rid is None:
+            rid = len(row_ids)
+            row_ids[key] = rid
+        return rid
+
+    def _panel_sig(panel) -> tuple[int, ...]:
+        arr = np.asarray(panel)
+        info = _pack_binary_rows(arr)
+        if info is not None:
+            return tuple(sorted({_intern(b"b" + key) for key in info[1]}))
+        return tuple(sorted({_intern(b"r" + row.astype(np.int8, copy=False).tobytes()) for row in arr}))
+
+    fitted_starts: set[tuple[int, ...]] = set()
+    endpoint_keys: dict[tuple[int, ...], tuple[bytes, ...]] = {}
+    bank_packed_info = _pack_binary_rows(bank)
+    bank_ids = [_intern(b"b" + key) for key in bank_packed_info[1]] if bank_packed_info is not None else []
+    state = dict(budget_bound=bool(sources_capped), selected=None)
     marginal: dict = {}
+
+    def _mark_budget_bound() -> None:
+        state["budget_bound"] = True
 
     def ensure_scored(solutions):
         """Batch-score any unscored panels once in parallel through ``scorer``."""
@@ -432,55 +704,70 @@ def _bank_search(
             counter=ties,
             kind="ls.bank.marginal",
             reverse=reverse,
+            on_cap=_mark_budget_bound,
         )
 
     def best_score(tied) -> float:
         return max(selection_score(entry) for entry in tied)
 
-    def fit_and_score(panels, require_score=False):
-        selected = state["selected"]
-        k = selected[0].solution.k if selected else max((len(panel) for panel in panels), default=0)
+    def _run_novel(novel_pairs, k: int, require_score: bool):
         novel = []
-        for panel in panels:
-            if not len(panel):
-                continue
-            panel = unique_rows(panel).astype(np.int64)
-            key = panel.astype(np.int8).tobytes()
-            if key not in fitted_starts:
-                fitted_starts.add(key)
-                novel.append(panel)
-        if not novel:
-            keys = set()
-            for panel in panels:
-                if len(panel):
-                    keys.update(endpoint_keys.get(panel_key(panel), ()))
-            # Canonical key order (a set's iteration order depends on the hash seed).
-            return tuple(scored[key] for key in sorted(keys) if key in scored)
-        start_limit = bank_config.start_backstop(k)
-        if len(novel) > start_limit:
-            state["budget_bound"] = True
-            # Budget-bound: the first starts in enumeration order (a convention; the last ones
-            # under core.ties.reverse_conventions).
-            if reverse:
-                novel, dropped = novel[len(novel) - start_limit :], novel[: len(novel) - start_limit]
-            else:
-                novel, dropped = novel[:start_limit], novel[start_limit:]
-            for panel in dropped:
-                fitted_starts.remove(panel.astype(np.int8).tobytes())
+        for sig, panel in novel_pairs:
+            fitted_starts.add(sig)
+            novel.append(panel)
         if not require_score and len(novel) > race_min_starts(k):
+            probe_budget = max(0, int(bank_config.score_backstop(k)))
+
+            def _ensure_scored_raced(solutions):
+                unscored = []
+                seen_keys: set[bytes] = set()
+                for solution in solutions:
+                    key = solution.key
+                    if key not in marginal and key not in seen_keys:
+                        seen_keys.add(key)
+                        unscored.append(solution)
+                if not unscored:
+                    return
+                room_probe = max(0, probe_budget - len(marginal))
+                if len(unscored) > room_probe:
+                    state["budget_bound"] = True
+                    if ties is not None:
+                        ties.note("ls.bank.race_score.overflow", inside_tie=True)
+                    if room_probe == 0:
+                        return
+                    classes = tie_classes(
+                        [sol.nll for sol in unscored],
+                        quanta.nll,
+                        content=[sol.key for sol in unscored],
+                        reverse=fixed_policy("selection.bank.race", quanta.nll, reverse=reverse).reverse,
+                    )
+                    unscored = [unscored[int(idx)] for idx in classes.order[:room_probe]]
+                for solution, value in zip(unscored, score_solutions(scorer, unscored, active), strict=True):
+                    marginal[solution.key] = value
+
+            def _raced_selection_score(entry) -> float:
+                cached = marginal.get(entry.solution.key)
+                return -np.inf if cached is None else cached.log_score
+
+            def _on_race_cap() -> None:
+                state["budget_bound"] = True
+                if ties is not None:
+                    ties.note("ls.bank.race.overflow", inside_tie=True)
+
             novel = _race(
                 workspace,
                 novel,
-                selection_score,
-                ensure_scored=ensure_scored,
+                _raced_selection_score,
+                ensure_scored=_ensure_scored_raced,
                 keep=race_keep(k),
                 quantum=quanta.nll,
                 reverse=reverse,
+                on_cap=_on_race_cap,
             )
         synchronized, refitted, families = fit_panels(workspace, novel, model.max_iterations, with_families=True)
         unique = deduplicate((*synchronized, *refitted), reverse=reverse)
         if len(novel) == 1:
-            endpoint_keys[panel_key(novel[0])] = tuple(solution.key for solution in unique)
+            endpoint_keys[_panel_sig(novel[0])] = tuple(solution.key for solution in unique)
         room = max(0, bank_config.score_backstop(k) - len(scored))
         pending, bounded = _admit_endpoint_families(unique, families, set(scored), room, quanta, reverse=reverse)
         state["budget_bound"] |= bounded
@@ -495,6 +782,127 @@ def _bank_search(
             for solution in pending:
                 scored[solution.key] = _Deferred(solution)
         return tuple(scored[solution.key] for solution in unique if solution.key in scored)
+
+    def fit_and_score(panels, require_score=False):
+        selected = state["selected"]
+        k = selected[0].solution.k if selected else max((len(panel) for panel in panels), default=0)
+        start_limit = max(0, int(bank_config.start_backstop(k)))
+        seen_call: set[tuple[int, ...]] = set()
+        kept_deque: deque[tuple[tuple[int, ...], object]] = deque(maxlen=start_limit)
+        kept_list: list[tuple[tuple[int, ...], object]] = []
+        all_sigs: list[tuple[int, ...]] = []
+        for panel in panels:
+            if not len(panel):
+                continue
+            sig = _panel_sig(panel)
+            if sig in fitted_starts:
+                if not kept_list and not kept_deque:
+                    all_sigs.append(sig)
+                continue
+            if sig in seen_call:
+                continue
+            seen_call.add(sig)
+            if reverse:
+                if len(kept_deque) == start_limit:
+                    state["budget_bound"] = True
+                if start_limit > 0:
+                    kept_deque.append((sig, panel))
+            else:
+                if len(kept_list) < start_limit:
+                    kept_list.append((sig, panel))
+                else:
+                    # Budget-bound: keep the first starts in enumeration order (last under reverse_conventions).
+                    state["budget_bound"] = True
+                    break
+        chosen = list(kept_deque) if reverse else kept_list
+        if not chosen:
+            keys: set[bytes] = set()
+            for sig in all_sigs:
+                keys.update(endpoint_keys.get(sig, ()))
+            # Canonical key order (a set's iteration order depends on the hash seed).
+            return tuple(scored[key] for key in sorted(keys) if key in scored)
+        novel_pairs = [(sig, _unique_binary_rows(panel)) for sig, panel in chosen]
+        return _run_novel(novel_pairs, k, require_score)
+
+    def _fit_and_score_neighbours(selected_entries):
+        if bank_packed_info is None:
+            neighbours = []
+            for entry in selected_entries:
+                neighbours.extend(_neighbours(entry.solution.haplotypes, bank))
+            fit_and_score(neighbours)
+            return
+        k = selected_entries[0].solution.k
+        start_limit = max(0, int(bank_config.start_backstop(k)))
+        b_pack, b_keys = bank_packed_info
+        seen_call: set[tuple[int, ...]] = set()
+        kept_deque: deque[tuple[tuple[int, ...], int, int, int, int]] = deque(maxlen=start_limit)
+        kept_list: list[tuple[tuple[int, ...], int, int, int, int]] = []
+        entry_cache: list[tuple[np.ndarray, list[bytes]]] = []
+        stop = False
+        for entry_idx, entry in enumerate(selected_entries):
+            p = _unique_binary_rows(entry.solution.haplotypes)
+            p_info = _pack_binary_rows(p)
+            if p_info is None:
+                neighbours = []
+                for item in selected_entries:
+                    neighbours.extend(_neighbours(item.solution.haplotypes, bank))
+                fit_and_score(neighbours)
+                return
+            p_pack, p_keys = p_info
+            entry_cache.append((p, p_keys))
+            id_of = [_intern(b"b" + key) for key in p_keys]
+            sorted_ids = tuple(sorted(id_of))
+            pos_of = {rid: pos for pos, rid in enumerate(sorted_ids)}
+            row_pos = [pos_of[rid] for rid in id_of]
+            for kind, i, e in _neighbour_descriptors_binary(p_pack, p_keys, b_pack, b_keys, bank_sorted=True):
+                if kind == 0:
+                    rp = row_pos[i]
+                    sig = sorted_ids[:rp] + sorted_ids[rp + 1 :]
+                elif kind == 1:
+                    eid = bank_ids[e]
+                    ins = bisect.bisect_left(sorted_ids, eid)
+                    sig = sorted_ids[:ins] + (eid,) + sorted_ids[ins:]
+                else:
+                    rp = row_pos[i]
+                    eid = bank_ids[e]
+                    tmp = sorted_ids[:rp] + sorted_ids[rp + 1 :]
+                    ins = bisect.bisect_left(tmp, eid)
+                    sig = tmp[:ins] + (eid,) + tmp[ins:]
+                if sig in fitted_starts or sig in seen_call:
+                    continue
+                seen_call.add(sig)
+                if reverse:
+                    if len(kept_deque) == start_limit:
+                        state["budget_bound"] = True
+                    if start_limit > 0:
+                        kept_deque.append((sig, entry_idx, kind, i, e))
+                else:
+                    if len(kept_list) < start_limit:
+                        kept_list.append((sig, entry_idx, kind, i, e))
+                    else:
+                        state["budget_bound"] = True
+                        stop = True
+                        break
+            if stop:
+                break
+        chosen = list(kept_deque) if reverse else kept_list
+        if not chosen:
+            return
+        novel_pairs = []
+        for sig, entry_idx, kind, i, e in chosen:
+            p, p_keys = entry_cache[entry_idx]
+            if kind == 0:
+                mat = np.delete(p, i, axis=0)
+            elif kind == 1:
+                ins = bisect.bisect_left(p_keys, b_keys[e])
+                mat = np.insert(p, ins, bank[e], axis=0)
+            else:
+                base = np.delete(p, i, axis=0)
+                ins = bisect.bisect_left(p_keys, b_keys[e])
+                pos = ins - (1 if ins > i else 0)
+                mat = np.insert(base, pos, bank[e], axis=0)
+            novel_pairs.append((sig, np.ascontiguousarray(mat, dtype=np.int64)))
+        _run_novel(novel_pairs, k, False)
 
     # Each source separately first: fair source-only refits that protect every input basin. The
     # candidate starts are every source's best-scored tie set (a set of panels: neither the source
@@ -522,10 +930,28 @@ def _bank_search(
                 counter=ties,
                 kind="ls.bank.source",
                 reverse=reverse,
+                on_cap=_mark_budget_bound,
             ):
                 starts_by_key[score.solution.key] = score
-    start_set = [starts_by_key[key] for key in sorted(starts_by_key)]
-    fit_and_score([bank])
+    start_keys = sorted(starts_by_key)
+    if len(start_keys) > BANK_TIE_SET_CAP:
+        state["budget_bound"] = True
+        start_keys = start_keys[-BANK_TIE_SET_CAP:] if reverse_conventions(reverse) else start_keys[:BANK_TIE_SET_CAP]
+        if ties is not None:
+            ties.note("ls.bank.start.overflow", inside_tie=True)
+    start_set = [starts_by_key[key] for key in start_keys]
+    k_src = max((len(panel) for panel in sources), default=0)
+    n_active = int(active.sum())
+    n_sites = int(likelihood.shape[1])
+    sample_ceiling = 2 * n_active
+    k_ceiling = min(sample_ceiling, 1 << n_sites) if n_sites < sample_ceiling.bit_length() else sample_ceiling
+    bank_fit_cap = min(BANK_FIT_K_FACTOR * k_src + BANK_FIT_K_EXTRA, k_ceiling)
+    if len(bank) <= bank_fit_cap:
+        fit_and_score([bank])
+    else:
+        state["budget_bound"] = True
+        if ties is not None:
+            ties.note("ls.bank.joint_fit.overflow", inside_tie=True)
     selected = state["selected"] = select("r0")
     if not selected:
         # A wholly omitted initial family supplies no selected panel. The public bank
@@ -547,10 +973,7 @@ def _bank_search(
             state["budget_bound"] = True
             break
         before = best_score(selected)
-        neighbours = []
-        for entry in selected:
-            neighbours.extend(_neighbours(entry.solution.haplotypes, bank))
-        fit_and_score(neighbours)
+        _fit_and_score_neighbours(selected)
         selected = state["selected"] = select(f"r{rounds + 1}")
         rounds += 1
         if collect:
@@ -670,6 +1093,24 @@ def candidate_bank(
     proposal_panels = list(proposal_panels)
     summary = None
     alternatives = [np.asarray(panel, dtype=np.int64) for panel in alternatives if len(panel)]
+    if len(alternatives) > BANK_TIE_SET_CAP:
+        keyed_alts = []
+        for panel in alternatives:
+            rows, mass = canonical_start(panel)
+            keyed_alts.append((rows.astype(np.int8).tobytes(), mass.tobytes(), panel))
+        keyed_alts.sort(key=lambda item: (item[0], item[1]))
+        chosen_alts = keyed_alts[-BANK_TIE_SET_CAP:] if reverse_conventions(reverse) else keyed_alts[:BANK_TIE_SET_CAP]
+        alternatives = [item[2] for item in chosen_alts]
+        if ties is not None:
+            ties.note("ls.bank.alternatives.overflow", inside_tie=True)
+    length = original_latent.shape[1]
+    priority_panels = [original_latent]
+    if incumbent_panel is not None:
+        priority_panels.append(np.asarray(incumbent_panel, dtype=np.int64))
+    k_ref = max((len(p) for p in priority_panels), default=0)
+    bank_cap = max(BANK_MAX_ROWS_FLOOR, BANK_MAX_ROWS_FACTOR * max(1, k_ref))
+    bank_capped = False
+    rows_capped_any = False
     if proposal_panels:
         selected, released_starts, summary = _bank_search(
             likelihoods,
@@ -698,20 +1139,48 @@ def candidate_bank(
             panel = np.where(calls >= 0, calls, latent).astype(np.int64)
             rows, mass = canonical_start(panel)
             distinct.setdefault(rows.astype(np.int8).tobytes() + mass.tobytes(), panel)
-        starts = [distinct[key] for key in sorted(distinct)] or [original_latent]
-        bank = unique_integer_rows(
-            np.vstack((original_latent, *starts, *(solution.haplotypes for solution in selected)))
+        dist_keys = sorted(distinct)
+        if len(dist_keys) > SEARCH_MAX_STARTS:
+            bank_capped = True
+            dist_keys = (
+                dist_keys[-SEARCH_MAX_STARTS:] if reverse_conventions(reverse) else dist_keys[:SEARCH_MAX_STARTS]
+            )
+            if ties is not None:
+                ties.note("ls.bank.start.overflow", inside_tie=True)
+        starts = [distinct[key] for key in dist_keys] or [original_latent]
+        bank, rows_capped = _cap_bank_rows(
+            priority_panels,
+            [*starts, *(solution.haplotypes for solution in selected)],
+            bank_cap,
+            length,
+            reverse=reverse,
         )
+        rows_capped_any |= rows_capped
+        bank_capped |= rows_capped
     elif alternatives:
         distinct = {}
         for panel in (original_latent, *alternatives):
             rows, mass = canonical_start(panel)
             distinct.setdefault(rows.astype(np.int8).tobytes() + mass.tobytes(), panel)
-        starts = [distinct[key] for key in sorted(distinct)]
-        bank = unique_integer_rows(np.vstack(starts))
+        dist_keys = sorted(distinct)
+        if len(dist_keys) > SEARCH_MAX_STARTS:
+            bank_capped = True
+            dist_keys = (
+                dist_keys[-SEARCH_MAX_STARTS:] if reverse_conventions(reverse) else dist_keys[:SEARCH_MAX_STARTS]
+            )
+            if ties is not None:
+                ties.note("ls.bank.start.overflow", inside_tie=True)
+        starts = [distinct[key] for key in dist_keys]
+        bank, rows_capped = _cap_bank_rows(priority_panels, starts, bank_cap, length, reverse=reverse)
+        rows_capped_any |= rows_capped
+        bank_capped |= rows_capped
     else:
         starts = [original_latent]
-        bank = unique_integer_rows(original_latent)
-    if incumbent_panel is not None:
-        bank = unique_integer_rows(np.vstack((bank, incumbent_panel)))
+        bank, rows_capped = _cap_bank_rows(priority_panels, [], bank_cap, length, reverse=reverse)
+        rows_capped_any |= rows_capped
+        bank_capped |= rows_capped
+    if rows_capped_any and ties is not None:
+        ties.note("ls.bank.rows.overflow", inside_tie=True)
+    if bank_capped and isinstance(summary, BankSummary):
+        summary = replace(summary, budget_bound=True)
     return starts, bank, summary

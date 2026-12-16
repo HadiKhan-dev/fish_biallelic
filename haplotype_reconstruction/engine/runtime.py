@@ -57,6 +57,32 @@ BASE_PRELOAD = ("numpy", "numba", "scipy")
 THREADING_LAYER = "omp"
 
 
+def _worker_env_updates(max_threads: int | None) -> dict[str, str]:
+    updates = {name: "1" for name in _THREAD_VARIABLES}
+    updates.update(NUMBA_DISABLE_INTEL_SVML="1", NUMBA_THREADING_LAYER=THREADING_LAYER, OMP_WAIT_POLICY="PASSIVE")
+    if max_threads is not None:
+        updates["NUMBA_NUM_THREADS"] = str(max_threads)
+    return updates
+
+
+def _is_importable(function: Any) -> bool:
+    return (
+        getattr(function, "__module__", None) != "__main__"
+        and "<locals>" not in getattr(function, "__qualname__", "")
+    )
+
+
+def _fallback_failure(error: BaseException, source: BaseException, *, trace: str | None = None) -> RuntimeError:
+    """Build a picklable RuntimeError preserving publish timing attributes when an exception cannot be pickled."""
+    message = f"{type(error).__name__}: {error}"
+    fallback = RuntimeError(f"{message}\n{trace}" if trace is not None else message)
+    for attr in ("publish_lock_wait_seconds", "publish_fsync_seconds"):
+        value = getattr(source, attr, None)
+        if value is not None:
+            setattr(fallback, attr, value)
+    return fallback
+
+
 def affinity_cpus() -> int:
     """Return the process's available CPUs from affinity, then the OS CPU count."""
     try:
@@ -89,15 +115,9 @@ def configure_worker(max_threads: int) -> None:
             raise SettingsError(f"Numba threading layer {layer!r}; expected 'omp'")
         if max_threads > numba.config.NUMBA_NUM_THREADS:
             raise ResourceError(f"Numba pool has {numba.config.NUMBA_NUM_THREADS} threads; task needs {max_threads}")
-    for variable in _THREAD_VARIABLES:
-        os.environ[variable] = "1"
-    os.environ["NUMBA_DISABLE_INTEL_SVML"] = "1"
-    os.environ["NUMBA_THREADING_LAYER"] = "omp"
-    os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
-    if numba is None:
-        os.environ["NUMBA_NUM_THREADS"] = str(max_threads)
-    else:
-        numba.config.THREADING_LAYER = "omp"
+    os.environ.update(_worker_env_updates(None if numba is not None else max_threads))
+    if numba is not None:
+        numba.config.THREADING_LAYER = THREADING_LAYER
 
 
 def _inactive_file_bytes(directory: Path, version1: bool) -> int:
@@ -256,6 +276,59 @@ class WorkerSettings:
 _RUN: RunSettings | None = None
 _BOOTSTRAP_DIRECTORY: tempfile.TemporaryDirectory | None = None
 _CHECKED_DECLARATIONS: tuple[Any, ...] | None = None
+_CACHED_BOUNDARY: tuple[Any, ...] | None = None
+
+
+class _VersionedDict(dict):
+    """Dict tracking mutations via a monotonic version counter for O(1) task_boundary checks."""
+
+    __slots__ = ("version",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.version = 0
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self.version += 1
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: Any) -> None:
+        self.version += 1
+        super().__delitem__(key)
+
+    def pop(self, *args: Any) -> Any:
+        self.version += 1
+        return super().pop(*args)
+
+    def popitem(self) -> Any:
+        self.version += 1
+        return super().popitem()
+
+    def clear(self) -> None:
+        self.version += 1
+        super().clear()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self.version += 1
+        super().update(*args, **kwargs)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key not in self:
+            self.version += 1
+        return super().setdefault(key, default)
+
+    def __ior__(self, other: Any) -> _VersionedDict:
+        self.version += 1
+        return super().__ior__(other)
+
+
+def _declaration_state(ck: Any) -> tuple[Any, int]:
+    with ck._CACHE_STATE_LOCK:
+        table = ck._DECLARATIONS
+        if not isinstance(table, _VersionedDict):
+            table = _VersionedDict(table)
+            ck._DECLARATIONS = table
+        return table, table.version
 
 
 def current_settings() -> RunSettings | None:
@@ -294,14 +367,10 @@ def _preload(settings: RunSettings, *, hooks: bool) -> None:
         import numba
 
         cast(Any, numba.config).CACHE_DIR = settings.cache_directory
-    from ..core.kernels import enable_caches
-    from .kernels import install_cache_path_check_once, install_compile_lock, install_signature_guard
+    from .kernels import _activate_caches
 
     _check_declarations(settings)
-    install_signature_guard()
-    install_compile_lock()
-    install_cache_path_check_once()
-    enable_caches()
+    _activate_caches()
     if hooks:
         _hooks(settings)
 
@@ -344,7 +413,7 @@ def start(
         )
     )
     from ..store.identity import PACKAGE_ROOT, fix_installed_sources
-    from .kernels import _package_modules, package_cache_key
+    from .kernels import _package_modules, _require_package_modules, package_cache_key
     from .kernels import cache_directory as make_cache_directory
 
     # From here this process runs one code snapshot (its forkserver keeps the modules imported now).
@@ -353,11 +422,7 @@ def start(
     fix_installed_sources()
     package_modules = _package_modules(PACKAGE_ROOT) if package_roots else frozenset()
     if package_roots:
-        pkg_prefix = PACKAGE_ROOT.name + "."
-        for name in package_roots:
-            qualified = name if name == PACKAGE_ROOT.name or name.startswith(pkg_prefix) else pkg_prefix + name
-            if qualified not in package_modules:
-                raise ValueError(f"no source module {qualified}")
+        _require_package_modules(package_roots, package_modules)
     closure_modules = tuple(sorted(package_modules))
     key = package_cache_key() if package_roots else None
     if cache_directory is None and _RUN is not None and _RUN.cache_directory is not None:
@@ -510,7 +575,7 @@ def _unnamed_numba_init_lock() -> None:
         parallel._backend_init_process_lock = multiprocessing.get_context("fork").RLock()
 
 
-def _check_declarations(settings: RunSettings) -> None:
+def _check_declarations(settings: RunSettings, *, _state: tuple[Any, int] | None = None) -> None:
     """Recheck newly imported/replaced declarations against the immutable run closure.
 
     Task unpickling may import another kernel. Unchanged declarations were checked
@@ -518,23 +583,59 @@ def _check_declarations(settings: RunSettings) -> None:
     The application must not edit its running code snapshot.
     """
     global _CHECKED_DECLARATIONS
-    from ..core.kernels import declarations
-    from .kernels import check_closure
+    if _state is None:
+        from ..core import kernels as ck
 
-    current = (settings.code_roots, settings.closure_modules, declarations())
-    if current != _CHECKED_DECLARATIONS:
-        if settings.code_roots:
-            check_closure(settings.code_roots, settings.closure_modules)
-        _CHECKED_DECLARATIONS = current
+        _state = _declaration_state(ck)
+    table, version = _state
+    checked = _CHECKED_DECLARATIONS
+    if (
+        checked is not None
+        and checked[2] is table
+        and checked[3] == version
+        and (checked[0] is settings.code_roots or checked[0] == settings.code_roots)
+        and (checked[1] is settings.closure_modules or checked[1] == settings.closure_modules)
+    ):
+        return
+    if settings.code_roots:
+        from .kernels import check_closure
+
+        check_closure(settings.code_roots, settings.closure_modules)
+    _CHECKED_DECLARATIONS = (settings.code_roots, settings.closure_modules, table, version)
 
 
 def task_boundary() -> None:
     """Check declarations discovered while unpickling, then enable their caches."""
-    from ..core.kernels import enable_caches
+    global _CACHED_BOUNDARY
+    import numba
 
+    from ..core import kernels as ck
+
+    state = _declaration_state(ck)
     if _RUN is not None:
-        _check_declarations(_RUN)
-    enable_caches()
+        _check_declarations(_RUN, _state=state)
+    target = getattr(numba.config, "CACHE_DIR", "") or ""
+    cached = _CACHED_BOUNDARY
+    with ck._CACHE_STATE_LOCK:
+        caches_enabled = ck._CACHES_ENABLED
+        enabled_dir = ck._ENABLED_CACHE_DIR
+        n_dispatchers = len(ck._CACHED_DISPATCHERS)
+    if (
+        caches_enabled
+        and enabled_dir == target
+        and cached is not None
+        and cached[0] is state[0]
+        and cached[1] == state[1]
+        and cached[2] == target
+        and cached[3] == n_dispatchers
+    ):
+        return
+    failures = ck.enable_caches()
+    with ck._CACHE_STATE_LOCK:
+        if not failures and ck._CACHES_ENABLED and ck._ENABLED_CACHE_DIR == target:
+            _CACHED_BOUNDARY = (state[0], state[1], target, len(ck._CACHED_DISPATCHERS))
+        else:
+            _CACHED_BOUNDARY = None
 
 
 def warm_kernels(requests: Any = None, *, store: str | Path | None = None, defer: bool = False) -> Any:
@@ -635,19 +736,11 @@ def isolated(
     Stdout/stderr remain attached to the invocation (including its run-log tee).
     Parent interruption terminates and reaps this exact process group.
     """
-    if function.__module__ == "__main__" or "<locals>" in function.__qualname__:
+    if not _is_importable(function):
         raise SettingsError("isolated entry must be a module-level importable function")
     if not 1 <= cores <= affinity_cpus():
         raise ResourceError(f"cores {cores} exceed affinity {affinity_cpus()}")
-    environment = dict(os.environ)
-    for name in _THREAD_VARIABLES:
-        environment[name] = "1"
-    environment.update(
-        NUMBA_DISABLE_INTEL_SVML="1",
-        NUMBA_THREADING_LAYER=THREADING_LAYER,
-        OMP_WAIT_POLICY="PASSIVE",
-        NUMBA_NUM_THREADS=str(cores),
-    )
+    environment = {**os.environ, **_worker_env_updates(cores)}
     with tempfile.TemporaryDirectory(prefix="haplotypes-isolated-") as directory:
         request, result = (Path(directory) / "request.pkl", Path(directory) / "result.pkl")
         request.write_bytes(pickle.dumps((pickle.dumps((function, args, kwargs)), cores, tuple(preload))))
@@ -720,11 +813,7 @@ def _isolated_entry() -> None:
         try:
             payload = pickle.dumps(("error", failure))
         except Exception:
-            fallback = RuntimeError(f"{type(error).__name__}: {error}\n{traceback.format_exc()}")
-            for attr in ("publish_lock_wait_seconds", "publish_fsync_seconds"):
-                if hasattr(failure, attr):
-                    setattr(fallback, attr, getattr(failure, attr))
-            payload = pickle.dumps(("error", fallback))
+            payload = pickle.dumps(("error", _fallback_failure(error, failure, trace=traceback.format_exc())))
         result.write_bytes(payload)
         raise failure from error
     result.write_bytes(pickle.dumps(("result", value)))

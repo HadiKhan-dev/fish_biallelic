@@ -17,10 +17,11 @@ from numpy.typing import NDArray
 from haplotype_reconstruction.contracts.assembly import ComponentRefinement, JoinedLevel, RefinedLevel
 from haplotype_reconstruction.contracts.panels import FounderComponent, PreparedPanel
 from haplotype_reconstruction.engine.cpu import current_budget
-from haplotype_reconstruction.engine.graph import Expansion, ResultRef
 from haplotype_reconstruction.science.assembly.parameters import AssemblyParameters
 from haplotype_reconstruction.science.assembly.refinement.capabilities import RefinementExecution, RefinementRecords
-from haplotype_reconstruction.store.protocol import claim
+from ..framework import (
+    Expansion, ResourceRequest, ResultRef, Task, claim_or_load, claim_with_progress, gather_expansion,
+)
 
 if TYPE_CHECKING:
     from .final import AssemblySession, HierarchyState
@@ -119,12 +120,12 @@ def refine(
     Components whose work reaches FIT_RECORD_WORK record their sweeps and fits (an I/O policy with
     no scientific effect); direct replay may request it for any component.
     """
-    from haplotype_reconstruction.engine.graph import ResourceRequest, Task
     from haplotype_reconstruction.engine.lanes import minimum_teams
     from haplotype_reconstruction.science.assembly.refinement.costs import component_task_bytes, component_work
-    from haplotype_reconstruction.science.assembly.refinement.run import bin_floor, macro_context
-    from haplotype_reconstruction.stages.framework import Expansion
+    from haplotype_reconstruction.science.assembly.refinement.run import bin_floor
 
+    from .final import macro_contexts
+    from .join_records import identity_value
     from .records import RecordCapability, component_derivation, refined_key
 
     parameters = cast(AssemblyParameters, session.parameters)
@@ -146,17 +147,40 @@ def refine(
     pending_specs: list[tuple[int, FounderComponent, tuple[PreparedPanel, ...], Any, tuple, RecordCapability | None, Any, int, int]] = []
     started = perf_counter()
     samples = int(session.inputs.evidence.samples)
-    batch_ctx = records.file.batch() if (records is not None and joined.components) else nullcontext()
+    components = joined.components
+    contexts = macro_contexts(components, state.l1_context)
+    params_id = identity_value(settings) if (records is not None and components) else None
+    rel_alts = joined.release_alternatives
+    alt_sweep = bool(rel_alts) and all(
+        int(components[i].start) <= int(components[i + 1].start) for i in range(len(components) - 1)
+    )
+    if alt_sweep:
+        alt_spans = [(int(f["start"]), int(f["stop"])) for f in rel_alts]
+        alt_order = sorted(range(len(rel_alts)), key=lambda i: (alt_spans[i][0], i))
+        alt_ptr = 0
+        alt_active: list[int] = []
+    batch_ctx = records.file.batch() if (records is not None and components) else nullcontext()
     with batch_ctx:
-        for number, component in enumerate(joined.components):
+        for number, (component, context) in enumerate(zip(components, contexts, strict=True)):
             name = f"{number:05d}"
             panels = tuple(state.prepared[component.start : component.stop])
-            context = macro_context(component, state.l1_context)
-            incoming = tuple(
-                dict(f)
-                for f in joined.release_alternatives
-                if int(f["start"]) < component.stop and int(f["stop"]) > component.start
-            )
+            if alt_sweep:
+                c_start, c_stop = int(component.start), int(component.stop)
+                while alt_ptr < len(alt_order) and alt_spans[alt_order[alt_ptr]][0] < c_stop:
+                    idx_a = alt_order[alt_ptr]
+                    if alt_spans[idx_a][1] > c_start:
+                        alt_active.append(idx_a)
+                    alt_ptr += 1
+                alt_active = [idx_a for idx_a in alt_active if alt_spans[idx_a][1] > c_start]
+                incoming = tuple(
+                    dict(rel_alts[idx_a]) for idx_a in sorted(alt_active) if alt_spans[idx_a][0] < c_stop
+                )
+            else:
+                incoming = tuple(
+                    dict(f)
+                    for f in rel_alts
+                    if int(f["start"]) < component.stop and int(f["stop"]) > component.start
+                )
             bound = None
             if records is not None:
                 identity = component_derivation(
@@ -165,6 +189,7 @@ def refine(
                     level=state.level,
                     context=context,
                     parameters=settings,
+                    parameters_identity=params_id,
                 )
                 bound = RecordCapability(records.file, records.prefix, identity)
                 saved = bound.load(name)
@@ -221,14 +246,10 @@ def refine(
                 thread_argument="cores",
             )
         )
-    gather = Task(
-        replace(session.parent, unit=f"{session.parent.unit}.refine{state.level}.components"),
-        _gather_level,
-        args=(settings, tuple(results), records, started),
-        depends_on=tuple(task.key for task in tasks),
-        affinity=session.parent.scope,
+    return gather_expansion(
+        tasks, replace(session.parent, unit=f"{session.parent.unit}.refine{state.level}.components"),
+        _gather_level, args=(settings, tuple(results), records, started), affinity=session.parent.scope,
     )
-    return Expansion(tuple(tasks), gather)
 
 
 def _decode_component(payload: Mapping[str, Any]) -> tuple[FounderComponent, ComponentRefinement]:
@@ -262,51 +283,43 @@ def _component_stage(
     """
     from haplotype_reconstruction.science.assembly.refinement.component_workspace import component_evidence
 
-    from ..framework import close_progress, unit_progress
     from .records import RecordCapability, encode_components, encode_refinement
     from .team import RefinementTeam
 
     name = f"{number:05d}"
-    ownership = (
-        nullcontext(True)
-        if records is None
-        else claim(records.file, records.key(name), records.derivation(name), blocking=False)
-    )
-    with ownership as needed:
-        if not needed:
-            assert records is not None
-            saved = records.load(name)
-            assert saved is not None
-            return _decode_component(saved)
-        progress = None
-        fit_records = None
-        if records is not None and record_fits:
-            progress = unit_progress(records.file, records.key(name), records.derivation(name))
-            # The keys and derivations of the component's scope, in its own container.
-            fit_records = RecordCapability(
+
+    def _compute(progress: Any = None) -> tuple[FounderComponent, ComponentRefinement]:
+        fit_records = (
+            RecordCapability(
                 progress.records(name=records.file.name), records.key(name + "/fit"), records.derivation(name + "/fit")
             )
+            if (records is not None and progress is not None)
+            else None
+        )
         team = RefinementTeam(cores, current_budget())
         # Work of one sample's component messages (core.kernels.sample_team): sites x K^2 diplotype cells.
         team.sample_work = int(sum(panel.sites for panel in panels)) * int(component.founders) ** 2
         with attached_scoring(evidence) as scoring:
-            result = refine_component(
-                number,
-                component,
-                panels,
-                component_evidence(scoring, panels),
-                context,
-                settings,
-                team,
-                fit_records,
-                incoming=incoming,
-                storage=storage,
+            return refine_component(
+                number, component, panels, component_evidence(scoring, panels),
+                context, settings, team, fit_records, incoming=incoming, storage=storage,
             )
-        if records is not None:
-            records.save(name, dict(component=encode_components([result[0]]), refinement=encode_refinement(result[1])))
-        if progress is not None:
-            close_progress(progress)
-        return result
+
+    if records is None:
+        return _compute()
+
+    def _load() -> tuple[FounderComponent, ComponentRefinement]:
+        saved = records.load(name)
+        assert saved is not None
+        return _decode_component(saved)
+
+    def _save(result: tuple[FounderComponent, ComponentRefinement]) -> None:
+        records.save(name, dict(component=encode_components([result[0]]), refinement=encode_refinement(result[1])))
+
+    key, identity = records.key(name), records.derivation(name)
+    if record_fits:
+        return claim_with_progress(records.file, key, identity, load=_load, compute=_compute, save=_save)
+    return claim_or_load(records.file, key, identity, load=_load, compute=_compute, save=_save)
 
 
 def _gather_level(

@@ -23,7 +23,13 @@ from haplotype_reconstruction.core.kernels import kernel
 
 from .emissions import pair_index
 from .overloads import overloads_for
-from .parameters import INTERVAL_SEED_STARTS, LOCAL_ITERATIONS, RELEVANCE_MARGIN, SEED_STARTS
+from .parameters import (
+    INTERVAL_SEED_STARTS,
+    LOCAL_ITERATIONS,
+    RELEVANCE_MARGIN,
+    SEED_STARTS,
+    SEEDED_SEARCH_MAX_SEEDS,
+)
 
 
 @kernel(overloads=overloads_for(__name__, "context"), cache=True, nogil=True)
@@ -611,6 +617,99 @@ def unique(paths, count, incumbent, reverse):
     return out
 
 
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _row_hash(row):
+    """SplitMix64 row hash matching ``unique``."""
+    h = np.uint64(0x9E3779B97F4A7C15)
+    for u in range(len(row)):
+        x = np.uint64(row[u]) + np.uint64(0x9E3779B97F4A7C15)
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        h = (h ^ x) * np.uint64(0x9E3779B97F4A7C15)
+        h ^= h >> np.uint64(31)
+    return h
+
+
+@kernel(overloads=(), inline="always", cache=True, nogil=True)
+def _cap_seeds(seeds, wish, incumbent, max_seeds):
+    """Cap ``before``-sorted unique ``seeds`` to ``max_seeds``: incumbent + top ``(-carrier_count, before)``.
+
+    Sample-order-independent and deterministic in ``O((|seeds| + |wish|) W)`` time; preserves ascending
+    ``before`` order of the retained seeds and returns ``seeds`` unchanged when ``len(seeds) <= max_seeds``.
+    """
+    u_count = len(seeds)
+    width = seeds.shape[1]
+    if u_count <= max_seeds:
+        return seeds
+    if max_seeds <= 0:
+        return np.empty((0, width), np.int64)
+    n_wish = len(wish)
+    cap = 4
+    target = 2 * u_count
+    while cap < target:
+        cap <<= 1
+    mask = np.uint64(cap - 1)
+    slots = np.full(cap, -1, np.int64)
+    for i in range(u_count):
+        slot = np.int64(_row_hash(seeds[i]) & mask)
+        while slots[slot] != -1:
+            slot = (slot + 1) & (cap - 1)
+        slots[slot] = i
+    counts = np.zeros(u_count, np.int64)
+    for s in range(n_wish):
+        slot = np.int64(_row_hash(wish[s]) & mask)
+        while True:
+            existing = slots[slot]
+            if existing == -1:
+                break
+            same = True
+            for u in range(width):
+                if seeds[existing, u] != wish[s, u]:
+                    same = False
+                    break
+            if same:
+                counts[existing] += 1
+                break
+            slot = (slot + 1) & (cap - 1)
+    # Guarantee incumbent is retained even when no sample wished for it.
+    slot = np.int64(_row_hash(incumbent) & mask)
+    while True:
+        existing = slots[slot]
+        if existing == -1:
+            break
+        same = True
+        for u in range(width):
+            if seeds[existing, u] != incumbent[u]:
+                same = False
+                break
+        if same:
+            counts[existing] = n_wish + 1
+            break
+        slot = (slot + 1) & (cap - 1)
+    hist = np.zeros(n_wish + 2, np.int64)
+    for i in range(u_count):
+        hist[counts[i]] += 1
+    rem = max_seeds
+    cutoff = np.int64(0)
+    for c in range(n_wish + 1, -1, -1):
+        h_c = hist[c]
+        if h_c >= rem:
+            cutoff = np.int64(c)
+            break
+        rem -= h_c
+    out = np.empty((max_seeds, width), np.int64)
+    pos = 0
+    for i in range(u_count):
+        cnt = counts[i]
+        if cnt > cutoff or (cnt == cutoff and rem > 0):
+            if cnt == cutoff:
+                rem -= 1
+            for u in range(width):
+                out[pos, u] = seeds[i, u]
+            pos += 1
+    return out
+
+
 @kernel(overloads=overloads_for(__name__, "best_starts"), cache=True, nogil=True)
 def best_starts(paths, scores, count, incumbent, reverse, tol):
     """Select six distinct whole wishes; score ties within tol use before. O(SEED_STARTS P W)."""
@@ -1108,6 +1207,8 @@ def _search_core(
     raw[0] = incumbent
     raw[1:] = wish
     seeds = unique(raw, len(raw), incumbent, reverse)
+    if len(seeds) > SEEDED_SEARCH_MAX_SEEDS:
+        seeds = _cap_seeds(seeds, wish, incumbent, np.int64(SEEDED_SEARCH_MAX_SEEDS))
     stats[2] = len(seeds)
     scores, valid = interval_scores(focal_emissions, unit, bins, seeds, incumbent, ctx, penalty)
     whole_scores = np.empty(len(seeds))

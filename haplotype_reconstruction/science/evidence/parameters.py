@@ -18,15 +18,9 @@ class DiscoverySiteRule:
     not a requirement that a fixed fraction of the cohort observes the site.
     """
 
-    minimum_total_depth: int = field(
-        default=5,
-        metadata={
-            "provenance": (
-                "Minimum total reads across analysed samples at a discovery site (reads); keeps "
-                "sites with insufficient support out of allele fitting."
-            ),
-        },
-    )
+    minimum_total_depth: int = field(default=5, metadata={"provenance": (
+        "Minimum total reads across analysed samples at a discovery site (reads); keeps sites with insufficient "
+        "support out of allele fitting.")})
 
     def threshold(self) -> int:
         """The discovery support floor, independent of cohort size."""
@@ -37,42 +31,18 @@ class DiscoverySiteRule:
 class EvidenceParameters:
     """Evidence stage: loader policy -> site/sample QC -> read model -> likelihoods -> site information."""
 
-    discovery_sites: DiscoverySiteRule = field(
-        default_factory=DiscoverySiteRule,
-        metadata={
-            "provenance": (
-                "Read-support rule for discovery (parameter group); retains low-support sites on "
-                "the evidence axis for later inference."
-            ),
-        },
-    )
-    site_quality: SiteQualityParameters = field(
-        default_factory=SiteQualityParameters,
-        metadata={
-            "provenance": (
-                "Contig-calibrated site-filter controls (parameter group); sets classification, "
-                "posterior and identifiability rules."
-            ),
-        },
-    )
-    sample_quality: SampleQualityParameters = field(
-        default_factory=SampleQualityParameters,
-        metadata={
-            "provenance": (
-                "Per-library founder-exclusion controls (parameter group); separates foreign-like "
-                "read evidence from own alleles and local artefacts."
-            ),
-        },
-    )
-    read_model: ReadModelParameters = field(
-        default_factory=ReadModelParameters,
-        metadata={
-            "provenance": (
-                "Observed-allele-depth read-model controls (parameter group); governs held-out "
-                "calibration and likelihood application."
-            ),
-        },
-    )
+    discovery_sites: DiscoverySiteRule = field(default_factory=DiscoverySiteRule, metadata={"provenance": (
+        "Read-support rule for discovery (parameter group); retains low-support sites on the evidence axis for later "
+        "inference.")})
+    site_quality: SiteQualityParameters = field(default_factory=SiteQualityParameters, metadata={"provenance": (
+        "Contig-calibrated site-filter controls (parameter group); sets classification, posterior and identifiability "
+        "rules.")})
+    sample_quality: SampleQualityParameters = field(default_factory=SampleQualityParameters, metadata={"provenance": (
+        "Per-library founder-exclusion controls (parameter group); separates foreign-like read evidence from own "
+        "alleles and local artefacts.")})
+    read_model: ReadModelParameters = field(default_factory=ReadModelParameters, metadata={"provenance": (
+        "Observed-allele-depth read-model controls (parameter group); governs held-out calibration and likelihood "
+        "application.")})
 
 
 # Absolute normalized genotype-probability row-sum tolerance (probability).
@@ -99,16 +69,8 @@ READ_SHARING_TAIL_BLOCK_BP = 1_000_000
 READ_SHARING_TAIL_ALPHA = 0.05
 
 __all__ = [
-    "DiscoverySiteRule",
-    "EvidenceParameters",
-    "ROW_SUM_TOLERANCE",
-    "FINE_EDGES_BP",
-    "UPPER_Z",
-    "READ_SHARING_TILE_SITES",
-    "READ_SHARING_RANK_TOLERANCE",
-    "READ_SHARING_CONDITION_LIMIT",
-    "READ_SHARING_RISK_VARIANCE_TERMS",
-    "READ_SHARING_TAIL_ANCHOR_TARGET",
-    "READ_SHARING_TAIL_BLOCK_BP",
+    "DiscoverySiteRule", "EvidenceParameters", "ROW_SUM_TOLERANCE", "FINE_EDGES_BP", "UPPER_Z",
+    "READ_SHARING_TILE_SITES", "READ_SHARING_RANK_TOLERANCE", "READ_SHARING_CONDITION_LIMIT",
+    "READ_SHARING_RISK_VARIANCE_TERMS", "READ_SHARING_TAIL_ANCHOR_TARGET", "READ_SHARING_TAIL_BLOCK_BP",
     "READ_SHARING_TAIL_ALPHA",
 ]

@@ -46,6 +46,7 @@ from .objective import (
     forward_sites_lex,
     normalise,
     pair_dosages,
+    pair_founders,
     row_max,
     transition,
     transition_lex,
@@ -81,94 +82,82 @@ def segments(offsets, states, limit):
     return bounds[: n + 1]
 
 
-@kernel(overloads=overloads_for(__name__, "messages"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _messages_impl(haps, win, offsets, s0, s1, fwd, bwd, fcnt, bcnt, fscale, bscale, use_lex):
+    """Shared plain/lex forward-backward boundary message kernel over samples ``[s0, s1)``."""
+    founders = len(haps)
+    first, second = unordered_pairs(founders)
+    bounds = segments(offsets, len(first), capacity(win))
+    for t in range(len(bounds) - 1):
+        b0, b1 = bounds[t], bounds[t + 1]
+        lo = offsets[b0]
+        cover(win, lo, offsets[b1], s0, s1, False)
+        dos = pair_dosages(haps, first, second, lo, offsets[b1])
+        for s in prange(s0, s1):
+            R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
+            e = np.empty(7)
+            row = fwd[b0, s].copy()
+            cnt = fcnt[b0, s].copy() if use_lex else np.empty(0)
+            for b in range(b0, b1):
+                if use_lex:
+                    forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                fscale[b, s] = normalise(row)
+                fwd[b + 1, s] = row
+                if use_lex:
+                    fcnt[b + 1, s] = cnt
+    for t in range(len(bounds) - 2, -1, -1):
+        b0, b1 = bounds[t], bounds[t + 1]
+        lo = offsets[b0]
+        cover(win, lo, offsets[b1], s0, s1, True)
+        dos = pair_dosages(haps, first, second, lo, offsets[b1])
+        for s in prange(s0, s1):
+            R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
+            e = np.empty(7)
+            row = bwd[b1, s].copy()
+            cnt = bcnt[b1, s].copy() if use_lex else np.empty(0)
+            for b in range(b1 - 1, b0 - 1, -1):
+                if use_lex:
+                    backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                bscale[b, s] = normalise(row)
+                bwd[b, s] = row
+                if use_lex:
+                    bcnt[b, s] = cnt
+
+
+@kernel(overloads=overloads_for(__name__, "messages"), cache=True, nogil=True)
 def messages(haps, win, offsets, s0, s1, fwd, bwd, fscale, bscale):
     """Normalised forward (carried) and backward (stored) messages at every block boundary of the
     samples [s0, s1), into zeroed arrays (message_arrays): fwd[b + 1] = (fwd[b] processed over
     block b) - fscale[b] and bwd[b] = (bwd[b + 1] processed backwards over block b) - bscale[b], so
     the unnormalised backward message at x is bwd[x] + sum_{b >= x} bscale[b]."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    bounds = segments(offsets, len(first), capacity(win))
-    for t in range(len(bounds) - 1):
-        b0, b1 = bounds[t], bounds[t + 1]
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], s0, s1, False)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(s0, s1):
-            R = np.empty(founders)
-            e = np.empty(7)
-            row = fwd[b0, s].copy()
-            for b in range(b0, b1):
-                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                fscale[b, s] = normalise(row)
-                fwd[b + 1, s] = row
-    for t in range(len(bounds) - 2, -1, -1):
-        b0, b1 = bounds[t], bounds[t + 1]
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], s0, s1, True)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(s0, s1):
-            R = np.empty(founders)
-            e = np.empty(7)
-            row = bwd[b1, s].copy()
-            for b in range(b1 - 1, b0 - 1, -1):
-                backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                bscale[b, s] = normalise(row)
-                bwd[b, s] = row
+    empty = np.empty((0, 0, 0))
+    _messages_impl(haps, win, offsets, s0, s1, fwd, bwd, empty, empty, fscale, bscale, False)
 
 
-@kernel(overloads=overloads_for(__name__, "messages_lex"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "messages_lex"), cache=True, nogil=True)
 def messages_lex(haps, win, offsets, s0, s1, fwd, bwd, fcnt, bcnt, fscale, bscale):
     """messages() plus the switch costs of the lexicographic (score, -switch cost) maxima, of the
     samples [s0, s1), into zeroed arrays (message_arrays(..., lex=True))."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    bounds = segments(offsets, len(first), capacity(win))
-    for t in range(len(bounds) - 1):
-        b0, b1 = bounds[t], bounds[t + 1]
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], s0, s1, False)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(s0, s1):
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            row = fwd[b0, s].copy()
-            cnt = fcnt[b0, s].copy()
-            for b in range(b0, b1):
-                forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                fscale[b, s] = normalise(row)
-                fwd[b + 1, s] = row
-                fcnt[b + 1, s] = cnt
-    for t in range(len(bounds) - 2, -1, -1):
-        b0, b1 = bounds[t], bounds[t + 1]
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], s0, s1, True)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(s0, s1):
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            row = bwd[b1, s].copy()
-            cnt = bcnt[b1, s].copy()
-            for b in range(b1 - 1, b0 - 1, -1):
-                backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                bscale[b, s] = normalise(row)
-                bwd[b, s] = row
-                bcnt[b, s] = cnt
+    _messages_impl(haps, win, offsets, s0, s1, fwd, bwd, fcnt, bcnt, fscale, bscale, True)
 
 
 # The range kernels below run over stretches of whole blocks of at most the window's capacity, left to
 # right (forward recursions) or right to left (backward ones), each covered before it is read; a sample's
 # message is carried from stretch to stretch in the output arrays.
-@kernel(overloads=overloads_for(__name__, "advance"), cache=True, parallel=True, nogil=True)
-def advance(haps, win, offsets, start, a, c):
-    """Carry the normalised forward messages start (S x Q) from boundary a over blocks [a, c)."""
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _advance_impl(haps, win, offsets, start, start_cnt, a, c, use_lex):
+    """Shared plain/lex advance over blocks ``[a, c)``."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
     samples = samples_of(win)
     out = start.copy()
+    out_cnt = start_cnt.copy() if use_lex else np.empty((0, 0))
     b0 = a
     while b0 < c:
         b1 = stretch(offsets, b0, c, capacity(win))
@@ -177,167 +166,137 @@ def advance(haps, win, offsets, start, a, c):
         dos = pair_dosages(haps, first, second, lo, offsets[b1])
         for s in prange(samples):
             R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
             e = np.empty(7)
             row = out[s]
+            cnt = out_cnt[s] if use_lex else np.empty(0)
             for b in range(b0, b1):
-                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                normalise(row)
-        b0 = b1
-    return out
-
-
-@kernel(overloads=overloads_for(__name__, "advance_lex"), cache=True, parallel=True, nogil=True)
-def advance_lex(haps, win, offsets, start, start_cnt, a, c):
-    """advance() with the lexicographic switch costs."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    samples = samples_of(win)
-    out = start.copy()
-    out_cnt = start_cnt.copy()
-    b0 = a
-    while b0 < c:
-        b1 = stretch(offsets, b0, c, capacity(win))
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], 0, samples, False)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(samples):
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            row = out[s]
-            cnt = out_cnt[s]
-            for b in range(b0, b1):
-                forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                if use_lex:
+                    forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
                 normalise(row)
         b0 = b1
     return out, out_cnt
 
 
-@kernel(overloads=overloads_for(__name__, "forward_boundaries"), cache=True, parallel=True, nogil=True)
-def forward_boundaries(haps, win, offsets, start, a, c):
-    """Normalised carried forward messages at boundaries a..c (index 0..c-a) from start (S x Q) at
-    a over blocks [a, c) of the panel haps (advance()'s recursion, every boundary kept)."""
+@kernel(overloads=overloads_for(__name__, "advance"), cache=True, nogil=True)
+def advance(haps, win, offsets, start, a, c):
+    """Carry the normalised forward messages start (S x Q) from boundary a over blocks [a, c)."""
+    out, _ = _advance_impl(haps, win, offsets, start, np.empty((0, 0)), a, c, False)
+    return out
+
+
+@kernel(overloads=overloads_for(__name__, "advance_lex"), cache=True, nogil=True)
+def advance_lex(haps, win, offsets, start, start_cnt, a, c):
+    """advance() with the lexicographic switch costs."""
+    return _advance_impl(haps, win, offsets, start, start_cnt, a, c, True)
+
+
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _forward_boundaries_impl(haps, site_base, win, offsets, start, start_cnt, a, c, use_lex):
+    """Shared plain/lex/local forward-boundary chain over blocks ``[a, c)``."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
     samples = samples_of(win)
     out = np.empty((c - a + 1, samples, states))
+    out_cnt = np.empty((c - a + 1, samples, states)) if use_lex else np.empty((0, 0, 0))
     out[0] = start
+    if use_lex:
+        out_cnt[0] = start_cnt
     b0 = a
     while b0 < c:
         b1 = stretch(offsets, b0, c, capacity(win))
         lo = offsets[b0]
         cover(win, lo, offsets[b1], 0, samples, False)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
+        dos = pair_dosages(haps, first, second, lo - site_base, offsets[b1] - site_base)
         for s in prange(samples):
             R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
             e = np.empty(7)
             row = out[b0 - a, s].copy()
+            cnt = out_cnt[b0 - a, s].copy() if use_lex else np.empty(0)
             for b in range(b0, b1):
-                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                if use_lex:
+                    forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
                 normalise(row)
                 out[b - a + 1, s] = row
+                if use_lex:
+                    out_cnt[b - a + 1, s] = cnt
         b0 = b1
-    return out
+    return out, out_cnt
 
 
-@kernel(overloads=overloads_for(__name__, "backward_chain"), cache=True, parallel=True, nogil=True)
-def backward_chain(haps, win, offsets, end, gperm, a, c):
-    """Exact stored-convention backward messages at boundaries a..c (index 0..c-a) and the
-    per-block normalisers (index b - a for blocks a..c-1). end is the stored message at c, read
-    through the label permutation gperm (current state -> stored state)."""
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _backward_chain_impl(haps, site_base, win, offsets, end, end_cnt, gperm, a, c, use_lex):
+    """Shared plain/lex/local backward boundary chain over blocks ``[a, c)``."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
     samples = samples_of(win)
     out = np.empty((c - a + 1, samples, states))
+    out_cnt = np.empty((c - a + 1, samples, states)) if use_lex else np.empty((0, 0, 0))
     scale = np.zeros((max(c - a, 0), samples))
     for s in prange(samples):
         for q in range(states):
             out[c - a, s, q] = end[s, gperm[q]]
+            if use_lex:
+                out_cnt[c - a, s, q] = end_cnt[s, gperm[q]]
     b1 = c
     while b1 > a:
         b0 = stretch_back(offsets, a, b1, capacity(win))
         lo = offsets[b0]
         cover(win, lo, offsets[b1], 0, samples, True)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
+        dos = pair_dosages(haps, first, second, lo - site_base, offsets[b1] - site_base)
         for s in prange(samples):
             R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
             e = np.empty(7)
             row = out[b1 - a, s].copy()
+            cnt = out_cnt[b1 - a, s].copy() if use_lex else np.empty(0)
             for b in range(b1 - 1, b0 - 1, -1):
-                backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                if use_lex:
+                    backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
                 scale[b - a, s] = normalise(row)
                 out[b - a, s] = row
-        b1 = b0
-    return out, scale
-
-
-@kernel(overloads=overloads_for(__name__, "backward_chain_lex"), cache=True, parallel=True, nogil=True)
-def backward_chain_lex(haps, win, offsets, end, end_cnt, gperm, a, c):
-    """backward_chain() with the lexicographic switch costs."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    out = np.empty((c - a + 1, samples, states))
-    out_cnt = np.empty((c - a + 1, samples, states))
-    scale = np.zeros((max(c - a, 0), samples))
-    for s in prange(samples):
-        for q in range(states):
-            out[c - a, s, q] = end[s, gperm[q]]
-            out_cnt[c - a, s, q] = end_cnt[s, gperm[q]]
-    b1 = c
-    while b1 > a:
-        b0 = stretch_back(offsets, a, b1, capacity(win))
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], 0, samples, True)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(samples):
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            row = out[b1 - a, s].copy()
-            cnt = out_cnt[b1 - a, s].copy()
-            for b in range(b1 - 1, b0 - 1, -1):
-                backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                scale[b - a, s] = normalise(row)
-                out[b - a, s] = row
-                out_cnt[b - a, s] = cnt
+                if use_lex:
+                    out_cnt[b - a, s] = cnt
         b1 = b0
     return out, out_cnt, scale
 
 
-@kernel(overloads=overloads_for(__name__, "forward_boundaries_lex"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "forward_boundaries"), cache=True, nogil=True)
+def forward_boundaries(haps, win, offsets, start, a, c):
+    """Normalised carried forward messages at boundaries a..c (index 0..c-a) from start (S x Q) at
+    a over blocks [a, c) of the panel haps (advance()'s recursion, every boundary kept)."""
+    out, _ = _forward_boundaries_impl(haps, np.int64(0), win, offsets, start, np.empty((0, 0)), a, c, False)
+    return out
+
+
+@kernel(overloads=overloads_for(__name__, "backward_chain"), cache=True, nogil=True)
+def backward_chain(haps, win, offsets, end, gperm, a, c):
+    """Exact stored-convention backward messages at boundaries a..c (index 0..c-a) and the
+    per-block normalisers (index b - a for blocks a..c-1). end is the stored message at c, read
+    through the label permutation gperm (current state -> stored state)."""
+    out, _, scale = _backward_chain_impl(haps, np.int64(0), win, offsets, end, np.empty((0, 0)), gperm, a, c, False)
+    return out, scale
+
+
+@kernel(overloads=overloads_for(__name__, "backward_chain_lex"), cache=True, nogil=True)
+def backward_chain_lex(haps, win, offsets, end, end_cnt, gperm, a, c):
+    """backward_chain() with the lexicographic switch costs."""
+    return _backward_chain_impl(haps, np.int64(0), win, offsets, end, end_cnt, gperm, a, c, True)
+
+
+@kernel(overloads=overloads_for(__name__, "forward_boundaries_lex"), cache=True, nogil=True)
 def forward_boundaries_lex(haps, win, offsets, start, start_cnt, a, c):
     """Carried forward messages and lexicographic switch costs at boundaries a..c (index 0..c-a)."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    out = np.empty((c - a + 1, samples, states))
-    out_cnt = np.empty((c - a + 1, samples, states))
-    out[0] = start
-    out_cnt[0] = start_cnt
-    b0 = a
-    while b0 < c:
-        b1 = stretch(offsets, b0, c, capacity(win))
-        base = offsets[b0]
-        cover(win, base, offsets[b1], 0, samples, False)
-        dos = pair_dosages(haps, first, second, base, offsets[b1])
-        for s in prange(samples):
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            row = out[b0 - a, s].copy()
-            cnt = out_cnt[b0 - a, s].copy()
-            for b in range(b0, b1):
-                forward_sites_lex(row, cnt, dos, base, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                normalise(row)
-                out[b - a + 1, s] = row
-                out_cnt[b - a + 1, s] = cnt
-        b0 = b1
-    return out, out_cnt
+    return _forward_boundaries_impl(haps, np.int64(0), win, offsets, start, start_cnt, a, c, True)
 
 
 def boundary_costs(win, offsets):
@@ -347,154 +306,68 @@ def boundary_costs(win, offsets):
     return _boundary_costs(win[0], win[1], win[3], offsets, int(win[8][FOUNDERS]))
 
 
-@kernel(overloads=overloads_for(__name__, "clamp_reverse"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _clamp_reverse_impl(carried, carried_cnt, entering, use_lex):
+    """Shared plain/lex stored-convention reversal of carried forward messages."""
+    nb, samples, states = carried.shape
+    founders = pair_founders(states)
+    out = np.empty_like(carried)
+    out_cnt = np.empty_like(carried_cnt) if use_lex else np.empty((0, 0, 0))
+    for c in prange(nb):
+        R = np.empty(founders)
+        Rc = np.empty(founders if use_lex else 0)
+        row = np.empty(states)
+        cnt = np.empty(states if use_lex else 0)
+        for s in range(samples):
+            m = row_max(carried[c, s])
+            row[:] = carried[c, s]
+            if use_lex:
+                cnt[:] = carried_cnt[c, s]
+                transition_lex(row, cnt, entering[c, s], R, Rc)
+            else:
+                transition(row, entering[c, s], R)
+            for q in range(states):
+                out[nb - 1 - c, s, q] = row[q] - m
+                if use_lex:
+                    out_cnt[nb - 1 - c, s, q] = cnt[q]
+    return out, out_cnt
+
+
+@kernel(overloads=overloads_for(__name__, "clamp_reverse"), cache=True, nogil=True)
 def clamp_reverse(carried, entering):
     """Stored messages of the reversed orientation from carried forward messages: out[B - c] is
     carried[c] taken through the transition entering the sample's next informative site (forward
     order; the reversed orientation's stored convention ends with it), renormalised. entering:
     boundary_costs() of the forward orientation."""
-    nb, samples, states = carried.shape
-    founders = 1
-    while founders * (founders + 1) // 2 < states:
-        founders += 1
-    out = np.empty_like(carried)
-    for c in prange(nb):
-        R = np.empty(founders)
-        row = np.empty(states)
-        for s in range(samples):
-            m = row_max(carried[c, s])
-            row[:] = carried[c, s]
-            transition(row, entering[c, s], R)
-            for q in range(states):
-                out[nb - 1 - c, s, q] = row[q] - m
+    out, _ = _clamp_reverse_impl(carried, np.empty((0, 0, 0)), entering, False)
     return out
 
 
-@kernel(overloads=overloads_for(__name__, "clamp_reverse_lex"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "clamp_reverse_lex"), cache=True, nogil=True)
 def clamp_reverse_lex(carried, carried_cnt, entering):
     """clamp_reverse() with the lexicographic switch costs."""
-    nb, samples, states = carried.shape
-    founders = 1
-    while founders * (founders + 1) // 2 < states:
-        founders += 1
-    out = np.empty_like(carried)
-    out_cnt = np.empty_like(carried_cnt)
-    for c in prange(nb):
-        R = np.empty(founders)
-        Rc = np.empty(founders)
-        row = np.empty(states)
-        cnt = np.empty(states)
-        for s in range(samples):
-            m = row_max(carried[c, s])
-            row[:] = carried[c, s]
-            cnt[:] = carried_cnt[c, s]
-            transition_lex(row, cnt, entering[c, s], R, Rc)
-            for q in range(states):
-                out[nb - 1 - c, s, q] = row[q] - m
-                out_cnt[nb - 1 - c, s, q] = cnt[q]
-    return out, out_cnt
+    return _clamp_reverse_impl(carried, carried_cnt, entering, True)
 
 
-@kernel(
-    overloads=(
-        (
-            "i16[2], i64, "
-            "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-            "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b)"
-            "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b), "
-            "i64[1], f64[2], i64*2"
-        ),
-        (
-            "i16[2], i64, (f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
-            "i64[1]:ro, f64[2], i64*2"
-        ),
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads=overloads_for(__name__, "forward_boundaries_local"), cache=True, nogil=True)
 def forward_boundaries_local(haps_local, site_base, win, offsets, start, a, c):
     """forward_boundaries() reading alleles from a window-sliced int16 (K, span) array anchored at site_base."""
-    founders = len(haps_local)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    out = np.empty((c - a + 1, samples, states))
-    out[0] = start
-    b0 = a
-    while b0 < c:
-        b1 = stretch(offsets, b0, c, capacity(win))
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], 0, samples, False)
-        dos = pair_dosages(haps_local, first, second, lo - site_base, offsets[b1] - site_base)
-        for s in prange(samples):
-            R = np.empty(founders)
-            e = np.empty(7)
-            row = out[b0 - a, s].copy()
-            for b in range(b0, b1):
-                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                normalise(row)
-                out[b - a + 1, s] = row
-        b0 = b1
+    out, _ = _forward_boundaries_impl(haps_local, site_base, win, offsets, start, np.empty((0, 0)), a, c, False)
     return out
 
 
-@kernel(
-    overloads=(
-        (
-            "i16[2], i64, "
-            "(f32[3], b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b)"
-            "|(f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b)"
-            "|(f32[3]:ro, b[1]*2, f64[1], f64[3]*2, i64[1], f32[2], i64[1], b), "
-            "i64[1], f64[2], i64[1], i64*2"
-        ),
-        (
-            "i16[2], i64, (f32[3]:ro, b[1]:ro*2, f64[1]:ro, f64[3]*2, i64[1], f32[2], i64[1], b), "
-            "i64[1]:ro, f64[2], i64[1], i64*2"
-        ),
-    ),
-    cache=True, parallel=True, nogil=True,
-)
+@kernel(overloads=overloads_for(__name__, "backward_chain_local"), cache=True, nogil=True)
 def backward_chain_local(haps_local, site_base, win, offsets, end, gperm, a, c):
     """backward_chain() reading alleles from a window-sliced int16 (K, span) array anchored at site_base."""
-    founders = len(haps_local)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    samples = samples_of(win)
-    out = np.empty((c - a + 1, samples, states))
-    scale = np.zeros((max(c - a, 0), samples))
-    for s in prange(samples):
-        for q in range(states):
-            out[c - a, s, q] = end[s, gperm[q]]
-    b1 = c
-    while b1 > a:
-        b0 = stretch_back(offsets, a, b1, capacity(win))
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], 0, samples, True)
-        dos = pair_dosages(haps_local, first, second, lo - site_base, offsets[b1] - site_base)
-        for s in prange(samples):
-            R = np.empty(founders)
-            e = np.empty(7)
-            row = out[b1 - a, s].copy()
-            for b in range(b1 - 1, b0 - 1, -1):
-                backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
-                scale[b - a, s] = normalise(row)
-                out[b - a, s] = row
-        b1 = b0
+    out, _, scale = _backward_chain_impl(
+        haps_local, site_base, win, offsets, end, np.empty((0, 0)), gperm, a, c, False
+    )
     return out, scale
 
 
-@kernel(overloads=overloads_for(__name__, "update_messages"), cache=True, parallel=True, nogil=True)
-def update_messages(haps, win, offsets, changed, fwd, bwd, fscale, bscale, backward_known, s0, s1):
-    """messages() of the current panel (haps) for the samples [s0, s1), in place on those of an
-    earlier panel whose alleles differ only on the blocks where changed[b]: fwd, fscale always,
-    bwd, bscale when backward_known (otherwise every block is computed into them; bwd[B] must
-    hold zeros).
-
-    A block's forward step reads only the message at its start and the block's alleles, so a
-    sample's messages over an unchanged block whose start message is unchanged are the earlier
-    ones. Per sample, a block is recomputed (messages()' recursion from the stored start message)
-    only if it changed or its start message did; a recomputed end message that equals the earlier
-    one ends the run. Likewise backwards. Bitwise messages() of the current panel. Only the
-    segments it recomputes are covered."""
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _update_messages_impl(haps, win, offsets, changed, fwd, bwd, fcnt, bcnt, fscale, bscale, backward_known, s0, s1, use_lex):
+    """Shared plain/lex incremental message update over samples ``[s0, s1)``."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
@@ -510,18 +383,27 @@ def update_messages(haps, win, offsets, changed, fwd, bwd, fscale, bscale, backw
         dos = pair_dosages(haps, first, second, lo, offsets[b1])
         for s in prange(s0, s1):
             row = np.empty(states)
+            cnt = np.empty(states if use_lex else 0)
             R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
             e = np.empty(7)
             for b in range(b0, b1):
                 if not (dirty[s - s0] or changed[b]):
                     continue
                 row[:] = fwd[b, s]
-                forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                if use_lex:
+                    cnt[:] = fcnt[b, s]
+                    forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    forward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
                 fscale[b, s] = normalise(row)
                 same = True
                 for q in range(states):
                     same = same and row[q] == fwd[b + 1, s, q]
                     fwd[b + 1, s, q] = row[q]
+                    if use_lex:
+                        same = same and cnt[q] == fcnt[b + 1, s, q]
+                        fcnt[b + 1, s, q] = cnt[q]
                 dirty[s - s0] = not same
     dirty[:] = not backward_known
     for t in range(len(bounds) - 2, -1, -1):
@@ -533,83 +415,51 @@ def update_messages(haps, win, offsets, changed, fwd, bwd, fscale, bscale, backw
         dos = pair_dosages(haps, first, second, lo, offsets[b1])
         for s in prange(s0, s1):
             row = np.empty(states)
+            cnt = np.empty(states if use_lex else 0)
             R = np.empty(founders)
+            Rc = np.empty(founders if use_lex else 0)
             e = np.empty(7)
             for b in range(b1 - 1, b0 - 1, -1):
                 if not (dirty[s - s0] or changed[b]):
                     continue
                 row[:] = bwd[b + 1, s]
-                backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
+                if use_lex:
+                    cnt[:] = bcnt[b + 1, s]
+                    backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
+                else:
+                    backward_sites(row, dos, lo, win, s, offsets[b], offsets[b + 1], R, e)
                 bscale[b, s] = normalise(row)
                 same = backward_known
                 for q in range(states):
                     same = same and row[q] == bwd[b, s, q]
                     bwd[b, s, q] = row[q]
+                    if use_lex:
+                        same = same and cnt[q] == bcnt[b, s, q]
+                        bcnt[b, s, q] = cnt[q]
                 dirty[s - s0] = not same
 
 
-@kernel(overloads=overloads_for(__name__, "update_messages_lex"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "update_messages"), cache=True, nogil=True)
+def update_messages(haps, win, offsets, changed, fwd, bwd, fscale, bscale, backward_known, s0, s1):
+    """messages() of the current panel (haps) for the samples [s0, s1), in place on those of an
+    earlier panel whose alleles differ only on the blocks where changed[b]: fwd, fscale always,
+    bwd, bscale when backward_known (otherwise every block is computed into them; bwd[B] must
+    hold zeros).
+
+    Bitwise messages() of the current panel. Only the segments it recomputes are covered."""
+    empty = np.empty((0, 0, 0))
+    _update_messages_impl(
+        haps, win, offsets, changed, fwd, bwd, empty, empty, fscale, bscale, backward_known, s0, s1, False
+    )
+
+
+@kernel(overloads=overloads_for(__name__, "update_messages_lex"), cache=True, nogil=True)
 def update_messages_lex(haps, win, offsets, changed, fwd, bwd, fcnt, bcnt, fscale, bscale, backward_known, s0, s1):
     """update_messages() for messages_lex(): the messages and their switch costs (a run ends where
     both equal the earlier ones), samples [s0, s1). Bitwise messages_lex() of the current panel."""
-    founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
-    bounds = segments(offsets, states, capacity(win))
-    dirty = np.zeros(s1 - s0, np.bool_)
-    for t in range(len(bounds) - 1):
-        b0, b1 = bounds[t], bounds[t + 1]
-        if not (dirty.any() or changed[b0:b1].any()):
-            continue
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], s0, s1, False)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(s0, s1):
-            row = np.empty(states)
-            cnt = np.empty(states)
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            for b in range(b0, b1):
-                if not (dirty[s - s0] or changed[b]):
-                    continue
-                row[:] = fwd[b, s]
-                cnt[:] = fcnt[b, s]
-                forward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                fscale[b, s] = normalise(row)
-                same = True
-                for q in range(states):
-                    same = same and row[q] == fwd[b + 1, s, q] and cnt[q] == fcnt[b + 1, s, q]
-                    fwd[b + 1, s, q] = row[q]
-                    fcnt[b + 1, s, q] = cnt[q]
-                dirty[s - s0] = not same
-    dirty[:] = not backward_known
-    for t in range(len(bounds) - 2, -1, -1):
-        b0, b1 = bounds[t], bounds[t + 1]
-        if not (dirty.any() or changed[b0:b1].any()):
-            continue
-        lo = offsets[b0]
-        cover(win, lo, offsets[b1], s0, s1, True)
-        dos = pair_dosages(haps, first, second, lo, offsets[b1])
-        for s in prange(s0, s1):
-            row = np.empty(states)
-            cnt = np.empty(states)
-            R = np.empty(founders)
-            Rc = np.empty(founders)
-            e = np.empty(7)
-            for b in range(b1 - 1, b0 - 1, -1):
-                if not (dirty[s - s0] or changed[b]):
-                    continue
-                row[:] = bwd[b + 1, s]
-                cnt[:] = bcnt[b + 1, s]
-                backward_sites_lex(row, cnt, dos, lo, win, s, offsets[b], offsets[b + 1], R, Rc, e)
-                bscale[b, s] = normalise(row)
-                same = backward_known
-                for q in range(states):
-                    same = same and row[q] == bwd[b, s, q] and cnt[q] == bcnt[b, s, q]
-                    bwd[b, s, q] = row[q]
-                    bcnt[b, s, q] = cnt[q]
-                dirty[s - s0] = not same
+    _update_messages_impl(
+        haps, win, offsets, changed, fwd, bwd, fcnt, bcnt, fscale, bscale, backward_known, s0, s1, True
+    )
 
 
 __all__ = [

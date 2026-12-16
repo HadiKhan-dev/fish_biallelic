@@ -1,34 +1,40 @@
-"""Append-only checkpoint containers (container format 1).
+"""Append-only checkpoint containers (container format 2).
 
 A container is one file holding a sequence of immutable records, each a key and one encoded payload
 (store.codec). Committed bytes are never modified: a newer record supersedes an older one with the same key
 (the latest complete record wins). Layout: a file header (magic, format version, kind, name, file identity, CRC),
 then single records of
 
-    header   magic (HRCKREC1), sequence, written time, stored and decoded payload bytes, payload layout,
+    header   magic (HRCKREC2), sequence, written time, stored and decoded payload bytes, payload layout,
              record identity, key, header CRC
     payload  store.codec payload
-    trailer  magic, sequence, record length, header CRC, trailer CRC
+    trailer  magic (HRCKEND2), sequence, record length, header CRC, whole-record CRC, trailer CRC
 
-or atomic multi-record batch records (for multi-item ``put_many``) of
+or atomic multi-record batch records (for multi-item ``put_many`` and group commit) of
 
-    header   magic (HRCKBAT1), base sequence, written time, total stored bytes, TOC offset, item count,
+    header   magic (HRCKBAT2), base sequence, written time, total stored bytes, TOC offset, item count,
              TOC CRC, header CRC (fixed 52 bytes)
     payload  concatenated store.codec payloads for all M items, followed by a CRC-checked TOC table
-    trailer  magic, final sequence (base + M - 1), record length, header CRC, trailer CRC
+    trailer  magic (HRCKEND2), final sequence (base + M - 1), record length, header CRC, whole-record CRC,
+             trailer CRC
 
-A single or batch record is valid only once its trailer and single validating header are complete. An interruption
-can leave an unacknowledged suffix: readers ignore it, and the next writer truncates it (with one warning) before
-appending.
+A single or batch record is valid only once its header, payload (and TOC), and trailer are complete and pass
+both structural and whole-record CRC32 verification. Under the single-``fdatasync`` commit rule, a truncated
+suffix with a missing or CRC-invalid header or trailer is ignored by readers and truncated (with one warning)
+by the next writer before appending. A record whose header and trailer are both intact and CRC-valid but
+whose payload or TOC CRC fails is rejected with ``ValueError`` rather than silently truncated (prioritising
+corruption detection over discarding an out-of-order pre-``fdatasync`` write where header and trailer
+persisted before an interior payload block; lockless readers retry once after a shared ``flock`` handshake
+in case a concurrent multi-RPC filesystem write was observed mid-flight).
 
 Appends are serialised by a per-process thread lock plus ``flock`` on the file (coherent across nodes on a shared
 filesystem whose locks are cluster-wide), so threads, processes and nodes may append to one file. Inside the lock a
 writer refreshes its index to the end of data as reads see it (a size attribute may lag another node's append),
-truncates a torn tail, and appends its pre-encoded record or batch. The payload (and TOC, for batches) plus trailer
-fsync precedes the single validating header; the final header fsync completes before the append lock and ``flock``
-are released and before the in-process index is updated. Every publisher waits for a sync covering its header before
-returning. Readers take no lock: they index complete records only, by scanning record headers, batch TOCs and
-trailers (never payloads), and refresh incrementally from the last indexed end. Indexes are cached per process.
+truncates a torn tail, and writes its pre-encoded, pre-checksummed record or batch sequentially (single ``pwritev``
+for in-memory payloads) followed by a single ``fdatasync`` before the append lock and ``flock`` are released and
+before the in-process index is updated. Every publisher waits for a sync covering its record before returning.
+Readers take no lock: they index complete, CRC-verified records only and refresh incrementally from the last
+indexed end. Indexes are cached per process.
 """
 
 from __future__ import annotations
@@ -37,7 +43,6 @@ import fcntl
 import io
 import json
 import os
-import shutil
 import struct
 import tempfile
 import threading
@@ -52,7 +57,7 @@ from typing import Any
 from . import codec
 from .identity import canonical_json
 
-CONTAINER_VERSION = 1
+CONTAINER_VERSION = 2
 
 CONTAINER_KINDS = ("run", "contig")
 
@@ -63,24 +68,33 @@ _FILE_HEADER = struct.Struct("<8sHB16sH")
 
 # Record header: magic, sequence, written (UNIX seconds), stored payload bytes, decoded bytes, metadata offset
 # (from the payload start), buffer count, record identity, key length; then the UTF-8 key and a CRC32.
-_RECORD_MAGIC = b"HRCKREC1"
+_RECORD_MAGIC = b"HRCKREC2"
 _RECORD = struct.Struct("<8sQdQQQQ16sH")
 
 # Batch record header (atomic multi-record appends): magic, base sequence, written (UNIX seconds), total stored
 # bytes (all item payloads + TOC), TOC offset from batch payload start, item count (>= 2), TOC CRC32; then a
 # header CRC32 (fixed 52 bytes total).
-_BATCH_MAGIC = b"HRCKBAT1"
+_BATCH_MAGIC = b"HRCKBAT2"
 _BATCH = struct.Struct("<8sQdQQII")
 # Batch TOC entry: payload offset relative to batch payload start, stored bytes, decoded bytes, metadata offset
 # (from item payload start), buffer count, record identity, key length; then the UTF-8 key.
 _BATCH_ITEM = struct.Struct("<QQQQQ16sH")
 
-# Trailer: magic, sequence (record seq or batch last seq), record length, header CRC; then its own CRC32.
-_TRAILER_MAGIC = b"HRCKEND1"
-_TRAILER = struct.Struct("<8sQQI")
+# Trailer: magic, sequence (record seq or batch last seq), record length, header CRC, whole-record CRC32
+# (covering header + header CRC + payload [+ TOC]); then its own CRC32.
+_TRAILER_MAGIC = b"HRCKEND2"
+_TRAILER = struct.Struct("<8sQQII")
 
 _U32 = struct.Struct("<I")
 _BATCH_HEADER_SIZE = _BATCH.size + _U32.size
+_TRAILER_SIZE = _TRAILER.size + _U32.size
+_CRC_CHUNK = 256 << 10
+_SC_IOV_MAX = (
+    os.sysconf("SC_IOV_MAX")
+    if hasattr(os, "sysconf") and "SC_IOV_MAX" in os.sysconf_names
+    else 1024
+)
+_IOV_MAX = min(1024, _SC_IOV_MAX) if _SC_IOV_MAX > 0 else 1024
 
 # Positional reads while indexing start small and double up to the cap while records are tightly packed;
 # jumping across payloads larger than _SCAN_GROW_AHEAD resets to the small window so scans avoid pulling
@@ -106,14 +120,91 @@ _SPOOL_BYTES = 64 << 20  # an encoded record stays in memory up to this size bef
 _COPY_BYTES = 16 << 20
 
 
+_CRC32_POWERS: tuple[tuple[int, ...], ...] = ()
+
+
+def _gf2_matrix_times(mat: list[int] | tuple[int, ...], vec: int) -> int:
+    acc = 0
+    i = 0
+    while vec:
+        if vec & 1:
+            acc ^= mat[i]
+        vec >>= 1
+        i += 1
+    return acc
+
+
+def _crc32_combine(crc1: int, crc2: int, len2: int) -> int:
+    """Return crc32(a + b) from crc32(a), crc32(b) and len(b) without re-reading ``a`` or ``b``."""
+    global _CRC32_POWERS
+    if len2 <= 0:
+        return crc1 & 0xFFFFFFFF
+    powers = _CRC32_POWERS
+    if not powers:
+        mat = [0xEDB88320] + [1 << i for i in range(31)]
+        for _ in range(3):
+            mat = [_gf2_matrix_times(mat, row) for row in mat]
+        built: list[tuple[int, ...]] = []
+        for _ in range(62):
+            built.append(tuple(mat))
+            mat = [_gf2_matrix_times(mat, row) for row in mat]
+        powers = _CRC32_POWERS = tuple(built)
+    bit = 0
+    while len2:
+        if len2 & 1:
+            crc1 = _gf2_matrix_times(powers[bit], crc1)
+        len2 >>= 1
+        bit += 1
+    return (crc1 ^ crc2) & 0xFFFFFFFF
+
+
+def _spool_crc(spool: Any) -> tuple[int, int]:
+    """Return ``(stored_bytes, crc32)`` for an encoded ``SpooledTemporaryFile`` or ``BytesIO``."""
+    if not getattr(spool, "_rolled", False):
+        raw = getattr(spool, "_file", spool)
+        with raw.getbuffer() as view:
+            return len(view), zlib.crc32(view)
+    spool.seek(0)
+    total = 0
+    crc = 0
+    while chunk := spool.read(_CRC_CHUNK):
+        total += len(chunk)
+        crc = zlib.crc32(chunk, crc)
+    return total, crc
+
+
+def _crc32_range(window: _Window, offset: int, count: int, crc: int = 0) -> int | None:
+    """Return CRC32 over ``[offset, offset + count)`` seeded with ``crc``, or None on unexpected EOF."""
+    if count == 0:
+        return crc if offset <= window.size else None
+    if offset + count > window.size:
+        return None
+    rel = offset - window.start
+    if rel >= 0 and rel + count <= len(window.data):
+        with memoryview(window.data) as view:
+            return zlib.crc32(view[rel : rel + count], crc)
+    pos = offset
+    remaining = count
+    while remaining:
+        chunk = os.pread(window.fd, min(_CRC_CHUNK, remaining), pos)
+        if not chunk:
+            return None
+        crc = zlib.crc32(chunk, crc)
+        pos += len(chunk)
+        remaining -= len(chunk)
+    return crc
+
+
 @dataclass
 class Encoded:
-    """A record payload encoded before the append lock (Container.encode); offsets relative to its start."""
+    """A record payload encoded and checksummed before the append lock (CheckpointFile.encode)."""
 
     spool: Any
     metadata_offset: int
     n_buffers: int
     decoded: int
+    stored_bytes: int = 0
+    crc: int = 0
 
     def __enter__(self) -> Encoded:
         return self
@@ -328,21 +419,79 @@ class _Index:
         self.ctime_ns = 0
         self.mtime_ns = 0
         self.verified = True
+        self._from_fork = False
 
 
 _INDEXES: dict[str, _Index] = {}
 _INDEXES_GUARD = threading.Lock()
+_FORK_HELD: list[threading.Lock] = []
+_FORK_SKIP: set[str] = set()
+_FORK_IN_PROGRESS = False
 
 
-def _forget_indexes():
-    # A forked child must not inherit locks another thread may hold.
-    global _INDEXES_GUARD
+def _before_fork_indexes() -> None:
+    global _FORK_IN_PROGRESS
+    _INDEXES_GUARD.acquire()
+    _FORK_IN_PROGRESS = True
+    _FORK_HELD.clear()
+    _FORK_SKIP.clear()
+    for path, index in _INDEXES.items():
+        if index.lock.acquire(blocking=False):
+            _FORK_HELD.append(index.lock)
+        else:
+            _FORK_SKIP.add(path)
+
+
+def _after_fork_parent_indexes() -> None:
+    global _FORK_IN_PROGRESS
+    try:
+        for lock in _FORK_HELD:
+            lock.release()
+        _FORK_HELD.clear()
+        _FORK_SKIP.clear()
+        _FORK_IN_PROGRESS = False
+    finally:
+        _INDEXES_GUARD.release()
+
+
+def _forget_indexes() -> None:
+    # A forked child must not inherit locks another thread may hold. Retain consistent, verified
+    # committed-prefix snapshots with fresh locks so forked workers only scan/CRC bytes >= end
+    # after re-verifying (inode, file_identity, size >= end) on first refresh.
+    global _INDEXES_GUARD, _FORK_IN_PROGRESS
+    in_fork = _FORK_IN_PROGRESS
+    skip = set(_FORK_SKIP)
+    _FORK_HELD.clear()
+    _FORK_SKIP.clear()
+    _FORK_IN_PROGRESS = False
+    retained: dict[str, _Index] = {}
+    for path, index in list(_INDEXES.items()):
+        contended = (path in skip) if in_fork else index.lock.locked()
+        if not contended and index.verified and index.header is not None and index.end > 0:
+            fresh = _Index()
+            fresh.inode = index.inode
+            fresh.end = index.end
+            fresh.next_seq = index.next_seq
+            fresh.durable_end = 0
+            fresh.records = dict(index.records)
+            fresh.header = dict(index.header)
+            fresh.stat_size = index.stat_size
+            fresh.ctime_ns = index.ctime_ns
+            fresh.mtime_ns = index.mtime_ns
+            fresh.verified = True
+            fresh._from_fork = True
+            retained[path] = fresh
     _INDEXES.clear()
+    _INDEXES.update(retained)
     _INDEXES_GUARD = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_indexes)
+    os.register_at_fork(
+        before=_before_fork_indexes,
+        after_in_parent=_after_fork_parent_indexes,
+        after_in_child=_forget_indexes,
+    )
 
 
 def forget_index(path) -> None:
@@ -413,12 +562,15 @@ def _data_end(fd, start):
     the last byte the caller believes in, never taken from the attribute.
     """
     position = start - 1 if start else 0
-    count = len(os.pread(fd, _DATA_END_CHUNK, position))
+    span = _DATA_END_CHUNK
+    count = len(os.pread(fd, span, position))
     if start and not count:
         return None
     position += count
     while count:
-        count = len(os.pread(fd, _DATA_END_CHUNK, position))
+        if count == span and span < (4 << 20):
+            span = min(span * 2, 4 << 20)
+        count = len(os.pread(fd, span, position))
         position += count
     return position
 
@@ -435,8 +587,8 @@ def _read_file_identity(fd) -> str | None:
         parts.append(chunk)
         got += len(chunk)
     fixed = parts[0] if len(parts) == 1 else b"".join(parts)
-    magic, _version, _kind, file_identity, _name_length = _FILE_HEADER.unpack(fixed)
-    if magic != _FILE_MAGIC:
+    magic, version, _kind, file_identity, _name_length = _FILE_HEADER.unpack(fixed)
+    if magic != _FILE_MAGIC or version != CONTAINER_VERSION:
         return None
     return file_identity.hex()
 
@@ -458,7 +610,7 @@ def _parse_file_header(window, path):
     if magic != _FILE_MAGIC:
         raise ValueError(f"{path}: not a checkpoint container (bad magic)")
     if version != CONTAINER_VERSION:
-        raise ValueError(
+        raise CheckpointMismatch(
             f"{path}: checkpoint container format {version} is not supported by this release "
             f"(format {CONTAINER_VERSION}); use a new output root"
         )
@@ -490,13 +642,14 @@ def _parse_batch(window, offset, expected_seq, path, *, match_last_seq=False):
         return None
     batch_payload_start = offset + _BATCH_HEADER_SIZE
     trailer_offset = batch_payload_start + stored_total
-    trailer = window.read(trailer_offset, _TRAILER.size + _U32.size)
+    trailer = window.read(trailer_offset, _TRAILER_SIZE)
     if trailer is None:
         return None
-    end = trailer_offset + _TRAILER.size + _U32.size
+    end = trailer_offset + _TRAILER_SIZE
     last_seq = seq + count - 1
+    t_magic, t_seq, t_len, t_hcrc, record_crc = _TRAILER.unpack(trailer[: _TRAILER.size])
     if (
-        _TRAILER.unpack(trailer[: _TRAILER.size]) != (_TRAILER_MAGIC, last_seq, end - offset, header_crc)
+        (t_magic, t_seq, t_len, t_hcrc) != (_TRAILER_MAGIC, last_seq, end - offset, header_crc)
         or zlib.crc32(trailer[: _TRAILER.size]) != _U32.unpack(trailer[_TRAILER.size :])[0]
     ):
         return None
@@ -516,6 +669,11 @@ def _parse_batch(window, offset, expected_seq, path, *, match_last_seq=False):
     toc_bytes = window.read(batch_payload_start + toc_offset, toc_len)
     if toc_bytes is None or zlib.crc32(toc_bytes) != toc_crc:
         raise ValueError(f"{path}: corrupt checkpoint container (corrupt batch TOC at byte {offset})")
+    actual_crc = _crc32_range(window, batch_payload_start, stored_total, zlib.crc32(fixed[_BATCH.size :], header_crc))
+    if actual_crc is None:
+        return None
+    if actual_crc != record_crc:
+        raise ValueError(f"{path}: corrupt checkpoint container (record CRC mismatch at byte {offset})")
     infos = []
     pos = 0
     expected_rel = 0
@@ -587,12 +745,13 @@ def _parse_record(window, offset, expected_seq, path):
         return None
     payload_offset = offset + _RECORD.size + key_length + _U32.size
     trailer_offset = payload_offset + stored
-    trailer = window.read(trailer_offset, _TRAILER.size + _U32.size)
+    trailer = window.read(trailer_offset, _TRAILER_SIZE)
     if trailer is None:
         return None
-    end = trailer_offset + _TRAILER.size + _U32.size
+    end = trailer_offset + _TRAILER_SIZE
+    t_magic, t_seq, t_len, t_hcrc, record_crc = _TRAILER.unpack(trailer[: _TRAILER.size])
     if (
-        _TRAILER.unpack(trailer[: _TRAILER.size]) != (_TRAILER_MAGIC, seq, end - offset, header_crc)
+        (t_magic, t_seq, t_len, t_hcrc) != (_TRAILER_MAGIC, seq, end - offset, header_crc)
         or zlib.crc32(trailer[: _TRAILER.size]) != _U32.unpack(trailer[_TRAILER.size :])[0]
     ):
         return None
@@ -600,6 +759,13 @@ def _parse_record(window, offset, expected_seq, path):
         raise ValueError(
             f"{path}: corrupt checkpoint container (record {seq} at byte {offset}, expected record {expected_seq})"
         )
+    if key_length < 1 or not (0 <= metadata_offset <= stored):
+        raise ValueError(f"{path}: corrupt checkpoint container (invalid record header at byte {offset})")
+    actual_crc = _crc32_range(window, payload_offset, stored, zlib.crc32(rest[key_length:], header_crc))
+    if actual_crc is None:
+        return None
+    if actual_crc != record_crc:
+        raise ValueError(f"{path}: corrupt checkpoint container (record CRC mismatch at byte {offset})")
     return RecordInfo(
         key=rest[:key_length].decode(),
         seq=seq,
@@ -640,119 +806,26 @@ def _scan(index, fd, size, path):
             return
 
 
-def _is_zero_padded_prefix(actual, expected):
-    """Whether ``actual`` is a prefix of ``expected`` followed by zero bytes."""
-    if len(actual) != len(expected):
-        return False
-    return any(actual == expected[:n] + bytes(len(expected) - n) for n in range(len(expected) + 1))
-
-
-def _eof_trailer(window, offset, size):
-    """Unpacked (seq, length, header_crc) if a valid trailer at EOF spans [offset, size), else None."""
-    trailer_size = _TRAILER.size + _U32.size
-    length = size - offset
-    if length <= _RECORD.size + _U32.size + trailer_size:
-        return None
-    tail = window.read(size - trailer_size, trailer_size)
-    if tail is None or len(tail) != trailer_size:
-        return None
-    end_magic, end_seq, rec_length, expected_crc = _TRAILER.unpack(tail[: -_U32.size])
-    if (
-        end_magic == _TRAILER_MAGIC
-        and rec_length == length
-        and zlib.crc32(tail[: -_U32.size]) == _U32.unpack(tail[-_U32.size :])[0]
-    ):
-        return end_seq, rec_length, expected_crc
-    return None
-
-
-def _torn_batch_prefix(window, offset, batch_hdr, end_seq, rec_length, expected_crc, expected_seq):
-    """Whether ``batch_hdr`` (52 bytes) is a zero-padded partial Phase-2 batch header for a durable trailer."""
-    trailer_size = _TRAILER.size + _U32.size
-    implied_stored = rec_length - _BATCH_HEADER_SIZE - trailer_size
-    if implied_stored <= 0:
-        return False
-    if end_seq < 2:
-        return False
-    if expected_seq is not None and not (
-        1 <= expected_seq < end_seq and end_seq - expected_seq + 1 <= 0xFFFFFFFF
-    ):
-        return False
-    min_count = (end_seq - expected_seq + 1) if expected_seq is not None else 2
-    if implied_stored < min_count * (_BATCH_ITEM.size + 1):
-        return False
-    magic_bytes = batch_hdr[: len(_BATCH_MAGIC)]
-    if magic_bytes != _BATCH_MAGIC:
-        return _is_zero_padded_prefix(magic_bytes, _BATCH_MAGIC) and not any(batch_hdr[len(_BATCH_MAGIC) :])
-    actual_crc = batch_hdr[_BATCH.size :]
-    expected_crc_bytes = _U32.pack(expected_crc)
-    if actual_crc == expected_crc_bytes:
-        # Intact header CRC on a batch with a valid trailer: committed corruption, not a torn write.
-        return False
-    _magic, seq, _written, stored_total, toc_offset, count, toc_crc = _BATCH.unpack(batch_hdr[: _BATCH.size])
-    if not any(batch_hdr[8:]):
-        return True
-    if not any(batch_hdr[16:]):
-        if expected_seq is not None:
-            return expected_seq < end_seq and _is_zero_padded_prefix(batch_hdr[8:16], struct.pack("<Q", expected_seq))
-        return seq < end_seq
-    if not (1 <= seq < end_seq) or (expected_seq is not None and seq != expected_seq):
-        return False
-    implied_count = end_seq - seq + 1
-    if implied_count < 2 or implied_count > 0xFFFFFFFF:
-        return False
-    if not any(batch_hdr[24:]):
-        return True
-    if not any(batch_hdr[32:]):
-        return _is_zero_padded_prefix(batch_hdr[24:32], struct.pack("<Q", implied_stored))
-    if stored_total != implied_stored:
-        return False
-    if not any(batch_hdr[40:]):
-        return 0 <= toc_offset < implied_stored
-    if not (0 <= toc_offset < implied_stored):
-        return False
-    if not any(batch_hdr[44:]):
-        return _is_zero_padded_prefix(batch_hdr[40:44], struct.pack("<I", implied_count))
-    if count != implied_count:
-        return False
-    toc_bytes = window.read(offset + _BATCH_HEADER_SIZE + toc_offset, implied_stored - toc_offset)
-    if toc_bytes is None:
-        return False
-    actual_toc_crc = zlib.crc32(toc_bytes)
-    if not any(actual_crc):
-        if _is_zero_padded_prefix(batch_hdr[44:48], _U32.pack(actual_toc_crc)):
-            if toc_crc == actual_toc_crc and zlib.crc32(batch_hdr[: _BATCH.size]) == expected_crc:
-                return True
-            return toc_crc != actual_toc_crc
-        return False
-    return (
-        toc_crc == actual_toc_crc
-        and zlib.crc32(batch_hdr[: _BATCH.size]) == expected_crc
-        and any(actual_crc == expected_crc_bytes[:n] + bytes(_U32.size - n) for n in range(1, _U32.size))
-    )
-
-
 def _has_valid_trailer_in(window, start, size):
     """Whether any CRC-valid committed trailer appears in [start, size)."""
-    trailer_size = _TRAILER.size + _U32.size
-    if size - start < trailer_size:
+    if size - start < _TRAILER_SIZE:
         return False
     chunk_step = 64 << 10
     pos = start
     while pos < size:
-        read_len = min(chunk_step + trailer_size, size - pos)
+        read_len = min(chunk_step + _TRAILER_SIZE, size - pos)
         buf = window.read(pos, read_len)
         if not buf:
             break
         idx = buf.find(_TRAILER_MAGIC)
         while idx >= 0:
-            candidate = buf[idx : idx + trailer_size]
-            if len(candidate) == trailer_size:
-                end_magic, end_seq, rec_length, _hdr_crc = _TRAILER.unpack(candidate[: -_U32.size])
+            candidate = buf[idx : idx + _TRAILER_SIZE]
+            if len(candidate) == _TRAILER_SIZE:
+                end_magic, end_seq, rec_length, _hdr_crc, _rec_crc = _TRAILER.unpack(candidate[: -_U32.size])
                 if (
                     end_magic == _TRAILER_MAGIC
                     and end_seq >= 1
-                    and rec_length >= _BATCH_HEADER_SIZE + trailer_size
+                    and rec_length >= _BATCH_HEADER_SIZE + _TRAILER_SIZE
                     and zlib.crc32(candidate[: -_U32.size]) == _U32.unpack(candidate[-_U32.size :])[0]
                 ):
                     return True
@@ -765,10 +838,9 @@ def _has_valid_trailer_in(window, start, size):
 
 def _all_zero_from(window, start, size):
     """Whether [start, size) is empty or contains only zero bytes."""
-    chunk_step = 64 << 10
     pos = start
     while pos < size:
-        buf = window.read(pos, min(chunk_step, size - pos))
+        buf = window.read(pos, min(64 << 10, size - pos))
         if buf is None or any(buf):
             return False
         pos += len(buf)
@@ -776,197 +848,87 @@ def _all_zero_from(window, start, size):
 
 
 def _torn(fd, offset, size, expected_seq=None):
-    """Whether the bytes from ``offset`` to EOF are an interrupted append.
+    """Whether [offset, size) is an interrupted Format-2 single-write append at EOF.
 
-    An append writes a zero header, the payload (plus TOC for a batch) and trailer, makes them durable and
-    only then writes the single validating header, so an interruption leaves a zero header, a trailing
-    incomplete record or batch header at EOF, a partially committed single or batch header backed by its
-    durable trailer, or a valid header whose trailer is missing/zero after a node crash. A damaged committed
-    header retains its complete CRC, and any mid-file corruption followed by an intact committed record is
-    refused.
+    Format-2 writes header, payload (plus TOC for batches) and trailer sequentially in one append before a
+    single fdatasync. An interruption leaves a truncated prefix (1..record_length-1 bytes) or an all-zero
+    unwritten tail/trailer at EOF; any corrupted committed header, trailer, or record followed by later bytes
+    is refused so committed data is never silently discarded.
     """
     window = _Window(fd, size)
-    tail_bytes = size - offset
-    trailer_size = _TRAILER.size + _U32.size
-    batch_hdr = window.read(offset, min(_BATCH_HEADER_SIZE, tail_bytes))
-    if batch_hdr is None:
+    tail = size - offset
+    head = window.read(offset, min(_RECORD.size, tail))
+    if head is None:
         return False
-    eof = _eof_trailer(window, offset, size)
-    if not any(batch_hdr):
-        if eof is not None:
-            if eof[0] < 2 or (expected_seq is not None and eof[0] == expected_seq):
-                fixed = window.read(offset, min(_RECORD.size, tail_bytes))
-                after_fixed = window.read(offset + _RECORD.size, 1 + _U32.size)
-                return fixed is not None and not any(fixed) and (after_fixed is None or not any(after_fixed))
+    if not any(head[: min(len(_RECORD_MAGIC), tail)]):
+        return _all_zero_from(window, offset, size)
+    if tail < len(_RECORD_MAGIC):
+        return head == _RECORD_MAGIC[:tail] or head == _BATCH_MAGIC[:tail]
+    magic = head[: len(_RECORD_MAGIC)]
+    if magic == _BATCH_MAGIC:
+        if tail < _BATCH_HEADER_SIZE:
             return True
-        return not _has_valid_trailer_in(window, offset + len(batch_hdr), size)
-    if len(batch_hdr) < _BATCH_HEADER_SIZE:
-        # A trailing incomplete fixed header at EOF (1 <= tail < _BATCH_HEADER_SIZE): must begin with
-        # a valid prefix (or zero-padded partial magic) of _RECORD_MAGIC or _BATCH_MAGIC.
-        magic_len = min(len(batch_hdr), len(_RECORD_MAGIC))
-        for magic_target in (_RECORD_MAGIC, _BATCH_MAGIC):
-            if batch_hdr[:magic_len] == magic_target[:magic_len]:
-                return True
-            if _is_zero_padded_prefix(batch_hdr[:magic_len], magic_target[:magic_len]) and not any(
-                batch_hdr[magic_len:]
-            ):
-                return True
-        return False
-
-    # Atomic batch record (_BATCH_MAGIC) torn-tail recovery.
-    if eof is not None and (
-        batch_hdr[: len(_BATCH_MAGIC)] == _BATCH_MAGIC
-        or (
-            _is_zero_padded_prefix(batch_hdr[: len(_BATCH_MAGIC)], _BATCH_MAGIC)
-            and not any(batch_hdr[len(_BATCH_MAGIC) :])
-        )
-    ):
-        if _torn_batch_prefix(window, offset, batch_hdr, *eof, expected_seq):
-            return True
-        if batch_hdr[: len(_BATCH_MAGIC)] == _BATCH_MAGIC:
+        hdr = head[:_BATCH_HEADER_SIZE]
+        if zlib.crc32(hdr[: _BATCH.size]) != _U32.unpack(hdr[_BATCH.size :])[0]:
             return False
-    if batch_hdr[: len(_BATCH_MAGIC)] == _BATCH_MAGIC:
-        _magic, _seq, _written, stored_total, _toc_offset, _count, _toc_crc = _BATCH.unpack(batch_hdr[: _BATCH.size])
+        _m, seq, _w, stored_total, toc_offset, count, _toc_crc = _BATCH.unpack(hdr[: _BATCH.size])
+        if seq < 1 or count < 2 or toc_offset > stored_total or (expected_seq is not None and seq != expected_seq):
+            return False
         trailer_offset = offset + _BATCH_HEADER_SIZE + stored_total
-        if stored_total > 0 and trailer_offset < size:
-            tail = window.read(trailer_offset, trailer_size)
-            if tail is not None and len(tail) == trailer_size:
-                end_magic, end_seq, rec_length, expected_crc = _TRAILER.unpack(tail[: -_U32.size])
-                if (
-                    end_magic == _TRAILER_MAGIC
-                    and rec_length == _BATCH_HEADER_SIZE + stored_total + trailer_size
-                    and zlib.crc32(tail[: -_U32.size]) == _U32.unpack(tail[-_U32.size :])[0]
-                ):
-                    following = trailer_offset + trailer_size
-                    if following < size:
-                        follow = window.read(following, min(_BATCH_HEADER_SIZE, size - following))
-                        if follow is None or any(follow):
-                            # A later nonzero header follows a successful payload sync,
-                            # which also made this header durable: this is corruption.
-                            return False
-                    return _torn_batch_prefix(
-                        window, offset, batch_hdr, end_seq, rec_length, expected_crc, expected_seq
-                    )
-        if zlib.crc32(batch_hdr[: _BATCH.size]) != _U32.unpack(batch_hdr[_BATCH.size :])[0]:
-            return False
-        trailer = window.read(trailer_offset, trailer_size)
-        if trailer is None:
+    elif magic == _RECORD_MAGIC:
+        if tail < _RECORD.size:
             return True
-        return not any(trailer) and _all_zero_from(window, trailer_offset + trailer_size, size)
-
-    # Single-record (_RECORD_MAGIC) torn-tail recovery.
-    fixed = window.read(offset, min(_RECORD.size, tail_bytes))
-    if fixed is None:
-        return False
-    if len(fixed) < _RECORD.size:
-        # A trailing incomplete single-record fixed header at EOF (52 <= tail < _RECORD.size).
-        if fixed[: len(_RECORD_MAGIC)] == _RECORD_MAGIC:
-            return True
-        return _is_zero_padded_prefix(fixed[: len(_RECORD_MAGIC)], _RECORD_MAGIC) and not any(
-            fixed[len(_RECORD_MAGIC) :]
-        )
-    magic, seq, _, stored, _decoded, _metadata, _buffers, _identity, key_length = _RECORD.unpack(fixed)
-    # Partial header prefix (bytes 1..32, before decoded/identity/key_length are written) overwritten
-    # onto a pre-zeroed header whose payload and trailer are already durable at EOF.
-    if eof is not None and not any(fixed[32:]):
-        end_seq, _rec_length, _expected_crc = eof
-        after_fixed = window.read(offset + _RECORD.size, 1 + _U32.size)
-        if after_fixed is not None and not any(after_fixed):
-            magic_bytes = fixed[: len(_RECORD_MAGIC)]
-            if magic_bytes != _RECORD_MAGIC:
-                if _is_zero_padded_prefix(magic_bytes, _RECORD_MAGIC) and not any(fixed[len(_RECORD_MAGIC) :]):
-                    return True
-            else:
-                seq_bytes = struct.pack("<Q", end_seq)
-                if fixed[8:16] == seq_bytes or (
-                    not any(fixed[16:]) and _is_zero_padded_prefix(fixed[8:16], seq_bytes)
-                ):
-                    return True
-    # A partial header's durable trailer witnesses its length/sequence/CRC.
-    # A later appender may have begun before this header's final sync, so that
-    # trailer need not be at EOF. Its possible positions span only the key limit.
-    # A complete stored CRC must never make ordinary header corruption truncatable.
-    first = offset + _RECORD.size + _U32.size + stored
-    if magic == _RECORD_MAGIC and stored > 0 and first < size:
-        candidates = window.read(first, min(_MAX_KEY_BYTES + trailer_size, size - first))
-        position = candidates.find(_TRAILER_MAGIC)
-        while position >= 0:
-            tail = candidates[position : position + trailer_size]
-            header_size = first + position - offset - stored
-            if len(tail) == trailer_size:
-                end_magic, end_seq, length, expected_crc = _TRAILER.unpack(tail[: -_U32.size])
-                if (
-                    end_magic == _TRAILER_MAGIC
-                    and end_seq == seq
-                    and length == header_size + stored + trailer_size
-                    and zlib.crc32(tail[: -_U32.size]) == _U32.unpack(tail[-_U32.size :])[0]
-                    and _RECORD.size + _U32.size < header_size <= _RECORD.size + _MAX_KEY_BYTES + _U32.size
-                ):
-                    header = window.read(offset, header_size)
-                    expected = _U32.pack(expected_crc)
-                    actual = header[-_U32.size :]
-                    if actual == expected:
-                        # Intact header CRC on a record with a valid trailer: committed header corruption, not a torn write.
-                        return False
-                    implied_key_length = header_size - _RECORD.size - _U32.size
-                    fixed_key_prefix = (
-                        not any(header[_RECORD.size :])
-                        and _is_zero_padded_prefix(
-                            fixed[_RECORD.size - 2 : _RECORD.size], struct.pack("<H", implied_key_length)
-                        )
-                    )
-                    key_or_crc_prefix = key_length == implied_key_length and (
-                        not any(actual) or zlib.crc32(header[: -_U32.size]) == expected_crc
-                    )
-                    if (fixed_key_prefix or key_or_crc_prefix) and any(
-                        actual == expected[:n] + bytes(_U32.size - n) for n in range(_U32.size)
-                    ):
-                        following = first + position + trailer_size
-                        if following < size:
-                            follow = window.read(following, min(_BATCH_HEADER_SIZE, size - following))
-                            if follow is None or any(follow):
-                                # A later nonzero header follows a successful payload sync,
-                                # which also made this header durable: this is corruption.
-                                return False
-                        return True
-            position = candidates.find(_TRAILER_MAGIC, position + 1)
-    rest = window.read(offset + _RECORD.size, key_length + _U32.size)
-    if fixed[:8] == _RECORD_MAGIC and rest is None:
-        # Trailing incomplete record header truncated inside the key or header CRC at EOF.
-        # Refuse if any valid committed trailer exists in the remaining tail (e.g. corrupted key_length).
-        if not (1 <= key_length <= _MAX_KEY_BYTES and stored > 0 and eof is None):
+        _m, seq, _w, stored_total, _dec, _meta, _nbuf, _ident, key_len = _RECORD.unpack(head)
+        if seq < 1 or not (1 <= key_len <= _MAX_KEY_BYTES) or (expected_seq is not None and seq != expected_seq):
             return False
-        tail_chunk = window.read(offset + _RECORD.size, size - (offset + _RECORD.size))
-        if tail_chunk is not None:
-            pos = tail_chunk.find(_TRAILER_MAGIC)
-            while pos >= 0:
-                candidate = tail_chunk[pos : pos + trailer_size]
-                if (
-                    len(candidate) == trailer_size
-                    and zlib.crc32(candidate[: -_U32.size]) == _U32.unpack(candidate[-_U32.size :])[0]
-                ):
-                    return False
-                pos = tail_chunk.find(_TRAILER_MAGIC, pos + 1)
-        return True
-    if (
-        fixed[:8] != _RECORD_MAGIC
-        or rest is None
-        or zlib.crc32(fixed + rest[:key_length]) != _U32.unpack(rest[key_length:])[0]
-    ):
+        rest = window.read(offset + _RECORD.size, key_len + _U32.size)
+        if rest is None:
+            # Truncated inside key or header CRC at EOF; refuse if a valid committed trailer lies ahead
+            # (e.g. a corrupted key_length pointing past EOF).
+            return not _has_valid_trailer_in(window, offset + _RECORD.size, size)
+        if zlib.crc32(head + rest[:key_len]) != _U32.unpack(rest[key_len:])[0]:
+            return False
+        trailer_offset = offset + _RECORD.size + key_len + _U32.size + stored_total
+    else:
         return False
-    trailer_offset = offset + _RECORD.size + key_length + _U32.size + stored
-    trailer = window.read(trailer_offset, trailer_size)
-    if trailer is None:
+    record_end = trailer_offset + _TRAILER_SIZE
+    if record_end > size:
         return True
-    return not any(trailer) and _all_zero_from(window, trailer_offset + trailer_size, size)
+    return record_end == size and _all_zero_from(window, trailer_offset, size)
 
 
 def _pwrite_all(fd, data, offset):
     view = memoryview(data)
     while view:
         written = os.pwrite(fd, view, offset)
+        if written <= 0:
+            raise OSError("short write to checkpoint container")
         view = view[written:]
         offset += written
+    return offset
+
+
+def _pwritev_all(fd, buffers, offset):
+    pending = [memoryview(b).cast("B") for b in buffers if len(b)]
+    idx = 0
+    try:
+        while idx < len(pending):
+            written = os.pwritev(fd, pending[idx : idx + _IOV_MAX], offset)
+            if written <= 0:
+                raise OSError("short write to checkpoint container")
+            offset += written
+            while idx < len(pending) and written >= len(pending[idx]):
+                written -= len(pending[idx])
+                pending[idx].release()
+                idx += 1
+            if written and idx < len(pending):
+                prev = pending[idx]
+                pending[idx] = prev[written:]
+                prev.release()
+    finally:
+        for view in pending[idx:]:
+            view.release()
+    return offset
 
 
 class CheckpointFile:
@@ -1053,6 +1015,7 @@ class CheckpointFile:
         if file_id != index.inode or (fd is not None and not index.verified):
             index.reset(file_id)
 
+        from_fork = index._from_fork
         opened = None
         try:
             if index.header is not None:
@@ -1060,12 +1023,19 @@ class CheckpointFile:
                     if _read_file_identity(fd) != index.header["identity"]:
                         index.reset(file_id)
                 elif (
-                    status.st_size != index.stat_size
+                    from_fork
+                    or status.st_size != index.stat_size
                     or status.st_ctime_ns != index.ctime_ns
                     or status.st_mtime_ns != index.mtime_ns
                 ):
                     opened = open(self.path, "rb")
                     if _read_file_identity(opened.fileno()) != index.header["identity"]:
+                        index.reset(file_id)
+                    elif (
+                        status.st_size < index.end
+                        and index.end > 0
+                        and not os.pread(opened.fileno(), 1, index.end - 1)
+                    ):
                         index.reset(file_id)
 
             size = max(status.st_size, index.end)
@@ -1075,21 +1045,37 @@ class CheckpointFile:
                     # The attribute is ahead of the data: another node has just discarded a torn tail.
                     end = _data_end(fd, index.end)
                 if end is None:
-                    raise ValueError(
-                        f"{self.path}: checkpoint container is shorter than its indexed records "
-                        f"(indexed to byte {index.end}); refusing to continue"
-                    )
+                    if from_fork:
+                        index.reset(file_id)
+                        end = _data_end(fd, 0) or 0
+                    else:
+                        raise ValueError(
+                            f"{self.path}: checkpoint container is shorter than its indexed records "
+                            f"(indexed to byte {index.end}); refusing to continue"
+                        )
                 size = end
                 if size == 0:
                     raise ValueError(f"{self.path}: not a checkpoint container (empty file)")
             elif size == 0:
+                index._from_fork = False
                 return 0
+            index._from_fork = False
 
             if size > index.end:
                 if fd is None:
                     if opened is None:
                         opened = open(self.path, "rb")
-                    _scan(index, opened.fileno(), size, self.path)
+                    try:
+                        _scan(index, opened.fileno(), size, self.path)
+                    except ValueError as err:
+                        if "record CRC mismatch" not in str(err) and "corrupt batch TOC" not in str(err):
+                            raise
+                        # Retry once after synchronizing with any concurrent writer's LOCK_EX (multi-RPC NFS/Lustre).
+                        fcntl.flock(opened.fileno(), fcntl.LOCK_SH)
+                        fcntl.flock(opened.fileno(), fcntl.LOCK_UN)
+                        status = os.fstat(opened.fileno())
+                        size = max(status.st_size, index.end)
+                        _scan(index, opened.fileno(), size, self.path)
                 else:
                     _scan(index, fd, size, self.path)
             index.stat_size = max(status.st_size, index.end)
@@ -1231,10 +1217,11 @@ class CheckpointFile:
         spool = tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES, mode="w+b")
         try:
             metadata_offset, n_buffers, decoded = codec.encode(spool, payload, nthreads, clevel)
+            stored_bytes, crc = _spool_crc(spool)
         except BaseException:
             spool.close()
             raise
-        return Encoded(spool, metadata_offset, n_buffers, decoded)
+        return Encoded(spool, metadata_offset, n_buffers, decoded, stored_bytes, crc)
 
     def _prepare_physical_key(self, key: str) -> str:
         phys = self.physical_key(key) if hasattr(self, "physical_key") else str(key)
@@ -1255,9 +1242,8 @@ class CheckpointFile:
     def put_many(self, items, *, nthreads=None, clevel=None) -> tuple[RecordInfo, ...]:
         """Append a batch of ``(key, payload)`` records under one append lock, ``flock`` and durable sync.
 
-        Payloads are encoded outside the lock; all payloads and trailers are flushed and synced before any
-        validating header is written, and the in-process index is updated atomically only after the final
-        header ``_sync`` succeeds.
+        Payloads are encoded and checksummed outside the lock; the batch frame (header, payloads, TOC, and
+        whole-record-CRC trailer) is written sequentially and synced once before the in-process index is updated.
         """
         entries = tuple(items)
         if not entries:
@@ -1299,8 +1285,7 @@ class CheckpointFile:
 
     @staticmethod
     def _encoded_size(encoded: Encoded) -> int:
-        encoded.spool.seek(0, os.SEEK_END)
-        return encoded.spool.tell()
+        return encoded.stored_bytes
 
     def _gc_prefix(self) -> tuple[str, str]:
         directory, basename = os.path.split(self.path)
@@ -1371,7 +1356,14 @@ class CheckpointFile:
             raw_slice = data[pos:end_pos]
             pos = end_pos
             total_payload += raw_len
-            entries.append((logical_key, phys_key, identity, Encoded(io.BytesIO(raw_slice), meta_off, n_buffers, decoded)))
+            entries.append(
+                (
+                    logical_key,
+                    phys_key,
+                    identity,
+                    Encoded(io.BytesIO(raw_slice), meta_off, n_buffers, decoded, raw_len, zlib.crc32(raw_slice)),
+                )
+            )
         return check_derivations, tuple(entries), total_payload
 
     @staticmethod
@@ -1815,9 +1807,8 @@ class CheckpointFile:
     def _append_lock(self):
         """Yield a current, recovered index under append locks; make successful publications durable before unlock.
 
-        Payload durability precedes the header inside the lock, and header durability
-        (``_sync``) completes before ``flock`` and ``append_lock`` are released so no
-        other node can observe an unsynced header or overwrite its bytes.
+        Each Format-2 frame is written sequentially and synced once (``_sync``) before ``flock`` and
+        ``append_lock`` are released so no other node can observe an unsynced commit or overwrite its bytes.
         Duplicate publications also sync if needed before returning.
         """
         index = _index(self.path)
@@ -1861,6 +1852,42 @@ class CheckpointFile:
             if index.inode == inode:
                 index.durable_end = max(index.durable_end, covered)
 
+    @staticmethod
+    def _write_frame(
+        fd: int,
+        offset: int,
+        header_full: bytes,
+        encoded_items: list[tuple[bytes, Encoded]],
+        toc_bytes: bytes,
+        trailer_full: bytes,
+    ) -> None:
+        """Write a Format-2 frame sequentially (single ``pwritev`` when all payloads are in memory; trailer last)."""
+        if hasattr(os, "pwritev") and all(not getattr(enc.spool, "_rolled", False) for _, enc in encoded_items):
+            with ExitStack() as views:
+                parts: list[Any] = [header_full]
+                for _, enc in encoded_items:
+                    raw = getattr(enc.spool, "_file", enc.spool)
+                    parts.append(views.enter_context(raw.getbuffer()))
+                if toc_bytes:
+                    parts.append(toc_bytes)
+                parts.append(trailer_full)
+                _pwritev_all(fd, parts, offset)
+            return
+        pos = _pwrite_all(fd, header_full, offset)
+        for _, enc in encoded_items:
+            spool = enc.spool
+            if not getattr(spool, "_rolled", False):
+                raw = getattr(spool, "_file", spool)
+                with raw.getbuffer() as view:
+                    pos = _pwrite_all(fd, view, pos)
+            else:
+                spool.seek(0)
+                while chunk := spool.read(_COPY_BYTES):
+                    pos = _pwrite_all(fd, chunk, pos)
+        if toc_bytes:
+            pos = _pwrite_all(fd, toc_bytes, pos)
+        _pwrite_all(fd, trailer_full, pos)
+
     def _append_records(self, fd, index, items, nthreads, clevel) -> tuple[RecordInfo, ...]:
         if not items:
             return ()
@@ -1870,153 +1897,120 @@ class CheckpointFile:
             if not key_bytes or len(key_bytes) > _MAX_KEY_BYTES:
                 raise ValueError(f"invalid checkpoint record key: {key!r}")
             prepared.append((key_bytes, payload))
-        nthreads = codec.cpu_threads(self.nthreads if nthreads is None else nthreads)
-        clevel = self.clevel if clevel is None else int(clevel)
-        # Fixed before anything is written: once the validating header is written, a reader thread of this
-        # process may index complete records and advance the index.
-        offset, seq = index.end, index.next_seq
-        if len(prepared) == 1:
-            key_bytes, payload = prepared[0]
-            with open(fd, "r+b", closefd=False) as handle:
+        count = len(prepared)
+        if count > 0xFFFFFFFF:
+            raise ValueError(f"checkpoint batch exceeds maximum item count ({count})")
+        with ExitStack() as stack:
+            encoded_items: list[tuple[bytes, Encoded]] = [
+                (
+                    key_bytes,
+                    payload
+                    if isinstance(payload, Encoded)
+                    else stack.enter_context(self.encode(payload, nthreads=nthreads, clevel=clevel)),
+                )
+                for key_bytes, payload in prepared
+            ]
+            # Fixed before anything is written: once the frame reaches the file, a reader thread of this
+            # process may index complete records and advance the index.
+            offset, seq = index.end, index.next_seq
+            written = time.time()
+            toc_bytes = b""
+            if count == 1:
+                key_bytes, enc = encoded_items[0]
                 payload_offset = offset + _RECORD.size + len(key_bytes) + _U32.size
-                handle.seek(offset)
-                handle.write(bytes(payload_offset - offset))
-                if isinstance(payload, Encoded):
-                    payload.spool.seek(0)
-                    shutil.copyfileobj(payload.spool, handle, _COPY_BYTES)
-                    metadata_offset = payload_offset + payload.metadata_offset
-                    n_buffers, decoded = payload.n_buffers, payload.decoded
-                else:
-                    metadata_offset, n_buffers, decoded = codec.encode(handle, payload, nthreads, clevel)
-                stored = handle.tell() - payload_offset
-                written = time.time()
                 identity = os.urandom(16)
                 header = (
                     _RECORD.pack(
                         _RECORD_MAGIC,
                         seq,
                         written,
-                        stored,
-                        decoded,
-                        metadata_offset - payload_offset,
-                        n_buffers,
+                        enc.stored_bytes,
+                        enc.decoded,
+                        enc.metadata_offset,
+                        enc.n_buffers,
                         identity,
                         len(key_bytes),
                     )
                     + key_bytes
                 )
                 header_crc = zlib.crc32(header)
-                end = payload_offset + stored + _TRAILER.size + _U32.size
-                trailer = _TRAILER.pack(_TRAILER_MAGIC, seq, end - offset, header_crc)
-                handle.write(trailer + _U32.pack(zlib.crc32(trailer)))
-                handle.flush()
-                _fsync(fd)  # the payload and trailer are durable before the header can validate them
-                handle.seek(offset)
-                handle.write(header + _U32.pack(header_crc))
-                handle.flush()
-            self._sync(fd, index, end)
-            info = RecordInfo(
-                key=key_bytes.decode(),
-                seq=seq,
-                offset=offset,
-                stored_bytes=stored,
-                decoded_bytes=decoded,
-                written_utc=written,
-                identity=identity.hex(),
-                payload_offset=payload_offset,
-                metadata_offset=metadata_offset - payload_offset,
-                n_buffers=n_buffers,
-            )
-            st = os.fstat(fd)
-            with index.lock:
-                index.records[info.key] = info
-                index.next_seq = seq + 1
-                index.end = end
-                index.stat_size = max(st.st_size, end)
-                index.ctime_ns = st.st_ctime_ns
-                index.mtime_ns = st.st_mtime_ns
-            return (info,)
-
-        count = len(prepared)
-        if count > 0xFFFFFFFF:
-            raise ValueError(f"checkpoint batch exceeds maximum item count ({count})")
-        batch_offset = offset
-        base_seq = seq
-        batch_payload_start = batch_offset + _BATCH_HEADER_SIZE
-        written = time.time()
-        toc_parts: list[bytes] = []
-        infos: list[RecordInfo] = []
-        with open(fd, "r+b", closefd=False) as handle:
-            # Phase 1: write a 52-byte zero batch header, all M item payloads, the CRC-checked TOC,
-            # and the trailer; make them durable before writing the single validating batch header.
-            handle.seek(batch_offset)
-            handle.write(bytes(_BATCH_HEADER_SIZE))
-            for i, (key_bytes, payload) in enumerate(prepared):
-                item_payload_offset = handle.tell()
-                rel_payload_offset = item_payload_offset - batch_payload_start
-                if isinstance(payload, Encoded):
-                    payload.spool.seek(0)
-                    shutil.copyfileobj(payload.spool, handle, _COPY_BYTES)
-                    item_metadata_offset = payload.metadata_offset
-                    n_buffers, decoded = payload.n_buffers, payload.decoded
-                else:
-                    abs_meta_offset, n_buffers, decoded = codec.encode(handle, payload, nthreads, clevel)
-                    item_metadata_offset = abs_meta_offset - item_payload_offset
-                stored = handle.tell() - item_payload_offset
-                identity = os.urandom(16)
-                toc_parts.append(
-                    _BATCH_ITEM.pack(
-                        rel_payload_offset,
-                        stored,
-                        decoded,
-                        item_metadata_offset,
-                        n_buffers,
-                        identity,
-                        len(key_bytes),
-                    )
-                    + key_bytes
-                )
-                infos.append(
+                header_crc_bytes = _U32.pack(header_crc)
+                header_full = header + header_crc_bytes
+                record_crc = _crc32_combine(zlib.crc32(header_crc_bytes, header_crc), enc.crc, enc.stored_bytes)
+                end = payload_offset + enc.stored_bytes + _TRAILER_SIZE
+                trailer = _TRAILER.pack(_TRAILER_MAGIC, seq, end - offset, header_crc, record_crc)
+                infos_tuple = (
                     RecordInfo(
                         key=key_bytes.decode(),
-                        seq=base_seq + i,
-                        offset=batch_offset,
-                        stored_bytes=stored,
-                        decoded_bytes=decoded,
+                        seq=seq,
+                        offset=offset,
+                        stored_bytes=enc.stored_bytes,
+                        decoded_bytes=enc.decoded,
                         written_utc=written,
                         identity=identity.hex(),
-                        payload_offset=item_payload_offset,
-                        metadata_offset=item_metadata_offset,
-                        n_buffers=n_buffers,
-                    )
+                        payload_offset=payload_offset,
+                        metadata_offset=enc.metadata_offset,
+                        n_buffers=enc.n_buffers,
+                    ),
                 )
-            toc_offset = handle.tell() - batch_payload_start
-            toc_bytes = b"".join(toc_parts)
-            toc_crc = zlib.crc32(toc_bytes)
-            handle.write(toc_bytes)
-            stored_total = handle.tell() - batch_payload_start
-            batch_header = _BATCH.pack(_BATCH_MAGIC, base_seq, written, stored_total, toc_offset, count, toc_crc)
-            header_crc = zlib.crc32(batch_header)
-            end = batch_payload_start + stored_total + _TRAILER.size + _U32.size
-            last_seq = base_seq + count - 1
-            trailer = _TRAILER.pack(_TRAILER_MAGIC, last_seq, end - batch_offset, header_crc)
-            handle.write(trailer + _U32.pack(zlib.crc32(trailer)))
-            handle.flush()
-            _fsync(fd)  # all payloads, TOC and trailer are durable before the single batch header validates them
-            # Phase 2: write the single 52-byte validating batch header + CRC.
-            handle.seek(batch_offset)
-            handle.write(batch_header + _U32.pack(header_crc))
-            handle.flush()
-        # Make the validating batch header durable under append_lock + flock BEFORE mutating the in-process index.
+            else:
+                batch_payload_start = offset + _BATCH_HEADER_SIZE
+                toc_parts: list[bytes] = []
+                infos: list[RecordInfo] = []
+                rel = 0
+                for i, (key_bytes, enc) in enumerate(encoded_items):
+                    identity = os.urandom(16)
+                    toc_parts.append(
+                        _BATCH_ITEM.pack(
+                            rel,
+                            enc.stored_bytes,
+                            enc.decoded,
+                            enc.metadata_offset,
+                            enc.n_buffers,
+                            identity,
+                            len(key_bytes),
+                        )
+                        + key_bytes
+                    )
+                    infos.append(
+                        RecordInfo(
+                            key=key_bytes.decode(),
+                            seq=seq + i,
+                            offset=offset,
+                            stored_bytes=enc.stored_bytes,
+                            decoded_bytes=enc.decoded,
+                            written_utc=written,
+                            identity=identity.hex(),
+                            payload_offset=batch_payload_start + rel,
+                            metadata_offset=enc.metadata_offset,
+                            n_buffers=enc.n_buffers,
+                        )
+                    )
+                    rel += enc.stored_bytes
+                toc_bytes = b"".join(toc_parts)
+                toc_crc = zlib.crc32(toc_bytes)
+                stored_total = rel + len(toc_bytes)
+                batch_header = _BATCH.pack(_BATCH_MAGIC, seq, written, stored_total, rel, count, toc_crc)
+                header_crc = zlib.crc32(batch_header)
+                header_crc_bytes = _U32.pack(header_crc)
+                header_full = batch_header + header_crc_bytes
+                record_crc = zlib.crc32(header_crc_bytes, header_crc)
+                for _, enc in encoded_items:
+                    record_crc = _crc32_combine(record_crc, enc.crc, enc.stored_bytes)
+                record_crc = _crc32_combine(record_crc, toc_crc, len(toc_bytes))
+                end = batch_payload_start + stored_total + _TRAILER_SIZE
+                trailer = _TRAILER.pack(_TRAILER_MAGIC, seq + count - 1, end - offset, header_crc, record_crc)
+                infos_tuple = tuple(infos)
+            self._write_frame(fd, offset, header_full, encoded_items, toc_bytes, trailer + _U32.pack(zlib.crc32(trailer)))
+        # Make the frame durable under append_lock + flock BEFORE mutating the in-process index.
         self._sync(fd, index, end)
-        infos_tuple = tuple(infos)
         st = os.fstat(fd)
-        # Absolute, not incremental: a reader thread of this process may have indexed the batch
+        # Absolute, not incremental: a reader thread of this process may have indexed the record
         # already (its scan holds only index.lock).
         with index.lock:
             for info in infos_tuple:
                 index.records[info.key] = info
-            index.next_seq = base_seq + count
+            index.next_seq = seq + count
             index.end = end
             index.stat_size = max(st.st_size, end)
             index.ctime_ns = st.st_ctime_ns

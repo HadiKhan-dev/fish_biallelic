@@ -27,6 +27,7 @@ here is filtered, reweighted or fed back.
 from __future__ import annotations
 
 import json
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,7 @@ import numpy as np
 
 from ...contracts.painting import segment_rows
 from ...core.errors import InvariantError
+from ...core.kernels import kernel
 from .tables import contig_part, write_contig_tables
 
 WINDOW_SITES = 200
@@ -46,6 +48,154 @@ TABLES = ("founder_support", "founder_support_windows", "assembly_search", "samp
 
 
 # ------------------------------------------------------------------------------------- assembly searches
+class _SearchOverlapIndex:
+    """O((S + Q) log S) interval-overlap accumulator for join-search count/cycle summaries (L-29)."""
+
+    def __init__(self, searches) -> None:
+        self._raw = searches
+        items = []
+        valid = True
+        tot_c = tot_u = tot_a = 0
+        for _, start, end, summary in searches:
+            s_i, e_i = int(start), int(end)
+            if s_i > e_i:
+                valid = False
+                break
+            c_i = int(summary.count.cycles)
+            u_i = int(summary.count.cycles_undecided)
+            a_i = int(summary.ambiguous_count_calls)
+            items.append((s_i, e_i, c_i, u_i, a_i))
+            tot_c += c_i
+            tot_u += u_i
+            tot_a += a_i
+        self._valid = valid
+        self._total = (len(items), tot_c, tot_u, tot_a)
+        if not valid or not items:
+            self._end_keys: list[int] = []
+            self._end_pref: list[tuple[int, int, int]] = [(0, 0, 0)]
+            self._start_keys: list[int] = []
+            self._start_pref: list[tuple[int, int, int]] = [(0, 0, 0)]
+            return
+        by_end = sorted(items, key=lambda x: x[1])
+        self._end_keys = [x[1] for x in by_end]
+        end_pref = [(0, 0, 0)]
+        sc = su = sa = 0
+        for _, _, c_i, u_i, a_i in by_end:
+            sc += c_i
+            su += u_i
+            sa += a_i
+            end_pref.append((sc, su, sa))
+        self._end_pref = end_pref
+
+        by_start = sorted(items, key=lambda x: x[0])
+        self._start_keys = [x[0] for x in by_start]
+        start_pref = [(0, 0, 0)]
+        sc = su = sa = 0
+        for _, _, c_i, u_i, a_i in by_start:
+            sc += c_i
+            su += u_i
+            sa += a_i
+            start_pref.append((sc, su, sa))
+        self._start_pref = start_pref
+
+    def query(self, first: int, last: int):
+        if not self._valid or first > last:
+            return _count_calls(self._raw, first, last)
+        tot_n, tot_c, tot_u, tot_a = self._total
+        if tot_n == 0:
+            return (None, None, None)
+        # Disjoint intervals: end < first (before) and start > last (after).
+        n_before = bisect_left(self._end_keys, first)
+        n_le_last = bisect_right(self._start_keys, last)
+        if n_le_last - n_before <= 0:
+            return (None, None, None)
+        bc, bu, ba = self._end_pref[n_before]
+        lc, lu, la = self._start_pref[n_le_last]
+        return (lc - bc, lu - bu, la - ba)
+
+
+@kernel(
+    overloads=(
+        "b[2]:?, i64[1], b[2], b[1]:?, i64[1], i32[3]:?, i32[1], i64[1], i32[1], "
+        "i32[2], i32[2], b[2], b[2]"
+    ),
+    cache=True,
+    nogil=True,
+)
+def _accumulate_support(
+    observed,
+    site_index,
+    called_mask,
+    eligible,
+    bins,
+    member_ids,
+    single_named,
+    pool_offsets,
+    pool_rows,
+    support,
+    pooled,
+    carriers,
+    candidates,
+):
+    """Accumulate named (<=2 tracks) and CSR-pooled founder support without O(N L K) or [U, K] LUTs (L-30, K-02)."""
+    n_samples = observed.shape[0]
+    n_sites = site_index.shape[0]
+    k_founders = called_mask.shape[0]
+    n_bins = member_ids.shape[2]
+    seen = np.zeros(k_founders, dtype=np.int64)
+    bin_pool = np.empty(k_founders, dtype=np.int32)
+    stamp = np.int64(0)
+    for sample in range(n_samples):
+        if not eligible[sample]:
+            continue
+        prev_b = np.int64(-1)
+        f0 = np.int32(-1)
+        f1 = np.int32(-1)
+        pool_len = np.int64(0)
+        for s in range(n_sites):
+            if not observed[sample, site_index[s]]:
+                continue
+            b = bins[s]
+            if b < 0 or b >= n_bins:
+                continue
+            if b != prev_b:
+                prev_b = b
+                m0 = member_ids[sample, 0, b]
+                m1 = member_ids[sample, 1, b]
+                f0 = single_named[m0]
+                f1 = single_named[m1]
+                p0_lo = pool_offsets[m0]
+                p0_hi = pool_offsets[m0 + 1]
+                p1_lo = pool_offsets[m1]
+                p1_hi = pool_offsets[m1 + 1]
+                pool_len = np.int64(0)
+                if p0_lo < p0_hi or p1_lo < p1_hi:
+                    stamp += 1
+                    for t in range(p0_lo, p0_hi):
+                        r = pool_rows[t]
+                        if seen[r] != stamp:
+                            seen[r] = stamp
+                            bin_pool[pool_len] = r
+                            pool_len += 1
+                    for t in range(p1_lo, p1_hi):
+                        r = pool_rows[t]
+                        if seen[r] != stamp:
+                            seen[r] = stamp
+                            bin_pool[pool_len] = r
+                            pool_len += 1
+            if f0 >= 0 and called_mask[f0, s]:
+                support[f0, s] += 1
+                carriers[f0, sample] = True
+            if f1 >= 0 and f1 != f0 and called_mask[f1, s]:
+                support[f1, s] += 1
+                carriers[f1, sample] = True
+            for t in range(pool_len):
+                r = bin_pool[t]
+                if called_mask[r, s]:
+                    pooled[r, s] += 1
+                    candidates[r, sample] = True
+
+
 def _count_calls(searches, first: int, last: int):
     """(count cycles, undecided cycles, band-straddling count decisions) of the join searches overlapping
     [first, last]; (None, None, None) when no join search covers the span. Each search counts once,
@@ -171,7 +321,7 @@ def founder_support_tables(painting, sites, observed, searches, *, window_sites=
     positive-depth mask bool [N, L]; ``searches``: the final assembly's join searches.
     """
     sites = np.asarray(sites)
-    observed = np.asarray(observed, dtype=bool)
+    observed = np.ascontiguousarray(observed, dtype=np.bool_)
     samples = len(painting.sample_ids)
     if observed.shape != (samples, len(sites)):
         raise InvariantError("founder support and observation axes do not match")
@@ -193,38 +343,41 @@ def founder_support_tables(painting, sites, observed, searches, *, window_sites=
         if hasattr(component, "bins") and hasattr(component, "member_ids") and hasattr(component, "member_sets"):
             n_bins = component.bins.n_bins
             if n_bins > 0 and n_sites > 0 and k_founders > 0:
-                obs_sub = observed[:, index]
-                bins = np.searchsorted(component.bins.edges, positions, side="right") - 1
-                in_bins = (bins >= 0) & (bins < n_bins)
-                valid_bins = bins[in_bins]
+                bins = np.ascontiguousarray(np.searchsorted(component.bins.edges, positions, side="right") - 1, dtype=np.int64)
                 n_sets = len(component.member_sets)
-                named_lut = np.zeros((n_sets, k_founders), dtype=bool)
-                pooled_lut = np.zeros((n_sets, k_founders), dtype=bool)
+                single_named = np.full(n_sets, -1, dtype=np.int32)
+                pool_offsets = np.empty(n_sets + 1, dtype=np.int64)
+                pool_offsets[0] = 0
+                total_pool = 0
                 for mid, rows in enumerate(component.member_sets):
                     if len(rows) == 1:
-                        named_lut[mid, rows[0]] = True
+                        single_named[mid] = int(rows[0])
                     elif len(rows) >= 2:
-                        for r in rows:
-                            pooled_lut[mid, r] = True
-                for sample in range(samples):
-                    if not component.eligible[sample]:
-                        continue
-                    m0 = component.member_ids[sample, 0]
-                    m1 = component.member_ids[sample, 1]
-                    s_named = named_lut[m0] | named_lut[m1]
-                    s_pooled = pooled_lut[m0] | pooled_lut[m1]
-                    depth = obs_sub[sample, in_bins]
-                    for founder in range(k_founders):
-                        if np.any(s_named[:, founder]):
-                            usable = depth & called_mask[founder, in_bins] & s_named[valid_bins, founder]
-                            support[founder, in_bins] += usable
-                            if np.any(usable):
-                                carriers[founder, sample] = True
-                        if np.any(s_pooled[:, founder]):
-                            usable = depth & called_mask[founder, in_bins] & s_pooled[valid_bins, founder]
-                            pooled[founder, in_bins] += usable
-                            if np.any(usable):
-                                candidates[founder, sample] = True
+                        total_pool += len(rows)
+                    pool_offsets[mid + 1] = total_pool
+                pool_rows = np.empty(total_pool, dtype=np.int32)
+                if total_pool:
+                    cursor = 0
+                    for rows in component.member_sets:
+                        if len(rows) >= 2:
+                            end_c = cursor + len(rows)
+                            pool_rows[cursor:end_c] = rows
+                            cursor = end_c
+                _accumulate_support(
+                    observed,
+                    np.ascontiguousarray(index, dtype=np.int64),
+                    np.ascontiguousarray(called_mask, dtype=np.bool_),
+                    np.ascontiguousarray(component.eligible, dtype=np.bool_),
+                    bins,
+                    np.ascontiguousarray(component.member_ids, dtype=np.int32),
+                    single_named,
+                    pool_offsets,
+                    pool_rows,
+                    support,
+                    pooled,
+                    carriers,
+                    candidates,
+                )
         else:
             for sample in range(samples):
                 for chunk in component.chunks(sample):
@@ -321,13 +474,15 @@ def founder_count_table(painting, searches, feedback) -> list[dict]:
     Empty values: no count step or no join search covers the component; UndecidedCountCycles is empty only when
     the component has neither.
     """
+    join_index = _SearchOverlapIndex(searches)
+    fed_index = _SearchOverlapIndex(feedback)
     rows = []
     for component_index, component in enumerate(painting.components):
         panel = component.panel
         first, last = int(panel.positions[0]), int(panel.positions[-1])
         call = panel.count_call
-        join = _count_calls(searches, first, last)
-        fed = _count_calls(feedback, first, last)
+        join = join_index.query(first, last)
+        fed = fed_index.query(first, last)
         decisions = None if call is None else call.decisions
         undecided = [join[1], fed[1]]
         rows.append(

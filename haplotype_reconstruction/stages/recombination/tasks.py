@@ -21,14 +21,13 @@ from ...contracts.payload import from_payload
 from ...contracts.pedigree import ParentEdges
 from ...contracts.phase import PhaseDiagnostics, PhasedSamples
 from ...contracts.recombination import Recombination
-from ...contracts.roles import require_schema
 from ...core.errors import InvariantError, SettingsError
 from ...science.recombination.follow import map_chromosome
 from ...science.recombination.parameters import RecombinationParameters
 from ...store.container import CheckpointFile
-from ...store.protocol import Derivation, is_complete, mark_complete, read_items
+from ...store.protocol import Derivation, is_complete, mark_complete
 from ..context import StageRun
-from ..framework import RecordKey, ResourceRequest, Task
+from ..framework import RecordKey, ResourceRequest, Task, read_matching_header
 from ..inputs.products import task_inputs
 from . import records
 
@@ -118,11 +117,11 @@ def _load_phase_chains(reader: ProductInputs, file: CheckpointFile, contig: str)
     from ..phase import records as phase_records
 
     request = reader.request(phase_records, "phase", contig)
-    saved = None if request is None else read_items(file, request.key, request.identity, _PHASE_RECOMBINATION_ITEMS)
-    if saved is None:
+    payload = None if request is None else read_matching_header(
+        file, request.key, request.identity, _PHASE_RECOMBINATION_ITEMS, schemas=request.schema
+    )
+    if payload is None:
         raise SettingsError(f"{contig}: required publication is missing")
-    require_schema(saved.payload, request.schema)
-    payload = saved.payload
     return PhasedSamples(
         contig=str(payload["contig"]),
         sample_ids=tuple(payload["sample_ids"]),
@@ -150,11 +149,12 @@ def _load_pedigree_edges(reader: ProductInputs, store: CheckpointStore) -> Paren
     from ..pedigree import records as pedigree_records
 
     request = reader.request(pedigree_records, "pedigree", None)
-    saved = None if request is None else read_items(store.run, request.key, request.identity, ("schema", "edges"))
-    if saved is None or "edges" not in saved.payload:
+    payload = None if request is None else read_matching_header(
+        store.run, request.key, request.identity, ("edges",), schemas=request.schema
+    )
+    if payload is None or "edges" not in payload:
         raise SettingsError("None: required publication is missing")
-    require_schema(saved.payload, request.schema)
-    edges = from_payload(ParentEdges, saved.payload["edges"])
+    edges = from_payload(ParentEdges, payload["edges"])
     if not isinstance(edges, ParentEdges):
         raise InvariantError("recombination upstream reader did not return the parent-edges contract")
     return edges
@@ -176,9 +176,7 @@ def run(
         contig=contig,
         parameters=resolved.parameters.recombination,
     )
-    saved = read_items(file, records.KEY, expected.identity, ("schema",))
-    if saved is not None:
-        require_schema(saved.payload, records.RecombinationAdapter.schema)
+    if read_matching_header(file, records.KEY, expected.identity, schemas=records.RecombinationAdapter.schema) is not None:
         configuration = records.configuration_identity(contig, tuple(reader.manifest["sample_ids"]), expected.inputs)
         if not is_complete(file, {records.BINDING_KEY: expected.identity, records.CONFIGURATION_KEY: configuration}):
             records.bind(file, expected)

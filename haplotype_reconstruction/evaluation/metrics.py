@@ -277,6 +277,40 @@ def _fill_chunk_set_ids(
     return next_offset
 
 
+def _prepare_absent_intervals(
+    absent_intervals: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(starts, ends, carries)`` sorted once by ascending deletion start."""
+    del_starts = np.asarray(absent_intervals[0], dtype=np.int64)
+    del_ends = np.asarray(absent_intervals[1], dtype=np.int64)
+    carries = np.asarray(absent_intervals[2], dtype=np.bool_)
+    if len(del_starts) > 1 and not bool(np.all(del_starts[1:] >= del_starts[:-1])):
+        del_order = np.argsort(del_starts, kind="stable")
+        return del_starts[del_order], del_ends[del_order], carries[:, del_order]
+    return del_starts, del_ends, carries
+
+
+def _merge_sorted_intervals(starts: np.ndarray, ends: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Coalesce start-sorted half-open intervals ``[starts[i], ends[i])`` into strictly disjoint positive runs."""
+    n = len(starts)
+    if n == 0:
+        return starts, ends
+    if bool(np.all(starts < ends)) and (n == 1 or bool(np.all(ends[:-1] < starts[1:]))):
+        return starts, ends
+    merged_s: list[int] = []
+    merged_e: list[int] = []
+    for s, e in zip(starts.tolist(), ends.tolist(), strict=True):
+        if e <= s:
+            continue
+        if merged_s and s <= merged_e[-1]:
+            if e > merged_e[-1]:
+                merged_e[-1] = e
+        else:
+            merged_s.append(s)
+            merged_e.append(e)
+    return np.asarray(merged_s, dtype=np.int64), np.asarray(merged_e, dtype=np.int64)
+
+
 def _fill_chunk_absent(
     absent: np.ndarray | None,
     absent_intervals: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
@@ -285,6 +319,9 @@ def _fill_chunk_absent(
     left: int,
     right: int,
     buf: np.ndarray,
+    *,
+    merged_intervals: tuple[np.ndarray, np.ndarray] | None = None,
+    cursor: list[int] | None = None,
 ) -> np.ndarray:
     """Return a writable bool[right-left] slice of structurally absent sites for ``sample``."""
     m = right - left
@@ -293,6 +330,28 @@ def _fill_chunk_absent(
         dest[:] = absent[sample, left:right]
         return dest
     dest[:] = False
+    if merged_intervals is not None:
+        m_starts, m_ends = merged_intervals
+        n_int = len(m_starts)
+        if not n_int:
+            return dest
+        idx = cursor[0] if cursor is not None else int(np.searchsorted(m_ends, left, side="right"))
+        while idx < n_int and int(m_ends[idx]) <= left:
+            idx += 1
+        j = idx
+        while j < n_int:
+            s = int(m_starts[j])
+            if s >= right:
+                break
+            e = int(m_ends[j])
+            a_lo = left if s < left else s
+            a_hi = right if e > right else e
+            if a_lo < a_hi:
+                dest[a_lo - left : a_hi - left] = True
+            j += 1
+        if cursor is not None:
+            cursor[0] = j - 1 if (j > idx and int(m_ends[j - 1]) > right) else j
+        return dest
     if absent_intervals is not None and len(sample_dels):
         del_starts, del_ends, _ = absent_intervals
         for d in sample_dels:
@@ -363,6 +422,7 @@ def released_phase_counts(
     unknown_buf = np.empty(chunk_cap, dtype=np.bool_)
     absent_buf = np.empty(chunk_cap, dtype=np.bool_)
     min_run = int(minimum_run)
+    sorted_dels = _prepare_absent_intervals(absent_intervals) if (absent is None and absent_intervals is not None) else None
 
     # Single-chunk path (sites <= _chunk_size): reuse fixed scratch buffers and invoke _sample_phase directly.
     if sites <= int(_chunk_size):
@@ -385,10 +445,13 @@ def released_phase_counts(
             if absent is None and absent_intervals is None:
                 sample_absent = no_absent
             else:
-                sample_dels = (
-                    np.flatnonzero(absent_intervals[2][sample]) if absent_intervals is not None else ()
+                sample_merged = None
+                if sorted_dels is not None:
+                    sample_dels = np.flatnonzero(sorted_dels[2][sample])
+                    sample_merged = _merge_sorted_intervals(sorted_dels[0][sample_dels], sorted_dels[1][sample_dels])
+                sample_absent = _fill_chunk_absent(
+                    absent, None, sample, (), 0, sites, absent_buf, merged_intervals=sample_merged
                 )
-                sample_absent = _fill_chunk_absent(absent, absent_intervals, sample, sample_dels, 0, sites, absent_buf)
             if truth_cols is not None:
                 assert truth_buf is not None
                 np.take(truth[sample], truth_cols, axis=0, out=truth_buf)
@@ -426,7 +489,12 @@ def released_phase_counts(
         boundaries = () if phase_breaks is None else phase_breaks[source]
         cuts = np.asarray(boundaries, dtype=np.int64) + 1
         cuts = np.sort(cuts[(cuts > 0) & (cuts < sites)]) if len(cuts) else np.empty(0, dtype=np.int64)
-        sample_dels = np.flatnonzero(absent_intervals[2][sample]) if absent_intervals is not None else ()
+        sample_merged = None
+        del_cursor: list[int] | None = None
+        if sorted_dels is not None:
+            sample_dels = np.flatnonzero(sorted_dels[2][sample])
+            sample_merged = _merge_sorted_intervals(sorted_dels[0][sample_dels], sorted_dels[1][sample_dels])
+            del_cursor = [0]
         state[:] = 0
         state[0] = -1  # current
         state[8] = -1  # kept
@@ -450,7 +518,9 @@ def released_phase_counts(
                 unknown_buf[:m] = (np.asarray(undetermined[source, left:right]) & undetermined_bit) != 0
             else:
                 unknown_buf[:m] = undetermined[source, left:right]
-            _fill_chunk_absent(absent, absent_intervals, sample, sample_dels, left, right, absent_buf)
+            _fill_chunk_absent(
+                absent, None, sample, (), left, right, absent_buf, merged_intervals=sample_merged, cursor=del_cursor
+            )
             pos_buf[:m] = positions[left:right]
             n_sp, n_rel = _sample_phase_chunk(
                 calls_buf[:m],

@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 import numpy as np
 
 from haplotype_reconstruction.core.kernels import kernel
+from haplotype_reconstruction.core.parameters import require_int
 from haplotype_reconstruction.core.ties import (
     NOISE_MOTION,
     WIDE_CLASS_QUANTA,
@@ -37,10 +38,17 @@ from haplotype_reconstruction.core.ties import (
     tie_classes,
 )
 
-from .fixed_k.fit import fit_panels
+from .fixed_k.assign import death_drop_costs
+from .fixed_k.fit import fit_panels, fit_starts
 from .fixed_k.workspace import FixedKWorkspace
 from .marginal import PanelScore, ScoreWorkspace, score_solutions
-from .panel import BinAssignments, FixedKSolution
+from .panel import BinAssignments, FixedKSolution, panel_key, symmetric_class_cut, symmetric_orbit_cap
+from .parameters import (
+    MAX_SHADOW_BEAM_WIDTH,
+    MAX_SHADOW_SCREEN_WIDTH,
+    SHADOW_BEAM_WIDTH,
+    SHADOW_DROP_PRESCREEN_WIDTH,
+)
 
 _LIKELIHOOD_FLOOR = 1e-300
 
@@ -139,13 +147,12 @@ def _dropout_null_evidence_binned(
 
 
 @kernel(overloads="i64, i32[1]:ro, i16[1]:ro, i16[1]:ro, b[1]:?", cache=True, nogil=True)
-def _binned_known_carrier_counts(k, seg_offsets, seg_a, seg_b, active):
-    """Per-founder count of active samples with at least one known-partner segment (seg_b < k)."""
+def _build_carrier_seg_index(k, seg_offsets, seg_a, seg_b, active):
+    """Per-founder carrier counts and CSR index of active known-partner segments (seg_b < k) in (s, seg) order."""
     n = len(active)
     counts = np.zeros(k, dtype=np.int64)
-    seen = np.empty(k, dtype=np.int32)
-    for f in range(k):
-        seen[f] = -1
+    seg_counts = np.zeros(k, dtype=np.int64)
+    seen = np.full(k, -1, dtype=np.int32)
     for s in range(n):
         if not active[s]:
             continue
@@ -153,13 +160,107 @@ def _binned_known_carrier_counts(k, seg_offsets, seg_a, seg_b, active):
             a = int(seg_a[seg])
             b = int(seg_b[seg])
             if b < k:
-                if a < k and seen[a] != s:
+                if seen[a] != s:
                     seen[a] = s
                     counts[a] += 1
-                if seen[b] != s:
-                    seen[b] = s
-                    counts[b] += 1
-    return counts
+                seg_counts[a] += 1
+                if b != a:
+                    if seen[b] != s:
+                        seen[b] = s
+                        counts[b] += 1
+                    seg_counts[b] += 1
+    offsets = np.zeros(k + 1, dtype=np.int64)
+    for f in range(k):
+        offsets[f + 1] = offsets[f] + seg_counts[f]
+    total = int(offsets[k])
+    car_sample = np.empty(total, dtype=np.int32)
+    car_seg = np.empty(total, dtype=np.int32)
+    cursor = offsets[:-1].copy()
+    for s in range(n):
+        if not active[s]:
+            continue
+        for seg in range(seg_offsets[s], seg_offsets[s + 1]):
+            a = int(seg_a[seg])
+            b = int(seg_b[seg])
+            if b < k:
+                pos = cursor[a]
+                car_sample[pos] = np.int32(s)
+                car_seg[pos] = np.int32(seg)
+                cursor[a] = pos + 1
+                if b != a:
+                    pos = cursor[b]
+                    car_sample[pos] = np.int32(s)
+                    car_seg[pos] = np.int32(seg)
+                    cursor[b] = pos + 1
+    return counts, offsets, car_sample, car_seg
+
+
+@kernel(
+    overloads=(
+        "i64[2]:?, i64[1]:ro, i64[1]:ro, i32[1]:ro, i32[1]:ro, i16[1]:ro, i16[1]:ro,"
+        " f64[3]:?, b[2]:?, i64[1], i32[1], i32[1], i64, i64"
+    ),
+    cache=True, nogil=True,
+)
+def _dropout_null_evidence_indexed(
+    haplotypes,
+    bin_starts,
+    bin_stops,
+    seg_bstart,
+    seg_bstop,
+    seg_a,
+    seg_b,
+    log_likelihoods,
+    observed,
+    car_offsets,
+    car_sample,
+    car_seg,
+    r,
+    x,
+):
+    """Exact bit-for-bit indexed S(r | x) scanning only founder r's known-partner segments in (s, seg) order."""
+    length = haplotypes.shape[1]
+    c0 = car_offsets[r]
+    c1 = car_offsets[r + 1]
+    if c0 == c1:
+        return 0.0, 0
+    any_diff = False
+    for l in range(length):
+        if haplotypes[r, l] != haplotypes[x, l]:
+            any_diff = True
+            break
+    if not any_diff:
+        return 0.0, 0
+    opp_hom = 0.0
+    het_over_hom = 0.0
+    hom_pen = 0.0
+    n_diff_obs = 0
+    for idx in range(c0, c1):
+        s = int(car_sample[idx])
+        seg = int(car_seg[idx])
+        a = int(seg_a[seg])
+        b = int(seg_b[seg])
+        lo = bin_starts[seg_bstart[seg]]
+        hi = bin_stops[seg_bstop[seg] - 1]
+        if a == r and b == r:
+            for l in range(lo, hi):
+                if observed[s, l] and haplotypes[r, l] != haplotypes[x, l]:
+                    n_diff_obs += 1
+                    opp_hom += log_likelihoods[s, l, 2 * haplotypes[r, l]] - log_likelihoods[s, l, 2 * haplotypes[x, l]]
+        else:
+            p = b if a == r else a
+            for l in range(lo, hi):
+                if observed[s, l] and haplotypes[r, l] != haplotypes[x, l]:
+                    n_diff_obs += 1
+                    hr = haplotypes[r, l]
+                    hx = haplotypes[x, l]
+                    hp = haplotypes[p, l]
+                    delta = log_likelihoods[s, l, hr + hp] - log_likelihoods[s, l, hx + hp]
+                    if hr != hp:
+                        het_over_hom += delta
+                    elif delta < 0.0:
+                        hom_pen += delta
+    return (het_over_hom + opp_hom) + hom_pen, n_diff_obs
 
 
 def _dropout_null_evidence_with_obs(
@@ -292,25 +393,28 @@ def shadow_drop_candidates(
         act_arr = np.ascontiguousarray(active, dtype=np.bool_)
         ll_arr = np.ascontiguousarray(log_likelihoods, dtype=np.float64)
         obs_arr = np.ascontiguousarray(observed, dtype=np.bool_)
-        carrier_counts = _binned_known_carrier_counts(k, rle.seg_offsets, rle.seg_a, rle.seg_b, act_arr)
+        carrier_counts, car_offsets, car_sample, car_seg = _build_carrier_seg_index(
+            k, rle.seg_offsets, rle.seg_a, rle.seg_b, act_arr
+        )
         cache: dict[tuple[int, int], tuple[float, int]] = {}
 
         def stat_binned(row_a: int, row_b: int) -> tuple[float, int]:
             pair = (row_a, row_b)
             value = cache.get(pair)
             if value is None:
-                val, _, n_obs = _dropout_null_evidence_binned(
+                val, n_obs = _dropout_null_evidence_indexed(
                     h_arr,
                     rle.bin_starts,
                     rle.bin_stops,
-                    rle.seg_offsets,
                     rle.seg_bstart,
                     rle.seg_bstop,
                     rle.seg_a,
                     rle.seg_b,
-                    act_arr,
                     ll_arr,
                     obs_arr,
+                    car_offsets,
+                    car_sample,
+                    car_seg,
                     row_a,
                     row_b,
                 )
@@ -400,6 +504,30 @@ def _winning_scores(
     return tuple(score for score in ordered if score.k == best_k), classes
 
 
+def _cap_shadow_frontier(
+    frontier: tuple[PanelScore, ...],
+    cap: int,
+    omissions: list[dict] | None,
+    *,
+    reverse: bool,
+) -> tuple[PanelScore, ...]:
+    """Bound a tied shadow-merge frontier to ``cap`` using whole (perm, 0/1-swap, mirror) orbits."""
+    if len(frontier) <= cap:
+        return frontier
+    kept, dropped = symmetric_orbit_cap(frontier, lambda sc: sc.solution.haplotypes, cap, reverse=reverse)
+    if omissions is not None and dropped > 0:
+        omissions.append(
+            dict(
+                kind="tie_class_at_budget",
+                cause="shadow_frontier_tie_class_at_budget",
+                count=dropped,
+                scope=f"K={frontier[0].k} shadow-merge winning class",
+                count_kind="exact",
+            )
+        )
+    return tuple(kept)
+
+
 def merge_dropout_shadows(
     winners: tuple[PanelScore, ...],
     *,
@@ -416,6 +544,10 @@ def merge_dropout_shadows(
     counter: TieCounter | None = None,
     archive_scores: Mapping[int, tuple[PanelScore, ...]] | None = None,
     clean_cache: dict[bytes, bool] | None = None,
+    beam_width: int = SHADOW_BEAM_WIDTH,
+    screen_width: int = SHADOW_DROP_PRESCREEN_WIDTH,
+    exact_budget: int | None = None,
+    omissions: list[dict] | None = None,
 ) -> tuple[tuple[PanelScore, ...], int, int, bool]:
     """Greedily eliminate dropout-null shadow rows from the selected panel set.
 
@@ -423,14 +555,28 @@ def merge_dropout_shadows(
     panels at founder counts ``<= max(score.k for score in winners)`` compete alongside the reduced
     refits before selecting the surviving winning set (overfitted archived panels above the rejected
     pre-merge founder count are excluded).
+
+    The winning frontier is capped to ``2 * beam_width`` by whole symmetric orbits, per-panel drops
+    above ``2 * pre_width`` are pre-screened in ``O(N B_hmm K^2)`` via :func:`death_drop_costs`,
+    cross-frontier drop starts above ``2 * screen_width`` are screened by fixed-row NLL before
+    :func:`fit_panels`, and novel exact scores are bounded by ``exact_budget`` (default ``O(K)``).
     """
+    require_int(beam_width, "beam_width", low=1, high=MAX_SHADOW_BEAM_WIDTH, error=ValueError)
+    require_int(screen_width, "screen_width", low=1, high=MAX_SHADOW_SCREEN_WIDTH, error=ValueError)
+    if exact_budget is not None:
+        require_int(exact_budget, "exact_budget", low=0, error=ValueError)
     if not winners or all(score.k < 2 for score in winners):
         return winners, 0, 0, False
 
     ll = workspace.log_probs
-    frontier = tuple(winners)
+    frontier_cap = 2 * int(beam_width)
+    frontier = _cap_shadow_frontier(tuple(winners), frontier_cap, omissions, reverse=reverse)
     max_archive_k = max(score.k for score in frontier)
     max_steps = max(0, max_archive_k - 1)
+    budget = max(48, 12 * max_archive_k) if exact_budget is None else int(exact_budget)
+    scr_width = int(screen_width)
+    pre_width = max(int(SHADOW_DROP_PRESCREEN_WIDTH), scr_width)
+    screen_q = fixed_policy("discovery.start_screen", workspace.quanta.nll, reverse=reverse).quantum()
     exact_added = 0
     hits_added = 0
     merged_any = False
@@ -455,7 +601,7 @@ def merge_dropout_shadows(
 
     for _ in range(max_steps):
         clean: list[PanelScore] = []
-        starts: list[np.ndarray] = []
+        start_by_key: dict[bytes, np.ndarray] = {}
         dirty_any = False
         for score in frontier:
             drops = shadow_drop_candidates(
@@ -472,31 +618,129 @@ def merge_dropout_shadows(
                 continue
             clean_cache[score.solution.key] = False
             dirty_any = True
-            for d in drops:
-                starts.append(np.delete(score.solution.haplotypes, d, axis=0))
+            if len(drops) > 2 * pre_width and exact_added < budget:
+                drop_costs = death_drop_costs(workspace, score.solution.haplotypes)
+                cls_res = tie_classes(
+                    [float(drop_costs[d]) for d in drops],
+                    screen_q,
+                    content=[np.ascontiguousarray(score.solution.haplotypes[d], dtype=np.int8).tobytes() for d in drops],
+                    reverse=reverse,
+                )
+                ordered_d = [drops[int(i)] for i in cls_res.order]
+                ranked_d = [int(cls_res.classes[int(i)]) for i in cls_res.order]
+                kept_d, _ = symmetric_class_cut(
+                    ordered_d,
+                    ranked_d,
+                    pre_width,
+                    lambda d, h=score.solution.haplotypes: np.delete(h, d, axis=0),
+                    omissions,
+                    cause="shadow_drop_prescreen",
+                    scope=f"K={score.k - 1} shadow drop pre-screen",
+                    reverse=reverse,
+                )
+            else:
+                kept_d = list(drops)
+            if exact_added >= budget:
+                continue
+            for d in kept_d:
+                cand = np.ascontiguousarray(np.delete(score.solution.haplotypes, d, axis=0), dtype=np.int64)
+                start_by_key.setdefault(panel_key(cand), cand)
         if not dirty_any:
             break
-        merged_any = True
+        if exact_added >= budget:
+            if omissions is not None:
+                is_ranked = exact_added > 0
+                omissions.append(
+                    dict(
+                        kind="backstop" if is_ranked else "tie_class_at_budget",
+                        cause="shadow_exact_score_ranked_truncation"
+                        if is_ranked
+                        else "shadow_exact_score_tie_class_at_budget",
+                        count=max(1, sum(1 for sc in frontier if not clean_cache.get(sc.solution.key, False))),
+                        scope="shadow-merge novel scored panels",
+                        count_kind="lower_bound",
+                    )
+                )
+            break
+        starts = [start_by_key[key] for key in sorted(start_by_key, reverse=reverse)]
+        if len(starts) > 2 * scr_width:
+            by_k: dict[int, list[np.ndarray]] = {}
+            for cand in starts:
+                by_k.setdefault(int(cand.shape[0]), []).append(cand)
+            screened_starts: list[np.ndarray] = []
+            for k_s in sorted(by_k):
+                group = by_k[k_s]
+                if len(group) <= 2 * scr_width:
+                    screened_starts.extend(group)
+                    continue
+                fits = fit_starts(workspace, group, 0)
+                cls_res = tie_classes(
+                    [float(fit[5]) for fit in fits],
+                    screen_q,
+                    content=[panel_key(cand) for cand in group],
+                    reverse=reverse,
+                )
+                ordered_s = [group[int(i)] for i in cls_res.order]
+                ranked_s = [int(cls_res.classes[int(i)]) for i in cls_res.order]
+                kept_s, _ = symmetric_class_cut(
+                    ordered_s,
+                    ranked_s,
+                    scr_width,
+                    lambda cand: cand,
+                    omissions,
+                    cause="shadow_drop_screen",
+                    scope=f"K={k_s} shadow drop fixed-row NLL screen",
+                    reverse=reverse,
+                )
+                screened_starts.extend(kept_s)
+            starts = screened_starts
         synchronized, refitted = fit_panels(workspace, starts, max_iterations)
         candidates = refitted if refitted else synchronized
-        novel = [sol for sol in candidates if sol.key not in score_cache]
+        cached_scores: dict[bytes, PanelScore] = {}
+        novel = []
+        for sol in candidates:
+            if sol.key in cached_scores:
+                continue
+            hit = score_cache.get(sol.key)
+            if hit is not None:
+                cached_scores[sol.key] = hit
+            else:
+                novel.append(sol)
+        if novel and ((exact_added >= budget and exact_added > 0) or exact_added + len(novel) > 2 * budget):
+            if omissions is not None:
+                is_ranked = exact_added >= budget and exact_added > 0
+                omissions.append(
+                    dict(
+                        kind="backstop" if is_ranked else "tie_class_at_budget",
+                        cause="shadow_exact_score_ranked_truncation"
+                        if is_ranked
+                        else "shadow_exact_score_tie_class_at_budget",
+                        count=len(novel),
+                        scope="shadow-merge novel scored panels",
+                        count_kind="exact",
+                    )
+                )
+            break
         hits_added += len(candidates) - len(novel)
         if novel:
             for scored in score_solutions(score_workspace, novel, active):
+                cached_scores[scored.solution.key] = scored
                 score_cache[scored.solution.key] = scored
             exact_added += len(novel)
-        by_key: dict[bytes, PanelScore] = {sc.solution.key: sc for sc in clean}
+        by_key_sc: dict[bytes, PanelScore] = {sc.solution.key: sc for sc in clean}
         for sol in candidates:
-            by_key[sol.key] = score_cache[sol.key]
+            by_key_sc[sol.key] = cached_scores[sol.key]
         if archive_scores is not None:
             for k_cand, archived_group in archive_scores.items():
                 if k_cand > max_archive_k:
                     continue
                 for archived in archived_group:
-                    if archived.solution.key not in by_key and _is_shadow_free(archived):
-                        by_key[archived.solution.key] = archived
-        pool = [by_key[key] for key in sorted(by_key)]
+                    if archived.solution.key not in by_key_sc and _is_shadow_free(archived):
+                        by_key_sc[archived.solution.key] = archived
+        pool = [by_key_sc[key] for key in sorted(by_key_sc)]
         frontier, classes = _winning_scores(pool, quantum, content, reverse=reverse)
+        frontier = _cap_shadow_frontier(frontier, frontier_cap, omissions, reverse=reverse)
+        merged_any = True
         if counter is not None:
             counter.add("discovery.selection", classes)
 

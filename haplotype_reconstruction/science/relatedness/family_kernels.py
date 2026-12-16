@@ -53,31 +53,59 @@ def family_loglik(S, D, sign, Au, Av, lo, hi):
     return total
 
 
+@kernel(overloads="f64[2], f64[2], f64, f64[2], f64[2], i64, i64", parallel=True, cache=True, nogil=True)
+def family_loglik_parallel(S, D, sign, Au, Av, lo, hi):
+    """family_loglik with its sites' terms evaluated in parallel and summed in site order (the same value)."""
+    n = hi - lo
+    terms = np.empty(n)
+    for t in numba.prange(n):
+        i = lo + t
+        terms[t] = _family_site(S[i], D[i], sign, Au[i], Av[i])
+    total = 0.0
+    for t in range(n):
+        total += terms[t]
+    return total
+
+
+@kernel(overloads="f64[1]*3", inline="always", cache=True, nogil=True)
+def _half_sib_site(Sf_i, Sg_i, logpi_i):
+    """Single-site half-sib log-likelihood (one shared latent parent u, two independent latent parents v, w)."""
+    a0 = 0.0
+    a1 = 0.0
+    a2 = 0.0
+    for gu in range(3):
+        mf = LOG_ZERO
+        mg = LOG_ZERO
+        for gv in range(3):
+            vf = logpi_i[gv] + Sf_i[3 * gu + gv]
+            vg = logpi_i[gv] + Sg_i[3 * gu + gv]
+            if vf > mf:
+                mf = vf
+            if vg > mg:
+                mg = vg
+        af = 0.0
+        ag = 0.0
+        for gv in range(3):
+            af += np.exp(logpi_i[gv] + Sf_i[3 * gu + gv] - mf)
+            ag += np.exp(logpi_i[gv] + Sg_i[3 * gu + gv] - mg)
+        value = logpi_i[gu] + mf + np.log(af) + mg + np.log(ag)
+        if gu == 0:
+            a0 = value
+        elif gu == 1:
+            a1 = value
+        else:
+            a2 = value
+    m = max(a0, max(a1, a2))
+    return m + np.log(np.exp(a0 - m) + np.exp(a1 - m) + np.exp(a2 - m))
+
+
 @kernel(overloads="f64[2]*3, lit(0)|i64, i64", cache=True, nogil=True)
 def half_sib_loglik(SF, SG, logpi, lo, hi):
     """Two latent-parent families sharing ONE latent parent u (their other parents independent): per site
     log sum_{g_u} pi(g_u) [sum_{g_v} pi(g_v) exp SF[3 g_u + g_v]] [sum_{g_w} pi(g_w) exp SG[3 g_u + g_w]]."""
     total = 0.0
-    a = np.empty(3)
     for i in range(lo, hi):
-        for gu in range(3):
-            mf = LOG_ZERO
-            mg = LOG_ZERO
-            for gv in range(3):
-                vf = logpi[i, gv] + SF[i, 3 * gu + gv]
-                vg = logpi[i, gv] + SG[i, 3 * gu + gv]
-                if vf > mf:
-                    mf = vf
-                if vg > mg:
-                    mg = vg
-            af = 0.0
-            ag = 0.0
-            for gv in range(3):
-                af += np.exp(logpi[i, gv] + SF[i, 3 * gu + gv] - mf)
-                ag += np.exp(logpi[i, gv] + SG[i, 3 * gu + gv] - mg)
-            a[gu] = logpi[i, gu] + mf + np.log(af) + mg + np.log(ag)
-        m = max(a[0], max(a[1], a[2]))
-        total += m + np.log(np.exp(a[0] - m) + np.exp(a[1] - m) + np.exp(a[2] - m))
+        total += _half_sib_site(SF[i], SG[i], logpi[i])
     return total
 
 
@@ -231,20 +259,6 @@ def alone_logliks(C, logpi, out):
     M = C.shape[1]
     for c in numba.prange(C.shape[0]):
         out[c] = family_loglik(C[c], C[c], 0.0, logpi, logpi, 0, M)
-
-
-@kernel(overloads="f64[2], f64[2], f64, f64[2], f64[2], i64, i64", parallel=True, cache=True, nogil=True)
-def family_loglik_parallel(S, D, sign, Au, Av, lo, hi):
-    """family_loglik with its sites' terms evaluated in parallel and summed in site order (the same value)."""
-    n = hi - lo
-    terms = np.empty(n)
-    for t in numba.prange(n):
-        i = lo + t
-        terms[t] = _family_site(S[i], D[i], sign, Au[i], Av[i])
-    total = 0.0
-    for t in range(n):
-        total += terms[t]
-    return total
 
 
 @kernel(overloads="list(f64[2]), i64[1], f64[2]*3, f32[3], f64[2], f32[3]", parallel=True, cache=True, nogil=True)
@@ -405,33 +419,7 @@ def half_screen(S, logpi, pi, y, Y, base, first, second, out):
                 + pi[i, 2] * np.float64(Y[f, i, 2]) * np.float64(Y[g, i, 2])
             )
             if d < _SCREEN_FLOOR:
-                a0 = 0.0
-                a1 = 0.0
-                a2 = 0.0
-                for gu in range(3):
-                    mf = LOG_ZERO
-                    mg = LOG_ZERO
-                    for gv in range(3):
-                        vf = logpi[i, gv] + Sf[i, 3 * gu + gv]
-                        vg = logpi[i, gv] + Sg[i, 3 * gu + gv]
-                        if vf > mf:
-                            mf = vf
-                        if vg > mg:
-                            mg = vg
-                    af = 0.0
-                    ag = 0.0
-                    for gv in range(3):
-                        af += np.exp(logpi[i, gv] + Sf[i, 3 * gu + gv] - mf)
-                        ag += np.exp(logpi[i, gv] + Sg[i, 3 * gu + gv] - mg)
-                    value = logpi[i, gu] + mf + np.log(af) + mg + np.log(ag)
-                    if gu == 0:
-                        a0 = value
-                    elif gu == 1:
-                        a1 = value
-                    else:
-                        a2 = value
-                top = max(a0, max(a1, a2))
-                X += top + np.log(np.exp(a0 - top) + np.exp(a1 - top) + np.exp(a2 - top)) - y[f, i] - y[g, i]
+                X += _half_sib_site(Sf[i], Sg[i], logpi[i]) - y[f, i] - y[g, i]
             else:
                 P *= d
                 if P < _SCALE_DOWN:
@@ -499,17 +487,7 @@ def slot_screen(S_f, Au, posterior, logpost, out):
                 + np.float64(posterior[p, i, 2]) * R[i, 2]
             )
             if d < _SCREEN_FLOOR:
-                best = LOG_ZERO
-                for gu in range(3):
-                    for gv in range(3):
-                        v = Au[i, gu] + logpost[p, i, gv] + S_f[i, 3 * gu + gv]
-                        if v > best:
-                            best = v
-                acc = 0.0
-                for gu in range(3):
-                    for gv in range(3):
-                        acc += np.exp(Au[i, gu] + logpost[p, i, gv] + S_f[i, 3 * gu + gv] - best)
-                X += best + np.log(acc) - r[i]
+                X += _family_site(S_f[i], S_f[i], 0.0, Au[i], logpost[p, i]) - r[i]
             else:
                 P *= d
                 if P < _SCALE_DOWN:
@@ -574,17 +552,7 @@ def join_screen(S_f, Au, Av, h, H, base, C, n, G, nsum, out):
             for k in range(9):
                 d += H[i, k] * np.float64(G[c, i, k])
             if d < _SCREEN_FLOOR:
-                best = LOG_ZERO
-                for gu in range(3):
-                    for gv in range(3):
-                        v = Au[i, gu] + Av[i, gv] + S_f[i, 3 * gu + gv] + C[c, i, 3 * gu + gv]
-                        if v > best:
-                            best = v
-                acc = 0.0
-                for gu in range(3):
-                    for gv in range(3):
-                        acc += np.exp(Au[i, gu] + Av[i, gv] + S_f[i, 3 * gu + gv] + C[c, i, 3 * gu + gv] - best)
-                X += best + np.log(acc) - h[i] - n[c, i]
+                X += _family_site(S_f[i], C[c, i], 1.0, Au[i], Av[i]) - h[i] - n[c, i]
             else:
                 P *= d
                 if P < _SCALE_DOWN:

@@ -1261,8 +1261,9 @@ def test_e_unk_elimination_exact_strip_size_and_working_bytes_a14_p02_b11():
     )
     assert gate_wgs.strip_size(np.arange(30, dtype=np.int64)[:, None]) >= 15
 
-    # working_bytes includes seq_step_c (A14-B11), stays < 1 GiB at WGS K=31, and is monotonic in K=1..31.
-    assert working_bytes(1_000_000, 31, 76) < (1 << 30)
+    # ADV_ASM_JOIN #5: includes site_viterbi per-worker scratch (14*L + int16 seg_back), adj_step_cost,
+    # int64 site_lat_start, and 2 * _PI_RLE_BUDGET_BYTES (~1.60 GiB at L=1M, K=31, w=76; preserves batch_cap=41).
+    assert working_bytes(1_000_000, 31, 76) < (2 << 30)
     prev_wb = 0
     for kk in range(1, 32):
         cur_wb = working_bytes(100_000, kk, 32)

@@ -44,6 +44,9 @@ from .parameters import (
     PATH_DIVISOR,
 )
 from .symmetry import symmetric_morgan_bins
+from .viterbi12 import category_bounds, decode_state, encode_state, meet_pairs, viterbi_12_fb_inplace
+
+_cal_meet_pairs = meet_pairs
 
 __all__ = [
     "BlockTerms",
@@ -180,224 +183,20 @@ def _cal_edge_penalties(
 
 @kernel(overloads="f64[2], i64[1], i64[1], f64[1], f64, i64, f64[2], f64[2], f64[1]*5", cache=True, nogil=True)
 def _cal_viterbi_12_fb(emissions, first, second, penalties, entry, k, alpha, beta, best_wk, best_ku, g, g_wk, g_ku):
-    """Exact O(B * K^2) 1+2-homologue forward-backward max-marginal Viterbi for switch-aware calibration.
-
-    When ``entry >= 0`` (standard), gaining unknown copies pays ``entry`` and bin 0 pays ``unk * entry``.
-    When ``entry < 0`` (e.g. large ``K`` with ``w > 1 / (K + 1)``), gaining known copies pays ``|entry|``
-    and bin 0 pays ``(2 - unk) * |entry|``, keeping every transition penalty >= d * c1 >= 0 with exact
-    detailed balance and chromosome-reversal invariance.
-    """
+    """Compatibility wrapper over ``viterbi_12_fb_inplace`` for ``(n_states, n_bins)`` buffers."""
     n_states, n_bins = emissions.shape
-    n_pairs = len(first)
-    add_pen = entry if entry >= 0.0 else 0.0
-    drop_pen = -entry if entry < 0.0 else 0.0
-    for p in range(n_pairs):
-        alpha[p, 0] = emissions[p, 0] - 2.0 * drop_pen
-    for r in range(k):
-        alpha[n_pairs + r, 0] = emissions[n_pairs + r, 0] - add_pen - drop_pen
-    alpha[n_pairs + k, 0] = emissions[n_pairs + k, 0] - 2.0 * add_pen
-
-    for b in range(1, n_bins):
-        c1 = penalties[b - 1]
-        c2 = 2.0 * c1
-        c1_ku = c1 + add_pen
-        c2_ku = c2 + add_pen
-        c2_2u = c2 + 2.0 * add_pen
-        c1_uk = c1 + drop_pen
-        c2_uk = c2 + drop_pen
-        c2_2k = c2 + 2.0 * drop_pen
-        for r in range(k):
-            best_wk[r] = -np.inf
-        best0 = -np.inf
-        for p in range(n_pairs):
-            v = alpha[p, b - 1]
-            if v > best0:
-                best0 = v
-            i = first[p]
-            j = second[p]
-            if v > best_wk[i]:
-                best_wk[i] = v
-            if v > best_wk[j]:
-                best_wk[j] = v
-        best1 = -np.inf
-        for r in range(k):
-            v = alpha[n_pairs + r, b - 1]
-            best_ku[r] = v
-            if v > best1:
-                best1 = v
-        best2 = alpha[n_pairs + k, b - 1]
-
-        d2_to_pair = best0 - c2
-        v_tmp = best1 - c2_uk
-        if v_tmp > d2_to_pair:
-            d2_to_pair = v_tmp
-        v_tmp = best2 - c2_2k
-        if v_tmp > d2_to_pair:
-            d2_to_pair = v_tmp
-        for p in range(n_pairs):
-            i = first[p]
-            j = second[p]
-            m = alpha[p, b - 1]
-            w_ij = best_wk[i] if best_wk[i] > best_wk[j] else best_wk[j]
-            v1 = w_ij - c1
-            if v1 > m:
-                m = v1
-            ku_ij = best_ku[i] if best_ku[i] > best_ku[j] else best_ku[j]
-            v2 = ku_ij - c1_uk
-            if v2 > m:
-                m = v2
-            if d2_to_pair > m:
-                m = d2_to_pair
-            alpha[p, b] = emissions[p, b] + m
-
-        tail_to_ku = best1 - c1
-        v_tmp = best2 - c1_uk
-        if v_tmp > tail_to_ku:
-            tail_to_ku = v_tmp
-        v_tmp = best0 - c2_ku
-        if v_tmp > tail_to_ku:
-            tail_to_ku = v_tmp
-        for r in range(k):
-            m = alpha[n_pairs + r, b - 1]
-            v1 = best_wk[r] - c1_ku
-            if v1 > m:
-                m = v1
-            if tail_to_ku > m:
-                m = tail_to_ku
-            alpha[n_pairs + r, b] = emissions[n_pairs + r, b] + m
-
-        m = alpha[n_pairs + k, b - 1]
-        v1 = best1 - c1_ku
-        if v1 > m:
-            m = v1
-        v2 = best0 - c2_2u
-        if v2 > m:
-            m = v2
-        alpha[n_pairs + k, b] = emissions[n_pairs + k, b] + m
-
-    v_star = -np.inf
-    last = n_bins - 1
-    for st in range(n_states):
-        beta[st, last] = 0.0
-        if alpha[st, last] > v_star:
-            v_star = alpha[st, last]
-
-    for b in range(n_bins - 2, -1, -1):
-        c1 = penalties[b]
-        c2 = 2.0 * c1
-        c1_ku = c1 + add_pen
-        c2_ku = c2 + add_pen
-        c2_2u = c2 + 2.0 * add_pen
-        c1_uk = c1 + drop_pen
-        c2_uk = c2 + drop_pen
-        c2_2k = c2 + 2.0 * drop_pen
+    em_t = np.empty((n_bins, n_states), dtype=np.float64)
+    a_t = np.empty((n_bins, n_states), dtype=np.float64)
+    b_t = np.empty((n_bins, n_states), dtype=np.float64)
+    for b in range(n_bins):
         for st in range(n_states):
-            g[st] = beta[st, b + 1] + emissions[st, b + 1]
-        for r in range(k):
-            g_wk[r] = -np.inf
-        g0 = -np.inf
-        for p in range(n_pairs):
-            v = g[p]
-            if v > g0:
-                g0 = v
-            i = first[p]
-            j = second[p]
-            if v > g_wk[i]:
-                g_wk[i] = v
-            if v > g_wk[j]:
-                g_wk[j] = v
-        g1 = -np.inf
-        for r in range(k):
-            v = g[n_pairs + r]
-            g_ku[r] = v
-            if v > g1:
-                g1 = v
-        g2 = g[n_pairs + k]
-
-        d2_pair = g0 - c2
-        v_tmp = g1 - c2_ku
-        if v_tmp > d2_pair:
-            d2_pair = v_tmp
-        v_tmp = g2 - c2_2u
-        if v_tmp > d2_pair:
-            d2_pair = v_tmp
-        for p in range(n_pairs):
-            i = first[p]
-            j = second[p]
-            m = g[p]
-            w_ij = g_wk[i] if g_wk[i] > g_wk[j] else g_wk[j]
-            v1 = w_ij - c1
-            if v1 > m:
-                m = v1
-            ku_ij = g_ku[i] if g_ku[i] > g_ku[j] else g_ku[j]
-            v2 = ku_ij - c1_ku
-            if v2 > m:
-                m = v2
-            if d2_pair > m:
-                m = d2_pair
-            beta[p, b] = m
-
-        tail_ku = g1 - c1
-        v_tmp = g2 - c1_ku
-        if v_tmp > tail_ku:
-            tail_ku = v_tmp
-        v_tmp = g0 - c2_uk
-        if v_tmp > tail_ku:
-            tail_ku = v_tmp
-        for r in range(k):
-            m = g[n_pairs + r]
-            v1 = g_wk[r] - c1_uk
-            if v1 > m:
-                m = v1
-            if tail_ku > m:
-                m = tail_ku
-            beta[n_pairs + r, b] = m
-
-        m = g[n_pairs + k]
-        v1 = g1 - c1_uk
-        if v1 > m:
-            m = v1
-        v2 = g0 - c2_2k
-        if v2 > m:
-            m = v2
-        beta[n_pairs + k, b] = m
-
+            em_t[b, st] = emissions[st, b]
+    v_star = viterbi_12_fb_inplace(em_t, first, second, penalties, entry, k, a_t, b_t, best_wk, best_ku, g, g_wk, g_ku)
+    for b in range(n_bins):
+        for st in range(n_states):
+            alpha[st, b] = a_t[b, st]
+            beta[st, b] = b_t[b, st]
     return v_star
-
-
-@kernel(overloads="i64*5", cache=True, inline="always", nogil=True)
-def _cal_meet_pairs(m0, m1, c, d, k):
-    """Multiset intersection of sorted founder pairs (m0, m1) and (c, d) (k = unknown copy)."""
-    y0 = c
-    y1 = d
-    out0 = k
-    out1 = k
-    shared = 0
-    if m0 < k:
-        if y0 == m0:
-            y0 = -1
-            out0 = m0
-            shared = 1
-        elif y1 == m0:
-            y1 = -1
-            out0 = m0
-            shared = 1
-    if m1 < k:
-        matched = False
-        if y0 == m1:
-            y0 = -1
-            matched = True
-        elif y1 == m1:
-            y1 = -1
-            matched = True
-        if matched:
-            if shared == 0:
-                out0 = m1
-            else:
-                out1 = m1
-    if out1 < out0:
-        out0, out1 = out1, out0
-    return out0, out1
 
 
 @kernel(overloads="i64*5, i64[2]:ro, f64[3]:ro, f64[2]*3", cache=True, inline="always", nogil=True)
@@ -442,8 +241,8 @@ def _cal_assign_binned_core(
 ):
     """Sample-parallel per-bin switch-aware forward-backward max-marginal, symmetric tie-band carrier meet,
     and per-site panel log-likelihood (A08-S03: retired unused compute_path traceback branch).
-    Takes precomputed BLAS per-bin emissions ``em_all`` float64[N, S, B]. Strictly row-permutation invariant,
-    0/1-swap invariant, and thread-count invariant."""
+    Takes precomputed BLAS per-bin emissions ``em_all`` float64[N, B, S] (unit-stride over states). Strictly
+    row-permutation invariant, 0/1-swap invariant, and thread-count invariant."""
     n, length, _ = logl.shape
     k = rows.shape[0]
     n_bins = len(bin_starts)
@@ -460,8 +259,8 @@ def _cal_assign_binned_core(
 
     for s in numba.prange(n):
         em = em_all[s]
-        alpha = np.empty((n_states, n_bins), dtype=np.float64)
-        beta = np.empty((n_states, n_bins), dtype=np.float64)
+        alpha = np.empty((n_bins, n_states), dtype=np.float64)
+        beta = np.empty((n_bins, n_states), dtype=np.float64)
         best_wk = np.empty(k_alloc, dtype=np.float64)
         best_ku = np.empty(k_alloc, dtype=np.float64)
         g_buf = np.empty(n_states, dtype=np.float64)
@@ -471,7 +270,7 @@ def _cal_assign_binned_core(
         tied_buf = np.empty(n_states, dtype=np.int64)
         site_vals = np.empty(n_states, dtype=np.float64)
 
-        v_star = _cal_viterbi_12_fb(
+        v_star = viterbi_12_fb_inplace(
             em, first_idx, second_idx, penalties, entry, k, alpha, beta, best_wk, best_ku, g_buf, g_wk, g_ku
         )
         thr = v_star - sample_tie
@@ -480,9 +279,11 @@ def _cal_assign_binned_core(
 
         for bi in range(n_bins):
             # Symmetric fewest-unknown-copies tie-band meet & uniform-mixture panel_ll.
-            bin_max = alpha[0, bi] + beta[0, bi]
+            a_bi = alpha[bi]
+            b_bi = beta[bi]
+            bin_max = a_bi[0] + b_bi[0]
             for st in range(1, n_states):
-                v = alpha[st, bi] + beta[st, bi]
+                v = a_bi[st] + b_bi[st]
                 if v > bin_max:
                     bin_max = v
             bin_thr = thr if bin_max >= thr else bin_max
@@ -491,25 +292,16 @@ def _cal_assign_binned_core(
             m0 = k
             m1 = k
             for cat in range(3):
-                c_lo = 0 if cat == 0 else (n_pairs if cat == 1 else n_pairs + k)
-                c_hi = n_pairs if cat == 0 else (n_pairs + k if cat == 1 else n_states)
+                c_lo, c_hi = category_bounds(cat, n_pairs, k)
                 for st in range(c_lo, c_hi):
-                    if alpha[st, bi] + beta[st, bi] >= bin_thr:
+                    if a_bi[st] + b_bi[st] >= bin_thr:
                         tied_buf[n_tied] = st
-                        if st < n_pairs:
-                            ca = first_idx[st]
-                            cb = second_idx[st]
-                        elif st < n_pairs + k:
-                            ca = st - n_pairs
-                            cb = k
-                        else:
-                            ca = k
-                            cb = k
+                        ca, cb = decode_state(st, first_idx, second_idx, n_pairs, k)
                         if n_tied == 0:
                             m0 = ca
                             m1 = cb
                         else:
-                            m0, m1 = _cal_meet_pairs(m0, m1, ca, cb, k)
+                            m0, m1 = meet_pairs(m0, m1, ca, cb, k)
                         n_tied += 1
                 if n_tied > 0:
                     break
@@ -518,13 +310,7 @@ def _cal_assign_binned_core(
 
             lo = bin_starts[bi]
             hi = bin_stops[bi]
-            if m0 < k and m1 < k:
-                car_st = m0 * k - (m0 * (m0 - 1)) // 2 + (m1 - m0)
-            elif m0 < k:
-                car_st = n_pairs + m0
-            else:
-                car_st = n_pairs + k
-            state_sites[car_st] += hi - lo
+            state_sites[encode_state(m0, m1, n_pairs, k)] += hi - lo
 
             if n_tied == 1:
                 for l in range(lo, hi):
@@ -534,16 +320,7 @@ def _cal_assign_binned_core(
                 for l in range(lo, hi):
                     max_v = -np.inf
                     for ti in range(n_tied):
-                        st = tied_buf[ti]
-                        if st < n_pairs:
-                            ta = first_idx[st]
-                            tb = second_idx[st]
-                        elif st < n_pairs + k:
-                            ta = st - n_pairs
-                            tb = k
-                        else:
-                            ta = k
-                            tb = k
+                        ta, tb = decode_state(tied_buf[ti], first_idx, second_idx, n_pairs, k)
                         v = _cal_site_em(ta, tb, s, l, k, rows, logl, one_ref, one_alt, cohort_ll)
                         site_vals[ti] = v
                         if v > max_v:
@@ -565,20 +342,12 @@ def _cal_assign_binned_core(
         d_tied = 0
         for st in range(n_states):
             if state_sites[st] == dom_cnt:
-                if st < n_pairs:
-                    ca = first_idx[st]
-                    cb = second_idx[st]
-                elif st < n_pairs + k:
-                    ca = st - n_pairs
-                    cb = k
-                else:
-                    ca = k
-                    cb = k
+                ca, cb = decode_state(st, first_idx, second_idx, n_pairs, k)
                 if d_tied == 0:
                     d0 = ca
                     d1 = cb
                 else:
-                    d0, d1 = _cal_meet_pairs(d0, d1, ca, cb, k)
+                    d0, d1 = meet_pairs(d0, d1, ca, cb, k)
                 d_tied += 1
         dom_first[s] = d0
         dom_second[s] = d1
@@ -626,29 +395,29 @@ def _state_emissions_blas(
     bin_starts: NDArray[np.int64],
     bin_stops: NDArray[np.int64],
 ) -> NDArray[np.float64]:
-    """BLAS-accelerated per-bin state emission tensor float64[N, n_pairs + K + 1, n_bins]."""
+    """BLAS-accelerated per-bin state emission tensor float64[N, n_bins, n_pairs + K + 1]."""
     n = logl.shape[0]
     k = rows.shape[0]
     n_pairs = len(first_idx)
     n_bins = len(bin_starts)
-    em_all = np.empty((n, n_pairs + k + 1, n_bins), dtype=np.float64)
+    em_all = np.empty((n, n_bins, n_pairs + k + 1), dtype=np.float64)
     has_undet = bool((rows < 0).any()) if k else False
     if k and not has_undet:
         dosage = rows[first_idx] + rows[second_idx]
         for bi in range(n_bins):
             lo, hi = int(bin_starts[bi]), int(bin_stops[bi])
             ds = dosage[:, lo:hi]
-            em_all[:, :n_pairs, bi] = (
+            em_all[:, bi, :n_pairs] = (
                 (logl[:, lo:hi, 0] @ (ds == 0).T.astype(np.float64)
                  + logl[:, lo:hi, 2] @ (ds == 2).T.astype(np.float64))
                 + logl[:, lo:hi, 1] @ (ds == 1).T.astype(np.float64)
             )
             r_sub = rows[:, lo:hi]
-            em_all[:, n_pairs : n_pairs + k, bi] = (
+            em_all[:, bi, n_pairs : n_pairs + k] = (
                 one_ref[:, lo:hi] @ (r_sub == 0).T.astype(np.float64)
                 + one_alt[:, lo:hi] @ (r_sub == 1).T.astype(np.float64)
             )
-            em_all[:, n_pairs + k, bi] = cohort_ll[:, lo:hi].sum(axis=1)
+            em_all[:, bi, n_pairs + k] = cohort_ll[:, lo:hi].sum(axis=1)
     elif k:
         ha, hb = rows[first_idx], rows[second_idx]
         both_known = (ha >= 0) & (hb >= 0)
@@ -662,7 +431,7 @@ def _state_emissions_blas(
             ok = one_known[:, lo:hi]
             ka = known_allele[:, lo:hi]
             bu = both_undet[:, lo:hi]
-            em_all[:, :n_pairs, bi] = (
+            em_all[:, bi, :n_pairs] = (
                 ((logl[:, lo:hi, 0] @ (ds == 0).T.astype(np.float64)
                   + logl[:, lo:hi, 2] @ (ds == 2).T.astype(np.float64))
                  + logl[:, lo:hi, 1] @ (ds == 1).T.astype(np.float64))
@@ -671,16 +440,16 @@ def _state_emissions_blas(
                 + cohort_ll[:, lo:hi] @ bu.T.astype(np.float64)
             )
             r_sub = rows[:, lo:hi]
-            em_all[:, n_pairs : n_pairs + k, bi] = (
+            em_all[:, bi, n_pairs : n_pairs + k] = (
                 (one_ref[:, lo:hi] @ (r_sub == 0).T.astype(np.float64)
                  + one_alt[:, lo:hi] @ (r_sub == 1).T.astype(np.float64))
                 + cohort_ll[:, lo:hi] @ (r_sub < 0).T.astype(np.float64)
             )
-            em_all[:, n_pairs + k, bi] = cohort_ll[:, lo:hi].sum(axis=1)
+            em_all[:, bi, n_pairs + k] = cohort_ll[:, lo:hi].sum(axis=1)
     else:
         for bi in range(n_bins):
             lo, hi = int(bin_starts[bi]), int(bin_stops[bi])
-            em_all[:, 0, bi] = cohort_ll[:, lo:hi].sum(axis=1)
+            em_all[:, bi, 0] = cohort_ll[:, lo:hi].sum(axis=1)
     return em_all
 
 
@@ -865,7 +634,7 @@ def assign_states(
         second_index,
         np.array([0], dtype=np.int64),
         np.array([length], dtype=np.int64),
-    )[:, :, 0]
+    )[:, 0, :]
     pairs = len(first_index)
     all_scores = em_one
     if k:

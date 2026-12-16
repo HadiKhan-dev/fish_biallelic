@@ -355,6 +355,9 @@ def collect(report: dict, results) -> tuple[list, list]:
     # Phase-set N50s (bp) per chromosome and group, then genome-wide per group; the spans themselves are not kept.
     spans: dict[str, dict[str, list[int]]] = {}
     totals: dict[str, Any] = {}
+    chrom_by_contig: dict[str, dict[str, Any]] = {}
+    for chrom_row in report["chromosomes"]:
+        chrom_by_contig.setdefault(chrom_row["contig"], chrom_row)
     for group_row in report["phase_groups"]:
         group = group_row["parent_group"]
         part = spans.setdefault(group, dict(scored=[], released=[]))
@@ -367,7 +370,7 @@ def collect(report: dict, results) -> tuple[list, list]:
             group_row[key.replace("_spans_bp", "_n50_bp")] = n50(values)
             part[name].extend(values)
         if group == "all":
-            row = next(row for row in report["chromosomes"] if row["contig"] == group_row["contig"])
+            row = chrom_by_contig[group_row["contig"]]
             row["phase_set_n50_bp"] = group_row["phase_set_n50_bp"]
             row["released_phase_set_n50_bp"] = group_row["released_phase_set_n50_bp"]
     for group, total in totals.items():
@@ -748,9 +751,10 @@ def plan_evaluation(
         raise InputError("all/available cannot be mixed with explicit stages")
     selected = tuple(reader.contigs)
     if contigs is not None:
-        if len(set(contigs)) != len(contigs) or set(contigs) - set(selected):
+        contig_set = set(contigs)
+        if len(contig_set) != len(contigs) or contig_set - set(selected):
             raise InputError("evaluation contigs must be unique names in this simulation")
-        selected = tuple(c for c in selected if c in contigs)
+        selected = tuple(c for c in selected if c in contig_set)
     report = new_report(manifest.seed, names, requested, reader.checkpoints)
     need_pedigree = automatic or "pedigree" in requested or "family_phase" in requested
     pedigree = reader.pedigree() if need_pedigree else None

@@ -57,6 +57,7 @@ the alternatives.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -73,6 +74,7 @@ from .parameters import RELEASE_ADVANCE_TERMS, RELEASE_WINDOW, PhaseParameters
 from .switch_refine import (
     ParentHomologues,
     SwitchRefineContext,
+    build_zone_orient_cache,
     orient_zone_slice_from_posts,
     refine_sample_posteriors,
 )
@@ -336,9 +338,85 @@ def _piece_orientation(
                 y_het,
                 y_inv,
             )
-        values = bin_orientation(label_only, local, tau_g, bins)
-        orientation[local[0] : local[-1] + 1] = values[local[0] : local[-1] + 1]
+        first_l, last_l = int(local[0]), int(local[-1]) + 1
+        orientation[first_l:last_l] = bin_orientation(label_only, local - first_l, tau_g, last_l - first_l)
     return orientation
+
+
+class _AnchorIndex:
+    """Static O(C log C) build, O(log C) range-max anchor selector matching the exact 5-tuple tie key."""
+
+    def __init__(self, candidates: np.ndarray, het_conf: np.ndarray, n_het_sites: np.ndarray, pair_dom: np.ndarray):
+        self._candidates = candidates
+        c_list = candidates.tolist()
+        n_cand = len(c_list)
+        self._size = n_cand
+        if n_cand == 0:
+            self._seg_n = 0
+            self._seg: list[int] = []
+            self._bins_by_rank: list[list[int]] = []
+            return
+        keys = [
+            (round(float(het_conf[b]), 6), int(n_het_sites[b]), round(float(pair_dom[b]), 6))
+            for b in c_list
+        ]
+        unique_keys = sorted(set(keys))
+        rank_of = {key: i for i, key in enumerate(unique_keys)}
+        ranks = [rank_of[key] for key in keys]
+        bins_by_rank: list[list[int]] = [[] for _ in range(len(unique_keys))]
+        for b, r in zip(c_list, ranks, strict=True):
+            bins_by_rank[r].append(b)
+        seg_n = 1
+        while seg_n < n_cand:
+            seg_n <<= 1
+        seg = [-1] * (2 * seg_n)
+        seg[seg_n : seg_n + n_cand] = ranks
+        for i in range(seg_n - 1, 0, -1):
+            left_v = seg[2 * i]
+            right_v = seg[2 * i + 1]
+            seg[i] = left_v if left_v >= right_v else right_v
+        self._seg_n = seg_n
+        self._seg = seg
+        self._bins_by_rank = bins_by_rank
+
+    def best(self, lo: int, hi: int, rev: bool) -> int:
+        if self._size == 0:
+            return -1
+        c_lo = int(np.searchsorted(self._candidates, lo, side="left"))
+        c_hi = int(np.searchsorted(self._candidates, hi, side="left"))
+        if c_lo >= c_hi:
+            return -1
+        seg = self._seg
+        left = c_lo + self._seg_n
+        right = c_hi + self._seg_n
+        best_r = -1
+        while left < right:
+            if left & 1:
+                if seg[left] > best_r:
+                    best_r = seg[left]
+                left += 1
+            if right & 1:
+                right -= 1
+                if seg[right] > best_r:
+                    best_r = seg[right]
+            left >>= 1
+            right >>= 1
+        bucket = self._bins_by_rank[best_r]
+        b_lo = bisect_left(bucket, lo)
+        b_hi = bisect_left(bucket, hi, b_lo)
+        mid2 = lo + hi - 1
+        pos = bisect_left(bucket, (mid2 + 1) // 2, b_lo, b_hi)
+        best_b = -1
+        best_d = 0
+        if pos > b_lo:
+            best_b = bucket[pos - 1]
+            best_d = mid2 - 2 * best_b
+        if pos < b_hi:
+            cand_b = bucket[pos]
+            cand_d = 2 * cand_b - mid2
+            if best_b < 0 or cand_d < best_d or (cand_d == best_d and rev):
+                best_b = cand_b
+        return best_b
 
 
 def _bridged_ties(ties, orientation, tau_s):
@@ -356,6 +434,22 @@ def _bridged_ties(ties, orientation, tau_s):
             if bridged:
                 out.add(int(c))
     return out
+
+
+def _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s):
+    """Collect painting-tie cuts strictly inside framed pieces that are bridged in ``O((K + M) log K + B)``."""
+    bridged: set[int] = set()
+    active_ties = sorted({int(c) for c in ties if int(c) in cut_set and int(c) not in piece_breaks})
+    if not active_ties:
+        return bridged
+    for p_lo, p_hi in framed_pieces:
+        t_lo = bisect_right(active_ties, p_lo)
+        t_hi = bisect_left(active_ties, p_hi, t_lo)
+        if t_lo < t_hi:
+            shifted = tuple(c - p_lo for c in active_ties[t_lo:t_hi])
+            for c_rel in _bridged_ties(shifted, framed_orientation[p_lo:p_hi], tau_s):
+                bridged.add(p_lo + c_rel)
+    return bridged
 
 
 def compute_parent_state_only(
@@ -504,25 +598,10 @@ def release_sample_with_refine(
             (``first``) and backward (``messages``) messages there."""
             return label_pair_posterior(kernels.posterior_bins(first, messages), labs0[lo:hi], labs1[lo:hi], S)
 
+        anchor_index = _AnchorIndex(candidates, het_conf, n_het_sites, pair_dom)
+
         def _best_anchor(lo, hi):
-            c_lo = int(np.searchsorted(candidates, lo, side="left"))
-            c_hi = int(np.searchsorted(candidates, hi, side="left"))
-            if c_lo >= c_hi:
-                return -1
-            mid2 = lo + hi - 1
-            rev = model.reverse
-            return int(
-                max(
-                    (int(b) for b in candidates[c_lo:c_hi]),
-                    key=lambda b: (
-                        round(float(het_conf[b]), 6),
-                        int(n_het_sites[b]),
-                        round(float(pair_dom[b]), 6),
-                        -abs(2 * b - mid2),
-                        b if rev else -b,
-                    ),
-                )
-            )
+            return anchor_index.best(lo, hi, model.reverse)
 
     if partitioned:
         posts = np.zeros((B, S, S))  # bins of a partition without an anchor: no phase
@@ -785,15 +864,7 @@ def release_sample_with_refine(
         assert framed_orientation is not None
         cut_set = set(cuts)
         piece_breaks = set(set_breaks)
-        bridged: set[int] = set()
-        for p_lo, p_hi in framed_pieces:
-            piece_ties = tuple(
-                int(c) for c in ties if p_lo < int(c) < p_hi and int(c) in cut_set and int(c) not in piece_breaks
-            )
-            if piece_ties:
-                shifted = tuple(c - p_lo for c in piece_ties)
-                for c_rel in _bridged_ties(shifted, framed_orientation[p_lo:p_hi], tau_s):
-                    bridged.add(p_lo + c_rel)
+        bridged = _bridged_framed_ties(framed_pieces, framed_orientation, ties, cut_set, piece_breaks, tau_s)
         unbridged_ties = [int(c) for c in ties if int(c) in cut_set and int(c) not in bridged]
         if unbridged_ties:
             set_breaks = sorted(piece_breaks | set(unbridged_ties))
@@ -831,6 +902,14 @@ def release_sample_with_refine(
     undetermined = np.zeros(len(site_bin), dtype=bool)
     scores = np.empty((2, len(site_bin)), dtype=np.float32) if ctx.scores else None
 
+    zone_starts = [s_lo for s_lo, _, _ in zones] if zones else []
+    zone_ends = [s_hi for _, s_hi, _ in zones] if zones else []
+    orient_cache = (
+        build_zone_orient_cache(zones, posts, site_bin, frame_breaks)
+        if zones and (partitioned or framed)
+        else None
+    )
+
     def release_sites(bounds):
         left, right = bounds
         law = dosage_window(cohort, left, right)
@@ -851,10 +930,10 @@ def release_sample_with_refine(
             if genotype is not ordered:
                 _patch_yield(genotype, prop_bin, win_bin, win_al, win_gl, law, win_fl, left, right)
         if zones:
+            z_lo = bisect_right(zone_ends, left)
+            z_hi = bisect_left(zone_starts, right, z_lo)
             flips_all, own_state, own_flip = flips
-            for s_lo, s_hi, z_gp in zones:
-                if s_hi <= left or s_lo >= right:
-                    continue
+            for s_lo, s_hi, z_gp in zones[z_lo:z_hi]:
                 ov_lo = max(left, s_lo)
                 ov_hi = min(right, s_hi)
                 w_ov = ov_hi - ov_lo
@@ -875,7 +954,9 @@ def release_sample_with_refine(
                 dst = slice(ov_lo - left, ov_hi - left)
                 genotype[:, dst] = out_g
                 if partitioned or framed:
-                    z_ord = orient_zone_slice_from_posts(z_slice, posts, site_bin[ov_lo:ov_hi], frame_breaks)
+                    z_ord = orient_zone_slice_from_posts(
+                        z_slice, posts, site_bin[ov_lo:ov_hi], frame_breaks, _cache=orient_cache
+                    )
                     out_o = kernels.site_posteriors(
                         z_ord, idx, al_ov, gl_ov, lw_ov, eps_rel, fl_ov, os_ov, of_ov, ctx.allele_misread
                     )

@@ -45,8 +45,9 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import re
+import math
 import threading
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -61,18 +62,15 @@ from haplotype_reconstruction.core.progress import frame as progress_frame
 from .. import orders as tie_rules
 from ..count_rule import criterion as count_criterion
 from ..count_rule import geometry as count_geometry
-from ..count_rule.parameters import BIRTH_SETS, COUNT_BACKSTOP_BASE, COUNT_BACKSTOP_PER_ROW
+from ..count_rule.parameters import BIRTH_SETS
 from ..parameters import (
     EXPLORATORY_PENALTY_FRACTION,
-    IMPROVEMENT_ABSOLUTE,
-    IMPROVEMENT_RELATIVE,
     MAX_BRANCHES,
     POOL_EXTENDED_DOUBLINGS,
     POOL_QUOTA_DOUBLINGS,
-    SWEEP_BACKSTOP_BASE,
-    SWEEP_BACKSTOP_PER_ROW,
 )
 from . import emissions, objective
+from .alternatives import MAX_FAMILY_PANELS, bounded_family_panels
 from .beam import CartesianBeamFamily
 from .certify import PanelForwards
 from .count_step import (
@@ -91,6 +89,7 @@ from .diagnostics import (
     JoinSummary,
     _plain,
     append_event,
+    record_family,
 )
 from .moves import (
     MOVES_PER_CHUNK,
@@ -103,6 +102,7 @@ from .moves import (
     replaced_row,
 )
 from .moves import improves as _improves
+from .splice import pair_column, splice_totals
 from .proposals import (
     ScoredEdits,
     boundary_proposals,
@@ -119,7 +119,7 @@ from .proposals import (
     static_replacement_gains,
     truncate_tier1_order,
 )
-from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, search_tie_policy
+from .state import DEFAULT_TIE_SETTINGS, Panel, PanelKey, Path, choose_tie_order
 
 if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.assembly import JoinInputs, ReleaseFamily
@@ -146,6 +146,21 @@ BeamRunner = Callable[[int, Mapping[tuple[int, int], int] | None], Beam]
 # often share one panel) and beam re-runs kept per search.
 FORWARDS_KEPT = 3
 BEAM_RUNS_KEPT = 4
+# Pure cache cap on exact minimum_switch_count lookups per search (omitted entries recompute identically).
+_SWITCH_COUNTS_KEPT = 1024
+_DIGEST_MASK = (1 << 256) - 1
+# O(log K) / O(1) reported search backstops (replacing O(K) SWEEP_BACKSTOP_* and COUNT_BACKSTOP_* so
+# integrated search + beam + seed refits stay <= O(K^3 log K); to consolidate into assembly/parameters.py).
+_SWEEP_BACKSTOP_LOG_BASE = 24
+_SWEEP_BACKSTOP_LOG_SCALE = 12
+_COUNT_BACKSTOP_LOG_BASE = 8
+_COUNT_BACKSTOP_LOG_SCALE = 4
+_SEED_STEP_BACKSTOP = 8
+# O(log K) per-pass exact-scoring caps in best_improvement (never expected to bind on normal batches).
+_CERTIFY_MAX_SCORES_BASE = 256
+_CERTIFY_MAX_SCORES_LOG = 64
+_CERTIFY_MAX_FLAT_BASE = 64
+_CERTIFY_MAX_FLAT_LOG = 32
 # Same-count proposal kinds of a tier-1 sweep, in evaluation order.
 SAME_COUNT_KINDS = (
     "replace",
@@ -199,6 +214,111 @@ def _materialize(description, selected, candidates):
     return [tuple(path) for path in result]
 
 
+class _AdmissibilityChecker:
+    """O(K B)-prepared, O(|changed| * B) exact same-count admissibility check (avoids O(K^2 B) broadcast)."""
+
+    __slots__ = ("old", "k", "blocks", "exempt", "all_exempt", "counts", "path_counts", "base_dups")
+
+    def __init__(self, old, exempt=frozenset()):
+        self.old = tuple(map(tuple, old))
+        self.k = len(self.old)
+        self.blocks = len(self.old[0]) if self.k else 0
+        self.exempt = exempt
+        self.all_exempt = bool(exempt) and all(i in exempt for i in range(self.k))
+        if self.all_exempt:
+            self.counts: list[dict[int, int]] = []
+            self.path_counts: dict[tuple[int, ...], int] = {}
+            self.base_dups = 0
+            return
+        counts: list[dict[int, int]] = [{} for _ in range(self.blocks)]
+        path_counts: dict[tuple[int, ...], int] = {}
+        dups = 0
+        for path in self.old:
+            prev = path_counts.get(path, 0)
+            if prev >= 1:
+                dups += 1
+            path_counts[path] = prev + 1
+            for b, row in enumerate(path):
+                col = counts[b]
+                col[row] = col.get(row, 0) + 1
+        self.counts = counts
+        self.path_counts = path_counts
+        self.base_dups = dups
+
+    def check(self, new) -> bool:
+        k = self.k
+        if len(new) != k:
+            return False
+        if self.all_exempt:
+            return True
+        old = self.old
+        exempt = self.exempt
+        changed = [i for i in range(k) if new[i] != old[i]]
+        if not changed:
+            return bool(exempt) or self.base_dups == 0
+        path_counts = self.path_counts
+        p_delta: dict[tuple[int, ...], int] = {}
+        dups = self.base_dups
+        for i in changed:
+            po = old[i]
+            co = p_delta.get(po, path_counts.get(po, 0))
+            if co >= 2:
+                dups -= 1
+            p_delta[po] = co - 1
+        for i in changed:
+            pn = new[i]
+            cn = p_delta.get(pn, path_counts.get(pn, 0))
+            if cn >= 1:
+                dups += 1
+            p_delta[pn] = cn + 1
+        if not exempt and dups > 0:
+            return False
+        checked = [i for i in changed if i not in exempt] if exempt else changed
+        if not checked:
+            return True
+        for i in checked:
+            if p_delta[new[i]] > 1:
+                return False
+        counts = self.counts
+        blocks = self.blocks
+        if len(changed) == 1:
+            i = checked[0]
+            po, pn = old[i], new[i]
+            for b in range(blocks):
+                r = pn[b]
+                if counts[b].get(r, 0) - (1 if po[b] == r else 0) == 0:
+                    return True
+            return False
+        for i in changed:
+            po, pn = old[i], new[i]
+            for b in range(blocks):
+                ro, rn = po[b], pn[b]
+                if ro != rn:
+                    col = counts[b]
+                    col[ro] -= 1
+                    col[rn] = col.get(rn, 0) + 1
+        ok = True
+        for i in checked:
+            pn = new[i]
+            has_private = False
+            for b in range(blocks):
+                if counts[b][pn[b]] == 1:
+                    has_private = True
+                    break
+            if not has_private:
+                ok = False
+                break
+        for i in changed:
+            po, pn = old[i], new[i]
+            for b in range(blocks):
+                ro, rn = po[b], pn[b]
+                if ro != rn:
+                    col = counts[b]
+                    col[ro] += 1
+                    col[rn] -= 1
+        return ok
+
+
 def _admissible(old, new, exempt=frozenset()):
     """A same-count move keeps k distinct paths, and every changed path owns sequence.
 
@@ -209,25 +329,53 @@ def _admissible(old, new, exempt=frozenset()):
     during their refit) may duplicate each other or lack novelty; their panel is settled by the
     count rule afterwards.
     """
-    if len(new) != len(old):
-        return False
-    checked = [i for i, (a, b) in enumerate(zip(old, new, strict=False)) if a != b and i not in exempt]
-    if not exempt and len(set(new)) != len(new):
-        return False
-    if not checked:
-        return True
-    private = count_geometry.private_mask(np.asarray(new, dtype=np.int64))
-    for i in checked:
-        if not private[i].any():
-            return False
-        if new[i] in new[:i] + new[i + 1 :]:
-            return False
-    return True
+    return _AdmissibilityChecker(old, exempt).check(new)
 
 
 def _improvement_distance(new_ll, old_ll) -> float:
     """Signed distance (nats of LL) of a rise to the improvement threshold of :func:`_improves`."""
-    return (new_ll - old_ll) - 0.5 * max(IMPROVEMENT_ABSOLUTE, IMPROVEMENT_RELATIVE * (1.0 + 2.0 * abs(old_ll)))
+    return (new_ll - old_ll) - 0.5 * improvement_cutoff(-2.0 * old_ll)[0]
+
+
+def _single_replacement(panel, trial):
+    """Return ``(removed, added)`` when ``trial`` replaces exactly one path of ``panel``, else None."""
+    removed = list((Counter(panel) - Counter(trial)).elements())
+    added = list((Counter(trial) - Counter(panel)).elements())
+    if len(removed) != 1 or len(added) != 1:
+        return None
+    return removed[0], added[0]
+
+
+def _bin_inputs(blocks, genetic_map, config):
+    return emissions.morgan_join_bins(
+        blocks,
+        genetic_map,
+        config.max_bin_morgans,
+        min_bin_sites=config.min_bin_sites,
+        max_merge_morgans=config.bin_merge_max_morgans,
+    )
+
+
+def _saw_birth_trap(events, since: int) -> bool:
+    return any(e.get("trap_indicators", 0) > 0 for e in events[since:] if e.get("stage") == "count_birth")
+
+
+def _saw_count_cap(events, since: int, likelihood: float) -> bool:
+    """True if a count/seed event in ``events[since:]`` truncated a candidate that could improve ``likelihood``."""
+    for event in events[since:]:
+        stage = event.get("stage")
+        if stage == "count_birth" and event.get("birth_cap_reached"):
+            return True
+        if stage == "count_seed":
+            settle = event.get("settle")
+            if isinstance(settle, dict):
+                if settle.get("pure_drop_backstop"):
+                    return True
+                if settle.get("skipped_settle_cap") and _improves(
+                    likelihood + float(event.get("likelihood_change", 0.0)), likelihood
+                ):
+                    return True
+    return False
 
 
 def _paths(beam) -> list[tuple[int, ...]]:
@@ -260,6 +408,7 @@ class _Loop:
     certified: bool = False
     backstop_reached: bool = False
     pool_backstop: bool = False
+    seed_steps: int = 0
 
 
 def _canonical(value):
@@ -334,6 +483,8 @@ _UNSAVED = frozenset(
         "static_totals",
         "_static_flat",
         "_pool_key",
+        "_state_cache",
+        "_state_gen",
     }
 )
 # CountStep attributes a snapshot does not hold: its callbacks into the search, lock, shared tie counter, the
@@ -465,13 +616,7 @@ class PanelSearch:
             candidates = _paths(beam)
         if not candidates:
             raise ValueError("a join needs at least one beam path")
-        self.binning = emissions.morgan_join_bins(
-            inputs.blocks,
-            genetic_map,
-            config.max_bin_morgans,
-            min_bin_sites=config.min_bin_sites,
-            max_merge_morgans=config.bin_merge_max_morgans,
-        )
+        self.binning = _bin_inputs(inputs.blocks, genetic_map, config)
         # Per-edge copying-model switch penalties at the path strength (base_penalty), scaled by the
         # continuous Morgan batch-length factor (emissions.switch_penalties).
         self.base_penalty = emissions.base_switch_penalties(inputs.blocks, self.binning.bin_morgans, corrected)
@@ -500,6 +645,8 @@ class PanelSearch:
         # Observed flat neighbours of the current panel: canonical panel -> (log likelihood, certify key).
         self._plateau_candidates: dict[PanelKey, tuple[float, str | None]] = {}
         self._plateau_certified: set[PanelKey] = set()
+        self._state_cache: dict[str, Any] = {}
+        self._state_gen: dict[str, int] = {}
         self._terminal_choices = 0
         self.seed_families: dict[str, list[dict[str, Any]]] = {}
         self._switch_counts: dict[PanelKey, int] = {}
@@ -536,8 +683,9 @@ class PanelSearch:
         self.sweep_forwards = None  # (panel, exclusion forwards, removal scores) of the last sweep
         self.born: set[Path] = set()
         self.births_frozen = False
-        self.sweep_backstop = SWEEP_BACKSTOP_BASE + SWEEP_BACKSTOP_PER_ROW * max(self.block_sizes)
-        self.count_backstop = COUNT_BACKSTOP_BASE + COUNT_BACKSTOP_PER_ROW * max(self.block_sizes)
+        log_k = math.ceil(math.log2(max(2, max(self.block_sizes))))
+        self.sweep_backstop = _SWEEP_BACKSTOP_LOG_BASE + _SWEEP_BACKSTOP_LOG_SCALE * log_k
+        self.count_backstop = _COUNT_BACKSTOP_LOG_BASE + _COUNT_BACKSTOP_LOG_SCALE * log_k
         # Canonical panel states held after the start and after every count change (count-cycle guard).
         self.count_states: set[PanelKey] = set()
         self.events: list[dict[str, Any]] = []
@@ -655,52 +803,31 @@ class PanelSearch:
         is quantum_kind's at ``scale`` (join_ll: default the current log likelihood; join_proxy: default
         the largest |value|)."""
         items = list(items)
-        values = [float(value(item)) for item in items]
         if scale is None and quantum_kind == "join_ll":
             scale = getattr(self, "likelihood", None)
         if scale is None:
-            finite = [abs(v) for v in values if np.isfinite(v)]
+            finite = [abs(float(value(item))) for item in items if np.isfinite(float(value(item)))]
             scale = max(finite) if finite else 0.0
-        policy = search_tie_policy(kind, quantum_kind, self.tie_settings)
-        quantum = policy.quantum(scale)
-        motion = ties.motion(quantum_kind, scale)
-        contents = [content(item) for item in items]
-        result = ties.tie_classes(values, quantum, content=contents, descending=True, reverse=self.tie_settings.reverse)
-        ties.add_decision(self.tie_counter, kind, result, values, quantum, motion, descending=True)
-        if census_key is not None:
-            # Census values: smaller is better (negated log likelihoods), the decision's candidates.
-            self._census(kind, census_key, [-v for v in values])
-        links = None
-        if link is not None and self.linkage is not None and result.tied_winner:
-            links = [link(item) for item in items]
-        symmetric = (
-            tie_rules.symmetric_members(result, links, contents=contents, reverse=self.tie_settings.reverse)
-            if result.tied_winner
-            else []
+        return choose_tie_order(
+            kind,
+            items,
+            value,
+            content,
+            scale=scale,
+            tie_settings=self.tie_settings,
+            tie_counter=self.tie_counter,
+            lock=self.tie_lock,
+            label=self.label,
+            key=census_key,
+            quantum_kind=quantum_kind,
+            link=link,
+            has_linkage=self.linkage is not None,
+            panel=panel,
+            choose_panel=self.prefer_panels,
+            on_symmetric=lambda alts: append_event(
+                self, dict(stage="symmetric_tie", kind=kind, alternatives=alts), census_key
+            ),
         )
-        if result.tied_winner:
-            # Fully symmetric for the data (log likelihood and linker score tied): decided by content, counted,
-            # and the tied alternatives released in the search events.
-            # When distinct items settle to the identical panel (e.g. duplicate seeds), no panel tie exists.
-            distinct_symmetric = bool(symmetric) and (
-                panel is None or len({tie_rules.panel_key(panel(items[i])) for i in symmetric}) > 1
-            )
-            with self.tie_lock:
-                self.tie_counter.note(kind + ".symmetric", inside_tie=distinct_symmetric)
-                if distinct_symmetric and panel is None:
-                    append_event(
-                        self,
-                        dict(stage="symmetric_tie", kind=kind, alternatives=sorted(contents[m] for m in symmetric)),
-                        census_key,
-                    )
-        order = tie_rules.linkage_order(result, links, contents, reverse=self.tie_settings.reverse)
-        if panel is not None and symmetric:
-            winner = self.prefer_panels(
-                kind, [panel(items[i]) for i in symmetric], [values[i] for i in symmetric], census_key
-            )
-            chosen = symmetric[winner]
-            order = [chosen] + [i for i in order if i != chosen]
-        return [items[i] for i in order], result
 
     def class_winner(
         self, kind, items, value, content, *, census_key=None, scale=None, quantum_kind="join_ll", link=None, panel=None
@@ -725,58 +852,51 @@ class PanelSearch:
         than being claimed equal to the eventual final objective.
         """
         keys = [tie_rules.panel_key(panel) for panel in panels]
-        distinct = sorted(set(keys))
+        first_idx: dict[PanelKey, int] = {}
+        for idx, key in enumerate(keys):
+            first_idx.setdefault(key, idx)
+        distinct = sorted(first_idx)
         if len(distinct) == 1:
             return 0
+        total_distinct = len(distinct)
+        kept, truncated = bounded_family_panels(distinct, cap=MAX_FAMILY_PANELS)
         counts = {}
-        smallest = min(map(len, distinct))
-        for key in distinct:
-            if len(key) != smallest:
-                continue
-            with self.tie_lock:
-                found = self._switch_counts.get(key)
-            if found is None:
-                self.claim()
-                found = int(
-                    objective.minimum_switches(*self.layout.arrays(), self.rows(key), self.penalty, self.samples).sum()
-                )
-                with self.tie_lock:
-                    self._switch_counts[key] = found
-            counts[key] = found
+        smallest = min(map(len, kept))
+        for key in kept:
+            if len(key) == smallest:
+                counts[key] = self.minimum_switch_count(key)
         # The stated priors (smaller count, then fewest exact switches) never reverse; the remaining content order is
         # the arbitrary convention, reversed under TieSettings.reverse (aj27; as count._tied_resolution does).
         chosen = min(counts, key=lambda key: (counts[key], ties.conv_key(key, reverse=self.tie_settings.reverse)))
         if self.choice_plan is not None:
-            chosen = self.choice_plan.choose(kind, source, distinct, chosen)
-        family = dict(
-            panels=distinct,
+            chosen = self.choice_plan.choose(kind, source, kept, chosen)
+        family: dict[str, Any] = dict(
+            panels=kept,
             reason=kind,
             source_decision=source,
             objective="join_ll",
-            values=[float(scores[keys.index(key)]) for key in distinct],
+            values=[float(scores[first_idx[key]]) for key in kept],
             representative_prior="smaller_K_then_exact_minimum_switches",
-            minimum_switches=[counts.get(key) for key in distinct],
-            status="unresolved_search",
+            minimum_switches=[counts.get(key) for key in kept],
+            status="unresolved_replay_budget" if truncated else "unresolved_search",
             unresolved_search=True,
         )
-        with self.tie_lock:
-            append_event(
-                self,
-                dict(
-                    stage="symmetric_tie",
-                    kind=kind,
-                    alternatives=distinct,
-                    representative_prior=family["representative_prior"],
-                ),
-                source,
+        event: dict[str, Any] = dict(
+            stage="symmetric_tie",
+            kind=kind,
+            alternatives=kept,
+            representative_prior=family["representative_prior"],
+        )
+        if truncated:
+            family.update(
+                cause="unresolved_replay_budget",
+                domain_size=total_distinct,
+                evaluated=len(kept),
+                enumeration_scope="bounded_symmetric_tie_prefix",
             )
-            if source is not None and re.search(r"/seed[0-9]+(?:/|$)", source) is not None:
-                self.seed_families.setdefault(source.split("/p")[0].split("/pure")[0].split("/death")[0], []).append(
-                    family
-                )
-            else:
-                self.release_families.append(family)
-        return keys.index(chosen)
+            event["domain_size"] = total_distinct
+        record_family(self, event, family, source)
+        return first_idx[chosen]
 
     def set_panel(self, panel, scores, likelihood):
         """The search's panel, in canonical order (paths sorted), with its per-sample scores."""
@@ -789,14 +909,32 @@ class PanelSearch:
         # Genuine accepted same-count/count moves end the uninterrupted flat
         # episode. A terminal continuation explicitly restores its visited set.
         self._plateau_certified = set()
+        self._state_cache.pop("_plateau_candidates", None)
+        self._state_cache.pop("_plateau_certified", None)
+        self._state_cache.pop("baseline_scores", None)
+
+    def _note_state_add(self, name: str, item: Any) -> None:
+        """Incrementally update a cached set-field digest after inserting a previously absent ``item``."""
+        cached = self._state_cache.get(name)
+        if cached is None:
+            return
+        value = getattr(self, name)
+        if cached[0] is value and cached[1] + 1 == len(value):
+            acc = (cached[2] + int.from_bytes(hashlib.sha256(repr(_canonical(item)).encode()).digest(), "big")) & _DIGEST_MASK
+            self._state_cache[name] = (value, len(value), acc, f"set:{len(value)}:{acc:064x}".encode())
+        else:
+            self._state_cache.pop(name, None)
 
     def state_key(self, loop: _Loop) -> bytes:
         """SHA-256 of the complete search state at a sweep boundary: STATE_FIELDS and the loop's fields.
 
         The rest of the search is a deterministic function of this state (with its later serialized choices at
-        their defaults): two executions with one key continue identically. Floats enter by their exact value, the
-        pool by its ordered paths (digested once per pool list; pool lists are never changed in place).
+        their defaults): two executions with one key continue identically. Floats enter by their exact value;
+        the pool, baseline scores, count_states, and plateau sets/maps are cached per-object with dirty checks
+        (order-independent additive SHA-256 sums for count_states and _plateau_certified) to avoid
+        O(B K^4 log K) recomputation across sweeps.
         """
+        state_cache = self._state_cache
         digest = hashlib.sha256()
         for name in self.STATE_FIELDS:
             value = getattr(self, name)
@@ -806,6 +944,32 @@ class PanelSearch:
                     pool = np.asarray(value, dtype=np.int64).reshape(len(value), -1)
                     cached = (value, hashlib.sha256(pool.tobytes() + repr(pool.shape).encode()).digest())
                     self._pool_key = cached
+                encoded = cached[1]
+            elif name in ("count_states", "_plateau_certified"):
+                cached = state_cache.get(name)
+                if cached is None or cached[0] is not value or cached[1] != len(value):
+                    acc = 0
+                    for item in value:
+                        acc = (acc + int.from_bytes(hashlib.sha256(repr(_canonical(item)).encode()).digest(), "big")) & _DIGEST_MASK
+                    cached = (value, len(value), acc, f"set:{len(value)}:{acc:064x}".encode())
+                    state_cache[name] = cached
+                encoded = cached[3]
+            elif name == "_plateau_candidates":
+                ver = self._state_gen.get(name, 0)
+                cached = state_cache.get(name)
+                if cached is None or cached[0] is not value or cached[1] != len(value) or cached[2] != ver:
+                    cached = (value, len(value), ver, hashlib.sha256(repr(_canonical(value)).encode()).digest())
+                    state_cache[name] = cached
+                encoded = cached[3]
+            elif name == "baseline_scores":
+                cached = state_cache.get(name)
+                if cached is None or cached[0] is not value:
+                    arr = np.ascontiguousarray(value)
+                    raw = hashlib.sha256(
+                        arr.dtype.str.encode() + b"\0" + repr(arr.shape).encode() + b"\0" + arr.tobytes()
+                    ).digest()
+                    cached = (value, raw)
+                    state_cache[name] = cached
                 encoded = cached[1]
             else:
                 encoded = repr(_canonical(value)).encode()
@@ -838,6 +1002,8 @@ class PanelSearch:
         values and no decisions); its state, counters and transcript become the snapshot's."""
         for name, value in saved["state"].items():
             setattr(self, name, value)
+        self._state_cache = {}
+        self._state_gen = {}
         capacity = self.capacity
         self._set_pool(self.candidates)
         self.capacity = capacity
@@ -877,19 +1043,6 @@ class PanelSearch:
             self.evaluations += 1
         self.claim()
         return objective.panel_scores(self.layout, self.rows(paths), self.penalty)
-
-    def _paint(self, paths, penalty, reverse=None) -> np.ndarray:
-        """Viterbi painting int32[S, total bins] of a panel at ``penalty`` (reverse: the traceback tie
-        convention; None uses the caller-provided TieSettings)."""
-        self.claim()
-        return objective.painting(
-            self.layout,
-            self.rows(paths),
-            penalty,
-            self.config.tensor_budget_mb,
-            self.claim,
-            reverse=self.tie_settings.reverse if reverse is None else reverse,
-        )
 
     def _paint_both(self, paths, penalty) -> tuple[np.ndarray, np.ndarray, bool]:
         """Both reverse=False and reverse=True Viterbi paintings of a panel in one forward pass."""
@@ -937,29 +1090,64 @@ class PanelSearch:
             self.beam_cache[key] = self.original_pool + [path for path in paths if path not in self.original_set]
         return self.beam_cache[key]
 
-    def panel_forwards(self, panel):
-        """Exclusion forwards of a panel (row order matters), kept for the last few panels.
+    def panel_forwards(self, panel, wanted=None):
+        """Exclusion forwards of a panel, cached under its canonical sorted distinct ``path_set`` (LRU).
 
-        Birth bounds depend only on the set of distinct panel paths: the forward maxima and the
-        maxima over the new path's states are exact over the same values, which duplicate rows
-        and row order do not change. Panels with one path set therefore share them (kept for
-        the last birth_sets sets), above all the duplicate-seed refits of a count step, whose
-        panels start as P plus a copy and mostly continue through the same accepted moves."""
+        Permuted or duplicated panels (such as pass-0 duplicate-seed panels ``P + [P[seed]]``) share the
+        same canonical ``PanelForwards`` via zero-copy :meth:`PanelForwards.project` in O(N K^2),
+        eliminating redundant ``forward_covers`` and ``single_exclusions`` passes.
+        ``wanted`` (optional ``bool[K]`` mask) restricts single-exclusion forwards ``G^{-f}``
+        to the requested unique slots; a later request needing additional rows extends the cached
+        canonical entry without discarding ``forward`` or ``births``.
+        Birth bounds depend only on the set of distinct panel paths and are shared via ``births_by_set``."""
         key = tuple(map(tuple, panel))
+        k = len(key)
+        req = np.ones(k, dtype=np.bool_) if wanted is None else np.ascontiguousarray(wanted, dtype=np.bool_)
+        path_set = tuple(sorted(set(key)))
+        is_canonical = key == path_set
+        if is_canonical:
+            canon_req = req
+        else:
+            pos_of = {path: idx for idx, path in enumerate(path_set)}
+            orig = [pos_of[path] for path in key]
+            mult = [0] * len(path_set)
+            for c in orig:
+                mult[c] += 1
+            canon_req = np.zeros(len(path_set), dtype=np.bool_)
+            for i, c in enumerate(orig):
+                if mult[c] == 1 and req[i]:
+                    canon_req[c] = True
         with self._cache_lock:
-            found = self.forwards_cache.get(key)
+            found = self.forwards_cache.pop(path_set, None)
+            if found is not None:
+                self.forwards_cache[path_set] = found
         if found is None:
             self.claim()
-            computed = PanelForwards(self.layout, self.rows(panel), self.penalty, self.total_bins)
+            computed = PanelForwards(self.layout, self.rows(path_set), self.penalty, self.total_bins, wanted=canon_req)
+            # Share _cache_lock so concurrent birth_values lookups/inserts serialize with births_by_set updates.
+            computed._births_lock = self._cache_lock
             with self._cache_lock:
-                found = self.forwards_cache.get(key)
+                found = self.forwards_cache.pop(path_set, None)
                 if found is None:
                     found = computed
-                    self.forwards_cache[key] = found
+                self.forwards_cache[path_set] = found
+                limit = max(FORWARDS_KEPT, int(self.forwards_kept))
+                while len(self.forwards_cache) > limit:
+                    self.forwards_cache.pop(next(iter(self.forwards_cache)))
+        while len(canon_req) and not np.all(found.wanted[canon_req]):
+            self.claim()
+            expanded = found.with_exclusions(found.wanted | canon_req)
+            with self._cache_lock:
+                current = self.forwards_cache.get(path_set)
+                if current is None or current is found:
+                    self.forwards_cache.pop(path_set, None)
+                    self.forwards_cache[path_set] = expanded
                     limit = max(FORWARDS_KEPT, int(self.forwards_kept))
                     while len(self.forwards_cache) > limit:
                         self.forwards_cache.pop(next(iter(self.forwards_cache)))
-        path_set = tuple(sorted(set(key)))
+                    found = expanded
+                    break
+                found = current
         with self._cache_lock:
             shared = self.births_by_set.pop(path_set, None)
             if shared is None:
@@ -970,7 +1158,9 @@ class PanelSearch:
             self.births_by_set[path_set] = shared
             while len(self.births_by_set) > self.birth_sets:
                 self.births_by_set.pop(next(iter(self.births_by_set)))
-        return found
+        if is_canonical:
+            return found
+        return found.project(self.rows(key), orig, mult, wanted=req)
 
     # -- tier 2 and the saturation rungs ----------------------------------------------------------
 
@@ -1001,13 +1191,41 @@ class PanelSearch:
         panel_ll = self.likelihood if panel_ll is None else panel_ll
         rows = np.asarray(panel, dtype=np.int64)
         moves = Moves(rows, pool_capacity)
-        added = moves.add_pool(np.asarray(pool, dtype=np.int64).reshape(-1, self.blocks), pool_offset)
+        added = moves.add_pool(np.asarray(pool, dtype=np.int64).reshape(-1, self.blocks), pool_offset, slots=slots)
         if structural:
             moves.add_structural(self.block_sizes, slots)
         moves.finish()
-        forwards = self.panel_forwards(panel)
+        wanted = None
+        if slots is not None:
+            wanted = np.zeros(len(panel), dtype=np.bool_)
+            for slot in slots:
+                wanted[int(slot)] = True
+        forwards = self.panel_forwards(panel, wanted=wanted)
         self.claim()
-        bounds, sample_bounds = lower_bounds(moves, forwards, panel_ll, self.rows, self.block_offsets, replaced=slots)
+        splice_work = dict(tables=0, scores=0)
+        has_splice = bool(
+            moves.kernel_moves > moves.pool_moves
+            and np.any(moves.kind[moves.pool_moves : moves.kernel_moves] == SPLICE)
+        )
+        splice_table = None
+        if has_splice:
+            g_last = (
+                np.ascontiguousarray(forwards.forward[:, forwards.total_bins - 1], dtype=np.float64)
+                if forwards.total_bins > 0
+                else None
+            )
+            splice_table = splice_totals(self.layout, rows, self.penalty, g_last=g_last, wanted=wanted)
+            splice_work["tables"] += 1
+        bounds, sample_bounds = lower_bounds(
+            moves,
+            forwards,
+            panel_ll,
+            self.rows,
+            self.block_offsets,
+            replaced=slots,
+            splice_totals=splice_table,
+            include_flat=slots is None,
+        )
         # A seed refit moves the seed and its copy freely (no novelty rule for any path while the
         # copies separate); its panel is settled by the count rule afterwards.
         exempt = frozenset() if slots is None else frozenset(range(len(panel)))
@@ -1026,7 +1244,6 @@ class PanelSearch:
         combined = self.candidates if not pool_offset else self.candidates + list(pool)
         cache = {}
         sparse = dict(scores=0, samples=0)
-        splice_work = dict(tables=0, scores=0)
 
         scored_changes = []
 
@@ -1038,36 +1255,27 @@ class PanelSearch:
 
         def _exact_move(trial, move):
             if moves.kind[move] == SPLICE:
-                from .splice import pair_column, splice_scores
-
-                if "splice" not in cache:
-                    self.claim()
-
-                    cache["splice"] = splice_scores(self.layout, rows, self.penalty)
-                    splice_work["tables"] += 1
                 _, first, second, boundary, _ = moves.canonical[move]
                 column = pair_column(len(panel), int(first), int(second))
-                values = cache["splice"][:, int(boundary) - 1, column].copy()
+                assert splice_table is not None
+                trial_ll = float(splice_table[int(boundary) - 1, column])
                 splice_work["scores"] += 1
-                trial_ll = float(values.sum())
-                return -2.0 * trial_ll, (trial_ll, values, "splice")
+                return -2.0 * trial_ll, (trial_ll, None, "splice")
             # A survivor replacing one path is scored exactly per sample where its bound exceeds
             # V_s(P minus f) (PanelForwards.replacement_scores); other moves by the full score.
-            from collections import Counter
-
-            removed = list((Counter(panel) - Counter(trial)).elements())
-            added = list((Counter(trial) - Counter(panel)).elements())
+            diff = _single_replacement(panel, trial)
             canonical = tie_rules.sort_panel(trial)
-            if len(removed) != 1 or len(added) != 1:
+            if diff is None:
                 return self._exact(canonical)
+            removed_path, added_path = diff
             # Track the move's explicit replaced slot so duplicate-seed refit Pass 0 (where
             # panel[seed] == panel[K]) reuses precomputed sample_bounds for slot-K moves instead
-            # of falling back to panel.index(removed[0]) == seed != K.
+            # of falling back to panel.index(removed_path) == seed != K.
             move_row = replaced_row(moves, move)
-            row = move_row if move_row is not None and panel[move_row] == removed[0] else panel.index(removed[0])
+            row = move_row if move_row is not None and panel[move_row] == removed_path else panel.index(removed_path)
             shared = None
             if refit_scores is not None:
-                shared = (tuple(sorted(path for i, path in enumerate(panel) if i != row)), added[0])
+                shared = (tuple(sorted(path for i, path in enumerate(panel) if i != row)), added_path)
                 with self.tie_lock:
                     found = refit_scores.get(shared)
                 if found is not None:
@@ -1078,7 +1286,7 @@ class PanelSearch:
             # The bound's original slot is useful only for the same unique replacement.
             bound = sample_bounds.get(move) if move_row == row else None
             values, scored_samples = forwards.replacement_scores(
-                row, self.rows(added)[0], self.rows(canonical), cache["removal"], bound
+                row, self.rows([added_path])[0], self.rows(canonical), cache["removal"], bound
             )
             sparse["scores"] += 1
             sparse["samples"] += scored_samples
@@ -1114,6 +1322,17 @@ class PanelSearch:
                 panel=lambda entry: entry[3],
             )
 
+        log_k = math.ceil(math.log2(max(2, len(panel))))
+        # Seed refits (slots is not None) run up to O(log K) passes over K active seeds; keep per-pass
+        # exact scoring O(1) so total refit_seeds work stays O(N m K^3 log K) rather than O(N m K^3 log^2 K).
+        max_scores = (
+            _CERTIFY_MAX_SCORES_BASE
+            if slots is not None
+            else _CERTIFY_MAX_SCORES_BASE + _CERTIFY_MAX_SCORES_LOG * log_k
+        )
+        max_flat_scores = _CERTIFY_MAX_FLAT_BASE + _CERTIFY_MAX_FLAT_LOG * log_k
+        caps: dict[str, bool] = {}
+        checker = _AdmissibilityChecker(panel, exempt)
         best_move, survivors, exact_scores = best_improvement(
             bounds,
             moves.canonical,
@@ -1121,10 +1340,13 @@ class PanelSearch:
             exact_move,
             -2.0 * panel_ll,
             signature=lambda trial: tuple(sorted(trial)),
-            admissible=lambda trial: _admissible(panel, trial, exempt),
+            admissible=checker.check,
             reach=2.0 * ties.WIDE_CLASS_QUANTA * q_ll,
             choose=choose,
             observe=observe if slots is None else None,
+            max_scores=max_scores,
+            max_flat_scores=max_flat_scores,
+            caps=caps,
         )
         if best_move is not None and len(best_move[4]) == 3 and best_move[4][2] == "splice":
             # Prefix/suffix scores rank all exchanges cheaply. Count support needs a
@@ -1134,10 +1356,18 @@ class PanelSearch:
             # The local payload tag survives a duplicate move replacing its witness.
             score, payload = self._exact(tie_rules.sort_panel(best_move[3]))
             best_move = (score + 2.0 * panel_ll, *best_move[1:4], payload)
-        if best_move is None and slots is None:
-            # Keep only known flat neighbors. Seed-local proposals are not final
-            # panels, and bounds are deliberately not widened for this fallback.
-            self._plateau_candidates.update(flat)
+        plateau_capped = bool(caps.get("flat"))
+        if best_move is None and slots is None and flat:
+            # Keep only known flat neighbors, bounded to O(log K) entries (symmetric selection on overflow).
+            max_plateau = max(128, 2 * max_flat_scores)
+            merged_flat = {**self._plateau_candidates, **flat}
+            if len(merged_flat) <= max_plateau:
+                self._plateau_candidates = merged_flat
+            else:
+                kept_keys, truncated = bounded_family_panels(sorted(merged_flat), cap=max_plateau)
+                self._plateau_candidates = {pkey: merged_flat[pkey] for pkey in kept_keys}
+                plateau_capped = plateau_capped or truncated
+            self._state_gen["_plateau_candidates"] = self._state_gen.get("_plateau_candidates", 0) + 1
         if scored_changes:
             self._census(
                 "assembly.join_improve",
@@ -1161,29 +1391,36 @@ class PanelSearch:
             accepted=None if best_move is None else str(moves.description(best_move[2])),
             accepted_likelihood_change=(None if best_move is None else -0.5 * float(best_move[0])),
         )
+        if caps.get("scores"):
+            record["survivor_cap_reached"] = True
+        if plateau_capped:
+            record["plateau_cap_reached"] = True
         return best_move, record, forwards
 
     # -- tier 1 ----------------------------------------------------------------------------------
 
-    def _proposal_scores(self, panel, trial):
+    def _proposal_scores(self, panel, trial, wanted=None):
         """Exact per-sample scores of a tier-1 proposal: one that replaces one path is scored per
         sample where its two-region bound exceeds V_s(P minus f) (sparse; returns (scores, True));
         others in full (returns (scores, False))."""
         # A one-path replacement is identified by multiset difference, independent of slots.
         # A suffix exchange can have the same target as a local edit after row permutation.
-        from collections import Counter
-
-        removed = list((Counter(panel) - Counter(trial)).elements())
-        added = list((Counter(trial) - Counter(panel)).elements())
-        if len(removed) != 1 or len(added) != 1:
+        diff = _single_replacement(panel, trial)
+        if diff is None:
             return self._score(tie_rules.sort_panel(trial)), False
-        founder = panel.index(removed[0])
-        if self.sweep_forwards is None or self.sweep_forwards[0] != tuple(panel):
-            forwards = self.panel_forwards(panel)
-            self.sweep_forwards = (tuple(panel), forwards, forwards.removal_scores())
+        removed_path, added_path = diff
+        founder = panel.index(removed_path)
+        panel_tuple = tuple(panel)
+        if (
+            self.sweep_forwards is None
+            or self.sweep_forwards[0] != panel_tuple
+            or not self.sweep_forwards[1].wanted[founder]
+        ):
+            forwards = self.panel_forwards(panel, wanted=wanted)
+            self.sweep_forwards = (panel_tuple, forwards, forwards.removal_scores())
         self.claim()
         values, _ = self.sweep_forwards[1].replacement_scores(
-            founder, self.rows(added)[0], self.rows(tie_rules.sort_panel(trial)), self.sweep_forwards[2]
+            founder, self.rows([added_path])[0], self.rows(tie_rules.sort_panel(trial)), self.sweep_forwards[2]
         )
         return values, True
 
@@ -1252,17 +1489,6 @@ class PanelSearch:
                     proposals["switch_cycle"].append((gain, ("cycle", boundary, tuple(map(int, permutation)))))
         return proposals
 
-    def _painting_proposals(self, panel, local, eligible, convention):
-        """The proposals of the painting-dependent generators (replace, local, one-sided, splices,
-        switch splices, cycles) from the panel's Viterbi paintings with the traceback tie convention
-        ``convention`` (_tier1_sweep merges both conventions). Returns (proposals by kind,
-        local edits screened)."""
-        painted = self._paint(panel, self.penalty, reverse=convention)
-        proposals, local_screened = self._painted_proposals(panel, local, eligible, painted)
-        exploratory = self._paint(panel, EXPLORATORY_PENALTY_FRACTION * self.base_penalty, reverse=convention)
-        proposals.update(self._exploratory_proposals(panel, exploratory))
-        return proposals, local_screened
-
     def _truncate_proxy(self, decision_kind, items, values, contents, quota):
         """Tie-class truncate a sequence of proxy-scored items to ``quota`` (whole cut class, <= 2q)."""
         scale = max(abs(v) for v in values)
@@ -1328,13 +1554,18 @@ class PanelSearch:
         novel_items = [c for c in np.flatnonzero(eligible_mask).tolist()
                        if candidates[c] not in panel_set and novelty[c] > band]
         # fmt: on
-        near = sorted(
-            float(novelty[c]) for c in np.flatnonzero(eligible_mask).tolist() if 0.0 < novelty[c] <= 1e3 * band
-        )
+        census_on = self.label is not None and ties.census_enabled(sink=self.tie_settings.census)
+        elig_nov = novelty[eligible_mask]
+        if census_on:
+            near = sorted(float(v) for v in elig_nov[(elig_nov > 0.0) & (elig_nov <= 1e3 * band)].tolist())
+            in_band = bool(near and near[0] <= band)
+        else:
+            near = []
+            in_band = bool(np.any((elig_nov > 0.0) & (elig_nov <= band)))
         with self.tie_lock:
             # The band at the exact zero of a non-novel candidate's novelty (symmetric candidates have exactly zero
             # novelty).
-            self.tie_counter.note("assembly.join_novelty.band", inside_tie=bool(near and near[0] <= band))
+            self.tie_counter.note("assembly.join_novelty.band", inside_tie=in_band)
         if near:
             self._census("assembly.join_novelty.band", f"{sweep_key}", near[:16])
         novel = []
@@ -1343,9 +1574,10 @@ class PanelSearch:
             novel = self._truncate_proxy(
                 "assembly.join_novelty", novel_items, values, [candidates[c] for c in novel_items], quota
             )
-            self._census(
-                "assembly.join_novelty", f"{sweep_key}", sorted(-float(novelty[c]) for c in novel_items)[: 4 * quota]
-            )
+            if census_on:
+                self._census(
+                    "assembly.join_novelty", f"{sweep_key}", sorted(-float(novelty[c]) for c in novel_items)[: 4 * quota]
+                )
         for c in novel:
             similarity = np.mean(local == candidate_array[c], axis=1)
             # the two most similar founders, with every founder tied with the second (an order-invariant set)
@@ -1414,6 +1646,7 @@ class PanelSearch:
         boundary_acceptances = []
         targets = {}
         current_signature = tuple(sorted(panel))
+        checker = _AdmissibilityChecker(panel)
         improving_trials = []
         threshold_distances = []
         for kind, items in proposals.items():
@@ -1436,7 +1669,7 @@ class PanelSearch:
                 ranked = self._truncate_proxy(
                     "assembly.join_proposals", items, values, [item[1] for item in items], quota
                 )
-                if len(items) > quota:
+                if census_on and len(items) > quota:
                     self._census(
                         "assembly.join_proposals",
                         f"{sweep_key}/{kind}",
@@ -1448,17 +1681,22 @@ class PanelSearch:
                 signature = tuple(sorted(trial))
                 if signature == current_signature:
                     continue
-                if not _admissible(panel, trial):
+                if not checker.check(trial):
                     inadmissible += 1
                     continue
                 # Admissibility belongs to the edit witness. One inadmissible representation
                 # must not suppress a different admissible route to the identical target.
                 targets.setdefault(signature, []).append((kind, proposal_rank, gain, description, trial))
+        tier1_wanted = np.zeros(k, dtype=np.bool_)
+        for signature in targets:
+            diff = _single_replacement(panel, signature)
+            if diff is not None:
+                tier1_wanted[panel.index(diff[0])] = True
         for signature, witnesses in sorted(targets.items()):
             # The descriptor names a witness, not the target's biological identity. Choose it
             # consistently for diagnostics; score the canonical target independent of the witness.
             kind, proposal_rank, gain, description, trial = min(witnesses, key=lambda w: w[3])
-            trial_scores, sparse = self._proposal_scores(panel, list(signature))
+            trial_scores, sparse = self._proposal_scores(panel, list(signature), wanted=tier1_wanted)
             sparse_scores += sparse
             trial_ll = float(trial_scores.sum())
             evaluated_by_kind[kind] += 1
@@ -1522,7 +1760,10 @@ class PanelSearch:
                 objective.minimum_switches(*self.layout.arrays(), self.rows(key), self.penalty, self.samples).sum()
             )
             with self.tie_lock:
+                self._switch_counts.pop(key, None)
                 self._switch_counts[key] = found
+                while len(self._switch_counts) > _SWITCH_COUNTS_KEPT:
+                    self._switch_counts.pop(next(iter(self._switch_counts)))
         return found
 
     def _continue_terminal_family(self) -> bool:
@@ -1551,8 +1792,11 @@ class PanelSearch:
         nominal = tie_rules.panel_key(self.selected)
         panels = family["panels"]
         eligible = [panel for panel in panels if panel == nominal or panel not in self._plateau_certified]
-        excluded = [panel for panel in panels if panel not in eligible]
-        self._plateau_certified.add(nominal)
+        eligible_set = set(eligible)
+        excluded = [panel for panel in panels if panel not in eligible_set]
+        if nominal not in self._plateau_certified:
+            self._plateau_certified.add(nominal)
+            self._note_state_add("_plateau_certified", nominal)
         if len(eligible) < 2:
             # Every alternative is covered by an earlier source choice. Do not
             # create A->B->A replay cycles or erase those source families.
@@ -1567,7 +1811,10 @@ class PanelSearch:
             return False
         self._terminal_choices += 1
         source = f"terminal_certification/{self._terminal_choices}"
-        values = [family["values"][panels.index(panel)] for panel in eligible]
+        val_by_panel: dict[PanelKey, float] = {}
+        for idx, panel in enumerate(panels):
+            val_by_panel.setdefault(panel, family["values"][idx])
+        values = [val_by_panel[panel] for panel in eligible]
         selected = eligible[self.prefer_panels(family["reason"], eligible, values, source)]
         # The replay event omits already certified predecessors solely to prevent
         # flat cycles. The release record retains the COMPLETE observed family;
@@ -1596,12 +1843,15 @@ class PanelSearch:
         if selected == nominal:
             return False
         visited = self._plateau_certified
+        visited_cache = self._state_cache.get("_plateau_certified")
         # This is a branch transition, not an improving move or count decision.
         # Reuse ordinary born-tag inheritance; keep count states, freeze flags,
         # accepted-change counters and all loop/backstop/quota state intact.
         scores = self._score(selected)
         apply_same_count(self, selected, scores)
         self._plateau_certified = visited
+        if visited_cache is not None and visited_cache[0] is visited:
+            self._state_cache["_plateau_certified"] = visited_cache
         return True
 
     def run(self, *, report_switches=False) -> JoinOutcome:
@@ -1638,7 +1888,9 @@ class PanelSearch:
                 if self.progress is not None:
                     self.progress.boundary("search", lambda: self._snapshot(loop))
             resumed = False
-            if loop.phase_sweeps >= self.sweep_backstop:
+            # Bound cumulative sweeps across all phases (O(log K)) so count moves, post-backstop deaths,
+            # and saturation rungs cannot compound into O(K^2) outer Tier-2 passes.
+            if loop.sweeps >= self.sweep_backstop:
                 loop.backstop_reached = True
                 break
             best, record = self._tier1_sweep(self.selected, self.baseline_scores, self.likelihood)
@@ -1656,9 +1908,8 @@ class PanelSearch:
             if count_step(self, stall_forwards):
                 loop.phase_sweeps = 0
                 continue
-            stall_trap = any(
-                e.get("trap_indicators", 0) > 0 for e in self.events[events_before:] if e.get("stage") == "count_birth"
-            )
+            stall_trap = _saw_birth_trap(self.events, events_before)
+            stall_capped = _saw_count_cap(self.events, events_before, self.likelihood)
             # Tier 2 at the stall, on C0 plus the beam with the panel's multiplicity.
             pool_before = len(self.candidates)
             pool = self._extension_pool(loop.quota, self.selected)
@@ -1674,12 +1925,8 @@ class PanelSearch:
                     if count_step(self, stall_forwards, pool=added_paths):
                         loop.phase_sweeps = 0
                         continue
-                    if any(
-                        e.get("trap_indicators", 0) > 0
-                        for e in self.events[events_before:]
-                        if e.get("stage") == "count_birth"
-                    ):
-                        stall_trap = True
+                    stall_trap = stall_trap or _saw_birth_trap(self.events, events_before)
+                    stall_capped = stall_capped or _saw_count_cap(self.events, events_before, self.likelihood)
             loop.tier2_passes += 1
             best_move, record, forwards = self.certify(
                 self.selected, self.candidates, 0, True, self.capacity, key=f"t2/{loop.tier2_passes}"
@@ -1697,11 +1944,19 @@ class PanelSearch:
                 loop.phase_sweeps += 1
                 apply_same_count(self, best_move[3], best_move[4][1])
                 continue
+            t2_capped = bool(record.get("survivor_cap_reached"))
             # Same-count certified and count-quiescent: duplicate-seed births only if the stall's
             # prior birth pass saw trap indicators (skip redundant deaths/birth on unchanged panel).
-            if stall_trap and not self.births_frozen and seed_step(self):
-                loop.phase_sweeps = 0
-                continue
+            if stall_trap and not self.births_frozen:
+                if loop.seed_steps < _SEED_STEP_BACKSTOP:
+                    loop.seed_steps += 1
+                    events_before = len(self.events)
+                    if seed_step(self):
+                        loop.phase_sweeps = 0
+                        continue
+                    stall_capped = stall_capped or _saw_count_cap(self.events, events_before, self.likelihood)
+                else:
+                    stall_capped = True
             # Pool saturation: certify only when no doubled quota up to the ladder top adds an
             # improving replacement or accepted birth. The top is 256 for every join; once a
             # move was accepted at the 256 rung (the quota reached it) the ladder climbs on to
@@ -1738,15 +1993,23 @@ class PanelSearch:
                 if best_move is not None:
                     apply_same_count(self, best_move[3], best_move[4][1])
                     accepted = True
-                elif doubled and count_step(self, level_forwards, pool=doubled):
-                    self.count["ladder_births"] += 1
-                    accepted = True
+                elif doubled:
+                    events_before = len(self.events)
+                    if count_step(self, level_forwards, pool=doubled):
+                        self.count["ladder_births"] += 1
+                        accepted = True
+                    else:
+                        stall_capped = stall_capped or _saw_count_cap(self.events, events_before, self.likelihood)
+                t2_capped = t2_capped or bool(record.get("survivor_cap_reached"))
             if not accepted:
                 if self._continue_terminal_family():
                     # No fresh sweep/backstop/quota budget and no improvement
                     # counter. The chosen neighbor must pass its own continuation.
                     continue
-                loop.certified = True
+                if t2_capped or stall_capped:
+                    loop.backstop_reached = True
+                else:
+                    loop.certified = True
                 final_forwards = forwards
                 break
             loop.saturation_accepted += 1
@@ -1912,13 +2175,7 @@ def search_panel(
         nonlocal shared_layout
         if last_search is not None:
             return last_search.minimum_switch_count(panel)
-        binning = emissions.morgan_join_bins(
-            inputs.blocks,
-            genetic_map,
-            config.max_bin_morgans,
-            min_bin_sites=config.min_bin_sites,
-            max_merge_morgans=config.bin_merge_max_morgans,
-        )
+        binning = _bin_inputs(inputs.blocks, genetic_map, config)
         penalties = emissions.switch_penalties(
             inputs.blocks,
             binning,

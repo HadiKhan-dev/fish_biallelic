@@ -6,8 +6,10 @@ lane sizing determines the number of lanes and the straggler team cap.
 
 from __future__ import annotations
 
+import heapq
 import logging
 from collections.abc import Container, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -102,6 +104,27 @@ class LaneAuthority:
             group.lease_state, group.lease_index = self.state, i
         self.owners: dict[str | None, int] = {}
         self.finished: set[str] = set()
+        self._chain_cursor: list[int] = [0] * len(self.chains)
+        self._active_chains: list[int] = list(range(len(self.chains)))
+
+    @contextmanager
+    def _try_lock(self, index: int | None = None):
+        """Acquire optional lane admission then lease state lock without blocking (enforcing lock order)."""
+        group = None if index is None else self.groups[index]
+        if group is not None and not group.admission.acquire(False):
+            yield False
+            return
+        try:
+            if not self.state.lock.acquire(False):
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                self.state.lock.release()
+        finally:
+            if group is not None:
+                group.admission.release()
 
     def acquire(self, owner: str | None, *, minimum: int = 1) -> int | None:
         """``owner``'s lane once it holds ``minimum`` CPUs (None meanwhile). A lane that already holds them returns
@@ -111,36 +134,24 @@ class LaneAuthority:
         if owner in self.owners:
             index = self.owners[owner]
             group = self.groups[index]
-            if not group.admission.acquire(False):
-                return None
-            try:
-                if not self.state.lock.acquire(False):
+            with self._try_lock(index) as locked:
+                if not locked:
                     return None
-                try:
-                    if self.state.lent[index] == 0 and self.state.claims[index] >= minimum:
-                        if minimum > int(self.state.floors[index]):
-                            self.state.floors[index] = minimum
-                        claim = int(self.state.claims[index])
-                        if read_counter(group.total) < claim:
-                            group.total.get_obj().value = claim
-                            group.admission.notify_all()
-                        return index
-                finally:
-                    self.state.lock.release()
-            finally:
-                group.admission.release()
+                if self.state.lent[index] == 0 and self.state.claims[index] >= minimum:
+                    if minimum > int(self.state.floors[index]):
+                        self.state.floors[index] = minimum
+                    claim = int(self.state.claims[index])
+                    if read_counter(group.total) < claim:
+                        group._set_total_locked(claim)
+                    return index
         if owner not in self.owners:
-            if not self.state.lock.acquire(False):
-                return None
-            try:
-                if not self._register(owner):
+            with self._try_lock() as locked:
+                if not locked or not self._register(owner):
                     return None
-            finally:
-                self.state.lock.release()
         index = self.owners[owner]
         previous_floor: int | None = None
-        if self.state.lock.acquire(False):
-            try:
+        with self._try_lock() as locked:
+            if locked:
                 if self.state.claims[index] == 0 and self.state.lent[index] == 0:
                     self.state.lent[index] = -1
                 current_floor = int(self.state.floors[index])
@@ -153,38 +164,24 @@ class LaneAuthority:
                     if other_floors + minimum <= self.state.budget:
                         previous_floor = current_floor
                         self.state.floors[index] = minimum
-            finally:
-                self.state.lock.release()
         acquired = False
         try:
             self.refresh()
             self._reclaim_idle(index, minimum)
             group = self.groups[index]
-            if not group.admission.acquire(False):
-                return None
-            try:
-                if not self.state.lock.acquire(False):
+            with self._try_lock(index) as locked:
+                if not locked:
                     return None
-                try:
-                    claim = int(self.state.claims[index])
-                    available = max(claim, int(self.state.held[index])) + self.state.free()
-                    if claim < minimum:
-                        if available < minimum:
-                            return None
-                        self.state.claims[index] = minimum
-                    self.state.lent[index] = 0
-                    if minimum > int(self.state.floors[index]):
-                        self.state.floors[index] = minimum
-                    total = int(self.state.claims[index])
-                    old_total = read_counter(group.total)
-                    group.total.get_obj().value = total
-                    if total > old_total or (total < old_total and group.reserved.value > total // 2):
-                        group.admission.notify_all()
-                    acquired = True
-                finally:
-                    self.state.lock.release()
-            finally:
-                group.admission.release()
+                claim = int(self.state.claims[index])
+                if claim < minimum:
+                    if self.state.available(index) < minimum:
+                        return None
+                    self.state.claims[index] = minimum
+                self.state.lent[index] = 0
+                if minimum > int(self.state.floors[index]):
+                    self.state.floors[index] = minimum
+                group._set_total_locked(int(self.state.claims[index]))
+                acquired = True
         finally:
             if not acquired and previous_floor is not None:
                 if self.state.lock.acquire(timeout=CPU_POLL_SECONDS):
@@ -202,42 +199,33 @@ class LaneAuthority:
         for other in sorted(self.owners.values()):
             if other == target:
                 continue
-            group = self.groups[other]
-            if not group.admission.acquire(False):
-                continue
-            try:
-                if not self.state.lock.acquire(False):
+            with self._try_lock(other) as locked:
+                if not locked:
                     continue
-                try:
-                    available = max(int(self.state.claims[target]), int(self.state.held[target])) + self.state.free()
-                    shortfall = minimum - available
-                    if shortfall <= 0:
-                        return
-                    other_claim = int(self.state.claims[other])
-                    if (
-                        other_claim > 0
-                        and not read_counter(group.claimed)
-                        and not read_counter(group.active)
-                        and self.state.held[other] == 0
-                        and not group.arriving()
-                        and int(self.state.floors[other]) == 0
-                    ):
-                        remaining = other_claim - min(shortfall, other_claim)
-                        self.state.claims[other] = remaining
-                        self.state.lent[other] = -1 if remaining == 0 else 1
-                        group.total.get_obj().value = remaining
-                finally:
-                    self.state.lock.release()
-            finally:
-                group.admission.release()
+                shortfall = minimum - self.state.available(target)
+                if shortfall <= 0:
+                    return
+                other_claim = int(self.state.claims[other])
+                if (
+                    other_claim > 0
+                    and self._lane_idle(other)
+                    and self.state.held[other] == 0
+                    and int(self.state.floors[other]) == 0
+                ):
+                    remaining = other_claim - min(shortfall, other_claim)
+                    self.state.claims[other] = remaining
+                    self.state.lent[other] = -1 if remaining == 0 else 1
+                    self.groups[other].total.get_obj().value = remaining
 
     def _register(self, owner: str | None) -> bool:
         """Give ``owner`` a free lane, acquiring (counted in every lane's share before it claims a CPU); under the
         state lock. False when no lane is free."""
-        free = [i for i in range(len(self.groups)) if i not in self.owners.values()]
-        if not free:
+        if len(self.owners) >= len(self.groups):
             return False
-        index = free[0]
+        used = set(self.owners.values())
+        index = next((i for i in range(len(self.groups)) if i not in used), None)
+        if index is None:
+            return False
         self.owners[owner] = index
         self.state.lent[index] = -1
         self.state.wants[index] = 0  # a new owner starts unlimited (limit() sets its want from its own tasks)
@@ -247,57 +235,28 @@ class LaneAuthority:
             self.state.weights[index] = weight if weight >= self.state.threshold else 0.0
         return True
 
-    def announce(self, owners: Iterable[str | None]) -> None:
-        """Register owners with ready work as acquiring lanes before any claims CPUs in this pass,
-        so each lane's initial share accounts for its ready peers."""
-        if not self.state.lock.acquire(False):
-            return
-        try:
-            self._announce(owners)
-        finally:
-            self.state.lock.release()
-
-    def _announce(self, owners: Iterable[str | None]) -> None:
-        for owner in owners:
-            if owner not in self.owners and not self._register(owner):
-                break
-
     def refresh(self) -> None:
         for index in sorted(self.owners.values()):
             group = self.groups[index]
-            if not group.admission.acquire(False):
-                continue
-            try:
-                if not self.state.lock.acquire(False):
+            with self._try_lock(index) as locked:
+                if not locked:
                     continue
-                try:
-                    if self.state.claims[index] <= 0 or (
-                        self.state.lent[index] == 1
-                        and not read_counter(group.claimed)
-                        and not read_counter(group.active)
-                        and not group.arriving()
-                        and int(self.state.floors[index]) == 0
-                    ):
-                        continue
-                    _, total = self.seats[index]._grow_locked(read_counter(group.claimed))
-                    old_total = read_counter(group.total)
-                    group.total.get_obj().value = total
-                    if total > old_total or (total < old_total and group.reserved.value > total // 2):
-                        group.admission.notify_all()  # tasks waiting in begin_task start on the new CPUs
-                finally:
-                    self.state.lock.release()
-            finally:
-                group.admission.release()
+                if self.state.claims[index] <= 0 or (
+                    self.state.lent[index] == 1 and self._lane_idle(index) and int(self.state.floors[index]) == 0
+                ):
+                    continue
+                _, total = self.seats[index]._grow_locked(read_counter(group.claimed))
+                group._set_total_locked(total)  # tasks waiting in begin_task start on the new CPUs
 
-    def limit(self, wants: Mapping[str | None, int]) -> None:
+    def limit(self, wants: Mapping[str | None, int]) -> bool:
         """Per owner, the most CPUs its lane can use now (0: no limit). A lane that has nothing ready to start is
         limited to its running tasks' maxima, so the rest of its share is free for lanes with ready work (a contig's
         context assembly between rounds beside contigs with thousands of ready blocks); the limit lifts once it has
         ready work again, and borrowers return CPUs at their next boundary. Long tasks re-read
         their share within a step."""
-        if not self.state.lock.acquire(False):
-            return
-        try:
+        with self._try_lock() as locked:
+            if not locked:
+                return False
             for owner, index in self.owners.items():
                 want = max(0, int(wants.get(owner, 0)))
                 # A lane with tasks on their way (sent, or expected by a free worker) is not limited: they take
@@ -306,63 +265,45 @@ class LaneAuthority:
                 if want and self.groups[index].arriving():
                     want = 0
                 self.state.wants[index] = want
-        finally:
-            self.state.lock.release()
+            return True
 
-    def set_floors(self, floors: Mapping[str | None, int]) -> None:
+    def set_floors(self, floors: Mapping[str | None, int]) -> bool:
         """Record each lane's committed minimum CPU floor from currently running tasks."""
-        if not self.state.lock.acquire(False):
-            return
-        try:
+        with self._try_lock() as locked:
+            if not locked:
+                return False
             for owner, index in self.owners.items():
                 self.state.floors[index] = min(self.state.budget, max(0, int(floors.get(owner, 0))))
-        finally:
-            self.state.lock.release()
+            return True
 
     def set_floor(self, owner: str | None, floor: int) -> None:
         """Record one lane's committed minimum CPU floor."""
         if owner not in self.owners:
             return
-        if not self.state.lock.acquire(False):
-            return
-        try:
+        with self._try_lock() as locked:
+            if not locked:
+                return
             index = self.owners.get(owner)
             if index is not None:
                 self.state.floors[index] = min(self.state.budget, max(0, int(floor)))
-        finally:
-            self.state.lock.release()
 
     def lend_idle(self, owner: str | None) -> None:
         if owner not in self.owners:
             return
         index = self.owners[owner]
-        group = self.groups[index]
-        if not group.admission.acquire(False):
-            return
-        try:
-            if not self.state.lock.acquire(False):
+        with self._try_lock(index) as locked:
+            if not locked:
                 return
-            try:
-                if (
-                    not read_counter(group.claimed)
-                    and not read_counter(group.active)
-                    and not group.arriving()
-                ):
-                    if self.state.claims[index] > 0:
-                        self.state.claims[index] = 1
-                        self.state.held[index] = 0
-                        self.state.floors[index] = 0
-                        self.state.lent[index] = 1
-                        group.total.get_obj().value = 1
-                    elif self.state.lent[index] == -1:
-                        self.state.held[index] = 0
-                        self.state.floors[index] = 0
-                        self.state.lent[index] = 0
-                        group.total.get_obj().value = 0
-            finally:
-                self.state.lock.release()
-        finally:
-            group.admission.release()
+            if self._lane_idle(index) and (self.state.claims[index] > 0 or self.state.lent[index] == -1):
+                if self.state.claims[index] > 0:
+                    self.state.claims[index] = 1
+                    kept = 1
+                else:
+                    kept = 0
+                self.state.held[index] = 0
+                self.state.floors[index] = 0
+                self.state.lent[index] = kept
+                self.groups[index].total.get_obj().value = kept
         self.refresh()
 
     def _release_lane_locked(self, owner: str | None, index: int) -> None:
@@ -387,7 +328,8 @@ class LaneAuthority:
         *,
         ready: Iterable[str | None] = (),
         running: Container[str | None] = (),
-    ) -> None:
+        refresh: bool = True,
+    ) -> bool:
         """Retire finished owners, evict idle lower-priority owners when lanes are full, and announce ready peers
         in the same lease update.
 
@@ -396,22 +338,36 @@ class LaneAuthority:
         from highest to lowest priority; an unowned ready owner may evict an idle
         lower-priority owner so run-level barriers never starve when lanes are full.
         """
-        if not self.state.lock.acquire(False):
-            return
-        try:
-            for chain in self.chains:
-                if chain.affinity not in self.finished and all(key in results for key in chain.tasks):
-                    index = self.owners.get(chain.affinity)
-                    self.state.remaining.value = max(0.0, self.state.remaining.value - chain.weight)
-                    if index is not None:
-                        self.state.weights[index] = 0.0
-                    self.finished.add(chain.affinity)
+        with self._try_lock() as locked:
+            if not locked:
+                return False
+            if self._active_chains:
+                still_active: list[int] = []
+                for ci in self._active_chains:
+                    chain = self.chains[ci]
+                    if chain.affinity in self.finished:
+                        continue
+                    tasks = chain.tasks
+                    pos = self._chain_cursor[ci]
+                    while pos < len(tasks) and tasks[pos] in results:
+                        pos += 1
+                    self._chain_cursor[ci] = pos
+                    if pos == len(tasks):
+                        index = self.owners.get(chain.affinity)
+                        self.state.remaining.value = max(0.0, self.state.remaining.value - chain.weight)
+                        if index is not None:
+                            self.state.weights[index] = 0.0
+                        self.finished.add(chain.affinity)
+                    else:
+                        still_active.append(ci)
+                self._active_chains = still_active
             for owner, index in tuple(self.owners.items()):
                 if owner not in needed and owner not in running and self._lane_idle(index):
                     self._release_lane_locked(owner, index)
             ready_order = tuple(dict.fromkeys(ready))
             priority_rank = {owner: rank for rank, owner in enumerate(ready_order)}
             unranked = len(ready_order)
+            idle_victims: list[tuple[int, int, str | None]] | None = None
             for candidate in ready_order:
                 if candidate in self.owners:
                     index = self.owners[candidate]
@@ -421,21 +377,22 @@ class LaneAuthority:
                 if self._register(candidate):
                     continue
                 candidate_rank = priority_rank[candidate]
-                victims = [
-                    (priority_rank.get(victim, unranked), index, victim)
-                    for victim, index in self.owners.items()
-                    if victim not in running
-                    and self._lane_idle(index)
-                    and priority_rank.get(victim, unranked) > candidate_rank
-                ]
-                if not victims:
+                if idle_victims is None:
+                    idle_victims = sorted(
+                        (priority_rank.get(victim, unranked), index, victim)
+                        for victim, index in self.owners.items()
+                        if victim not in running and self._lane_idle(index)
+                    )
+                while idle_victims and idle_victims[-1][2] not in self.owners:
+                    idle_victims.pop()
+                if not idle_victims or idle_victims[-1][0] <= candidate_rank:
                     break
-                _, victim_index, victim_owner = max(victims)
+                _, victim_index, victim_owner = idle_victims.pop()
                 self._release_lane_locked(victim_owner, victim_index)
                 self._register(candidate)
-        finally:
-            self.state.lock.release()
-        self.refresh()
+        if refresh:
+            self.refresh()
+        return True
 
 
 def partition_chains(weights: Sequence[float], workers: int) -> tuple[tuple[int, ...], ...]:
@@ -443,9 +400,9 @@ def partition_chains(weights: Sequence[float], workers: int) -> tuple[tuple[int,
     if workers < 1:
         raise SettingsError("chain partitions require a positive worker count")
     partitions: list[list[int]] = [[] for _ in range(workers)]
-    loads = [0.0] * workers
+    heap: list[tuple[float, int, int]] = [(0.0, 0, i) for i in range(workers)]
     for index in sorted(range(len(weights)), key=lambda i: (-weights[i], i)):
-        worker = min(range(workers), key=lambda i: (loads[i], len(partitions[i]), i))
+        load, count, worker = heapq.heappop(heap)
         partitions[worker].append(index)
-        loads[worker] += max(0.0, weights[index])
+        heapq.heappush(heap, (load + max(0.0, weights[index]), count + 1, worker))
     return tuple(tuple(partition) for partition in partitions)

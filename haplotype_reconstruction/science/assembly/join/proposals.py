@@ -36,6 +36,7 @@ from haplotype_reconstruction.core.kernels import kernel
 
 from .. import orders as tie_rules
 from ..parameters import NOVELTY_TOLERANCE, SWAP_PASSES
+from .certify import _sorted_rows, leading_shared
 from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
 from .objective import max_range
@@ -92,14 +93,10 @@ def prefix_scores(
 def prepare_candidate_scores(layout, candidates):
     """The pool's sorted order and shared prefixes, reused throughout one search (layout: the
     search's EmissionLayout): (layout, order, common)."""
-    # lexsort's final key is primary: first block first, without changing
-    # candidate output order or the forward floating-point operation order.
-    order = np.lexsort(candidates[:, ::-1].T) if len(candidates) else np.zeros(0, np.int64)
-    common = np.zeros(len(order), np.int64)
-    if len(order) > 1 and candidates.shape[1] > 0:
-        ordered = candidates[order]
-        equal = ordered[1:] == ordered[:-1]
-        common[1:] = np.where(equal.all(axis=1), candidates.shape[1], np.argmin(equal, axis=1))
+    if not len(candidates):
+        empty = np.zeros(0, np.int64)
+        return layout, empty, empty
+    order, _, common = _sorted_rows(candidates)
     return layout, order, common
 
 
@@ -175,10 +172,7 @@ def candidate_novelty(local, candidates, penalty, panel_scores, eligible, *, wor
     if not len(chosen):
         return novelty, 0
     paths = np.ascontiguousarray(candidates[chosen])
-    common = np.zeros(len(chosen), np.int64)
-    if len(chosen) > 1:
-        equal = paths[1:] == paths[:-1]
-        common[1:] = np.where(equal.all(axis=1), paths.shape[1], np.argmin(equal, axis=1))
+    common = leading_shared(paths)
     scores = prefix_scores(
         *layout.arrays(), offsets, local, paths, np.arange(len(chosen)), common, penalties, samples
     )
@@ -230,15 +224,11 @@ def truncate_tier1_order(scores, order, ordered_classes, quota: int, quantum: fl
     the cut class). When class 0 itself exceeds ``2 * quota``:
     - if class 0 is a wide single-linkage chain (finite span > WIDE_CLASS_QUANTA * quantum), members
       are already ordered by exact descending score, so cut at exact score boundaries within
-      ``2 * quota`` (keeping only the leading exact-value tie group if it alone exceeds ``2 * quota``
-      and is positive, or dropping it if non-positive);
-    - if the overflowing flat top is non-positive (``top_score <= quantum``), drop the entire
-      plateau (0 wasted Viterbi scores, convention-invariant; Tier 2 certifies all moves if
-      Tier 1 stalls);
-    - if the overflowing flat top is strictly positive (``top_score > quantum``), keep the entire
-      class 0 whole (matching ``ties.truncate``), guaranteeing that no branch ever slices inside a
-      content-ordered tie class and the returned candidate set is identical under ``reverse=False``
-      and ``reverse=True`` for every input.
+      ``2 * quota`` (dropping the leading exact-value tie group if it alone exceeds ``2 * quota``);
+    - if the overflowing flat top (or leading exact-value tie group) exceeds ``2 * quota`` — whether
+      non-positive or strictly positive — drop it entirely (0 wasted Tier-1 Viterbi scores, 100%
+      invariant under ``reverse=False`` and ``reverse=True``; Tier 2 certifies all moves if Tier 1
+      stalls).
     """
     if quota <= 0:
         return order[:0]
@@ -253,9 +243,7 @@ def truncate_tier1_order(scores, order, ordered_classes, quota: int, quantum: fl
     if first > 0:
         return order[:first]
     class_scores = scores[order[:stop]]
-    top_score = float(np.max(class_scores))
-    low_score = float(np.min(class_scores))
-    span = top_score - low_score
+    span = float(np.max(class_scores)) - float(np.min(class_scores))
     if math.isfinite(span) and span > ties.WIDE_CLASS_QUANTA * quantum:
         cut_val = float(class_scores[quota - 1])
         neg = -class_scores
@@ -265,10 +253,8 @@ def truncate_tier1_order(scores, order, ordered_classes, quota: int, quantum: fl
             return order[:v_stop]
         if v_first > 0:
             return order[:v_first]
-        return order[:0] if top_score <= quantum else order[:v_stop]
-    if top_score <= quantum:
         return order[:0]
-    return order[:stop]
+    return order[:0]
 
 
 class ScoredEdits:
@@ -568,27 +554,24 @@ def static_replacement_gains(local, candidates, *, totals, workspace, flat_total
     return _stream_static_gains(flat, start, haps, local, candidates, order, common, best, excluded, chunks)
 
 
+def _both_conventions(fn, matrix) -> list[np.ndarray]:
+    """Distinct permutations produced by ``fn(matrix, highest=False)`` and ``highest=True``."""
+    first = fn(matrix, highest=False)
+    second = fn(matrix, highest=True)
+    return [first] if np.array_equal(first, second) else [first, second]
+
+
 def cycle_permutations(preference) -> list:
     """The distinct cycle permutations of the best-target graph under both tie conventions (equal preferences
-    resolved to the lowest index, then to the highest): their union does not depend on the index order
+    resolved to the lowest index, then to the highest): their union does not depend on the index order.
     Proposal generation only; each is scored exactly."""
-    found: list[np.ndarray] = []
-    for highest in (False, True):
-        permutation = cycle_permutation(preference, highest=highest)
-        if not any(np.array_equal(permutation, other) for other in found):
-            found.append(permutation)
-    return found
+    return _both_conventions(cycle_permutation, preference)
 
 
 def greedy_permutations(weights) -> list:
     """greedy_permutation under both tie conventions (equal weights in flat index order, then reversed),
     distinct results (an order-invariant union; proposal generation only)."""
-    found: list[np.ndarray] = []
-    for highest in (False, True):
-        permutation = greedy_permutation(weights, highest=highest)
-        if not any(np.array_equal(permutation, other) for other in found):
-            found.append(permutation)
-    return found
+    return _both_conventions(greedy_permutation, weights)
 
 
 def cycle_permutation(preference, highest=False):

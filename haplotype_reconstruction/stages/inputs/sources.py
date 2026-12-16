@@ -23,7 +23,6 @@ from ...store.protocol import ContigPayload, payload_identity
 from .vcf import VcfSource, VerifiedVcfView
 
 if TYPE_CHECKING:
-    from ..configure import SettingsView
     from .simulation import SimulationSource
 
 __all__ = ["CanonicalOrderSource", "canonical_order_source", "observation_source"]

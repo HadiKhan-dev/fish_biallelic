@@ -698,17 +698,17 @@ def test_b296_task_seconds_uses_only_complete_tasks_and_caches_unchanged_records
     ]
     r1.with_suffix(".tasks.jsonl").write_text("\n".join(json.dumps(e) for e in entries) + "\n")
 
-    from haplotype_reconstruction.engine import records as eng_records
+    from haplotype_reconstruction.interface import report_tasks
 
     reads = 0
-    real_record_tasks = eng_records.record_tasks
+    real_ingest = report_tasks._ingest_task_log
 
-    def _counting_record_tasks(path, data=None):
+    def _counting_ingest(tasks_path, start_offset, by_stage):
         nonlocal reads
         reads += 1
-        return real_record_tasks(path, data)
+        return real_ingest(tasks_path, start_offset, by_stage)
 
-    monkeypatch.setattr(eng_records, "record_tasks", _counting_record_tasks)
+    monkeypatch.setattr(report_tasks, "_ingest_task_log", _counting_ingest)
     reader = SimpleNamespace(root=tmp_path, analysis=SimpleNamespace(excluded=()))
 
     # Repeated calls across multiple contigs parse the unchanged record file only once.

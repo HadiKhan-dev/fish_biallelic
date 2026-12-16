@@ -10,7 +10,7 @@ Method: docs/methods/assembly.md#prepared-panels.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
@@ -28,7 +28,7 @@ from haplotype_reconstruction.engine.workers import (
 from haplotype_reconstruction.science.assembly.evidence import AssemblyEvidence
 from haplotype_reconstruction.science.assembly.prepared import prepare_panels
 from haplotype_reconstruction.science.assembly.run import AssemblyInputs
-from haplotype_reconstruction.store.protocol import claim
+from ..framework import claim_or_load
 
 from .records import COMPLETION, RecordCapability, decode_completion, encode_completion
 
@@ -36,25 +36,26 @@ from .records import COMPLETION, RecordCapability, decode_completion, encode_com
 def complete_stage(inputs: AssemblyInputs, records: RecordCapability | None) -> CompletionProduct:
     """Resume the published prepared panels, or prepare and publish them once. The summary holds the (empty) tie
     events that the tie report reads at this seam and the fit that calibrated the panels' posterior."""
-    ownership = (
-        nullcontext(True)
-        if records is None
-        else claim(records.file, records.key(COMPLETION), records.derivation(COMPLETION), blocking=False)
-    )
-    with ownership as needed:
-        if not needed:
-            assert records is not None
-            stored = records.load(COMPLETION)
-            assert stored is not None
-            return decode_completion(stored)
+
+    def _build() -> CompletionProduct:
         summary = dict(tie_events=to_payload(TieCounts(())))
         if inputs.calibration is not None:
             summary["calibration"] = dict(inputs.calibration)
         prepared = inputs.prepared if inputs.prepared is not None else prepare_panels(inputs.panels, inputs.release_level)
-        product = CompletionProduct(prepared, summary)
-        if records is not None:
-            records.save(COMPLETION, encode_completion(product))
-        return product
+        return CompletionProduct(prepared, summary)
+
+    if records is None:
+        return _build()
+
+    def _load() -> CompletionProduct:
+        stored = records.load(COMPLETION)
+        assert stored is not None
+        return decode_completion(stored)
+
+    return claim_or_load(
+        records.file, records.key(COMPLETION), records.derivation(COMPLETION),
+        load=_load, compute=_build, save=lambda product: records.save(COMPLETION, encode_completion(product)),
+    )
 
 
 def expand_completion(

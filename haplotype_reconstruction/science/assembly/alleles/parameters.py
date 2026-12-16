@@ -45,139 +45,53 @@ class SitePosteriorParameters:
     The explicit reverse flag changes only the three arbitrary conventions.
     """
 
-    max_exact_bits: int = field(
-        default=MAX_EXACT_BITS,
-        metadata={
-            "units": "free founder alleles",
-            "provenance": "Enumerate the complete cube through 10 unresolved bits; larger sites use core support.",
-        },
-    )
-    certain_nats: float = field(
-        default=SITE_CERTAIN_NATS,
-        metadata={
-            "units": "nats",
-            "provenance": (
-                "A numerical tolerance, not a release threshold: a founder whose single and pair flips each cost more "
-                "than 20 log-posterior units is fixed at the mode (its marginal error is then at most about 2e-9 per "
-                "flip, far below the release budget)."
-            ),
-        },
-    )
-    multimodal_nats: float = field(
-        default=RELEASE_LOG_ODDS,
-        metadata={
-            "units": "nats",
-            "provenance": (
-                "A site abstains when the complement start's optimum lies within the release log odds "
-                "ln((1 - e) / e) of the mode (science.shared.parameters.RELEASE_ERROR): a second basin that close "
-                "can hold more than the budget's share of the posterior mass."
-            ),
-        },
-    )
-    ball_configurations: int = field(
-        default=SITE_BALL_CONFIGURATIONS,
-        metadata={
-            "units": "configurations",
-            "provenance": "Target at most 1024 configurations when sizing the uncertain-core Hamming ball.",
-        },
-    )
-    ball_minimum_radius: int = field(
-        default=SITE_BALL_MINIMUM_RADIUS,
-        metadata={
-            "units": "flipped alleles",
-            "provenance": (
-                "Minimum Hamming-ball radius (1 when core_size >= 1); larger radii stay within "
-                "ball_configurations so small K (<= 18) keeps radius >= 3 while K = 30 stays <= 1024."
-            ),
-        },
-    )
-    shell_guard: float = field(
-        default=SITE_SHELL_GUARD,
-        metadata={
-            "units": "dimensionless",
-            "provenance": "Multiply outer-shell flip mass by 3 to guard releases near their posterior threshold.",
-        },
-    )
-    bp_damping: float = field(
-        default=SITE_BP_DAMPING,
-        metadata={"units": "dimensionless", "provenance": "Belief-propagation update damping weight 0.5."},
-    )
-    bp_tolerance: float = field(
-        default=SITE_BP_TOLERANCE,
-        metadata={
-            "units": "nats of message log odds",
-            "provenance": "Stop belief propagation when message changes reach tolerance 1e-9.",
-        },
-    )
-    bp_iterations: int = field(
-        default=SITE_BP_ITERATIONS,
-        metadata={
-            "units": "iterations",
-            "provenance": "Maximum 500 damped belief-propagation iterations for the mode start.",
-        },
-    )
-    ascent_backstop: int = field(
-        default=SITE_ASCENT_BACKSTOP,
-        metadata={"units": "steps", "provenance": "Report a backstop after 50 single/pair-flip ascent steps."},
-    )
-    recentre_backstop: int = field(
-        default=SITE_RECENTRE_BACKSTOP,
-        metadata={"units": "steps", "provenance": "Report a backstop after 50 uncertain-core ball recentrings."},
-    )
-    improvement: float = field(
-        default=SITE_IMPROVEMENT,
-        metadata={
-            "units": "nats",
-            "provenance": "Require log-posterior gain above 2^-10; the same band groups nearly equal ascent moves.",
-        },
-    )
-    half_band: float = field(
-        default=SITE_HALF_BAND,
-        metadata={
-            "units": "absolute probability",
-            "provenance": "Exclude carrier probabilities within 2^-20 of one half from the confident carrier count.",
-        },
-    )
+    max_exact_bits: int = field(default=MAX_EXACT_BITS, metadata={"units": "free founder alleles",
+        "provenance": "Enumerate the complete cube through 10 unresolved bits; larger sites use core support."})
+    certain_nats: float = field(default=SITE_CERTAIN_NATS, metadata={"units": "nats", "provenance": (
+        "A numerical tolerance, not a release threshold: a founder whose single and pair flips each cost more than 20 "
+        "log-posterior units is fixed at the mode (its marginal error is then at most about 2e-9 per flip, far below "
+        "the release budget).")})
+    multimodal_nats: float = field(default=RELEASE_LOG_ODDS, metadata={"units": "nats", "provenance": (
+        "A site abstains when the complement start's optimum lies within the release log odds ln((1 - e) / e) of the "
+        "mode (science.shared.parameters.RELEASE_ERROR): a second basin that close can hold more than the budget's "
+        "share of the posterior mass.")})
+    ball_configurations: int = field(default=SITE_BALL_CONFIGURATIONS, metadata={"units": "configurations",
+        "provenance": "Target at most 1024 configurations when sizing the uncertain-core Hamming ball."})
+    ball_minimum_radius: int = field(default=SITE_BALL_MINIMUM_RADIUS, metadata={"units": "flipped alleles",
+        "provenance": (
+            "Minimum Hamming-ball radius (1 when core_size >= 1); larger radii stay within ball_configurations so "
+            "small K (<= 18) keeps radius >= 3 while K = 30 stays <= 1024.")})
+    shell_guard: float = field(default=SITE_SHELL_GUARD, metadata={"units": "dimensionless",
+        "provenance": "Multiply outer-shell flip mass by 3 to guard releases near their posterior threshold."})
+    bp_damping: float = field(default=SITE_BP_DAMPING, metadata={"units": "dimensionless",
+        "provenance": "Belief-propagation update damping weight 0.5."})
+    bp_tolerance: float = field(default=SITE_BP_TOLERANCE, metadata={"units": "nats of message log odds",
+        "provenance": "Stop belief propagation when message changes reach tolerance 1e-9."})
+    bp_iterations: int = field(default=SITE_BP_ITERATIONS, metadata={"units": "iterations",
+        "provenance": "Maximum 500 damped belief-propagation iterations for the mode start."})
+    ascent_backstop: int = field(default=SITE_ASCENT_BACKSTOP, metadata={"units": "steps",
+        "provenance": "Report a backstop after 50 single/pair-flip ascent steps."})
+    recentre_backstop: int = field(default=SITE_RECENTRE_BACKSTOP, metadata={"units": "steps",
+        "provenance": "Report a backstop after 50 uncertain-core ball recentrings."})
+    improvement: float = field(default=SITE_IMPROVEMENT, metadata={"units": "nats",
+        "provenance": "Require log-posterior gain above 2^-10; the same band groups nearly equal ascent moves."})
+    half_band: float = field(default=SITE_HALF_BAND, metadata={"units": "absolute probability",
+        "provenance": "Exclude carrier probabilities within 2^-20 of one half from the confident carrier count."})
 
     def vector(self, reverse: bool) -> NDArray[np.float64]:
         """Return a fresh kernel vector; inputs are unchanged and no state is read."""
         convention = fixed_policy("assembly.alleles.ascent", self.improvement, reverse=reverse)
-        return np.array(
-            [
-                self.max_exact_bits,
-                self.certain_nats,
-                self.ball_configurations,
-                self.ball_minimum_radius,
-                self.shell_guard,
-                self.bp_damping,
-                self.bp_tolerance,
-                self.bp_iterations,
-                self.ascent_backstop,
-                self.recentre_backstop,
-                self.improvement,
-                self.half_band,
-                1.0 if convention.reverse else 0.0,
-                self.multimodal_nats,
-            ],
-            dtype=np.float64,
-        )
+        return np.array([
+            self.max_exact_bits, self.certain_nats, self.ball_configurations, self.ball_minimum_radius,
+            self.shell_guard, self.bp_damping, self.bp_tolerance, self.bp_iterations, self.ascent_backstop,
+            self.recentre_backstop, self.improvement, self.half_band, 1.0 if convention.reverse else 0.0,
+            self.multimodal_nats,
+        ], dtype=np.float64)
 
 
 __all__ = [
-    "SitePosteriorParameters",
-    "MAX_EXACT_BITS",
-    "SITE_CERTAIN_NATS",
-    "SITE_BALL_CONFIGURATIONS",
-    "SITE_BALL_MINIMUM_RADIUS",
-    "SITE_SHELL_GUARD",
-    "SITE_BP_DAMPING",
-    "SITE_BP_TOLERANCE",
-    "SITE_BP_ITERATIONS",
-    "SITE_ASCENT_BACKSTOP",
-    "SITE_RECENTRE_BACKSTOP",
-    "SITE_IMPROVEMENT",
-    "SITE_HALF_BAND",
-    "POLYNOMIAL_CANCELLATION",
-    "TINY_LIKELIHOOD",
-    "FEEDBACK_UNIFORM_TOLERANCE",
+    "SitePosteriorParameters", "MAX_EXACT_BITS", "SITE_CERTAIN_NATS", "SITE_BALL_CONFIGURATIONS",
+    "SITE_BALL_MINIMUM_RADIUS", "SITE_SHELL_GUARD", "SITE_BP_DAMPING", "SITE_BP_TOLERANCE", "SITE_BP_ITERATIONS",
+    "SITE_ASCENT_BACKSTOP", "SITE_RECENTRE_BACKSTOP", "SITE_IMPROVEMENT", "SITE_HALF_BAND", "POLYNOMIAL_CANCELLATION",
+    "TINY_LIKELIHOOD", "FEEDBACK_UNIFORM_TOLERANCE",
 ]

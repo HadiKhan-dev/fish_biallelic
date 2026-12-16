@@ -17,14 +17,38 @@ import numpy as np
 from .criterion import passes
 
 SHADOW_PRIOR = "smaller_k+nearest_shadow"
+# Signed-int64 ceiling on reported Cartesian domain sizes (19 digits, well below Python's
+# 4,300-digit int_max_str_digits JSON limit) to avoid O((K B)^2 log K) bigint products.
+MAX_COMBINATIONS = (1 << 63) - 1
+# Ceiling on branch-and-bound heap pops per call so adversarial loose bounds fail safe as
+# count_unverified with bounded heap RAM instead of spinning.
+_MAX_BNB_EXPANSIONS = 500_000
 
 
-def _canonical_rank(indices: tuple[int, ...], radices: tuple[int, ...]) -> int:
-    """Mixed-radix Cartesian index of ``indices`` in canonical ``itertools.product(*choices)`` order."""
-    rank = 0
-    for idx, base in zip(indices, radices, strict=True):
-        rank = rank * base + idx
-    return rank
+def _bounded_combinations(choices, limit: int) -> tuple[int, bool]:
+    """Return ``(min(prod(map(len, choices)), limit), overflowed)`` without building huge integers."""
+    total = 1
+    overflowed = False
+    for opts in choices:
+        count = len(opts)
+        if count == 0:
+            return 0, False
+        if not overflowed and count > 1:
+            if total > limit // count:
+                overflowed = True
+            else:
+                total *= count
+    return (limit if overflowed else total), overflowed
+
+
+def _exact_sum(values: list[float]) -> float:
+    """Faithfully rounded sum for finite terms; plain sum fallback if any term is non-finite or overflows."""
+    if not all(math.isfinite(v) for v in values):
+        return sum(values)
+    try:
+        return math.fsum(values)
+    except OverflowError:
+        return sum(values)
 
 
 def _bnb_shadow_family(
@@ -43,41 +67,57 @@ def _bnb_shadow_family(
         ``base_margin + sum_i lo_i[idx_i] <= sequence_margin(path) <= base_margin + sum_i hi_i[idx_i]``
     for every path in ``itertools.product(*choices)``. Returns ``(decisions, best_decision, complete, unresolved)``.
     """
-    n_slots = len(choices)
     varying = tuple(i for i, opts in enumerate(choices) if len(opts) > 1)
     m = len(varying)
-    radices = tuple(len(choices[i]) for i in varying)
-    fixed_lo = sum(float(slot_bounds[i][0][0]) for i in range(n_slots) if len(choices[i]) == 1)
-    fixed_hi = sum(float(slot_bounds[i][0][1]) for i in range(n_slots) if len(choices[i]) == 1)
-    base_lo = float(base_margin) + fixed_lo
-    base_hi = float(base_margin) + fixed_hi
-    varying_scale = sum(
-        max(abs(float(lo)), abs(float(hi)))
-        for slot in varying
-        for lo, hi in slot_bounds[slot]
-    )
-    eps = 1e-9 * (1.0 + abs(base_lo) + abs(base_hi) + varying_scale)
+    fixed_lo_terms = [float(base_margin)]
+    fixed_hi_terms = [float(base_margin)]
+    for i, opts in enumerate(choices):
+        if len(opts) == 1:
+            lo_i, hi_i = slot_bounds[i][0]
+            fixed_lo_terms.append(float(lo_i))
+            fixed_hi_terms.append(float(hi_i))
 
-    # Suffix min/max sums over varying slots for O(1) subtree [lo, hi] bounds.
-    suf_lo = [0.0] * (m + 1)
-    suf_hi = [0.0] * (m + 1)
-    min_pick = [0] * m
-    max_pick = [0] * m
-    for pos in range(m - 1, -1, -1):
-        slot = varying[pos]
-        bnds = slot_bounds[slot]
-        best_j = min(range(len(bnds)), key=lambda j: (float(bnds[j][0]), -j if reverse else j))
-        top_j = max(range(len(bnds)), key=lambda j: (float(bnds[j][1]), j if reverse else -j))
-        min_pick[pos] = best_j
-        max_pick[pos] = top_j
-        suf_lo[pos] = suf_lo[pos + 1] + float(bnds[best_j][0])
-        suf_hi[pos] = suf_hi[pos + 1] + float(bnds[top_j][1])
+    ordered: list[tuple[tuple[float, float, int], ...]] = []
+    lo_mins: list[float] = []
+    hi_maxs: list[float] = []
+    max_pick_list: list[int] = []
+    varying_scale = 0.0
+    for slot in varying:
+        bnds = [(float(lo), float(hi)) for lo, hi in slot_bounds[slot]]
+        for lo, hi in bnds:
+            varying_scale += abs(lo) + abs(hi)
+        lo_min = math.nan if any(math.isnan(lo) for lo, _ in bnds) else min(lo for lo, _ in bnds)
+        hi_max = math.nan if any(math.isnan(hi) for _, hi in bnds) else max(hi for _, hi in bnds)
+        lo_mins.append(lo_min)
+        hi_maxs.append(hi_max)
+        if math.isnan(hi_max):
+            max_pick_list.append(len(bnds) - 1 if reverse else 0)
+        else:
+            max_pick_list.append(max(range(len(bnds)), key=lambda j: (bnds[j][1], j if reverse else -j)))
+        # Accumulate nonnegative deltas from each slot's optimum so min_pick adds literal 0.0,
+        # preventing left-to-right vs right-to-left FP drift from breaking deepest-first descent.
+        ranked = [
+            (
+                0.0 if lo == lo_min or math.isnan(lo) or math.isnan(lo_min) else max(0.0, lo - lo_min),
+                0.0 if hi == hi_max or math.isnan(hi) or math.isnan(hi_max) else max(0.0, hi_max - hi),
+                j,
+            )
+            for j, (lo, hi) in enumerate(bnds)
+        ]
+        ranked.sort(key=lambda item: (item[0], -item[2] if reverse else item[2]))
+        ordered.append(tuple(ranked))
 
-    global_lo = base_lo + suf_lo[0]
-    global_hi = base_hi + suf_hi[0]
+    global_lo = _exact_sum(fixed_lo_terms + lo_mins)
+    global_hi = _exact_sum(fixed_hi_terms + hi_maxs)
+    fixed_scale = sum(abs(v) for v in fixed_lo_terms) + sum(abs(v) for v in fixed_hi_terms)
+    eps = max(1e-9, (m + 4) * 1e-13) * (1.0 + fixed_scale + varying_scale)
+    finite_bounds = math.isfinite(eps) and math.isfinite(global_lo) and math.isfinite(global_hi)
     # Provable global sign certificates before evaluating a single extra leaf.
-    can_reject_globally = global_lo - eps <= 0.0
-    can_accept_globally = global_hi + eps > 0.0
+    can_reject_globally = True if not finite_bounds else global_lo - eps <= 0.0
+    can_accept_globally = True if not finite_bounds else global_hi + eps > 0.0
+
+    if budget <= 0:
+        return [], None, False, False
 
     base_path = [opts[0] for opts in choices]
 
@@ -87,33 +127,36 @@ def _bnb_shadow_family(
             p[slot] = choices[slot][opt_i]
         return tuple(p)
 
-    evaluated_map: dict[tuple[int, ...], tuple[int, object]] = {}
-    decisions_in_order: list = []
+    evaluated_leaves: set[tuple[int, ...]] = set()
+    decisions_in_order: list[tuple[tuple[int, ...], object]] = []
     has_accept = False
     has_reject = False
     best_decision = None
-    best_key = None
+    best_metric = None
+    best_v_idx: tuple[int, ...] | None = None
 
     def _eval_leaf(v_idx: tuple[int, ...]) -> None:
-        nonlocal has_accept, has_reject, best_decision, best_key
-        if v_idx in evaluated_map:
+        nonlocal has_accept, has_reject, best_decision, best_metric, best_v_idx
+        if v_idx in evaluated_leaves:
             return
-        path = _to_path(v_idx)
-        res = evaluate([path], False)[0]
-        rank = _canonical_rank(v_idx, radices)
-        evaluated_map[v_idx] = (rank, res)
-        decisions_in_order.append((rank, res))
+        res = evaluate([_to_path(v_idx)], False)[0]
+        evaluated_leaves.add(v_idx)
+        decisions_in_order.append((v_idx, res))
         if res.accept_larger:
             has_accept = True
         else:
             has_reject = True
-        tie_rank = -rank if reverse else rank
-        key = (res.accept_larger, res.margin, res.sequence.loso_margin, tie_rank)
-        if best_key is None or key < best_key:
-            best_key = key
+        metric = (res.accept_larger, res.margin, res.sequence.loso_margin)
+        if best_metric is None or metric < best_metric or (
+            metric == best_metric and best_v_idx is not None and (v_idx > best_v_idx if reverse else v_idx < best_v_idx)
+        ):
+            best_metric = metric
+            best_v_idx = v_idx
             best_decision = res
 
     def _subtree_prunable(sub_lo: float, sub_hi: float) -> bool:
+        if not finite_bounds or math.isnan(sub_lo) or math.isnan(sub_hi):
+            return False
         lo_s = sub_lo - eps
         hi_s = sub_hi + eps
         # Criterion (b): if unresolved is not yet proven, keep any subtree that could yield the missing sign.
@@ -125,63 +168,99 @@ def _bnb_shadow_family(
         # Criterion (a): keep any subtree that could beat or tie best_decision.
         if best_decision is None:
             return False
-        if not best_decision.accept_larger:
-            if lo_s > 0.0:
-                return True
-            if best_decision.margin < total_margin - eps and lo_s > best_decision.margin:
-                return True
-            return False
-        # best_decision accepts; prune only if strictly worse margin and total_margin does not clamp it.
-        if best_decision.margin < total_margin - eps and lo_s > best_decision.margin:
+        if not best_decision.accept_larger and lo_s > 0.0:
             return True
-        return False
+        return best_decision.margin < total_margin - eps and lo_s > best_decision.margin
 
     # Seed with conventional incumbent first (guaranteed evaluated on budget exhaustion), then
     # extremal leaves (min lower bound & max upper bound if sign can vary) for tight instant bounds.
     incumbent_idx = tuple(len(choices[slot]) - 1 if reverse else 0 for slot in varying)
-    if budget >= 1:
-        _eval_leaf(incumbent_idx)
-    if len(evaluated_map) < budget:
-        min_tup = tuple(min_pick)
-        if min_tup not in evaluated_map:
+    _eval_leaf(incumbent_idx)
+    if len(evaluated_leaves) < budget:
+        min_tup = tuple(ordered[pos][0][2] for pos in range(m))
+        if min_tup not in evaluated_leaves:
             _eval_leaf(min_tup)
-    if can_accept_globally and can_reject_globally and len(evaluated_map) < budget:
-        max_tup = tuple(max_pick)
-        if max_tup not in evaluated_map:
+    if can_accept_globally and can_reject_globally and len(evaluated_leaves) < budget:
+        max_tup = tuple(max_pick_list)
+        if max_tup not in evaluated_leaves:
             _eval_leaf(max_tup)
 
-    # Best-first branch-and-bound (deepest-first on tied lower bounds to bound heap size at O(budget * m)).
-    # Tie-break prefixes symmetrically under reverse so budget exhaustion respects reversal convention.
-    heap: list[tuple[float, int, tuple[int, ...], tuple[int, ...], float, float]] = []
-    if not _subtree_prunable(global_lo, global_hi):
-        heapq.heappush(heap, (global_lo, 0, (), (), base_lo, base_hi))
+    if m == 0:
+        return [res for _, res in decisions_in_order], best_decision, True, has_accept and has_reject
 
+    def _next_unpruned(depth: int, start_rank: int, p_dlo: float, p_dhi: float) -> int:
+        opts = ordered[depth]
+        need_accept = not has_accept and can_accept_globally and (not finite_bounds or (global_hi - p_dhi) + eps > 0.0)
+        for rank in range(start_rank, len(opts)):
+            d_lo, d_hi, _ = opts[rank]
+            if not _subtree_prunable(global_lo + (p_dlo + d_lo), global_hi - (p_dhi + d_hi)):
+                return rank
+            # ordered[depth] is sorted by nondecreasing d_lo; if sub_hi cannot rescue a child,
+            # no later sibling can survive pruning either.
+            if not need_accept:
+                break
+        return -1
+
+    # Best-first branch-and-bound with O(1) parent-pointer nodes and lazy best-child/next-sibling
+    # pushing (O(budget * m) heap nodes, deepest-first on tied delta_lo, symmetric under reverse).
+    parents: list[int] = [-1]
+    chosen: list[int] = [-1]
+    node_dlo: list[float] = [0.0]
+    node_dhi: list[float] = [0.0]
+    heap: list[tuple[float, int, int, int, int, float]] = []
+    seq = 0
+
+    def _push(depth: int, parent_id: int, rank: int, p_dlo: float, p_dhi: float) -> None:
+        nonlocal seq
+        d_lo, d_hi, _ = ordered[depth - 1][rank]
+        heapq.heappush(heap, (p_dlo + d_lo, -depth, seq, parent_id, rank, p_dhi + d_hi))
+        seq += 1
+
+    if not _subtree_prunable(global_lo, global_hi):
+        first_rank = _next_unpruned(0, 0, 0.0, 0.0)
+        if first_rank >= 0:
+            _push(1, 0, first_rank, 0.0, 0.0)
+
+    max_expansions = min(max(4096, (budget + 4) * (m + 1) * 4), max(4 * (m + 1), _MAX_BNB_EXPANSIONS))
+    expansions = 0
     exhausted_budget = False
     while heap:
-        _, neg_depth, _, prefix, p_lo, p_hi = heapq.heappop(heap)
+        c_dlo, neg_depth, _, parent_id, rank, c_dhi = heapq.heappop(heap)
+        if _subtree_prunable(global_lo + c_dlo, global_hi):
+            break
+        if expansions >= max_expansions:
+            exhausted_budget = True
+            break
+        expansions += 1
         depth = -neg_depth
-        sub_lo = p_lo + suf_lo[depth]
-        sub_hi = p_hi + suf_hi[depth]
-        if _subtree_prunable(sub_lo, sub_hi):
+        sib_rank = _next_unpruned(depth - 1, rank + 1, node_dlo[parent_id], node_dhi[parent_id])
+        if sib_rank >= 0:
+            _push(depth, parent_id, sib_rank, node_dlo[parent_id], node_dhi[parent_id])
+        if _subtree_prunable(global_lo + c_dlo, global_hi - c_dhi):
             continue
+        opt_j = ordered[depth - 1][rank][2]
         if depth == m:
-            if prefix not in evaluated_map:
-                if len(evaluated_map) >= budget:
+            buf = [0] * m
+            buf[m - 1] = opt_j
+            cur = parent_id
+            for pos in range(m - 2, -1, -1):
+                buf[pos] = chosen[cur]
+                cur = parents[cur]
+            v_idx = tuple(buf)
+            if v_idx not in evaluated_leaves:
+                if len(evaluated_leaves) >= budget:
                     exhausted_budget = True
                     break
-                _eval_leaf(prefix)
+                _eval_leaf(v_idx)
             continue
-        slot = varying[depth]
-        bnds = slot_bounds[slot]
-        for j, (lo_j, hi_j) in enumerate(bnds):
-            c_lo = p_lo + float(lo_j)
-            c_hi = p_hi + float(hi_j)
-            c_sub_lo = c_lo + suf_lo[depth + 1]
-            c_sub_hi = c_hi + suf_hi[depth + 1]
-            if not _subtree_prunable(c_sub_lo, c_sub_hi):
-                c_prefix = (*prefix, j)
-                tie_prefix = tuple(-x for x in c_prefix) if reverse else c_prefix
-                heapq.heappush(heap, (c_sub_lo, -(depth + 1), tie_prefix, c_prefix, c_lo, c_hi))
+        node_id = len(parents)
+        parents.append(parent_id)
+        chosen.append(opt_j)
+        node_dlo.append(c_dlo)
+        node_dhi.append(c_dhi)
+        child_rank = _next_unpruned(depth, 0, c_dlo, c_dhi)
+        if child_rank >= 0:
+            _push(depth + 1, node_id, child_rank, c_dlo, c_dhi)
 
     complete = not exhausted_budget
     decisions_in_order.sort(key=lambda item: item[0])
@@ -215,12 +294,12 @@ def shadow_family_decision(
     prunes provably dominated/non-sign-flipping subtrees so large ``K = 30`` families
     resolve cleanly without Cartesian blowup.
     """
-    combinations = math.prod(map(len, choices))
+    budget = int(config.shadow_combinations)
+    combinations, combinations_capped = _bounded_combinations(choices, max(MAX_COMBINATIONS, budget + 1))
     diff = np.asarray(larger, np.float64) - np.asarray(smaller, np.float64)
     total_passes = passes(diff, cost, True)
-    budget = int(config.shadow_combinations)
     incumbent = tuple(options[-1] if reverse else options[0] for options in choices)
-    if total_passes and combinations > 1 and slot_bounds is not None and base_margin is not None:
+    if total_passes and combinations > 1 and budget >= 1 and slot_bounds is not None and base_margin is not None:
         total_margin = float(diff.sum() - len(diff) * cost.start - cost.threshold)
         decisions, decision, complete, unresolved = _bnb_shadow_family(
             choices,
@@ -237,6 +316,7 @@ def shadow_family_decision(
         details = dict(
             nearest_choices=choices,
             combinations=combinations,
+            combinations_capped=combinations_capped,
             evaluated=len(decisions),
             complete=complete,
             resolved_by_total=False,
@@ -266,8 +346,9 @@ def shadow_family_decision(
     details = dict(
         nearest_choices=choices,
         combinations=combinations,
+        combinations_capped=combinations_capped,
         evaluated=len(decisions),
-        complete=len(decisions) == combinations,
+        complete=not combinations_capped and len(decisions) == combinations,
         resolved_by_total=not total_passes,
         unresolved=unresolved,
         count_unverified=total_passes and not admitted,

@@ -35,6 +35,8 @@ Hot compiled loops remain whole to preserve the recurrence and its arithmetic up
 
 from __future__ import annotations
 
+import threading
+
 import numba
 import numpy as np
 from numba import prange
@@ -45,8 +47,7 @@ from ..parameters import SPARSE_ABSOLUTE, SPARSE_RELATIVE
 from .emissions import as_penalties, pair_index
 from .kernels import overloads_for
 from .objective import column_sums, forward, max_range, pair_lists, score_samples, widest_block
-from .pair_segments import choose_segments
-from .pair_segments import regions as segment_regions
+from .splice import _splice_pair_tables, fill_splice_sample
 
 # Paths per birth_bounds call (per-sample values of one call are held at once).
 _BIRTH_CHUNK = 4096
@@ -54,12 +55,13 @@ _BIRTH_CHUNK = 4096
 _REPLACE_CHUNK_BYTES = 1 << 26
 # Explicit cap on concurrent per-thread prefix/suffix DP scratch across threads in replace_bounds.
 _REPLACE_SCRATCH_BYTES = 1 << 26
+# Byte caps on per-panel cached birth bounds and per-sample kept bound vectors (beyond cap: recompute;
+# both are pure acceleration caches and never alter exact scores or decisions).
+_BIRTH_CACHE_BYTES = 1 << 26
+_KEPT_BOUNDS_BYTES = 1 << 26
 # Tile width (bins) for block-level emission scratch (E_blk, E_sym, loc_em) in structural_bounds:
 # caps per-thread emission buffers to ~0.7 MiB at K = 30 regardless of widest block bin count.
 _EMISSION_TILE = 64
-# Per-thread scratch caps for splice prefix tables in _structural_bounds_sample (streams in chunks if exceeded).
-_STRUCTURAL_SP_BYTES = 2 << 20
-_STRUCTURAL_SCOV_BYTES = 4 << 20
 
 
 def _replace_sample_chunk(
@@ -119,6 +121,8 @@ def single_exclusions(flat, block_start, block_haps, block_bins, rows, penalties
     samples = index.shape[0]
     excluded = np.empty((slots, total_bins))
     second = np.zeros((samples, k, k), np.bool_)
+    if slots == 0:
+        return excluded, second
     unused = np.zeros((1, 1), np.bool_)
     widest = widest_block(block_bins)
     for sample in prange(samples):
@@ -379,200 +383,15 @@ def _gather_panel_block(flat, b0, block_bins_b, m0, m_len, rows, block, p_first,
             E_sym[m, v, u] = val
 
 
-@kernel(overloads=overloads_for(__name__, "_step_forward_regions"), cache=True, nogil=True)
-def _step_forward_regions(
-    E_blk,
-    bins,
-    t,
-    penalties,
-    G,
-    p_first,
-    p_second,
-    touch,
-    k,
-    S_full,
-    run_anchors,
-    n_anchors,
-    anchor_founders,
-    anchor_off,
-    anchor_queries,
-    q_partner,
-    n_free,
-    free_queries,
-    q_a,
-    q_b,
-    S_anchor,
-    best_anchor,
-    scores_q,
-    best_q,
-    diverged,
-    pair_regions,
-):
-    """Advance S_full and anchor-grouped (plus lazy-diverging free) source-2 pair-excluded forwards over one tile."""
-    n_pairs = len(p_first)
-    total_bins = len(penalties)
-    max_z = np.empty(n_pairs if (run_anchors and n_free > 0) else 1, np.int64)
-    for m in range(bins):
-        gt = t + m
-        if gt == 0:
-            for z in range(n_pairs):
-                S_full[z] = E_blk[m, z]
-        else:
-            sw_full = G[gt - 1] - penalties[gt]
-            for z in range(n_pairs):
-                val = S_full[z]
-                S_full[z] = (val if val > sw_full else sw_full) + E_blk[m, z]
-
-        if not run_anchors:
-            continue
-        has_next = gt + 1 < total_bins
-        next_pen = penalties[gt + 1] if has_next else 0.0
-        for ai in range(n_anchors):
-            a = anchor_founders[ai]
-            if gt == 0:
-                for z in range(n_pairs):
-                    S_anchor[ai, z] = E_blk[m, z]
-            else:
-                sw_a = best_anchor[ai] - penalties[gt]
-                for z in range(n_pairs):
-                    val = S_anchor[ai, z]
-                    S_anchor[ai, z] = (val if val > sw_a else sw_a) + E_blk[m, z]
-            for x in range(k):
-                S_anchor[ai, touch[a, x]] = -np.inf
-            best_a = -np.inf
-            c0 = -1
-            c1 = -1
-            for z in range(n_pairs):
-                val = S_anchor[ai, z]
-                if val > best_a:
-                    best_a = val
-                    c0 = p_first[z]
-                    c1 = p_second[z]
-                    if c1 == c0:
-                        c1 = -1
-                elif val == best_a:
-                    uz = p_first[z]
-                    vz = p_second[z]
-                    if c0 >= 0 and c0 != uz and c0 != vz:
-                        c0 = -1
-                    if c1 >= 0 and c1 != uz and c1 != vz:
-                        c1 = -1
-            best_anchor[ai] = best_a
-
-            for qi in range(anchor_off[ai], anchor_off[ai + 1]):
-                q = anchor_queries[qi]
-                b = q_partner[q]
-                if not diverged[q]:
-                    if b != c0 and b != c1:
-                        pair_regions[q, gt] = best_a
-                    else:
-                        diverged[q] = True
-                        for z in range(n_pairs):
-                            scores_q[q, z] = S_anchor[ai, z]
-                        for x in range(k):
-                            scores_q[q, touch[b, x]] = -np.inf
-                        bq = max_range(scores_q[q], 0, n_pairs, -np.inf)
-                        best_q[q] = bq
-                        pair_regions[q, gt] = bq
-                else:
-                    sw_q = best_q[q] - penalties[gt]
-                    for z in range(n_pairs):
-                        val = scores_q[q, z]
-                        scores_q[q, z] = (val if val > sw_q else sw_q) + E_blk[m, z]
-                    for x in range(k):
-                        scores_q[q, touch[a, x]] = -np.inf
-                        scores_q[q, touch[b, x]] = -np.inf
-                    bq = max_range(scores_q[q], 0, n_pairs, -np.inf)
-                    best_q[q] = bq
-                    pair_regions[q, gt] = bq
-                    if bq == best_a and has_next:
-                        sw_next = best_a - next_pen
-                        same = True
-                        for z in range(n_pairs):
-                            if p_first[z] != b and p_second[z] != b:
-                                sq = scores_q[q, z]
-                                sa = S_anchor[ai, z]
-                                if sq != sa and (sq > sw_next or sa > sw_next):
-                                    same = False
-                                    break
-                        if same:
-                            diverged[q] = False
-        if n_free > 0:
-            best_full = -np.inf
-            n_max = 0
-            for z in range(n_pairs):
-                val = S_full[z]
-                if val > best_full:
-                    best_full = val
-                    max_z[0] = z
-                    n_max = 1
-                elif val == best_full:
-                    max_z[n_max] = z
-                    n_max += 1
-            for fi in range(n_free):
-                q = free_queries[fi]
-                fa = q_a[q]
-                fb = q_b[q]
-                if not diverged[q]:
-                    covered = True
-                    for mi in range(n_max):
-                        mz = max_z[mi]
-                        uz = p_first[mz]
-                        vz = p_second[mz]
-                        if uz != fa and vz != fa and uz != fb and vz != fb:
-                            covered = False
-                            break
-                    if not covered:
-                        pair_regions[q, gt] = best_full
-                    else:
-                        diverged[q] = True
-                        for z in range(n_pairs):
-                            scores_q[q, z] = S_full[z]
-                        for x in range(k):
-                            scores_q[q, touch[fa, x]] = -np.inf
-                            scores_q[q, touch[fb, x]] = -np.inf
-                        bq = max_range(scores_q[q], 0, n_pairs, -np.inf)
-                        best_q[q] = bq
-                        pair_regions[q, gt] = bq
-                else:
-                    sw_q = best_q[q] - penalties[gt]
-                    for z in range(n_pairs):
-                        val = scores_q[q, z]
-                        scores_q[q, z] = (val if val > sw_q else sw_q) + E_blk[m, z]
-                    for x in range(k):
-                        scores_q[q, touch[fa, x]] = -np.inf
-                        scores_q[q, touch[fb, x]] = -np.inf
-                    bq = max_range(scores_q[q], 0, n_pairs, -np.inf)
-                    best_q[q] = bq
-                    pair_regions[q, gt] = bq
-                    if bq == best_full and has_next:
-                        sw_next = best_full - next_pen
-                        same = True
-                        for z in range(n_pairs):
-                            uz = p_first[z]
-                            vz = p_second[z]
-                            if uz != fa and vz != fa and uz != fb and vz != fb:
-                                sq = scores_q[q, z]
-                                sf = S_full[z]
-                                if sq != sf and (sq > sw_next or sf > sw_next):
-                                    same = False
-                                    break
-                        if same:
-                            diverged[q] = False
-
-
-@kernel(overloads=overloads_for(__name__, "_advance_cov_and_decoupled"), cache=True, nogil=True)
-def _advance_cov_and_decoupled(E_blk, E_sym, bins, f, region, has_region, t0, penalties, state, need_S, S_f, n_pairs, k):
-    """Advance covered single-path DP for founder f and optionally its decoupled S_f[n_pairs] state."""
+@kernel(overloads=overloads_for(__name__, "_advance_cov"), cache=True, nogil=True)
+def _advance_cov(E_sym, bins, f, region, has_region, t0, penalties, state, k):
+    """Advance covered single-path DP for founder f over one bin tile."""
     for m in range(bins):
         t = t0 + m
         if t == 0:
             state[0] = region[0] if has_region else -np.inf
             for x in range(k):
                 state[1 + x] = E_sym[m, f, x]
-            if need_S:
-                for z in range(n_pairs):
-                    S_f[z] = E_blk[m, z]
         else:
             best = max_range(state, 1, k + 1, state[0])
             if has_region:
@@ -581,42 +400,14 @@ def _advance_cov_and_decoupled(E_blk, E_sym, bins, f, region, has_region, t0, pe
             for x in range(k):
                 v = state[1 + x]
                 state[1 + x] = (v if v > sw else sw) + E_sym[m, f, x]
-            if need_S:
-                for z in range(n_pairs):
-                    v = S_f[z]
-                    S_f[z] = (v if v > sw else sw) + E_blk[m, z]
-
-
-@kernel(overloads=overloads_for(__name__, "_advance_block_sym_splice"), cache=True, nogil=True)
-def _advance_block_sym_splice(E_sym, bins, f, g, region, has_region, t0, penalties, state, k):
-    """Advance splice two-region DP for pair (f, g) over one bin tile using symmetric E_sym."""
-    for m in range(bins):
-        t = t0 + m
-        if t == 0:
-            state[0] = region[0] if has_region else -np.inf
-            for x in range(k):
-                state[1 + x] = E_sym[m, f, x]
-                state[1 + k + x] = E_sym[m, g, x]
-            state[1 + k + f] = -np.inf
-        else:
-            best = max_range(state, 1, 2 * k + 1, state[0])
-            if has_region:
-                state[0] = best + (region[t] - region[t - 1])
-            sw = best - penalties[t]
-            for x in range(k):
-                v1 = state[1 + x]
-                state[1 + x] = (v1 if v1 > sw else sw) + E_sym[m, f, x]
-                v2 = state[1 + k + x]
-                state[1 + k + x] = (v2 if v2 > sw else sw) + E_sym[m, g, x]
-            state[1 + k + f] = -np.inf
 
 
 @kernel(overloads=overloads_for(__name__, "_retreat_cov_and_decoupled"), cache=True, nogil=True)
 def _retreat_cov_and_decoupled(
     E_blk, E_sym, bins, f, region, has_region, t0, penalties, beta, work,
-    need_os, B_os, Gf_last, need_sp, B_sp, n_pairs, k,
+    need_os, B_os, Gf_last, n_pairs, k,
 ):
-    """Retreat covered backward vector for founder f and optionally decoupled B_os and B_sp."""
+    """Retreat covered backward vector for founder f and optionally decoupled B_os."""
     for m in range(bins - 1, -1, -1):
         t = t0 + m
         if t == 0:
@@ -638,38 +429,62 @@ def _retreat_cov_and_decoupled(
             for z in range(n_pairs):
                 v = E_blk[m, z] + B_os[z]
                 B_os[z] = v if v > carry_os else carry_os
-        if need_sp:
-            for z in range(n_pairs):
-                v = E_blk[m, z] + B_sp[z]
-                B_sp[z] = v if v > carry else carry
 
 
-@kernel(overloads=overloads_for(__name__, "_retreat_block_sym_splice"), cache=True, nogil=True)
-def _retreat_block_sym_splice(E_sym, bins, f, g, region, has_region, t0, penalties, beta, work, k):
-    """Retreat splice backward vector (swapped rows g, f) over one bin tile."""
-    for m in range(bins - 1, -1, -1):
-        t = t0 + m
-        if t == 0:
-            break
-        for x in range(k):
-            work[x] = E_sym[m, g, x] + beta[1 + x]
-            work[k + x] = E_sym[m, f, x] + beta[1 + k + x]
-        work[f] = E_sym[m, g, g] + beta[1 + f]
-        work[g] = E_sym[m, g, f] + beta[1 + g]
-        work[k + g] = E_sym[m, f, f] + beta[1 + k + g]
-        work[k + f] = -np.inf
-        carry = max_range(work, 0, 2 * k, -np.inf) - penalties[t]
-        if has_region:
-            val = (region[t] - region[t - 1]) + beta[0]
-            if val > carry:
-                carry = val
-            beta[0] = carry
-        for x in range(k):
-            v1 = work[x]
-            beta[1 + x] = v1 if v1 > carry else carry
-            v2 = work[k + x]
-            beta[1 + k + x] = v2 if v2 > carry else carry
-        beta[1 + k + f] = -np.inf
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _gather_local_tile(flat, b0, bins, m0, m_len, row, rows, block, k, loc_em):
+    """Gather (m_len, k + 1) emissions for candidate ``row`` against panel rows and itself."""
+    for x in range(k):
+        at = b0 + pair_index(row, rows[x, block]) * bins + m0
+        for m in range(m_len):
+            loc_em[m, x] = flat[at + m]
+    at = b0 + pair_index(row, row) * bins + m0
+    for m in range(m_len):
+        loc_em[m, k] = flat[at + m]
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _init_local_batch(idx, count, local_sorted, prefix, block, k, loc_states):
+    """Copy prior-block prefix states into ``loc_states[:count]``."""
+    for c in range(count):
+        f = local_sorted[idx[c], 1]
+        for z in range(k + 1):
+            loc_states[c, z] = prefix[f, block - 1, z]
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _advance_local_batch(
+    idx, count, local_sorted, loc_em, m_len, tile_t, penalties, G, index, excluded, sample, has_single, use_excluded, k, loc_states
+):
+    """Advance exact per-founder local-move two-region DP states over one gathered emission tile."""
+    for c in range(count):
+        f = local_sorted[idx[c], 1]
+        slot = index[sample, f] if use_excluded else -1
+        region = excluded[slot] if slot >= 0 else G
+        for m in range(m_len):
+            gt = tile_t + m
+            if gt == 0:
+                loc_states[c, 0] = region[0] if has_single else -np.inf
+                for x in range(k):
+                    loc_states[c, 1 + x] = loc_em[m, k] if x == f else loc_em[m, x]
+            else:
+                best = max_range(loc_states[c], 1, k + 1, loc_states[c, 0])
+                if has_single:
+                    loc_states[c, 0] = best + (region[gt] - region[gt - 1])
+                sw = best - penalties[gt]
+                vf = loc_states[c, 1 + f]
+                for x in range(k):
+                    v = loc_states[c, 1 + x]
+                    loc_states[c, 1 + x] = (v if v > sw else sw) + loc_em[m, x]
+                loc_states[c, 1 + f] = (vf if vf > sw else sw) + loc_em[m, k]
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _meet_local_batch(idx, count, local_sorted, loc_states, suffix, block, sample, k, result):
+    """Meet finished local-move states with their block suffixes and write ``result``."""
+    for c in range(count):
+        p = idx[c]
+        result[sample, local_sorted[p, 0]] = _meet(loc_states[c], suffix[local_sorted[p, 1], block], k)
 
 
 @kernel(overloads=overloads_for(__name__, "_eval_local_block"), cache=True, nogil=True)
@@ -772,21 +587,12 @@ def _eval_local_block(
                     for x in range(k + 1):
                         shared[1 + x] = sw0
             if t0 > 0 and n_fall > 0:
-                for c in range(n_fall):
-                    f = local_sorted[fallback_idx[c], 1]
-                    for z in range(k + 1):
-                        loc_states[c, z] = prefix[f, block - 1, z]
+                _init_local_batch(fallback_idx, n_fall, local_sorted, prefix, block, k, loc_states)
 
             for m0 in range(0, bins, _EMISSION_TILE):
                 m_len = _EMISSION_TILE if bins - m0 > _EMISSION_TILE else bins - m0
                 tile_t = t0 + m0
-                for x in range(k):
-                    at = b0 + pair_index(row, rows[x, block]) * bins + m0
-                    for m in range(m_len):
-                        loc_em[m, x] = flat[at + m]
-                at = b0 + pair_index(row, row) * bins + m0
-                for m in range(m_len):
-                    loc_em[m, k] = flat[at + m]
+                _gather_local_tile(flat, b0, bins, m0, m_len, row, rows, block, k, loc_em)
                 if use_shared:
                     for m in range(m_len):
                         gt = tile_t + m
@@ -816,30 +622,12 @@ def _eval_local_block(
                             for x in range(k + 1):
                                 v = shared[1 + x]
                                 shared[1 + x] = (v if v > sw else sw) + loc_em[m, x]
-                for c in range(n_fall):
-                    f = local_sorted[fallback_idx[c], 1]
-                    slot = index[sample, f]
-                    region = excluded[slot] if slot >= 0 else G
-                    for m in range(m_len):
-                        gt = tile_t + m
-                        if gt == 0:
-                            loc_states[c, 0] = region[0] if has_single else -np.inf
-                            for x in range(k):
-                                loc_states[c, 1 + x] = loc_em[m, k] if x == f else loc_em[m, x]
-                        else:
-                            best = max_range(loc_states[c], 1, k + 1, loc_states[c, 0])
-                            if has_single:
-                                loc_states[c, 0] = best + (region[gt] - region[gt - 1])
-                            sw = best - penalties[gt]
-                            vf = loc_states[c, 1 + f]
-                            for x in range(k):
-                                v = loc_states[c, 1 + x]
-                                loc_states[c, 1 + x] = (v if v > sw else sw) + loc_em[m, x]
-                            loc_states[c, 1 + f] = (vf if vf > sw else sw) + loc_em[m, k]
+                _advance_local_batch(
+                    fallback_idx, n_fall, local_sorted, loc_em, m_len, tile_t, penalties, G, index, excluded,
+                    sample, has_single, True, k, loc_states,
+                )
 
-            for c in range(n_fall):
-                p = fallback_idx[c]
-                result[sample, local_sorted[p, 0]] = _meet(loc_states[c], suffix[local_sorted[p, 1], block], k)
+            _meet_local_batch(fallback_idx, n_fall, local_sorted, loc_states, suffix, block, sample, k, result)
 
             n_rerun = 0
             for fi in range(n_fast):
@@ -864,42 +652,38 @@ def _eval_local_block(
 
             if n_rerun > 0:
                 if t0 > 0:
-                    for c in range(n_rerun):
-                        f = local_sorted[rerun_idx[c], 1]
-                        for z in range(k + 1):
-                            loc_states[c, z] = prefix[f, block - 1, z]
+                    _init_local_batch(rerun_idx, n_rerun, local_sorted, prefix, block, k, loc_states)
                 for m0 in range(0, bins, _EMISSION_TILE):
                     m_len = _EMISSION_TILE if bins - m0 > _EMISSION_TILE else bins - m0
                     tile_t = t0 + m0
-                    for x in range(k):
-                        at = b0 + pair_index(row, rows[x, block]) * bins + m0
-                        for m in range(m_len):
-                            loc_em[m, x] = flat[at + m]
-                    at = b0 + pair_index(row, row) * bins + m0
-                    for m in range(m_len):
-                        loc_em[m, k] = flat[at + m]
-                    for c in range(n_rerun):
-                        f = local_sorted[rerun_idx[c], 1]
-                        for m in range(m_len):
-                            gt = tile_t + m
-                            if gt == 0:
-                                loc_states[c, 0] = G[0]
-                                for x in range(k):
-                                    loc_states[c, 1 + x] = loc_em[m, k] if x == f else loc_em[m, x]
-                            else:
-                                best = max_range(loc_states[c], 1, k + 1, loc_states[c, 0])
-                                loc_states[c, 0] = best + (G[gt] - G[gt - 1])
-                                sw = best - penalties[gt]
-                                vf = loc_states[c, 1 + f]
-                                for x in range(k):
-                                    v = loc_states[c, 1 + x]
-                                    loc_states[c, 1 + x] = (v if v > sw else sw) + loc_em[m, x]
-                                loc_states[c, 1 + f] = (vf if vf > sw else sw) + loc_em[m, k]
-                for c in range(n_rerun):
-                    p = rerun_idx[c]
-                    result[sample, local_sorted[p, 0]] = _meet(loc_states[c], suffix[local_sorted[p, 1], block], k)
+                    _gather_local_tile(flat, b0, bins, m0, m_len, row, rows, block, k, loc_em)
+                    _advance_local_batch(
+                        rerun_idx, n_rerun, local_sorted, loc_em, m_len, tile_t, penalties, G, index, excluded,
+                        sample, True, False, k, loc_states,
+                    )
+                _meet_local_batch(rerun_idx, n_rerun, local_sorted, loc_states, suffix, block, sample, k, result)
             chunk_lo = chunk_hi
         i = end_r
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _store_or_meet(do_store, cur, idx, stored, item_off, items, other_of, columns, out, sample, nreg, size):
+    """Either cache boundary vector ``cur`` at ``stored[idx]`` or meet it with all paired cached halves."""
+    if do_store:
+        for rg in range(nreg):
+            for z in range(size):
+                stored[idx, rg, z] = cur[rg, z]
+    else:
+        for pos in range(item_off[idx], item_off[idx + 1]):
+            i = items[pos]
+            other = other_of[i]
+            for rg in range(nreg):
+                best = -np.inf
+                for z in range(size):
+                    val = cur[rg, z] + stored[other, rg, z]
+                    if val > best:
+                        best = val
+                out[sample, i, columns[rg]] = best
 
 
 @kernel(overloads=overloads_for(__name__, "_structural_bounds_sample"), cache=True, nogil=True)
@@ -915,14 +699,10 @@ def _structural_bounds_sample(
     forward_values,
     index,
     excluded,
-    second,
-    pairs,
     offsets,
     active,
     onesided_any,
     onesided_table,
-    splice_any,
-    splice_table,
     p_first,
     p_second,
     touch,
@@ -931,13 +711,10 @@ def _structural_bounds_sample(
     widest,
     result,
 ):
-    """Compute all structural bounds for one sample using G-decoupling, f0-decoupling,
-    anchor-grouped / compact-segment source-2 forwards, shared-switch local evaluation,
-    and bounded-scratch streaming."""
+    """Compute local and onesided structural bounds for one sample using G-decoupling,
+    f0-decoupling for covered founders, and shared-switch local evaluation."""
     k, blocks = rows.shape
     if total_bins == 0 or blocks == 0:
-        for col in range(result.shape[1]):
-            result[sample, col] = -np.inf
         return
     n_pairs = len(p_first)
     has_single = k > 1
@@ -951,7 +728,6 @@ def _structural_bounds_sample(
     cov_of_f = np.full(k, -1, np.int64)
     cov_founders = np.empty(k, np.int64)
     cov_need_os = np.zeros(k, np.bool_)
-    cov_need_sp = np.zeros(k, np.bool_)
     n_cov = 0
     for f in range(k):
         covered_f = index[sample, f] >= 0 or not has_single
@@ -967,176 +743,15 @@ def _structural_bounds_sample(
             cov_founders[n_cov] = f
             n_cov += 1
 
-    pair_slots = np.full((k, k), -1, np.int64)
-    query_count = 0
-    src0_splice_count = 0
-    src1_splice_count = 0
-    rem_splice_count = 0
-    for f in range(k):
-        for g in range(f + 1, k):
-            if splice_any[f, g]:
-                src, slot = region_source(index, second, pairs, sample, f, g, k)
-                if src == 0:
-                    src0_splice_count += 1
-                elif src == 1:
-                    anc = f if index[sample, f] == slot else g
-                    if cov_of_f[anc] < 0:
-                        cov_of_f[anc] = n_cov
-                        cov_founders[n_cov] = anc
-                        n_cov += 1
-                    cov_need_sp[anc] = True
-                    src1_splice_count += 1
-                else:
-                    rem_splice_count += 1
-                    if src == 2:
-                        pair_slots[f, g] = query_count
-                        query_count += 1
-
-    segments = choose_segments(k, total_bins, query_count)
-    segment_values = np.empty((0, 0))
-    if segments:
-        qa = np.empty(query_count, np.int64)
-        qb = np.empty(query_count, np.int64)
-        for f in range(k):
-            for g in range(f + 1, k):
-                at = pair_slots[f, g]
-                if at >= 0:
-                    qa[at], qb[at] = f, g
-        segment_values = segment_regions(flat, block_start, block_haps, block_bins, rows, penalties, sample, qa, qb)
-
-    run_anchors = query_count > 0 and not segments
-    q_alloc = query_count if run_anchors else 0
-    pair_regions = np.empty((q_alloc, total_bins))
-    anchor_of_f = np.full(k, -1, np.int64)
-    anchor_founders = np.empty(k, np.int64)
-    n_anchors = np.int64(0)
-    q_anchor = np.full(q_alloc, -1, np.int64)
-    q_partner = np.full(q_alloc, -1, np.int64)
-    q_a = np.empty(q_alloc, np.int64)
-    q_b = np.empty(q_alloc, np.int64)
-    anchor_counts = np.zeros(k, np.int64)
-    n_free = np.int64(0)
-    if run_anchors:
-        for f in range(k):
-            for g in range(f + 1, k):
-                q = pair_slots[f, g]
-                if q < 0:
-                    continue
-                q_a[q] = f
-                q_b[q] = g
-                if index[sample, f] >= 0 and second[sample, f, g]:
-                    anc, part = f, g
-                elif index[sample, g] >= 0 and second[sample, g, f]:
-                    anc, part = g, f
-                else:
-                    anc, part = -1, -1
-                if anc >= 0:
-                    ai = anchor_of_f[anc]
-                    if ai < 0:
-                        ai = n_anchors
-                        anchor_of_f[anc] = ai
-                        anchor_founders[ai] = anc
-                        n_anchors += 1
-                    q_anchor[q] = ai
-                    q_partner[q] = part
-                    anchor_counts[ai] += 1
-                else:
-                    n_free += 1
-    anchor_off = np.zeros(n_anchors + 1, np.int64)
-    for ai in range(n_anchors):
-        anchor_off[ai + 1] = anchor_off[ai] + anchor_counts[ai]
-    anchor_queries = np.empty(anchor_off[n_anchors], np.int64)
-    free_queries = np.empty(n_free, np.int64)
-    acur = anchor_off[:-1].copy()
-    fcur = 0
-    if run_anchors:
-        for q in range(query_count):
-            ai = q_anchor[q]
-            if ai >= 0:
-                anchor_queries[acur[ai]] = q
-                acur[ai] += 1
-            else:
-                free_queries[fcur] = q
-                fcur += 1
-
-    s0_f = np.empty(src0_splice_count, np.int64)
-    s0_g = np.empty(src0_splice_count, np.int64)
-    s1_f = np.empty(src1_splice_count, np.int64)
-    s1_g = np.empty(src1_splice_count, np.int64)
-    s1_anc_ci = np.empty(src1_splice_count, np.int64)
-    s1_other = np.empty(src1_splice_count, np.int64)
-    rem_sp_f = np.empty(rem_splice_count, np.int64)
-    rem_sp_g = np.empty(rem_splice_count, np.int64)
-    rem_sp_src = np.empty(rem_splice_count, np.int64)
-    si0 = 0
-    si1 = 0
-    ri = 0
-    for f in range(k):
-        for g in range(f + 1, k):
-            if splice_any[f, g]:
-                src, slot = region_source(index, second, pairs, sample, f, g, k)
-                if src == 0:
-                    s0_f[si0] = f
-                    s0_g[si0] = g
-                    si0 += 1
-                elif src == 1:
-                    anc = f if index[sample, f] == slot else g
-                    oth = g if anc == f else f
-                    s1_f[si1] = f
-                    s1_g[si1] = g
-                    s1_anc_ci[si1] = cov_of_f[anc]
-                    s1_other[si1] = oth
-                    si1 += 1
-                else:
-                    rem_sp_f[ri] = f
-                    rem_sp_g[ri] = g
-                    rem_sp_src[ri] = src
-                    ri += 1
-
     tile_cap = widest if widest < _EMISSION_TILE else _EMISSION_TILE
     E_blk = np.empty((tile_cap, n_pairs))
     E_sym = np.empty((tile_cap, k, k))
-    E_sym_bin0 = np.empty((k, k))
     S_block = np.empty((blocks, k, k))
     S_full = np.empty(n_pairs)
     prefix = np.empty((k, blocks, k + 1))
     suffix = np.empty((k, blocks, k + 1))
-
     cov_state = np.empty((n_cov, k + 1))
-    n_cov_sp = 0
-    cov_sp_id = np.full(n_cov, -1, np.int64)
-    for ci in range(n_cov):
-        if cov_need_sp[cov_founders[ci]]:
-            cov_sp_id[ci] = n_cov_sp
-            n_cov_sp += 1
-    cov_sp_ci = np.empty(n_cov_sp, np.int64)
-    for ci in range(n_cov):
-        if cov_sp_id[ci] >= 0:
-            cov_sp_ci[cov_sp_id[ci]] = ci
-
-    b_slots = blocks - 1 if blocks > 1 else 1
-    scov_row_bytes = b_slots * n_pairs * 8
-    scov_cap = _STRUCTURAL_SCOV_BYTES // scov_row_bytes if scov_row_bytes > 0 else n_cov_sp
-    if scov_cap < 1:
-        scov_cap = 1
-    scov_pass1 = n_cov_sp if n_cov_sp < scov_cap else scov_cap
-    S_cov_cur = np.empty((scov_pass1, n_pairs))
-    S_cov_block = np.empty((scov_pass1, b_slots, n_pairs))
     dummy_vec = np.empty(1)
-
-    sp_row_bytes = b_slots * (2 * k + 1) * 8
-    sp_cap = _STRUCTURAL_SP_BYTES // sp_row_bytes if sp_row_bytes > 0 else rem_splice_count
-    if sp_cap < 1:
-        sp_cap = 1
-    sp_pass1 = rem_splice_count if rem_splice_count < sp_cap else sp_cap
-    sp_prefix = np.empty((sp_pass1, b_slots, 2 * k + 1))
-    sp_state = np.empty((sp_pass1, 2 * k + 1))
-
-    S_anchor = np.empty((n_anchors, n_pairs))
-    best_anchor = np.empty(n_anchors)
-    scores_q = np.empty((q_alloc, n_pairs))
-    best_q = np.empty(q_alloc)
-    diverged = np.zeros(q_alloc, np.bool_)
 
     # Pass 1: forward sweep over blocks in _EMISSION_TILE tiles.
     for block in range(blocks):
@@ -1147,72 +762,21 @@ def _structural_bounds_sample(
             m_len = _EMISSION_TILE if bins - m0 > _EMISSION_TILE else bins - m0
             tile_t = t0 + m0
             _gather_panel_block(flat, base[block], bins, m0, m_len, rows, block, p_first, p_second, E_blk, E_sym)
-            if tile_t == 0 and m_len > 0:
-                for u in range(k):
-                    for v in range(k):
-                        E_sym_bin0[u, v] = E_sym[0, u, v]
-            _step_forward_regions(
-                E_blk,
-                m_len,
-                tile_t,
-                penalties,
-                G,
-                p_first,
-                p_second,
-                touch,
-                k,
-                S_full,
-                run_anchors,
-                n_anchors,
-                anchor_founders,
-                anchor_off,
-                anchor_queries,
-                q_partner,
-                n_free,
-                free_queries,
-                q_a,
-                q_b,
-                S_anchor,
-                best_anchor,
-                scores_q,
-                best_q,
-                diverged,
-                pair_regions,
-            )
+            for m in range(m_len):
+                gt = tile_t + m
+                if gt == 0:
+                    for z in range(n_pairs):
+                        S_full[z] = E_blk[m, z]
+                else:
+                    sw_full = G[gt - 1] - penalties[gt]
+                    for z in range(n_pairs):
+                        val = S_full[z]
+                        S_full[z] = (val if val > sw_full else sw_full) + E_blk[m, z]
             for ci in range(n_cov):
                 f = cov_founders[ci]
                 slot = index[sample, f]
                 region = excluded[slot] if slot >= 0 else G
-                sp_id = cov_sp_id[ci]
-                need_S = sp_id >= 0 and sp_id < scov_pass1 and block < blocks - 1
-                _advance_cov_and_decoupled(
-                    E_blk,
-                    E_sym,
-                    m_len,
-                    f,
-                    region,
-                    has_single,
-                    tile_t,
-                    penalties,
-                    cov_state[ci],
-                    need_S,
-                    S_cov_cur[sp_id] if need_S else dummy_vec,
-                    n_pairs,
-                    k,
-                )
-            if block < blocks - 1:
-                for ri in range(sp_pass1):
-                    f = rem_sp_f[ri]
-                    g = rem_sp_g[ri]
-                    src = rem_sp_src[ri]
-                    has_pair = src != 3
-                    if src == 2 and segments:
-                        region = segment_values[:, pair_slots[f, g]]
-                    elif src == 2:
-                        region = pair_regions[pair_slots[f, g]]
-                    else:
-                        region = G
-                    _advance_block_sym_splice(E_sym, m_len, f, g, region, has_pair, tile_t, penalties, sp_state[ri], k)
+                _advance_cov(E_sym, m_len, f, region, has_single, tile_t, penalties, cov_state[ci], k)
         if end_bin >= 0:
             for z in range(n_pairs):
                 u, v = p_first[z], p_second[z]
@@ -1223,14 +787,6 @@ def _structural_bounds_sample(
                 f = cov_founders[ci]
                 for z in range(k + 1):
                     prefix[f, block, z] = cov_state[ci, z]
-                sp_id = cov_sp_id[ci]
-                if sp_id >= 0 and sp_id < scov_pass1 and block < blocks - 1:
-                    for z in range(n_pairs):
-                        S_cov_block[sp_id, block, z] = S_cov_cur[sp_id, z]
-            if block < blocks - 1:
-                for ri in range(sp_pass1):
-                    for z in range(2 * k + 1):
-                        sp_prefix[ri, block, z] = sp_state[ri, z]
         else:
             for u in range(k):
                 for v in range(k):
@@ -1277,14 +833,8 @@ def _structural_bounds_sample(
             cov_os_id[ci] = n_cov_os
             n_cov_os += 1
     B_os_cur = np.zeros((n_cov_os, n_pairs))
-    B_sp_cur = np.zeros((scov_pass1, n_pairs))
-    sp_beta = np.zeros((sp_pass1, 2 * k + 1))
-    for ri in range(sp_pass1):
-        if rem_sp_src[ri] == 3:
-            sp_beta[ri, 0] = -np.inf
-        sp_beta[ri, 1 + k + rem_sp_f[ri]] = -np.inf
 
-    work = np.empty(2 * k + 2)
+    work = np.empty(k + 1)
     loc_em = np.empty((tile_cap, k + 1))
     loc_states = np.empty((k, k + 1))
 
@@ -1337,8 +887,6 @@ def _structural_bounds_sample(
                 slot = index[sample, f]
                 region = excluded[slot] if slot >= 0 else G
                 os_id = cov_os_id[ci]
-                sp_id = cov_sp_id[ci]
-                need_sp = sp_id >= 0 and sp_id < scov_pass1
                 Gf_last = region[total_bins - 1] if os_id >= 0 else 0.0
                 _retreat_cov_and_decoupled(
                     E_blk,
@@ -1354,24 +902,8 @@ def _structural_bounds_sample(
                     os_id >= 0,
                     B_os_cur[os_id] if os_id >= 0 else dummy_vec,
                     Gf_last,
-                    need_sp,
-                    B_sp_cur[sp_id] if need_sp else dummy_vec,
                     n_pairs,
                     k,
-                )
-            for ri in range(sp_pass1):
-                f = rem_sp_f[ri]
-                g = rem_sp_g[ri]
-                src = rem_sp_src[ri]
-                has_pair = src != 3
-                if src == 2 and segments:
-                    region = segment_values[:, pair_slots[f, g]]
-                elif src == 2:
-                    region = pair_regions[pair_slots[f, g]]
-                else:
-                    region = G
-                _retreat_block_sym_splice(
-                    E_sym, m_len, f, g, region, has_pair, tile_t, penalties, sp_beta[ri], work, k
                 )
             m_end = m0
 
@@ -1418,36 +950,6 @@ def _structural_bounds_sample(
                                     best = val
                             result[sample, col] = best
 
-        # Score G-decoupled (source == 0) splice moves directly from B_full.
-        for si0 in range(src0_splice_count):
-            f = s0_f[si0]
-            g = s0_g[si0]
-            col = splice_table[f, g, block]
-            if col >= 0:
-                if end_prev < 0:
-                    result[sample, col] = G_last
-                else:
-                    best = G_last
-                    v1 = S_block[block - 1, f, f] + B_full[touch[g, g]]
-                    if v1 > best:
-                        best = v1
-                    v2 = S_block[block - 1, f, g] + B_full[touch[f, g]]
-                    if v2 > best:
-                        best = v2
-                    v3 = S_block[block - 1, g, g] + B_full[touch[f, f]]
-                    if v3 > best:
-                        best = v3
-                    for x in range(k):
-                        if x == f or x == g:
-                            continue
-                        va = S_block[block - 1, f, x] + B_full[touch[g, x]]
-                        if va > best:
-                            best = va
-                        vb = S_block[block - 1, g, x] + B_full[touch[f, x]]
-                        if vb > best:
-                            best = vb
-                    result[sample, col] = best
-
         # Score covered onesided moves (f0-decoupled for g != f; identity via cov_beta for g == f).
         for ci in range(n_cov):
             f = cov_founders[ci]
@@ -1482,300 +984,6 @@ def _structural_bounds_sample(
                                     best = v
                             result[sample, col] = best
 
-        # Score source-1 f0-decoupled splices in Pass 1/2 chunk [0, scov_pass1).
-        for si1 in range(src1_splice_count):
-            ci = s1_anc_ci[si1]
-            sp_id = cov_sp_id[ci]
-            if sp_id >= scov_pass1:
-                continue
-            f = s1_f[si1]
-            g = s1_g[si1]
-            col = splice_table[f, g, block]
-            if col >= 0:
-                anc = cov_founders[ci]
-                if end_prev < 0:
-                    result[sample, col] = max_range(prefix[anc, blocks - 1], 0, k + 1, -np.inf)
-                else:
-                    oth = s1_other[si1]
-                    best = prefix[anc, block - 1, 0] + cov_beta[ci, 0]
-                    v = prefix[anc, block - 1, 1 + anc] + B_sp_cur[sp_id, touch[oth, oth]]
-                    if v > best:
-                        best = v
-                    v = prefix[anc, block - 1, 1 + oth] + cov_beta[ci, 1 + oth]
-                    if v > best:
-                        best = v
-                    v = S_cov_block[sp_id, block - 1, touch[oth, oth]] + cov_beta[ci, 1 + anc]
-                    if v > best:
-                        best = v
-                    for x in range(k):
-                        if x == anc or x == oth:
-                            continue
-                        va = prefix[anc, block - 1, 1 + x] + B_sp_cur[sp_id, touch[oth, x]]
-                        if va > best:
-                            best = va
-                        vb = S_cov_block[sp_id, block - 1, touch[oth, x]] + cov_beta[ci, 1 + x]
-                        if vb > best:
-                            best = vb
-                    result[sample, col] = best
-
-        # Score source-2/3 splices in Pass 1/2 chunk [0, sp_pass1).
-        for ri in range(sp_pass1):
-            f = rem_sp_f[ri]
-            g = rem_sp_g[ri]
-            col = splice_table[f, g, block]
-            if col >= 0:
-                if end_prev < 0:
-                    if rem_sp_src[ri] == 3:
-                        result[sample, col] = G_last
-                    else:
-                        r0 = segment_values[0, pair_slots[f, g]] if segments else pair_regions[pair_slots[f, g], 0]
-                        best = r0 + sp_beta[ri, 0]
-                        v = E_sym_bin0[g, g] + sp_beta[ri, 1 + f]
-                        if v > best:
-                            best = v
-                        v = E_sym_bin0[g, f] + sp_beta[ri, 1 + g]
-                        if v > best:
-                            best = v
-                        v = E_sym_bin0[f, f] + sp_beta[ri, 1 + k + g]
-                        if v > best:
-                            best = v
-                        for x in range(k):
-                            if x == f or x == g:
-                                continue
-                            va = E_sym_bin0[g, x] + sp_beta[ri, 1 + x]
-                            if va > best:
-                                best = va
-                            vb = E_sym_bin0[f, x] + sp_beta[ri, 1 + k + x]
-                            if vb > best:
-                                best = vb
-                        result[sample, col] = best
-                else:
-                    result[sample, col] = _meet(sp_prefix[ri, block - 1], sp_beta[ri], 2 * k)
-
-    # Overflow streaming for source-1 splice anchors if n_cov_sp > scov_cap (bounded <= _STRUCTURAL_SCOV_BYTES/thr).
-    if blocks > 1 and n_cov_sp > scov_pass1:
-        tmp_cov_state = np.empty((scov_pass1, k + 1))
-        tmp_cov_beta = np.empty((scov_pass1, k + 1))
-        sp_lo = scov_pass1
-        while sp_lo < n_cov_sp:
-            sp_hi = sp_lo + scov_pass1
-            if sp_hi > n_cov_sp:
-                sp_hi = n_cov_sp
-            local_n = sp_hi - sp_lo
-            for block in range(blocks - 1):
-                bins = block_bins[block]
-                t0 = offsets[block]
-                end_bin = t0 + bins - 1
-                for m0 in range(0, bins, _EMISSION_TILE):
-                    m_len = _EMISSION_TILE if bins - m0 > _EMISSION_TILE else bins - m0
-                    tile_t = t0 + m0
-                    _gather_panel_block(flat, base[block], bins, m0, m_len, rows, block, p_first, p_second, E_blk, E_sym)
-                    for li in range(local_n):
-                        ci = cov_sp_ci[sp_lo + li]
-                        f = cov_founders[ci]
-                        region = excluded[index[sample, f]]
-                        _advance_cov_and_decoupled(
-                            E_blk,
-                            E_sym,
-                            m_len,
-                            f,
-                            region,
-                            has_single,
-                            tile_t,
-                            penalties,
-                            tmp_cov_state[li],
-                            True,
-                            S_cov_cur[li],
-                            n_pairs,
-                            k,
-                        )
-                if end_bin >= 0:
-                    for li in range(local_n):
-                        for z in range(n_pairs):
-                            S_cov_block[li, block, z] = S_cov_cur[li, z]
-            for li in range(local_n):
-                for z in range(k + 1):
-                    tmp_cov_beta[li, z] = 0.0
-                for z in range(n_pairs):
-                    B_sp_cur[li, z] = 0.0
-            for block in range(blocks - 1, 0, -1):
-                bins = block_bins[block]
-                t0 = offsets[block]
-                m_end = bins
-                while m_end > 0:
-                    m0 = m_end - _EMISSION_TILE
-                    if m0 < 0:
-                        m0 = 0
-                    m_len = m_end - m0
-                    tile_t = t0 + m0
-                    _gather_panel_block(flat, base[block], bins, m0, m_len, rows, block, p_first, p_second, E_blk, E_sym)
-                    for li in range(local_n):
-                        ci = cov_sp_ci[sp_lo + li]
-                        f = cov_founders[ci]
-                        region = excluded[index[sample, f]]
-                        _retreat_cov_and_decoupled(
-                            E_blk,
-                            E_sym,
-                            m_len,
-                            f,
-                            region,
-                            has_single,
-                            tile_t,
-                            penalties,
-                            tmp_cov_beta[li],
-                            work,
-                            False,
-                            dummy_vec,
-                            0.0,
-                            True,
-                            B_sp_cur[li],
-                            n_pairs,
-                            k,
-                        )
-                    m_end = m0
-                end_prev = offsets[block] - 1
-                for si1 in range(src1_splice_count):
-                    ci = s1_anc_ci[si1]
-                    sp_id = cov_sp_id[ci]
-                    if sp_id < sp_lo or sp_id >= sp_hi:
-                        continue
-                    f = s1_f[si1]
-                    g = s1_g[si1]
-                    col = splice_table[f, g, block]
-                    if col >= 0:
-                        anc = cov_founders[ci]
-                        if end_prev < 0:
-                            result[sample, col] = max_range(prefix[anc, blocks - 1], 0, k + 1, -np.inf)
-                        else:
-                            li = sp_id - sp_lo
-                            oth = s1_other[si1]
-                            best = prefix[anc, block - 1, 0] + tmp_cov_beta[li, 0]
-                            v = prefix[anc, block - 1, 1 + anc] + B_sp_cur[li, touch[oth, oth]]
-                            if v > best:
-                                best = v
-                            v = prefix[anc, block - 1, 1 + oth] + tmp_cov_beta[li, 1 + oth]
-                            if v > best:
-                                best = v
-                            v = S_cov_block[li, block - 1, touch[oth, oth]] + tmp_cov_beta[li, 1 + anc]
-                            if v > best:
-                                best = v
-                            for x in range(k):
-                                if x == anc or x == oth:
-                                    continue
-                                va = prefix[anc, block - 1, 1 + x] + B_sp_cur[li, touch[oth, x]]
-                                if va > best:
-                                    best = va
-                                vb = S_cov_block[li, block - 1, touch[oth, x]] + tmp_cov_beta[li, 1 + x]
-                                if vb > best:
-                                    best = vb
-                            result[sample, col] = best
-            sp_lo = sp_hi
-
-    # Overflow streaming for source-2/3 splices if rem_splice_count > sp_cap (bounded <= _STRUCTURAL_SP_BYTES/thr).
-    if blocks > 1 and rem_splice_count > sp_pass1:
-        r_lo = sp_pass1
-        while r_lo < rem_splice_count:
-            r_hi = r_lo + sp_pass1
-            if r_hi > rem_splice_count:
-                r_hi = rem_splice_count
-            r_n = r_hi - r_lo
-            for block in range(blocks - 1):
-                bins = block_bins[block]
-                t0 = offsets[block]
-                end_bin = t0 + bins - 1
-                for m0 in range(0, bins, _EMISSION_TILE):
-                    m_len = _EMISSION_TILE if bins - m0 > _EMISSION_TILE else bins - m0
-                    tile_t = t0 + m0
-                    _gather_panel_block(flat, base[block], bins, m0, m_len, rows, block, p_first, p_second, E_blk, E_sym)
-                    for li in range(r_n):
-                        ri = r_lo + li
-                        f = rem_sp_f[ri]
-                        g = rem_sp_g[ri]
-                        src = rem_sp_src[ri]
-                        has_pair = src != 3
-                        if src == 2 and segments:
-                            region = segment_values[:, pair_slots[f, g]]
-                        elif src == 2:
-                            region = pair_regions[pair_slots[f, g]]
-                        else:
-                            region = G
-                        _advance_block_sym_splice(
-                            E_sym, m_len, f, g, region, has_pair, tile_t, penalties, sp_state[li], k
-                        )
-                if end_bin >= 0:
-                    for li in range(r_n):
-                        for z in range(2 * k + 1):
-                            sp_prefix[li, block, z] = sp_state[li, z]
-            for li in range(r_n):
-                ri = r_lo + li
-                for z in range(2 * k + 1):
-                    sp_beta[li, z] = 0.0
-                if rem_sp_src[ri] == 3:
-                    sp_beta[li, 0] = -np.inf
-                sp_beta[li, 1 + k + rem_sp_f[ri]] = -np.inf
-            for block in range(blocks - 1, 0, -1):
-                bins = block_bins[block]
-                t0 = offsets[block]
-                m_end = bins
-                while m_end > 0:
-                    m0 = m_end - _EMISSION_TILE
-                    if m0 < 0:
-                        m0 = 0
-                    m_len = m_end - m0
-                    tile_t = t0 + m0
-                    _gather_panel_block(flat, base[block], bins, m0, m_len, rows, block, p_first, p_second, E_blk, E_sym)
-                    for li in range(r_n):
-                        ri = r_lo + li
-                        f = rem_sp_f[ri]
-                        g = rem_sp_g[ri]
-                        src = rem_sp_src[ri]
-                        has_pair = src != 3
-                        if src == 2 and segments:
-                            region = segment_values[:, pair_slots[f, g]]
-                        elif src == 2:
-                            region = pair_regions[pair_slots[f, g]]
-                        else:
-                            region = G
-                        _retreat_block_sym_splice(
-                            E_sym, m_len, f, g, region, has_pair, tile_t, penalties, sp_beta[li], work, k
-                        )
-                    m_end = m0
-                end_prev = offsets[block] - 1
-                for li in range(r_n):
-                    ri = r_lo + li
-                    f = rem_sp_f[ri]
-                    g = rem_sp_g[ri]
-                    col = splice_table[f, g, block]
-                    if col >= 0:
-                        if end_prev < 0:
-                            if rem_sp_src[ri] == 3:
-                                result[sample, col] = G_last
-                            else:
-                                r0 = segment_values[0, pair_slots[f, g]] if segments else pair_regions[pair_slots[f, g], 0]
-                                best = r0 + sp_beta[li, 0]
-                                v = E_sym_bin0[g, g] + sp_beta[li, 1 + f]
-                                if v > best:
-                                    best = v
-                                v = E_sym_bin0[g, f] + sp_beta[li, 1 + g]
-                                if v > best:
-                                    best = v
-                                v = E_sym_bin0[f, f] + sp_beta[li, 1 + k + g]
-                                if v > best:
-                                    best = v
-                                for x in range(k):
-                                    if x == f or x == g:
-                                        continue
-                                    va = E_sym_bin0[g, x] + sp_beta[li, 1 + x]
-                                    if va > best:
-                                        best = va
-                                    vb = E_sym_bin0[f, x] + sp_beta[li, 1 + k + x]
-                                    if vb > best:
-                                        best = vb
-                                result[sample, col] = best
-                        else:
-                            result[sample, col] = _meet(sp_prefix[li, block - 1], sp_beta[li], 2 * k)
-            r_lo = r_hi
-
 
 @kernel(overloads=overloads_for(__name__, "structural_bounds"), cache=True, parallel=True, nogil=True)
 def structural_bounds(
@@ -1798,22 +1006,14 @@ def structural_bounds(
     splice_table,
     columns,
 ):
-    """Per-sample two-region bounds of the local, onesided and splice moves (samples x columns).
+    """Per-sample bounds of the local, onesided and splice moves (samples x columns).
 
-    Each value is move_bounds' recursion evaluated in two halves: the DP is max-plus linear in
-    its state, so a move's bound is max_j (state before the part where the move differs from
-    a reference)[j] + (backward vector after that part)[j], equal in exact arithmetic (float
-    rounding differs by the summation order only). Every sample runs two tiled block sweeps
-    (forward and backward) sharing one block emission gather per tile:
-
-    * G-decoupled moves (source == 0, where G^{-F} = G) read their prefix and suffix vectors
-      directly from the single panel-wide forward/backward pass (S_block and streaming B_full);
-    * covered founders and source-1 splices reuse one f0-decoupled forward/backward pass per
-      covered founder; remaining source-2/3 splices stream in bounded-scratch chunks;
-    * source-2 pair exclusions use compact streamed segment_regions (choose_segments) or
-      anchor-grouped / lazy-diverging exact re-converging forwards;
-    * local moves are bucketed by block and sorted by candidate row so one tile gather and a
-      shared-switch-entry DP serve uncovered non-carry-over founders together.
+    Local and onesided columns equal move_bounds' two-region recursion evaluated in two halves
+    (G-decoupled S_block/B_full for uncovered founders, f0-decoupled for covered founders,
+    shared-switch-entry DP for uncovered local moves) in O(N m K^3). Requested splice columns
+    are routed directly to exact prefix+suffix suffix-exchange scores via :mod:`.splice`
+    (O(N m K^2 + N B K^3) time, O(B K^2) per-thread RAM; strictly tighter than two-region
+    splice bounds). ``second`` and ``pairs`` are kept for signature compatibility.
 
     local_moves rows: (column, founder, block, new local row); onesided_table[f, g, t] and
     splice_table[f, g, t] (f < g): column of that move or -1; active[f]: f has local or
@@ -1822,95 +1022,113 @@ def structural_bounds(
     k, blocks = rows.shape
     samples = forward_values.shape[0]
     result = np.empty((samples, columns))
+    if samples == 0 or columns == 0:
+        return result
+    if total_bins == 0 or blocks == 0:
+        for s in range(samples):
+            for col in range(columns):
+                result[s, col] = -np.inf
+        return result
     onesided_any = np.zeros((k, k), np.bool_)
-    splice_any = np.zeros((k, k), np.bool_)
+    splice_wanted = np.zeros(k, np.bool_)
+    has_onesided = False
+    has_splice = False
     for f in range(k):
         for g in range(k):
             for t in range(blocks):
                 if onesided_table[f, g, t] >= 0:
                     onesided_any[f, g] = True
+                    has_onesided = True
                 if splice_table[f, g, t] >= 0:
-                    splice_any[f, g] = True
-
-    n_pairs = k * (k + 1) // 2
-    p_first = np.empty(n_pairs, np.int64)
-    p_second = np.empty(n_pairs, np.int64)
-    touch = np.empty((k, k), np.int64)
-    idx_p = 0
-    for u in range(k):
-        for v in range(u, k):
-            p_first[idx_p] = u
-            p_second[idx_p] = v
-            touch[u, v] = idx_p
-            touch[v, u] = idx_p
-            idx_p += 1
+                    has_splice = True
+                    splice_wanted[f] = True
+                    splice_wanted[g] = True
 
     n_local = local_moves.shape[0]
-    local_block_count = np.zeros(blocks, np.int64)
-    for i in range(n_local):
-        local_block_count[local_moves[i, 2]] += 1
+    has_local_or_os = n_local > 0 or has_onesided
+    p_first, p_second, touch, qa, qb = _splice_pair_tables(k)
+
     local_block_off = np.zeros(blocks + 1, np.int64)
-    for b in range(blocks):
-        local_block_off[b + 1] = local_block_off[b] + local_block_count[b]
     local_sorted = np.empty((n_local, 4), np.int64)
-    cursor = local_block_off[:-1].copy()
-    for i in range(n_local):
-        b = local_moves[i, 2]
-        pos = cursor[b]
-        cursor[b] = pos + 1
-        local_sorted[pos, 0] = local_moves[i, 0]
-        local_sorted[pos, 1] = local_moves[i, 1]
-        local_sorted[pos, 2] = b
-        local_sorted[pos, 3] = local_moves[i, 3]
-    for b in range(blocks):
-        lo_b, hi_b = local_block_off[b], local_block_off[b + 1]
-        for i in range(lo_b + 1, hi_b):
-            c0 = local_sorted[i, 0]
-            c1 = local_sorted[i, 1]
-            c2 = local_sorted[i, 2]
-            c3 = local_sorted[i, 3]
-            j = i - 1
-            while j >= lo_b and local_sorted[j, 3] > c3:
-                local_sorted[j + 1, 0] = local_sorted[j, 0]
-                local_sorted[j + 1, 1] = local_sorted[j, 1]
-                local_sorted[j + 1, 2] = local_sorted[j, 2]
-                local_sorted[j + 1, 3] = local_sorted[j, 3]
-                j -= 1
-            local_sorted[j + 1, 0] = c0
-            local_sorted[j + 1, 1] = c1
-            local_sorted[j + 1, 2] = c2
-            local_sorted[j + 1, 3] = c3
+    if n_local > 0:
+        # Stable single-pass 2D counting sort over (block, row) in O(B + sum_b K_b + n_local) = O(B K^2),
+        # preserving original order within identical (block, row) keys (replaces Theta(B K^4) insertion sort).
+        hap_off = np.empty(blocks + 1, np.int64)
+        hap_off[0] = 0
+        for b in range(blocks):
+            hap_off[b + 1] = hap_off[b] + block_haps[b]
+        total_haps = hap_off[blocks]
+        cursor = np.zeros(total_haps, np.int64)
+        for i in range(n_local):
+            cursor[hap_off[local_moves[i, 2]] + local_moves[i, 3]] += 1
+        acc = 0
+        for b in range(blocks):
+            local_block_off[b] = acc
+            for slot in range(hap_off[b], hap_off[b + 1]):
+                cnt = cursor[slot]
+                cursor[slot] = acc
+                acc += cnt
+        local_block_off[blocks] = acc
+        for i in range(n_local):
+            b = local_moves[i, 2]
+            r = local_moves[i, 3]
+            pos = cursor[hap_off[b] + r]
+            cursor[hap_off[b] + r] = pos + 1
+            local_sorted[pos, 0] = local_moves[i, 0]
+            local_sorted[pos, 1] = local_moves[i, 1]
+            local_sorted[pos, 2] = b
+            local_sorted[pos, 3] = r
 
     widest = widest_block(block_bins)
     for sample in prange(samples):
-        _structural_bounds_sample(
-            np.int64(sample),
-            flat,
-            block_start,
-            block_haps,
-            block_bins,
-            rows,
-            penalties,
-            total_bins,
-            forward_values,
-            index,
-            excluded,
-            second,
-            pairs,
-            offsets,
-            active,
-            onesided_any,
-            onesided_table,
-            splice_any,
-            splice_table,
-            p_first,
-            p_second,
-            touch,
-            local_block_off,
-            local_sorted,
-            widest,
-            result,
-        )
+        s_idx = np.int64(sample)
+        if has_local_or_os:
+            _structural_bounds_sample(
+                s_idx,
+                flat,
+                block_start,
+                block_haps,
+                block_bins,
+                rows,
+                penalties,
+                total_bins,
+                forward_values,
+                index,
+                excluded,
+                offsets,
+                active,
+                onesided_any,
+                onesided_table,
+                p_first,
+                p_second,
+                touch,
+                local_block_off,
+                local_sorted,
+                widest,
+                result,
+            )
+        if has_splice:
+            fill_splice_sample(
+                s_idx,
+                flat,
+                block_start,
+                block_haps,
+                block_bins,
+                offsets,
+                rows,
+                penalties,
+                total_bins,
+                forward_values[s_idx, total_bins - 1],
+                p_first,
+                p_second,
+                touch,
+                qa,
+                qb,
+                splice_wanted,
+                splice_table,
+                widest,
+                result,
+            )
     return result
 
 
@@ -2211,21 +1429,10 @@ def replace_bounds(
                                 stack[split, rg, 0] = 0.0
                                 for z in range(k + 1):
                                     stack[split, rg, 1 + z] = -np.inf
-                        if not store_backward:
-                            for rg in range(nreg):
-                                for z in range(size):
-                                    stored[p, rg, z] = stack[split, rg, z]
-                        else:
-                            for pos in range(item_off[p], item_off[p + 1]):
-                                i = items[pos]
-                                q = suffix_of[i]
-                                for rg in range(nreg):
-                                    best = -np.inf
-                                    for z in range(size):
-                                        val = stack[split, rg, z] + stored[q, rg, z]
-                                        if val > best:
-                                            best = val
-                                    out[sample, i, columns[rg]] = best
+                        _store_or_meet(
+                            not store_backward, stack[split], p, stored, item_off, items, suffix_of,
+                            columns, out, sample, nreg, size,
+                        )
                 else:
                     for q in range(n_q):
                         shared = 0 if q == 0 else suffix_common[q]
@@ -2262,21 +1469,10 @@ def replace_bounds(
                                     after[b_idx, rg, 0] = b0_best
                                     for z in range(k + 1):
                                         after[b_idx, rg, 1 + z] = -np.inf
-                        if store_backward:
-                            for rg in range(nreg):
-                                for z in range(size):
-                                    stored[q, rg, z] = after[0, rg, z]
-                        else:
-                            for pos in range(item_off[q], item_off[q + 1]):
-                                i = items[pos]
-                                p = prefix_of[i]
-                                for rg in range(nreg):
-                                    best = -np.inf
-                                    for z in range(size):
-                                        val = stored[p, rg, z] + after[0, rg, z]
-                                        if val > best:
-                                            best = val
-                                    out[sample, i, columns[rg]] = best
+                        _store_or_meet(
+                            store_backward, after[0], q, stored, item_off, items, prefix_of,
+                            columns, out, sample, nreg, size,
+                        )
     return out
 
 
@@ -2341,11 +1537,17 @@ def _best_split(paths):
     of distinct prefixes of length d is 1 plus the number of sorted rows that share fewer than
     d leading columns with their predecessor (suffixes: the same on the reversed rows)."""
     blocks = paths.shape[1]
+    if blocks <= 1:
+        return 1
     shared = _sorted_rows(paths)[2][1:]
-    prefixes = [1 + int(np.count_nonzero(shared < depth)) for depth in range(1, blocks + 1)]
-    shared = _sorted_rows(paths[:, ::-1])[2][1:]
-    suffixes = [1 + int(np.count_nonzero(shared < depth)) for depth in range(1, blocks)]
-    costs = [sum(prefixes[:split]) + sum(suffixes[: blocks - split]) for split in range(1, blocks + 1)]
+    prefixes = 1 + np.cumsum(np.bincount(shared, minlength=blocks + 1)[:blocks])
+    shared_rev = _sorted_rows(paths[:, ::-1])[2][1:]
+    suffixes = 1 + np.cumsum(np.bincount(shared_rev, minlength=blocks)[: blocks - 1])
+    pref_cum = np.cumsum(prefixes)
+    suf_cum = np.empty(blocks, dtype=np.int64)
+    suf_cum[0] = 0
+    suf_cum[1:] = np.cumsum(suffixes)
+    costs = pref_cum + suf_cum[::-1]
     return 1 + int(np.argmin(costs))
 
 
@@ -2360,17 +1562,45 @@ class PanelForwards:
     and the pool bounds of this panel (and, by the search, between panels of one path set).
     """
 
-    def __init__(self, layout, rows, penalty, total_bins):
+    def __init__(self, layout, rows, penalty, total_bins, wanted=None, *, _precomputed=None):
+        if _precomputed is not None:
+            (
+                self.layout,
+                self.rows,
+                self.total_bins,
+                self.penalty,
+                self.forward,
+                self._singles,
+                self.pairs,
+                self.index,
+                self.excluded,
+                self.second,
+                self.wanted,
+                self.recomputed_per_sample,
+                self.births,
+                self._births_lock,
+            ) = _precomputed
+            return
         self.layout = layout
         self.rows = np.ascontiguousarray(rows, dtype=np.int64)
         self.total_bins = int(total_bins)
         self.penalty = as_penalties(penalty, self.total_bins)
+        k = self.rows.shape[0]
+        if wanted is None:
+            mask = np.ones(k, dtype=np.bool_)
+        else:
+            mask = np.ascontiguousarray(wanted, dtype=np.bool_)
+            if mask.shape != (k,):
+                raise ValueError(f"wanted mask shape {mask.shape} does not match panel size {k}")
         self.forward, singles, self.pairs = forward_covers(
             *layout.arrays(), self.rows, self.penalty, self.total_bins, layout.samples
         )
+        self._singles = singles
+        self.wanted = mask
         index = np.full(singles.shape, -1, dtype=np.int64)
-        flat = np.flatnonzero(singles.ravel())
-        index.ravel()[flat] = np.arange(len(flat))
+        need = singles if np.all(mask) else (singles & mask[None, :])
+        flat = np.flatnonzero(need.ravel())
+        index.ravel()[flat] = np.arange(len(flat), dtype=np.int64)
         self.index = index
         self.excluded, self.second = single_exclusions(
             *layout.arrays(), self.rows, self.penalty, self.total_bins, index, len(flat)
@@ -2378,34 +1608,193 @@ class PanelForwards:
         # Mean number of rows per sample whose exclusion was recomputed.
         self.recomputed_per_sample = len(flat) / max(1, singles.shape[0])
         self.births = {}
+        self._births_lock = threading.Lock()
+
+    def with_exclusions(self, wanted=None) -> PanelForwards:
+        """Return a PanelForwards whose single exclusions cover ``wanted`` (None: all rows).
+
+        Existing ``forward``, ``pairs``, ``births``, and already-computed ``excluded`` rows are
+        reused without mutating ``self`` (safe under concurrent seed-refit readers).
+        """
+        k = self.rows.shape[0]
+        req = np.ones(k, dtype=np.bool_) if wanted is None else np.ascontiguousarray(wanted, dtype=np.bool_)
+        if req.shape != (k,):
+            raise ValueError(f"wanted mask shape {req.shape} does not match panel size {k}")
+        missing = req & ~self.wanted
+        if not np.any(missing):
+            return self
+        extra_flat = np.flatnonzero((self._singles & missing[None, :]).ravel())
+        if len(extra_flat):
+            extra_index = np.full(self.index.shape, -1, dtype=np.int64)
+            extra_index.ravel()[extra_flat] = np.arange(len(extra_flat), dtype=np.int64)
+            extra_excluded, extra_second = single_exclusions(
+                *self.layout.arrays(), self.rows, self.penalty, self.total_bins, extra_index, len(extra_flat)
+            )
+            base_slots = self.excluded.shape[0]
+            new_index = self.index.copy()
+            new_index.ravel()[extra_flat] = base_slots + np.arange(len(extra_flat), dtype=np.int64)
+            new_excluded = (
+                np.concatenate([self.excluded, extra_excluded], axis=0) if base_slots else extra_excluded
+            )
+            new_second = self.second.copy()
+            new_second[:, missing, :] = extra_second[:, missing, :]
+        else:
+            new_index = self.index
+            new_excluded = self.excluded
+            new_second = self.second
+        new_wanted = self.wanted | missing
+        recomputed = new_excluded.shape[0] / max(1, self.index.shape[0])
+        return PanelForwards(
+            None,
+            None,
+            None,
+            0,
+            _precomputed=(
+                self.layout,
+                self.rows,
+                self.total_bins,
+                self.penalty,
+                self.forward,
+                self._singles,
+                self.pairs,
+                new_index,
+                new_excluded,
+                new_second,
+                new_wanted,
+                recomputed,
+                self.births,
+                self._births_lock,
+            ),
+        )
+
+    def project(self, target_rows, orig, mult, wanted=None) -> PanelForwards:
+        """Project this canonical distinct-path PanelForwards onto ``target_rows`` sharing the same path set.
+
+        ``orig[i]`` gives the canonical row index in ``self.rows`` of target slot ``i``, and ``mult[c]`` is
+        its multiplicity in ``target_rows``. Because the Potts switch penalty is state-independent, ``G`` is
+        identical and duplicated slots (``mult[c] >= 2``) can never be single covers (removing one leaves the
+        other copy intact). Shares ``forward``, ``excluded``, and ``births`` zero-copy in O(N K^2).
+        """
+        rows = np.ascontiguousarray(target_rows, dtype=np.int64)
+        samples = self.forward.shape[0]
+        k = rows.shape[0]
+        singles_t = np.zeros((samples, k), dtype=np.bool_)
+        index_t = np.full((samples, k), -1, dtype=np.int64)
+        second_t = np.zeros((samples, k, k), dtype=np.bool_)
+        pairs_t = np.zeros((samples, k, k), dtype=np.bool_)
+        wanted_t = np.ones(k, dtype=np.bool_)
+        if k > 0:
+            orig_arr = np.asarray(orig, dtype=np.int64)
+            unique_slot = np.asarray([mult[c] == 1 for c in orig], dtype=np.bool_)
+            if np.any(unique_slot):
+                u_pos = np.flatnonzero(unique_slot)
+                u_src = orig_arr[u_pos]
+                singles_t[:, u_pos] = self._singles[:, u_src]
+                if wanted is None:
+                    keep_u = np.ones(len(u_pos), dtype=np.bool_)
+                else:
+                    keep_u = np.asarray(wanted, dtype=np.bool_)[u_pos]
+                k_pos = u_pos[keep_u]
+                k_src = u_src[keep_u]
+                if len(k_pos):
+                    index_t[:, k_pos] = self.index[:, k_src]
+                    second_t[:, k_pos[:, None], u_pos[None, :]] = self.second[:, k_src[:, None], u_src[None, :]]
+                wanted_t[u_pos] = self.wanted[u_src] & keep_u
+                lo_src = np.minimum(u_src[:, None], u_src[None, :])
+                hi_src = np.maximum(u_src[:, None], u_src[None, :])
+                tri = u_pos[:, None] < u_pos[None, :]
+                pairs_t[:, u_pos[:, None], u_pos[None, :]] = self.pairs[:, lo_src, hi_src] & tri[None, :, :]
+            for c, cnt in enumerate(mult):
+                if cnt == 2:
+                    i, j = (pos for pos, src in enumerate(orig) if src == c)
+                    pairs_t[:, i, j] = self._singles[:, c]
+        recomputed = int(np.count_nonzero(index_t >= 0)) / max(1, samples)
+        return PanelForwards(
+            None,
+            None,
+            None,
+            0,
+            _precomputed=(
+                self.layout,
+                rows,
+                self.total_bins,
+                self.penalty,
+                self.forward,
+                singles_t,
+                pairs_t,
+                index_t,
+                self.excluded,
+                second_t,
+                wanted_t,
+                recomputed,
+                self.births,
+                self._births_lock,
+            ),
+        )
 
     def removal_scores(self):
-        """Exact per-sample V_s(P minus f) for every row f (samples x k)."""
+        """Exact per-sample V_s(P minus f) for every wanted row f (samples x k; NaN elsewhere)."""
         last = self.forward.shape[1] - 1
-        values = np.repeat(self.forward[:, last : last + 1], self.index.shape[1], axis=1)
-        mask = self.index >= 0
-        values[mask] = self.excluded[self.index[mask], last]
+        if last < 0:
+            values = np.full(self.index.shape, -np.inf, dtype=np.float64)
+        else:
+            values = np.repeat(self.forward[:, last : last + 1], self.index.shape[1], axis=1)
+            mask = self.index >= 0
+            values[mask] = self.excluded[self.index[mask], last]
+        if not np.all(self.wanted):
+            values[:, ~self.wanted] = np.nan
         return values
 
-    def birth_values(self, paths, offsets):
+    def birth_values(self, paths, offsets, *, cache: bool = True, max_cache_bytes: int = _BIRTH_CACHE_BYTES):
         """Per-sample birth bounds (samples x paths) of local paths, by birth_bounds over the
         sorted distinct paths not yet known for this panel (self.births keeps them by path, for
-        the count step and the pool bounds of this panel)."""
-        paths = np.asarray(paths, dtype=np.int64)
+        the count step and the pool bounds of this panel, bounded by ``max_cache_bytes``).
+        Pass ``cache=False`` for transient shadow queries so they do not fill ``self.births``."""
+        paths = np.ascontiguousarray(paths, dtype=np.int64)
+        n_paths = len(paths)
         samples = self.forward.shape[0]
-        keys = [row.tobytes() for row in paths]
-        unique = list(dict.fromkeys(keys))
-        missing = [key for key in unique if key not in self.births]
-        if missing:
-            todo = np.asarray([np.frombuffer(key, dtype=np.int64) for key in missing])
-            count, blocks = todo.shape
-            order = np.lexsort(todo[:, ::-1].T)
-            ordered = np.ascontiguousarray(todo[order])
-            common = leading_shared(ordered)
+        if not n_paths or samples == 0:
+            return np.empty((samples, n_paths), dtype=np.float64)
+        out = np.empty((samples, n_paths), dtype=np.float64)
+        lock = self._births_lock
+        raw = paths.tobytes()
+        stride = paths.shape[1] * paths.itemsize
+        missing_rows: list[int] = []
+        missing_keys: list[bytes] = []
+        first_seen: dict[bytes, int] = {}
+        dup_pairs: list[tuple[int, int]] = []
+        hits: list[tuple[int, np.ndarray]] = []
+        with lock:
+            births = self.births
+            for idx in range(n_paths):
+                off = idx * stride
+                key = raw[off : off + stride]
+                prev_idx = first_seen.get(key)
+                if prev_idx is not None:
+                    dup_pairs.append((prev_idx, idx))
+                    continue
+                first_seen[key] = idx
+                cached = births.get(key)
+                if cached is not None:
+                    hits.append((idx, cached))
+                else:
+                    missing_rows.append(idx)
+                    missing_keys.append(key)
+        for idx, cached in hits:
+            out[:, idx] = cached
+        del first_seen, raw, hits
+        if missing_rows:
+            missing_idx = np.asarray(missing_rows, dtype=np.int64)
+            todo = paths[missing_idx]
+            count = len(todo)
+            order, ordered, common = _sorted_rows(todo)
+            ordered = np.ascontiguousarray(ordered)
             threads = max(1, numba.get_num_threads())
             offsets = np.ascontiguousarray(offsets, dtype=np.int64)
-            for start in range(0, count, _BIRTH_CHUNK):
-                stop = min(count, start + _BIRTH_CHUNK)
+            max_entries = max(0, int(max_cache_bytes) // (8 * samples)) if cache else 0
+            chunk = max(1, min(_BIRTH_CHUNK, _REPLACE_CHUNK_BYTES // (8 * samples)))
+            for start in range(0, count, chunk):
+                stop = min(count, start + chunk)
                 parts = max(1, min(stop - start, -(-2 * threads // samples)))
                 values = birth_bounds(
                     *self.layout.arrays(),
@@ -2419,16 +1808,31 @@ class PanelForwards:
                     stop,
                     parts,
                 )
-                for column, position in enumerate(order[start:stop].tolist()):
-                    self.births[missing[position]] = values[:, column].copy()
-        if not keys:
-            return np.empty((samples, 0))
-        return np.stack([self.births[key] for key in keys], axis=1)
+                chunk_order = order[start:stop]
+                out[:, missing_idx[chunk_order]] = values
+                if cache and max_entries > 0:
+                    with lock:
+                        births = self.births
+                        room = max_entries - len(births)
+                        if room > 0:
+                            to_store = []
+                            for column, position in enumerate(chunk_order.tolist()):
+                                key = missing_keys[position]
+                                if key not in births:
+                                    to_store.append((key, column))
+                                    if len(to_store) >= room:
+                                        break
+                            for key, column in to_store:
+                                births[key] = values[:, column].copy()
+        for src_idx, dst_idx in dup_pairs:
+            out[:, dst_idx] = out[:, src_idx]
+        return out
 
-    def pool_bounds(self, paths, offsets, keep, replaced=None):
+    def pool_bounds(self, paths, offsets, keep, replaced=None, *, max_kept_bytes: int = _KEPT_BOUNDS_BYTES):
         """Summed bounds of [birth(c), replace(0, c) .. replace(k-1, c)] per pool path (rows of
         paths), as one (len(paths), k + 1) array, and the per-sample bounds of the replacements
-        whose sum keep(sums) retains ({(path, column): vector}).
+        whose sum keep(sums) retains ({(path, column): vector}), capped at ``max_kept_bytes``
+        (omitted entries fall back to full-sample filtering in :meth:`replacement_scores`).
 
         Births come from birth_values (exact, shared with the count step); replacements from
         replace_bounds over groups of paths, split where the distinct prefixes and suffixes
@@ -2442,12 +1846,21 @@ class PanelForwards:
         kept = {}
         if not len(paths):
             return result, kept
-        births = self.birth_values(paths, offsets)
-        offsets = np.ascontiguousarray(offsets, dtype=np.int64)
+        kept_limit = max(0, int(max_kept_bytes))
+        kept_bytes = 0
+        vec_bytes = 8 * max(1, samples)
         wanted = np.ones(k, dtype=np.bool_)
         if replaced is not None:
             wanted[:] = False
             wanted[list(replaced)] = True
+        if samples == 0:
+            result.fill(0.0)
+            for path, column in zip(*np.nonzero(keep(result)), strict=False):
+                if column and wanted[column - 1] and kept_bytes + vec_bytes <= kept_limit:
+                    kept[(int(path), int(column))] = np.empty(0, dtype=np.float64)
+                    kept_bytes += vec_bytes
+            return result, kept
+        offsets = np.ascontiguousarray(offsets, dtype=np.int64)
         singles = self.index >= 0
         width = max(1, int(singles.sum(axis=1).max()))
         slot = np.where(singles, np.cumsum(singles, axis=1) - 1, -1)
@@ -2492,16 +1905,17 @@ class PanelForwards:
                     width,
                     wanted,
                 )
-            part = np.ascontiguousarray(births[:, start : start + len(group)])
+            part = np.ascontiguousarray(self.birth_values(group, offsets), dtype=np.float64)
             sums = pool_sums(out, part, self.index)
             result[start : start + len(group)] = sums
             for path, column in zip(*np.nonzero(keep(sums)), strict=False):
-                if column:
+                if column and wanted[column - 1] and kept_bytes + vec_bytes <= kept_limit:
                     founder = column - 1
                     vector = part[:, path].copy()
                     single = slot[:, founder] >= 0
                     vector[single] = out[rows_of[single], path, slot[single, founder]]
                     kept[(start + int(path), int(column))] = vector
+                    kept_bytes += vec_bytes
         return result, kept
 
     def replacement_scores(self, founder, new_row, trial_rows, removal, sample_bounds=None):

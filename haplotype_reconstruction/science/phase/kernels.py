@@ -61,6 +61,19 @@ _OVERLOADS = overload_table(
             "i64, i64[1]*2, f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
             "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64, b, omit(None)|none|f64[1]"
         ),
+        "_gadd": "f64*3",
+        "_max_slot_fwd_1d": (
+            "f64[1], f64[1], i64*4, f64[2]*2, f64[1], f64*6",
+            "f64[1]:A, f64[1]:A, i64*4, f64[2]*2, f64[1], f64*6",
+        ),
+        "_max_slot_bwd_1d": (
+            "f64[1], f64[1], i64*4, f64[2]*2, f64[1], f64*6",
+            "f64[1]:A, f64[1]:A, i64*4, f64[2]*2, f64[1], f64*6",
+        ),
+        "pairing_child_scores": (
+            "i64, i64[1]*2, b*2, i64[1], f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1]*2, i8[1], i64, "
+            "f64[2]*2, f64[1]*5, f64*2, f64[1], i32[1]*2, f64[1]"
+        ),
         "objective": "f32[4]|f64[4], i64[3], i8[3], i64[2], f64[2]*2, f64[1]*5, f64*2, f64[1], omit(None)|none|f64[1]",
         "row_terms": "f32[4]|f64[4], i64[3], i8[3], i64[2], i64[1], f64[2]*2, f64[1]*5, f64*2, f64[1], omit(None)|none|f64[1]",
         "evidence_terms": "i64[2]*2, i8[2], f64[3], f64[2]",
@@ -691,6 +704,418 @@ def block_viterbi(
     return path0, path1, gpath, best
 
 
+@kernel(overloads=_OVERLOADS["_gadd"], cache=True, inline="always", nogil=True)
+def _gadd(a, b, neg_guard):
+    """Guarded log-space addition preventing overflow past NEG while preserving NaN."""
+    if a <= neg_guard or b <= neg_guard:
+        return NEG
+    v = a + b
+    if math.isnan(v):
+        return v
+    return v if v > neg_guard else NEG
+
+
+@kernel(overloads=_OVERLOADS["_max_slot_fwd_1d"], cache=True, inline="always", nogil=True)
+def _max_slot_fwd_1d(src, dst, kind, n_st, S, eb, lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard):
+    """Exact O(n_st) pure max-product forward 1-axis slot contraction (no O(n_st^2) fallback)."""
+    if kind == 0:
+        r_max = np.int64(0)
+        v_max = src[0]
+        v_sec = NEG
+        for r in range(1, n_st):
+            v = src[r]
+            if v > v_max:
+                v_sec = v_max
+                v_max = v
+                r_max = r
+            elif v > v_sec:
+                v_sec = v
+        for s in range(n_st):
+            vs = _gadd(src[s], lstay[eb, s], neg_guard)
+            vm = _gadd(v_sec if s == r_max else v_max, lmove[eb, s], neg_guard)
+            dst[s] = vs if vs >= vm else vm
+    else:
+        r_fmax = np.int64(2)
+        v_fmax = src[2]
+        v_fsec = NEG
+        for r in range(3, n_st):
+            v = src[r]
+            if v > v_fmax:
+                v_fsec = v_fmax
+                v_fmax = v
+                r_fmax = r
+            elif v > v_fsec:
+                v_fsec = v
+        sc0 = src[0]
+        sc1 = src[1]
+        v_copy = sc0 if sc0 >= sc1 else sc1
+        v_exit = _gadd(v_fmax, l_exit, neg_guard)
+        d0 = _gadd(sc0, c_stay, neg_guard)
+        d0b = _gadd(sc1, c_swap, neg_guard)
+        if d0b > d0:
+            d0 = d0b
+        dst[0] = d0 if d0 >= v_exit else v_exit
+        d1 = _gadd(sc0, c_swap, neg_guard)
+        d1b = _gadd(sc1, c_stay, neg_guard)
+        if d1b > d1:
+            d1 = d1b
+        dst[1] = d1 if d1 >= v_exit else v_exit
+        for lab in range(S):
+            s = 2 + lab
+            ve = _gadd(v_copy, _gadd(l_ain, ldest[lab], neg_guard), neg_guard)
+            vs = _gadd(src[s], _gadd(l_bstay, lstay[eb, lab], neg_guard), neg_guard)
+            vm = _gadd(v_fsec if s == r_fmax else v_fmax, _gadd(l_bstay, lmove[eb, lab], neg_guard), neg_guard)
+            best = ve if ve >= vs else vs
+            dst[s] = best if best >= vm else vm
+
+
+@kernel(overloads=_OVERLOADS["_max_slot_bwd_1d"], cache=True, inline="always", nogil=True)
+def _max_slot_bwd_1d(src, dst, kind, n_st, S, eb, lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard):
+    """Exact O(n_st) pure max-product backward 1-axis slot contraction (no O(n_st^2) fallback)."""
+    if kind == 0:
+        s_max = np.int64(0)
+        m_max = _gadd(lmove[eb, 0], src[0], neg_guard)
+        m_sec = NEG
+        for s in range(1, n_st):
+            mv = _gadd(lmove[eb, s], src[s], neg_guard)
+            if mv > m_max:
+                m_sec = m_max
+                m_max = mv
+                s_max = s
+            elif mv > m_sec:
+                m_sec = mv
+        for r in range(n_st):
+            vs = _gadd(lstay[eb, r], src[r], neg_guard)
+            vm = m_sec if r == s_max else m_max
+            dst[r] = vs if vs >= vm else vm
+    else:
+        v_ent_max = NEG
+        l_max = np.int64(0)
+        m_max = NEG
+        m_sec = NEG
+        for lab in range(S):
+            sv = src[2 + lab]
+            ve = _gadd(_gadd(l_ain, ldest[lab], neg_guard), sv, neg_guard)
+            if ve > v_ent_max:
+                v_ent_max = ve
+            mv = _gadd(_gadd(l_bstay, lmove[eb, lab], neg_guard), sv, neg_guard)
+            if lab == 0 or mv > m_max:
+                m_sec = m_max
+                m_max = mv
+                l_max = lab
+            elif mv > m_sec:
+                m_sec = mv
+        s0 = src[0]
+        s1 = src[1]
+        d0 = _gadd(c_stay, s0, neg_guard)
+        d0b = _gadd(c_swap, s1, neg_guard)
+        if d0b > d0:
+            d0 = d0b
+        dst[0] = d0 if d0 >= v_ent_max else v_ent_max
+        d1 = _gadd(c_swap, s0, neg_guard)
+        d1b = _gadd(c_stay, s1, neg_guard)
+        if d1b > d1:
+            d1 = d1b
+        dst[1] = d1 if d1 >= v_ent_max else v_ent_max
+        v_exit = _gadd(l_exit, s0 if s0 >= s1 else s1, neg_guard)
+        for lab in range(S):
+            vs = _gadd(_gadd(l_bstay, lstay[eb, lab], neg_guard), src[2 + lab], neg_guard)
+            vm = m_sec if lab == l_max else m_max
+            best = v_exit if v_exit >= vs else vs
+            dst[2 + lab] = best if best >= vm else vm
+
+
+@kernel(overloads=_OVERLOADS["pairing_child_scores"], cache=True, nogil=True)
+def pairing_child_scores(
+    n,
+    kinds,
+    parents,
+    swap0,
+    swap1,
+    cands,
+    E,
+    X,
+    V,
+    par,
+    desc,
+    child_tracks,
+    mark,
+    S,
+    lstay,
+    lmove,
+    mstay,
+    mmove,
+    ain,
+    astay,
+    bout,
+    init_copy,
+    init_bottom,
+    ldest,
+    cur0,
+    cur1,
+    bstay,
+):
+    """Exact pure max-product score deltas of child ``n`` for all candidate parent suffix-swap edges ``cands``.
+
+    Exploits invariance of linked-slot transitions under swapping parental homologues 0 and 1 on the suffix ``b >= j``:
+    runs one forward pass and one backward pass in ``O(B G S^2)`` total (shifting each bin by ``cur_step[b]`` to avoid
+    catastrophic cancellation) and stitches ``fwd_pred[j]`` with ``beta_inc[j]`` across the swapped copy states in
+    ``O(G S^2)`` per candidate edge. Returns ``(deltas float64[C], valid bool[C])``.
+    """
+    n_cands = len(cands)
+    deltas = np.zeros(n_cands, dtype=np.float64)
+    valid = np.zeros(n_cands, dtype=np.bool_)
+    if n_cands == 0:
+        return deltas, valid
+    B = E.shape[3]
+    first_cand = cands[0]
+    last_cand = cands[n_cands - 1]
+    if first_cand <= 0 or last_cand >= B:
+        return deltas, valid
+    for i in range(1, n_cands):
+        if cands[i] <= cands[i - 1]:
+            return deltas, valid
+    kind0 = kinds[0]
+    kind1 = kinds[1]
+    p0 = parents[0]
+    p1 = parents[1]
+    n0 = S + 2 if kind0 == 1 else S
+    n1 = S + 2 if kind1 == 1 else S
+    G = 2 if len(child_tracks) > 0 else 1
+    has_desc = len(desc) > 0
+    neg_guard = NEG * 0.5
+    fin_lim = 1.0e100
+    log_half = math.log(0.5)
+    score = np.full((G, n0, n1), NEG, dtype=np.float64)
+    pred = np.full((G, n0, n1), NEG, dtype=np.float64)
+    em = np.empty((G, n0, n1), dtype=np.float64)
+    A = np.empty((G, n0, n1), dtype=np.float64)
+    Bm = np.empty((G, n0, n1), dtype=np.float64)
+    fwd_pred = np.empty((n_cands, G, n0, n1), dtype=np.float64)
+    cur_step = np.zeros(B, dtype=np.float64)
+    TG = np.zeros((2, 2), dtype=np.float64)
+    tmpF0 = np.zeros(S, dtype=np.float64)
+    tmpF1 = np.zeros(S, dtype=np.float64)
+    tmpP = np.zeros((S, S), dtype=np.float64)
+    lab0 = np.empty(n0, dtype=np.int64)
+    lab1 = np.empty(n1, dtype=np.int64)
+    ci = np.int64(0)
+    # Forward pass (0 .. B - 1): populates fwd_pred at cands and cur_step across all bins.
+    for b in range(B):
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X, b)
+        if b <= last_cand:
+            if has_desc:
+                for g in range(G):
+                    hpg = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+                    for s0 in range(n0):
+                        l0 = lab0[s0]
+                        f0 = tmpF0[l0]
+                        for s1 in range(n1):
+                            l1 = lab1[s1]
+                            e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                            if hpg:
+                                e += tmpP[l0, l1]
+                            if math.isnan(e) or math.isinf(e):
+                                return deltas, valid
+                            em[g, s0, s1] = e if e > neg_guard else NEG
+            else:
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    for s1 in range(n1):
+                        e = _read_E(E, n, l0, lab1[s1], b)
+                        if math.isnan(e) or math.isinf(e):
+                            return deltas, valid
+                        em[0, s0, s1] = e if e > neg_guard else NEG
+        if b == 0:
+            i0c = slot_init(kind0, cur0[0], init_copy, init_bottom, ldest)
+            i1c = slot_init(kind1, cur1[0], init_copy, init_bottom, ldest)
+            cs = _gadd(_gadd(i0c, i1c, neg_guard), em[0, cur0[0], cur1[0]], neg_guard)
+            if not math.isfinite(cs) or abs(cs) >= fin_lim:
+                return deltas, valid
+            cur_step[0] = cs
+            for s0 in range(n0):
+                i0 = slot_init(kind0, s0, init_copy, init_bottom, ldest)
+                for s1 in range(n1):
+                    i1 = slot_init(kind1, s1, init_copy, init_bottom, ldest)
+                    score[0, s0, s1] = _gadd(
+                        _gadd(_gadd(i0, i1, neg_guard), em[0, s0, s1], neg_guard), -cs, neg_guard
+                    )
+                    if G == 2:
+                        score[1, s0, s1] = NEG
+            continue
+        eb = b - 1
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 2:
+            for h in range(2):
+                for g in range(2):
+                    tv = gauge_children_terms(b, h, g, V, child_tracks, mstay, mmove)
+                    if math.isnan(tv) or math.isinf(tv):
+                        return deltas, valid
+                    TG[h, g] = tv
+        t0c = slot_log_transition(kind0, cur0[eb], cur0[b], b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
+        t1c = slot_log_transition(kind1, cur1[eb], cur1[b], b, lstay, lmove, mstay, mmove, ain, astay, bout, ldest, bstay)
+        if b <= last_cand:
+            ec = em[0, cur0[b], cur1[b]]
+        else:
+            l0c = lab0[cur0[b]]
+            l1c = lab1[cur1[b]]
+            ec = _read_E(E, n, l0c, l1c, b)
+            if has_desc:
+                hpg = subtree_terms(n, b, 0, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+                ec += tmpF0[l0c] + tmpF1[l1c]
+                if hpg:
+                    ec += tmpP[l0c, l1c]
+            if math.isnan(ec) or math.isinf(ec):
+                return deltas, valid
+            if ec <= neg_guard:
+                ec = NEG
+        cs = _gadd(_gadd(_gadd(t0c, t1c, neg_guard), TG[0, 0] if G == 2 else 0.0, neg_guard), ec, neg_guard)
+        if not math.isfinite(cs) or abs(cs) >= fin_lim:
+            return deltas, valid
+        cur_step[b] = cs
+        if b > last_cand:
+            continue
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_fwd_1d(
+                    score[h, :, r1], A[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_fwd_1d(
+                    A[h, s0], Bm[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    pv = Bm[0, s0, s1]
+                    pred[0, s0, s1] = pv
+                    score[0, s0, s1] = _gadd(pv, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+        else:
+            t00, t01 = TG[0, 0], TG[0, 1]
+            t10, t11 = TG[1, 0], TG[1, 1]
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bm0 = Bm[0, s0, s1]
+                    bm1 = Bm[1, s0, s1]
+                    q0a = _gadd(bm0, t00, neg_guard)
+                    q0b = _gadd(bm1, t10, neg_guard)
+                    p_0 = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(bm0, t01, neg_guard)
+                    q1b = _gadd(bm1, t11, neg_guard)
+                    p_1 = q1a if q1a >= q1b else q1b
+                    pred[0, s0, s1] = p_0
+                    pred[1, s0, s1] = p_1
+                    score[0, s0, s1] = _gadd(p_0, _gadd(em[0, s0, s1], -cs, neg_guard), neg_guard)
+                    score[1, s0, s1] = _gadd(p_1, _gadd(em[1, s0, s1], -cs, neg_guard), neg_guard)
+        if ci < n_cands and b == cands[ci]:
+            for g in range(G):
+                for s0 in range(n0):
+                    for s1 in range(n1):
+                        fwd_pred[ci, g, s0, s1] = pred[g, s0, s1]
+            ci += 1
+
+    # Backward pass (B - 1 .. first_cand): reuses score as beta and pred as beta_inc.
+    for g in range(G):
+        for s0 in range(n0):
+            for s1 in range(n1):
+                score[g, s0, s1] = 0.0
+    ci = n_cands - 1
+    for b in range(B - 1, first_cand - 1, -1):
+        for s0 in range(n0):
+            lab0[s0] = slot_label(kind0, p0, s0, X, b)
+        for s1 in range(n1):
+            lab1[s1] = slot_label(kind1, p1, s1, X, b)
+        cs = cur_step[b]
+        if has_desc:
+            for g in range(G):
+                hpg = subtree_terms(n, b, g, E, X, V, par, desc, mark, tmpF0, tmpF1, tmpP)
+                for s0 in range(n0):
+                    l0 = lab0[s0]
+                    f0 = tmpF0[l0]
+                    for s1 in range(n1):
+                        l1 = lab1[s1]
+                        e = _read_E(E, n, l0, l1, b) + f0 + tmpF1[l1]
+                        if hpg:
+                            e += tmpP[l0, l1]
+                        if math.isnan(e) or math.isinf(e):
+                            return deltas, valid
+                        ev = _gadd(e if e > neg_guard else NEG, -cs, neg_guard)
+                        pred[g, s0, s1] = _gadd(score[g, s0, s1], ev, neg_guard)
+        else:
+            for s0 in range(n0):
+                l0 = lab0[s0]
+                for s1 in range(n1):
+                    e = _read_E(E, n, l0, lab1[s1], b)
+                    if math.isnan(e) or math.isinf(e):
+                        return deltas, valid
+                    ev = _gadd(e if e > neg_guard else NEG, -cs, neg_guard)
+                    pred[0, s0, s1] = _gadd(score[0, s0, s1], ev, neg_guard)
+        if ci >= 0 and b == cands[ci]:
+            best = NEG
+            for g in range(G):
+                for s0 in range(n0):
+                    t0 = (s0 ^ 1) if (swap0 and s0 < 2) else s0
+                    for s1 in range(n1):
+                        t1 = (s1 ^ 1) if (swap1 and s1 < 2) else s1
+                        val = _gadd(fwd_pred[ci, g, t0, t1], pred[g, s0, s1], neg_guard)
+                        if val > best:
+                            best = val
+            if math.isfinite(best) and abs(best) < fin_lim:
+                deltas[ci] = best
+                valid[ci] = True
+            ci -= 1
+        if b == first_cand:
+            break
+        eb = b - 1
+        c_stay = astay[eb] + mstay[eb]
+        c_swap = astay[eb] + mmove[eb]
+        l_ain = ain[eb]
+        l_exit = bout[eb] + log_half
+        l_bstay = bstay[eb]
+        if G == 1:
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    Bm[0, s0, s1] = pred[0, s0, s1]
+        else:
+            t00 = gauge_children_terms(b, 0, 0, V, child_tracks, mstay, mmove)
+            t01 = gauge_children_terms(b, 0, 1, V, child_tracks, mstay, mmove)
+            t10 = gauge_children_terms(b, 1, 0, V, child_tracks, mstay, mmove)
+            t11 = gauge_children_terms(b, 1, 1, V, child_tracks, mstay, mmove)
+            for s0 in range(n0):
+                for s1 in range(n1):
+                    bi0 = pred[0, s0, s1]
+                    bi1 = pred[1, s0, s1]
+                    q0a = _gadd(t00, bi0, neg_guard)
+                    q0b = _gadd(t01, bi1, neg_guard)
+                    Bm[0, s0, s1] = q0a if q0a >= q0b else q0b
+                    q1a = _gadd(t10, bi0, neg_guard)
+                    q1b = _gadd(t11, bi1, neg_guard)
+                    Bm[1, s0, s1] = q1a if q1a >= q1b else q1b
+        for h in range(G):
+            for s0 in range(n0):
+                _max_slot_bwd_1d(
+                    Bm[h, s0], A[h, s0], kind1, n1, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+        for h in range(G):
+            for r1 in range(n1):
+                _max_slot_bwd_1d(
+                    A[h, :, r1], score[h, :, r1], kind0, n0, S, eb,
+                    lstay, lmove, ldest, c_stay, c_swap, l_ain, l_exit, l_bstay, neg_guard,
+                )
+    return deltas, valid
+
+
 @kernel(overloads=_OVERLOADS["objective"], cache=True, nogil=True)
 def objective(E, X, V, par, lstay, lmove, mstay, mmove, ain, astay, bout, init_copy, init_bottom, ldest, bstay=None):
     """The joint log posterior (up to constants) of the current configuration: the sum of every sample's terms
@@ -763,6 +1188,7 @@ __all__ = [
     "slot_init",
     "gauge_children_terms",
     "block_viterbi",
+    "pairing_child_scores",
     "objective",
     "row_terms",
 ]

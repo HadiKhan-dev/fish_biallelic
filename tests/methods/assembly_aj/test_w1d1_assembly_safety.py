@@ -5,7 +5,6 @@ Covers B-044, B-046, B-053, B-057, B-149, B-158, B-159, B-166, B-167, B-170, B-1
 
 from __future__ import annotations
 
-import itertools
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -681,7 +680,7 @@ def test_b170_refit_seeds_layered_refit_scores_deterministic_under_concurrency()
             self.birth_sets = 1
             self.forwards_kept = 3
 
-        def panel_forwards(self, _panel):
+        def panel_forwards(self, _panel, wanted=None):
             return _StubForwards()
 
         def rows(self, paths):

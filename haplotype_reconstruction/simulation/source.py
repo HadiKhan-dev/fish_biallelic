@@ -16,7 +16,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -30,13 +30,21 @@ from .artefacts import ArtefactModel, ArtefactResult, apply_artefacts
 from .design import ReadModel, observed_indices
 from .genealogy import mutations, separating_intervals_by_bp, separating_length
 from .haplotypes import Extent, Mosaic, alleles, founder_mosaic, source_at
-from .pedigree import materialise_founders, pair_founders, simulate_explicit_pedigree, simulate_pedigree
+from .pedigree import (
+    _explicit_pedigree_plan,
+    _random_pedigree_plan,
+    _simulate_explicit_contig,
+    _simulate_random_contig,
+    materialise_founders,
+    pair_founders,
+)
 from .reads import (
     ReadInputs,
     contamination_levels,
     duplicate_rates,
     exogenous_shares,
     library_error_factors,
+    precompute_read_aggregates,
     read_inputs,
     sample_depth_factors,
 )
@@ -363,23 +371,24 @@ def contig_read_inputs(task: ContigSimulation) -> ReadInputs:
                 collapsed_copies(list(task.donor_haplotypes), task.collapsed) if task.donor_ids else None
             ),
         )
-    if task.structure is None:
-        return inputs
-    paralog = paralog_sites(task.structure, task.positions)
-    present, copies = copy_alleles(
-        task.offspring, task.structure, task.positions, task.panel.alleles, task.panel.source_id, paralog
-    )
-    donor_present = donor_copies = None
-    if task.donor_ids:
-        donor_present, donor_copies = copy_alleles(
-            list(task.donor_haplotypes), task.structure, task.positions, task.panel.alleles, task.panel.source_id, paralog
+    if task.structure is not None:
+        paralog = paralog_sites(task.structure, task.positions)
+        present, copies = copy_alleles(
+            task.offspring, task.structure, task.positions, task.panel.alleles, task.panel.source_id, paralog
         )
-    return replace(
-        inputs,
-        structure=StructureReads(present, copies, *paralog),
-        donor_present=donor_present,
-        donor_copies=donor_copies,
-    )
+        donor_present = donor_copies = None
+        if task.donor_ids:
+            donor_present, donor_copies = copy_alleles(
+                list(task.donor_haplotypes), task.structure, task.positions, task.panel.alleles, task.panel.source_id,
+                paralog,
+            )
+        inputs = replace(
+            inputs,
+            structure=StructureReads(present, copies, *paralog),
+            donor_present=donor_present,
+            donor_copies=donor_copies,
+        )
+    return precompute_read_aggregates(inputs)
 
 
 def contig_result(
@@ -637,49 +646,50 @@ def coalescent_panel(config, records, founders, extent, chromosome_map, seed, co
     return SourcePanel(positions, coded, ids, populations[ids], reference_derived, total, spurious), dropped
 
 
-def _contig_batches(active, function, batches):
-    """Replay the released seed schedule, computing only the active contig's genetics.
+@lru_cache(maxsize=16)
+def _cached_read_seeds(seed: int, contigs: int) -> tuple[int, ...]:
+    """Draw the contig read-seed tuple once per (seed, contigs) to avoid O(C^2) redraws across contigs."""
+    return read_seeds(seed, contigs)
 
-    Other axis entries carry a one-segment placeholder. Their child seed blocks are
-    still drawn by pedigree.py, exactly as in the multi-contig released simulator.
-    """
-    results = []
-    for batch in batches:
-        c, first, pairs = batch[:3]
-        if c == active:
-            results.append(function(batch))
-        else:
-            placeholder = batch[4][0]
-            children = [(placeholder, [np.empty(0), np.empty(0)]) for _ in pairs]
-            results.append((c, first, children))
-    return results
+
+@lru_cache(maxsize=4)
+def _cached_cross_plan(n_contigs: int, founder_count: int, cohorts: tuple[int, ...], design, rows, seed: int):
+    """Build and cache the shared pedigree structure, observation selection, and child-seed blocks once."""
+    if rows is None:
+        generated, meta, steps = _random_pedigree_plan(n_contigs, founder_count, cohorts, seed=seed, design=design)
+        selected = observed_indices(generated.cohorts, design, seed)
+    else:
+        generated, meta, steps = _explicit_pedigree_plan(n_contigs, founder_count, rows, seed=seed)
+        selected = np.array([i for i, row in enumerate(rows) if row.observed], np.int64)
+    selected.setflags(write=False)
+    return generated, generated.take(selected), selected, meta, steps
 
 
 def streamed_cross(config, seed, maps, rows, founder_count, *, active=None, founders=None, positions=None,
                    structure=None):
     """One actual contig, a full released cross seed axis, and shared pedigree metadata."""
-    placeholder = [(founder_mosaic(1.0, 0, 2 * i), founder_mosaic(1.0, 0, 2 * i + 1)) for i in range(founder_count)]
-    axis = [placeholder] * len(config.contigs)
-    sites = [np.array([1], np.int64)] * len(config.contigs)
-    if active is not None:
-        axis[active], sites[active] = founders, positions
-    common = dict(
-        seed=seed,
-        recombination_rate=[m.fallback_rate_per_bp for m in maps],
-        mutation_rate=config.mutation_rate_per_bp,
-        chromosome_maps=[m if m.has_map else None for m in maps],
-        budget=1,
-        runner=partial(_contig_batches, active),
+    rows_key = None if rows is None else tuple(rows)
+    generated, observed, selected, meta, steps = _cached_cross_plan(
+        len(config.contigs), int(founder_count), tuple(config.cohorts), config.design, rows_key, int(seed)
     )
-    if structure is not None:
-        common["structures"] = [structure if c == active else None for c in range(len(config.contigs))]
-    if rows is None:
-        generated, simulated = simulate_pedigree(axis, sites, config.cohorts, design=config.design, **common)
-        selected = observed_indices(generated.cohorts, config.design, seed)
+    if active is None:
+        return generated, observed, selected.copy(), None
+    contig_map = maps[active]
+    recomb = contig_map.fallback_rate_per_bp
+    cmap = contig_map if contig_map.has_map else None
+    if rows_key is None:
+        simulated = _simulate_random_contig(
+            active, founders, positions, meta, steps,
+            recombination_rate=recomb, mutation_rate=config.mutation_rate_per_bp,
+            chromosome_map=cmap, keep_registry=bool(config.design.backcross_fraction), structure=structure,
+        )
     else:
-        generated, simulated = simulate_explicit_pedigree(axis, sites, rows, **common)
-        selected = np.array([i for i, row in enumerate(rows) if row.observed], np.int64)
-    return generated, generated.take(selected), selected, None if active is None else simulated[active]
+        simulated = _simulate_explicit_contig(
+            active, founders, positions, rows_key, meta, steps,
+            recombination_rate=recomb, mutation_rate=config.mutation_rate_per_bp,
+            chromosome_map=cmap, structure=structure,
+        )
+    return generated, observed, selected.copy(), simulated
 
 
 def prepare_contig(config, seed, index, maps, rows, records, order, template=None):
@@ -721,34 +731,52 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
     offspring = [simulated.haplotypes[row] for row in selected]
     # Contamination donors that are not sequenced (explicit pedigrees): their haplotypes travel with the task.
     observed_names = set(map(str, observed.samples))
-    generated_names = [str(s) for s in generated.samples]
+    generated_index: dict[str, int] = {}
+    for row_idx, sample_name in enumerate(generated.samples):
+        generated_index.setdefault(str(sample_name), row_idx)
     donor_ids = tuple(dict.fromkeys(d for d in config.reads.contamination_donors if d not in observed_names))
-    missing = [d for d in donor_ids if d not in generated_names]
+    missing = [d for d in donor_ids if d not in generated_index]
     if missing:
         raise SettingsError(f"contamination_donors name individuals the simulation does not generate: {missing[:5]}")
-    donor_rows = [generated_names.index(d) for d in donor_ids]
+    donor_rows = [generated_index[d] for d in donor_ids]
     n_offspring = len(offspring)
     offspring = offspring + [simulated.haplotypes[row] for row in donor_rows]
+    has_spurious = bool(np.any(panel.spurious))
     if config.source.kind == "coalescent":
-        retained = np.searchsorted(cross_positions, panel.positions)
+        n_panel = len(panel.positions)
+        cross_arr = np.asarray(cross_positions)
+        is_prefix = n_panel <= len(cross_arr) and bool(np.array_equal(cross_arr[:n_panel], panel.positions))
+        retained = None if is_prefix else np.searchsorted(cross_arr, panel.positions)
         translated = []
         for pair in offspring:
             members = []
             for haplotype in pair:
-                flips = np.flatnonzero(np.isin(retained, haplotype.flips)).astype(np.int64)
+                hf = haplotype.flips
+                if not len(hf) or not n_panel:
+                    flips = np.empty(0, dtype=np.int64)
+                elif is_prefix:
+                    flips = hf[(hf >= 0) & (hf < n_panel)].astype(np.int64, copy=False)
+                else:
+                    assert retained is not None
+                    pos = np.searchsorted(retained, hf)
+                    hit = (pos < len(retained)) & (retained[np.minimum(pos, len(retained) - 1)] == hf)
+                    flips = pos[hit].astype(np.int64, copy=False)
                 # Spurious records describe no variant in any biological haplotype.
                 # Keep the released meiosis draws; their reported flips at these
                 # error-only records are absent from the observation truth.
-                if np.any(panel.spurious):
+                if has_spurious and len(flips):
                     flips = flips[~panel.spurious[flips]]
                 members.append(Mosaic(haplotype.starts, haplotype.source, haplotype.founder, flips))
             translated.append(tuple(members))
         offspring = translated
-    elif collapsed is not None and np.any(panel.spurious):
+    elif collapsed is not None and has_spurious:
         # A PSV site is reference-only in every haplotype: drop meiotic mutations there, as at spurious sites.
-        reference_only = np.flatnonzero(panel.spurious)
+        spurious = panel.spurious
         offspring = [
-            tuple(Mosaic(h.starts, h.source, h.founder, h.flips[~np.isin(h.flips, reference_only)]) for h in pair)
+            tuple(
+                Mosaic(h.starts, h.source, h.founder, h.flips[~spurious[h.flips]] if len(h.flips) else h.flips)
+                for h in pair
+            )
             for pair in offspring
         ]
     donor_haplotypes = tuple(offspring[n_offspring:])
@@ -764,7 +792,7 @@ def prepare_contig(config, seed, index, maps, rows, records, order, template=Non
         truth_crossovers(simulated.gametes, analysed, generated.samples, generated.cohorts),
         config.depth,
         config.reads,
-        read_seeds(seed, len(config.contigs))[index],
+        _cached_read_seeds(seed, len(config.contigs))[index],
         seed,
         config.artefacts,
         dropped,

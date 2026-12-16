@@ -7,6 +7,7 @@ so storage and execution never enter science.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -20,7 +21,6 @@ from haplotype_reconstruction.contracts.assembly import (
 )
 from haplotype_reconstruction.core.errors import SettingsError
 from haplotype_reconstruction.core.ties import TieSettings
-from haplotype_reconstruction.engine.graph import RecordKey, ResourceRequest, ResultRef, Task, TaskKey
 from haplotype_reconstruction.science.assembly import kernel_inventory
 from haplotype_reconstruction.science.assembly.hierarchy.level import LevelOutput
 from haplotype_reconstruction.science.assembly.parameters import AssemblyParameters
@@ -32,9 +32,12 @@ from haplotype_reconstruction.science.assembly.run import (
     level_record,
     next_context,
 )
-from haplotype_reconstruction.stages.framework import Expansion
+from haplotype_reconstruction.stages.framework import (
+    Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey, gather_expansion,
+)
 
 from .completion import SharedEvidence, expand_completion
+from .join_records import identity_value, objective_sites_mask, prepared_field_digests
 from .levels import expand_level
 from .records import (
     FINAL,
@@ -81,6 +84,27 @@ class HierarchyState:
     records: tuple = ()
     alternatives: tuple = ()
     l1_context: tuple | None = None
+    objective_mask: Any = None
+    prepared_digests: Any = None
+
+
+def macro_contexts(components: Sequence[Any], l1_context: Any) -> list[Any]:
+    """Compute ``macro_context(component, l1_context)`` for every component in O((M + |l1|) log M) when disjoint."""
+    from haplotype_reconstruction.science.assembly.refinement.run import macro_context
+
+    if l1_context is None or not components:
+        return [None] * len(components)
+    if all(int(c.start) < int(c.stop) for c in components) and all(
+        int(components[i].stop) <= int(components[i + 1].start) for i in range(len(components) - 1)
+    ):
+        starts = [int(c.start) for c in components]
+        buckets: list[list[Any]] = [[] for _ in components]
+        for item in l1_context:
+            pos = bisect_right(starts, int(item.start)) - 1
+            if pos >= 0 and int(item.stop) <= int(components[pos].stop):
+                buckets[pos].append(item)
+        return [macro_context(c, bucket) if bucket else None for c, bucket in zip(components, buckets, strict=True)]
+    return [macro_context(c, l1_context) for c in components]
 
 
 def start_assembly(session: AssemblySession, *, cores: int = 1) -> AssemblyProduct | Expansion:
@@ -109,14 +133,25 @@ def advance(session: AssemblySession, state: HierarchyState, *, cores: int = 1) 
     stored = None if records is None else records.load(level_key(state.level))
     if stored is not None:
         return after_join(session, state, decode_joined(stored))
+    evidence = session.inputs.evidence
+    objective_mask = state.objective_mask
+    if objective_mask is None and evidence.corrected and evidence.scoring_identity is not None:
+        objective_mask = objective_sites_mask(state.prepared, evidence.scoring.shape[1])
+    prepared_digests = state.prepared_digests
+    if prepared_digests is None and len(state.prepared) > 1:
+        by_block = prepared_field_digests(state.prepared)
+        if len(by_block) == len(state.prepared):
+            prepared_digests = by_block
+    if objective_mask is not state.objective_mask or prepared_digests is not state.prepared_digests:
+        state = replace(state, objective_mask=objective_mask, prepared_digests=prepared_digests)
     key = replace(session.parent, unit=f"{session.parent.unit}.level{state.level}")
     return expand_level(
         state.components,
         state.prepared,
-        session.inputs.evidence,
+        evidence,
         join_settings(
             session.parameters, session.inputs.genetic_map, state.level, session.ties,
-            corrected=session.inputs.evidence.corrected,
+            corrected=evidence.corrected,
         ),
         batch_size=session.parameters.batch_size,
         min_informative=session.parameters.min_boundary_informative_samples,
@@ -127,6 +162,8 @@ def advance(session: AssemblySession, state: HierarchyState, *, cores: int = 1) 
         max_cores=session.max_cores,
         cores=cores,
         scoring_ref=None if session.storage is None else session.storage.scoring_ref,
+        objective=objective_mask if (evidence.corrected and evidence.scoring_identity is not None) else None,
+        prepared_digests=prepared_digests,
     )
 
 
@@ -140,6 +177,25 @@ def joined(session: AssemblySession, state: HierarchyState, result: LevelOutput)
     if session.records is not None:
         session.records.save(level_key(state.level), encode_joined(product))
     return after_join(session, state, product)
+
+
+def _expand_step(
+    session: AssemblySession,
+    suffix: str,
+    function: Callable[..., Any],
+    args: tuple[Any, ...],
+    gather_fn: Callable[..., Any],
+    gather_args: tuple[Any, ...] = (),
+) -> Expansion:
+    key = replace(session.parent, unit=f"{session.parent.unit}.{suffix}")
+    step = Task(
+        key, function, args=args, resources=ResourceRequest(1, session.max_cores),
+        affinity=session.parent.scope, thread_argument="cores",
+    )
+    return gather_expansion(
+        (step,), replace(key, unit=key.unit + ".gather"), gather_fn,
+        args=(*gather_args, ResultRef(key)), affinity=session.parent.scope,
+    )
 
 
 def after_join(
@@ -157,23 +213,10 @@ def after_join(
     stored = None if session.records is None else session.records.load(refined_key(state.level))
     if stored is not None:
         return finish_level(session, state, joined_level, decode_refined(stored))
-    key = replace(session.parent, unit=f"{session.parent.unit}.refine{state.level}")
-    task = Task(
-        key,
-        execute_refinement,
-        args=(session, state, joined_level),
-        resources=ResourceRequest(1, session.max_cores),
-        affinity=session.parent.scope,
-        thread_argument="cores",
+    return _expand_step(
+        session, f"refine{state.level}", execute_refinement, (session, state, joined_level),
+        finish_level, (session, state, joined_level),
     )
-    gather = Task(
-        replace(key, unit=key.unit + ".gather"),
-        finish_level,
-        args=(session, state, joined_level, ResultRef(key)),
-        depends_on=(key,),
-        affinity=session.parent.scope,
-    )
-    return Expansion((task,), gather)
 
 
 def execute_refinement(
@@ -203,45 +246,24 @@ def finish_level(
     if record.stop_reason is not None and session.role is Role.FINAL:
         # Diplotype and site exchanges on the refined components of the last level, then publication.
         # An interrupted run resumes here from the level's refined record and runs the step again.
-        key = replace(session.parent, unit=f"{session.parent.unit}.exchange")
-        task = Task(
-            key,
-            run_exchange,
-            args=(session, state.prepared, state.level, state.l1_context, tuple(components), tuple(alternatives)),
-            resources=ResourceRequest(1, session.max_cores),
-            affinity=session.parent.scope,
-            thread_argument="cores",
+        return _expand_step(
+            session, "exchange", run_exchange,
+            (session, state.prepared, state.level, state.l1_context, tuple(components), tuple(alternatives)),
+            publish_exchanged, (session, state.prepared, records),
         )
-        gather = Task(
-            replace(key, unit=key.unit + ".gather"),
-            publish_exchanged,
-            args=(session, state.prepared, records, ResultRef(key)),
-            depends_on=(key,),
-            affinity=session.parent.scope,
-        )
-        return Expansion((task,), gather)
     if record.stop_reason is not None:
         return AssemblyProduct(tuple(components), records, tuple(alternatives), state.prepared)
     following = HierarchyState(
-        state.prepared, tuple(components), state.level + 1, records, tuple(alternatives), context
+        state.prepared,
+        tuple(components),
+        state.level + 1,
+        records,
+        tuple(alternatives),
+        context,
+        objective_mask=state.objective_mask,
+        prepared_digests=state.prepared_digests,
     )
-    key = replace(session.parent, unit=f"{session.parent.unit}.advance{following.level}")
-    task = Task(
-        key,
-        advance,
-        args=(session, following),
-        affinity=session.parent.scope,
-        resources=ResourceRequest(1, session.max_cores),
-        thread_argument="cores",
-    )
-    gather = Task(
-        replace(key, unit=key.unit + ".gather"),
-        identity_result,
-        args=(ResultRef(key),),
-        depends_on=(key,),
-        affinity=session.parent.scope,
-    )
-    return Expansion((task,), gather)
+    return _expand_step(session, f"advance{following.level}", advance, (session, following), identity_result)
 
 
 def run_exchange(
@@ -257,7 +279,7 @@ def run_exchange(
     """The exchange step on the final components: (components, exchange record, release families). The record,
     not the extended panels, crosses the task boundary; the gather rebuilds the panels from the completion's."""
     from haplotype_reconstruction.engine.cpu import current_budget
-    from haplotype_reconstruction.science.assembly.refinement.run import RefinementSettings, bin_floor, macro_context
+    from haplotype_reconstruction.science.assembly.refinement.run import RefinementSettings, bin_floor
 
     from .completion import attached_scoring
     from .exchange import empty_exchange, exchange_components, has_candidates
@@ -268,10 +290,10 @@ def run_exchange(
         has_candidates(component, prepared[component.start : component.stop]) for component in components
     )
     gap_refit = getattr(session, "gap_refit", None)
-    if not exchanging and session.tail is None and gap_refit is None:
+    if not exchanging and gap_refit is None:
         return tuple(components), empty_exchange(components), tuple(alternatives)  # no evidence is attached
     team = RefinementTeam(cores, current_budget())
-    if exchanging or session.tail is not None:
+    if exchanging:
         parameters = session.parameters
         config = parameters.refinement
         settings = RefinementSettings(
@@ -285,14 +307,10 @@ def run_exchange(
             search_alleles_reversed=session.inputs.search_alleles_reversed,
             corrected=session.inputs.evidence.corrected,
         )
-        contexts = [macro_context(component, l1_context) for component in components]
+        contexts = macro_contexts(components, l1_context)
         scoring = session.inputs.evidence.scoring if session.storage is None else session.storage.scoring_ref
         with attached_scoring(scoring) as view:
-            result = (
-                exchange_components(components, prepared, view, contexts, settings, alternatives, team)
-                if exchanging
-                else (tuple(components), empty_exchange(components), tuple(alternatives))
-            )
+            result = exchange_components(components, prepared, view, contexts, settings, alternatives, team)
     else:
         result = (tuple(components), empty_exchange(components), tuple(alternatives))
 
@@ -359,7 +377,7 @@ def publish_refinement_index(session: AssemblySession, state: HierarchyState, jo
     The report reader checks this parent identity and each indexed child identity;
     it never obtains expected identities from the child publication envelopes.
     """
-    from haplotype_reconstruction.science.assembly.refinement.run import RefinementSettings, bin_floor, macro_context
+    from haplotype_reconstruction.science.assembly.refinement.run import RefinementSettings, bin_floor
 
     from .records import component_derivation, refinement_index_key
 
@@ -379,14 +397,17 @@ def publish_refinement_index(session: AssemblySession, state: HierarchyState, jo
         preserve_self_gate=bool(state.level == 1 and joined_level.record.stop_reason is None),
     )
     scope = records.scoped(refined_key(state.level))
+    params_id = identity_value(settings) if joined_level.components else None
+    contexts = macro_contexts(joined_level.components, state.l1_context)
     entries = []
-    for number, component in enumerate(joined_level.components):
+    for number, (component, context) in enumerate(zip(joined_level.components, contexts, strict=True)):
         identity = component_derivation(
             scope.identity,
             component,
             level=state.level,
-            context=macro_context(component, state.l1_context),
+            context=context,
             parameters=settings,
+            parameters_identity=params_id,
         )
         entries.append(dict(name=f"{number:05d}", prefix=scope.prefix, identity=identity))
     records.save(refinement_index_key(state.level), dict(schema=1, components=entries))

@@ -63,7 +63,7 @@ class ContigEvidence:
         discovery_sites)`` rather than stored on evidence.
     """
 
-    schema: int = schema_field(4)
+    schema: int = schema_field(5)
     payload_identity: str = record_field("obs", kw_only=True)
     contig: str = record_field("obs")
     sample_ids: tuple[str, ...] = record_field("obs")
@@ -374,8 +374,7 @@ class SampleQualityDecision:
 
     applied: the QC could run (else ``reason``; nothing is flagged). flagged bool[N].
     Per sample (NaN where undefined): lrt (T, the likelihood-ratio statistic of H1 against H0 with the artefact
-    components), plain_lrt (the same statistic without artefact components; a diagnostic, NaN unless requested),
-    foreign_fraction (a at the maximum with positive foreign share), foreign_share (c at the maximum),
+    components), foreign_fraction (a at the maximum with positive foreign share), foreign_share (c at the maximum),
     heterozygote_fit (the own-heterozygote ALT
     mean at the null maximum), heterozygote_dispersion (its rho), error_fit (the mean error rate of the null's fitted
     error distribution), artefact_share (the share of eligible-cell weight the null assigns to local artefacts) and
@@ -398,7 +397,6 @@ class SampleQualityDecision:
     error_rate: float = record_field("report")
     flagged: NDArray[np.bool_] = record_field("call")
     lrt: NDArray[np.float64] = record_field("report", units="nats")
-    plain_lrt: NDArray[np.float64] = record_field("report", units="nats")
     foreign_fraction: NDArray[np.float64] = record_field("report")
     foreign_share: NDArray[np.float64] = record_field("report")
     heterozygote_fit: NDArray[np.float64] = record_field("report")
@@ -580,7 +578,7 @@ class SiteQualityDecision:
 class EvidenceDecisions:
     """One contig QC and read-model decisions; sample_quality=None means QC did not run."""
 
-    schema: int = schema_field(1)
+    schema: int = schema_field(2)
     contig: str = record_field("obs")
     input_positions: NDArray[np.int64] = record_field("obs", units="bp")
     dropped: Mapping[str, int] = record_field("report")

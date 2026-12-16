@@ -38,11 +38,19 @@ from numba import prange
 
 from haplotype_reconstruction.core.kernels import bounded_team, kernel
 from haplotype_reconstruction.core.numerics import expansion_sum as _accurate_sum
+from haplotype_reconstruction.core.parameters import require_int
 from haplotype_reconstruction.core.ties import conv_key, rev, tie_quantum
 
 from ._cliques import lift_groups, screened_components
 from .diagnostics import BlockDiagnostics
-from .parameters import LOG_ODDS_MAX, LOG_ODDS_MIN, RESIDUAL_GEOMETRY_SLACK, ResidualBirthParameters
+from .parameters import (
+    LOG_ODDS_MAX,
+    LOG_ODDS_MIN,
+    MAX_LANDMARK_BUDGET,
+    MAX_TIED_PARTNER_ROUTES,
+    RESIDUAL_GEOMETRY_SLACK,
+    ResidualBirthParameters,
+)
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
@@ -1086,7 +1094,6 @@ def _has_near_duplicate_precomp(
     return False
 
 
-@kernel(overloads="f64[1]:?, f64[2]:?, i64, i64, f64*3", cache=True, nogil=True)
 def _has_near_duplicate(
     candidate,
     existing,
@@ -1096,43 +1103,28 @@ def _has_near_duplicate(
     max_distance,
     min_coverage,
 ):
-    """True iff ANY row in ``existing`` satisfies n_joint >= minimum_joint,
-    distance <= max_distance + RESIDUAL_GEOMETRY_SLACK, and bidirectional coverage >= min_coverage."""
+    """Unprecomputed posterior wrapper over ``_has_near_duplicate_precomp`` (A38-B08 dedup)."""
     lower = 1.0 - known_probability + RESIDUAL_GEOMETRY_SLACK
     upper = known_probability - RESIDUAL_GEOMETRY_SLACK
-    dist_bound = max_distance + RESIDUAL_GEOMETRY_SLACK
-    candidate_known = np.zeros(n_sites, dtype=np.bool_)
-    candidate_calls = np.empty(n_sites, dtype=np.float64)
-    n_candidate_known = 0
-    for site in range(n_sites):
-        value = candidate[site]
-        known = value <= lower or value >= upper
-        candidate_known[site] = known
-        if known:
-            candidate_calls[site] = np.rint(value)
-            n_candidate_known += 1
-    for other in range(existing.shape[0]):
-        n_other_known = 0
-        n_joint = 0
-        n_mismatch = 0
-        for site in range(n_sites):
-            other_value = existing[other, site]
-            if not (other_value <= lower or other_value >= upper):
-                continue
-            n_other_known += 1
-            if candidate_known[site]:
-                n_joint += 1
-                if candidate_calls[site] != np.rint(other_value):
-                    n_mismatch += 1
-        if n_joint < minimum_joint:
-            continue
-        distance = n_mismatch / n_joint
-        if distance > dist_bound:
-            continue
-        coverage = min(n_joint / max(1, n_candidate_known), n_joint / max(1, n_other_known))
-        if coverage >= min_coverage:
-            return True
-    return False
+    cand = np.asarray(candidate[:n_sites], dtype=np.float64)
+    exist = np.asarray(existing[:, :n_sites], dtype=np.float64)
+    cand_known = np.ascontiguousarray((cand <= lower) | (cand >= upper), dtype=np.bool_)
+    cand_calls = np.ascontiguousarray(np.rint(cand), dtype=np.int8)
+    exist_known = np.ascontiguousarray((exist <= lower) | (exist >= upper), dtype=np.bool_)
+    exist_calls = np.ascontiguousarray(np.rint(exist), dtype=np.int8)
+    return bool(
+        _has_near_duplicate_precomp(
+            cand_known,
+            cand_calls,
+            int(np.count_nonzero(cand_known)),
+            exist_known,
+            exist_calls,
+            np.ascontiguousarray(np.count_nonzero(exist_known, axis=1), dtype=np.int64),
+            int(minimum_joint),
+            float(max_distance),
+            float(min_coverage),
+        )
+    )
 
 
 def _hardened_key(candidate, fallback) -> bytes:
@@ -1141,16 +1133,25 @@ def _hardened_key(candidate, fallback) -> bytes:
     return np.ascontiguousarray(half_band_rows(candidate, fallback), dtype=np.uint8).tobytes()
 
 
-def _partner_routes(subtracted, membership):
+def _partner_routes(subtracted, membership, *, max_partners: int = MAX_TIED_PARTNER_ROUTES):
     """Unique original observation indices in each complete winning partner route.
 
     Multiple routes are alternative proposal pools, not additional observations or
     copies: the global pool and every within-route consensus keep each weight once.
+    Records with strictly more than ``max_partners`` tied dominant partners skip
+    partner-specific routing (remaining in the global pool) to keep total route
+    membership O(N) independently of K while preserving exact row-permutation,
+    0/1-swap, chromosome-mirror, and sample-order invariance.
     """
     routes: dict[tuple[int, int], list[int]] = {}
+    cap = int(max_partners)
     for index in range(len(subtracted)):
-        for partner in np.flatnonzero(membership[index]):
-            routes.setdefault((int(subtracted[index]), int(partner)), []).append(index)
+        partners = np.flatnonzero(membership[index])
+        if len(partners) > cap:
+            continue
+        sub = int(subtracted[index])
+        for partner in partners:
+            routes.setdefault((sub, int(partner)), []).append(index)
     return {route: tuple(indices) for route, indices in routes.items()}
 
 
@@ -1174,7 +1175,7 @@ def _residual_pool_groups(
     """
     size = len(hard_calls) if pool is None else len(pool)
     details: list[dict] = []
-    if config.landmark_budget and size > config.landmark_budget:
+    if size > config.landmark_budget:
         from .landmarks import residual_groups
 
         local_calls = hard_calls if pool is None else np.ascontiguousarray(hard_calls[list(pool)])
@@ -1218,7 +1219,7 @@ def _residual_pool_results(hard_calls, routes, minimum_joint, config, inputs, om
     if not tasks:
         return {}
     distance = None
-    if records >= 2 and (not config.landmark_budget or records <= config.landmark_budget):
+    if records >= 2 and records <= config.landmark_budget:
         distance = _hamming_distances(np.ascontiguousarray(hard_calls), minimum_joint)
     # Pure source-order pool evaluation. The stage schedules independent blocks.
     if tasks:
@@ -1255,6 +1256,7 @@ def soft_candidates(
     band decisions, kinds discovery.residual.half_band and discovery.residual.mass_band, and of the order-invariant
     bounds, discovery.residual.group_overflow and discovery.residual.emission_overflow; ``limit``: at most this many
     candidates, by whole support classes)."""
+    require_int(config.landmark_budget, "landmark_budget", low=1, high=MAX_LANDMARK_BUDGET, error=ValueError)
     rows = np.ascontiguousarray(haplotypes, dtype=np.int64)
     k, n_sites = rows.shape
     pair_i, pair_j = np.triu_indices(k)
@@ -1293,8 +1295,19 @@ def soft_candidates(
         sources.extend(groups)
         if counter is not None:
             counter.note("discovery.residual.group_overflow", inside_tie=overflow)
+    sizes = np.count_nonzero(partner_membership, axis=1)
+    skipped_partner_records = int(np.count_nonzero(sizes > MAX_TIED_PARTNER_ROUTES))
+    if omissions is not None and skipped_partner_records > 0:
+        omissions.append(
+            dict(
+                cause="soft_residual_partner_route_tie_class_at_budget",
+                kind="tie_class_at_budget",
+                count=skipped_partner_records,
+                scope="record tied dominant partners",
+                count_kind="exact",
+            )
+        )
     if counter is not None:
-        sizes = np.count_nonzero(partner_membership, axis=1)
         for kind, decisions, tied in (
             ("discovery.residual.partner_routes", n_records, int(np.count_nonzero(sizes > 1))),
             ("discovery.residual.partner_route_memberships", int(sizes.sum()), int(np.maximum(sizes - 1, 0).sum())),
@@ -1375,6 +1388,32 @@ def soft_candidates(
             stop += 1
         if support < config.min_unique_sample_support:
             break
+        if limit is not None and (stopped or (len(emitted) > 0 and len(emitted) >= int(limit))):
+            if omissions is not None:
+                rem = index
+                while rem < len(prepared) and prepared[rem][0][1] >= config.min_unique_sample_support:
+                    rem_sup = prepared[rem][0][1]
+                    rem_stop = rem + 1
+                    while rem_stop < len(prepared) and prepared[rem_stop][0][1] == rem_sup:
+                        rem_stop += 1
+                    eligible_rem = sum(
+                        1
+                        for (_d, _u, eff, _cand, kf), _ in prepared[rem:rem_stop]
+                        if eff + MASS_BAND >= config.min_effective_sample_support
+                        and kf >= config.min_candidate_known_fraction
+                    )
+                    if eligible_rem > 0:
+                        omissions.append(
+                            dict(
+                                cause="soft_residual_proposal_ranked_truncation",
+                                kind="ranked_truncation",
+                                count=eligible_rem,
+                                scope=f"residual support={rem_sup} class",
+                                count_kind="upper_bound",
+                            )
+                        )
+                    rem = rem_stop
+            break
         if emitted:
             ref_known = np.ascontiguousarray(np.vstack([panel_known, np.stack(emitted_known)]), dtype=np.bool_)
             ref_calls = np.ascontiguousarray(np.vstack([panel_calls, np.stack(emitted_calls)]), dtype=np.int8)
@@ -1388,11 +1427,24 @@ def soft_candidates(
         accepted_calls: list[np.ndarray] = []
         accepted_n_known: list[int] = []
         accepted_bytes: set[bytes] = set()
-        for (_digest, _unique_support, effective_support, candidate, known_fraction), _ in prepared[index:stop]:
+        extra_dropped = 0
+        early_broke = False
+        allow_early = limit is not None and (stop - index) > max(64, 16 * max(1, int(limit)))
+        for pos in range(index, stop):
+            (_digest, _unique_support, effective_support, candidate, known_fraction), _ = prepared[pos]
             if effective_support + MASS_BAND < config.min_effective_sample_support:
                 continue
             if known_fraction < config.min_candidate_known_fraction:
                 continue
+            if allow_early and len(emitted) + len(accepted) > 2 * int(limit):  # type: ignore[arg-type]
+                early_broke = True
+                extra_dropped = sum(
+                    1
+                    for (_d, _u, eff, _cand, kf), _ in prepared[pos:stop]
+                    if eff + MASS_BAND >= config.min_effective_sample_support
+                    and kf >= config.min_candidate_known_fraction
+                )
+                break
             exact = np.ascontiguousarray(candidate).tobytes()
             if exact in emitted_bytes or exact in accepted_bytes:
                 continue
@@ -1416,20 +1468,6 @@ def soft_candidates(
             accepted_calls.append(cand_calls)
             accepted_n_known.append(n_cand_known)
             accepted_bytes.add(exact)
-        if limit is not None and (stopped or (len(emitted) > 0 and len(emitted) >= int(limit))):
-            if accepted and omissions is not None:
-                omissions.append(
-                    dict(
-                        cause="soft_residual_proposal_ranked_truncation",
-                        kind="ranked_truncation",
-                        count=len(accepted),
-                        scope=f"residual support={support} class",
-                        count_kind="exact",
-                    )
-                )
-            stopped = True
-            index = stop
-            continue
         if limit is not None and len(emitted) + len(accepted) > 2 * int(limit):
             overflow = True
             stopped = True
@@ -1441,9 +1479,9 @@ def soft_candidates(
                 emitted_calls.extend(accepted_calls[:cap])
                 emitted_n_known.extend(accepted_n_known[:cap])
                 emitted_bytes.update(np.ascontiguousarray(cand).tobytes() for cand in admitted)
-                dropped = len(accepted) - len(admitted)
+                dropped = len(accepted) - len(admitted) + extra_dropped
             else:
-                dropped = len(accepted)
+                dropped = len(accepted) + extra_dropped
             if omissions is not None and dropped > 0:
                 omissions.append(
                     dict(
@@ -1451,7 +1489,7 @@ def soft_candidates(
                         kind="tie_class_at_budget",
                         count=dropped,
                         scope=f"residual support={support} class",
-                        count_kind="exact",
+                        count_kind="upper_bound" if early_broke else "exact",
                     )
                 )
             index = stop

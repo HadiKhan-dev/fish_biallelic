@@ -202,28 +202,8 @@ def transition(row, c, R):
     faster at K = 6-30)."""
     if not c < np.inf:
         return
-    K = len(R)
-    for x in range(K):
-        R[x] = -np.inf
-    q = 0
-    for a in range(K):
-        m = R[a]
-        for t in range(K - a):
-            v = row[q + t]
-            m = max(m, v)
-            R[a + t] = max(R[a + t], v)
-        R[a] = m
-        q += K - a
-    G = R[0]
-    for x in range(1, K):
-        G = max(G, R[x])
-    both = G - 2.0 * c
-    q = 0
-    for a in range(K):
-        ra = R[a]
-        for t in range(K - a):
-            row[q + t] = max(max(row[q + t], max(ra, R[a + t]) - c), both)
-        q += K - a
+    founder_maxima(row, R)
+    finish_transition(row, c, R)
 
 
 @kernel(overloads=overloads_for(__name__, "lex_better"), cache=True, inline="always", nogil=True)
@@ -241,27 +221,7 @@ def transition_lex(row, cst, c, R, Rc):
     if not c < np.inf:
         return
     K = len(R)
-    for x in range(K):
-        R[x] = -np.inf
-        Rc[x] = 0.0
-    q = 0
-    for a in range(K):
-        m = R[a]
-        mc = Rc[a]
-        for t in range(K - a):
-            v = row[q + t]
-            k = cst[q + t]
-            take = v > m or (v == m and k < mc)
-            m = v if take else m
-            mc = k if take else mc
-            r = R[a + t]
-            rc = Rc[a + t]
-            take = v > r or (v == r and k < rc)
-            R[a + t] = v if take else r
-            Rc[a + t] = k if take else rc
-        R[a] = m
-        Rc[a] = mc
-        q += K - a
+    lex_founder_maxima(row, cst, R, Rc)
     G = R[0]
     Gc = Rc[0]
     for x in range(1, K):
@@ -454,7 +414,7 @@ def lex_founder_maxima(row, cst, R, Rc):
     K = len(R)
     for x in range(K):
         R[x] = -np.inf
-        Rc[x] = 0.0
+        Rc[x] = 0
     q = 0
     for a in range(K):
         m = R[a]
@@ -475,13 +435,10 @@ def lex_founder_maxima(row, cst, R, Rc):
         q += K - a
 
 
-@kernel(overloads=overloads_for(__name__, "lex_fused_step"), cache=True, inline="always", nogil=True)
-def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
-    """Complete the rest of transition_lex(row, cst, c, R, Rc) given (R, Rc) = lex_founder_maxima(row, cst)
-    (c finite), then, when emit_here, emit()'s addition ec[dos[i, q]] (ec = the site's e[code] - CENTER), in one
-    pass over the states that also collects the resulting row's founder maxima into (Rn, Rcn) with
-    lex_founder_maxima()'s comparisons in its order. Every state takes transition_lex()'s operations, then emit()'s,
-    so rows, switch costs and maxima are bitwise theirs; only the separate scan of the next transition is gone."""
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _lex_fused_step_inc(row, cst, c, inc, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
+    """Fused lexicographic transition + optional emission + next-site maxima scan with switch increment ``inc``
+    (``c`` for float64 switch-cost lex, ``1`` for int64 switch-count lex)."""
     K = len(R)
     G = R[0]
     Gc = Rc[0]
@@ -490,10 +447,10 @@ def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
         G = R[x] if take else G
         Gc = Rc[x] if take else Gc
     both = G - 2.0 * c
-    both_c = Gc + 2.0 * c
+    both_c = Gc + 2 * inc
     for x in range(K):
         Rn[x] = -np.inf
-        Rcn[x] = 0.0
+        Rcn[x] = 0
     q = 0
     for a in range(K):
         ra = R[a]
@@ -505,7 +462,7 @@ def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
             rbc = Rc[a + t]
             useb = rb > ra or (rb == ra and rbc < rac)
             w = (rb if useb else ra) - c
-            wc = (rbc if useb else rac) + c
+            wc = (rbc if useb else rac) + inc
             v = row[q + t]
             k = cst[q + t]
             take = w > v or (w == v and wc < k)
@@ -531,6 +488,16 @@ def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
         q += K - a
 
 
+@kernel(overloads=overloads_for(__name__, "lex_fused_step"), cache=True, inline="always", nogil=True)
+def lex_fused_step(row, cst, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here):
+    """Complete the rest of transition_lex(row, cst, c, R, Rc) given (R, Rc) = lex_founder_maxima(row, cst)
+    (c finite), then, when emit_here, emit()'s addition ec[dos[i, q]] (ec = the site's e[code] - CENTER), in one
+    pass over the states that also collects the resulting row's founder maxima into (Rn, Rcn) with
+    lex_founder_maxima()'s comparisons in its order. Every state takes transition_lex()'s operations, then emit()'s,
+    so rows, switch costs and maxima are bitwise theirs; only the separate scan of the next transition is gone."""
+    _lex_fused_step_inc(row, cst, c, c, R, Rc, Rn, Rcn, ec, dos, i, emit_here)
+
+
 @kernel(overloads=overloads_for(__name__, "lex_emit_scan"), cache=True, inline="always", nogil=True)
 def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
     """emit() with centred evidence ec, collecting the emitted row's founder maxima into (Rn, Rcn)
@@ -538,7 +505,7 @@ def lex_emit_scan(row, cst, Rn, Rcn, ec, dos, i):
     K = len(Rn)
     for x in range(K):
         Rn[x] = -np.inf
-        Rcn[x] = 0.0
+        Rcn[x] = 0
     q = 0
     for a in range(K):
         m = Rn[a]
@@ -575,8 +542,7 @@ def forward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         f, k, r = locate(win, s, j)
         if not site_logs(win, s, f, k, r, e):
             continue
-        for x in range(7):
-            ec[x] = e[x] - CENTER
+        centred(e, ec)
         c = site_cost(win, s, f, k, r)
         if c < np.inf:
             if not scanned:
@@ -607,8 +573,7 @@ def backward_sites_lex(row, cst, dos, lo, win, s, j0, j1, R, Rc, e):
         f, k, r = locate(win, s, j)
         if not site_logs(win, s, f, k, r, e):
             continue
-        for x in range(7):
-            ec[x] = e[x] - CENTER
+        centred(e, ec)
         if owed:
             lex_fused_step(row, cst, owed_c, R, Rc, Rn, Rcn, ec, dos, j - lo, True)
         else:
@@ -661,193 +626,80 @@ def score_dosages(dosages, win, s0, s1):
     return answer
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def forward_sites_direct(row, haps, col0, win, s, j0, j1, R, e):
+    """Fused forward site step over ``[j0, j1)`` computing ``pair_code7`` directly from ``haps[:, j - col0]``."""
+    K = len(R)
+    Rn = np.empty(K)
+    ec = np.empty(7)
+    scanned = False
+    for j in range(j0, j1):
+        f, k, r = locate(win, s, j)
+        if not site_logs(win, s, f, k, r, e):
+            continue
+        centred(e, ec)
+        c = site_cost(win, s, f, k, r)
+        jj = j - col0
+        if c < np.inf:
+            if not scanned:
+                founder_maxima(row, R)
+            overall = R[0]
+            for x in range(1, K):
+                overall = max(overall, R[x])
+            both = overall - 2.0 * c
+            for x in range(K):
+                Rn[x] = -np.inf
+            q = 0
+            for a in range(K):
+                ra = R[a]
+                m = Rn[a]
+                ha = haps[a, jj]
+                for t in range(K - a):
+                    v = max(max(row[q + t], max(ra, R[a + t]) - c), both) + ec[pair_code7(ha, haps[a + t, jj])]
+                    row[q + t] = v
+                    m = max(m, v)
+                    Rn[a + t] = max(Rn[a + t], v)
+                Rn[a] = m
+                q += K - a
+        else:
+            for x in range(K):
+                Rn[x] = -np.inf
+            q = 0
+            for a in range(K):
+                m = Rn[a]
+                ha = haps[a, jj]
+                for t in range(K - a):
+                    v = row[q + t] + ec[pair_code7(ha, haps[a + t, jj])]
+                    row[q + t] = v
+                    m = max(m, v)
+                    Rn[a + t] = max(Rn[a + t], v)
+                Rn[a] = m
+                q += K - a
+        for x in range(K):
+            R[x] = Rn[x]
+        scanned = True
+
+
 @kernel(overloads=overloads_for(__name__, "score_direct"), cache=True, parallel=True, nogil=True)
 def score_direct(haps, win, s0, s1):
     """Per-sample F_s of samples [s0, s1) without a dosage table (O(threads x Q) memory; the same
     arithmetic, fused transition + emission)."""
     sites = sites_of(win)
     founders = len(haps)
-    first, second = unordered_pairs(founders)
-    states = len(first)
+    states = founders * (founders + 1) // 2
     rows = np.zeros((s1 - s0, states))
     step = capacity(win)
     for lo in range(0, sites, step):
         hi = min(sites, lo + step)
         cover(win, lo, hi, s0, s1, False)
         for s in prange(s0, s1):
-            row = rows[s - s0]
             R = np.empty(founders)
-            Rn = np.empty(founders)
             e = np.empty(7)
-            ec = np.empty(7)
-            scanned = False
-            for j in range(lo, hi):
-                f, k, r = locate(win, s, j)
-                if not site_logs(win, s, f, k, r, e):
-                    continue
-                centred(e, ec)
-                c = site_cost(win, s, f, k, r)
-                if c < np.inf:
-                    if not scanned:
-                        founder_maxima(row, R)
-                    overall = R[0]
-                    for x in range(1, founders):
-                        if R[x] > overall:
-                            overall = R[x]
-                    base = overall - 2.0 * c
-                    for x in range(founders):
-                        Rn[x] = -np.inf
-                    q = 0
-                    for a in range(founders):
-                        ha = haps[a, j]
-                        ra = R[a] - c
-                        m = Rn[a]
-                        for t in range(founders - a):
-                            v = row[q + t]
-                            if ra > v:
-                                v = ra
-                            rb = R[a + t] - c
-                            if rb > v:
-                                v = rb
-                            if base > v:
-                                v = base
-                            v += ec[pair_code7(ha, haps[a + t, j])]
-                            row[q + t] = v
-                            if v > m:
-                                m = v
-                            if v > Rn[a + t]:
-                                Rn[a + t] = v
-                        Rn[a] = m
-                        q += founders - a
-                else:
-                    for x in range(founders):
-                        Rn[x] = -np.inf
-                    q = 0
-                    for a in range(founders):
-                        ha = haps[a, j]
-                        m = Rn[a]
-                        for t in range(founders - a):
-                            v = row[q + t] + ec[pair_code7(ha, haps[a + t, j])]
-                            row[q + t] = v
-                            if v > m:
-                                m = v
-                            if v > Rn[a + t]:
-                                Rn[a + t] = v
-                        Rn[a] = m
-                        q += founders - a
-                for x in range(founders):
-                    R[x] = Rn[x]
-                scanned = True
+            forward_sites_direct(rows[s - s0], haps, 0, win, s, lo, hi, R, e)
     answer = np.empty(s1 - s0)
     for s in prange(s0, s1):
         answer[s - s0] = row_max(rows[s - s0])
     return answer
-
-
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def count_founder_maxima(row, cnt, R, Rc):
-    """(R[x], Rc[x]) = lexicographic maximum (score, fewest int64 switches) of states containing founder x."""
-    K = len(R)
-    for x in range(K):
-        R[x] = -np.inf
-        Rc[x] = 0
-    q = 0
-    for a in range(K):
-        m = R[a]
-        mc = Rc[a]
-        for t in range(K - a):
-            v = row[q + t]
-            k = cnt[q + t]
-            take = v > m or (v == m and k < mc)
-            m = v if take else m
-            mc = k if take else mc
-            r = R[a + t]
-            rc = Rc[a + t]
-            take = v > r or (v == r and k < rc)
-            R[a + t] = v if take else r
-            Rc[a + t] = k if take else rc
-        R[a] = m
-        Rc[a] = mc
-        q += K - a
-
-
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def count_fused_step(row, cnt, c, R, Rc, Rn, Rcn, ec, dos, i):
-    """Fused transition_count + centred emission + next-site founder maxima scan (bitwise transition_count + emit)."""
-    K = len(R)
-    G = R[0]
-    Gc = Rc[0]
-    for x in range(1, K):
-        take = R[x] > G or (R[x] == G and Rc[x] < Gc)
-        G = R[x] if take else G
-        Gc = Rc[x] if take else Gc
-    both = G - 2.0 * c
-    both_c = Gc + 2
-    for x in range(K):
-        Rn[x] = -np.inf
-        Rcn[x] = 0
-    q = 0
-    for a in range(K):
-        ra = R[a]
-        rac = Rc[a]
-        m = Rn[a]
-        mc = Rcn[a]
-        for t in range(K - a):
-            rb = R[a + t]
-            rbc = Rc[a + t]
-            useb = rb > ra or (rb == ra and rbc < rac)
-            w = (rb if useb else ra) - c
-            wc = (rbc if useb else rac) + 1
-            v = row[q + t]
-            k = cnt[q + t]
-            take = w > v or (w == v and wc < k)
-            v = w if take else v
-            k = wc if take else k
-            take = both > v or (both == v and both_c < k)
-            v = both if take else v
-            k = both_c if take else k
-            v += ec[dos[i, q + t]]
-            row[q + t] = v
-            cnt[q + t] = k
-            take = v > m or (v == m and k < mc)
-            m = v if take else m
-            mc = k if take else mc
-            r = Rn[a + t]
-            rc = Rcn[a + t]
-            take = v > r or (v == r and k < rc)
-            Rn[a + t] = v if take else r
-            Rcn[a + t] = k if take else rc
-        Rn[a] = m
-        Rcn[a] = mc
-        q += K - a
-
-
-@kernel(overloads=(), cache=True, inline="always", nogil=True)
-def count_emit_scan(row, cnt, Rn, Rcn, ec, dos, i):
-    """Centred emission + next-site int64 switch-count founder maxima scan."""
-    K = len(Rn)
-    for x in range(K):
-        Rn[x] = -np.inf
-        Rcn[x] = 0
-    q = 0
-    for a in range(K):
-        m = Rn[a]
-        mc = Rcn[a]
-        for t in range(K - a):
-            v = row[q + t] + ec[dos[i, q + t]]
-            k = cnt[q + t]
-            row[q + t] = v
-            take = v > m or (v == m and k < mc)
-            m = v if take else m
-            mc = k if take else mc
-            r = Rn[a + t]
-            rc = Rcn[a + t]
-            take = v > r or (v == r and k < rc)
-            Rn[a + t] = v if take else r
-            Rcn[a + t] = k if take else rc
-        Rn[a] = m
-        Rcn[a] = mc
-        q += K - a
 
 
 @kernel(overloads=overloads_for(__name__, "score_switches_direct"), cache=True, parallel=True, nogil=True)
@@ -885,10 +737,10 @@ def score_switches_direct(haps, win, s0, s1):
                 c = site_cost(win, s, f, k, r)
                 if c < np.inf:
                     if not scanned:
-                        count_founder_maxima(row, count, R, Rc)
-                    count_fused_step(row, count, c, R, Rc, Rn, Rcn, ec, dos, j - lo)
+                        lex_founder_maxima(row, count, R, Rc)
+                    _lex_fused_step_inc(row, count, c, np.int64(1), R, Rc, Rn, Rcn, ec, dos, j - lo, True)
                 else:
-                    count_emit_scan(row, count, Rn, Rcn, ec, dos, j - lo)
+                    lex_emit_scan(row, count, Rn, Rcn, ec, dos, j - lo)
                 for x in range(founders):
                     R[x] = Rn[x]
                     Rc[x] = Rcn[x]

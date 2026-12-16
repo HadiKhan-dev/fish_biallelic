@@ -6,12 +6,12 @@ reads check the caller's expected derivation, never a physical record identifier
 
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from collections.abc import Mapping
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any
-from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -29,7 +29,15 @@ from ...store import identity as source_identity
 from ...store.container import CheckpointFile
 from ...store.protocol import NumericalPolicy, bound_payload_identity, publish, read_items, resume
 from ...store.store import CheckpointStore
-from ..record_support import manifest_policy_and_ties, record_progress, stage_derivation, validated_contig
+from ..record_support import (
+    manifest_digest,
+    manifest_policy_and_ties,
+    path_stamp,
+    record_progress,
+    stage_derivation,
+    store_binding,
+    validated_contig,
+)
 
 __all__ = ["FOUNDER_REFIT", "SUMMARY", "IDENTITY", "HISTOGRAM", "PRIORS", "MISS_PROFILE", "MISS_FIT", "SCHEMA",
            "Adapter", "write", "load", "site_miss", "site_class_overrides", "missed_evidence"]
@@ -253,32 +261,44 @@ def _settings(manifest: Mapping[str, Any]) -> tuple[RefitParameters, TieSettings
 
 @dataclass
 class _Bindings:
-    """Checked dependencies for one store, manifest and fixed code snapshot."""
+    """Checked dependencies for one store root/run, manifest digest and fixed code snapshot."""
 
-    manifest: Mapping[str, Any]
+    manifest_hash: str
     pins: int
-    priors: str | None = None
+    priors: tuple[tuple[tuple[int, int, int, int] | None, ...], str] | None = None
     priors_lock: Lock = field(default_factory=Lock)
-    miss: str | None = None
+    miss: tuple[tuple[tuple[int, int, int, int] | None, ...], str] | None = None
     miss_lock: Lock = field(default_factory=Lock)
-    upstream: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    upstream: dict[str, tuple[tuple[int, int, int, int] | None, tuple[str, str, str]]] = field(default_factory=dict)
     contig_locks: dict[str, Lock] = field(default_factory=dict)
 
 
-_BINDINGS: WeakKeyDictionary[CheckpointStore, _Bindings] = WeakKeyDictionary()
+_BINDINGS_MAX = 64
+_BINDINGS: OrderedDict[tuple[Any, ...], _Bindings] = OrderedDict()
 _BINDINGS_LOCK = Lock()
+_MISS_FIT_CACHE_MAX = 2
+_MISS_FIT_CACHE: OrderedDict[tuple[str, int, int, int, str], dict[str, Any]] = OrderedDict()
+_MISS_FIT_LOCK = Lock()
 
 
 def _bindings(store: CheckpointStore, manifest: Mapping[str, Any]) -> _Bindings | None:
     # A standalone reader follows editable source changes. Engine workers fix the source snapshot and
-    # validate immutable upstream publications once per store. Reuse pins can change between invocations.
+    # validate immutable upstream publications once per (store binding, manifest digest, pin generation)
+    # so fresh CheckpointStore instances still reuse cached bindings (L-37).
     if not source_identity._SOURCES_FIXED:
         return None
     pins = source_identity.pin_generation()
+    m_hash = manifest_digest(manifest)
+    key = (store_binding(store), m_hash, pins)
     with _BINDINGS_LOCK:
-        bound = _BINDINGS.get(store)
-        if bound is None or bound.pins != pins or bound.manifest != manifest:
-            bound = _BINDINGS[store] = _Bindings(deepcopy(dict(manifest)), pins)
+        bound = _BINDINGS.get(key)
+        if bound is None:
+            bound = _Bindings(m_hash, pins)
+            _BINDINGS[key] = bound
+            if len(_BINDINGS) > _BINDINGS_MAX:
+                _BINDINGS.popitem(last=False)
+        else:
+            _BINDINGS.move_to_end(key)
         return bound
 
 
@@ -297,15 +317,20 @@ def _derive_miss(store, manifest) -> str:
     return miss_derivation(parameters, dict(zip(contigs, identities, strict=True)), ties=ties, numerical_policy=policy)
 
 
+def _included_stamps(store, manifest) -> tuple[tuple[int, int, int, int] | None, ...]:
+    return tuple(path_stamp(store.contig(c).path) for c in AnalysisContigs.from_manifest(manifest).included)
+
+
 def _miss_identity(store, manifest) -> str:
     """Bind the run's site allele-loss fit once across the contigs that request a histogram or a refit."""
     bound = _bindings(store, manifest)
     if bound is None:
         return _derive_miss(store, manifest)
+    stamps = _included_stamps(store, manifest)
     with bound.miss_lock:
-        if bound.miss is None:
-            bound.miss = _derive_miss(store, manifest)
-        return bound.miss
+        if bound.miss is None or bound.miss[0] != stamps:
+            bound.miss = (stamps, _derive_miss(store, manifest))
+        return bound.miss[1]
 
 
 def site_miss(store, manifest, contig: str):
@@ -315,11 +340,33 @@ def site_miss(store, manifest, contig: str):
     from ...contracts.refit import SiteMiss
 
     request = expected(store, manifest, product="miss_fit")
-    saved = resume(store.run, request.key, request.identity)
-    if saved is None:
-        raise InvariantError("the founder refit and every later stage require the run's site allele-loss fit")
-    require_schema(saved.payload, SCHEMA)
-    rates = saved.payload["contigs"].get(contig)
+    payload: dict[str, Any] | None = None
+    cache_key: tuple[str, int, int, int, str] | None = None
+    try:
+        st = os.stat(store.run.path)
+        info = store.run.info(request.key) if hasattr(store.run, "info") else None
+        seq = -1 if info is None else int(info.seq)
+        cache_key = (os.path.realpath(os.fspath(store.run.path)), st.st_dev, st.st_ino, seq, request.identity)
+    except (OSError, AttributeError):
+        cache_key = None
+    if cache_key is not None:
+        with _MISS_FIT_LOCK:
+            payload = _MISS_FIT_CACHE.get(cache_key)
+            if payload is not None:
+                _MISS_FIT_CACHE.move_to_end(cache_key)
+    if payload is None:
+        saved = resume(store.run, request.key, request.identity)
+        if saved is None:
+            raise InvariantError("the founder refit and every later stage require the run's site allele-loss fit")
+        require_schema(saved.payload, SCHEMA)
+        payload = saved.payload
+        if cache_key is not None:
+            with _MISS_FIT_LOCK:
+                _MISS_FIT_CACHE[cache_key] = payload
+                _MISS_FIT_CACHE.move_to_end(cache_key)
+                if len(_MISS_FIT_CACHE) > _MISS_FIT_CACHE_MAX:
+                    _MISS_FIT_CACHE.popitem(last=False)
+    rates = payload["contigs"].get(contig)
     if rates is None:
         return None
     loss_sites = np.asarray(rates["sites"], dtype=np.int64)
@@ -332,13 +379,13 @@ def site_miss(store, manifest, contig: str):
         return SiteMiss(
             loss_sites,
             loss_rates,
-            float(saved.payload["homozygote_factor"]),
+            float(payload["homozygote_factor"]),
             class_sites=np.asarray(raw_class_sites, dtype=np.int64),
             class_weights=np.asarray(rates["class_weights"], dtype=np.float64),
-            conversion_grid=np.asarray(saved.payload["conversion_grid"], dtype=np.float64),
-            misfit_grid=np.asarray(saved.payload["misfit_grid"], dtype=np.float64),
+            conversion_grid=np.asarray(payload["conversion_grid"], dtype=np.float64),
+            misfit_grid=np.asarray(payload["misfit_grid"], dtype=np.float64),
         )
-    return SiteMiss(loss_sites, loss_rates, float(saved.payload["homozygote_factor"]))
+    return SiteMiss(loss_sites, loss_rates, float(payload["homozygote_factor"]))
 
 
 def deployed_read_model(store, manifest, contig: str, n_samples: int):
@@ -480,10 +527,11 @@ def _priors_identity(store, manifest) -> str:
     bound = _bindings(store, manifest)
     if bound is None:
         return _derive_priors(store, manifest)
+    stamps = _included_stamps(store, manifest)
     with bound.priors_lock:
-        if bound.priors is None:
-            bound.priors = _derive_priors(store, manifest)
-        return bound.priors
+        if bound.priors is None or bound.priors[0] != stamps:
+            bound.priors = (stamps, _derive_priors(store, manifest))
+        return bound.priors[1]
 
 
 def _checked_upstream(store, manifest, contig: str) -> tuple[str, str, str]:
@@ -515,11 +563,14 @@ def _upstream(store, manifest, contig: str) -> tuple[str, str, str]:
         if lock is None:
             lock = bound.contig_locks[contig] = Lock()
     # The histogram and refit share these checks. Fetching a contig never acquires the priors lock.
+    stamp = path_stamp(store.contig(contig).path)
     with lock:
-        checked = bound.upstream.get(contig)
-        if checked is None:
-            checked = bound.upstream[contig] = _checked_upstream(store, manifest, contig)
-        return checked
+        entry = bound.upstream.get(contig)
+        if entry is None or entry[0] != stamp:
+            checked = _checked_upstream(store, manifest, contig)
+            bound.upstream[contig] = (stamp, checked)
+            return checked
+        return entry[1]
 
 
 def expected(

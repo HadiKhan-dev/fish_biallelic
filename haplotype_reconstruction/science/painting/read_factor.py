@@ -8,7 +8,7 @@ from numba import prange
 from ...core.kernels import kernel, overload_table
 from ..shared.observation import misread_ordered
 
-__all__ = ["swap_classes", "pair_representatives", "unordered_pair_representatives"]
+__all__ = ["swap_classes", "full_swap_classes", "pair_representatives", "unordered_pair_representatives"]
 
 
 def swap_classes(minor: int) -> np.ndarray:
@@ -21,78 +21,34 @@ def swap_classes(minor: int) -> np.ndarray:
     return perm
 
 
+def full_swap_classes(minor: int, width: int) -> np.ndarray:
+    """int64[width]: homologue-swap permutation extended by the identity over any trailing foreign classes."""
+    if width < 2 * minor + 3:
+        return np.arange(width, dtype=np.int64)
+    own = swap_classes(minor)
+    return np.ascontiguousarray(np.concatenate((own, np.arange(len(own), width))), dtype=np.int64)
+
+
 # Bins per work item of the structured read projections (dimension-only scheduling: no effect on any value; the bin
 # correction's carry is a separate pass over (sample, pair), read_operator.carry_correction).
 MATRIX_CHUNK_BINS = 64
 _OVERLOADS = overload_table(
     {
         "_untempered_ratios": "f64[2], f64*9, f64[1], f64",
-        "_pair_representatives": (
-            "f64[2], i64[1]*4, i64[2]",
-            "f64[2], i64[1]:ro*2, i64[1]*2, i64[2]",
-        ),
-        "_unordered_pair_representatives": (
-            "f64[2], i64[1]*4, i64[2], b[2]",
-            "f64[2], i64[1]:ro*2, i64[1]*2, i64[2], b[2]",
+        "_compute_pair_representatives": (
+            "f64[2], i64[1]*4, b, i64[2], b[2]",
+            "f64[2], i64[1]:ro*2, i64[1]*2, b, i64[2], b[2]",
         ),
     }
 )
 
 
-@kernel(overloads=_OVERLOADS["_pair_representatives"], cache=True, parallel=True, nogil=True)
-def _pair_representatives(alt, bin_starts, bin_stops, first_label, second_label, out):
-    """out[U, B]: per bin, the first unordered pair whose read matrix equals this pair's by construction: the same
-    ALT probabilities of its first label and of its second label at every site of the bin, and the same 'one named
-    class' flag (x1 == x2, not BACKGROUND). A pair's factors depend on the labels only through these, so pairs with
-    one representative share the same own-class bin product, before the correction from each pair's carried law."""
-    n_labels = alt.shape[0]
-    n_pairs = len(first_label)
-    for b in prange(len(bin_starts)):
-        low = bin_starts[b]
-        high = bin_stops[b]
-        group = np.empty(n_labels, dtype=np.int64)          # the first label with this label's ALT values in the bin
-        for x in range(n_labels):
-            group[x] = x
-            for y in range(x):
-                if group[y] != y:
-                    continue
-                equal = True
-                for site in range(low, high):
-                    if alt[x, site] != alt[y, site]:
-                        equal = False
-                        break
-                if equal:
-                    group[x] = y
-                    break
-        table = np.full((2, n_labels, n_labels), -1, dtype=np.int64)
-        for u in range(n_pairs):
-            x1 = first_label[u]
-            x2 = second_label[u]
-            same = 1 if (x1 == x2 and x1 < n_labels - 1) else 0
-            g1 = group[x1]
-            g2 = group[x2]
-            if table[same, g1, g2] < 0:
-                table[same, g1, g2] = u
-            out[u, b] = table[same, g1, g2]
+@kernel(overloads=_OVERLOADS["_compute_pair_representatives"], cache=True, parallel=True, nogil=True)
+def _compute_pair_representatives(alt, bin_starts, bin_stops, first_label, second_label, unordered, out_rep, out_swap):
+    """Deduplicate label pairs with identical ALT profiles in each bin (ordered ``(g1, g2)`` or unordered ``{g1, g2}``).
 
-
-def pair_representatives(alt, bin_starts, bin_stops, first, second):
-    """int64[U, B]: _pair_representatives of the unordered pairs (first, second) over the bins."""
-    out = np.empty((len(first), len(bin_starts)), dtype=np.int64)
-    _pair_representatives(np.ascontiguousarray(alt, dtype=np.float64), np.asarray(bin_starts, dtype=np.int64),
-                          np.asarray(bin_stops, dtype=np.int64), np.asarray(first, dtype=np.int64),
-                          np.asarray(second, dtype=np.int64), out)
-    return out
-
-
-@kernel(overloads=_OVERLOADS["_unordered_pair_representatives"], cache=True, parallel=True, nogil=True)
-def _unordered_pair_representatives(alt, bin_starts, bin_stops, first_label, second_label, out_rep, out_swap):
-    """(out_rep int64[U, B], out_swap bool[U, B]): canonicalize unordered allele-group pairs {g1, g2}.
-
-    Under a homologue-symmetric read chain (ReadEmissionBuilder), swapping the two haplotypes' allele profiles
-    exchanges homologues 1 and 2, so M_{(q, p)}[i, j] = M_{(p, q)}[perm[i], perm[j]] with identical log scale.
-    Deduplicating on canonical {min(g1, g2), max(g1, g2)} cuts C^3 bin-matrix compilation by up to 2x while
-    recording ``out_swap[u, b]`` when the pair's homologue order is reversed relative to its representative.
+    When ``unordered`` is True, canonicalises ``{min(g1, g2), max(g1, g2)}`` under a homologue-symmetric read chain
+    and sets ``out_swap[u, b]`` whenever the pair's homologue order is reversed relative to its representative.
     """
     n_labels = alt.shape[0]
     n_pairs = len(first_label)
@@ -121,30 +77,48 @@ def _unordered_pair_representatives(alt, bin_starts, bin_stops, first_label, sec
             same = 1 if (x1 == x2 and x1 < n_labels - 1) else 0
             g1 = group[x1]
             g2 = group[x2]
-            if g1 <= g2:
-                lo, hi, flip = g1, g2, np.int8(0)
-            else:
+            if unordered and g1 > g2:
                 lo, hi, flip = g2, g1, np.int8(1)
-            if table[same, lo, hi] < 0:
+            else:
+                lo, hi, flip = g1, g2, np.int8(0)
+            rep = table[same, lo, hi]
+            if rep < 0:
                 table[same, lo, hi] = u
                 table_flip[same, lo, hi] = flip
                 out_rep[u, b] = u
-                out_swap[u, b] = False
+                if unordered:
+                    out_swap[u, b] = False
             else:
-                out_rep[u, b] = table[same, lo, hi]
-                out_swap[u, b] = flip != table_flip[same, lo, hi]
+                out_rep[u, b] = rep
+                if unordered:
+                    out_swap[u, b] = flip != table_flip[same, lo, hi]
+
+
+def _run_pair_representatives(alt, bin_starts, bin_stops, first, second, *, unordered: bool):
+    n_pairs, n_bins = len(first), len(bin_starts)
+    out_rep = np.empty((n_pairs, n_bins), dtype=np.int64)
+    out_swap = np.empty((n_pairs, n_bins) if unordered else (0, 0), dtype=np.bool_)
+    _compute_pair_representatives(
+        np.ascontiguousarray(alt, dtype=np.float64),
+        np.asarray(bin_starts, dtype=np.int64),
+        np.asarray(bin_stops, dtype=np.int64),
+        np.asarray(first, dtype=np.int64),
+        np.asarray(second, dtype=np.int64),
+        bool(unordered),
+        out_rep,
+        out_swap,
+    )
+    return out_rep, out_swap
+
+
+def pair_representatives(alt, bin_starts, bin_stops, first, second):
+    """int64[U, B]: ordered allele-group representative of each unordered pair ``(first, second)`` over bins."""
+    return _run_pair_representatives(alt, bin_starts, bin_stops, first, second, unordered=False)[0]
 
 
 def unordered_pair_representatives(alt, bin_starts, bin_stops, first, second):
-    """(int64[U, B] representative, bool[U, B] swapped): _unordered_pair_representatives over bins."""
-    out_rep = np.empty((len(first), len(bin_starts)), dtype=np.int64)
-    out_swap = np.empty((len(first), len(bin_starts)), dtype=np.bool_)
-    _unordered_pair_representatives(
-        np.ascontiguousarray(alt, dtype=np.float64), np.asarray(bin_starts, dtype=np.int64),
-        np.asarray(bin_stops, dtype=np.int64), np.asarray(first, dtype=np.int64),
-        np.asarray(second, dtype=np.int64), out_rep, out_swap,
-    )
-    return out_rep, out_swap
+    """(int64[U, B] representative, bool[U, B] swapped): canonical unordered allele-group representatives over bins."""
+    return _run_pair_representatives(alt, bin_starts, bin_stops, first, second, unordered=True)
 
 
 @kernel(overloads="f64[4], f64[3], i64*2, f64[2]", cache=True, inline="always", nogil=True)

@@ -19,9 +19,7 @@ if TYPE_CHECKING:
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-import sys
-from typing import Any
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 import numpy as np
 
@@ -68,9 +66,15 @@ from ...science.selection.rounds import BlockSelection, BlockTask, block_task_by
 from ...science.selection.run import initial_tasks, round_names, round_tasks
 from ...science.shared.observation import background_likelihoods, mix_likelihoods
 from ...store.progress import UnitProgress
-from ...store.protocol import ClaimBusy, claim, publish_many, read_items
+from ...store.protocol import ClaimBusy, publish_many, read_items
 from ...store.store import CheckpointStore
-from ..framework import Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey, close_progress, unit_progress
+from ..context import StageRun
+from ..framework import (
+    ClaimedBatch, Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey,
+    claim_or_load, claim_with_progress, gather_expansion, receipt_if_present, record_keys, require_receipt, unit_progress,
+)
+from ..inputs.chain import _chain_evidence, _chain_input
+from ..inputs.products import task_inputs
 from .records import (
     ROUNDS,
     SCHEMA as SELECTION_SCHEMA,
@@ -225,33 +229,28 @@ def _run_block(
             memo_scope=memo_scope,
         )
     key, identity = scope.key("block", block.index), scope.derivation("block", block.index)
-    with claim(scope.file, key, identity, blocking=False) as needed:
-        if not needed:
-            saved = scope.load_block(block.index, memos=retain_memo)
-            assert saved is not None
-            return saved
-        # A long block snapshots its search state (store.progress), so that a stopped run resumes inside it.
-        progress = unit_progress(scope.file, key, identity)
-        result = _compute_block(
-            block,
-            settings,
-            evidence,
-            outlier_rate=outlier_rate,
-            allele_misread=allele_misread,
-            reverse=reverse,
-            census_sink=census_sink,
-            threads=threads,
-            memo_scope=memo_scope,
-            progress=progress,
+
+    def _load() -> BlockSelection:
+        saved = scope.load_block(block.index, memos=retain_memo)
+        assert saved is not None
+        return saved
+
+    def _compute(progress: UnitProgress) -> BlockSelection:
+        return _compute_block(
+            block, settings, evidence, outlier_rate=outlier_rate, allele_misread=allele_misread,
+            reverse=reverse, census_sink=census_sink, threads=threads, memo_scope=memo_scope, progress=progress,
         )
+
+    def _save(result: BlockSelection) -> None:
         if isinstance(scope, SelectionRecords):
             publish_many(scope.file, _block_publish_records(scope, result))
         else:
             scope.save_block(result)
-        close_progress(progress)
-        # Publication retains the complete memo for resume and the next round.
-        # The gather needs the outcome/release, and can drop the memo immediately.
-        return result if retain_memo else replace(result, memo=None)
+
+    result = claim_with_progress(scope.file, key, identity, load=_load, compute=_compute, save=_save)
+    # Publication retains the complete memo for resume and the next round.
+    # The gather needs the outcome/release, and can drop the memo immediately.
+    return result if retain_memo else replace(result, memo=None)
 
 
 def _run_blocks(
@@ -302,84 +301,35 @@ def _run_blocks(
         return tuple(results)
 
     results_batched: list[Any] = []
-    busy_error: ClaimBusy | None = None
-    pending_entries: list[tuple[str, str, Any]] = []
-    pending_progress: list[UnitProgress] = []
-    pending_blocks = 0
-    claims_stack = ExitStack()
-
-    def flush_pending() -> None:
-        nonlocal pending_blocks
-        if pending_entries:
-            publish_many(scope.file, pending_entries)
-            pending_entries.clear()
-        for progress in pending_progress:
-            close_progress(progress)
-        pending_progress.clear()
-        pending_blocks = 0
-        claims_stack.close()
-
-    try:
+    with ClaimedBatch(scope.file, max_pending=_PUBLISH_BATCH_MAX) as batch:
         with ExitStack() as memo_stack:
-            memo_reader = (
-                memo_stack.enter_context(memo_scope.file.batch())
-                if (memo_scope is not None and isinstance(memo_scope, SelectionRecords))
-                else None
-            )
+            memo_reader = memo_stack.enter_context(memo_scope.file.batch()) if isinstance(memo_scope, SelectionRecords) else None
             for block in blocks:
                 team = max(1, int(current_budget().threads())) if live_budget else max(1, int(threads))
                 key, identity = scope.key("block", block.index), scope.derivation("block", block.index)
-                cm = claim(scope.file, key, identity, blocking=False)
-                try:
-                    needed = cm.__enter__()
-                except ClaimBusy as error:
-                    busy_error = error
-                    continue
-                if not needed:
-                    try:
+                with batch.acquire(key, identity) as needed:
+                    if needed is None:
+                        continue
+                    if not needed:
                         if return_records:
                             saved = scope.load_block(block.index, memos=retain_memos)
                             assert saved is not None
                             results_batched.append(saved)
                         else:
                             results_batched.append(block.index)
-                    except BaseException:
-                        cm.__exit__(*sys.exc_info())
-                        raise
-                    else:
-                        cm.__exit__(None, None, None)
-                    continue
-                claims_stack.push(cm)
-                progress = unit_progress(scope.file, key, identity)
-                result = _compute_block(
-                    block,
-                    settings,
-                    evidence,
-                    outlier_rate=outlier_rate,
-                    allele_misread=allele_misread,
-                    reverse=reverse,
-                    census_sink=census_sink,
-                    threads=team,
-                    memo_scope=memo_scope,
-                    memo_reader=memo_reader,
-                    progress=progress,
-                )
-                pending_entries.extend(_block_publish_records(scope, result))
-                pending_progress.append(progress)
-                pending_blocks += 1
-                if return_records:
-                    results_batched.append(result if retain_memos else replace(result, memo=None))
-                else:
-                    results_batched.append(block.index)
-                del result
-                if pending_blocks >= _PUBLISH_BATCH_MAX:
-                    flush_pending()
-            flush_pending()
-    except BaseException:
-        claims_stack.__exit__(*sys.exc_info())
-        raise
-    if busy_error is not None:
-        raise busy_error
+                        continue
+                    progress = unit_progress(scope.file, key, identity)
+                    result = _compute_block(
+                        block, settings, evidence, outlier_rate=outlier_rate, allele_misread=allele_misread,
+                        reverse=reverse, census_sink=census_sink, threads=team,
+                        memo_scope=memo_scope, memo_reader=memo_reader, progress=progress,
+                    )
+                    batch.stage(_block_publish_records(scope, result), progress=progress)
+                    results_batched.append(
+                        (result if retain_memos else replace(result, memo=None)) if return_records else block.index
+                    )
+                    del result
+    batch.raise_if_busy()
     return tuple(results_batched)
 
 
@@ -605,18 +555,16 @@ def round_expansion(
                 thread_argument="threads",
             )
         )
-    keys = tuple(task.key for task in tasks)
     indices = tuple(block.index for block in blocks)
-    gather = Task(
+    return gather_expansion(
+        tasks,
         TaskKey("selection", "selected", contig, round_name),
         _gather_round,
-        args=(scope, indices, tuple(saved), tuple(ResultRef(key) for key in keys)),
+        args=(scope, indices, tuple(saved), tuple(ResultRef(task.key) for task in tasks)),
         kwargs=dict(return_mode=effective_mode),
-        depends_on=keys,
         affinity=contig,
         outputs=() if scope is None else (RecordKey(contig, scope.key("selected")),),
     )
-    return Expansion(tuple(tasks), gather)
 
 
 def _trim_refit_finished(result: RefitFinished) -> RefitFinished:
@@ -646,27 +594,39 @@ def _run_refit(
 ) -> RefitFinished:
     """Gather one component's private evidence and finish it on its allocated team."""
     if scope is not None:
-        with claim(scope.file, scope.key("refit", task.index), scope.derivation("refit", task.index),
-                   blocking=False) as needed:
-            if not needed:
-                saved = scope.load_refit(task.index)
-                assert saved is not None
-                return _trim_refit_finished(saved) if trim else saved
-            result = _run_refit(
+        def _load() -> RefitFinished:
+            saved = scope.load_refit(task.index)
+            assert saved is not None
+            return _trim_refit_finished(saved) if trim else saved
+
+        return claim_or_load(
+            scope.file, scope.key("refit", task.index), scope.derivation("refit", task.index),
+            load=_load,
+            compute=lambda: _run_refit(
                 task, likelihoods, observed, cohort, outlier_rate=outlier_rate, allele_misread=allele_misread,
-                reverse=reverse,
-                census_sink=census_sink, threads=threads, trim=trim,
-            )
-            scope.save_refit(result)
-            return result
+                reverse=reverse, census_sink=census_sink, threads=threads, trim=trim,
+            ),
+            save=scope.save_refit,
+        )
     # The component's mixed likelihoods (the run's outlier rate against the cohort law, science.shared.observation).
     gl = gather_likelihoods(likelihoods, task.columns)
     law = np.asarray(cohort[:, task.columns], dtype=np.float64)
     background = background_likelihoods(gl, law)
     if task.search_alleles_reversed:
-        gl = gl[..., ::-1]
+        # Swap REF/ALT homozygotes in place before mixing to avoid a 24 N L_c non-contiguous copy (R-04).
+        if (
+            not gl.flags.writeable
+            or not gl.flags.owndata
+            or (isinstance(likelihoods, np.ndarray) and np.shares_memory(gl, likelihoods))
+        ):
+            gl = np.array(gl, copy=True)
+        for s_idx in range(gl.shape[0]):
+            tmp = gl[s_idx, :, 0].copy()
+            gl[s_idx, :, 0] = gl[s_idx, :, 2]
+            gl[s_idx, :, 2] = tmp
         law = law[..., ::-1]  # the homozygote shares (q0, q2) in the reversed coding
     gl = mix_likelihoods(gl, background, outlier_rate, allele_misread)
+    del background
     seen = np.ascontiguousarray(observed[:, task.columns])
     with thread_team(default=threads):
         output = refit_component(
@@ -736,54 +696,24 @@ def _run_refits(
             for task in tasks
         ]
     results: list[RefitFinished] = []
-    pending_entries: list[tuple[str, str, dict[str, Any]]] = []
-    busy_error: ClaimBusy | None = None
-    claims_stack = ExitStack()
-    try:
+    with ClaimedBatch(scope.file) as batch:
         with scope.file.batch() as reader:
             for task in tasks:
-                cm = claim(scope.file, scope.key("refit", task.index), scope.derivation("refit", task.index), blocking=False)
-                try:
-                    needed = cm.__enter__()
-                except ClaimBusy as error:
-                    busy_error = error
-                    continue
-                if not needed:
-                    try:
-                        saved = scope.load_refit(task.index, reader=reader)
-                        if saved is None:
-                            saved = scope.load_refit(task.index)
+                with batch.acquire(scope.key("refit", task.index), scope.derivation("refit", task.index)) as needed:
+                    if needed is None:
+                        continue
+                    if not needed:
+                        saved = scope.load_refit(task.index, reader=reader) or scope.load_refit(task.index)
                         assert saved is not None
                         results.append(_trim_refit_finished(saved) if trim else saved)
-                    except BaseException:
-                        cm.__exit__(*sys.exc_info())
-                        raise
-                    else:
-                        cm.__exit__(None, None, None)
-                    continue
-                claims_stack.push(cm)
-                res = _run_refit(
-                    task,
-                    likelihoods,
-                    observed,
-                    cohort,
-                    outlier_rate=outlier_rate,
-                    allele_misread=allele_misread,
-                    reverse=reverse,
-                    census_sink=census_sink,
-                    threads=threads,
-                    trim=trim,
-                )
-                pending_entries.append(_refit_publish_entry(scope, res))
-                results.append(res)
-        if pending_entries:
-            publish_many(scope.file, pending_entries)
-        claims_stack.close()
-    except BaseException:
-        claims_stack.__exit__(*sys.exc_info())
-        raise
-    if busy_error is not None:
-        raise busy_error
+                        continue
+                    res = _run_refit(
+                        task, likelihoods, observed, cohort, outlier_rate=outlier_rate, allele_misread=allele_misread,
+                        reverse=reverse, census_sink=census_sink, threads=threads, trim=trim,
+                    )
+                    batch.stage((_refit_publish_entry(scope, res),))
+                    results.append(res)
+    batch.raise_if_busy()
     return results
 
 
@@ -935,75 +865,38 @@ def context_expansion(
             else:
                 groups.append([spec])
                 group_weights.append(weight)
+    shared_kwargs = dict(
+        outlier_rate=outlier_rate, allele_misread=allele_misread, reverse=reverse,
+        census_sink=census_sink, scope=scope, trim=trim_return,
+    )
     task_list: list[Task] = []
     for group in groups:
-        if len(group) == 1:
-            spec = group[0]
-            task_list.append(
-                Task(
-                    TaskKey("selection", f"refit:{spec.index:06d}", contig, round_name),
-                    _run_refit,
-                    args=(spec, evidence.likelihoods, observed, evidence.loo_frequencies),
-                    kwargs=dict(
-                        outlier_rate=outlier_rate,
-                        allele_misread=allele_misread,
-                        reverse=reverse,
-                        census_sink=census_sink,
-                        scope=scope,
-                        trim=trim_return,
-                    ),
-                    outputs=() if scope is None else (RecordKey(contig, scope.key("refit", spec.index)),),
-                    resources=ResourceRequest(
-                        1,
-                        max_threads,
-                        refit_task_bytes(observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads),
-                    ),
-                    thread_argument="threads",
-                )
+        single = len(group) == 1
+        batch_specs = tuple(group)
+        fn = _run_refit if single else _run_refits
+        first_arg: Any = batch_specs[0] if single else batch_specs
+        outputs = () if scope is None else record_keys(contig, [scope.key("refit", spec.index) for spec in batch_specs])
+        working = max(
+            refit_task_bytes(observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads)
+            for spec in batch_specs
+        )
+        task_list.append(
+            Task(
+                TaskKey("selection", f"refit:{batch_specs[0].index:06d}", contig, round_name),
+                fn, args=(first_arg, evidence.likelihoods, observed, evidence.loo_frequencies),
+                kwargs=shared_kwargs, outputs=outputs,
+                resources=ResourceRequest(1, max_threads, working), thread_argument="threads",
             )
-        else:
-            batch_specs = tuple(group)
-            task_list.append(
-                Task(
-                    TaskKey("selection", f"refit:{batch_specs[0].index:06d}", contig, round_name),
-                    _run_refits,
-                    args=(batch_specs, evidence.likelihoods, observed, evidence.loo_frequencies),
-                    kwargs=dict(
-                        outlier_rate=outlier_rate,
-                        allele_misread=allele_misread,
-                        reverse=reverse,
-                        census_sink=census_sink,
-                        scope=scope,
-                        trim=trim_return,
-                    ),
-                    outputs=()
-                    if scope is None
-                    else tuple(RecordKey(contig, scope.key("refit", spec.index)) for spec in batch_specs),
-                    resources=ResourceRequest(
-                        1,
-                        max_threads,
-                        max(
-                            refit_task_bytes(
-                                observed.shape[0], len(spec.columns), spec.cavity_bins, len(spec.h), max_threads
-                            )
-                            for spec in batch_specs
-                        ),
-                    ),
-                    thread_argument="threads",
-                )
-            )
-    tasks = tuple(task_list)
-    keys = tuple(task.key for task in tasks)
-    gather = Task(
+        )
+    return gather_expansion(
+        task_list,
         TaskKey("selection", "proposals", contig, round_name),
         _gather_context,
-        args=(panels, specs, skipped, tuple(ResultRef(key) for key in keys), scope),
+        args=(panels, specs, skipped, tuple(ResultRef(task.key) for task in task_list), scope),
         kwargs=dict(trim_return=trim_return),
-        depends_on=keys,
         affinity=contig,
         outputs=() if scope is None else (RecordKey(contig, scope.key("proposals")),),
     )
-    return Expansion(tasks, gather)
 
 
 @dataclass(frozen=True)
@@ -1061,6 +954,16 @@ def _selected_calls(
     return tuple(calls)
 
 
+def _chain_expansion(
+    expansion: Expansion, unit: str, contig: str, round_name: str, fn: Callable[..., Any], leading: Any
+) -> Expansion:
+    gather = Task(
+        TaskKey("selection", unit, contig, round_name),
+        fn, args=(leading, ResultRef(expansion.gather.key)), depends_on=(expansion.gather.key,), affinity=contig,
+    )
+    return Expansion((*expansion.subtasks, expansion.gather), gather)
+
+
 def _expand_refit(state: RoundState, assembled: AssemblyResult | AssemblyProduct) -> Expansion:
     session, scope = state.session, state.scopes[state.index]
     assert state.previous is not None
@@ -1082,14 +985,7 @@ def _expand_refit(state: RoundState, assembled: AssemblyResult | AssemblyProduct
         max_threads=session.max_threads,
         trim_return=True,
     )
-    gather = Task(
-        TaskKey("selection", "context_ready", session.contig, scope.round_name),
-        _after_refit,
-        args=(state, ResultRef(expansion.gather.key)),
-        depends_on=(expansion.gather.key,),
-        affinity=session.contig,
-    )
-    return Expansion((*expansion.subtasks, expansion.gather), gather)
+    return _chain_expansion(expansion, "context_ready", session.contig, scope.round_name, _after_refit, state)
 
 
 def _after_refit(state: RoundState, result: tuple[tuple[ContextProposal, ...], RefitSummary]) -> Expansion:
@@ -1128,14 +1024,7 @@ def _expand_blocks(state: RoundState, proposals: Sequence[ContextProposal] | Non
     )
     if not state.return_panels:
         return expansion
-    gather = Task(
-        TaskKey("selection", "round_ready", session.contig, scope.round_name),
-        _after_round,
-        args=(scope, ResultRef(expansion.gather.key)),
-        depends_on=(expansion.gather.key,),
-        affinity=session.contig,
-    )
-    return Expansion((*expansion.subtasks, expansion.gather), gather)
+    return _chain_expansion(expansion, "round_ready", session.contig, scope.round_name, _after_round, scope)
 
 
 def _after_round(scope: SelectionRecords, _indices: tuple[int, ...]) -> tuple[LocalPanel, ...]:
@@ -1214,11 +1103,6 @@ def selection_round_task(
     )
 
 
-from ..inputs.products import task_inputs
-from ..context import StageRun
-from ..inputs.chain import _chain_input, _chain_evidence
-
-
 @dataclass(frozen=True)
 class SelectionInputs:
     """Picklable capability loading checked discovery and evidence only when a round needs them."""
@@ -1269,10 +1153,9 @@ def _selected_result(root, contig, round_name):
     """Return the checked selected publication after its round expansion."""
     from . import records
 
-    reader, store = task_inputs(root)
+    reader, _store = task_inputs(root)
     request = reader.request(records, "selected", contig, stage="local_selection_" + round_name)
-    reader.require_receipt(request, contig)
-    return {RecordKey(contig, request.key): request.identity}
+    return require_receipt(reader, request, contig)
 
 
 def run(
@@ -1286,25 +1169,23 @@ def run(
     cores: int = 1,
 ) -> Expansion | dict[RecordKey, str]:
     """Expand precisely one selection round, consuming the preceding context assembly."""
-    from ...engine.graph import Expansion, RecordKey, ResultRef, Task, TaskKey
     from ..discovery import records as discovery_records
     from ..evidence import records as evidence_records
     from ..observation import records as observation_records
     from ..relatedness.working_map import working_maps
-    from ..selection.tasks import SelectionSession, selection_round_task
+    from . import records as selection_records
 
     reader, store = task_inputs(root)
     # A round whose completion is published under the identities this run derives (each promised block,
     # memo and proposal record checked against its identity) is not expanded: its selected-record receipt is the
     # gather's. Expanding would decode every panel before the gather checks that same record.
-    from ..selection import records as selection_records
-
     done = selection_records.result_reader(
         store, reader.manifest, product="selected", contig=contig, stage="local_selection_" + round_name
     )
     if done is not None and done.scopes[done.round_index].selected(verify=True) is not None:
-        if reader.receipt(done, contig) is not None:
-            return {RecordKey(contig, done.key): done.identity}
+        receipt = receipt_if_present(reader, done, contig)
+        if receipt is not None:
+            return receipt
     upstream = {}
     for name, adapter in (("evidence", evidence_records), ("discovery", discovery_records)):
         request = reader.request(adapter, name, contig)
@@ -1332,14 +1213,10 @@ def run(
         key=TaskKey("selection", "select", contig, round_name),
         return_panels=False,
     )
-    gather = Task(
-        TaskKey("selection", "published", contig, round_name),
-        _selected_result,
-        (root, contig, round_name),
-        depends_on=(child.key,),
-        affinity=contig,
+    return gather_expansion(
+        (child,), TaskKey("selection", "published", contig, round_name), _selected_result,
+        (root, contig, round_name), affinity=contig,
     )
-    return Expansion((child,), gather)
 
 
 def task(key, context: StageRun) -> Task:

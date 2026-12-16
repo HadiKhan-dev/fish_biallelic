@@ -31,6 +31,7 @@ from haplotype_reconstruction.core.kernels import kernel, sigs
 from ...shared.alleles import complement_calls
 from .. import orders as tie_rules
 from ..pairs import emission_pair_index as pair
+from .component_workspace import check_alphabet_bound
 from .objective import row_max, unordered_pairs
 from .overloads import overloads_for
 from .parameters import POLISH_BEAM_WIDTH as BEAM_WIDTH
@@ -115,41 +116,60 @@ def rank_table_ragged(emissions, bin_offsets, col_offsets):
     return flat, inf
 
 
-@kernel(overloads=overloads_for(__name__, "potts_bin_messages_ragged"), cache=True, parallel=True, nogil=True)
-def potts_bin_messages_ragged(haps, flat_logs, col_offsets, offsets, rho):
-    """Normalised Potts flank messages directly over compact ragged bin emissions (zero 3D padding)."""
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _potts_bin_messages_impl(haps, logs, flat_logs, col_offsets, offsets, rho, ragged):
+    """Shared dense/ragged normalised Potts flank messages at every block boundary."""
     first, second = unordered_pairs(len(haps))
     qn = len(first)
     blocks = len(offsets) - 1
-    n = flat_logs.shape[0]
+    n = flat_logs.shape[0] if ragged else len(logs)
     f = np.zeros((blocks + 1, n, qn))
     g = np.zeros_like(f)
     for s in prange(n):
         row = np.zeros(qn)
         for b in range(blocks):
             for j in range(offsets[b], offsets[b + 1]):
-                base = col_offsets[j]
-                if flat_logs[s, base] == 0.0:
-                    continue
-                floor = row_max(row) - bin_cost(rho, s, j, qn)
-                for q in range(qn):
-                    row[q] = max(row[q], floor) + flat_logs[s, base + 1 + pair(haps[first[q], j], haps[second[q], j])]
+                if ragged:
+                    base = col_offsets[j]
+                    if flat_logs[s, base] == 0.0:
+                        continue
+                    floor = row_max(row) - bin_cost(rho, s, j, qn)
+                    for q in range(qn):
+                        row[q] = max(row[q], floor) + flat_logs[s, base + 1 + pair(haps[first[q], j], haps[second[q], j])]
+                else:
+                    if logs[s, j, 0] == 0.0:
+                        continue
+                    floor = row_max(row) - bin_cost(rho, s, j, qn)
+                    for q in range(qn):
+                        row[q] = max(row[q], floor) + logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
             row -= row_max(row)
             f[b + 1, s] = row
         row = np.zeros(qn)
         for b in range(blocks - 1, -1, -1):
             for j in range(offsets[b + 1] - 1, offsets[b] - 1, -1):
-                base = col_offsets[j]
-                if flat_logs[s, base] == 0.0:
-                    continue
-                for q in range(qn):
-                    row[q] += flat_logs[s, base + 1 + pair(haps[first[q], j], haps[second[q], j])]
+                if ragged:
+                    base = col_offsets[j]
+                    if flat_logs[s, base] == 0.0:
+                        continue
+                    for q in range(qn):
+                        row[q] += flat_logs[s, base + 1 + pair(haps[first[q], j], haps[second[q], j])]
+                else:
+                    if logs[s, j, 0] == 0.0:
+                        continue
+                    for q in range(qn):
+                        row[q] += logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
                 floor = row_max(row) - bin_cost(rho, s, j, qn)
                 for q in range(qn):
                     row[q] = max(row[q], floor)
             row -= row_max(row)
             g[b, s] = row
     return f, g
+
+
+@kernel(overloads=overloads_for(__name__, "potts_bin_messages_ragged"), cache=True, nogil=True)
+def potts_bin_messages_ragged(haps, flat_logs, col_offsets, offsets, rho):
+    """Normalised Potts flank messages directly over compact ragged bin emissions (zero 3D padding)."""
+    return _potts_bin_messages_impl(haps, np.empty((0, 0, 0)), flat_logs, col_offsets, offsets, rho, True)
 
 
 @kernel(overloads=overloads_for(__name__, "_slice_unit_logs_ragged"), cache=True, nogil=True)
@@ -168,40 +188,11 @@ def _slice_unit_logs_ragged(flat_logs, col_offsets, lo, hi, unit_max_pairs):
     return out
 
 
-@kernel(overloads=overloads_for(__name__, "potts_bin_messages"), cache=True, parallel=True, nogil=True)
+@kernel(overloads=overloads_for(__name__, "potts_bin_messages"), cache=True, nogil=True)
 def potts_bin_messages(haps, logs, offsets, rho):
     """The surrogate's own normalised flank messages at every block boundary: forward
     switch-then-emission, backward emission-then-switch, per informative bin, Q-state map costs."""
-    first, second = unordered_pairs(len(haps))
-    qn = len(first)
-    blocks = len(offsets) - 1
-    n = len(logs)
-    f = np.zeros((blocks + 1, n, qn))
-    g = np.zeros_like(f)
-    for s in prange(n):
-        row = np.zeros(qn)
-        for b in range(blocks):
-            for j in range(offsets[b], offsets[b + 1]):
-                if logs[s, j, 0] == 0.0:
-                    continue
-                floor = row_max(row) - bin_cost(rho, s, j, qn)
-                for q in range(qn):
-                    row[q] = max(row[q], floor) + logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
-            row -= row_max(row)
-            f[b + 1, s] = row
-        row = np.zeros(qn)
-        for b in range(blocks - 1, -1, -1):
-            for j in range(offsets[b + 1] - 1, offsets[b] - 1, -1):
-                if logs[s, j, 0] == 0.0:
-                    continue
-                for q in range(qn):
-                    row[q] += logs[s, j, 1 + pair(haps[first[q], j], haps[second[q], j])]
-                floor = row_max(row) - bin_cost(rho, s, j, qn)
-                for q in range(qn):
-                    row[q] = max(row[q], floor)
-            row -= row_max(row)
-            g[b, s] = row
-    return f, g
+    return _potts_bin_messages_impl(haps, logs, np.empty((0, 0)), np.empty(0, np.int64), offsets, rho, False)
 
 
 _F64_3 = sigs("f64[3]")[0][0]
@@ -1033,29 +1024,57 @@ def _zero_inactive_flanks(logs, a, c, start_in, end_in):
     return start_out, end_out
 
 
-@kernel(overloads=overloads_for(__name__, "beam_template"), cache=True, nogil=True)
-def beam_template(
-    logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _beam_template_impl(
+    logs,
+    costs,
+    states,
+    cols,
+    candidates,
+    first,
+    second,
+    focal,
+    groups,
+    fwd,
+    bwd,
+    a,
+    c,
+    width,
+    current,
+    quantum,
+    shared_tables,
+    use_shared,
 ):
-    """One (founder, window) beam: the best distinct path, its H gain over the incumbent, counts and
-    the H certificate (best, largest dropped bound, gap, incumbent, best distinct)."""
+    """Shared direct / hoisted-table ``(founder, window)`` beam solve."""
     n, q = fwd.shape[1:]
     w = c - a
     active, active_other, bg = _focal_partition(first, second, focal)
     nb = len(bg)
-    prefixes = List()
-    segs = List()
+    prefixes = List.empty_list(_F64_3)
+    segs = List.empty_list(_F64_3)
     endsegs = List()
+    max_b = 1
     for u in range(a, c):
         b_u = logs[u].shape[1]
-        prefixes.append(np.empty((n, b_u + 1, nb)))
-        segs.append(np.full((n, b_u, b_u), -np.inf))
+        if not use_shared:
+            prefixes.append(np.empty((n, b_u + 1, nb)))
+            segs.append(np.full((n, b_u, b_u), -np.inf))
+        elif b_u > max_b:
+            max_b = b_u
         endsegs.append(np.empty((n, b_u)))
+    seg_buf = np.full((n, max_b, max_b), -np.inf) if use_shared else np.empty((0, 0, 0))
     start_msg, end_msg = _zero_inactive_flanks(logs, a, c, fwd[groups[a, 0]], bwd[groups[c - 1, 1]])
     upper = np.empty((w + 1, n, q))
     upper[w] = end_msg
     for u in range(c - 1, a - 1, -1):
-        _fill_unit_prefix_seg(logs[u], cols[u], first, second, bg, prefixes[u - a], segs[u - a])
+        if use_shared:
+            u_prefix, seg_best, seg_bx, seg_by, seg_mx, seg_my = shared_tables[u - a]
+            _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_buf)
+            u_seg = seg_buf
+        else:
+            u_prefix = prefixes[u - a]
+            u_seg = segs[u - a]
+            _fill_unit_prefix_seg(logs[u], cols[u], first, second, bg, u_prefix, u_seg)
         _box_unit_core(
             logs[u],
             costs[u],
@@ -1066,8 +1085,8 @@ def beam_template(
             active,
             active_other,
             bg,
-            prefixes[u - a],
-            segs[u - a],
+            u_prefix,
+            u_seg,
             upper[u - a + 1],
             upper[u - a],
             endsegs[u - a],
@@ -1078,10 +1097,7 @@ def beam_template(
     incumbent = 0.0
     for s in range(n):
         incumbent += _sum_max_row(base[s], upper[w, s])
-    # The box bound over every path of the window (each sample choosing its own rows)
-    # cannot beat the incumbent by more than the offer quantum -> no distinct path would be offered
-    # so the beam is skipped by the box certificate. The margin covers the bound's
-    # different summation order.
+    # Skip the beam when the per-sample box bound cannot beat incumbent + quantum (modulo rounding margin).
     bound = 0.0
     for s in range(n):
         bound += _sum_max_row(start_msg[s], upper[0, s])
@@ -1092,8 +1108,6 @@ def beam_template(
             np.array([1, 0, 0, 0, 0], np.int64),
             np.array([incumbent, -np.inf, 0.0, incumbent, -np.inf]),
         )
-    dummy_shared = List.empty_list(_BEAM_TABLE)
-    dummy_seg_buf = np.empty((0, 0, 0))
     return _beam_forward_loop(
         logs,
         costs,
@@ -1118,8 +1132,20 @@ def beam_template(
         prefixes,
         segs,
         endsegs,
-        dummy_shared,
-        dummy_seg_buf,
+        shared_tables,
+        seg_buf,
+    )
+
+
+@kernel(overloads=overloads_for(__name__, "beam_template"), cache=True, nogil=True)
+def beam_template(
+    logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum
+):
+    """One (founder, window) beam: the best distinct path, its H gain over the incumbent, counts and
+    the H certificate (best, largest dropped bound, gap, incumbent, best distinct)."""
+    return _beam_template_impl(
+        logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum,
+        List.empty_list(_BEAM_TABLE), False,
     )
 
 
@@ -1131,102 +1157,13 @@ def beam_template(
     cache=True, nogil=True,
 )
 def _beam_template_shared(
-    logs,
-    costs,
-    states,
-    cols,
-    candidates,
-    first,
-    second,
-    focal,
-    groups,
-    fwd,
-    bwd,
-    a,
-    c,
-    width,
-    current,
-    quantum,
+    logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum,
     shared_tables,
 ):
     """beam_template reusing focal-independent unit state tables across all K focals of a window."""
-    n, q = fwd.shape[1:]
-    w = c - a
-    active, active_other, bg = _focal_partition(first, second, focal)
-    max_b = 1
-    endsegs = List()
-    for u in range(a, c):
-        b_u = logs[u].shape[1]
-        if b_u > max_b:
-            max_b = b_u
-        endsegs.append(np.empty((n, b_u)))
-    seg_buf = np.full((n, max_b, max_b), -np.inf)
-    start_msg, end_msg = _zero_inactive_flanks(logs, a, c, fwd[groups[a, 0]], bwd[groups[c - 1, 1]])
-    upper = np.empty((w + 1, n, q))
-    upper[w] = end_msg
-    for u in range(c - 1, a - 1, -1):
-        all_prefix, seg_best, seg_bx, seg_by, seg_mx, seg_my = shared_tables[u - a]
-        _extract_focal_seg(seg_best, seg_bx, seg_by, seg_mx, seg_my, focal, seg_buf)
-        _box_unit_core(
-            logs[u],
-            costs[u],
-            states,
-            cols[u],
-            candidates[u],
-            focal,
-            active,
-            active_other,
-            bg,
-            all_prefix,
-            seg_buf,
-            upper[u - a + 1],
-            upper[u - a],
-            endsegs[u - a],
-        )
-    base = start_msg.copy()
-    for u in range(a, c):
-        _extend_inplace(base, logs[u], costs[u], states, cols[u], candidates[u][current[u, focal]], first, second, focal)
-    incumbent = 0.0
-    for s in range(n):
-        incumbent += _sum_max_row(base[s], upper[w, s])
-    bound = 0.0
-    for s in range(n):
-        bound += _sum_max_row(start_msg[s], upper[0, s])
-    if not bound > incumbent + quantum - PROGRAMME_RELATIVE_MARGIN * max(1.0, abs(incumbent)):
-        return (
-            np.full(w, -1, np.int64),
-            -np.inf,
-            np.array([1, 0, 0, 0, 0], np.int64),
-            np.array([incumbent, -np.inf, 0.0, incumbent, -np.inf]),
-        )
-    dummy_prefixes = List.empty_list(_F64_3)
-    dummy_segs = List.empty_list(_F64_3)
-    return _beam_forward_loop(
-        logs,
-        costs,
-        states,
-        cols,
-        candidates,
-        first,
-        second,
-        focal,
-        groups,
-        start_msg,
-        upper,
-        a,
-        c,
-        width,
-        current,
-        quantum,
-        incumbent,
-        active,
-        active_other,
-        bg,
-        dummy_prefixes,
-        dummy_segs,
-        endsegs,
-        shared_tables,
-        seg_buf,
+    return _beam_template_impl(
+        logs, costs, states, cols, candidates, first, second, focal, groups, fwd, bwd, a, c, width, current, quantum,
+        shared_tables, True,
     )
 
 
@@ -1382,17 +1319,7 @@ class WindowBeam:
         states = len(first)
         quantum = float(tie_rules.quantum("refine_F", 0.0))
         haps = np.ascontiguousarray(np.repeat(X, self.bin_counts, axis=1), np.int64)
-        threads = max(1, int(budget.threads()))
-        if potts is not None:
-            ff, gg = potts
-        else:
-            with budget.scope(threads):
-                if self._dense_logs is not None:
-                    ff, gg = potts_bin_messages(haps, self._dense_logs, self.bin_offsets, self.rho)
-                else:
-                    ff, gg = potts_bin_messages_ragged(
-                        haps, self._flat_logs, self._col_offsets, self.bin_offsets, self.rho
-                    )
+        ff, gg = self.potts_messages(X, budget) if potts is None else potts
         per = len(focals)
         # Polish requests every focal. Other callers' restricted banks
         # remain fresh; no partial result can populate a complete slot.
@@ -1450,6 +1377,7 @@ class WindowBeam:
                     context = self.coarse[1]
                     unique = {tuple(map(int, row)) for row in (*X[:, a:c], *context[u])}
                     p = np.asarray(sorted(unique), np.int64)
+                check_alphabet_bound(len(p), len(X), context=f"WindowBeam({_kind})")
                 order_u = sorted(
                     range(len(p)),
                     key=lambda r: (

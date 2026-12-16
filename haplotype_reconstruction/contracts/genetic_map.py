@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from ..core.kernels import kernel
 from .roles import record_field
 
 __all__ = [
@@ -31,6 +32,37 @@ __all__ = [
 # Default constant recombination rate in cM/Mb.
 DEFAULT_RATE_CM_PER_MB = 5.0
 _MAP_FORMAT = "piecewise_linear_cm_v1"
+_SORTED_INTERP_MIN_POS = 1024
+_SORTED_INTERP_MIN_KNOTS = 64
+
+
+@kernel(overloads="f64[1]:?, f64[1]:ro, f64[1]:ro, f64, i64, f64[1]", cache=True, nogil=True)
+def _interp_sorted(positions, knots, morgans, rate, start_j, out):
+    """Bit-identical two-pointer piecewise-linear interpolation with fallback tails for sorted 1-D positions."""
+    n = positions.shape[0]
+    last = knots.shape[0] - 1
+    k_first = knots[0]
+    m_first = morgans[0]
+    k_last = knots[last]
+    m_last = morgans[last]
+    j = start_j
+    for i in range(n):
+        x = positions[i]
+        if x < k_first:
+            out[i] = m_first + (x - k_first) * rate
+        elif x > k_last:
+            out[i] = m_last + (x - k_last) * rate
+        elif x == k_last:
+            out[i] = m_last
+        else:
+            while j + 1 < last and knots[j + 1] <= x:
+                j += 1
+            k0 = knots[j]
+            if x == k0:
+                out[i] = morgans[j]
+            else:
+                slope = (morgans[j + 1] - morgans[j]) / (knots[j + 1] - k0)
+                out[i] = slope * (x - k0) + morgans[j]
 
 
 @dataclass(frozen=True, eq=False)
@@ -108,11 +140,27 @@ class ChromosomeGeneticMap:
             result = positions * self.fallback_rate_per_bp
             return np.float64(result) if scalar else result
         knots, morgans = self.positions_bp, self._morgans
+        rate = self.fallback_rate_per_bp
+        if (
+            not scalar
+            and positions.ndim == 1
+            and positions.shape[0] >= _SORTED_INTERP_MIN_POS
+            and knots.shape[0] >= _SORTED_INTERP_MIN_KNOTS
+            and positions.flags.c_contiguous
+            and not np.isnan(positions[0])
+            and bool(np.all(positions[1:] >= positions[:-1]))
+        ):
+            start_j = int(np.searchsorted(knots, positions[0], side="right")) - 1
+            if start_j < 0:
+                start_j = 0
+            elif start_j > knots.shape[0] - 2:
+                start_j = knots.shape[0] - 2
+            result = np.empty(positions.shape[0], dtype=np.float64)
+            _interp_sorted(positions, knots, morgans, rate, start_j, result)
+            return result
         result = np.interp(positions, knots, morgans)
-        result = np.where(positions < knots[0], morgans[0] + (positions - knots[0]) * self.fallback_rate_per_bp, result)
-        result = np.where(
-            positions > knots[-1], morgans[-1] + (positions - knots[-1]) * self.fallback_rate_per_bp, result
-        )
+        result = np.where(positions < knots[0], morgans[0] + (positions - knots[0]) * rate, result)
+        result = np.where(positions > knots[-1], morgans[-1] + (positions - knots[-1]) * rate, result)
         return np.float64(result) if scalar else result
 
     def interval_morgans(self, left: ArrayLike, right: ArrayLike) -> NDArray[np.float64] | np.float64:

@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, overload
 import numpy as np
 
 from ...core.errors import InvariantError
+from ..context import StageRun
+from ..framework import RecordKey, ResourceRequest, Task, TaskKey, load_product, publish_product, read_matching_header
+from ..inputs.products import required_product, task_inputs
 from .records import SitesAdapter
 
 if TYPE_CHECKING:
@@ -153,6 +156,21 @@ def build(
     return (result, SiteDecisions(bits, ref_total, alt_total, provenance)) if trace else result
 
 
+def _verify_cached_source(
+    source: VerifiedSource,
+    file: CheckpointFile,
+    contig: str,
+    payload_identity: str,
+    sample_ids: Sequence[str] | None,
+    *,
+    team: int,
+) -> None:
+    verify_cached = getattr(source, "verify_cached_payload", None)
+    if verify_cached is not None and sample_ids is not None and verify_cached(file, contig, payload_identity, sample_ids):
+        return
+    source.verified_view(contig, payload_identity, team=team)
+
+
 def publish_sites(
     file: CheckpointFile,
     source: VerifiedSource,
@@ -172,18 +190,11 @@ def publish_sites(
     both protocol methods. Publication uses the common stage protocol and never stores output
     settings.
     """
-    from ..framework import load_product, publish_product
-
     adapter = SitesAdapter()
     if check_existing:
         previous = load_product(file, "sites", expected, adapter)
         if previous is not None:
-            verify_cached = getattr(source, "verify_cached_payload", None)
-            if verify_cached is not None and verify_cached(
-                file, evidence.contig, payload_identity, evidence.sample_ids
-            ):
-                return previous
-            source.verified_view(evidence.contig, payload_identity, team=team)
+            _verify_cached_source(source, file, evidence.contig, payload_identity, evidence.sample_ids, team=team)
             return previous
     view = source.verified_view(evidence.contig, payload_identity, team=team)
     result = build(view, evidence)
@@ -191,18 +202,13 @@ def publish_sites(
     return result
 
 
-from ..inputs.products import task_inputs, required_product
-from ..context import StageRun
-from ..framework import Task, TaskKey, RecordKey, ResourceRequest
-
 # Cap VCF window-reader threads in sites so narrow I/O work never leases a whole node (A35-06).
 _SITES_VCF_MAX_CORES = 4
 
 
 def run(root: str, contig: str, source: Any, *, team: int = 1) -> str:
     """Publish the option-independent site product after checked evidence."""
-    from ...contracts.roles import require_schema
-    from ...store.protocol import bound_payload_identity, read_items
+    from ...store.protocol import bound_payload_identity
     from ..evidence import records
     from . import records as sites_records
 
@@ -221,36 +227,30 @@ def run(root: str, contig: str, source: Any, *, team: int = 1) -> str:
         payload_identity=bound_id,
     )
     if reader.receipt(expected, contig) is not None:
-        verify_cached = getattr(source, "verify_cached_payload", None)
-        if (
-            verify_cached is not None
-            and "sample_ids" in manifest
-            and manifest["sample_ids"] is not None
-            and verify_cached(file, contig, bound_id, tuple(map(str, manifest["sample_ids"])))
-        ):
-            return expected.identity
-        source.verified_view(contig, bound_id, team=team)
+        raw_samples = manifest.get("sample_ids")
+        sample_ids = None if raw_samples is None else tuple(map(str, raw_samples))
+        _verify_cached_source(source, file, contig, bound_id, sample_ids, team=team)
         return expected.identity
 
     # Fresh build: selectively read only the lightweight metadata & 1D site axes from evidence,
     # avoiding decompression of full-contig GL/LOO/count arrays.
-    saved = read_items(
+    payload = read_matching_header(
         file,
         records.EVIDENCE,
         ev_request.identity,
-        ("schema", "payload_identity", "contig", "sample_ids", "positions", "founder_excluded"),
+        ("payload_identity", "contig", "sample_ids", "positions", "founder_excluded"),
+        schemas=records.SCHEMA,
     )
-    if saved is None:
+    if payload is None:
         raise InvariantError(f"{contig}: required evidence product is missing")
-    require_schema(saved.payload, records.SCHEMA)
     report = required_product(reader, records, "summary", contig)
     quality = report.site_quality
     view = SiteEvidence(
-        contig=str(saved.payload["contig"]),
-        sample_ids=tuple(map(str, saved.payload["sample_ids"])),
-        positions=np.asarray(saved.payload["positions"], dtype=np.int64),
+        contig=str(payload["contig"]),
+        sample_ids=tuple(map(str, payload["sample_ids"])),
+        positions=np.asarray(payload["positions"], dtype=np.int64),
         input_positions=report.input_positions,
-        founder_excluded=np.asarray(saved.payload["founder_excluded"], dtype=bool),
+        founder_excluded=np.asarray(payload["founder_excluded"], dtype=bool),
         rule_bits=quality.rule_bits,
         applied_rules=tuple(quality.applied_rules),
         enabled=quality.enabled,
@@ -264,7 +264,7 @@ def run(root: str, contig: str, source: Any, *, team: int = 1) -> str:
         source,
         view,
         expected=expected.identity,
-        payload_identity=str(saved.payload["payload_identity"]),
+        payload_identity=str(payload["payload_identity"]),
         team=team,
         check_existing=False,
     )

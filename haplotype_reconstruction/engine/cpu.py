@@ -7,7 +7,9 @@ them back at a boundary. In-flight kernels and nested children retain their clai
 
 from __future__ import annotations
 
+import heapq
 import logging
+import math
 import os
 import threading
 import time
@@ -218,6 +220,14 @@ class PoolCounters:
         raw = max(0, self.reserved.value - int(exclude))
         return min(raw, total // 2)
 
+    def _set_total_locked(self, threads: int) -> None:
+        """Update total while caller holds ``self.admission``; notify waiters on growth or tightened reservation."""
+        old = read_counter(self.total)
+        if threads != old:
+            self._store(self.total, threads)
+            if threads > old or (threads < old and self.reserved.value > threads // 2):
+                self.admission.notify_all()
+
     def set_total(self, threads: int) -> None:
         """Follow the live parent budget both ways. A raise wakes workers waiting for a CPU; a cut applies at the
         running tasks' own boundaries (share() then returns only CPUs within the new total; claims are never
@@ -226,11 +236,7 @@ class PoolCounters:
         if not self.admission.acquire(timeout=CPU_POLL_SECONDS):
             return
         try:
-            old = read_counter(self.total)
-            if threads != old:
-                self._store(self.total, threads)
-                if threads > old or (threads < old and self.reserved.value > threads // 2):
-                    self.admission.notify_all()
+            self._set_total_locked(threads)
         finally:
             self.admission.release()
 
@@ -281,6 +287,7 @@ class PoolSeat:
         self.runtime = 0
         self.reserved = 0
         self.next_check = 0.0
+        self._lease: LaneLease | None = None
 
     def begin_task(self, minimum: int = 1, *, width: int = 1, label: int = 0, dispatched: bool = False) -> None:
         """Reserve one CPU before admission (waiting meanwhile counts as a contender, so peers above their fair
@@ -445,14 +452,11 @@ class PoolSeat:
         c = self.counters
         with c.admission:
             if hasattr(c, "lease_state") and give_back:
-                lease = LaneLease(c.lease_state, c.lease_index)
+                lease = self._lease
+                if lease is None or lease.state is not c.lease_state or lease.index != c.lease_index:
+                    lease = self._lease = LaneLease(c.lease_state, c.lease_index)
                 _, total = lease.grow(floor=read_counter(c.claimed))
-                total = max(1, int(total))
-                old_total = read_counter(c.total)
-                if total != old_total:
-                    c._store(c.total, total)
-                    if total > old_total or (total < old_total and c.reserved.value > total // 2):
-                        c.admission.notify_all()
+                c._set_total_locked(max(1, int(total)))
             if not self.claimed:
                 return 1
             total = self._total()
@@ -573,32 +577,140 @@ def pool_seat() -> PoolSeat | None:
     return _POOL_SEAT
 
 
+class _RankTree:
+    """1-indexed Fenwick tree of 0/1 flags for O(log n) remaining-rank queries."""
+
+    __slots__ = ("tree",)
+
+    def __init__(self, n: int) -> None:
+        tree = [1] * (n + 1)
+        tree[0] = 0
+        for i in range(1, n + 1):
+            parent = i + (i & -i)
+            if parent <= n:
+                tree[parent] += tree[i]
+        self.tree = tree
+
+    def clear(self, index: int) -> None:
+        tree = self.tree
+        n = len(tree) - 1
+        i = index + 1
+        while i <= n:
+            tree[i] -= 1
+            i += i & -i
+
+    def rank(self, index: int) -> int:
+        tree = self.tree
+        total = 0
+        i = index
+        while i > 0:
+            total += tree[i]
+            i -= i & -i
+        return total
+
+
+def _equal_with_floors(budget: int, floors: list[int], *, min_one: bool) -> list[int]:
+    """Fixed point of pinning indices with ``floors[i] > equal_share(left, m, rank)`` in O(n log n)."""
+    n = len(floors)
+    if n == 0:
+        return []
+    fixed = [False] * n
+    shares = [0] * n
+    tree = _RankTree(n)
+    left = budget
+    m = n
+    for i in sorted(range(n), key=lambda k: (-floors[k], -k)):
+        floor_val = floors[i]
+        if left <= 0:
+            share = 1 if min_one else 0
+        else:
+            q, r = divmod(left, m)
+            share = q + (1 if tree.rank(i) < r else 0)
+            if min_one and share < 1:
+                share = 1
+        if floor_val > share:
+            shares[i] = floor_val
+            fixed[i] = True
+            left -= floor_val
+            m -= 1
+            tree.clear(i)
+        else:
+            break
+    if m > 0:
+        if left <= 0:
+            fill = 1 if min_one else 0
+            for i in range(n):
+                if not fixed[i]:
+                    shares[i] = fill
+        else:
+            q, r = divmod(left, m)
+            pos = 0
+            for i in range(n):
+                if not fixed[i]:
+                    val = q + (1 if pos < r else 0)
+                    shares[i] = 1 if (min_one and val < 1) else val
+                    pos += 1
+    return shares
+
+
 def _water_fill(shares: list[int], demands: list[int]) -> list[int]:
     """Lane shares by demand: each lane gets its base share (equal, or the straggler floor) but never more than its
     demand (the summed widths of its ready and running tasks; 0: unknown, no limit); what a lane cannot use goes to
     the lanes that can, in proportion to their base shares, until every CPU is placed or every demand is met."""
-    shares = list(shares)
-    fixed = [False] * len(shares)
-    while True:
-        capped = [k for k in range(len(shares)) if not fixed[k] and 0 < demands[k] < shares[k]]
-        if not capped:
-            return shares
-        leftover = sum(shares[k] - demands[k] for k in capped)
-        for k in capped:
-            shares[k], fixed[k] = demands[k], True
-        open_ = [k for k in range(len(shares)) if not fixed[k]]
-        if not open_:
-            return shares
-        for k, extra in zip(open_, _spread(leftover, [shares[k] for k in open_]), strict=True):
-            shares[k] += extra
+    base = list(shares)
+    n = len(base)
+    if not any(0 < demands[k] < base[k] for k in range(n)):
+        return base
+    fixed = [False] * n
+    result = [0] * n
+    total_remaining = sum(base)
+    open_weight = sum(w for w in base if w > 0)
+    open_count = n
+    pos_bounded = [k for k in range(n) if demands[k] > 0 and base[k] > 0]
+    zero_bounded = [k for k in range(n) if demands[k] > 0 and base[k] <= 0]
+    if open_weight > 0 and pos_bounded:
+        pos_bounded.sort(key=lambda k: (demands[k] / base[k], k))
+        for k in pos_bounded:
+            if open_weight <= 0 or demands[k] * open_weight > total_remaining * base[k]:
+                break
+            fixed[k] = True
+            result[k] = demands[k]
+            total_remaining -= demands[k]
+            open_weight -= base[k]
+            open_count -= 1
+    if open_weight == 0 and zero_bounded and open_count > 0:
+        zero_bounded.sort(key=lambda k: (demands[k], k))
+        for k in zero_bounded:
+            if demands[k] * open_count > total_remaining:
+                break
+            fixed[k] = True
+            result[k] = demands[k]
+            total_remaining -= demands[k]
+            open_count -= 1
+    open_ = [k for k in range(n) if not fixed[k]]
+    if not open_:
+        return result
+    if open_weight > 0:
+        leftover = total_remaining - open_weight
+        if leftover > 0:
+            for k, extra in zip(open_, _spread(leftover, [base[k] for k in open_]), strict=True):
+                result[k] = base[k] + extra
+        else:
+            for k in open_:
+                result[k] = base[k]
+    else:
+        for k, extra in zip(open_, _spread(max(0, total_remaining), [0] * len(open_)), strict=True):
+            result[k] = extra
+    return result
 
 
 def _spread(extra: int, weights) -> list[int]:
     """Split ``extra`` CPUs (zero or more) in proportion to ``weights`` (largest remainders, ties to the lower
     index)."""
     weights = [max(0.0, float(w)) for w in weights]
-    total = sum(weights) or float(len(weights))
-    exact = [extra * (w if sum(weights) else 1.0) / total for w in weights]
+    weight_sum = sum(weights)
+    total = weight_sum or float(len(weights))
+    exact = [extra * (w if weight_sum else 1.0) / total for w in weights]
     result = [int(x) for x in exact]
     for i in sorted(range(len(exact)), key=lambda i: (int(exact[i]) - exact[i], i))[: extra - sum(result)]:
         result[i] += 1
@@ -621,20 +733,7 @@ def floor_shares(budget: int, weights, total: float) -> list[int]:
         return [fair_share(budget, n, rank) for rank in range(n)]
     spare = budget - n
     entitled = [1 + int(spare * value / total) for value in weights]
-    fixed = [False] * n
-    while True:
-        rest = [i for i in range(n) if not fixed[i]]
-        left = budget - sum(entitled[i] for i in range(n) if fixed[i])
-        equal = [fair_share(left, len(rest), rank) for rank in range(len(rest))]
-        grow = [i for i, share in zip(rest, equal, strict=False) if entitled[i] > share]
-        if not grow:
-            break
-        for i in grow:
-            fixed[i] = True
-    shares = list(entitled)
-    for i, share in zip(rest, equal, strict=False):
-        shares[i] = share
-    return shares
+    return _equal_with_floors(budget, entitled, min_one=True)
 
 
 class LeaseState:
@@ -660,6 +759,7 @@ class LeaseState:
         self.floors = context.Array("i", workers, lock=False)
         self.lock = context.Lock()
         self.budget = int(budget)
+        self._shares_cache: tuple[tuple, tuple[int, ...]] | None = None
         self.proportional = task_weights is not None
         if self.proportional:
             values = [max(0.0, float(value)) for value in task_weights]
@@ -675,11 +775,16 @@ class LeaseState:
         holds those CPUs until the tasks return them at their boundaries."""
         return self.budget - sum(max(claim, held) for claim, held in zip(self.claims, self.held, strict=True))
 
-    def shares(self, active) -> list[int]:
+    def available(self, index: int) -> int:
+        """Maximum claim lane ``index`` may hold without exceeding budget, under the lock."""
+        return max(int(self.claims[index]), int(self.held[index])) + self.free()
+
+    def shares(self, active, budget: int | None = None) -> list[int]:
         """The shares of the ``active`` workers (equal, or with the straggler floor), under the lock."""
+        total = self.budget if budget is None else budget
         if not self.proportional:
-            return [fair_share(self.budget, len(active), rank) for rank in range(len(active))]
-        return floor_shares(self.budget, [self.weights[i] for i in active], self.remaining.value)
+            return [fair_share(total, len(active), rank) for rank in range(len(active))]
+        return floor_shares(total, [self.weights[i] for i in active], self.remaining.value)
 
 
 class LaneLease:
@@ -704,29 +809,37 @@ class LaneLease:
         n = len(active)
         if not any(floors):
             return state.shares(active)
-        fixed = [False] * n
+        if not state.proportional:
+            return _equal_with_floors(state.budget, floors, min_one=False)
+        weights = [max(0.0, float(state.weights[i])) for i in active]
+        if not any(weights):
+            return _equal_with_floors(state.budget, floors, min_one=False)
+        remaining_weight = float(state.remaining.value)
         shares = [0] * n
-        while True:
-            rest = [k for k in range(n) if not fixed[k]]
-            if not rest:
-                break
-            left = state.budget - sum(shares[k] for k in range(n) if fixed[k])
+        rest = list(range(n))
+        left = state.budget
+        while rest:
+            m = len(rest)
             if left <= 0:
-                candidate = [0] * len(rest)
-            elif left < len(rest):
-                candidate = [1 if rank < left else 0 for rank in range(len(rest))]
-            elif not state.proportional:
-                candidate = [fair_share(left, len(rest), rank) for rank in range(len(rest))]
+                candidate = [0] * m
+            elif left < m:
+                candidate = [1 if rank < left else 0 for rank in range(m)]
             else:
-                candidate = floor_shares(left, [state.weights[active[k]] for k in rest], state.remaining.value)
-            pin = [k for k, share in zip(rest, candidate, strict=True) if floors[k] > share]
-            if not pin:
+                candidate = floor_shares(left, [weights[k] for k in rest], remaining_weight)
+            next_rest: list[int] = []
+            pinned = False
+            for k, share in zip(rest, candidate, strict=True):
+                if floors[k] > share:
+                    shares[k] = floors[k]
+                    left -= floors[k]
+                    pinned = True
+                else:
+                    next_rest.append(k)
+            if not pinned:
                 for k, share in zip(rest, candidate, strict=True):
                     shares[k] = share
                 break
-            for k in pin:
-                shares[k] = floors[k]
-                fixed[k] = True
+            rest = next_rest
         return shares
 
     def _balance(self, starting: bool = False):
@@ -736,9 +849,14 @@ class LaneLease:
         this worker's task is taking its first share, so its want (what its running tasks held when the
         coordinator last looked: one CPU between a task's dispatch and its first share) does not limit it."""
         state, index = (self.state, self.index)
-        active = [i for i, value in enumerate(state.claims) if value > 0 or state.lent[i] == -1 or i == index]
+        claims = tuple(state.claims)
+        lent = tuple(state.lent)
+        held = tuple(state.held)
+        raw_floors = tuple(state.floors)
+        raw_wants = tuple(state.wants)
+        active = [i for i, value in enumerate(claims) if value > 0 or lent[i] == -1 or i == index]
         floors = [
-            0 if (i != index and state.lent[i] == 1 and int(state.floors[i]) == 0) else max(0, int(state.floors[i]))
+            0 if (i != index and lent[i] == 1 and raw_floors[i] == 0) else max(0, raw_floors[i])
             for i in active
         ]
         if sum(floors) > state.budget:
@@ -749,27 +867,41 @@ class LaneLease:
                 capped.append(take)
                 remaining -= take
             floors = capped
-        shares = self._floor_reserved_shares(active, floors)
         wants = []
         for i, floor in zip(active, floors, strict=True):
             if starting and i == index:
                 want = 0
-            elif i != index and state.lent[i] == 1 and floor == 0:
+            elif i != index and lent[i] == 1 and floor == 0:
                 want = 1
             else:
-                want = int(state.wants[i])
+                want = raw_wants[i]
                 if want > 0 and floor > want:
                     want = floor
             wants.append(want)
-        shares = _water_fill(shares, wants)
-        others_short = sum(
-            (
-                max(0, (1 if (state.lent[i] == 1 and floor == 0) else share) - state.claims[i])
-                for i, share, floor in zip(active, shares, floors, strict=True)
-                if i != index
-            )
-        )
-        return (shares[active.index(index)], others_short, state.free())
+        if state.proportional:
+            weights_key = tuple(float(state.weights[i]) for i in active)
+            rem_key = float(state.remaining.value)
+        else:
+            weights_key = ()
+            rem_key = 0.0
+        cache_key = (state.budget, tuple(active), tuple(floors), tuple(wants), weights_key, rem_key)
+        cached = getattr(state, "_shares_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            shares = cached[1]
+        else:
+            shares = tuple(_water_fill(self._floor_reserved_shares(active, floors), wants))
+            state._shares_cache = (cache_key, shares)
+        my_share = 0
+        others_short = 0
+        for i, share, floor in zip(active, shares, floors, strict=True):
+            if i == index:
+                my_share = share
+            else:
+                target = 1 if (lent[i] == 1 and floor == 0) else share
+                if target > claims[i]:
+                    others_short += target - claims[i]
+        free = state.budget - sum(c if c >= h else h for c, h in zip(claims, held, strict=True))
+        return (my_share, others_short, free)
 
     def grow(self, *, floor: int | None = None, starting: bool = False) -> tuple[int, int]:
         """Rebalance this worker's claim at a boundary; return (before, after). ``floor``: the CPUs this worker
@@ -937,12 +1069,6 @@ def _no_idle_loans():
         _THREAD_BUDGET.no_idle_loans = previous
 
 
-def _install_codec_idle_cpus() -> None:
-    from ..store import codec
-
-    codec.idle_cpus = idle_lane_cpus
-
-
 def _ordered_reads(function, items):
     """core.concurrency's map: independent record reads on the caller's budget (a task's claim; in
     the coordinator its configured threads), one thread per item; inside an item a nested map runs serially."""
@@ -954,17 +1080,14 @@ def _live_allowance() -> int:
     return current_budget().threads()
 
 
-def _install_ordered_reads() -> None:
-    from ..core import concurrency
-
-    concurrency.ordered_map = _ordered_reads
-    concurrency.allowance = _live_allowance
-
-
 def install_runtime_hooks() -> None:
     """Bind optional core/store execution hooks at application and worker startup."""
-    _install_codec_idle_cpus()
-    _install_ordered_reads()
+    from ..core import concurrency
+    from ..store import codec
+
+    codec.idle_cpus = idle_lane_cpus
+    concurrency.ordered_map = _ordered_reads
+    concurrency.allowance = _live_allowance
 
 
 def spare_threads(cap: int) -> int:
@@ -976,9 +1099,6 @@ def share_reader(interval: float = 0.1) -> Callable[[], int]:
     """The calling task's live CPU share as a callable: claim_threads (a boundary, which also sets the calling thread's
     kernel team) re-read when ``interval`` seconds have passed since the last read. A long task that started on one
     CPU beside many siblings grows into the CPUs they leave (for example, discovery blocks)."""
-    import math
-    import time
-
     read_at, share = [-math.inf], [1]
 
     def read() -> int:
@@ -1006,10 +1126,7 @@ def claim_threads(*, max_threads: int | None = None) -> int:
         )
         if max_threads is not None:
             n = min(n, max_threads)
-        numba = _numba()
-        n = max(1, min(int(n), numba.config.NUMBA_NUM_THREADS))
-        numba.set_num_threads(n)
-        return n
+        return _set_team(n)
     if _POOL_SEAT is not None:
         return _POOL_SEAT.apply(max_threads)
     numba = _numba()
@@ -1022,6 +1139,14 @@ def claim_threads(*, max_threads: int | None = None) -> int:
 def fair_share(total: int, contenders: int, rank: int) -> int:
     """Equal entitlement, with remainder CPUs assigned in rank order."""
     return max(1, total // contenders + int(rank < total % contenders))
+
+
+def _clamp_claim(target: int, mine: int, free: int, *, give_back: bool, hold: int) -> tuple[int, int]:
+    """Clamp a child's target claim against current ownership, free CPUs and descendant hold."""
+    if not give_back:
+        target = max(target, mine)
+    allocated = max(1, min(target, free)) if target < mine else max(mine, min(target, free))
+    return allocated, max(allocated, min(int(hold), mine))
 
 
 def fair_claim(
@@ -1044,9 +1169,7 @@ def fair_claim(
     want = fair_share(total, contenders, rank)
     if cap is not None:
         want = min(want, cap)
-    target = want if give_back else max(want, mine)
-    allocated = max(1, min(target, free)) if target < mine else max(mine, min(target, free))
-    return allocated, max(allocated, min(int(hold), mine))
+    return _clamp_claim(want, mine, free, give_back=give_back, hold=hold)
 
 
 class ThreadSlots:
@@ -1057,9 +1180,13 @@ class ThreadSlots:
         self.budget = budget
         self.limit = 1
         self.owners: dict[int, int] = {}
+        self._free_slots: list[int] = []
+        self._next_slot = 0
         self.admitted = 0
         self.claims: dict[int, int] = {}
+        self.total_claimed = 0
         self.short: dict[int, int] = {}
+        self.total_short = 0
         self.unshared: set[int] = set()
         self.threads: dict[int, int] = {}
         self.waiting = 0
@@ -1071,7 +1198,7 @@ class ThreadSlots:
         # Serialize child growth/admission with the hold snapshot, upstream claim
         # change and publication. No child calls the parent budget itself.
         with self.lock:
-            self.limit = max(1, int(self.budget.allowance(sum(self.claims.values()))))
+            self.limit = max(1, int(self.budget.allowance(self.total_claimed)))
             return self.limit
 
     def set_waiting(self, count: int) -> None:
@@ -1080,11 +1207,18 @@ class ThreadSlots:
 
     def admit(self, index):
         with self.lock:
-            if sum(self.claims.values()) >= self.limit:
+            if self.total_claimed >= self.limit:
                 return False
-            slot = next(i for i in range(self.workers) if i not in self.owners.values())
+            if self._free_slots:
+                slot = heapq.heappop(self._free_slots)
+            else:
+                if self._next_slot >= self.workers:
+                    return False
+                slot = self._next_slot
+                self._next_slot += 1
             self.owners[index] = slot
             self.claims[index] = 1
+            self.total_claimed += 1
             self.short[index] = 0
             self.unshared.add(index)
             self.admitted += 1
@@ -1097,9 +1231,10 @@ class ThreadSlots:
 
     def finish(self, index):
         with self.lock:
-            del self.owners[index]
-            del self.claims[index]
-            self.short.pop(index, None)
+            slot = self.owners.pop(index)
+            heapq.heappush(self._free_slots, slot)
+            self.total_claimed -= self.claims.pop(index)
+            self.total_short -= self.short.pop(index, 0)
             self.unshared.discard(index)
             self.threads.pop(index, None)
             self.admitted -= 1
@@ -1115,40 +1250,31 @@ class ThreadSlots:
             if self.stopped.is_set():
                 raise CancelledError("another concurrent task failed")
             count = max(1, self.admitted) + self.waiting
-            rank = sum(slot < self.owners[index] for slot in self.owners.values())
+            my_slot = self.owners[index]
+            rank = sum(slot < my_slot for slot in self.owners.values())
             cores = self.limit
+            cap = None if max_threads is None else max(1, int(max_threads))
             want = fair_share(cores, count, rank)
-            if max_threads is not None:
-                want = min(want, max(1, int(max_threads)))
+            if cap is not None:
+                want = min(want, cap)
             mine = self.claims[index]
-            others = sum(value for owner, value in self.claims.items() if owner != index)
+            others = self.total_claimed - mine
             free = cores - others
             give_back = self.threads.get(index) == threading.get_ident()
-            other_short = sum(value for owner, value in self.short.items() if owner != index)
+            old_short = self.short[index]
+            other_short = self.total_short - old_short
             can_borrow = (
                 self.waiting == 0
                 and other_short <= 0
-                and (not self.unshared or self.unshared == {index})
+                and (not self.unshared or (len(self.unshared) == 1 and index in self.unshared))
             )
-            if can_borrow:
-                target = max(want, free if max_threads is None else min(free, max(1, int(max_threads))))
-                if not give_back:
-                    target = max(target, mine)
-                allocated = max(1, min(target, free)) if target < mine else max(mine, min(target, free))
-                reserved = max(allocated, min(int(hold), mine))
-            else:
-                allocated, reserved = fair_claim(
-                    cores,
-                    count,
-                    rank,
-                    mine,
-                    free,
-                    cap=max_threads,
-                    hold=hold,
-                    give_back=give_back,
-                )
+            target = max(want, free if cap is None else min(free, cap)) if can_borrow else want
+            allocated, reserved = _clamp_claim(target, mine, free, give_back=give_back, hold=hold)
             self.claims[index] = reserved
-            self.short[index] = max(0, want - reserved)
+            self.total_claimed += reserved - mine
+            new_short = max(0, want - reserved)
+            self.short[index] = new_short
+            self.total_short += new_short - old_short
             if give_back or index not in self.threads:
                 self.unshared.discard(index)
             if reserved < mine:
@@ -1166,10 +1292,7 @@ class SlotBudget(CpuBudget):
         self.index = index
 
     def threads(self) -> int:
-        n = self.slots.allocation(self.index)
-        if self.slots.threads.get(self.index) == threading.get_ident() and _numba().get_num_threads() > n:
-            _numba().set_num_threads(n)
-        return n
+        return self.allowance(0)
 
     def allowance(self, held: int) -> int:
         n = self.slots.allocation(self.index, hold=held)
@@ -1221,7 +1344,6 @@ class TaskBudget(CpuBudget):
             assert seat is not None
             team = max(team, min(ceiling, seat.widen(runtime)))
         if isinstance(self.budget, PoolShareBudget) and team < floor:
-            seat = pool_seat()
             assert seat is not None
             c = seat.counters
             with c.admission:
@@ -1246,11 +1368,9 @@ class TaskBudget(CpuBudget):
         if getattr(_THREAD_BUDGET, "value", None) is self:
             # On the task's own thread the claim is also its kernel team: a team left at a larger earlier claim
             # oversubscribes, one left smaller cannot grow (other threads keep their own one-thread teams).
-            numba = _numba()
-            numba.set_num_threads(max(1, min(team, numba.config.NUMBA_NUM_THREADS)))
+            _set_team(team)
         if self.observe is not None:
             # A helper's capped query cannot release an owning thread's wider claim.
-            seat = pool_seat() if isinstance(self.budget, PoolShareBudget) else None
             self.observe(seat.claimed if seat is not None else max(team, hold))
         return team
 

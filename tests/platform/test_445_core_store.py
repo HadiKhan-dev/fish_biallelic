@@ -296,8 +296,8 @@ def test_a01_13_a01_14_a01_18_random_and_kernels_fixes(tmp_path, monkeypatch):
         assert dead not in cr.STREAMS
         with pytest.raises(ValueError, match="unknown random stream"):
             cr.stream(dead, seed=1)
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("haplotype_reconstruction.core.parameters")
+    # core.parameters was reinstated in v4.46.0 (A38-B10) as a pure-stdlib leaf helper.
+    importlib.import_module("haplotype_reconstruction.core.parameters")
 
     # Collapsed sample-keyed simulation streams stay distinct and deterministic.
     draws = {
@@ -934,4 +934,120 @@ def test_a32_16_fast_import_records_prefix_truncation_and_statement_walk_parity(
         src = (identity.PACKAGE_ROOT / rel).read_text()
         for restricted in (False, True):
             assert set(identity._import_records(src, restricted, rel)) == _ref_records(src, restricted)
+
+
+def test_a02_18_format2_crc_truncation_bitflip_and_format1_rejection(tmp_path, monkeypatch):
+    """A02-18: Format-2 single-write whole-record CRC, 1 fdatasync, rolled spool, bitflip rejection & Format-1 refusal."""
+    import random
+    import struct
+    import zlib
+
+    assert container.CONTAINER_VERSION == 2
+
+    # 1. _crc32_combine matches zlib.crc32(a + b) across empty, small, and varied payload lengths.
+    prng = random.Random(42)
+    for la, lb in [(0, 0), (0, 17), (17, 0), (1, 1), (7, 13), (64, 129), (1024, 4097)]:
+        a = prng.randbytes(la)
+        b = prng.randbytes(lb)
+        assert container._crc32_combine(zlib.crc32(a), zlib.crc32(b), lb) == zlib.crc32(a + b)
+    for _ in range(100):
+        a = prng.randbytes(prng.randint(0, 512))
+        b = prng.randbytes(prng.randint(0, 512))
+        assert container._crc32_combine(zlib.crc32(a), zlib.crc32(b), len(b)) == zlib.crc32(a + b)
+
+    # 2. Single put and put_many execute exactly 1 _fsync on an existing container.
+    p = tmp_path / "f2.ckpt"
+    f = container.CheckpointFile(p, kind="contig", name="c1")
+    f.put("seed", {"v": 0})
+    calls: list[int] = []
+    real_fsync = container._fsync
+    monkeypatch.setattr(container, "_fsync", lambda fd: (calls.append(fd), real_fsync(fd))[1])
+    info_s = f.put("single", {"arr": np.arange(32, dtype=np.int32)})
+    assert len(calls) == 1
+    calls.clear()
+    infos_b = f.put_many([("b0", {"x": 1}), ("b1", {"y": np.arange(16, dtype=np.float64)})])
+    assert len(calls) == 1
+    monkeypatch.undo()
+
+    # 3. Mid-record payload bitflip in both single and batch records is rejected by whole-record CRC (never truncated).
+    raw = p.read_bytes()
+    for tag, flip_pos, rec_off, rec_seq in (
+        ("single_mid", info_s.payload_offset + info_s.stored_bytes // 2, info_s.offset, info_s.seq),
+        ("batch_mid", infos_b[0].payload_offset + infos_b[0].stored_bytes // 2, infos_b[0].offset, infos_b[0].seq),
+    ):
+        corrupt = bytearray(raw)
+        corrupt[flip_pos] ^= 0x04
+        cp = tmp_path / f"{tag}.ckpt"
+        cp.write_bytes(bytes(corrupt))
+        cf = container.CheckpointFile(cp, kind="contig", name="c1")
+        container.forget_index(cf.path)
+        with pytest.raises(ValueError, match="record CRC mismatch"):
+            cf.keys()
+        with pytest.raises(ValueError, match="record CRC mismatch"):
+            cf.put("after", {"v": 9})
+        with open(cp, "rb") as fh:
+            assert container._torn(fh.fileno(), rec_off, len(corrupt), rec_seq) is False
+        assert cp.stat().st_size == len(corrupt)
+
+    # 4. Rolled-to-disk SpooledTemporaryFile fallback round-trips cleanly for single and batch records.
+    monkeypatch.setattr(container, "_SPOOL_BYTES", 64)
+    pr = tmp_path / "rolled.ckpt"
+    fr = container.CheckpointFile(pr, kind="contig", name="c1")
+    big_a = np.arange(2000, dtype=np.int64)
+    big_b = np.linspace(0.0, 1.0, 2000, dtype=np.float64)
+    fr.put("big_single", {"a": big_a})
+    fr.put_many([("big_b0", {"a": big_a + 1}), ("big_b1", {"b": big_b})])
+    container.forget_index(pr)
+    np.testing.assert_array_equal(fr.get("big_single")["a"], big_a)  # exact: stored and read back
+    np.testing.assert_array_equal(fr.get("big_b0")["a"], big_a + 1)  # exact: stored and read back
+    np.testing.assert_array_equal(fr.get("big_b1")["b"], big_b)  # exact: stored and read back
+    monkeypatch.undo()
+
+    # 5. Truncation at every byte offset of a single record and a multi-record batch recovers committed records.
+    ps = tmp_path / "trunc_src.ckpt"
+    fs = container.CheckpointFile(ps, kind="contig", name="c1")
+    fs.put("base", {"ok": True})
+    base_len = ps.stat().st_size
+    fs.put("rec", {"k": "v", "n": np.arange(12, dtype=np.int32)})
+    single_raw = ps.read_bytes()
+    pb = tmp_path / "batch_src.ckpt"
+    fb = container.CheckpointFile(pb, kind="contig", name="c1")
+    fb.put("base", {"ok": True})
+    batch_base = pb.stat().st_size
+    fb.put_many([("m0", {"i": 0}), ("m1", {"i": 1})])
+    batch_raw = pb.read_bytes()
+    pt = tmp_path / "trunc_work.ckpt"
+    monkeypatch.setattr(container, "_fsync", lambda _fd: None)
+    for full, prefix_len in ((single_raw, base_len), (batch_raw, batch_base)):
+        for cut in range(prefix_len + 1, len(full)):
+            pt.write_bytes(full[:cut])
+            ft = container.CheckpointFile(pt, kind="contig", name="c1")
+            container.forget_index(pt)
+            assert ft.keys() == ("base",)
+            with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
+                added = ft.put("next", {"cut": cut})
+            assert added.offset == prefix_len
+            assert ft.get("base") == {"ok": True}
+    monkeypatch.undo()
+
+    # 6. Format-1 file (and CheckpointStore check_layout / bind_layout) fails cleanly with CheckpointMismatch.
+    f1_dir = tmp_path / "legacy_v1"
+    f1_dir.mkdir()
+    f1_run = f1_dir / "run.ckpt"
+    f1_hdr = struct.pack("<8sHB16sH", b"HRCKFILE", 1, 0, b"\xaa" * 16, 0)
+    f1_bytes = f1_hdr + struct.pack("<I", zlib.crc32(f1_hdr))
+    f1_run.write_bytes(f1_bytes)
+    f1_cf = container.CheckpointFile(f1_run, kind="run")
+    container.forget_index(f1_run)
+    with pytest.raises(container.CheckpointMismatch, match="format 1 is not supported"):
+        f1_cf.keys()
+    with pytest.raises(container.CheckpointMismatch, match="format 1 is not supported"):
+        f1_cf.put("x", 1)
+    st = store_mod.CheckpointStore(f1_dir)
+    with pytest.raises(container.CheckpointMismatch, match="format 1 is not supported"):
+        st.check_layout()
+    with pytest.raises(container.CheckpointMismatch, match="format 1 is not supported"):
+        st.bind_layout()
+    assert f1_run.read_bytes() == f1_bytes
+
 

@@ -103,6 +103,8 @@ class _Partition:
         self._member_parent: dict[tuple[int, int], dict[int, float]] = {}  # (f, version)
         self._merge_pairs: dict[tuple[int, int, int, int], np.ndarray] = {}  # (f, version f, g, version g)
         self._singleton_slot: dict[tuple[int, int], float] = {}  # (member, kept slot sample), for the fit
+        self.slots_version = 0
+        self._children_version = -1
         self._children_slots: np.ndarray | None = None  # families by sequenced parent, for the slots seen
         self._children: dict[int, list[int]] = {}
         self._posterior = None  # float32 genotype posteriors for the slot screen
@@ -247,6 +249,11 @@ class _Partition:
     def touch(self, f):
         self.clock += 1
         self.version[f] = self.clock
+        if self._children_slots is not None and (
+            self._children_slots[f, 0] != self.slots[f, 0] or self._children_slots[f, 1] != self.slots[f, 1]
+        ):
+            self.slots_version += 1
+            self._children_slots = None
 
     def law(self, p):
         return self.logpi if p < 0 else self.logpost[p]
@@ -393,6 +400,7 @@ class _Partition:
 
     def restore(self, state):
         """Back to a snapshot: the family sums and log-likelihoods are computed again from the members."""
+        self._children_slots = None
         for f in self.live():
             self.S[f] = self.empty_sum
             self.shared_sum[f] = False
@@ -400,6 +408,7 @@ class _Partition:
             self.touch(f)
         members, slots, of, free, kept = state
         self.members, self.slots, self.of, self.free = [list(m) for m in members], slots.copy(), of.copy(), list(free)
+        self.slots_version += 1
         self._live = None
         live = self.live()
         for f in live:
@@ -468,8 +477,9 @@ class _Partition:
 
     def _children_map(self) -> dict[int, list[int]]:
         """Families naming each sequenced parent sample in a slot (rebuilt when ``slots`` changes)."""
-        if self._children_slots is None or not np.array_equal(self._children_slots, self.slots):
+        if self._children_version != self.slots_version or self._children_slots is None:
             self._children_slots = self.slots.copy()
+            self._children_version = self.slots_version
             self._children = {}
             for g, x in zip(*np.nonzero(self.slots >= 0), strict=False):
                 self._children.setdefault(int(self.slots[g, x]), []).append(int(g))
@@ -478,6 +488,8 @@ class _Partition:
     def descendants_of(self, seeds) -> set[int]:
         """Samples descending from any sample in ``seeds`` through sequenced parent slots."""
         children = self._children_map()
+        if not children:
+            return set()
         seen: set[int] = set()
         visited_families: set[int] = set()
         stack = [int(s) for s in seeds]
@@ -494,11 +506,14 @@ class _Partition:
                         stack.append(mi)
         return seen
 
-    def blocked_for(self, c):
-        """The families sample c may not join (c in ``blocked``): those with a sequenced parent that is c or one of
-        c's descendants."""
+    def blocked_for_any(self, seeds) -> set[int]:
+        """Union of ``blocked_for(c)`` over all ``c`` in ``seeds`` in a single O(N) traversal."""
         children = self._children_map()
-        out, seen, stack = set(), {int(c)}, [int(c)]
+        if not children:
+            return set()
+        out: set[int] = set()
+        stack = [int(c) for c in seeds]
+        seen = set(stack)
         while stack:
             x = stack.pop()
             for g in children.get(x, ()):
@@ -509,6 +524,11 @@ class _Partition:
                             seen.add(m)
                             stack.append(m)
         return out
+
+    def blocked_for(self, c):
+        """The families sample c may not join (c in ``blocked``): those with a sequenced parent that is c or one of
+        c's descendants."""
+        return self.blocked_for_any((c,))
 
     def acyclic(self):
         """Whether no sample is its own ancestor through the sequenced parent slots."""
@@ -668,13 +688,19 @@ class _Partition:
         """The live families sample c may move to: not its own, not ``exclude``, none it is a parent of or blocked
         from (best_placement's candidates, in family order)."""
         live = self.live()
-        keep = live != self.of[c]
+        if not len(live):
+            return live
+        drop = np.zeros(len(self.members), dtype=np.bool_)
+        own = int(self.of[c])
+        if 0 <= own < len(drop):
+            drop[own] = True
         for g in exclude:
-            keep &= live != g
-        keep &= (self.slots[live] != c).all(axis=1)
-        blocked = self.blocked_for(c)
-        if blocked:
-            keep &= ~np.isin(live, np.fromiter(blocked, dtype=np.int64, count=len(blocked)))
+            gi = int(g)
+            if 0 <= gi < len(drop):
+                drop[gi] = True
+        for g in self.blocked_for(c):
+            drop[g] = True
+        keep = ~drop[live] & (self.slots[live, 0] != c) & (self.slots[live, 1] != c)
         return live[keep]
 
     def near_best(self, c, targets):

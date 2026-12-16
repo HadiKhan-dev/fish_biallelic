@@ -9,6 +9,7 @@ or reruns science.
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,6 +21,11 @@ from ...contracts.roles import require_schema
 from ...core.errors import InputError
 
 __all__ = ["PedigreeAdapter"]
+
+def _contains_sorted(values: tuple[int, ...], target: int) -> bool:
+    pos = bisect_left(values, target)
+    return pos < len(values) and values[pos] == target
+
 
 _ASSERTION_BOUNDS: dict[str, tuple[int, int, int]] = {
     "pair": (2, 2, 2),
@@ -122,21 +128,52 @@ def _complete(product: records.Pedigree) -> None:
     if set_rows != tuple(s.sample for s in product.second_parent_sets):
         raise InputError("pedigree set assertions lack their candidate rows")
     has_set = np.zeros(n, dtype=bool)
+    descendants_cache: dict[int, int] = {}
+
+    def _descendants_mask(root: int) -> int:
+        cached = descendants_cache.get(root)
+        if cached is not None:
+            return cached
+        stack: list[tuple[int, bool]] = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if node in descendants_cache:
+                continue
+            if not expanded:
+                children_of = outgoing[node]
+                if not children_of:
+                    descendants_cache[node] = 0
+                    continue
+                stack.append((node, True))
+                for child in children_of:
+                    if child not in descendants_cache:
+                        stack.append((child, False))
+            else:
+                mask = 0
+                for child in outgoing[node]:
+                    mask |= (1 << child) | descendants_cache[child]
+                descendants_cache[node] = mask
+        return descendants_cache[root]
+
     for group in product.second_parent_sets:
         i, a, candidates = group.sample, group.anchor, group.candidates
         has_set[i] = True
         candidate, partial = rows.candidate_sets[i], rows.partial_relationships[i]
         risk = rows.budget_assessment[i]
+        strictly_sorted = (
+            isinstance(candidates, tuple)
+            and len(candidates) >= 2
+            and all(candidates[k] < candidates[k + 1] for k in range(len(candidates) - 1))
+        )
         # A set certifies the count and a single named person. Never publish its members as phase links.
         if (
-            len(candidates) < 2
+            not strictly_sorted
             or not (0 <= a < n)
             or a == i
-            or a in candidates
-            or i in candidates
-            or tuple(sorted(set(candidates))) != candidates
-            or min(candidates) < 0
-            or max(candidates) >= n
+            or candidates[0] < 0
+            or candidates[-1] >= n
+            or _contains_sorted(candidates, a)
+            or _contains_sorted(candidates, i)
             or named[i] != 1
             or int(edge_parents[i, 0]) != a
             or int(edge_parents[i, 1]) != records.NO_PARENT
@@ -154,17 +191,10 @@ def _complete(product: records.Pedigree) -> None:
             or not 0.0 <= group.set_risk <= risk.release_error_budget
         ):
             raise InputError("pedigree joint assertion disagrees with its anchor, candidate set or risk")
-        reached = np.zeros(n, dtype=bool)
-        reached[i] = True
-        stack = [i]
-        while stack:
-            node = stack.pop()
-            for child in outgoing[node]:
-                if not reached[child]:
-                    reached[child] = True
-                    stack.append(child)
-        if any(bool(reached[c]) for c in candidates):
-            raise InputError("pedigree second-parent set contains a descendant of the child")
+        if outgoing[i]:
+            reached_mask = _descendants_mask(i)
+            if any((reached_mask >> c) & 1 for c in candidates):
+                raise InputError("pedigree second-parent set contains a descendant of the child")
     if not np.array_equal(lo, named + has_set):
         raise InputError("pedigree counts disagree with named edges and set assertions")
     if np.any(has_set & (hi != 2)):

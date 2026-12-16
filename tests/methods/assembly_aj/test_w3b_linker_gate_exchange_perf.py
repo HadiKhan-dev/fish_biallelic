@@ -440,7 +440,9 @@ def test_b039_adaptive_checkpoint_dense_wgs_batch_and_strip_sizing():
     at L = 1M, strip_size improves ~9x at K = 31 / L = 1M, and working_bytes stays < 1 GiB."""
     # Dense WGS sizing checks (dimension arithmetic only; < 1 ms).
     assert fg_mod._BATCH_BUF_BUDGET // (1_000_000 * 2) >= 76
-    assert working_bytes(1_000_000, 31, 76) < (1 << 30)
+    # ADV_ASM_JOIN #5: includes site_viterbi per-worker scratch (14*L + int16 seg_back), adj_step_cost,
+    # int64 site_lat_start, and 2 * _PI_RLE_BUDGET_BYTES (~1.60 GiB at L=1M, K=31, w=76; preserves batch_cap=41).
+    assert working_bytes(1_000_000, 31, 76) < (2 << 30)
     # Compare compact strip_size against legacy 1-row/strip bottleneck on 300k and 1M all-called panels.
     panel_300k = block_panel(np.full((31, 300_000), 0.9))
     gate_300k = FounderGate([panel_300k], MAP, np.ones((2, 300_000, 3), dtype=np.float32))

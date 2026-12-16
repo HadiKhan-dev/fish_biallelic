@@ -34,12 +34,14 @@ consuming tied samples as whole groups. Replacements follow births in tie-class 
 
 from __future__ import annotations
 
+import heapq
 import math
 import zlib
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from hashlib import blake2b
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +51,7 @@ from numba import prange
 from haplotype_reconstruction.contracts.roles import record_field
 from haplotype_reconstruction.core.kernels import kernel
 from haplotype_reconstruction.core.numerics import expansion_sum as _accurate_sum
+from haplotype_reconstruction.core.parameters import require_int
 from haplotype_reconstruction.core.ties import (
     BOUNDARY_GUARD,
     NOISE_MOTION,
@@ -58,6 +61,7 @@ from haplotype_reconstruction.core.ties import (
 )
 
 from .conventions import rev
+from .fixed_k.assign import death_drop_costs
 from .fixed_k.fit import fit_families, fit_panels, fit_starts
 from .fixed_k.workspace import FixedKWorkspace
 from .panel import (
@@ -70,15 +74,24 @@ from .panel import (
     lexicographic_row_order,
     panel_key,
     sort_solutions,
+    symmetric_class_cut,
     whole_class_cut,
 )
 from .parameters import COUNT_CHUNK as _COUNT_CHUNK
 from .parameters import (
+    DEATH_PRESCREEN_WIDTH,
+    DEFAULT_LANDMARK_BUDGET,
     GAUGE_CUT_GW_PLANES,
     GAUGE_CUT_GW_SEED,
+    GAUGE_CUT_LOCAL_SWEEPS,
+    GAUGE_CUT_SDP_LARGE_K_SWEEPS,
+    GAUGE_CUT_SDP_LARGE_K_THRESHOLD,
+    GAUGE_CUT_SDP_MAX_RANK,
     GAUGE_CUT_SDP_SWEEPS,
     GAUGE_CUT_SDP_TOLERANCE,
+    GAUGE_CUT_SINGLETON_STARTS,
     MAX_CUT_CACHE_ENTRIES,
+    MAX_LANDMARK_BUDGET,
     DiscoveryParameters,
     SearchParameters,
 )
@@ -244,7 +257,7 @@ def _soft_cluster_seeds(
     min_cluster_size,
     counter=None,
     omissions=None,
-    landmark_budget=0,
+    landmark_budget=DEFAULT_LANDMARK_BUDGET,
     *,
     reverse: bool = False,
     keep: tuple[str, ...] = (),
@@ -254,10 +267,12 @@ def _soft_cluster_seeds(
     Duplicate consensus rows consume one slot. Complete straddling classes extend to twice the
     nominal budget; omitted straddling classes and lower-ranked truncation are counted separately.
     """
+    require_int(landmark_budget, "landmark_budget", low=1, high=MAX_LANDMARK_BUDGET, error=ValueError)
+    landmark_budget = int(landmark_budget)
     if likelihoods.shape[0] < int(min_cluster_size):
         return []
     likelihoods = np.ascontiguousarray(likelihoods, dtype=np.float64)
-    if landmark_budget and len(likelihoods) > landmark_budget:
+    if len(likelihoods) > landmark_budget:
         from .landmarks import seed_groups
 
         clusters, _stats = seed_groups(likelihoods, landmark_budget, int(min_cluster_size), omissions)
@@ -561,15 +576,14 @@ def _cut_score(weights, side):
     return cross, within
 
 
-@kernel(overloads="i64[2], b[1], i64[1]", cache=True, nogil=True)
-def _local_search_cut(weights, initial, order):
+@kernel(overloads="i64[2], b[1], i64[1], i64", cache=True, nogil=True)
+def _local_search_cut(weights, initial, order, max_sweeps):
     """Strictly improving single-vertex moves in ``order`` with exact integer gains.
 
     Gain is same-side weight minus cross weight. A move negates its own gain and changes every
     other gain by +2w on the moved side or -2w opposite it. Updating gains costs O(K) per move;
-    initialization costs O(K^2). Each move raises the integer cut weight by at least one, so a
-    start costs O(K^2 + K W), where W is the graph's total upper-triangle weight. The endpoint is
-    locally optimal with respect to the visited, unpinned vertices.
+    initialization costs O(K^2). ``max_sweeps`` (when > 0) caps the number of passes so each start
+    costs O(max_sweeps K^2) independently of total graph weight W; 0 runs to exact local optimality.
     """
     side = initial.copy()
     k = len(weights)
@@ -584,6 +598,7 @@ def _local_search_cut(weights, initial, order):
             else:
                 total -= weights[index, other]
         gain[index] = total
+    sweeps = 0
     while True:
         changed = False
         for position in range(len(order)):
@@ -600,7 +615,8 @@ def _local_search_cut(weights, initial, order):
                     else:
                         gain[other] -= 2 * weights[other, index]
                 changed = True
-        if not changed:
+        sweeps += 1
+        if not changed or (max_sweeps > 0 and sweeps >= max_sweeps):
             return side
 
 
@@ -671,10 +687,15 @@ def _gauge_cut_starts(weights, planes=None, labels=None):
         permutation = np.asarray(sorted(range(k), key=lambda index: (keys[index], index)), dtype=np.int64)
     canonical = np.ascontiguousarray(matrix[np.ix_(permutation, permutation)])
     rng = np.random.default_rng([GAUGE_CUT_GW_SEED, zlib.crc32(canonical.tobytes())])
-    rank = int(math.ceil(math.sqrt(2 * k))) + 1
+    rank = min(int(math.ceil(math.sqrt(2 * k))) + 1, int(GAUGE_CUT_SDP_MAX_RANK))
+    sweeps = (
+        int(GAUGE_CUT_SDP_SWEEPS)
+        if k <= int(GAUGE_CUT_SDP_LARGE_K_THRESHOLD)
+        else int(GAUGE_CUT_SDP_LARGE_K_SWEEPS)
+    )
     vectors = rng.standard_normal((k, rank))
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-    _mixing_sweeps(canonical.astype(np.float64), vectors, int(GAUGE_CUT_SDP_SWEEPS), float(GAUGE_CUT_SDP_TOLERANCE))
+    _mixing_sweeps(canonical.astype(np.float64), vectors, sweeps, float(GAUGE_CUT_SDP_TOLERANCE))
     hyperplanes = rng.standard_normal((planes, rank))
     starts = []
     seen = set()
@@ -738,16 +759,19 @@ class MaximumCuts:
             sorted(range(1, k), key=lambda index: (-int(np.sum(matrix[index])), -index if reverse else index)),
             dtype=np.int64,
         )
+        local_sweeps = int(GAUGE_CUT_LOCAL_SWEEPS)
+        singleton_cap = int(GAUGE_CUT_SINGLETON_STARTS)
+        singleton_indices = range(1, k) if k - 1 <= singleton_cap else order[:singleton_cap].tolist()
         candidates = []
-        for index in range(1, k):
+        for index in singleton_indices:
             side = np.zeros(k, dtype=bool)
             side[index] = True
-            candidates.append(_local_search_cut(matrix, side, order))
+            candidates.append(_local_search_cut(matrix, side, order, local_sweeps))
         alternating = np.zeros(k, dtype=bool)
         alternating[order[::2]] = True
-        candidates.append(_local_search_cut(matrix, alternating, order))
+        candidates.append(_local_search_cut(matrix, alternating, order, local_sweeps))
         for side in _gauge_cut_starts(matrix, labels=labels):
-            candidates.append(_local_search_cut(matrix, side, order))
+            candidates.append(_local_search_cut(matrix, side, order, local_sweeps))
         unique: dict[bytes, np.ndarray] = {}
         for side in candidates:
             if np.any(side):
@@ -1051,27 +1075,62 @@ def _viterbi_partner_rows(parent_rows, bin_assignments, sample: int) -> list[np.
     # - 2-homologue transition {A, B} -> {C, D} branches symmetrically into both pairings (capped at
     #   4 stitchings so seed counts stay strictly bounded and permutation-invariant).
     _, _, a0, b0 = seg_pairs[0]
-    stitchings: set[tuple[tuple[int, ...], tuple[int, ...]]] = {((a0,), (b0,))}
+    lo0, hi0 = (a0, b0) if a0 <= b0 else (b0, a0)
+    if lo0 == hi0:
+        parent_of = [-1]
+        allele_of = [lo0]
+        stitchings: dict[tuple[int, int], bool] = {(0, 0): True}
+    else:
+        parent_of = [-1, -1]
+        allele_of = [lo0, hi0]
+        stitchings = {(0, 1): False}
     for _, _, p, q in seg_pairs[1:]:
-        next_stitchings: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
-        for s_one, s_two in stitchings:
-            u, v = s_one[-1], s_two[-1]
+        step_nodes: dict[tuple[int, int], int] = {}
+
+        def _intern(pid: int, val: int) -> int:
+            key = (pid, val)
+            nid = step_nodes.get(key)
+            if nid is None:
+                nid = len(allele_of)
+                parent_of.append(pid)
+                allele_of.append(val)
+                step_nodes[key] = nid
+            return nid
+
+        next_stitchings: dict[tuple[int, int], bool] = {}
+        for (n1, n2), same in stitchings.items():
+            u, v = allele_of[n1], allele_of[n2]
             m1 = int(u == p) + int(v == q)
             m2 = int(u == q) + int(v == p)
             if m1 >= m2:
-                c1 = (s_one + (p,), s_two + (q,))
-                next_stitchings.add(c1 if c1[0] <= c1[1] else (c1[1], c1[0]))
+                x, y = (q, p) if (same and p > q) else (p, q)
+                next_stitchings[(_intern(n1, x), _intern(n2, y))] = same and (x == y)
             if m2 >= m1:
-                c2 = (s_one + (q,), s_two + (p,))
-                next_stitchings.add(c2 if c2[0] <= c2[1] else (c2[1], c2[0]))
+                x, y = (p, q) if (same and q > p) else (q, p)
+                next_stitchings[(_intern(n1, x), _intern(n2, y))] = same and (x == y)
         if len(next_stitchings) > 4:
             return []
         stitchings = next_stitchings
 
+    m_seg = len(seg_pairs)
+    seen_strands: set[int] = set()
     by_bytes: dict[bytes, np.ndarray] = {}
-    for s_one, s_two in stitchings:
-        for strand in (s_one, s_two):
-            if any(f >= k for f in strand):
+    for n1, n2 in stitchings:
+        for nid in (n1, n2):
+            if nid in seen_strands:
+                continue
+            seen_strands.add(nid)
+            strand = [0] * m_seg
+            cur = nid
+            has_unknown = False
+            for idx in range(m_seg - 1, -1, -1):
+                f = allele_of[cur]
+                if f >= k:
+                    has_unknown = True
+                    break
+                strand[idx] = f
+                cur = parent_of[cur]
+            if has_unknown:
                 continue
             mosaic = np.empty(width, dtype=np.int64)
             for (lo, hi, _, _), f in zip(seg_pairs, strand):
@@ -1221,7 +1280,10 @@ def collect_birth_starts(
         elif total + len(unique) > hard_cap:
             cut = stopped = True
             if total == 0 and hard_cap > 0:
-                admitted_keys = sorted(unique, reverse=reverse)[:hard_cap]
+                if len(unique) > 2 * hard_cap:
+                    admitted_keys = heapq.nlargest(hard_cap, unique) if reverse else heapq.nsmallest(hard_cap, unique)
+                else:
+                    admitted_keys = sorted(unique, reverse=reverse)[:hard_cap]
                 collected.append([unique[key] for key in admitted_keys])
                 total += len(admitted_keys)
                 _note_omission(
@@ -1252,6 +1314,7 @@ def data_births(
     max_iterations: int,
     search: SearchParameters,
     counter: TieCounter | None = None,
+    cache: dict[bytes, DataBirths] | None = None,
 ) -> DataBirths:
     """K + 1 children of a panel from its most misfit samples (``search``: SearchParameters).
 
@@ -1271,6 +1334,10 @@ def data_births(
     complete, distinct assignment-only fits are returned by whole NLL classes at width K+1:
     the requested K without moving an unsupported row.
     """
+    if cache is not None:
+        cached = cache.get(solution.key)
+        if cached is not None:
+            return cached
     parents: tuple[FixedKSolution, ...]
     if solution.fixed_point and workspace.certifies_fixed_point(solution.haplotypes):
         parents = (solution,)
@@ -1310,6 +1377,16 @@ def data_births(
         for parent, rows in zip(parents, parent_rows, strict=True)
     ]
     seen = [set(rows) for rows in parent_rows]
+    single_parent = len(parents) == 1
+    parent_row_sets = [set(rows) for rows in parent_rows]
+    can_cross_collide = (
+        len(parents) > 1
+        and (
+            len(parents) > 2
+            or any(len(s) != len(r) for s, r in zip(parent_row_sets, parent_rows, strict=True))
+            or len(parent_row_sets[0] - parent_row_sets[1]) <= 1
+        )
+    )
 
     def seeds_of(pair):
         parent_index, sample = divmod(pair, len(growth.active))
@@ -1318,11 +1395,14 @@ def data_births(
             if key in seen[parent_index]:
                 continue
             seen[parent_index].add(key)
-            # Inserting one binary row into sorted parent rows gives exactly panel_key
-            # without building/sorting a full int64 panel for every omitted proposal.
-            offset = bisect_left(parent_rows[parent_index], key) * width
-            base = parent_keys[parent_index]
-            yield base[:offset] + key + base[offset:], parent_index, key
+            if single_parent:
+                # Inserting one row into a single fixed sorted parent preserves exact lexicographic order
+                # (a < b iff P U {a} < P U {b}), avoiding O(K L) full-panel concatenation.
+                yield key, 0, key
+            else:
+                offset = bisect_left(parent_rows[parent_index], key) * width
+                base = parent_keys[parent_index]
+                yield base[:offset] + key + base[offset:], parent_index, key
 
     def count_rest(pairs, seen_keys) -> int:
         """Distinct start keys of the stopped pairs not in ``seen_keys``: the union of seeds_of over ``pairs``
@@ -1331,13 +1411,12 @@ def data_births(
         if width == 0:
             return 0
         pairs = np.asarray(pairs, dtype=np.int64)
-        novel = set()
+        novel_count = 0
+        novel_full: set[bytes] = set()
         for parent_index, parent in enumerate(parents):
             samples = pairs[pairs // len(growth.active) == parent_index] % len(growth.active)
             if not len(samples):
                 continue
-            own = set(parent_rows[parent_index])
-            base = parent_keys[parent_index]
             haplotypes = np.asarray(parent.haplotypes, dtype=np.int8)
             rows: set[bytes] = set()
             for start in range(0, len(samples), _COUNT_CHUNK):
@@ -1359,12 +1438,18 @@ def data_births(
                             for dosage in growth.dosages:
                                 for sub_row in np.clip(dosage[int(sample_id)][None, :] - m_arr, 0, 1):
                                     rows.add(np.asarray(sub_row, dtype=np.int8).tobytes())
-            for key in rows - own:
+            # `seen[parent_index]` already contains this parent's own rows plus every key previously yielded by seeds_of.
+            remaining = rows - seen[parent_index]
+            if not can_cross_collide:
+                novel_count += len(remaining)
+                continue
+            base = parent_keys[parent_index]
+            for key in remaining:
                 offset = bisect_left(parent_rows[parent_index], key) * width
                 full = base[:offset] + key + base[offset:]
                 if full not in seen_keys:
-                    novel.add(full)
-        return len(novel)
+                    novel_full.add(full)
+        return novel_count + len(novel_full)
 
     omissions: list[dict] = []
     collected, cut = collect_birth_starts(
@@ -1419,7 +1504,10 @@ def data_births(
             "discovery.data_birth", inside_tie=tie_cut, wide=classes.wide_classes, boundary=len(classes.boundary_gaps)
         )
     if children:
-        return DataBirths(tuple(children), tie_cut, sum(item["count"] for item in omissions), tuple(omissions))
+        outcome = DataBirths(tuple(children), tie_cut, sum(item["count"] for item in omissions), tuple(omissions))
+        if cache is not None:
+            cache[solution.key] = outcome
+        return outcome
     fallbacks = [canonical_solution(fit, workspace) for fit in cast(list[FitResult], fit_starts(workspace, fitted, 0))]
     ordered = list(deduplicate((child for child in fallbacks if has_distinct_rows(child)), reverse=workspace.reverse))
     # The fallback reuses ``classes`` for its int64 class indices.
@@ -1436,7 +1524,10 @@ def data_births(
         cause="data_birth_fallback",
         scope="assignment-only fallback NLL classes",
     )
-    return DataBirths(tuple(kept), tie_cut, sum(item["count"] for item in omissions), tuple(omissions))
+    outcome = DataBirths(tuple(kept), tie_cut, sum(item["count"] for item in omissions), tuple(omissions))
+    if cache is not None:
+        cache[solution.key] = outcome
+    return outcome
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1581,39 +1672,154 @@ def replacements(
         content=[birth.key for birth in pool],
         reverse=workspace.reverse,
     )
-    by_class: dict[int, list] = {}
+    by_class: dict[int, list[int]] = {}
     for index in classes.order:
-        by_class.setdefault(int(classes.classes[int(index)]), []).append(pool[int(index)])
+        birth_idx = int(index)
+        by_class.setdefault(int(classes.classes[birth_idx]), []).append(birth_idx)
+    # Deduplicate and order deleted-row panels via exact integer row ranks plus a 160-bit XOR/sum signature
+    # (collision-verified in O(K)) so K*L-byte concatenated keys are never materialized or sorted in bulk.
+    mask_160 = (1 << 160) - 1
+    row_hashes: dict[bytes, int] = {}
+
+    def _row_slices(key_bytes: bytes, k_rows: int) -> list[bytes]:
+        if width == 0:
+            return [b""] * k_rows
+        return [key_bytes[i * width : (i + 1) * width] for i in range(k_rows)]
+
+    parent_row_bytes = _row_slices(parent.key, parent.k)
+    birth_row_bytes = [_row_slices(birth.key, birth.k) for birth in pool]
+    for row_b in parent_row_bytes:
+        if row_b not in row_hashes:
+            row_hashes[row_b] = int.from_bytes(blake2b(row_b, digest_size=20).digest(), "little")
+    for rows_b in birth_row_bytes:
+        for row_b in rows_b:
+            if row_b not in row_hashes:
+                row_hashes[row_b] = int.from_bytes(blake2b(row_b, digest_size=20).digest(), "little")
+    ordered_rows = sorted(row_hashes)
+    rank_of = {row_b: rank for rank, row_b in enumerate(ordered_rows)}
+    hash_by_rank = [row_hashes[row_b] for row_b in ordered_rows]
+    parent_ranks = tuple(rank_of[row_b] for row_b in parent_row_bytes)
+    birth_ranks = [tuple(rank_of[row_b] for row_b in rows_b) for rows_b in birth_row_bytes]
+    all_ranks = [*birth_ranks, parent_ranks]
+    birth_sigs = []
+    for ranks in birth_ranks:
+        bxor = 0
+        bsum = 0
+        for rk in ranks:
+            rh = hash_by_rank[rk]
+            bxor ^= rh
+            bsum = (bsum + rh) & mask_160
+        birth_sigs.append((bxor, bsum))
+    pxor = 0
+    psum = 0
+    for rk in parent_ranks:
+        rh = hash_by_rank[rk]
+        pxor ^= rh
+        psum = (psum + rh) & mask_160
+
+    def _without(b_idx: int, deleted: int) -> tuple[int, ...]:
+        ranks = all_ranks[b_idx]
+        return ranks if deleted < 0 else ranks[:deleted] + ranks[deleted + 1 :]
+
+    def _matches(ba: int, da: int, bb: int, db: int) -> bool:
+        return _without(ba, da) == _without(bb, db)
+
     # Seed seen with parent.key so deleting the newly born row never re-emits parent itself (A12-08c).
-    seen: set[bytes] = {parent.key}
-    descriptors, descriptor_classes = [], []
+    seen: dict[tuple[int, int], list[tuple[int, int]]] = {(pxor, psum): [(-1, -1)]}
+    descriptors: list[tuple[FixedKSolution, int]] = []
+    scope = f"K={parent.k} birth NLL classes"
+    total_distinct = 0
+    ranked_count = 0
+    first_bucket = True
+    stopped = False
     for cls in sorted(by_class):
-        unit_by_key: dict[bytes, tuple[int, FixedKSolution, int]] = {}
-        for birth in by_class[cls]:
-            usage_buckets = _row_usage_buckets(birth)
-            for deleted in range(birth.k):
-                offset = deleted * width
-                key = birth.key[:offset] + birth.key[offset + width :]
-                if key in seen:
+        if stopped:
+            for b_idx in by_class[cls]:
+                ranks = birth_ranks[b_idx]
+                bxor, bsum = birth_sigs[b_idx]
+                for deleted in range(len(ranks)):
+                    rh = hash_by_rank[ranks[deleted]]
+                    sig = (bxor ^ rh, (bsum - rh) & mask_160)
+                    chain = seen.get(sig)
+                    if chain is not None and any(_matches(b_idx, deleted, sb, sd) for sb, sd in chain):
+                        continue
+                    seen.setdefault(sig, []).append((b_idx, deleted))
+                    total_distinct += 1
+                    ranked_count += 1
+            continue
+        unit: dict[tuple[int, int], list[list[int]]] = {}
+        for b_idx in by_class[cls]:
+            ranks = birth_ranks[b_idx]
+            bxor, bsum = birth_sigs[b_idx]
+            usage_buckets = _row_usage_buckets(pool[b_idx])
+            for deleted in range(len(ranks)):
+                rh = hash_by_rank[ranks[deleted]]
+                sig = (bxor ^ rh, (bsum - rh) & mask_160)
+                chain = seen.get(sig)
+                if chain is not None and any(_matches(b_idx, deleted, sb, sd) for sb, sd in chain):
                     continue
                 bucket = int(usage_buckets[deleted])
-                prev = unit_by_key.get(key)
-                if prev is None or bucket < prev[0]:
-                    unit_by_key[key] = (bucket, birth, deleted)
-        by_bucket: dict[int, list[bytes]] = {}
-        for key, (bucket, _birth, _deleted) in unit_by_key.items():
-            by_bucket.setdefault(bucket, []).append(key)
+                uchain = unit.get(sig)
+                if uchain is None:
+                    unit[sig] = [[b_idx, deleted, bucket]]
+                else:
+                    for rec in uchain:
+                        if _matches(b_idx, deleted, rec[0], rec[1]):
+                            if bucket < rec[2]:
+                                rec[0] = b_idx
+                                rec[1] = deleted
+                                rec[2] = bucket
+                            break
+                    else:
+                        uchain.append([b_idx, deleted, bucket])
+        by_bucket: dict[int, list[tuple[int, int]]] = {}
+        for sig, uchain in unit.items():
+            seen_chain = seen.setdefault(sig, [])
+            for b_idx, deleted, bucket in uchain:
+                seen_chain.append((b_idx, deleted))
+                by_bucket.setdefault(bucket, []).append((b_idx, deleted))
         for bucket in sorted(by_bucket):
-            for key in sorted(by_bucket[bucket], reverse=workspace.reverse):
-                _b, birth, deleted = unit_by_key[key]
-                descriptors.append((birth, deleted))
-                descriptor_classes.append((cls, bucket))
-        seen.update(unit_by_key)
-    retained, _ = whole_class_cut(
-        descriptors, descriptor_classes, limit, omissions, cause="replacement", scope=f"K={parent.k} birth NLL classes"
-    )
-    omitted = len(descriptors) - len(retained)
-    descriptors = retained
+            items = by_bucket[bucket]
+            count = len(items)
+            total_distinct += count
+            if stopped or (not first_bucket and len(descriptors) >= limit):
+                stopped = True
+                ranked_count += count
+                continue
+            first_bucket = False
+            if len(descriptors) + count > 2 * limit:
+                admitted = max(1, 2 * limit) if not descriptors else 0
+                if admitted:
+                    if workspace.reverse:
+                        chosen_items = heapq.nlargest(admitted, items, key=lambda item: _without(item[0], item[1]))
+                    else:
+                        chosen_items = heapq.nsmallest(admitted, items, key=lambda item: _without(item[0], item[1]))
+                    descriptors.extend((pool[b_idx], deleted) for b_idx, deleted in chosen_items)
+                if omissions is not None:
+                    omissions.append(
+                        dict(
+                            kind="tie_class_at_budget",
+                            cause="replacement_tie_class_at_budget",
+                            count=count - admitted,
+                            scope=scope,
+                            count_kind="exact",
+                        )
+                    )
+                stopped = True
+                continue
+            ordered_items = sorted(items, key=lambda item: _without(item[0], item[1]), reverse=workspace.reverse)
+            descriptors.extend((pool[b_idx], deleted) for b_idx, deleted in ordered_items)
+    if ranked_count and omissions is not None:
+        omissions.append(
+            dict(
+                kind="ranked_truncation",
+                cause="replacement_ranked_truncation",
+                count=ranked_count,
+                scope=scope,
+                count_kind="exact",
+            )
+        )
+    omitted = total_distinct - len(descriptors)
     starts = [np.ascontiguousarray(np.delete(birth.haplotypes, deleted, axis=0)) for birth, deleted in descriptors]
     admitted = len(starts)
     starts = _screen_starts(workspace, starts, config.search.replacement_screen_width, "replacement", omissions)
@@ -1647,6 +1853,7 @@ def ordinary_moves(
     cuts: MaximumCuts,
     config: DiscoveryParameters,
     counter: TieCounter | None = None,
+    birth_cache: dict[bytes, DataBirths] | None = None,
 ) -> OrdinaryMoves:
     """Whole death and gauge proposal families, in that search-priority order, then births.
 
@@ -1657,8 +1864,35 @@ def ordinary_moves(
     buckets: dict[int, list[np.ndarray]] = {-1: [], 0: []}
     limits: list[str] = []
     omissions: list[dict] = []
+    prescreened_deaths = 0
     if solution.k > 1:
-        buckets[-1].extend(death_starts(solution))
+        pre_width = max(int(DEATH_PRESCREEN_WIDTH), int(search.death_screen_width))
+        if solution.k > 2 * pre_width:
+            drop_costs = death_drop_costs(workspace, solution.haplotypes)
+            cls_res = tie_classes(
+                drop_costs.tolist(),
+                fixed_policy("discovery.start_screen", workspace.quanta.nll, reverse=workspace.reverse).quantum(),
+                content=[np.ascontiguousarray(solution.haplotypes[i], dtype=np.int8).tobytes() for i in range(solution.k)],
+                reverse=workspace.reverse,
+            )
+            ordered_idx = [int(i) for i in cls_res.order]
+            ranked_cls = [int(cls_res.classes[i]) for i in ordered_idx]
+            kept_idx, _ = symmetric_class_cut(
+                ordered_idx,
+                ranked_cls,
+                pre_width,
+                lambda i: np.delete(solution.haplotypes, i, axis=0),
+                omissions,
+                cause="death_prescreen",
+                scope=f"K={solution.k - 1} death 1-row-drop pre-screen",
+                reverse=workspace.reverse,
+            )
+            prescreened_deaths = solution.k - len(kept_idx)
+            buckets[-1].extend(
+                np.ascontiguousarray(np.delete(solution.haplotypes, i, axis=0)) for i in kept_idx
+            )
+        else:
+            buckets[-1].extend(death_starts(solution))
         rle = solution.bin_assignments
         if rle is not None and len(rle.seg_a) > rle.n_samples:
             weights = _assignment_graph_binned(
@@ -1686,7 +1920,7 @@ def ordinary_moves(
         unique[offset] = [
             by_key[key] for key in sorted(by_key, reverse=rev("d9p", reverse=workspace.reverse, keep=cuts.keep))
         ]
-    total = sum(len(starts) for starts in unique.values())
+    total = prescreened_deaths + sum(len(starts) for starts in unique.values())
     for offset, phase, width in (
         (-1, "death", search.death_screen_width),
         (0, "gauge", search.gauge_screen_width),
@@ -1712,7 +1946,9 @@ def ordinary_moves(
     )
     births: DataBirths | tuple[FixedKSolution, ...]
     if solution.k < ceiling:
-        births = data_births(workspace, solution, growth, config.model.max_iterations, search, counter=counter)
+        births = data_births(
+            workspace, solution, growth, config.model.max_iterations, search, counter=counter, cache=birth_cache
+        )
         omissions.extend(births.omissions)
         cast(list[FixedKSolution], children).extend(child for child in births.children if child.k == solution.k + 1)
     children = deduplicate(children, reverse=workspace.reverse)

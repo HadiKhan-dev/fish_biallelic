@@ -9,7 +9,7 @@ import numpy as np
 from ..contracts.roles import freeze_record_arrays, record_field, schema_field
 from ..core.errors import InputError
 from .haplotypes import Mosaic, founder_mosaic, keyed_stream, transmit
-from .pedigree import _map_crossovers
+from .pedigree import _homogeneous_crossovers, _map_crossovers
 from .structure import ContigStructure, sv_stream, structured_transmit
 
 
@@ -97,19 +97,14 @@ def stock_record(name, specification, taken: int, first_source: int, seed: int) 
 def stock_gamete(parent, extent, chromosome_map, rng, structure: ContigStructure | None = None, coins=()) -> Mosaic:
     """Released crossover draws, without mutation draws, on labels (filtered and ordered by ``structure``, if any)."""
     first = int(rng.choice([0, 1]))
-    sites = np.array([extent.start_bp, extent.end_bp], np.float64)
     if chromosome_map.has_map:
+        sites = np.array([extent.start_bp, extent.end_bp], np.float64)
         events = _map_crossovers(sites, chromosome_map, rng)
     else:
-        events = []
         rate = chromosome_map.fallback_rate_per_bp
-        current = extent.start_bp
-        if rate > 0:
-            while current <= extent.end_bp:
-                current += np.ceil(rng.exponential(1.0 / rate))
-                if current <= extent.end_bp:
-                    events.append(float(current))
-        events = np.asarray(events, np.float64)
+        events = np.asarray(
+            _homogeneous_crossovers(extent.start_bp, extent.end_bp, rate, rng) if rate > 0 else (), np.float64
+        )
     if structure is not None:
         return structured_transmit(parent, first, events, np.empty(0, np.int64), None, structure, coins)[0]
     return transmit(parent, first, events, np.empty(0, np.int64), None)

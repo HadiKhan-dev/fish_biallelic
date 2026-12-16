@@ -12,7 +12,6 @@ from haplotype_reconstruction.science.refit.parameters import (
     GAIN_LIMIT,
     REFIT_TIE_QUANTUM,
     REFIT_TIE_QUANTUM_PER_CARRIER,
-    STABLE_SORT_COMPARISON_LIMIT,
     RefitParameters,
 )
 from haplotype_reconstruction.science.refit.refit import (
@@ -167,7 +166,7 @@ def test_wide_classes_retain_value_order_and_radix_sort_keeps_equal_keys_stable(
         classes = np.empty(6, dtype=np.int64)
         assert_array_equal(_decision_order(values, carriers, 6, reverse, classes), np.arange(5, -1, -1))
         assert np.unique(classes).size == 6
-    keys = rng.integers(-20, 21, STABLE_SORT_COMPARISON_LIMIT + 13).astype(float)
+    keys = rng.integers(-20, 21, 4109).astype(float)
     keys[:6] = [-0.0, 0.0, -np.inf, np.inf, 0.0, -0.0]
     assert_array_equal(_stable_argsort(keys, len(keys)), np.argsort(keys, kind="stable"))
 

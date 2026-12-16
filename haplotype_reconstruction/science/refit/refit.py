@@ -79,17 +79,23 @@ _OVERLOADS = overload_table(
         "_carriers": "f64[2], f64[2], A1RO, i64",
         "_count": "f64",
         "_touch": "b[1], b[2], i64",
-        "_two_row_gain": "f64[3], A1, i64*3",
-        "_swap_gain": "f64[3], A1, i64, i64",
+        "_table_is_finite": "f64[3]",
+        "_fin_ninf_add": "f64, i64, f64",
+        "_fin_ninf_sub": "f64, i64, f64",
+        "_eval_log_diff": "f64, i64, f64, i64",
+        "_shift_row_pair": "f64, i64, f64, i64, f64[3], i64*4",
+        "_build_row_sums": "f64[3], A1, f64[1], i64[1], f64[1], i64[1]",
+        "_row_flip_gain_o1": "i64, f64[3], A1, f64[1], i64[1], f64[1], i64[1], i64*2",
+        "_two_row_gain_o1": "i64*3, f64[3], A1, f64[1], i64[1], f64[1], i64[1], i64*2",
         "_pair_curvature": "f64[3], A1, i64, i64",
         "_pair_support_delta": "f64[3], f64[3], b[2], i64*3, b",
         "_flip_conflicts_fast": (
-            "f64[3], i8[2], i64, b[2], f64[3], f64[3], i64[1], f64[1], f64[1],"
-            " b[1], i64[1], i64[1], ZI, f64[1], i64, b[1], b, b"
+            "f64[3], i8[2], i64, b[2], f64[3]*2, i64[1], f64[1]*2,"
+            " b[1], i64[1]*2, ZI, f64[1], i64, b[1], b*2, f64[1], i64[1], f64[1], i64[1]"
         ),
         "_swap_conflicts_fast": (
-            "f64[3], i8[2], i64, b[2], f64[3], f64[3], i64[1]*3, f64[1]*3,"
-            " b[1], b[1], i64[1], i64[1], ZI, f64[1], i64, b[1], i64[1], b, b"
+            "f64[3], i8[2], i64, b[2], f64[3]*2, i64[1]*3, f64[1]*3,"
+            " b[1]*2, i64[1], lit(1)|i64, f64[1], i64, b[1], i64[1], b*2, f64[1], i64[1], f64[1], i64[1]"
         ),
         "_refit_kernel": (
             "i8[2]:?, i16[2], i16[2], f64[2]*3, f64[3]:ro, b[2]:ro, i64[1], f64[1], i64, b, i64, i64, f64[1], b, f64",
@@ -97,7 +103,10 @@ _OVERLOADS = overload_table(
         ),
         "_carrier_class": "i64",
         "_passes": "f64, f64, b",
-        "_support": "f64[3], f64[3], b[2], A1, i64, i64|lit(-1), b",
+        "_support": (
+            "f64[3], f64[3], b[2], A1, i64, i64|lit(-1), b",
+            "f64[3], f64[3], b[2], i8[1]:A, i64, lit(-1), lit(True)|lit(False)",
+        ),
         "_start_gains": (
             "i8[2]:?, i16[2], i16[2], f64[2], f64[2], f64[3]:ro, b[2]:ro, i64[1], f64, f64, i64",
             "i8[2]:?, i16[2], i16[2], f64[2], f64[2], f64[3], b[2], i64[1], f64, f64, i64",
@@ -125,7 +134,7 @@ def _tie_components(values, carriers, n, component):
     relations: consecutive gains (in value order) within REFIT_TIE_QUANTUM, and intervals of radius
     n_i REFIT_TIE_QUANTUM_PER_CARRIER around each gain that overlap. Their edges (consecutive value-order pairs
     within the quantum; each candidate joined to the sweep frontier of the lower-end order it overlaps) are at most
-    2 (n - 1); a depth-first labelling gives the components in O(n) after the two O(n) sorts. Neither the convention nor the
+    2 (n - 1); a depth-first labelling gives the components in O(n) after the two O(n log n) stable mergesorts. Neither the convention nor the
     candidates' listing order enters. component[i] receives the smallest index of i's component."""
     by_value = _stable_argsort(values, n)
     lower = np.empty(n, dtype=np.float64)
@@ -195,7 +204,7 @@ def _decision_order(values, carriers, n, reverse, classes):
     order; content (list) order inside a class; a class wider than WIDE_QUANTA x its largest pair quantum keeps
     value order (list order among equal gains). Under the convention reversal (reverse) the list order is
     reversed; class membership does not depend on it. classes[i] receives the class of candidate i (equal values
-    = same tie class). O(n) using radix order and counting placement."""
+    = same tie class). O(n log n) using stable mergesort and O(n) counting placement."""
     keys = np.empty(n, dtype=np.float64)
     for i in range(n):
         keys[i] = -values[n - 1 - i] if reverse else -values[i]
@@ -310,41 +319,138 @@ def _touch(touched, together, row):
             touched[partner] = True
 
 
-@kernel(overloads=_OVERLOADS["_two_row_gain"], cache=True, nogil=True)
-def _two_row_gain(table, alleles, a, b, kind):
-    """Exact gain of a two-row move on ``alleles`` (swap: kind 0, different alleles exchanged; pair flip:
-    kind 1, equal alleles both flipped), or -inf when the move does not apply to these alleles."""
-    xa, xb = alleles[a], alleles[b]
+@kernel(overloads=_OVERLOADS["_table_is_finite"], cache=True, inline="always", nogil=True)
+def _table_is_finite(table):
+    """Whether every reachable entry of the upper-triangular pair table is finite (skipping unused ``table[a, a, 1]``)."""
+    founders = table.shape[0]
+    for a in range(founders):
+        if not (np.isfinite(table[a, a, 0]) and np.isfinite(table[a, a, 2])):
+            return False
+        for b in range(a + 1, founders):
+            for g in range(3):
+                if not np.isfinite(table[a, b, g]):
+                    return False
+    return True
+
+
+@kernel(overloads=_OVERLOADS["_fin_ninf_add"], cache=True, inline="always", nogil=True)
+def _fin_ninf_add(fin, ninf, val):
+    """Add ``val`` to a ``(finite_sum, ninf_count)`` accumulator; ``ninf = -1`` is a sticky sentinel for ``+inf``/``NaN``."""
+    if ninf < 0:
+        return np.nan, np.int64(-1)
+    if np.isfinite(val):
+        return fin + val, ninf
+    if val < 0.0:
+        return fin, ninf + np.int64(1)
+    return np.nan, np.int64(-1)
+
+
+@kernel(overloads=_OVERLOADS["_fin_ninf_sub"], cache=True, inline="always", nogil=True)
+def _fin_ninf_sub(fin, ninf, val):
+    """Subtract a previously added ``val`` from ``(finite_sum, ninf_count)``; ``ninf = -1`` stays sticky."""
+    if ninf < 0:
+        return np.nan, np.int64(-1)
+    if np.isfinite(val):
+        return fin - val, ninf
+    if val < 0.0:
+        return fin, ninf - np.int64(1)
+    return np.nan, np.int64(-1)
+
+
+@kernel(overloads=_OVERLOADS["_eval_log_diff"], cache=True, inline="always", nogil=True)
+def _eval_log_diff(fin_new, ninf_new, fin_old, ninf_old):
+    """Exact log-likelihood gain ``new - old`` from ``(finite_sum, ninf_count)`` pairs (``NaN`` on ``-inf - -inf`` or sentinel)."""
+    if ninf_new < 0 or ninf_old < 0:
+        return np.nan
+    if ninf_new == 0 and ninf_old == 0:
+        return fin_new - fin_old
+    if ninf_new == 0:
+        return np.inf
+    if ninf_old == 0:
+        return -np.inf
+    return np.nan
+
+
+@kernel(overloads=_OVERLOADS["_shift_row_pair"], cache=True, inline="always", nogil=True)
+def _shift_row_pair(cf, cn, af, an, table, row, xr, partner, xp):
+    """Shift ``row``'s ``(cur, alt)`` accumulators when called ``partner != row`` flips from ``xp`` to ``1 - xp``."""
+    nxr = 1 - xr
+    nxp = 1 - xp
+    lo, hi = (row, partner) if row < partner else (partner, row)
+    cf, cn = _fin_ninf_sub(cf, cn, table[lo, hi, xr + xp])
+    cf, cn = _fin_ninf_add(cf, cn, table[lo, hi, xr + nxp])
+    af, an = _fin_ninf_sub(af, an, table[lo, hi, nxr + xp])
+    af, an = _fin_ninf_add(af, an, table[lo, hi, nxr + nxp])
+    return cf, cn, af, an
+
+
+@kernel(overloads=_OVERLOADS["_build_row_sums"], cache=True, nogil=True)
+def _build_row_sums(table, alleles, cur_fin, cur_ninf, alt_fin, alt_ninf):
+    """Fill per-row ``(cur_fin, cur_ninf, alt_fin, alt_ninf)`` log-likelihood sums over called partners in O(K^2)."""
+    founders = alleles.shape[0]
+    for row in range(founders):
+        xr = np.int64(alleles[row])
+        if xr < 0:
+            cur_fin[row] = 0.0
+            cur_ninf[row] = 0
+            alt_fin[row] = 0.0
+            alt_ninf[row] = 0
+            continue
+        nxr = 1 - xr
+        f0, n0 = _fin_ninf_add(0.0, np.int64(0), table[row, row, 2 * xr])
+        f1, n1 = _fin_ninf_add(0.0, np.int64(0), table[row, row, 2 * nxr])
+        for partner in range(founders):
+            if partner == row or alleles[partner] < 0:
+                continue
+            xp = np.int64(alleles[partner])
+            lo, hi = (row, partner) if row < partner else (partner, row)
+            f0, n0 = _fin_ninf_add(f0, n0, table[lo, hi, xr + xp])
+            f1, n1 = _fin_ninf_add(f1, n1, table[lo, hi, nxr + xp])
+        cur_fin[row], cur_ninf[row], alt_fin[row], alt_ninf[row] = f0, n0, f1, n1
+
+
+@kernel(overloads=_OVERLOADS["_row_flip_gain_o1"], cache=True, nogil=True)
+def _row_flip_gain_o1(row, table, alleles, cur_fin, cur_ninf, alt_fin, alt_ninf, p1, p2):
+    """Exact O(1) flip gain of called ``row`` after flipping disjoint called partner(s) ``p1``, ``p2`` (``-1``: none)."""
+    xr = np.int64(alleles[row])
+    cf, cn, af, an = cur_fin[row], cur_ninf[row], alt_fin[row], alt_ninf[row]
+    if p1 >= 0:
+        cf, cn, af, an = _shift_row_pair(cf, cn, af, an, table, row, xr, p1, np.int64(alleles[p1]))
+    if p2 >= 0:
+        cf, cn, af, an = _shift_row_pair(cf, cn, af, an, table, row, xr, p2, np.int64(alleles[p2]))
+    return _eval_log_diff(af, an, cf, cn)
+
+
+@kernel(overloads=_OVERLOADS["_two_row_gain_o1"], cache=True, nogil=True)
+def _two_row_gain_o1(a, b, kind, table, alleles, cur_fin, cur_ninf, alt_fin, alt_ninf, p1, p2):
+    """Exact O(1) two-row gain (swap ``kind == 0``, pair flip ``kind == 1``) after flipping disjoint called
+    partner(s) ``p1``, ``p2`` (``-1``: none). Matches sequential ``flip(a) + flip(b)`` for ``kind == 1`` (so
+    ``table[a, b, 1] == -inf`` yields ``NaN``) and cancels the shared ``{a, b}`` dosage for ``kind == 0``."""
+    xa, xb = np.int64(alleles[a]), np.int64(alleles[b])
     if xa < 0 or xb < 0 or (kind == 0) != (xa != xb):
         return -np.inf
+    nxa, nxb = 1 - xa, 1 - xb
+    lo_ab, hi_ab = (a, b) if a < b else (b, a)
+    cf_a, cn_a = _fin_ninf_sub(cur_fin[a], cur_ninf[a], table[lo_ab, hi_ab, xa + xb])
+    af_a, an_a = _fin_ninf_sub(alt_fin[a], alt_ninf[a], table[lo_ab, hi_ab, nxa + xb])
+    cf_b, cn_b = _fin_ninf_sub(cur_fin[b], cur_ninf[b], table[lo_ab, hi_ab, xa + xb])
+    af_b, an_b = _fin_ninf_sub(alt_fin[b], alt_ninf[b], table[lo_ab, hi_ab, xa + nxb])
+    if p1 >= 0:
+        xp1 = np.int64(alleles[p1])
+        cf_a, cn_a, af_a, an_a = _shift_row_pair(cf_a, cn_a, af_a, an_a, table, a, xa, p1, xp1)
+        cf_b, cn_b, af_b, an_b = _shift_row_pair(cf_b, cn_b, af_b, an_b, table, b, xb, p1, xp1)
+    if p2 >= 0:
+        xp2 = np.int64(alleles[p2])
+        cf_a, cn_a, af_a, an_a = _shift_row_pair(cf_a, cn_a, af_a, an_a, table, a, xa, p2, xp2)
+        cf_b, cn_b, af_b, an_b = _shift_row_pair(cf_b, cn_b, af_b, an_b, table, b, xb, p2, xp2)
     if kind == 0:
-        return _swap_gain(table, alleles, min(a, b), max(a, b))
-    first = _flip_gain(table, alleles, a)
-    alleles[a] = 1 - alleles[a]
-    second = _flip_gain(table, alleles, b)
-    alleles[a] = 1 - alleles[a]
-    return first + second
-
-
-@kernel(overloads=_OVERLOADS["_swap_gain"], cache=True, nogil=True)
-def _swap_gain(table, alleles, a, b):
-    """Log-likelihood change from exchanging the different alleles of called rows a < b.
-
-    The samples painted with the pair {a, b} keep their genotype (their table
-    entry cancels), so the change is the sum of each row's change on its other
-    carriers: row a takes allele x_b and row b takes x_a.
-    """
-    xa, xb = alleles[a], alleles[b]
-    change = (table[a, a, 2 * xb] - table[a, a, 2 * xa]) + (table[b, b, 2 * xa] - table[b, b, 2 * xb])
-    for partner in range(len(alleles)):
-        other = alleles[partner]
-        if partner == a or partner == b or other < 0:
-            continue
-        lo, hi = min(a, partner), max(a, partner)
-        change += table[lo, hi, xb + other] - table[lo, hi, xa + other]
-        lo, hi = min(b, partner), max(b, partner)
-        change += table[lo, hi, xa + other] - table[lo, hi, xb + other]
-    return change
+        return _eval_log_diff(af_a, an_a, cf_a, cn_a) + _eval_log_diff(af_b, an_b, cf_b, cn_b)
+    het_ab = table[lo_ab, hi_ab, nxa + xb]
+    f_cf, f_cn = _fin_ninf_add(cf_a, cn_a, table[lo_ab, hi_ab, xa + xb])
+    f_af, f_an = _fin_ninf_add(af_a, an_a, het_ab)
+    s_cf, s_cn = _fin_ninf_add(cf_b, cn_b, het_ab)
+    s_af, s_an = _fin_ninf_add(af_b, an_b, table[lo_ab, hi_ab, nxa + nxb])
+    return _eval_log_diff(f_af, f_an, f_cf, f_cn) + _eval_log_diff(s_af, s_an, s_cf, s_cn)
 
 
 @kernel(overloads=_OVERLOADS["_pair_curvature"], cache=True, nogil=True)
@@ -379,10 +485,10 @@ def _pair_support_delta(favour, favour_high, together, row, partner, old_partner
 @kernel(overloads=_OVERLOADS["_flip_conflicts_fast"], cache=True, nogil=True)
 def _flip_conflicts_fast(
     table, refit, site, together, favour, favour_high, cand_a, cand_gain, cand_sup, cand_need, cand_class, order, n,
-    cand_thr, move_supporters, marked, signed, finite
+    cand_thr, move_supporters, marked, signed, finite, cur_fin, cur_ninf, alt_fin, alt_ninf,
 ):
-    """Flip tie-class conflict detector: O(1) curvature step for finite tables, exact flip-gain evaluation
-    when non-finite table entries exist (A24-17 unified single kernel)."""
+    """Flip tie-class conflict detector: O(1) curvature step for finite tables, exact O(1) ``(finite_sum, ninf_count)``
+    flip-gain evaluation when non-finite table entries exist (A24-17 unified single kernel, O(K^2) per round)."""
     marked[:] = False
     found = False
     column = refit[:, site]
@@ -402,12 +508,8 @@ def _flip_conflicts_fast(
                     gj = cand_gain[j] + d
                     gi = cand_gain[i] + d
                 else:
-                    column[ri] = 1 - column[ri]
-                    gj = _flip_gain(table, column, rj)
-                    column[ri] = 1 - column[ri]
-                    column[rj] = 1 - column[rj]
-                    gi = _flip_gain(table, column, ri)
-                    column[rj] = 1 - column[rj]
+                    gj = _row_flip_gain_o1(rj, table, column, cur_fin, cur_ninf, alt_fin, alt_ninf, ri, np.int64(-1))
+                    gi = _row_flip_gain_o1(ri, table, column, cur_fin, cur_ninf, alt_fin, alt_ninf, rj, np.int64(-1))
                 ok = _passes(gj, cand_thr[j], signed) and _passes(gi, cand_thr[i], signed)
                 if ok and move_supporters > 0:
                     xi = np.int64(column[ri])
@@ -431,84 +533,80 @@ def _flip_conflicts_fast(
 @kernel(overloads=_OVERLOADS["_swap_conflicts_fast"], cache=True, nogil=True)
 def _swap_conflicts_fast(
     table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain, cand_sup_a, cand_sup_b,
-    cand_need_a, cand_need_b, cand_class, order, n, cand_thr, move_supporters, marked, row_uses, signed, finite
+    cand_need_a, cand_need_b, order, end, cand_thr, move_supporters, marked, row_uses, signed, finite,
+    cur_fin, cur_ninf, alt_fin, alt_ninf,
 ):
-    """Two-row tie-class conflict detector: O(1) curvature + certified-pair pruning for finite tables,
-    exact two-row gain evaluation when non-finite table entries exist (A24-17 unified single kernel)."""
+    """Single top-tie-class (``order[:end]``) two-row conflict detector: O(1) curvature + certified-pair ``safe[]``
+    pruning for finite tables, exact O(1) ``(finite_sum, ninf_count)`` gain evaluation when non-finite entries exist.
+    Because unshared members satisfy ``|D_1| <= K/2`` and shared-row vertices are released permanently, total work is
+    O(|D_1|^2 + |D_1| * |Sh_1|) per round (O(K^3) per sweep, amortized O(K^3) across all releasing rounds)."""
     marked[:] = False
+    if end <= 1:
+        return False
     found = False
     column = refit[:, site]
-    k = column.shape[0]
-    tied = np.zeros(k, dtype=np.bool_)
-    start = 0
-    while start < n:
-        end = start + 1
-        while end < n and cand_class[order[end]] == cand_class[order[start]]:
-            end += 1
-        if end - start > 1:
-            for p in range(start, end):
-                tied[cand_a[order[p]]] = True
-                tied[cand_b[order[p]]] = True
-        start = end
-    lowest = np.zeros(k)
-    lowest_sup = np.zeros(k)
-    if finite:
-        for v in range(k):
-            if not tied[v]:
-                continue
-            up_v = column[v] == 0
-            for u in range(k):
-                if u != v and tied[u] and _painted_together(together, u, v):
-                    d = _pair_curvature(table, column, v, u)
-                    if d < lowest[v]:
-                        lowest[v] = d
-                    if move_supporters > 0:
-                        ds = _pair_support_delta(favour, favour_high, together, v, u, np.int64(column[u]), up_v)
-                        if ds < lowest_sup[v]:
-                            lowest_sup[v] = ds
-    safe = np.zeros(n, dtype=np.bool_)
-    unsafe = np.empty(n, dtype=np.int64)
-    sup_floor = float(move_supporters) - 0.5 + 1e-9
-    start = 0
-    while start < n:
-        end = start + 1
-        while end < n and cand_class[order[end]] == cand_class[order[start]]:
-            end += 1
-        if end - start > 1:
-            for p in range(start, end):
-                row_uses[cand_a[order[p]]] += 1
-                row_uses[cand_b[order[p]]] += 1
-            for p in range(start, end):
-                i = order[p]
-                if row_uses[cand_a[i]] > 1 or row_uses[cand_b[i]] > 1:
-                    marked[cand_a[i]] = True
-                    marked[cand_b[i]] = True
-                    found = True
-            n_unsafe = 0
-            for p in range(start, end):
+    for p in range(end):
+        i = order[p]
+        row_uses[cand_a[i]] += 1
+        row_uses[cand_b[i]] += 1
+    has_disjoint = False
+    for p in range(end):
+        i = order[p]
+        if row_uses[cand_a[i]] > 1 or row_uses[cand_b[i]] > 1:
+            marked[cand_a[i]] = True
+            marked[cand_b[i]] = True
+            found = True
+        else:
+            has_disjoint = True
+    if has_disjoint:
+        k = column.shape[0]
+        n_unsafe = 0
+        if finite:
+            lowest = np.zeros(k)
+            lowest_sup = np.zeros(k)
+            for v in range(k):
+                if row_uses[v] == 0:
+                    continue
+                up_v = column[v] == 0
+                for u in range(k):
+                    if u != v and row_uses[u] > 0 and _painted_together(together, u, v):
+                        d = _pair_curvature(table, column, v, u)
+                        if d < lowest[v]:
+                            lowest[v] = d
+                        if move_supporters > 0:
+                            ds = _pair_support_delta(favour, favour_high, together, v, u, np.int64(column[u]), up_v)
+                            if ds < lowest_sup[v]:
+                                lowest_sup[v] = ds
+            safe = np.zeros(end, dtype=np.bool_)
+            unsafe = np.empty(end, dtype=np.int64)
+            sup_floor = float(move_supporters) - 0.5 + 1e-9
+            for p in range(end):
                 i = order[p]
                 a1, b1 = cand_a[i], cand_b[i]
-                is_safe = False
-                if finite:
-                    bound = cand_gain[i] + 2.0 * (lowest[a1] + lowest[b1])
-                    is_safe = _passes(bound, cand_thr[i], signed)
-                    if is_safe and move_supporters > 0:
-                        if cand_need_a[i] and cand_sup_a[i] + 2.0 * lowest_sup[a1] < sup_floor:
-                            is_safe = False
-                        elif cand_need_b[i] and cand_sup_b[i] + 2.0 * lowest_sup[b1] < sup_floor:
-                            is_safe = False
+                bound = cand_gain[i] + 2.0 * (lowest[a1] + lowest[b1])
+                is_safe = _passes(bound, cand_thr[i], signed)
+                if is_safe and move_supporters > 0:
+                    if cand_need_a[i] and cand_sup_a[i] + 2.0 * lowest_sup[a1] < sup_floor:
+                        is_safe = False
+                    elif cand_need_b[i] and cand_sup_b[i] + 2.0 * lowest_sup[b1] < sup_floor:
+                        is_safe = False
                 safe[p] = is_safe
                 if not is_safe:
                     unsafe[n_unsafe] = p
                     n_unsafe += 1
-            for p in range(start, end):
+        else:
+            safe = np.empty(0, dtype=np.bool_)
+            unsafe = np.empty(0, dtype=np.int64)
+        if (not finite) or n_unsafe > 0:
+            for p in range(end):
                 i = order[p]
                 a1, b1 = cand_a[i], cand_b[i]
                 if row_uses[a1] > 1 or row_uses[b1] > 1 or (marked[a1] and marked[b1]):
                     continue
-                count = n_unsafe if safe[p] else end - start
+                p_safe = finite and safe[p]
+                count = n_unsafe if p_safe else end
                 for t in range(count):
-                    q = unsafe[t] if safe[p] else start + t
+                    q = unsafe[t] if p_safe else t
                     if q == p:
                         continue
                     j = order[q]
@@ -530,13 +628,12 @@ def _swap_conflicts_fast(
                         g2 = cand_gain[j] + w
                         g1 = cand_gain[i] + w
                     else:
-                        x1, y1, x2, y2 = column[a1], column[b1], column[a2], column[b2]
-                        _apply_two_row(column, a1, b1, cand_kind[i])
-                        g2 = _two_row_gain(table, column, a2, b2, cand_kind[j])
-                        column[a1], column[b1], column[a2], column[b2] = x1, y1, x2, y2
-                        _apply_two_row(column, a2, b2, cand_kind[j])
-                        g1 = _two_row_gain(table, column, a1, b1, cand_kind[i])
-                        column[a1], column[b1], column[a2], column[b2] = x1, y1, x2, y2
+                        g2 = _two_row_gain_o1(
+                            a2, b2, cand_kind[j], table, column, cur_fin, cur_ninf, alt_fin, alt_ninf, a1, b1,
+                        )
+                        g1 = _two_row_gain_o1(
+                            a1, b1, cand_kind[i], table, column, cur_fin, cur_ninf, alt_fin, alt_ninf, a2, b2,
+                        )
                     ok = _passes(g2, cand_thr[j], signed) and _passes(g1, cand_thr[i], signed)
                     if ok and move_supporters > 0:
                         xa1 = np.int64(column[a1])
@@ -582,10 +679,10 @@ def _swap_conflicts_fast(
                         marked[b2] = True
                         found = True
                         break
-            for p in range(start, end):
-                row_uses[cand_a[order[p]]] = 0
-                row_uses[cand_b[order[p]]] = 0
-        start = end
+    for p in range(end):
+        i = order[p]
+        row_uses[cand_a[i]] = 0
+        row_uses[cand_b[i]] = 0
     return found
 
 
@@ -735,15 +832,20 @@ def _refit_kernel(
     together at the site (``together[a, b]``: some sample painted {a, b} is
     observed there), accepted at a gain >= 2 x minimum_gain because it changes
     two cells; moves are judged against the round's start state in decision
-    order (module docstring). Per site (finite tables): O(N) to fill the table, then per round
-    O(K^2) for the K flip gains and the O(1) two-row gains of the P co-painted pairs (P <= min(N, K (K - 1) / 2))
-    and O(n) to order n qualifying moves; a round applies a move or releases alleles, so a phase has at most K
-    rounds per sweep (and K/2 releasing rounds per site). Conflict tests: flip phase O(K^2) per round; two-row
-    phase O(K^2 + P) per round for certified classes plus the tests of uncertified members (_swap_conflicts_fast).
-    Total O(N + (S + 1) K^3 + K sum_r Uu_r) per site over S sweeps (Uu_r: uncertified unshared tied members of
-    two-row round r; _swap_conflicts_fast), cubic when every tied member is certified, O(N + K^4) per sweep at worst;
-    tables with an infinite entry use direct O(K) gains and tests (up to O(K^5) in one round). Fills add O(K^2)
-    per site. SITE_TILE-site tiles in parallel.
+    order (module docstring). Per site (both finite and non-finite tables, skipping unused ``table[a, a, 1]`` in the
+    finiteness check): O(N + K^2) to fill and check the table, then per round O(K^2) for row carriers, flip gains (or
+    per-row ``(finite_sum, ninf_count)`` sums when non-finite), lazy per-row ``sup_up``/``sup_dn`` support sums, and the
+    O(1) two-row gains and supports of the P co-painted pairs (P <= min(N, K (K - 1) / 2)), plus O(n log n) to order n
+    qualifying moves via mergesort (_stable_argsort). A round applies at least one move or releases at least two
+    alleles, so a phase has at most K (flip) or K/2 (two-row) applying rounds per sweep and at most K/2 releasing
+    rounds per site across all sweeps. Conflict tests: flip phase O(K^2) per round (O(1) curvature or
+    _row_flip_gain_o1); two-row phase is top-tie-class-first (C_1-first) — if C_1 is a singleton, apply the leading
+    prefix of untouched singleton classes and stop at the first multi-member class; otherwise conflict-check and act on
+    C_1 only (_swap_conflicts_fast, keeping finite-table ``safe[]`` certification). Because unshared members satisfy
+    |D_1| <= K/2 and shared-row vertices are released permanently, conflict tests take O(K^2) per round for D_1 x D_1
+    plus O(K^3) amortized across the entire site for D_1 x Sh_1. Total O(N + (S + 1) K^3 log K) per site over S sweeps
+    (O(N + (S + 1) K^3) excluding mergesort) for both finite and non-finite tables. Fills and release add O(K^2) per
+    site. SITE_TILE-site tiles in parallel.
     """
     founders, sites = calls.shape
     samples = first.shape[0]
@@ -782,6 +884,12 @@ def _refit_kernel(
         pair_count = np.zeros((founders, founders), dtype=np.float64)
         count_high = np.zeros((founders, founders), dtype=np.float64)
         flip_gain = np.zeros(founders, dtype=np.float64)
+        sup_up = np.empty(founders, dtype=np.float64)
+        sup_dn = np.empty(founders, dtype=np.float64)
+        cur_fin = np.empty(founders, dtype=np.float64)
+        cur_ninf = np.empty(founders, dtype=np.int64)
+        alt_fin = np.empty(founders, dtype=np.float64)
+        alt_ninf = np.empty(founders, dtype=np.int64)
         row_uses = np.zeros(founders, dtype=np.int64)
         for site in range(tile * SITE_TILE, min(sites, (tile + 1) * SITE_TILE)):
             table[:] = 0.0
@@ -843,13 +951,8 @@ def _refit_kernel(
                 continue
             # With zero likelihoods at epsilon=0, the flip-gain identity can evaluate inf - inf
             # even when a swap has finite direct gain because its shared dosage is unchanged.
-            nonfinite = np.int64(0)
-            for a in range(founders):
-                for b in range(a, founders):
-                    for g in range(3):
-                        if not np.isfinite(table[a, b, g]):
-                            nonfinite += 1
-            finite = nonfinite == 0
+            # Homozygote dosage 1 (table[a, a, 1]) is never read and does not trigger the non-finite path.
+            finite = _table_is_finite(table)
             # Thresholds of the called cells, fixed at the painted state (ADVICE2 12.3).
             for row in range(founders):
                 threshold[row] = np.inf
@@ -891,9 +994,12 @@ def _refit_kernel(
                     if n == 0:
                         break
                     order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
-                    if _flip_conflicts_fast(
+                    if n > 1 and not finite:
+                        _build_row_sums(table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf)
+                    if n > 1 and _flip_conflicts_fast(
                         table, refit, site, together, favour, favour_high, cand_a, cand_gain, cand_sup_a,
                         cand_need_a, cand_class, order, n, cand_thr, move_supporters, touched, signed, finite,
+                        cur_fin, cur_ninf, alt_fin, alt_ninf,
                     ):
                         for row in range(founders):
                             if touched[row]:
@@ -919,23 +1025,34 @@ def _refit_kernel(
                     for row in range(founders):
                         if refit[row, site] >= 0:
                             row_carriers[row] = _carriers(pair_count, count_high, refit[:, site], row)
-                            flip_gain[row] = _flip_gain(table, refit[:, site], row)
+                            if finite:
+                                flip_gain[row] = _flip_gain(table, refit[:, site], row)
+                    if not finite:
+                        _build_row_sums(table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf)
+                    sup_ready = False
                     for a in range(founders):
                         if swapped[a]:
+                            continue
+                        xa = refit[a, site]
+                        if xa < 0:
                             continue
                         for b in range(a + 1, founders):
                             if swapped[b] or not together[a, b]:
                                 continue
-                            xa, xb = refit[a, site], refit[b, site]
-                            if xa < 0 or xb < 0:
+                            xb = refit[b, site]
+                            if xb < 0:
                                 continue
+                            kind = 0 if xa != xb else 1
                             # Both rows flip: the joint gain is their flip gains plus the pair curvature.
                             if finite:
                                 delta = flip_gain[a] + flip_gain[b] + _pair_curvature(table, refit[:, site], a, b)
                             else:
-                                delta = _two_row_gain(table, refit[:, site], a, b, 0 if xa != xb else 1)
-                            depart_a = refit[a, site] == calls[a, site]
-                            depart_b = refit[b, site] == calls[b, site]
+                                delta = _two_row_gain_o1(
+                                    a, b, kind, table, refit[:, site], cur_fin, cur_ninf, alt_fin, alt_ninf,
+                                    np.int64(-1), np.int64(-1),
+                                )
+                            depart_a = xa == calls[a, site]
+                            depart_b = xb == calls[b, site]
                             need_a = (not signed) or depart_a
                             need_b = (not signed) or depart_b
                             required = (threshold[a] if need_a else -threshold[a]) + (
@@ -947,15 +1064,30 @@ def _refit_kernel(
                             # needs move_supporters of its own row's carriers favouring it; a sample painted with both
                             # rows counts for both cells in a joint flip (its dosage changes 0 <-> 2) and for neither
                             # in a swap (its dosage does not change). A return needs no support.
-                            if xa != xb:
-                                support_a = _support(favour, favour_high, together, refit[:, site], a, b, xb == 1)
-                                support_b = _support(favour, favour_high, together, refit[:, site], b, a, xa == 1)
+                            if (need_a or need_b) and move_supporters > 0:
+                                if not sup_ready:
+                                    for row in range(founders):
+                                        if refit[row, site] >= 0:
+                                            sup_up[row] = _support(favour, favour_high, together, refit[:, site], row,
+                                                                   -1, True)
+                                            sup_dn[row] = _support(favour, favour_high, together, refit[:, site], row,
+                                                                   -1, False)
+                                    sup_ready = True
+                                up_a = xa == 0
+                                up_b = xb == 0
+                                support_a = (sup_up[a] if up_a else sup_dn[a]) - favour[
+                                    a, b, 2 * xb + (0 if up_a else 1)
+                                ]
+                                support_b = (sup_up[b] if up_b else sup_dn[b]) - favour_high[
+                                    a, b, 2 * xa + (0 if up_b else 1)
+                                ]
+                                if kind == 1:
+                                    shared = favour[a, b, 4 if up_a else 5]
+                                    support_a += shared
+                                    support_b += shared
                             else:
-                                shared = favour[a, b, 4 if xa == 0 else 5]
-                                support_a = shared + _support(favour, favour_high, together, refit[:, site], a, b,
-                                                              xa == 0)
-                                support_b = shared + _support(favour, favour_high, together, refit[:, site], b, a,
-                                                              xa == 0)
+                                support_a = 0.0
+                                support_b = 0.0
                             if ((not need_a) or _count(support_a) >= move_supporters) and (
                                 (not need_b) or _count(support_b) >= move_supporters
                             ):
@@ -963,7 +1095,7 @@ def _refit_kernel(
                                 cand_post[n] = delta - required
                                 cand_a[n] = a
                                 cand_b[n] = b
-                                cand_kind[n] = 0 if xa != xb else 1
+                                cand_kind[n] = kind
                                 cand_gain[n] = delta
                                 cand_sup_a[n] = support_a
                                 cand_sup_b[n] = support_b
@@ -974,20 +1106,33 @@ def _refit_kernel(
                     if n == 0:
                         break
                     order = _decision_order(cand_post if signed else cand_gain, cand_n, n, reverse, cand_class)
-                    conflict = _swap_conflicts_fast(
-                        table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain,
-                        cand_sup_a, cand_sup_b, cand_need_a, cand_need_b, cand_class, order, n, cand_thr,
-                        move_supporters, touched, row_uses, signed, finite,
-                    )
-                    if conflict:
-                        for row in range(founders):
-                            if touched[row]:
-                                refit[row, site] = -1
-                                gain[row, site] = 0.0
-                                moved = True
-                        continue
+                    # Top-tie-class-first (C_1-first): check C_1 only if multi-member; otherwise apply the leading
+                    # prefix of untouched singleton classes and stop before the first multi-member class.
+                    c1_end = 1
+                    while c1_end < n and cand_class[order[c1_end]] == cand_class[order[0]]:
+                        c1_end += 1
+                    if c1_end > 1:
+                        if _swap_conflicts_fast(
+                            table, refit, site, together, favour, favour_high, cand_a, cand_b, cand_kind, cand_gain,
+                            cand_sup_a, cand_sup_b, cand_need_a, cand_need_b, order, c1_end, cand_thr,
+                            move_supporters, touched, row_uses, signed, finite, cur_fin, cur_ninf, alt_fin, alt_ninf,
+                        ):
+                            for row in range(founders):
+                                if touched[row]:
+                                    refit[row, site] = -1
+                                    gain[row, site] = 0.0
+                                    moved = True
+                            continue
+                        apply_end = c1_end
+                    else:
+                        apply_end = 1
+                        while apply_end < n:
+                            if apply_end + 1 < n and cand_class[order[apply_end + 1]] == cand_class[order[apply_end]]:
+                                break
+                            apply_end += 1
                     touched[:] = False
-                    for t in order:
+                    for p in range(apply_end):
+                        t = order[p]
                         a, b = cand_a[t], cand_b[t]
                         if touched[a] or touched[b]:
                             continue

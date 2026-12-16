@@ -155,9 +155,25 @@ def draw_site_artefacts(positions: NDArray[np.int64], seed: int, contig: str, mo
     systematic = rng.random(sites) < model.systematic_sites
     rate = rng.uniform(model.systematic_lo, model.systematic_hi, sites)
     factor = np.ones(sites, dtype=np.float64)
-    for region in model.regions:
-        if region.contig == contig:
-            factor[(positions >= region.start) & (positions < region.end)] = region.factor
+    contig_regions = [region for region in model.regions if region.contig == contig]
+    if contig_regions and sites:
+        r_starts = np.fromiter((region.start for region in contig_regions), dtype=np.int64, count=len(contig_regions))
+        r_ends = np.fromiter((region.end for region in contig_regions), dtype=np.int64, count=len(contig_regions))
+        r_factors = [region.factor for region in contig_regions]
+        if sites == 1 or bool(np.all(positions[1:] >= positions[:-1])):
+            los = np.searchsorted(positions, r_starts, side="left")
+            his = np.searchsorted(positions, r_ends, side="left")
+            for lo, hi, value in zip(los.tolist(), his.tolist(), r_factors, strict=True):
+                if lo < hi:
+                    factor[lo:hi] = value
+        else:
+            order = np.argsort(positions, kind="stable")
+            sorted_pos = positions[order]
+            los = np.searchsorted(sorted_pos, r_starts, side="left")
+            his = np.searchsorted(sorted_pos, r_ends, side="left")
+            for lo, hi, value in zip(los.tolist(), his.tolist(), r_factors, strict=True):
+                if lo < hi:
+                    factor[order[lo:hi]] = value
     return ArtefactSites(hard, systematic, rate, factor)
 
 

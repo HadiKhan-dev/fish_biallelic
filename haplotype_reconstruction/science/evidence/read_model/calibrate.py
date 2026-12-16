@@ -342,7 +342,21 @@ def select(blocks, names, config: ReadModelParameters, exposure=None):
             centred = float(np.sqrt(count / (count - 1) * np.sum((gains - exposure * per_cell) ** 2)))
         else:
             centred = float("nan")
-        flips = sum(_step(np.delete(gains, b), config)[3] != accepted for b in range(count))
+        if count <= 1:
+            flips = int(accepted) if count == 1 else 0
+        else:
+            loo = gain - gains
+            abs_sum = float(np.abs(gains).sum())
+            near = np.flatnonzero(np.abs(loo) <= 1e-12 * abs_sum) if abs_sum > 0.0 else np.empty(0, np.int64)
+            if len(near):
+                if len(near) <= 64:
+                    for b in near.tolist():
+                        loo[b] = float(np.delete(gains, b).sum())
+                else:
+                    prefix = np.concatenate(([0.0], np.cumsum(gains[:-1])))
+                    suffix = np.concatenate((np.cumsum(gains[:0:-1])[::-1], [0.0]))
+                    loo[near] = prefix[near] + suffix[near]
+            flips = int(np.count_nonzero((loo > 0.0) != accepted))
         steps.append(
             dict(
                 candidate=names[nxt],

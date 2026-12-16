@@ -820,8 +820,16 @@ def _sample_releases(
                 needed_parents.add(p)
                 stack.append(p)
 
+    expire_at: list[list[int]] = [[] for _ in range(len(waves))]
+    for p in range(samples):
+        if p in needed_parents:
+            expire_at[max(wave_of[p], max_child_wave[p])].append(p)
+
     carry_bp = workspace.read_carry_bp
     copy_switch_rate = _component_copy_switch_rate(inputs.painting.transitions, inputs.genetic_map.distance_morgans)
+    from .inputs import index_protected
+
+    protected_index = index_protected(inputs.genetic_map.protected)
     parent_states: list[dict[int, ParentHomologues]] = [{} for _ in range(n_solves)]
 
     for wave_idx, wave in enumerate(waves):
@@ -848,6 +856,7 @@ def _sample_releases(
                     return_parent_state=is_needed_parent,
                     bin_centers=inputs.painting.bins.centers,
                     copy_switch_rate=copy_switch_rate,
+                    protected_index=protected_index,
                 )
                 wave_work.append((solve_idx, n, jobs[solve_idx][n], refine_ctx, is_pending, completed))
         if wave_work:
@@ -857,10 +866,9 @@ def _sample_releases(
                     parent_states[solve_idx][n] = pstate
                 if is_pending and completed is None:
                     releases[solve_idx][n] = rel
-        for p in list(parent_states[0].keys()):
-            if max_child_wave[p] <= wave_idx:
-                for solve_idx in range(n_solves):
-                    parent_states[solve_idx].pop(p, None)
+        for p in expire_at[wave_idx]:
+            for solve_idx in range(n_solves):
+                parent_states[solve_idx].pop(p, None)
 
     return tuple(tuple(values) for values in releases)
 

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from haplotype_reconstruction.core.parameters import require_int, require_positive
+from haplotype_reconstruction.core.parameters import state_int as _SI
 from haplotype_reconstruction.core.ties import policy
 from haplotype_reconstruction.science.shared.copying import COPYING_RATE
 
-__all__ = ["RefinementParameters"]
+__all__ = ["RefinementParameters", "SEEDED_SEARCH_MAX_SEEDS"]
 
 # Strict acceptance gain floor (nats), supplied by the calibrated acceptance policy.
 ACCEPTANCE_GAIN_FLOOR = policy("assembly.refine.accept").quantum()
@@ -60,6 +62,10 @@ SEED_STARTS = 6
 # Restriction starts (paths): six plus six match exact gain on all six captured
 # K13-K28 templates; three plus three reach 95.5% at K28.
 INTERVAL_SEED_STARTS = 6
+# Maximum distinct candidate seeds (paths) scored by seeded_search.interval_scores per focal
+# (incumbent plus top carrier-count wishes, ties broken by canonical before order). Bounds
+# interval_scores to O(N) while leaving cohorts with len(seeds) <= 128 unchanged.
+SEEDED_SEARCH_MAX_SEEDS = 128
 # Relative arithmetic allowance (dimensionless) between a sample's relaxed bound
 # and background recurrence; suppresses last-bit relevance differences.
 RELEVANCE_MARGIN = 1e-9
@@ -84,7 +90,7 @@ LONG_CORRECTION_MAX = 16
 
 # Surrogate block sub-binning defaults (H10): blocks spanning at most 0.25 cM
 # (matching discovery H2 L_target) stay a single surrogate bin (preserving the
-# _parent_one_bin / _dominance_one_bin fast path on dense WGS and coldspots);
+# one-bin fast path on dense WGS and coldspots);
 # wider blocks split symmetrically into up to 4 equal-Morgan sub-bins.
 DEFAULT_SURROGATE_ONE_BIN_MORGANS = 0.0025
 DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK = 4
@@ -96,6 +102,16 @@ DEFAULT_GENOTYPE_ERROR = 0.01
 DEFAULT_RESET_RATE = COPYING_RATE
 # Per-edge reset probability floor, keeping equal-position switch costs finite.
 MAP_PROBABILITY_FLOOR = 1e-15
+
+
+# Maximum one-founder deletion candidates refitted per deletion round (plus the whole refine_F
+# tie class at the cut, and the optional cached self-gate slot). Set to 6 from the 9-arm v4.45.0
+# scan and 13-row TroMau gate replay (c=4 flipped chr13 l2/00006 r0 under _gate_admits and
+# chr17 l2/00006 r0 by total margin; c=6 gives 0/2,444 total-margin flips and 98.6% recall).
+DEFAULT_DELETION_SCREEN_CAP = 6
+# Consecutive accepted single-founder drops before switching to refitted galloping and binary
+# search on K (keeps K_drop <= 1 on the exact step=1 fast path while bounding rounds to O(log K)).
+DEFAULT_DELETION_GALLOP_START = 2
 
 
 @dataclass(frozen=True)
@@ -137,72 +153,56 @@ class RefinementParameters:
         and fine-window/suffix bridges. Count-pass fits use
         the ordinary window programmes. Polish never changes K or re-evaluates count
         decisions. Work exhaustion keeps the count panel unpolished and is recorded.
+    deletion_screen_cap: maximum unrefitted-F0-screened deletion candidates refitted
+        per count round (plus members sharing the cap-th candidate's refine_F tie class
+        up to ``2 * deletion_screen_cap`` total, and the optional cached self-gate tie
+        class capped to the same limit); keeps each round strictly O(N L K^3).
+    deletion_gallop_start: consecutive accepted single-founder deletions required
+        before switching from step=1 probes to refitted galloping and binary search on
+        K; keeps K_drop <= 1 on the step=1 fast path and bounds rounds to O(log K).
     """
 
-    surrogate_one_bin_morgans: float = field(
-        default=DEFAULT_SURROGATE_ONE_BIN_MORGANS,
-        metadata={
-            "provenance": (
-                "Maximum prepared-block genetic span (Morgans) kept as a single surrogate bin (0.25 cM, "
-                "matching discovery H2 L_target); wider blocks split symmetrically into equal-Morgan sub-bins."
-            )
-        },
-    )
-    surrogate_max_bins_per_block: int = field(
-        default=DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK,
-        metadata={
-            "provenance": "Maximum surrogate sub-bins per prepared block (bins); bounds per-block surrogate work."
-        },
-    )
-    sweep_limit: int = field(
-        default=100,
-        metadata={"provenance": "Maximum sweeps per fixed-K search (sweeps); reaching it records nonconvergence."},
-    )
-    window_work_coefficient: int = field(
-        default=DEFAULT_WINDOW_WORK_COEFFICIENT,
-        metadata={
-            "provenance": (
-                "Dimensionless work coefficient; next power of two above twice the 98-component "
-                "normalized-charge maximum."
-            )
-        },
-    )
-    alternative_branches: int = field(
-        default=16,
-        metadata={"provenance": ("Count-continuation leaf budget (histories); overflow retains the unresolved class.")},
-    )
-    genotype_error: float = field(
-        default=DEFAULT_GENOTYPE_ERROR,
-        metadata={
-            "provenance": (
-                "Uniform-genotype mixture probability (0.01) in the fixed robust emission; recorded for validation."
-            )
-        },
-    )
-    reset_rate: float = field(
-        default=DEFAULT_RESET_RATE,
-        metadata={
-            "provenance": (
-                "Ancestry-reset opportunities per Morgan per homologue; multiplies each physical-edge map distance."
-            )
-        },
-    )
-    map_probability_floor: float = field(
-        default=MAP_PROBABILITY_FLOOR,
-        metadata={"provenance": "Per-edge reset probability floor; keeps equal-map-position switch costs finite."},
-    )
-    polish: bool = field(
-        default=True,
-        metadata={
-            "provenance": ("Boolean post-count fixed-K polish switch; offers extra move families without changing K.")
-        },
-    )
+    surrogate_one_bin_morgans: float = field(default=DEFAULT_SURROGATE_ONE_BIN_MORGANS, metadata={"provenance": (
+        "Maximum prepared-block genetic span (Morgans) kept as a single surrogate bin (0.25 cM, matching discovery H2 "
+        "L_target); wider blocks split symmetrically into equal-Morgan sub-bins.")})
+    surrogate_max_bins_per_block: int = field(default=DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK, metadata={
+        "provenance": "Maximum surrogate sub-bins per prepared block (bins); bounds per-block surrogate work."})
+    sweep_limit: int = field(default=100, metadata={
+        "provenance": "Maximum sweeps per fixed-K search (sweeps); reaching it records nonconvergence."})
+    window_work_coefficient: int = field(default=DEFAULT_WINDOW_WORK_COEFFICIENT, metadata={"provenance": (
+        "Dimensionless work coefficient; next power of two above twice the 98-component normalized-charge maximum.")})
+    alternative_branches: int = field(default=16, metadata={
+        "provenance": "Count-continuation leaf budget (histories); overflow retains the unresolved class."})
+    genotype_error: float = field(default=DEFAULT_GENOTYPE_ERROR, metadata={"provenance": (
+        "Uniform-genotype mixture probability (0.01) in the fixed robust emission; recorded for validation.")})
+    reset_rate: float = field(default=DEFAULT_RESET_RATE, metadata={"provenance": (
+        "Ancestry-reset opportunities per Morgan per homologue; multiplies each physical-edge map distance.")})
+    map_probability_floor: float = field(default=MAP_PROBABILITY_FLOOR, metadata={
+        "provenance": "Per-edge reset probability floor; keeps equal-map-position switch costs finite."})
+    polish: bool = field(default=True, metadata={
+        "provenance": "Boolean post-count fixed-K polish switch; offers extra move families without changing K."})
+    deletion_screen_cap: int = field(default=DEFAULT_DELETION_SCREEN_CAP, metadata={
+        **_SI,
+        "units": "candidates",
+        "provenance": (
+            "Maximum unrefitted-F0-screened deletion candidates refitted per round (plus the refine_F tie class "
+            "at the cut capped at <= 2 * deletion_screen_cap in deterministic mirror-symmetric canonical order, "
+            "and the optional cached self-gate tie class capped to the same limit); 6 gives 0/2,444 total-margin "
+            "flips across the 9-arm v4.45.0 scan after c=4 flipped chr13 l2/00006 r0 in the 13-row TroMau gate replay."),
+    })
+    deletion_gallop_start: int = field(default=DEFAULT_DELETION_GALLOP_START, metadata={
+        **_SI,
+        "units": "rounds",
+        "provenance": (
+            "Consecutive accepted single-founder drops before switching to refitted galloping and binary search "
+            "on K; 2 preserves the step=1 trajectory when K_drop <= 1 (99.7% of components)."),
+    })
 
     def __post_init__(self) -> None:
-        if not (self.surrogate_one_bin_morgans > 0.0 and self.surrogate_one_bin_morgans < float("inf")):
-            raise ValueError("surrogate_one_bin_morgans must be finite and positive")
-        if int(self.surrogate_max_bins_per_block) < 1:
-            raise ValueError("surrogate_max_bins_per_block must be at least 1")
+        require_positive(self.surrogate_one_bin_morgans, "surrogate_one_bin_morgans", error=ValueError)
+        require_int(self.surrogate_max_bins_per_block, "surrogate_max_bins_per_block", low=1, error=ValueError)
+        require_int(self.deletion_screen_cap, "deletion_screen_cap", low=1, error=ValueError)
+        require_int(self.deletion_gallop_start, "deletion_gallop_start", low=1, error=ValueError)
 
 
 # Long-repair donor/beam widths in paths.
@@ -240,36 +240,67 @@ SCORE_LEDGER_BYTES = 64 << 20
 SCORE_LEDGER_ENTRY_OVERHEAD = 512
 FAMILY_BYTES = 1 << 30
 COUNT_FANOUT_BYTES = 4 << 30
+# Per-unit factored dominance table byte cap (A[cap, parents, samples] float64, K-independent).
+DOMINANCE_CACHE_BYTES = 128 << 20
+# Cross-segment carry-buffer (row_all/cnt_all/scale_all) and per-segment focal-patch byte caps in gains.py.
+GAIN_CARRY_BYTES = 128 << 20
+GAIN_PATCH_BYTES = 32 << 20
+# Seed-count cap applied to the Phase-15 seeded-fallback work debit so it stays O(N) against work_budget.
+SEED_DEBIT_CAP = 256
+# O(K) structural guards enforcing R = O(K) per-unit alphabets and M_p = O(K) per-junction proposals (R-NEW-5).
+MAX_ALPHABET_MIN = 256
+MAX_ALPHABET_PER_FOUNDER = 16
+MAX_JUNCTION_PROPOSALS_MIN = 64
+MAX_JUNCTION_PROPOSALS_PER_FOUNDER = 8
+
+
+# Per-unit canonical-fixing probe cap applied only to intermediate R-3b (step >= 2) refit probes so composing
+# _canonical_restricted with O(log K) deletion rounds stays O(K^3 log K) rather than O(K^3 log^2 K) (R-NEW-1).
+INTERMEDIATE_FIXING_PROBE_CAP = 1
+# Minimum retained panel count when an incoming alternative-panel family overflows alternative_branches.
+INCOMING_OVERFLOW_PANEL_MIN = 16
+
+
+def incoming_panel_cap(founders: int) -> int:
+    """Maximum retained panels in an overflowing incoming-root family (matches gap_refit's _rebind_panel_cap)."""
+    return max(INCOMING_OVERFLOW_PANEL_MIN, 2 * max(1, int(founders)))
+
+
+def alphabet_row_limit(founders: int) -> int:
+    """Maximum admissible candidate-row alphabet size for ``founders`` to preserve O(K^3) refinement bounds."""
+    return max(MAX_ALPHABET_MIN, MAX_ALPHABET_PER_FOUNDER * max(1, int(founders)))
+
+
+def junction_proposal_limit(founders: int) -> int:
+    """Maximum admissible anchored proposals per junction for ``founders`` to preserve O(K^3) acceptance bounds."""
+    return max(MAX_JUNCTION_PROPOSALS_MIN, MAX_JUNCTION_PROPOSALS_PER_FOUNDER * max(1, int(founders)))
 
 PARAMETER_PROVENANCE = {
     "HYBRID_FRONTIER": (
-        "Kept paths. In component replays of two known-truth simulations (6 and 30 founders) 1.05% and "
-        "3.4% of templates exceeded it, and every released panel row equalled the exact programme's; the "
-        "templates of a real chromosome with 27 to 30 local founders all exceeded it."
-    ),
+        "Kept paths. In component replays of two known-truth simulations (6 and 30 founders) 1.05% and 3.4% of "
+        "templates exceeded it, and every released panel row equalled the exact programme's; the templates of a real "
+        "chromosome with 27 to 30 local founders all exceeded it."),
     "SEED_STARTS": (
-        "Whole-wish starts (paths); six whole plus six restriction starts match exact gain on all six "
-        "captured K13-K28 templates; three plus three reach 95.5% at K28."
-    ),
+        "Whole-wish starts (paths); six whole plus six restriction starts match exact gain on all six captured K13-K28 "
+        "templates; three plus three reach 95.5% at K28."),
     "INTERVAL_SEED_STARTS": (
-        "Restriction starts (paths); six whole plus six restriction starts match exact gain on all six "
-        "captured K13-K28 templates; three plus three reach 95.5% at K28."
-    ),
+        "Restriction starts (paths); six whole plus six restriction starts match exact gain on all six captured "
+        "K13-K28 templates; three plus three reach 95.5% at K28."),
+    "SEEDED_SEARCH_MAX_SEEDS": (
+        "Maximum distinct candidate seeds (paths) passed to seeded_search.interval_scores per focal "
+        "(incumbent plus highest carrier-count wishes, ties broken by canonical before order); "
+        "bounds interval_scores to O(N) while leaving cohorts with <= 128 distinct seeds unchanged."),
     "RELEVANCE_MARGIN": "Relative arithmetic allowance (dimensionless) for background relevance comparisons.",
     "LOCAL_ITERATIONS": "Single-unit ascent limit per start (iterations); bounds improvement-chain work.",
     "BOX_ARITHMETIC_MARGIN": (
-        "Dimensionless relative margin between box-bound and programme sums; certifies only clear bounds."
-    ),
+        "Dimensionless relative margin between box-bound and programme sums; certifies only clear bounds."),
     "CONTENT_FULL_ROUNDS": (
-        "Full content reranking cap per junction (rounds); remaining candidates follow the last full ranking."
-    ),
+        "Full content reranking cap per junction (rounds); remaining candidates follow the last full ranking."),
     "EXCHANGE_ROUNDS": "Suffix-exchange acceptance cap per junction (rounds).",
     "DEFAULT_WINDOW_WORK_COEFFICIENT": (
-        "Dimensionless per-template work coefficient, above twice the measured normalized-charge maximum."
-    ),
+        "Dimensionless per-template work coefficient, above twice the measured normalized-charge maximum."),
     "DEFAULT_SURROGATE_ONE_BIN_MORGANS": (
-        "Maximum prepared-block span (Morgans) kept as a single surrogate bin (0.25 cM, matching H2 L_target)."
-    ),
+        "Maximum prepared-block span (Morgans) kept as a single surrogate bin (0.25 cM, matching H2 L_target)."),
     "DEFAULT_SURROGATE_MAX_BINS_PER_BLOCK": "Maximum surrogate sub-bins per prepared block (bins).",
     "FINE_WINDOW_MORGANS": "Fine proposal window target width (Morgans; 1.5 cM).",
     "FINE_WINDOW_MIN": "Lower clamp of fine proposal window width (prepared blocks).",
@@ -292,33 +323,52 @@ PARAMETER_PROVENANCE = {
     "WINDOW_STORE_TEMPLATE_BYTES": (
         "Window-result store budget per window template and squared founder count (bytes); replays of captured "
         "components with incoming-root, continuation and polish alternatives stored 3.5-9.4 KiB per template and K^2 "
-        "for every distinct solve of the whole component."
-    ),
+        "for every distinct solve of the whole component."),
     "WINDOW_STORE_ENTRY_OVERHEAD": "Bookkeeping charge per stored window result beyond its payload (bytes).",
     "WINDOW_STORE_TRACK_BYTES": "Bookkeeping charge per window-store key tracked for a count fit (bytes).",
     "WINDOW_STORE_TRACKED_FITS": (
-        "Most recent count fits whose window-store keys are tracked for pinning (fits); covers the refits of a "
-        "few concurrent K = 30 deletion rounds."
-    ),
+        "Most recent count fits whose window-store keys are tracked for pinning (fits); covers the refits of a few "
+        "concurrent K = 30 deletion rounds."),
     "POLISH_SHARE_MIN_BYTES": "Smallest budget of the polish answers shared by a component's polish fits (bytes).",
     "POLISH_SHARE_MAX_BYTES": "Largest budget of the polish answers shared by a component's polish fits (bytes).",
-    "POLISH_SHARE_TEMPLATE_BYTES": (
-        "Shared polish-answer budget per window template and squared founder count (bytes)."
-    ),
+    "POLISH_SHARE_TEMPLATE_BYTES": "Shared polish-answer budget per window template and squared founder count (bytes).",
     "SCORE_LEDGER_ENTRIES": (
-        "Cumulative per-sample/shadow score miss admissions per component (entries); fitted publications "
-        "remain unconditional."
-    ),
+        "Cumulative per-sample/shadow score miss admissions per component (entries); fitted publications remain "
+        "unconditional."),
     "SCORE_LEDGER_BYTES": (
-        "Retained miss-score allowance per component (bytes), including vectors, panel keys and metadata; "
-        "reserved once across branches."
-    ),
+        "Retained miss-score allowance per component (bytes), including vectors, panel keys and metadata; reserved "
+        "once across branches."),
     "SCORE_LEDGER_ENTRY_OVERHEAD": (
-        "Conservative miss-entry bookkeeping allowance (bytes) for dictionary storage, admission counters "
-        "and allocator slack."
-    ),
+        "Conservative miss-entry bookkeeping allowance (bytes) for dictionary storage, admission counters and "
+        "allocator slack."),
     "FAMILY_BYTES": "Shadow-family scoring array budget (bytes); larger families are scored member by member.",
     "COUNT_FANOUT_BYTES": (
-        "Concurrent count-scoring and shadow-decision transient budget (bytes); larger items run alone."
-    ),
+        "Concurrent count-scoring and shadow-decision transient budget (bytes); larger items run alone."),
+    "DOMINANCE_CACHE_BYTES": (
+        "Byte cap (bytes) on window_dp's per-unit factored cross-parent dominance table A[cap, parents, samples]."),
+    "GAIN_CARRY_BYTES": (
+        "Byte cap (bytes) on candidate_gains' cross-segment carry arrays (row_all, cnt_all, scale_all)."),
+    "GAIN_PATCH_BYTES": (
+        "Byte cap (bytes) on _build_cand_patch's focal-pair dosage override slab per segment wave."),
+    "SEED_DEBIT_CAP": (
+        "Seed-count cap (paths) on the Phase-15 seeded-fallback work debit so it scales O(N) with work_budget."),
+    "MAX_ALPHABET_MIN": (
+        "Minimum per-unit candidate-row alphabet guard (rows) at small founder counts K."),
+    "MAX_ALPHABET_PER_FOUNDER": (
+        "Linear per-founder factor (rows/founder) guarding per-unit alphabets R <= O(K)."),
+    "MAX_JUNCTION_PROPOSALS_MIN": (
+        "Minimum per-junction proposal guard (proposals) at small founder counts K."),
+    "MAX_JUNCTION_PROPOSALS_PER_FOUNDER": (
+        "Linear per-founder factor (proposals/founder) guarding per-junction proposals M_p <= O(K)."),
+    "DEFAULT_DELETION_SCREEN_CAP": (
+        "Default F0-screened deletion candidate cap per count round (candidates); chosen via the 13-row TroMau "
+        "gate replay (c=4 produced 1 flip on chr13 l2/00006 r0; c=6 eliminates the sole total-margin flip)."),
+    "DEFAULT_DELETION_GALLOP_START": (
+        "Default consecutive accepted single-founder drops before refitted galloping and binary search (rounds)."),
+    "INTERMEDIATE_FIXING_PROBE_CAP": (
+        "Per-unit _canonical_restricted probe cap (probes/unit) on intermediate R-3b (step >= 2) deletion probes; "
+        "keeps start, step=1, K_drop <= 1 and polish exact while preventing O(K^3 log^2 K) composition."),
+    "INCOMING_OVERFLOW_PANEL_MIN": (
+        "Lower bound (panels) on retained panels max(16, 2 * K) when an incoming alternative family overflows "
+        "alternative_branches, matching gap_refit's _rebind_panel_cap."),
 }

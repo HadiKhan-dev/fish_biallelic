@@ -104,7 +104,7 @@ def _evidence():
 def test_read_support_is_inclusive_and_evidence_is_map_free_with_site_information():
     reads = _evidence()
     evidence = prepare_contig(reads, _parameters()).evidence
-    assert evidence.schema == 4
+    assert evidence.schema == 5
     assert not hasattr(evidence, "block_spans")
     assert not hasattr(evidence, "n_blocks")
     assert not hasattr(evidence, "block")
@@ -169,7 +169,7 @@ def test_evidence_publication_reads_only_bound_records_and_projects_into_destina
     with pytest.raises(CheckpointMismatch):
         records.complete(file, other)
     loaded = records.load(file, expected_identity=identity)
-    assert loaded.schema == 4
+    assert loaded.schema == 5
     assert loaded.counts is None and loaded.payload_identity == "consumed-source"
     assert_array_equal(loaded.site_information, evidence.site_information)  # stored array round trip
     meta = records.load_arrays(file, ("positions", "discovery_sites", "site_information"), expected_identity=identity)

@@ -1123,7 +1123,7 @@ def test_read_emissions_confidence_ratio_build_at_compute_held_and_stage_builder
         "evidence",
         ev_id,
         dict(
-            schema=4,
+            schema=5,
             gl_encoding="dense",
             contig="c1",
             sample_ids=[f"s{i}" for i in range(n_samples)],

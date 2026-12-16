@@ -53,6 +53,22 @@ from ...core.kernels import kernel, overload_table
 from ...core.numerics import ordered_sum
 from ..shared.parameters import TRACT_LENGTH_BP, TRACT_SHARE
 from . import hmm
+from .hmm_core import (
+    alloc_chain_outputs,
+    build_edge_log_transitions,
+    build_em_index,
+    build_em_label,
+    chain_fb_sample,
+    emissions_symmetric,
+    format_masses as _format_masses,
+    isqrt_stride,
+    max_stage,
+    prepare_edge_probs,
+    select_terminal_state,
+    shift_finite_max,
+    slice_chain_outputs,
+    sqrt_checkpoint_stride,
+)
 from .parameters import (
     EM_DECREASE_NATS, EM_DECREASE_RELATIVE, ERROR_RATE_BOUNDS, FIDELITY_RATE_STARTS,
     GOLDEN_STEPS as GOLDEN_STEPS,
@@ -102,10 +118,7 @@ def viterbi_checkpoint_stride(
     n_bins: int, n_pairs: int, *, target_bytes: int = VITERBI_CHECKPOINT_TARGET_BYTES
 ) -> int:
     """Checkpoint stride for GL-route _viterbi_kernel (1 = direct uint16 table, >1 = sqrt(B) checkpoints)."""
-    cap = max(1, int(target_bytes))
-    if n_bins <= 2 or n_bins * n_pairs * 2 <= cap:
-        return 1
-    return max(2, math.isqrt(n_bins - 1) + 1)
+    return sqrt_checkpoint_stride(n_bins, n_pairs * 2, target_bytes)
 
 
 def viterbi_working_set_bytes(
@@ -130,19 +143,11 @@ _OVERLOADS = overload_table(
         "_structured_emissions": "f64[3], i64[1]:ro, i64",
         "_reversed_structured_emissions": "f64[3], i64[1]:ro, i64",
         "_track_labels": "i32[3], i64[1]:ro, b",
-        "_edge_fidelity": "f64[3], i64, f64, f64[2], f64[1]",
-        "_first_within": "f64[1], i64[1]:ro, f64, i64, b",
-        "_max_stage": "f64[1], i64[1]:ro*3, i64[1], f64[1], f64[1], f64[2], f64[1], f64, b, b, f64[1], f64[1], i64[1]",
         "_viterbi_step": (
-            "f64[3], i64*3, b, i64[1], f64[1], i64[1]:ro*3, i64[1], f64[3]*2, f64*2, b,"
-            " f64[1]*4, f64[2], i64[2], f64[1], i64[1], f64[2], f64[1]*3, b, u16[1]"
+            "f64[3], i64*3, b, i64[1], f64[1], i64[1]:ro, i64[1], f64[1]*3, f64, b,"
+            " f64[1]*4, f64[2], i64[2], f64[1], i64[1], b, u16[1]"
         ),
         "_viterbi_kernel": "f64[3], i64[1]:ro*3, i64[1], f64[1], f64[3], f64[3], f64, f64, b, b, i64",
-        "_sum_stage_probabilities": "f64[1], i64[1]:ro*3, i64[1], f64[1], f64[1], f64[2], f64[1]*3",
-        "_transposed_parts_probabilities": (
-            "f64[1], i64[1]:ro*3, i64[1], f64[1], f64[1], f64[2], f64[1], f64[2], f64[1]*7"
-        ),
-        "_transposed_sum_probabilities": "f64[1], i64[1]:ro*3, i64[1], f64[1], f64[1], f64[2], f64[1]*3",
         "_chain_kernel": "f64[3], i64[1]:ro*3, i64[1], f64[1], f64[3], f64[3], f64, b[1], b*5",
         "masses_from_pairs": "f64[3], i64[3], i64[3], i32[1], i32[2]",
         "label_errors": "f64[3], i32[3], i32[2]",
@@ -216,17 +221,6 @@ def fidelity_table(edge_bp: np.ndarray, share: float, rate: float) -> np.ndarray
     return np.ascontiguousarray(out)
 
 
-@kernel(overloads=_OVERLOADS["_edge_fidelity"], cache=True, inline="always", nogil=True)
-def _edge_fidelity(table, edge, share, log_fidelity, log_stationary):
-    """Logs of one edge's fidelity transition (``table`` [E, 2, 2]) and of the stationary fidelity law (``share``)."""
-    for i in range(2):
-        for j in range(2):
-            value = table[edge, i, j]
-            log_fidelity[i, j] = math.log(value) if value > 0.0 else -np.inf
-    log_stationary[0] = math.log1p(-share)
-    log_stationary[1] = math.log(share)
-
-
 def initial_log(tracks: TrackStates, capable: np.ndarray, share: float, destination: np.ndarray) -> np.ndarray:
     """float64[S']: log of the chain's stationary law of a track state: the label's stationary law, which is the reset
     process's destination law ``destination`` float64[S] (painting.transitions.destination_law: BACKGROUND at the
@@ -245,137 +239,20 @@ def initial_log(tracks: TrackStates, capable: np.ndarray, share: float, destinat
     return result
 
 
-@kernel(overloads=_OVERLOADS["_first_within"], cache=True, inline="always", nogil=True)
-def _first_within(values, labels, threshold, excluded, reverse):
-    """The smallest index y (the largest under ``reverse``) with values[y] >= threshold and labels[y] != excluded
-    (-1 when there is none)."""
-    n = len(values)
-    for rank in range(n):
-        y = n - 1 - rank if reverse else rank
-        if labels[y] != excluded and values[y] >= threshold:
-            return y
-    return -1
-
-
-@kernel(overloads=_OVERLOADS["_max_stage"], cache=True, nogil=True)
-def _max_stage(
-    values,
-    labels,
-    fids,
-    error_of,
-    capable,
-    log_stay,
-    log_move,
-    fidelity,
-    stationary,
-    tie,
-    reverse,
-    transpose,
-    adjusted,
-    out_value,
-    out_index,
-):
-    """out[z] = max_y values[y] + log T(y -> z) over track states (exact maxima; with ``transpose``, log T(z -> y): the
-    mirrored chain of the other traceback convention, since the chain is not time-symmetric). ``log_stay``[L] is the
-    log probability that a track on label L stays on it, ``log_move``[L] that a track on another label moves into L
-    (science.painting.transitions.track_transition). The argmax is chosen under
-    the stated tie rule (VITERBI_TIE): stay in z when within ``tie`` of the maximum, else the label's other fidelity
-    state when within ``tie`` of a label change, else a label change from the smallest index (the largest under
-    ``reverse``) whose value is within ``tie`` of the best other label's. A label change has one weight for every
-    source of another label up to a term of the target's fidelity (forward: its stationary probability) or of the
-    source's (transposed), so the best change comes from the largest ``adjusted`` value (values plus the source term)
-    among the other labels: the global best M1 (label L1), or, for z of label L1, the best M2 of the labels other than
-    L1. ``adjusted`` is a work array of length S'. O(S')."""
-    n = len(values)
-    for y in range(n):
-        adjusted[y] = values[y]
-        if transpose:
-            # mirrored: a change from z to y moves INTO y's label, and an anchored y draws its fidelity
-            adjusted[y] += log_move[labels[y]]
-            if capable[labels[y]]:
-                adjusted[y] += stationary[fids[y]]
-    best = -np.inf
-    best_label = -1
-    for y in range(n):
-        if adjusted[y] > best:
-            best = adjusted[y]
-            best_label = labels[y]
-    second = -np.inf
-    for y in range(n):
-        if labels[y] != best_label and adjusted[y] > second:
-            second = adjusted[y]
-    # Tie-chosen sources of a label change: for targets not of label L1 (threshold M1 - tie), the first index within
-    # the tie, or the first within it among labels other than that index's; for targets of label L1 (M2 - tie).
-    first = _first_within(adjusted, labels, best - tie, -1, reverse)
-    first_other = _first_within(adjusted, labels, best - tie, labels[first], reverse) if first >= 0 else -1
-    second_first = _first_within(adjusted, labels, second - tie, best_label, reverse) if second > -np.inf else -1
-    for z in range(n):
-        label = labels[z]
-        fid = fids[z]
-        # Same-label predecessors: the label's faithful state (index = label) and its error state.
-        top = -np.inf
-        top_index = -1
-        stay_value = -np.inf
-        for y_fid in range(2):
-            y = label if y_fid == 0 else error_of[label]
-            if y < 0:
-                continue
-            if capable[label]:
-                value = values[y] + log_stay[label] + (fidelity[fid, y_fid] if transpose else fidelity[y_fid, fid])
-            elif fid == 0:
-                value = values[y] + log_stay[label]
-            else:
-                value = -np.inf
-            if y == z:
-                stay_value = value
-            if value > top:
-                top = value
-                top_index = y
-        # A label change: the exact best value among the other labels, from the tie-chosen source.
-        if label != best_label:
-            change = best
-            source = first if labels[first] != label else first_other
-        else:
-            change = second
-            source = second_first
-        if source >= 0 and change > -np.inf:
-            target = 0.0
-            if not transpose:
-                target = log_move[label]  # forward: the change moves into z's label
-                if capable[label]:
-                    target += stationary[fid]
-                elif fid != 0:
-                    target = -np.inf
-            value = change + target
-            if value > top + tie:
-                top = value
-                top_index = source
-            elif value > top:
-                top = value  # within the tie: keep the same-label predecessor
-        if stay_value >= top - tie and stay_value > -np.inf:
-            top_index = z
-        if top_index < 0:
-            top_index = z
-        out_value[z] = top
-        out_index[z] = top_index
-
-
 @kernel(overloads=_OVERLOADS["_viterbi_step"], cache=True, inline="always", nogil=True)
 def _viterbi_step(
     emissions,
     sample,
     src_bin,
-    edge,
+    n_labels,
     compact,
     em_label,
     em_bin,
     labels,
-    fids,
-    error_of,
-    capable,
-    transition,
-    fidelity_edges,
-    share,
+    other_of,
+    move_v,
+    stay_s,
+    stay_f,
     tie,
     reverse,
     previous,
@@ -386,70 +263,31 @@ def _viterbi_step(
     stage_index,
     out_value,
     out_index,
-    fidelity,
-    stationary,
-    log_stay,
-    log_move,
     write_back,
     back_row,
 ):
-    """Single GL-route Viterbi transition+emission step shared identically by forward sweep and checkpoint replay."""
+    """Single GL-route Viterbi transition+emission step shared by forward sweep and checkpoint replay."""
     n = len(labels)
-    n_labels = len(capable)
     if compact:
         for q in range(n_labels * n_labels):
             em_bin[q] = emissions[sample, q, src_bin]
-    _edge_fidelity(fidelity_edges, edge, share, fidelity, stationary)
-    for label in range(n_labels):
-        stay_p = transition[edge, 0, label]
-        move_p = transition[edge, 1, label]
-        log_stay[label] = math.log(stay_p) if stay_p > 0.0 else -np.inf
-        log_move[label] = math.log(move_p) if move_p > 0.0 else -np.inf
-    # Stage 1: track 1, for every predecessor state of track 2.
     for y2 in range(n):
         for y1 in range(n):
             column[y1] = previous[y1 * n + y2]
-        _max_stage(
-            column,
-            labels,
-            fids,
-            error_of,
-            capable,
-            log_stay,
-            log_move,
-            fidelity,
-            stationary,
-            tie,
-            reverse,
-            reverse,
-            adjusted,
-            out_value,
-            out_index,
+        max_stage(
+            column, labels, other_of, move_v, stay_s, stay_f, tie, reverse, reverse,
+            adjusted, out_value, out_index,
         )
         for z1 in range(n):
             stage_value[z1, y2] = out_value[z1]
             stage_index[z1, y2] = out_index[z1]
-    # Stage 2: track 2.
     c_max = -np.inf
     for z1 in range(n):
         for y2 in range(n):
             column[y2] = stage_value[z1, y2]
-        _max_stage(
-            column,
-            labels,
-            fids,
-            error_of,
-            capable,
-            log_stay,
-            log_move,
-            fidelity,
-            stationary,
-            tie,
-            reverse,
-            reverse,
-            adjusted,
-            out_value,
-            out_index,
+        max_stage(
+            column, labels, other_of, move_v, stay_s, stay_f, tie, reverse, reverse,
+            adjusted, out_value, out_index,
         )
         e1 = em_label[z1] * n_labels
         for z2 in range(n):
@@ -483,15 +321,10 @@ def _viterbi_kernel(
     reverse_bins,
     checkpoint_stride,
 ):
-    """Max-product recursion over the bins in the given order; ``transition`` float64[B - 1, 2, S] per edge the stay
-    and move-into probabilities of every label (painting.transitions.track_transition); ``reverse`` (the mirrored
-    convention) uses the transposed transition and the reversed index ties, and takes the initial law at its last step
-    (the original first bin), so both conventions maximise the same path score. Accepts either expanded track-pair
-    emissions ``[N, S'*S', B]`` or compact label-pair emissions ``[N, S*S, B]`` (indexed via an L1-resident ``S*S``
-    per-bin buffer); ``reverse_bins`` reads bins in reverse order without copying ``emissions``. Uses ``uint16``
-    backpointers and optional sqrt(B) checkpointing (``checkpoint_stride``, 0 = automatic from
-    ``VITERBI_CHECKPOINT_TARGET_BYTES``, 1 = direct, >1 = checkpoint stride) so K=30 traceback stays ~3.6 MiB/thread
-    (~40x smaller than uncheckpointed int32) with bit-identical paths."""
+    """Exact scalar max-product recursion via ``hmm_core`` rank-1+diagonal transitions, uint16 backpointers, and
+    optional sqrt(B) checkpointing (``checkpoint_stride``: 0 = auto, 1 = direct, >1 = checkpoint stride). Accepts
+    expanded ``[N, S'*S', B]`` or compact ``[N, S*S, B]`` emissions; ``reverse_bins`` reads bins backwards in place.
+    Kept distinct from ``read_chain._read_viterbi_kernel`` to avoid candidate-feature and suffix-splice overhead."""
     n_samples, em_width, n_bins = emissions.shape
     n = len(labels)
     n_labels = len(capable)
@@ -501,25 +334,20 @@ def _viterbi_kernel(
         return result
     if n_pairs > 65535:
         raise ValueError("fidelity._viterbi_kernel uint16 backpointers support <= 65535 track pairs")
-    if checkpoint_stride > 0:
-        stride = np.int64(checkpoint_stride)
-    elif n_bins <= 2 or n_bins * n_pairs * 2 <= VITERBI_CHECKPOINT_TARGET_BYTES:
-        stride = np.int64(1)
-    else:
-        s_root = np.int64(math.sqrt(float(n_bins - 1)))
-        while (s_root + 1) * (s_root + 1) <= n_bins - 1:
-            s_root += 1
-        while s_root * s_root > n_bins - 1:
-            s_root -= 1
-        stride = s_root + 1
-        if stride < 2:
-            stride = np.int64(2)
+    stride = (
+        np.int64(checkpoint_stride)
+        if checkpoint_stride > 0
+        else isqrt_stride(n_bins, n_pairs * 2, VITERBI_CHECKPOINT_TARGET_BYTES)
+    )
     use_ckpt = stride > 1 and n_bins > 2
     n_ckpts = (n_bins - 2) // stride + 1 if use_ckpt else np.int64(0)
     compact = em_width != n_pairs
-    em_label = np.empty(n, dtype=np.int64)
-    for z in range(n):
-        em_label[z] = n_labels - 1 if fids[z] else labels[z]
+    em_label = build_em_label(labels, fids, n_labels)
+    other_of, move_vec_all, stay_self_all, stay_flip_all = build_edge_log_transitions(
+        labels, fids, error_of, capable, transition, fidelity_edges, share, 1, 1 if reverse else 0,
+    )
+    stay_flip = stay_flip_all[0]
+    n_labels_i64 = np.int64(n_labels)
     for sample in prange(n_samples):
         if use_ckpt:
             back = np.empty((0, 0), dtype=np.uint16)
@@ -536,19 +364,16 @@ def _viterbi_kernel(
         if compact:
             for q in range(n_labels * n_labels):
                 em_bin[q] = emissions[sample, q, src0]
-        p_max = -np.inf
         for first in range(n):
             e1 = em_label[first] * n_labels
+            init1 = initial[first]
             for second in range(n):
                 state = first * n + second
                 val = em_bin[e1 + em_label[second]] if compact else emissions[sample, state, src0]
                 if not reverse:
-                    val += initial[first] + initial[second]
+                    val += init1 + initial[second]
                 previous[state] = val
-                if val > p_max:
-                    p_max = val
-        if math.isfinite(p_max):
-            previous -= p_max
+        shift_finite_max(previous)
         if use_ckpt:
             for p in range(n_pairs):
                 ckpt_prev[0, p] = previous[p]
@@ -559,63 +384,21 @@ def _viterbi_kernel(
         out_value = np.empty(n)
         out_index = np.empty(n, dtype=np.int64)
         current = np.empty(n_pairs)
-        fidelity = np.empty((2, 2))
-        stationary = np.empty(2)
-        log_stay = np.empty(n_labels)
-        log_move = np.empty(n_labels)
+        sample_i64 = np.int64(sample)
         for bin_index in range(1, n_bins):
             src_bin = n_bins - 1 - bin_index if reverse_bins else bin_index
+            edge = bin_index - 1
             _viterbi_step(
-                emissions,
-                np.int64(sample),
-                np.int64(src_bin),
-                np.int64(bin_index - 1),
-                compact,
-                em_label,
-                em_bin,
-                labels,
-                fids,
-                error_of,
-                capable,
-                transition,
-                fidelity_edges,
-                share,
-                tie,
-                reverse,
-                previous,
-                current,
-                column,
-                adjusted,
-                stage_value,
-                stage_index,
-                out_value,
-                out_index,
-                fidelity,
-                stationary,
-                log_stay,
-                log_move,
-                not use_ckpt,
-                dummy_back if use_ckpt else back[bin_index],
+                emissions, sample_i64, np.int64(src_bin), n_labels_i64, compact, em_label, em_bin,
+                labels, other_of, move_vec_all[edge], stay_self_all[edge], stay_flip[edge], tie, reverse,
+                previous, current, column, adjusted, stage_value, stage_index, out_value, out_index,
+                not use_ckpt, dummy_back if use_ckpt else back[bin_index],
             )
             if use_ckpt and bin_index < n_bins - 1 and bin_index % stride == 0:
                 ci = bin_index // stride
                 for p in range(n_pairs):
                     ckpt_prev[ci, p] = previous[p]
-        if reverse:
-            for first in range(n):
-                for second in range(n):
-                    previous[first * n + second] += initial[first] + initial[second]
-        top = -np.inf
-        for p in range(n_pairs):
-            if previous[p] > top:
-                top = previous[p]
-        state = 0
-        if math.isfinite(top):
-            for rank in range(n_pairs):
-                candidate = n_pairs - 1 - rank if reverse else rank
-                if previous[candidate] >= top - tie:
-                    state = candidate
-                    break
+        state = select_terminal_state(previous, initial, n, tie, reverse, False)
         result[sample, 0, n_bins - 1] = state // n
         result[sample, 1, n_bins - 1] = state % n
         if not use_ckpt:
@@ -626,44 +409,17 @@ def _viterbi_kernel(
         else:
             for seg in range(n_ckpts - 1, -1, -1):
                 seg_start = seg * stride
-                seg_stop = seg_start + stride
-                if seg_stop >= n_bins:
-                    seg_stop = n_bins - 1
+                seg_stop = min(seg_start + stride, n_bins - 1)
                 for p in range(n_pairs):
                     previous[p] = ckpt_prev[seg, p]
                 for bin_index in range(seg_start + 1, seg_stop + 1):
                     src_bin = n_bins - 1 - bin_index if reverse_bins else bin_index
+                    edge = bin_index - 1
                     _viterbi_step(
-                        emissions,
-                        np.int64(sample),
-                        np.int64(src_bin),
-                        np.int64(bin_index - 1),
-                        compact,
-                        em_label,
-                        em_bin,
-                        labels,
-                        fids,
-                        error_of,
-                        capable,
-                        transition,
-                        fidelity_edges,
-                        share,
-                        tie,
-                        reverse,
-                        previous,
-                        current,
-                        column,
-                        adjusted,
-                        stage_value,
-                        stage_index,
-                        out_value,
-                        out_index,
-                        fidelity,
-                        stationary,
-                        log_stay,
-                        log_move,
-                        True,
-                        seg_back[bin_index - seg_start - 1],
+                        emissions, sample_i64, np.int64(src_bin), n_labels_i64, compact, em_label, em_bin,
+                        labels, other_of, move_vec_all[edge], stay_self_all[edge], stay_flip[edge], tie, reverse,
+                        previous, current, column, adjusted, stage_value, stage_index, out_value, out_index,
+                        True, seg_back[bin_index - seg_start - 1],
                     )
                 for bin_index in range(seg_stop, seg_start, -1):
                     state = int(seg_back[bin_index - seg_start - 1, state])
@@ -704,606 +460,42 @@ def viterbi_track_states(
     )
 
 
-@kernel(overloads=_OVERLOADS["_sum_stage_probabilities"], cache=True, inline="always", nogil=True)
-def _sum_stage_probabilities(values, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out):
-    """out[z] = sum_y values[y] T(y -> z) (probabilities, values scaled), O(S'); ``stay``[L], ``move``[L]: the
-    probability of staying on label L and of moving into it."""
-    n = len(values)
-    total = 0.0
-    per_label[:] = 0.0
-    for y in range(n):
-        total += values[y]
-        per_label[labels[y]] += values[y]
-    for z in range(n):
-        label = labels[z]
-        fid = fids[z]
-        if capable[label]:
-            faithful = values[label]
-            error = values[error_of[label]]
-            same = stay[label] * (faithful * fidelity[0, fid] + error * fidelity[1, fid])
-            moved = move[label] * (total - per_label[label]) * stationary[fid]
-        else:
-            same = stay[label] * values[label] if fid == 0 else 0.0
-            moved = move[label] * (total - per_label[label]) if fid == 0 else 0.0
-        out[z] = same + moved
-
-
-@kernel(overloads=_OVERLOADS["_transposed_parts_probabilities"], cache=True, inline="always", nogil=True)
-def _transposed_parts_probabilities(
-    values,
-    labels,
-    fids,
-    error_of,
-    capable,
-    stay,
-    move,
-    fidelity,
-    stationary,
-    scratch,
-    total,
-    moved,
-    started,
-    ended,
-    kept,
-    moved_error,
-    moved_faithful,
-):
-    """For every track state y: total[y] = sum_z T(y -> z) values[z], and its parts moved (label changes), started
-    (faithful -> error, same label), ended (error -> faithful, same label), kept (same label and fidelity, for an
-    anchored label), and of moved the parts into an anchored label's error state (moved_error) and faithful state
-    (moved_faithful). O(S')."""
-    n = len(values)
-    weighted = 0.0  # sum_z move(label z) pi_fid(z) values[z]
-    weighted_error = 0.0  # the same over anchored labels' error states
-    weighted_faithful = 0.0  # and over anchored labels' faithful states
-    scratch[:, :] = 0.0
-    per_label, per_label_error, per_label_faithful = scratch[0], scratch[1], scratch[2]
-    for z in range(n):
-        label = labels[z]
-        if capable[label]:
-            value = move[label] * stationary[fids[z]] * values[z]
-            if fids[z] == 1:
-                weighted_error += value
-                per_label_error[label] += value
-            else:
-                weighted_faithful += value
-                per_label_faithful[label] += value
-        else:
-            value = move[label] * values[z] if fids[z] == 0 else 0.0
-        weighted += value
-        per_label[label] += value
-    for y in range(n):
-        label = labels[y]
-        fid = fids[y]
-        moved[y] = weighted - per_label[label]
-        moved_error[y] = weighted_error - per_label_error[label]
-        moved_faithful[y] = weighted_faithful - per_label_faithful[label]
-        started[y] = 0.0
-        ended[y] = 0.0
-        kept[y] = 0.0
-        if capable[label]:
-            faithful = values[label]
-            error = values[error_of[label]]
-            keep = stay[label] * fidelity[fid, fid] * (faithful if fid == 0 else error)
-            flip = stay[label] * fidelity[fid, 1 - fid] * (error if fid == 0 else faithful)
-            if fid == 0:
-                started[y] = flip
-            else:
-                ended[y] = flip
-            kept[y] = keep
-            total[y] = moved[y] + keep + flip
-        else:
-            total[y] = moved[y] + stay[label] * values[label]
-
-
-@kernel(overloads=_OVERLOADS["_transposed_sum_probabilities"], cache=True, inline="always", nogil=True)
-def _transposed_sum_probabilities(
-    values, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, total
-):
-    """sum_z T(y -> z) values[z] of one track in O(S') without computing the six EM sufficient-statistic arrays."""
-    n = len(values)
-    weighted = 0.0
-    per_label[:] = 0.0
-    for z in range(n):
-        label = labels[z]
-        if capable[label]:
-            value = move[label] * stationary[fids[z]] * values[z]
-        else:
-            value = move[label] * values[z] if fids[z] == 0 else 0.0
-        weighted += value
-        per_label[label] += value
-    for y in range(n):
-        label = labels[y]
-        moved = weighted - per_label[label]
-        if capable[label]:
-            fid = fids[y]
-            faithful = values[label]
-            error = values[error_of[label]]
-            keep = stay[label] * fidelity[fid, fid] * (faithful if fid == 0 else error)
-            flip = stay[label] * fidelity[fid, 1 - fid] * (error if fid == 0 else faithful)
-            total[y] = moved + keep + flip
-        else:
-            total[y] = moved + stay[label] * values[label]
-
-
 @kernel(overloads=_OVERLOADS["_chain_kernel"], cache=True, parallel=True, nogil=True)
 def _chain_kernel(
     emissions, labels, fids, error_of, capable, initial, transition, fidelity_edges, share, eligible, want_masses,
     emission_masses, label_masses, bin_likelihood, need_stats,
 ):
-    """Exact scaled forward-backward of the chain, per eligible sample: expected label changes per edge (both
-    tracks); expected error-run starts and ends and kept faithful and kept error transitions of anchored labels that
-    stay, and label moves into an anchored label's error and faithful states (summed over edges); the first bin's
-    expected anchored tracks in error and faithful; the log-likelihood; (``want_masses``/``label_masses``/
-    ``emission_masses``) slice-major posterior masses float64[n_slices, N, S*S, B]; and (``bin_likelihood``) the
-    log-likelihood's per-bin terms float64[N, B], log P(x_b | x_1..x_b-1). Accepts either expanded track-pair
-    emissions ``[N, S'*S', B]`` or compact label-pair emissions ``[N, S*S, B]``."""
+    """Exact scalar scaled forward-backward via ``hmm_core.chain_fb_sample`` (compile-time R = 1 specialisation)."""
     n_samples, em_width, n_bins = emissions.shape
     n = len(labels)
     n_labels = len(capable)
-    n_pairs = n * n
-    label_changes = np.zeros((n_samples, max(n_bins - 1, 0)))
-    background_stays = np.zeros((n_samples, max(n_bins - 1, 0)))  # expected tracks staying on BACKGROUND, per edge
-    background_bins = np.zeros((n_samples if need_stats else 0, n_bins))  # expected BACKGROUND tracks, per bin
-    background = n_labels - 1
-    # the panel-error chain's run starts, ends and kept faithful / kept error transitions, per edge (its M-step reads
-    # each edge's length)
-    starts = np.zeros((n_samples, max(n_bins - 1, 0)))
-    ends = np.zeros((n_samples, max(n_bins - 1, 0)))
-    kept_faithful = np.zeros((n_samples, max(n_bins - 1, 0)))
-    kept_error = np.zeros((n_samples, max(n_bins - 1, 0)))
-    into_error = np.zeros(n_samples)
-    into_faithful = np.zeros(n_samples)
-    first_error = np.zeros(n_samples)
-    first_faithful = np.zeros(n_samples)
-    log_likelihood = np.zeros(n_samples)
-    any_masses = want_masses or label_masses or emission_masses
-    n_slices = int(want_masses) + int(label_masses) + int(emission_masses)
-    want_slot = 0 if want_masses else -1
-    label_slot = int(want_masses) if label_masses else -1
-    emission_slot = int(want_masses) + int(label_masses) if emission_masses else -1
-    faithful_mass = np.zeros((n_slices, n_samples if any_masses else 0, n_labels * n_labels, n_bins))
-    bin_log_likelihood = np.zeros((n_samples if bin_likelihood else 0, n_bins))
+    outputs = alloc_chain_outputs(
+        n_samples, n_labels, n_bins, want_masses, emission_masses, label_masses, bin_likelihood, need_stats,
+    )
     if n_bins == 0 or n_samples == 0:
-        return (
-            label_changes,
-            starts,
-            ends,
-            kept_faithful,
-            kept_error,
-            into_error,
-            into_faithful,
-            first_error,
-            first_faithful,
-            log_likelihood,
-            faithful_mass,
-            bin_log_likelihood,
-            background_stays,
-            background_bins,
-        )
-    compact = em_width != n_pairs
-    em_label = np.empty(n, dtype=np.int64)
-    for z in range(n):
-        em_label[z] = n_labels - 1 if fids[z] else labels[z]
-    # Both sweeps and every sample use the same probabilities: the stationary fidelity law, and per edge the
-    # fidelity transition and the stay and move-into probabilities of every label, copied into writable rows.
-    stationary = np.empty(2)
-    stationary[0] = 1.0 - share
-    stationary[1] = share
-    n_edges = transition.shape[0]
-    fidelities = np.empty((n_edges, 2, 2))
-    stays, moves = np.empty((n_edges, n_labels)), np.empty((n_edges, n_labels))
-    for edge in range(n_edges):
-        for label in range(n_labels):
-            stays[edge, label] = transition[edge, 0, label]
-            moves[edge, label] = transition[edge, 1, label]
-        for i in range(2):
-            for j in range(2):
-                fidelities[edge, i, j] = fidelity_edges[edge, i, j]
-    # Each sample's bin message depends on the preceding bin in that sweep.
+        return outputs
+    em_compact, em_label, em_idx = build_em_index(em_width, n * n, labels, fids, n_labels)
+    stationary, stays, moves, fidelities = prepare_edge_probs(transition, fidelity_edges, share)
+    em_pack = (emissions, np.bool_(em_compact), em_label, em_idx)
+    empty_i64 = np.empty(0, dtype=np.int64)
+    read_pack = (
+        np.empty((0, 0, 0, 0, 0), dtype=np.float32), np.empty((0, 0, 0), dtype=np.float64),
+        empty_i64, np.empty(0, dtype=np.bool_), empty_i64, np.empty((0, 0), dtype=np.float64),
+    )
+    model_pack = (labels, fids, error_of, capable, initial, stays, moves, fidelities, stationary)
+    need_backward = need_stats or want_masses or label_masses or emission_masses
+    seg_alloc = np.int64(n_bins) if need_backward else np.int64(1)
+    one, zero, no_ckpt = np.int64(1), np.int64(0), np.bool_(False)
     for sample in prange(n_samples):
         if not eligible[sample]:
             continue
-        forward = np.empty((n_bins, n_pairs))
-        weight = np.empty(n_pairs)
-        em_bin = np.empty(n_labels * n_labels if compact else 0)
-        column = np.empty(n)
-        out = np.empty(n)
-        moved = np.empty(n)
-        started = np.empty(n)
-        ended = np.empty(n)
-        kept = np.empty(n)
-        moved_error = np.empty(n)
-        moved_faithful = np.empty(n)
-        stage = np.empty((n, n))
-        scratch = np.empty((3, n_labels))
-        per_label = scratch[0]
-        if compact:
-            for q in range(n_labels * n_labels):
-                em_bin[q] = emissions[sample, q, 0]
-        top = -np.inf
-        for first in range(n):
-            e1 = em_label[first] * n_labels
-            init1 = initial[first]
-            for second in range(n):
-                p = first * n + second
-                em_val = em_bin[e1 + em_label[second]] if compact else emissions[sample, p, 0]
-                value = em_val + init1 + initial[second]
-                forward[0, p] = value
-                if value > top:
-                    top = value
-        scale = 0.0
-        if math.isfinite(top):
-            for p in range(n_pairs):
-                v = math.exp(forward[0, p] - top)
-                forward[0, p] = v
-                scale += v
-        else:
-            for p in range(n_pairs):
-                forward[0, p] = 0.0
-        if scale > 0.0:
-            term = top + math.log(scale)
-            log_likelihood[sample] += term
-            if bin_likelihood:
-                bin_log_likelihood[sample, 0] = term
-            inv_scale = 1.0 / scale
-            for p in range(n_pairs):
-                forward[0, p] *= inv_scale
-        else:
-            log_likelihood[sample] = -np.inf
-            if bin_likelihood:
-                bin_log_likelihood[sample, 0] = -np.inf
-        for bin_index in range(1, n_bins):
-            if compact:
-                for q in range(n_labels * n_labels):
-                    em_bin[q] = emissions[sample, q, bin_index]
-            stay, move = stays[bin_index - 1], moves[bin_index - 1]
-            fidelity = fidelities[bin_index - 1]
-            for y2 in range(n):
-                for y1 in range(n):
-                    column[y1] = forward[bin_index - 1, y1 * n + y2]
-                _sum_stage_probabilities(
-                    column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
-                )
-                for z1 in range(n):
-                    stage[z1, y2] = out[z1]
-            top = -np.inf
-            for z1 in range(n):
-                for y2 in range(n):
-                    column[y2] = stage[z1, y2]
-                _sum_stage_probabilities(
-                    column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
-                )
-                e1 = em_label[z1] * n_labels
-                for z2 in range(n):
-                    p = z1 * n + z2
-                    pred = out[z2]
-                    weight[p] = pred
-                    if pred > 0.0:
-                        em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                        if em_val > top:
-                            top = em_val
-            scale = 0.0
-            if math.isfinite(top):
-                for z1 in range(n):
-                    e1 = em_label[z1] * n_labels
-                    for z2 in range(n):
-                        p = z1 * n + z2
-                        pred = weight[p]
-                        if pred > 0.0:
-                            em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                            v = pred * math.exp(em_val - top)
-                            forward[bin_index, p] = v
-                            scale += v
-                        else:
-                            forward[bin_index, p] = 0.0
-                if scale == 0.0:
-                    # Fallback to log-domain max when reachable pred * exp(em - top) underflows.
-                    top_log = -np.inf
-                    for z1 in range(n):
-                        e1 = em_label[z1] * n_labels
-                        for z2 in range(n):
-                            p = z1 * n + z2
-                            pred = weight[p]
-                            if pred > 0.0:
-                                em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                                lp = math.log(pred) + em_val
-                                if lp > top_log:
-                                    top_log = lp
-                    if math.isfinite(top_log):
-                        top = top_log
-                        for z1 in range(n):
-                            e1 = em_label[z1] * n_labels
-                            for z2 in range(n):
-                                p = z1 * n + z2
-                                pred = weight[p]
-                                if pred > 0.0:
-                                    em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                                    v = math.exp(math.log(pred) + em_val - top)
-                                    forward[bin_index, p] = v
-                                    scale += v
-                                else:
-                                    forward[bin_index, p] = 0.0
-            else:
-                for p in range(n_pairs):
-                    forward[bin_index, p] = 0.0
-            if scale > 0.0:
-                term = top + math.log(scale)
-                log_likelihood[sample] += term
-                if bin_likelihood:
-                    bin_log_likelihood[sample, bin_index] = term
-                inv_scale = 1.0 / scale
-                for p in range(n_pairs):
-                    forward[bin_index, p] *= inv_scale
-            else:
-                log_likelihood[sample] = -np.inf
-                if bin_likelihood:
-                    bin_log_likelihood[sample, bin_index] = -np.inf
-        if not (need_stats or any_masses):
-            continue
-        backward = np.ones(n_pairs)
-        new_backward = np.empty(n_pairs)
-        for bin_index in range(n_bins - 1, -1, -1):
-            if (
-                (bin_index == 0 and need_stats)
-                or (bin_index == n_bins - 1 and need_stats)
-                or any_masses
-            ):
-                total = 0.0
-                for p in range(n_pairs):
-                    weight[p] = forward[bin_index, p] * backward[p]
-                    total += weight[p]
-                if total > 0.0:
-                    inv_total = 1.0 / total
-                    if bin_index == n_bins - 1 and need_stats:
-                        bg_last = 0.0
-                        for p in range(n_pairs):
-                            if labels[p // n] == background:
-                                bg_last += weight[p]
-                            if labels[p % n] == background:
-                                bg_last += weight[p]
-                        background_bins[sample, bin_index] = bg_last * inv_total
-                    if bin_index == 0 and need_stats:
-                        for p in range(n_pairs):
-                            mass = weight[p] * inv_total
-                            for track_state in (p // n, p % n):
-                                if capable[labels[track_state]]:
-                                    if fids[track_state] == 1:
-                                        first_error[sample] += mass
-                                    else:
-                                        first_faithful[sample] += mass
-                    if any_masses:
-                        for p in range(n_pairs):
-                            mass = weight[p] * inv_total
-                            first, second = p // n, p % n
-                            pair = labels[first] * n_labels + labels[second]
-                            if want_slot >= 0 and fids[first] == 0 and fids[second] == 0:
-                                faithful_mass[want_slot, sample, pair, bin_index] += mass
-                            if label_slot >= 0:
-                                faithful_mass[label_slot, sample, pair, bin_index] += mass
-                            if emission_slot >= 0:
-                                i = n_labels - 1 if fids[first] else labels[first]
-                                j = n_labels - 1 if fids[second] else labels[second]
-                                faithful_mass[emission_slot, sample, i * n_labels + j, bin_index] += mass
-            if bin_index == 0:
-                continue
-            edge = bin_index - 1
-            stay, move = stays[edge], moves[edge]
-            fidelity = fidelities[edge]
-            if compact:
-                for q in range(n_labels * n_labels):
-                    em_bin[q] = emissions[sample, q, bin_index]
-            top = -np.inf
-            for z1 in range(n):
-                e1 = em_label[z1] * n_labels
-                for z2 in range(n):
-                    p = z1 * n + z2
-                    if backward[p] > 0.0 and forward[bin_index, p] > 0.0:
-                        em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                        if em_val > top:
-                            top = em_val
-            w_sum = 0.0
-            if math.isfinite(top):
-                for z1 in range(n):
-                    e1 = em_label[z1] * n_labels
-                    for z2 in range(n):
-                        p = z1 * n + z2
-                        b_p = backward[p]
-                        if b_p > 0.0 and forward[bin_index, p] > 0.0:
-                            em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                            v = math.exp(em_val - top) * b_p
-                            weight[p] = v
-                            w_sum += v
-                        else:
-                            weight[p] = 0.0
-                if w_sum == 0.0:
-                    top_log = -np.inf
-                    for z1 in range(n):
-                        e1 = em_label[z1] * n_labels
-                        for z2 in range(n):
-                            p = z1 * n + z2
-                            b_p = backward[p]
-                            if b_p > 0.0 and forward[bin_index, p] > 0.0:
-                                em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                                lp = em_val + math.log(b_p)
-                                if lp > top_log:
-                                    top_log = lp
-                    if math.isfinite(top_log):
-                        for z1 in range(n):
-                            e1 = em_label[z1] * n_labels
-                            for z2 in range(n):
-                                p = z1 * n + z2
-                                b_p = backward[p]
-                                if b_p > 0.0 and forward[bin_index, p] > 0.0:
-                                    em_val = em_bin[e1 + em_label[z2]] if compact else emissions[sample, p, bin_index]
-                                    weight[p] = math.exp(em_val + math.log(b_p) - top_log)
-                                else:
-                                    weight[p] = 0.0
-            else:
-                for p in range(n_pairs):
-                    weight[p] = 0.0
-            # Track 1's parts: contract track 2 first, stage[z1, y2] = sum_z2 T(y2 -> z2) w(z1, z2).
-            for z1 in range(n):
-                for z2 in range(n):
-                    column[z2] = weight[z1 * n + z2]
-                _transposed_sum_probabilities(
-                    column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
-                )
-                for y2 in range(n):
-                    stage[z1, y2] = out[y2]
-            if need_stats:
-                changes = 0.0
-                stays_background = 0.0
-                run_starts = 0.0
-                run_ends = 0.0
-                keep_faithful = 0.0
-                keep_error = 0.0
-                enter_error = 0.0
-                enter_faithful = 0.0
-                for y2 in range(n):
-                    for z1 in range(n):
-                        column[z1] = stage[z1, y2]
-                    _transposed_parts_probabilities(
-                        column,
-                        labels,
-                        fids,
-                        error_of,
-                        capable,
-                        stay,
-                        move,
-                        fidelity,
-                        stationary,
-                        scratch,
-                        out,
-                        moved,
-                        started,
-                        ended,
-                        kept,
-                        moved_error,
-                        moved_faithful,
-                    )
-                    for y1 in range(n):
-                        alpha = forward[edge, y1 * n + y2]
-                        new_backward[y1 * n + y2] = out[y1]
-                        changes += alpha * moved[y1]
-                        if labels[y1] == background:  # BACKGROUND is never anchored: its total is moved + stayed
-                            stays_background += alpha * (out[y1] - moved[y1])
-                        enter_error += alpha * moved_error[y1]
-                        enter_faithful += alpha * moved_faithful[y1]
-                        run_starts += alpha * started[y1]
-                        run_ends += alpha * ended[y1]
-                        if fids[y1] == 0:
-                            keep_faithful += alpha * kept[y1]
-                        else:
-                            keep_error += alpha * kept[y1]
-                # Track 2's parts: contract track 1 first, stage[y1, z2] = sum_z1 T(y1 -> z1) w(z1, z2).
-                for z2 in range(n):
-                    for z1 in range(n):
-                        column[z1] = weight[z1 * n + z2]
-                    _transposed_sum_probabilities(
-                        column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
-                    )
-                    for y1 in range(n):
-                        stage[y1, z2] = out[y1]
-                for y1 in range(n):
-                    for z2 in range(n):
-                        column[z2] = stage[y1, z2]
-                    _transposed_parts_probabilities(
-                        column,
-                        labels,
-                        fids,
-                        error_of,
-                        capable,
-                        stay,
-                        move,
-                        fidelity,
-                        stationary,
-                        scratch,
-                        out,
-                        moved,
-                        started,
-                        ended,
-                        kept,
-                        moved_error,
-                        moved_faithful,
-                    )
-                    for y2 in range(n):
-                        alpha = forward[edge, y1 * n + y2]
-                        changes += alpha * moved[y2]
-                        if labels[y2] == background:
-                            stays_background += alpha * (out[y2] - moved[y2])
-                        enter_error += alpha * moved_error[y2]
-                        enter_faithful += alpha * moved_faithful[y2]
-                        run_starts += alpha * started[y2]
-                        run_ends += alpha * ended[y2]
-                        if fids[y2] == 0:
-                            keep_faithful += alpha * kept[y2]
-                        else:
-                            keep_error += alpha * kept[y2]
-                norm = 0.0
-                bg_at_edge = 0.0
-                for p in range(n_pairs):
-                    w = forward[edge, p] * new_backward[p]
-                    norm += w
-                    if labels[p // n] == background:
-                        bg_at_edge += w
-                    if labels[p % n] == background:
-                        bg_at_edge += w
-                if norm > 0.0:
-                    label_changes[sample, edge] = changes / norm
-                    background_stays[sample, edge] = stays_background / norm
-                    background_bins[sample, edge] = bg_at_edge / norm
-                    starts[sample, edge] = run_starts / norm
-                    ends[sample, edge] = run_ends / norm
-                    kept_faithful[sample, edge] = keep_faithful / norm
-                    kept_error[sample, edge] = keep_error / norm
-                    into_error[sample] += enter_error / norm
-                    into_faithful[sample] += enter_faithful / norm
-            else:
-                for y2 in range(n):
-                    for z1 in range(n):
-                        column[z1] = stage[z1, y2]
-                    _transposed_sum_probabilities(
-                        column, labels, fids, error_of, capable, stay, move, fidelity, stationary, per_label, out
-                    )
-                    for y1 in range(n):
-                        new_backward[y1 * n + y2] = out[y1]
-            scale = np.sum(new_backward)
-            if scale > 0.0:
-                inv_scale = 1.0 / scale
-                for p in range(n_pairs):
-                    backward[p] = new_backward[p] * inv_scale
-            else:
-                for p in range(n_pairs):
-                    backward[p] = 0.0
-    return (
-        label_changes,
-        starts,
-        ends,
-        kept_faithful,
-        kept_error,
-        into_error,
-        into_faithful,
-        first_error,
-        first_faithful,
-        log_likelihood,
-        faithful_mass,
-        bin_log_likelihood,
-        background_stays,
-        background_bins,
-    )
-
-
-def _format_masses(masses: np.ndarray, *, slice_major: bool) -> np.ndarray:
-    """Convert slice-major 4D ``[K, N, S^2, B]`` masses to legacy 3D ``[N, K*S^2, B]`` unless ``slice_major=True``."""
-    if slice_major:
-        return masses
-    n_slices, n_samples, width, n_bins = masses.shape
-    if n_slices == 0 or n_samples == 0:
-        return np.zeros((n_samples, n_slices * width, n_bins), dtype=np.float64)
-    if n_slices == 1:
-        return masses[0]
-    return np.ascontiguousarray(masses.transpose(1, 0, 2, 3).reshape(n_samples, n_slices * width, n_bins))
+        sym = np.bool_(emissions_symmetric(emissions, sample, n, n_labels, n_bins, em_compact, 0.0))
+        chain_fb_sample(
+            np.int64(sample), em_pack, read_pack, model_pack, outputs,
+            want_masses, emission_masses, label_masses, bin_likelihood, need_stats,
+            one, no_ckpt, zero, seg_alloc, sym, 1, False,
+        )
+    return outputs
 
 
 def chain_statistics(
@@ -1358,8 +550,7 @@ def chain_statistics(
         bool(need_stats),
     )
     masses = _format_masses(result[10], slice_major=bool(slice_major))
-    out = (*result[:10], masses, result[11]) if bin_likelihood else (*result[:10], masses)
-    return out + (result[12], result[13]) if stays else out
+    return slice_chain_outputs(result, masses, bin_likelihood=bool(bin_likelihood), stays=bool(stays))
 
 
 @kernel(overloads=_OVERLOADS["masses_from_pairs"], cache=True, parallel=True, nogil=True)
@@ -1960,6 +1151,98 @@ def check_em_log_likelihoods(log_likelihoods, *, site_correlation: float = math.
                 )
 
 
+def _batch_chain_statistics(
+    raw, tracks: TrackStates, capable: np.ndarray, transition: np.ndarray, fidelity_edges: np.ndarray,
+    share: float, eligible: np.ndarray, destination: np.ndarray, *, bin_likelihood: bool = False, stays: bool = False,
+):
+    """Dispatch ``chain_statistics`` to ``read_decode`` for read-state batches, else scalar ``fidelity``."""
+    if hasattr(raw, "path_only"):
+        from .read_decode import chain_statistics as read_chain_statistics
+
+        return read_chain_statistics(
+            raw, tracks, capable, transition, fidelity_edges, share, eligible, destination,
+            bin_likelihood=bin_likelihood, stays=stays,
+        )
+    return chain_statistics(
+        raw, tracks, capable, transition, fidelity_edges, share, eligible, destination,
+        bin_likelihood=bin_likelihood, stays=stays,
+    )
+
+
+def _em_step(
+    rate: float,
+    share: float,
+    error_rate: float,
+    mass: float,
+    raw_batches,
+    tracks_states: TrackStates,
+    capable: np.ndarray,
+    morgans: np.ndarray,
+    edge_bp: np.ndarray,
+    *,
+    estimate_mass: bool,
+    on_objective=None,
+) -> tuple[float, float, float, float, float, int]:
+    """One exact MAP-EM fixed-point update (E-step across ``raw_batches()`` + coordinate-ascent M-step).
+
+    Returns ``(next_rate, next_share, next_error_rate, next_mass, map_objective, total_tracks)``, where
+    ``map_objective`` is evaluated at the input parameters ``(rate, share, error_rate, mass)``. If ``on_objective`` is
+    supplied it is invoked on ``map_objective`` before the M-step so corrupted E-steps fail fast.
+    """
+    n_labels = len(capable)
+    n_classes = n_labels - 1
+    destination = destination_law(n_labels, mass)
+    transition = track_transition(reset_probabilities(morgans, rate), destination)
+    fidelity_edges = fidelity_table(edge_bp, share, error_rate)
+    sample_statistics = []
+    tracks = 0
+    for raw, eligible in raw_batches():
+        stats = _batch_chain_statistics(
+            raw, tracks_states, capable, transition, fidelity_edges, share, eligible, destination, stays=True,
+        )
+        sample_statistics.append(stats[:10] + (stats[11], stats[12]))
+        tracks += 2 * int(np.count_nonzero(eligible))
+    if tracks == 0:
+        return rate, share, error_rate, mass, math.nan, 0
+    # Concatenate contiguous sample batches, then parallel Numba ordered_sum(axis=0) per edge (A35-09).
+    # Stationary draws are ONE 2N-term sum, never two separately rounded sums.
+    c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg, bg_bins = (
+        np.concatenate([batch[index] for batch in sample_statistics], axis=0) for index in range(12)
+    )
+    if len(morgans):
+        changes, background_stays, s_edges, kf_edges, e_edges, ke_edges = (
+            ordered_sum(arr, axis=0) for arr in (c, bg, s, kf, e, ke)
+        )
+    else:
+        empty_e = np.zeros(0, dtype=np.float64)
+        changes = background_stays = s_edges = kf_edges = e_edges = ke_edges = empty_e
+    bg_marginal = ordered_sum(bg_bins, axis=0) if bg_bins.shape[1] else np.zeros(0, dtype=np.float64)
+    counts = (
+        s_edges, kf_edges, e_edges, ke_edges,
+        ordered_sum(np.concatenate((into_error, first_error))),
+        ordered_sum(np.concatenate((into_faithful, first_faithful))),
+    )
+    map_objective = ordered_sum(ll) + (_mass_log_prior(mass, n_classes) if estimate_mass else 0.0)
+    if on_objective is not None:
+        on_objective(map_objective)
+    total_tracks = float(tracks)
+    next_rate = rate_update(changes, background_stays, total_tracks, morgans, destination, previous=rate)
+    next_share, next_error_rate = (
+        fidelity_update(counts, edge_bp, (share, error_rate)) if np.any(capable) else (share, error_rate)
+    )
+    next_mass = mass
+    if estimate_mass and n_classes >= 1 and len(bg_marginal) >= 1:
+        total_draws = total_tracks + ordered_sum(changes)
+        bg_draws = min(total_draws, max(0.0, ordered_sum(bg_marginal) - ordered_sum(background_stays)))
+        class_draws = max(0.0, total_draws - bg_draws)
+        class_stays = np.maximum(0.0, total_tracks - changes - background_stays)
+        next_mass = mass_update(
+            bg_draws, class_draws, background_stays, class_stays, morgans, next_rate, n_classes,
+            previous=mass, prior_alpha=MASS_PRIOR_ALPHA,
+        )
+    return next_rate, next_share, next_error_rate, next_mass, map_objective, tracks
+
+
 def estimate_chain(
     raw_batches, capable: np.ndarray, morgans: np.ndarray, config, *, site_correlation: float, final_likelihood: bool = False,
     edge_bp: np.ndarray, mass: float, estimate_mass: bool = True,
@@ -1991,82 +1274,25 @@ def estimate_chain(
     tracks_states = track_states(capable)
     rate = float(np.clip(config.initial_switch_rate, *RATE_BOUNDS))
     edge_bp = np.ascontiguousarray(edge_bp, dtype=np.float64)
-    share, error_rate = tract_start()  # the run's shared tract process (science.shared.parameters)
-    if not np.any(capable):  # no anchored class, no error state: the chain is unused, reported as no runs
-        share, error_rate = SHARE_BOUNDS[0], ERROR_RATE_BOUNDS[1]
+    share, error_rate = tract_start() if np.any(capable) else (SHARE_BOUNDS[0], ERROR_RATE_BOUNDS[1])
     site_correlation = float(site_correlation)
     estimate_mass = bool(estimate_mass)
     mass = float(np.clip(mass, *MASS_BOUNDS)) if (estimate_mass and n_classes >= 1) else float(mass)
     trajectory = []
-    for _ in range(int(config.estimation_iterations)):
-        destination = destination_law(n_labels, mass)
-        transition = track_transition(reset_probabilities(morgans, rate), destination)
-        fidelity_edges = fidelity_table(edge_bp, share, error_rate)
-        sample_statistics = []
-        tracks = 0
-        for raw, eligible in raw_batches():
-            if hasattr(raw, "path_only"):          # read state carried (painting.read_decode)
-                from .read_decode import chain_statistics as read_chain_statistics
-                statistics = read_chain_statistics(raw, tracks_states, capable, transition, fidelity_edges, share,
-                                                   eligible, destination, stays=True)
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg, bg_bins) = statistics
-            else:
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, _, bg, bg_bins) = (
-                    chain_statistics(
-                        raw, tracks_states, capable, transition, fidelity_edges, share, eligible, destination,
-                        stays=True
-                    )
-                )
-            sample_statistics.append(
-                (c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg, bg_bins)
-            )
-            tracks += 2 * int(np.count_nonzero(eligible))
-        if tracks == 0:
-            break
-        # Concatenate contiguous sample batches, then parallel Numba ordered_sum(axis=0) per edge (A35-09).
-        # Stationary draws are ONE 2N-term sum, never two separately rounded sums.
-        c, s, e, kf, ke, into_error, into_faithful, first_error, first_faithful, ll, bg, bg_bins = (
-            np.concatenate([batch[index] for batch in sample_statistics], axis=0) for index in range(12)
-        )
-        n_edges = len(morgans)
-        if n_edges:
-            changes = ordered_sum(c, axis=0)
-            background_stays = ordered_sum(bg, axis=0)
-            s_edges = ordered_sum(s, axis=0)
-            kf_edges = ordered_sum(kf, axis=0)
-            e_edges = ordered_sum(e, axis=0)
-            ke_edges = ordered_sum(ke, axis=0)
-        else:
-            empty_e = np.zeros(0, dtype=np.float64)
-            changes = background_stays = s_edges = kf_edges = e_edges = ke_edges = empty_e
-        bg_marginal = ordered_sum(bg_bins, axis=0) if bg_bins.shape[1] else np.zeros(0, dtype=np.float64)
-        counts = (
-            s_edges,
-            kf_edges,
-            e_edges,
-            ke_edges,
-            ordered_sum(np.concatenate((into_error, first_error))),
-            ordered_sum(np.concatenate((into_faithful, first_faithful))),
-        )
-        log_likelihood = ordered_sum(ll)
-        map_objective = log_likelihood + (_mass_log_prior(mass, n_classes) if estimate_mass else 0.0)
+    def _check_obj(obj: float) -> None:
         check_em_log_likelihoods(
-            (trajectory[-1][3], map_objective) if trajectory else (map_objective,),
+            (trajectory[-1][3], obj) if trajectory else (obj,),
             site_correlation=site_correlation, first_update=max(0, len(trajectory) - 1),
         )
-        total_tracks = float(tracks)
-        rate = rate_update(changes, background_stays, total_tracks, morgans, destination, previous=rate)
-        if np.any(capable):
-            share, error_rate = fidelity_update(counts, edge_bp, (share, error_rate))
-        if estimate_mass and n_classes >= 1 and len(bg_marginal) >= 1:
-            total_draws = total_tracks + ordered_sum(changes)
-            bg_draws = min(total_draws, max(0.0, ordered_sum(bg_marginal) - ordered_sum(background_stays)))
-            class_draws = max(0.0, total_draws - bg_draws)
-            class_stays = np.maximum(0.0, total_tracks - changes - background_stays)
-            mass = mass_update(
-                bg_draws, class_draws, background_stays, class_stays, morgans, rate, n_classes,
-                previous=mass, prior_alpha=MASS_PRIOR_ALPHA,
-            )
+
+    for _ in range(int(config.estimation_iterations)):
+        next_rate, next_share, next_error_rate, next_mass, map_objective, tracks = _em_step(
+            rate, share, error_rate, mass, raw_batches, tracks_states, capable, morgans, edge_bp,
+            estimate_mass=estimate_mass, on_objective=_check_obj,
+        )
+        if tracks == 0:
+            break
+        rate, share, error_rate, mass = next_rate, next_share, next_error_rate, next_mass
         trajectory.append((rate, share, error_rate, map_objective))
     step = float(config.estimate_grid)
     model = model_for(
@@ -2082,26 +1308,18 @@ def estimate_chain(
     )
     if not final_likelihood:
         return model
-    # one more exact forward-backward pass, at the returned values (the calibration's support curve, ADVICE2 14.1(6))
+    # One more exact forward-backward pass at the returned values (the calibration's support curve, ADVICE2 14.1(6)).
     parts, regime, bins = [], [], []
-    transition = model.transition.copy()  # writable, as in the updates
+    transition = model.transition.copy()
     fidelity_edges = model.fidelity.copy()
     for raw, eligible in raw_batches():
-        if hasattr(raw, "path_only"):
-            from .read_decode import chain_statistics as read_chain_statistics
-            statistics = read_chain_statistics(
-                raw, tracks_states, capable, transition, fidelity_edges, model.share, eligible, model.destination,
-                bin_likelihood=True
-            )
-        else:
-            statistics = chain_statistics(
-                raw, tracks_states, capable, transition, fidelity_edges, model.share, eligible, model.destination,
-                bin_likelihood=True
-            )
+        statistics = _batch_chain_statistics(
+            raw, tracks_states, capable, transition, fidelity_edges, model.share, eligible, model.destination,
+            bin_likelihood=True,
+        )
         parts.append(statistics[9])
         bins.append(statistics[11])
         c, starts, ends, kept_faithful, kept_error, into_error, into_faithful, first_error, first_faithful = statistics[:9]
-        # per sample (the same values on any batch size): label changes, anchored faithful bins, anchored error bins
         faithful_bins = kept_faithful.sum(axis=1) + ends.sum(axis=1) + into_faithful + first_faithful
         error_bins = kept_error.sum(axis=1) + starts.sum(axis=1) + into_error + first_error
         regime.append(np.stack((c.sum(axis=1), faithful_bins, error_bins), axis=1))
@@ -2109,7 +1327,6 @@ def estimate_chain(
     fitted = ordered_sum(per_sample) if parts else 0.0
     rows = np.concatenate(regime, axis=0) if regime else np.zeros((0, 3))
     counts = tuple(float(ordered_sum(np.ascontiguousarray(rows[:, k]))) for k in range(3)) if parts else (0.0, 0.0, 0.0)
-    # each bin's term summed over the samples, correctly rounded: the same on any sample batch
     per_bin = (
         ordered_sum(np.concatenate(bins, axis=0), axis=0) if bins else np.zeros(len(morgans) + 1)
     ).astype(np.float64)
@@ -2117,7 +1334,6 @@ def estimate_chain(
         model, fitted_log_likelihood=float(fitted), fitted_sample_log_likelihood=per_sample, fitted_counts=counts,
         fitted_bin_log_likelihood=per_bin,
     )
-
 
 # ------------------------------------------------------------------------------------------------------- decoding
 
@@ -2187,6 +1403,29 @@ def painted_switches(
     return switches
 
 
+def _finish_decode_candidates(
+    primary_labels: np.ndarray,
+    secondary_labels: np.ndarray,
+    local_keys,
+    named_alleles,
+    observed,
+    bin_starts,
+    bin_stops,
+    n_classes,
+):
+    """Turn primary and mirrored Viterbi label paths into canonical-order paths, combined masks and switch counts."""
+    decoded = []
+    for raw_labels in (primary_labels, secondary_labels):
+        paths = hmm.parsimonious_track_order(raw_labels, local_keys, n_classes)
+        masks = hmm.switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes)
+        decoded.append((paths, masks))
+    (paths, primary), (other_paths, secondary) = decoded
+    counts = np.minimum(hmm.minimum_switch_counts(paths), hmm.minimum_switch_counts(other_paths))
+    masks = hmm.combine_candidate_masks(primary, secondary)
+    hmm.apply_track_order(hmm.canonical_track_order(masks, local_keys, n_classes), paths, masks)
+    return paths, masks, counts, other_paths
+
+
 def decode_candidates(
     raw,
     model: ChainModel,
@@ -2204,18 +1443,39 @@ def decode_candidates(
     """(paths int32[N, 2, B], candidate masks int64[N, 2, B], switch counts int64[N], the mirrored convention's
     paths int32[N, 2, B]) of one batch: painting.fidelity.decode_candidates for the chain's Viterbi labels (the run's
     convention, with the mirrored one; switch intervals, combined masks and the canonical track order as there)."""
-    decoded = []
-    for convention in (bool(reverse), not bool(reverse)):
-        paths = hmm.parsimonious_track_order(
-            label_paths(raw, model, capable, reverse=convention, tie=tie), local_keys, n_classes
+    return _finish_decode_candidates(
+        label_paths(raw, model, capable, reverse=bool(reverse), tie=tie),
+        label_paths(raw, model, capable, reverse=not bool(reverse), tie=tie),
+        local_keys, named_alleles, observed, bin_starts, bin_stops, n_classes,
+    )
+
+
+def _posteriors_from_masses(
+    masses: np.ndarray, n_labels: int, paths, other_paths, public_ids, local_keys, *,
+    errors: bool = False, genotypes=None, pairs: int = 0,
+):
+    """Compute (qf, qaf[, u, v][, top_states, top_masses][, dosage_laws]) from slice-major 4D posterior masses."""
+    faithful = masses[0]
+    qf, qaf = masses_from_pairs(
+        faithful,
+        np.left_shift(np.int64(1), paths.astype(np.int64)),
+        np.left_shift(np.int64(1), other_paths.astype(np.int64)),
+        np.ascontiguousarray(public_ids),
+        np.ascontiguousarray(local_keys),
+    )
+    out = (qf, qaf)
+    if errors:
+        out += label_errors(
+            masses[1], np.ascontiguousarray(paths, dtype=np.int32), np.ascontiguousarray(local_keys, dtype=np.int32),
         )
-        masks = hmm.switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes)
-        decoded.append((paths, masks))
-    (paths, primary), (other_paths, secondary) = decoded
-    counts = np.minimum(hmm.minimum_switch_counts(paths), hmm.minimum_switch_counts(other_paths))
-    masks = hmm.combine_candidate_masks(primary, secondary)
-    hmm.apply_track_order(hmm.canonical_track_order(masks, local_keys, n_classes), paths, masks)
-    return paths, masks, counts, other_paths
+    if pairs:
+        out += top_pair_masses(faithful, n_labels, int(pairs))
+    del faithful
+    if genotypes is not None:
+        from .genotype_laws import dosage_laws
+
+        out += (dosage_laws(masses[1 + int(errors)], *genotypes),)
+    return out
 
 
 def release_posteriors(
@@ -2228,41 +1488,11 @@ def release_posteriors(
     (top_pair_masses: states, masses), before the genotype laws."""
     tracks = track_states(capable)
     *_, masses = chain_statistics(
-        raw,
-        tracks,
-        capable,
-        model.transition,
-        model.fidelity,
-        model.share,
-        np.ones(raw.shape[0], dtype=np.bool_),
-        model.destination,
-        want_masses=True,
-        label_masses=bool(errors), emission_masses=genotypes is not None,
-        need_stats=False,
-        slice_major=True,
+        raw, tracks, capable, model.transition, model.fidelity, model.share,
+        np.ones(raw.shape[0], dtype=np.bool_), model.destination, want_masses=True,
+        label_masses=bool(errors), emission_masses=genotypes is not None, need_stats=False, slice_major=True,
     )
-    faithful = masses[0]
-    qf, qaf = masses_from_pairs(
-        faithful,
-        np.left_shift(np.int64(1), paths.astype(np.int64)),
-        np.left_shift(np.int64(1), other_paths.astype(np.int64)),
-        np.ascontiguousarray(public_ids),
-        np.ascontiguousarray(local_keys),
+    return _posteriors_from_masses(
+        masses, len(capable), paths, other_paths, public_ids, local_keys,
+        errors=bool(errors), genotypes=genotypes, pairs=int(pairs),
     )
-    out = (qf, qaf)
-    if errors:
-        u, v = label_errors(
-            masses[1], np.ascontiguousarray(paths, dtype=np.int32),
-            np.ascontiguousarray(local_keys, dtype=np.int32),
-        )
-        out += (u, v)
-    if pairs:
-        out += top_pair_masses(faithful, len(capable), int(pairs))
-    del faithful
-    if genotypes is not None:
-        from .genotype_laws import dosage_laws
-
-        # The redraw law's dosages from the emission-label pair masses.
-        emitted = masses[1 + int(errors)]
-        out += (dosage_laws(emitted, *genotypes),)
-    return out

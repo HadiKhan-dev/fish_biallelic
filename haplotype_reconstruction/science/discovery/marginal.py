@@ -109,7 +109,7 @@ class PanelScore:
 
 @kernel(
     overloads=(
-        "i64, i64[1]:ro*2, i32[1]:ro*3, i16[1]:ro*2, i32[1]:ro*2, i64[1]:ro*2"
+        "i64, i64[1]:ro*2, i32[1]:ro*3, i16[1]:ro*2, i64[1]:ro, i32[1]:ro, i64[1]:ro*2"
     ),
     cache=True, nogil=True,
 )

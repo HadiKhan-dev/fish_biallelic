@@ -587,10 +587,11 @@ def _model_actions(prepared, resolved, cut, *, outputs=None, ties=None, divisor_
             manifest=dict(prepared.manifest, analysis=analysis.document()),
             output=str(output_directory(prepared.paths.output, analysis)),
         )
+    cut_node_set = frozenset(cut.nodes)
     actions = (
         {}
         if outputs is None
-        else {key: value for key, value in outputs.items() if key in cut.nodes and not isinstance(value, Node)}
+        else {key: value for key, value in outputs.items() if key in cut_node_set and not isinstance(value, Node)}
     )
     for key in cut.nodes:
         if key not in actions:
@@ -623,10 +624,11 @@ def _complete_workflow(
     if manifest is None:
         raise InvariantError("completed workflow has no bound run manifest")
     nodes = tuple(key for key in cut.nodes if key.stage != "report")
+    node_set = frozenset(nodes)
     containers = {"run": store.run, **{c: store.contig(c) for c in prepared.settings.input.contigs}}
     outputs = {}
     for task in tasks:
-        if task.key not in nodes:
+        if task.key not in node_set:
             continue
         value = values[task.key]
         if task.key.stage == "pedigree" and task.key.unit == "run":
@@ -886,10 +888,8 @@ def _available_reports(graph: RunGraph, cut: Cut, completed: Mapping[TaskKey, ob
     def ready(key: TaskKey) -> bool:
         return key in completed or (key in report_nodes and all(ready(dep) for dep in graph.node(key).dependencies))
 
-    selected = {
-        key for node in cut.nodes if node.unit == "run" and ready(node)
-        for key in graph.closure((node,)) if key in report_nodes
-    }
+    ready_roots = [node for node in cut.nodes if node.unit == "run" and ready(node)]
+    selected = {key for key in graph.closure(ready_roots) if key in report_nodes}
     prerequisites = {dep for key in selected for dep in graph.node(key).dependencies} - selected
     return replace(
         cut,
@@ -1213,7 +1213,8 @@ def execute(
             )
         if cut.clean_stop:
             recorder.clean_stop()
-    selected = tuple(c for c in settings.input.contigs if any(key.scope == c for key in cut.nodes))
+    cut_scopes = {key.scope for key in cut.nodes}
+    selected = tuple(c for c in settings.input.contigs if c in cut_scopes)
     stopped_after = (
         ("painting" if settings.execution.max_contigs else settings.run.stop_after or None)
         if cut.clean_stop

@@ -4,6 +4,7 @@ Parallel loops own independent sample/pair cells; the caller supplies the thread
 team through the runtime. Site sums retain ascending order inside whole bins.
 """
 
+from collections import OrderedDict
 import math
 from typing import Any, Protocol, cast
 
@@ -12,6 +13,7 @@ from numba import prange
 
 from ...contracts.likelihoods import gather_likelihoods, readonly
 from ...contracts.painting import state_alt_probabilities
+from ...core.digest import array_digest
 from ...core.kernels import kernel, overload_table
 from ..shared.cohort import gather_laws
 from ..shared.observation import background_likelihoods, mix_likelihoods
@@ -327,10 +329,34 @@ class SharedEmissions:
 
     def __init__(self, builder: "EmissionBuilder", max_bytes: int) -> None:
         self.builder = builder
+        self.max_bytes = int(max_bytes)
         self.remaining = int(max_bytes)
-        self.kept: list[tuple] = []
+        self.kept: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._ro_digest: OrderedDict[str, tuple[np.ndarray, str]] = OrderedDict()
+        self._ro_digest_bytes = 0
         self.builds = 0
         self.served = 0
+
+    def _digest(self, slot: str, arr: np.ndarray) -> str:
+        # Memoize only owned read-only arrays (no mutable base view) so in-place mutations can never cause stale hits.
+        if not arr.flags.writeable and arr.base is None:
+            prev = self._ro_digest.get(slot)
+            if prev is not None and prev[0] is arr:
+                self._ro_digest.move_to_end(slot)
+                return prev[1]
+            sig = array_digest(arr)
+            if prev is not None:
+                self._ro_digest.pop(slot)
+                self._ro_digest_bytes -= int(prev[0].nbytes)
+            nbytes = int(arr.nbytes)
+            if self.max_bytes > 0 and nbytes <= self.max_bytes:
+                while self._ro_digest and self._ro_digest_bytes + nbytes > self.max_bytes:
+                    _, (old_arr, _) = self._ro_digest.popitem(last=False)
+                    self._ro_digest_bytes -= int(old_arr.nbytes)
+                self._ro_digest[slot] = (arr, sig)
+                self._ro_digest_bytes += nbytes
+            return sig
+        return array_digest(arr)
 
     def __call__(self, likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts,
                  bin_stops, config, *, robustness_epsilon, site_correlation, parts=None, columns=None,
@@ -343,29 +369,43 @@ class SharedEmissions:
             if window_index is None
             else np.asarray(window_index, dtype=np.int64)
         )
-        sample_key = (samples.start, samples.stop, samples.step)
-        log_floor = float(config.emission_log_floor)
-        bg_arr = np.asarray(background_frequency, dtype=np.float64)
-        sites_arr = np.asarray(sites, dtype=np.int64)
-        for entry in self.kept:
-            (
-                e_samples, e_epsilon, e_floor, e_alt, e_bg, e_sites,
-                e_starts, e_stops, e_widx, e_parts, sums, flags, informative, extra,
-            ) = entry
-            if (
-                e_samples == sample_key
-                and e_epsilon == float(robustness_epsilon)
-                and e_floor == log_floor
-                and (e_parts is None) == (parts is None)
-                and np.array_equal(e_starts, bin_starts)
-                and np.array_equal(e_stops, bin_stops)
-                and np.array_equal(e_widx, w_idx)
-                and (parts is None or all(np.array_equal(a, b) for a, b in zip(e_parts, parts, strict=True)))
-                and np.array_equal(e_alt, alt_probability)
-                and np.array_equal(e_bg, bg_arr)
-                and np.array_equal(e_sites, sites_arr)
-            ):
-                break
+        key: tuple | None = None
+        cached = None
+        if self.kept or self.remaining > 0:
+            sample_key = (samples.start, samples.stop, samples.step)
+            log_floor = float(config.emission_log_floor) + 0.0
+            alt_arr = np.asarray(alt_probability, dtype=np.float64)
+            bg_arr = np.asarray(background_frequency, dtype=np.float64)
+            sites_arr = np.asarray(sites, dtype=np.int64)
+            starts_arr = np.asarray(bin_starts, dtype=np.int64)
+            stops_arr = np.asarray(bin_stops, dtype=np.int64)
+            parts_key = None
+            if parts is not None:
+                parts_digests = []
+                for idx, part in enumerate(parts):
+                    p_arr = np.asarray(part)
+                    p_canon = (
+                        np.asarray(p_arr, dtype=np.int64)
+                        if np.issubdtype(p_arr.dtype, np.integer)
+                        else np.asarray(p_arr, dtype=np.float64)
+                    )
+                    parts_digests.append(self._digest(f"part{idx}", p_canon))
+                parts_key = tuple(parts_digests)
+            key = (
+                sample_key,
+                float(robustness_epsilon) + 0.0,
+                log_floor,
+                self._digest("alt", alt_arr),
+                self._digest("bg", bg_arr),
+                self._digest("sites", sites_arr),
+                self._digest("starts", starts_arr),
+                self._digest("stops", stops_arr),
+                self._digest("widx", w_idx),
+                parts_key,
+            )
+            cached = self.kept.get(key)
+        if cached is not None:
+            sums, flags, informative, extra = cached
         else:
             sums, flags, informative = self.builder(
                 likelihoods, observed, sites, samples, alt_probability, background_frequency, bin_starts, bin_stops,
@@ -380,17 +420,10 @@ class SharedEmissions:
                 extra = np.zeros((informative.shape[0], 0), dtype=np.int64)
             if parts is not None:
                 extra = extra[:, np.asarray(parts[2], dtype=np.int64)]
-            if sums.nbytes <= self.remaining:
-                self.remaining -= sums.nbytes
-                self.kept.append((
-                    sample_key, float(robustness_epsilon), log_floor,
-                    np.array(alt_probability, copy=True), np.array(bg_arr, copy=True),
-                    np.array(sites_arr, copy=True),
-                    np.array(bin_starts, copy=True), np.array(bin_stops, copy=True),
-                    np.array(w_idx, copy=True),
-                    None if parts is None else tuple(np.array(a, copy=True) for a in parts),
-                    sums, flags, informative, extra,
-                ))
+            entry_bytes = int(sums.nbytes + flags.nbytes + informative.nbytes + extra.nbytes)
+            if key is not None and entry_bytes <= self.remaining:
+                self.remaining -= entry_bytes
+                self.kept[key] = (sums, flags, informative, extra)
         self.served += 1
         design = 1.0 + extra * float(site_correlation)
         return sums / design[:, None, :], flags, informative

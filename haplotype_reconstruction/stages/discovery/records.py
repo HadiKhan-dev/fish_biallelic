@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from ...contracts.discovery import (
@@ -26,7 +30,6 @@ from ..record_support import (
     DataclassAdapter,
     TieSource,
     manifest_policy_and_ties,
-    path_stamp,
     require_header,
     validated_contig,
 )
@@ -100,9 +103,11 @@ def identities(
         json_digest([code, plain, policy]), contig, int(blocks), evidence_identity, observation_identity, map_identity,
         ties.reverse, ties.keep,
     )
-    cached = _IDENTITIES.get(key)
-    if cached is not None:
-        return dict(cached)
+    with _CACHE_LOCK:
+        cached = _IDENTITIES.get(key)
+        if cached is not None:
+            _IDENTITIES.move_to_end(key)
+            return cached
 
     def text(unit: tuple[str, int]) -> str:
         """The canonical text whose digest is the unit's Derivation(...).identity."""
@@ -129,13 +134,21 @@ def identities(
 
     # The plan identity binds evidence, observation, working genetic map, discovery parameters (including
     # BlockPartitionParameters), code, policy and ties — which uniquely determine block_spans and block count.
-    result = {PLAN: derive(("plan", 0)), **{block_key(i): derive(("block", i)) for i in range(blocks)}}
-    _IDENTITIES[key] = result
-    return dict(result)
+    result: Mapping[str, str] = MappingProxyType(
+        {PLAN: derive(("plan", 0)), **{block_key(i): derive(("block", i)) for i in range(blocks)}}
+    )
+    with _CACHE_LOCK:
+        _IDENTITIES[key] = result
+        _IDENTITIES.move_to_end(key)
+        if len(_IDENTITIES) > _IDENTITIES_MAX:
+            _IDENTITIES.popitem(last=False)
+    return result
 
 
-# Discovery identities per process, keyed by everything they derive from.
-_IDENTITIES: dict[tuple, dict[str, str]] = {}
+# Discovery identities per process, keyed by everything they derive from (bounded LRU).
+_IDENTITIES_MAX = 512
+_IDENTITIES: OrderedDict[tuple, Mapping[str, str]] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -196,11 +209,20 @@ class Reader:
         return UnexplainedCopyEstimate(math.fsum(unknowns), copies)
 
 
-# Discovery derivations whose every block this process has checked: (container path, its inode, plan identity).
-# Published records never change (containers are append-only; identities fix their content), so later readers of the
-# same derivation skip the per-block checks: every downstream product's reader rebuilds discovery's identity, and
-# re-checking ~10^3 blocks per read made a stage's input reads take tens of seconds.
-_CHECKED: set[tuple[str, int, str]] = set()
+# Discovery derivations whose every block this process has checked: (realpath, st_dev, st_ino, plan identity).
+# Published records never change (containers are append-only; identities fix their content), so keying on
+# (realpath, st_dev, st_ino, plan_id) rather than (size, mtime_ns) preserves the cache across downstream appends
+# while still invalidating if the container is replaced at the same path (L-27).
+_CHECKED_MAX = 4096
+_CHECKED: OrderedDict[tuple[str, int, int, int, str], None] = OrderedDict()
+
+
+def _checked_key(path: Any, plan_id: str, seq: int = -1) -> tuple[str, int, int, int, str] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.realpath(os.fspath(path)), st.st_dev, st.st_ino, seq, plan_id)
 
 
 def expected(
@@ -282,9 +304,14 @@ def result_reader(
     request = expected(store, manifest, product=product, contig=contig, stage=stage)
     file, count = store.contig(contig), request.blocks
     expected_identities = request.identities
-    checked = (file.path, path_stamp(file.path), expected_identities[PLAN])
-    if checked in _CHECKED:
-        return Reader(file, expected_identities, product, count)
+    plan_info = file.info(PLAN) if hasattr(file, "info") else None
+    plan_seq = -1 if plan_info is None else int(plan_info.seq)
+    checked = _checked_key(file.path, expected_identities[PLAN], plan_seq)
+    if checked is not None:
+        with _CACHE_LOCK:
+            if checked in _CHECKED:
+                _CHECKED.move_to_end(checked)
+                return Reader(file, expected_identities, product, count)
     # One pass over the plan and every block: each record's envelope is checked once, with its small metadata. Every
     # record is read before deciding, so a present record whose identity differs raises CheckpointMismatch even when
     # another is missing; a missing record leaves the domain incomplete. Use one index snapshot and
@@ -307,7 +334,16 @@ def result_reader(
         require_schema(block.payload, BlockAdapter.schema)
         if block.payload["block"] != index or block.payload["kind"] not in ("discovered", "uninformative"):
             raise InvariantError("discovery block completion has invalid metadata")
-    _CHECKED.add(checked)
+    if checked is not None:
+        after_info = file.info(PLAN) if hasattr(file, "info") else None
+        after_seq = -1 if after_info is None else int(after_info.seq)
+        checked_after = _checked_key(file.path, expected_identities[PLAN], after_seq)
+        if checked_after == checked:
+            with _CACHE_LOCK:
+                _CHECKED[checked] = None
+                _CHECKED.move_to_end(checked)
+                if len(_CHECKED) > _CHECKED_MAX:
+                    _CHECKED.popitem(last=False)
     return Reader(file, expected_identities, product, count)
 
 

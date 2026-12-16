@@ -93,12 +93,17 @@ _SIGNATURES = overload_table(
         "refinement.gains.candidate_gains": (
             "i16[2], list(i16[2]), WIN, i64[1], f64[3], f64[3], i64[1]*5, f64[3], f64[2]"
         ),
+        "refinement.gains.candidate_gains_indexed": (
+            "i16[2], list(i16[2]), WIN, i64[1], f64[3], i64[1], f64[3], i64[1]*7, f64[2]"
+        ),
         "refinement.gains.candidate_gains_lex": (
             "i16[2], list(i16[2]), WIN, i64[1], f64[3]*4, i64[1]*5, f64[3], f64[3], f64[2]"
         ),
+        "refinement.gains.candidate_gains_lex_indexed": (
+            "i16[2], list(i16[2]), WIN, i64[1], f64[3]*2, i64[1], f64[3]*2, i64[1]*7, f64[2]"
+        ),
         "refinement.gains.exchange_gains": "f64[2], f64[2], b",
         "refinement.gains.exchange_pairs": "i64",
-        "refinement.gains.item_dosages": "i16[2], list(i16[2]), i64[1], i64, i64[1], i64*3, i64[1], i64[1]",
         "refinement.gains.pair_index": "lit(1)|i64",
         "refinement.gains.transposition": "i64*3",
         "refinement.guard.canonical_sites": (
@@ -125,6 +130,10 @@ _SIGNATURES = overload_table(
             "i16[2], WIN, i64[1], f64[2], f64[2], i64[1], i64, i64",
             "i16[2], TUP5, i64[1]:ro, f64[2], f64[2], i64[1], i64, i64",
         ),
+        "refinement.messages.backward_chain_local": (
+            "i16[2], i64, WIN, i64[1], f64[2], i64[1], i64*2",
+            "i16[2], i64, TUP5, i64[1]:ro, f64[2], i64[1], i64*2",
+        ),
         "refinement.messages.clamp_reverse": "f64[3], f64[2]",
         "refinement.messages.clamp_reverse_lex": "f64[3], f64[3], f64[2]",
         "refinement.messages.forward_boundaries": (
@@ -134,6 +143,10 @@ _SIGNATURES = overload_table(
         "refinement.messages.forward_boundaries_lex": (
             "i16[2], WIN, i64[1], f64[2], f64[2], i64, i64",
             "i16[2], TUP5, i64[1]:ro, f64[2], f64[2], i64, i64",
+        ),
+        "refinement.messages.forward_boundaries_local": (
+            "i16[2], i64, WIN, i64[1], f64[2], i64*2",
+            "i16[2], i64, TUP5, i64[1]:ro, f64[2], i64*2",
         ),
         "refinement.messages.messages": (
             "i16[2], WIN, i64[1], i64, i64, f64[3], f64[3], f64[2], f64[2]",
@@ -152,14 +165,14 @@ _SIGNATURES = overload_table(
             "i16[2], WIN, i64[1], b[1], f64[3]*4, f64[2], f64[2], b, i64, i64",
             "i16[2], TUP5, i64[1]:ro, b[1], f64[3]*4, f64[2], f64[2], b, i64, i64",
         ),
-        "refinement.objective.pair_code7": "i64, i64",
+        "refinement.objective.pair_code7": ("i16, i16", "i64, i64"),
         "refinement.objective.pair_dosages": "i16[2]:?, i64[1], i64[1], i64, i64",
         "refinement.objective.score_direct": "i16[2], WIN, i64, i64",
         "refinement.objective.score_dosages": "i8[2], WIN, i64, i64",
         "refinement.objective.score_switches_direct": "i16[2], WIN, i64, i64",
         "refinement.objective.selected_alleles": (
-            "list(i16[2]), i64[1], i64[2]",
-            "list(i16[2]:ro), i64[1]:ro, i64[2]",
+            "list(i16[2]), i64[1], i64[2]:?",
+            "list(i16[2]:ro), i64[1]:ro, i64[2]:?",
         ),
         "refinement.objective.transition": "f64[1], f64, f64[1]",
         "refinement.objective.unordered_pairs": "i64",
@@ -186,10 +199,6 @@ _SIGNATURES = overload_table(
         ),
         "refinement.proposals._debit_core": "i64[1], i64*7",
         "refinement.proposals._dominance": "f64[2], f64, f64[2], f64, f64",
-        "refinement.proposals._dominance_multi_bin": (
-            "f64[1], f64[2], f64[2], f64, f64[2], f64[3], i64[1], i64[1], f64[2], f64*3"
-        ),
-        "refinement.proposals._dominance_one_bin": "f64[1], f64[2], f64, f64[2], i64[1], i64[1], f64[2], f64*3",
         "refinement.proposals._dominance_value": "f64[2], f64, f64[2], f64, f64",
         "refinement.proposals._extend": (
             "f64[2], f64[1], f64[3]:?, i64[1], i64, i64, i64[1], i64[1], f64, f64[2], f64[1]"
@@ -198,17 +207,12 @@ _SIGNATURES = overload_table(
         "refinement.proposals._focal_values": "f64[2], i64[1]",
         "refinement.proposals._join": "f64[2], f64[1], f64[2]",
         "refinement.proposals._multi_bin_background": "f64[2], f64[1], f64[3], i64[1], f64, f64[2]",
-        "refinement.proposals._one_bin_background": "f64[2], f64[1], f64[3]:?, i64[1]*4, f64, f64[2]",
         "refinement.proposals._parent": (
             "f64[2], i64[1], i64[1], f64[3], f64[2], f64, f64[1], f64[2], f64[1]*3, i64[1], f64[2], f64[2]"
         ),
-        "refinement.proposals._parent_alone": "f64[2], i64[1], i64[1], f64[3], f64[2], f64",
         "refinement.proposals._parent_floor": (
             "f64[1], f64[1], f64[2], f64[1], f64[2], f64[3], f64[2], f64[1], f64[2],"
             " f64, f64[1], f64[2], f64[2], f64[1]*5"
-        ),
-        "refinement.proposals._parent_one_bin": (
-            "f64[2], i64[1], i64[1], f64[3], f64[2], f64, f64[1], f64[2], f64[1]*3, i64[1], f64[2], f64[2], b"
         ),
         "refinement.proposals._restrict_unit": "i64[1], i64[1], i64, i64[1]",
         "refinement.proposals._restricted_programme": (
@@ -217,7 +221,6 @@ _SIGNATURES = overload_table(
         ),
         "refinement.proposals._row_maxima": "f64[3]:?, i64[2], i64[2]",
         "refinement.proposals._row_pairs": "i64, i64[1], i64, i64[1]*5",
-        "refinement.proposals._rows2": "f64[2], i64, i64",
         "refinement.proposals._rows3": "f64[3], lit(1)|i64, i64, i64",
         "refinement.proposals._safety": "f64*3",
         "refinement.proposals._same_parent_bounds": (
@@ -259,6 +262,7 @@ _SIGNATURES = overload_table(
         "refinement.seeded_search.unit_scores": "f64[4], i64[1]*5, TUP0, f64, f64",
         "refinement.seeded_search.value": "f64[4], i64[1], i64[1], TUP0, f64",
         "refinement.seeded_search.wishes": "f64[4], f64[3], i64[1]*7, f64, f64[2], f64[2], f64[3]",
+        "refinement.window._build_hazard_tree": "f64[1]:?",
         "refinement.window._fill_costs": tuple(
             f"{h}, f32[2], i64, ZI, i64, ZI, i64, i64, b" for h in _WIN_COST_HEADS
         ),
@@ -267,6 +271,11 @@ _SIGNATURES = overload_table(
         ),
         "refinement.window._fill_partial": tuple(
             f"{h}, f64[3], i64[1], i64, ZI, i64*3" for h in _WIN_LOG_HEADS
+        ),
+        "refinement.window._index_cost_samples": (
+            "f32[3], b[1], i64[1], i64[2]*2",
+            "f32[3]:ro, b[1]:ro, i64[1], i64[2]*2",
+            "f32[3]:ro, b[1], i64[1], i64[2]*2",
         ),
         "refinement.window._shift": "f64[3], f32[2], i64*4, b",
         "refinement.window.boundary_costs": (
@@ -322,6 +331,12 @@ def _acceptance_signatures() -> dict[str, tuple[tuple, ...]]:
             "refinement.acceptance._uncredited_switches": tuple(
                 f"i16[2], list(i16[2]), {w}, i64[1], i64*4, i64[1], i64, f64[1], f64[1], i64,"
                 f" f64[3], f64[3], {c}, f64[3], i64[1], b, f64[2], f64[2], i64[1], i64[1], Chain, Ahead, f64[1], b"
+                for w, c in _WIN_CHK_PAIRS
+            ),
+            "refinement.acceptance._pass_chunk_impl": tuple(
+                f"i16[2], i64[2], list(i16[2]), {w}, i64[1], i64*3, f64[2], f64[2], f64[3], f64[3],"
+                f" {c}, f64[3], f64[2], i64[1]*10, b, b, f64[1], Ahead, Chain, Chain, b[1],"
+                f" f64[3], f64[3], b, f64, b, b, TUP1, i64[1], b, i64, u64[2]"
                 for w, c in _WIN_CHK_PAIRS
             ),
             "refinement.acceptance.pass_chunk": tuple(

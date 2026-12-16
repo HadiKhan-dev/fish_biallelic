@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from concurrent.futures import CancelledError, Future
 from typing import Any, TypedDict
 
@@ -66,7 +67,7 @@ def completed_tasks(budget: CpuBudget, functions, label):
                 slots.finish(index)
             request.release()
 
-    queued = list(range(len(functions)))
+    queued = deque(range(len(functions)))
     running: dict[Future[Any], int] = {}
     yield from _drive_slots(slots, queued, running, reserve, execute, governor)
 
@@ -79,6 +80,17 @@ def _drive_slots(slots, queued, running, reserve, execute, governor):
     Daemon threads avoid an executor's unconditional interpreter-exit join.
     """
     pending = None
+    pending_released = 0
+    if not isinstance(queued, deque):
+        queued = deque(queued)
+    done_queue: deque[Future[Any]] = deque()
+    limit: int | None = None
+    need_publish = True
+    last_waiting: int | None = None
+
+    def _on_done(fut: Future[Any]) -> None:
+        done_queue.append(fut)
+        slots.event.set()
 
     def perform(future, index, request):
         if not future.set_running_or_notify_cancel():
@@ -93,37 +105,76 @@ def _drive_slots(slots, queued, running, reserve, execute, governor):
     try:
         while queued or running:
             slots.event.clear()
-            limit = slots.publish()
+            if limit is None or need_publish:
+                limit = slots.publish()
+                need_publish = False
             starting = []
-            slots.set_waiting(0)
+            if last_waiting != 0:
+                slots.set_waiting(0)
+                last_waiting = 0
             while queued and len(running) + len(starting) < limit:
-                if not slots.admit(queued[0]):
-                    slots.set_waiting(min(len(queued), max(1, limit - len(running) - len(starting))))
+                head = queued[0]
+                if not slots.admit(head):
                     break
                 if pending is None:
-                    pending = reserve(queued[0])
+                    pending = reserve(head)
                 if not pending.poll():
+                    pending_released = governor._released()
                     if running or starting:
-                        slots.finish(queued[0])
+                        slots.finish(head)
                         break
                     pending.wait()
-                starting.append((queued.pop(0), pending))
+                starting.append((queued.popleft(), pending))
                 pending = None
-            if queued and len(running) + len(starting) < limit:
-                slots.set_waiting(min(len(queued), max(0, limit - len(running) - len(starting))))
+            waiting_now = min(len(queued), max(0, limit - len(running) - len(starting))) if queued else 0
+            if waiting_now != last_waiting:
+                slots.set_waiting(waiting_now)
+                last_waiting = waiting_now
             for index, request in starting:
                 future: Future[Any] = Future()
-                future.add_done_callback(lambda _: slots.event.set())
                 running[future] = index
+                future.add_done_callback(_on_done)
                 threading.Thread(target=perform, args=(future, index, request), daemon=True).start()
-            done = [future for future in tuple(running) if future.done()]
-            if not done:
-                timeout = min(CPU_POLL_SECONDS, 0.025) if (queued and slots.budget.live) else CPU_POLL_SECONDS
+            if not done_queue:
                 with governor.suspended():
-                    slots.event.wait(timeout=timeout)
-                done = [future for future in tuple(running) if future.done()]
-            for future in done:
-                yield (running.pop(future), future.result())
+                    while not done_queue:
+                        slots.event.clear()
+                        can_admit = (
+                            queued
+                            and pending is None
+                            and len(running) < limit
+                            and slots.total_claimed < limit
+                            and len(slots.owners) < slots.workers
+                        )
+                        if done_queue or can_admit or (pending is not None and governor._released() != pending_released):
+                            break
+                        timeout = min(CPU_POLL_SECONDS, 0.025) if (queued and slots.budget.live) else CPU_POLL_SECONDS
+                        woke = slots.event.wait(timeout=timeout)
+                        if done_queue:
+                            break
+                        if queued:
+                            if slots.budget.live:
+                                new_limit = slots.publish()
+                                if new_limit != limit:
+                                    old_limit = limit
+                                    limit = new_limit
+                                    waiting_now = min(len(queued), max(0, limit - len(running)))
+                                    if waiting_now != last_waiting:
+                                        slots.set_waiting(waiting_now)
+                                        last_waiting = waiting_now
+                                    if new_limit > old_limit:
+                                        break
+                            if pending is not None and (governor._released() != pending_released or not woke):
+                                break
+                            if len(running) < limit and slots.total_claimed < limit and len(slots.owners) < slots.workers:
+                                break
+            else:
+                need_publish = bool(slots.budget.live)
+            while done_queue:
+                future = done_queue.popleft()
+                if future in running:
+                    need_publish = bool(slots.budget.live)
+                    yield (running.pop(future), future.result())
     except BaseException:
         slots.stopped.set()
         if pending is not None:
@@ -139,6 +190,14 @@ class _ThreadMapState(TypedDict):
     workers: int
     allowed: int
     error: BaseException | None
+
+
+def _restore_budget(budget: CpuBudget) -> None:
+    if thread_budget() is budget:
+        try:
+            budget.threads()
+        except CancelledError:
+            pass
 
 
 def one_thread_map(budget: CpuBudget, function, items, label):
@@ -157,20 +216,13 @@ def one_thread_map(budget: CpuBudget, function, items, label):
             ):
                 return [function(items[0])]
         finally:
-            if thread_budget() is budget:
-                try:
-                    budget.threads()
-                except CancelledError:
-                    pass
+            _restore_budget(budget)
     results = [None] * len(items)
     state: _ThreadMapState = dict(taken=0, finished=0, workers=0, allowed=1, error=None)
     changed = threading.Condition()
     governor = memory_governor()
     caller = held_context()
     depth, parent = (depth_below(caller), caller[0] if caller else 0)
-
-    def call(index):
-        return function(items[index])
 
     def work():
         presence = None
@@ -198,7 +250,7 @@ def one_thread_map(budget: CpuBudget, function, items, label):
                         index = state["taken"]
                         state["taken"] += 1
                     try:
-                        results[index] = call(index)
+                        results[index] = function(items[index])
                     except BaseException as error:
                         with changed:
                             if state["error"] is None:
@@ -229,6 +281,8 @@ def one_thread_map(budget: CpuBudget, function, items, label):
                 # Size workers for all unfinished items, including running calls, so queued work
                 # can start when the live share grows while a long call is still running.
                 while state["workers"] < min(state["allowed"], remaining):
+                    if len(started) > max(state["workers"], 1):
+                        started = [t for t in started if t.is_alive()]
                     thread = threading.Thread(target=work, daemon=True)
                     thread.start()
                     state["workers"] += 1
@@ -240,11 +294,7 @@ def one_thread_map(budget: CpuBudget, function, items, label):
     if state["error"] is None:
         for worker in started:
             worker.join()
-        if thread_budget() is budget:
-            try:
-                budget.threads()
-            except CancelledError:
-                pass
+        _restore_budget(budget)
     if state["error"] is not None:
         raise state["error"]
     return results

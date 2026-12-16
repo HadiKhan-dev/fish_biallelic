@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, NoReturn, Protocol, TypeVar
 
 from ...contracts.roles import require_schema
 from ...core.errors import SettingsError
@@ -19,6 +19,59 @@ from ...store.protocol import read_items, resume
 from ...store.store import CheckpointStore
 
 Product = TypeVar("Product", covariant=True)
+
+
+def _immutable(*_args: Any, **_kwargs: Any) -> NoReturn:
+    raise TypeError("bound run manifest is read-only; copy before mutating")
+
+
+class _FrozenList(list):
+    """Read-only list subclass preserving ``list``/JSON compatibility for frozen run manifests."""
+
+    __slots__ = ()
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _immutable
+    append = clear = extend = insert = pop = remove = reverse = sort = _immutable
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
+        return [copy.deepcopy(item, memo) for item in self]
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (list, ([list(x) if isinstance(x, _FrozenList) else dict(x) if isinstance(x, _FrozenDict) else x for x in self],))
+
+
+class _FrozenDict(dict):
+    """Read-only dict subclass preserving ``dict``/JSON compatibility with optional cached manifest digest."""
+
+    _is_frozen_manifest = True
+    _manifest_digest: str | None = None
+    _contig_set: frozenset[str] | None = None
+
+    __setitem__ = __delitem__ = __ior__ = _immutable
+    clear = pop = popitem = setdefault = update = _immutable
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[Any, Any]:
+        return {k: copy.deepcopy(v, memo) for k, v in self.items()}
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (dict, (_thaw_manifest(self),))
+
+
+def _thaw_manifest(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _thaw_manifest(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_thaw_manifest(v) for v in value]
+    return value
+
+
+def _freeze_manifest(value: Any) -> Any:
+    if isinstance(value, _FrozenDict) or isinstance(value, _FrozenList):
+        return value
+    if isinstance(value, dict):
+        return _FrozenDict((k, _freeze_manifest(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return _FrozenList(_freeze_manifest(v) for v in value)
+    return value
 
 
 class ProductReader(Protocol[Product]):
@@ -52,25 +105,28 @@ class ProductInputs:
         if manifest is None:
             raise SettingsError(f"{self.checkpoints}: run has not been initialized; use haplotypes init")
         require_schema(manifest, 1)
-        self._manifest = manifest
+        frozen = _freeze_manifest(manifest)
+        self._contigs = tuple(manifest.get("contigs", ()))
+        self._contig_set = frozenset(self._contigs)
+        if isinstance(frozen, _FrozenDict):
+            object.__setattr__(frozen, "_contig_set", self._contig_set)
+        self._manifest = frozen
 
     @property
     def manifest(self) -> dict[str, Any]:
-        """Return a private copy of the bound run manifest; callers cannot mutate reader state."""
-        return copy.deepcopy(self._manifest)
-
+        """Return a deeply read-only view of the bound run manifest without deepcopying (L-37)."""
+        return self._manifest
 
     @property
     def contigs(self) -> tuple[str, ...]:
         """The manifest's bound processing order, including contigs with no products yet."""
-        return tuple(self._manifest.get("contigs", ()))
-
+        return self._contigs
 
     def _file(self, contig: str | None) -> Any:
         if contig is None:
             return self._store.run
-        if contig not in self.contigs:
-            raise SettingsError(f"contig {contig!r} is not in the run manifest: {', '.join(self.contigs)}")
+        if contig not in self._contig_set:
+            raise SettingsError(f"contig {contig!r} is not in the run manifest: {', '.join(self._contigs)}")
         return self._store.contig(contig)
 
 

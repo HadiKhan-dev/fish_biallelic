@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -156,9 +157,28 @@ def manifest_policy_and_ties(manifest: Mapping[str, Any]) -> tuple[NumericalPoli
 
 def validated_contig(manifest: Mapping[str, Any], contig: str | None, stage: str) -> str:
     """Enforce consistent InputError for missing or unbound contigs across stage readers."""
-    if contig is None or contig not in manifest.get("contigs", ()):
+    if contig is None:
+        raise InputError(f"{stage} reader requires a bound contig")
+    contig_set = getattr(manifest, "_contig_set", None)
+    if contig_set is not None:
+        if contig not in contig_set:
+            raise InputError(f"{stage} reader requires a bound contig")
+        return contig
+    if contig not in manifest.get("contigs", ()):
         raise InputError(f"{stage} reader requires a bound contig")
     return contig
+
+
+def manifest_digest(manifest: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 of ``manifest``, cached in O(1) on deeply immutable frozen manifests (L-37)."""
+    if getattr(manifest, "_is_frozen_manifest", False):
+        cached = getattr(manifest, "_manifest_digest", None)
+        if cached is not None:
+            return cached
+        digest = json_digest(jsonable(dict(manifest)))
+        object.__setattr__(manifest, "_manifest_digest", digest)
+        return digest
+    return json_digest(jsonable(dict(manifest)))
 
 
 def require_header(
@@ -291,10 +311,11 @@ class DerivationCache[T]:
     per-key compute locks so concurrent contig derivations never serialize on one global lock.
     """
 
-    def __init__(self, *, require_fixed: bool = True) -> None:
+    def __init__(self, *, require_fixed: bool = True, maxsize: int = 4096) -> None:
         self._require_fixed = bool(require_fixed)
+        self._maxsize = max(1, int(maxsize))
         self._guard = threading.Lock()
-        self._values: dict[tuple[Any, ...], T] = {}
+        self._values: OrderedDict[tuple[Any, ...], T] = OrderedDict()
         self._locks: dict[tuple[Any, ...], threading.Lock] = {}
         self._generation = 0
 
@@ -321,7 +342,7 @@ class DerivationCache[T]:
             gen = self._generation
         key = (
             store_binding(store, contig, contigs=contigs),
-            json_digest(jsonable(dict(manifest))),
+            manifest_digest(manifest),
             *scope,
             *extra,
         )
@@ -329,6 +350,7 @@ class DerivationCache[T]:
             if self._generation != gen:
                 return compute()
             if key in self._values:
+                self._values.move_to_end(key)
                 return self._values[key]
             lock = self._locks.setdefault(key, threading.Lock())
         with lock:
@@ -336,10 +358,17 @@ class DerivationCache[T]:
                 if self._generation != gen:
                     return compute()
                 if key in self._values:
+                    self._values.move_to_end(key)
                     return self._values[key]
             value = compute()
             if value is not None:
                 with self._guard:
                     if self._generation == gen:
                         self._values[key] = value
+                        self._values.move_to_end(key)
+                        while len(self._values) > self._maxsize:
+                            old_key, _ = self._values.popitem(last=False)
+                            old_lock = self._locks.get(old_key)
+                            if old_lock is not None and not old_lock.locked():
+                                self._locks.pop(old_key, None)
             return value

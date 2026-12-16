@@ -31,18 +31,13 @@ from ...science.discovery.parameters import PROBABILITY_BAND, DiscoveryParameter
 from ...science.discovery.release import DiscoveredBlock
 from ...science.discovery.run import BlockEvidence, discover_block
 from ...store.container import CheckpointFile
-from ...store.protocol import claim, mark_complete, publish, publish_many, resume
+from ...store.protocol import mark_complete, publish, publish_many, resume
+from ..context import StageRun
 from ..framework import (
-    ALL_CORES,
-    Expansion,
-    RecordKey,
-    ResourceRequest,
-    Task,
-    TaskKey,
-    close_progress,
-    discovery_block_bytes,
-    unit_progress,
+    ALL_CORES, Expansion, RecordKey, ResourceRequest, Task, TaskKey,
+    claim_with_progress, close_progress, discovery_block_bytes, record_keys, require_record, unit_progress,
 )
+from ..inputs.products import required_product, task_inputs
 from .records import PLAN, BlockAdapter, PlanAdapter, block_key, diagnostic_key
 
 __all__ = [
@@ -100,6 +95,61 @@ def publish_plan(file: CheckpointFile, identity: str, block_spans: np.ndarray) -
     return blocks
 
 
+def _block_team(threads: int):
+    """Refresh the task's live share inside an engine worker, else use the explicit thread count."""
+    from ...engine.cpu import pool_seat, share_reader, thread_budget
+
+    return share_reader() if (thread_budget() is not None or pool_seat() is not None) else max(1, int(threads))
+
+
+def _discover_block_entries(
+    evidence: BlockEvidence,
+    key: str,
+    identity: str,
+    parameters: DiscoveryParameters,
+    adapter: BlockAdapter,
+    *,
+    outlier_rate: float,
+    bin_reset: float,
+    intervals: np.ndarray | None,
+    allele_misread: float,
+    ties: TieSettings,
+    diagnostics: DiagnosticOptions,
+    team,
+    progress,
+) -> tuple[DiscoveredBlock | None, tuple[tuple[str, str, object], tuple[str, str, object]]]:
+    collector = BlockDiagnostics(diagnostics)
+    wall, cpu = time.perf_counter(), time.process_time()
+    result = discover_block(
+        evidence,
+        parameters,
+        outlier_rate=outlier_rate,
+        bin_reset=bin_reset,
+        intervals=intervals,
+        allele_misread=allele_misread,
+        reverse=ties.reverse,
+        keep=ties.keep,
+        diagnostics=collector,
+        threads=team,
+        map_work=threaded_each,
+        progress=progress,
+    )
+    measured = replace(
+        collector.snapshot(), wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu
+    )
+    block_record = adapter.encode(
+        DiscoveryBlockResult(
+            block=evidence.block,
+            kind="uninformative" if result is None else "discovered",
+            result=result,
+        )
+    )
+    return result, (
+        (diagnostic_key(evidence.block), identity, {"schema": 1, **asdict(measured)}),
+        (key, identity, block_record),
+    )
+
+
 def execute_block(
     file: CheckpointFile,
     identity: str,
@@ -121,54 +171,25 @@ def execute_block(
     (science.discovery.run.block_intervals), the panel score's copying model."""
     key = block_key(evidence.block)
     adapter = BlockAdapter()
-    with claim(file, key, identity, blocking=False) as needed:
-        if not needed:
-            record = resume(file, key, identity)
-            if record is None:
-                raise InvariantError("completed discovery claim has no record")
-            return adapter.decode(record.payload).result if return_result else None
-        collector = BlockDiagnostics(diagnostics)
-        # A long block snapshots its search at expansion boundaries (store.progress), so that a stopped run resumes
-        # inside it; the progress is removed once the block record is published.
-        progress = unit_progress(file, key, identity)
-        wall, cpu = time.perf_counter(), time.process_time()
-        # Refresh the task's live share at numerical and candidate-map boundaries when inside an engine worker.
-        from ...engine.cpu import pool_seat, share_reader, thread_budget
+    staged: list[tuple[tuple[str, str, object], tuple[str, str, object]]] = []
 
-        team = share_reader() if (thread_budget() is not None or pool_seat() is not None) else max(1, int(threads))
-        result = discover_block(
-            evidence,
-            parameters,
-            outlier_rate=outlier_rate, bin_reset=bin_reset, intervals=intervals, allele_misread=allele_misread,
-            reverse=ties.reverse,
-            keep=ties.keep,
-            diagnostics=collector,
-            threads=team,
-            map_work=threaded_each,
-            progress=progress,
+    def _load() -> DiscoveredBlock | None:
+        payload = require_record(file, key, identity, error="completed discovery claim has no record")
+        return adapter.decode(payload).result if return_result else None
+
+    def _compute(progress) -> DiscoveredBlock | None:
+        result, entries = _discover_block_entries(
+            evidence, key, identity, parameters, adapter,
+            outlier_rate=outlier_rate, bin_reset=bin_reset, intervals=intervals,
+            allele_misread=allele_misread, ties=ties, diagnostics=diagnostics,
+            team=_block_team(threads), progress=progress,
         )
-        measured = replace(
-            collector.snapshot(), wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu
-        )
-        publish_many(
-            file,
-            (
-                (diagnostic_key(evidence.block), identity, {"schema": 1, **asdict(measured)}),
-                (
-                    key,
-                    identity,
-                    adapter.encode(
-                        DiscoveryBlockResult(
-                            block=evidence.block,
-                            kind="uninformative" if result is None else "discovered",
-                            result=result,
-                        )
-                    ),
-                ),
-            ),
-        )
-        close_progress(progress)
+        staged.append(entries)
         return result if return_result else None
+
+    return claim_with_progress(
+        file, key, identity, load=_load, compute=_compute, save=lambda _: publish_many(file, staged.pop())
+    )
 
 
 def execute_block_batch(
@@ -187,13 +208,11 @@ def execute_block_batch(
     return_results: bool = True,
 ) -> tuple[DiscoveredBlock | None, ...]:
     """Resume or compute a chunk of blocks and publish all new diagnostic + block records in one atomic batch."""
-    from ...engine.cpu import pool_seat, share_reader, thread_budget
-
     adapter = BlockAdapter()
     results: list[DiscoveredBlock | None] = []
     pending_records: list[tuple[str, str, object]] = []
     pending_progress = []
-    team = share_reader() if (thread_budget() is not None or pool_seat() is not None) else max(1, int(threads))
+    team = _block_team(threads)
     for identity, evidence, br, iv in zip(identities, evidences, bin_resets, intervals, strict=True):
         key = block_key(evidence.block)
         existing = resume(file, key, identity)
@@ -201,40 +220,14 @@ def execute_block_batch(
             if return_results:
                 results.append(adapter.decode(existing.payload).result)
             continue
-        collector = BlockDiagnostics(diagnostics)
         progress = unit_progress(file, key, identity)
-        wall, cpu = time.perf_counter(), time.process_time()
-        result = discover_block(
-            evidence,
-            parameters,
-            outlier_rate=outlier_rate,
-            bin_reset=float(br),
-            intervals=iv,
-            allele_misread=allele_misread,
-            reverse=ties.reverse,
-            keep=ties.keep,
-            diagnostics=collector,
-            threads=team,
-            map_work=threaded_each,
-            progress=progress,
+        result, entries = _discover_block_entries(
+            evidence, key, identity, parameters, adapter,
+            outlier_rate=outlier_rate, bin_reset=float(br), intervals=iv,
+            allele_misread=allele_misread, ties=ties, diagnostics=diagnostics,
+            team=team, progress=progress,
         )
-        measured = replace(
-            collector.snapshot(), wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu
-        )
-        pending_records.append((diagnostic_key(evidence.block), identity, {"schema": 1, **asdict(measured)}))
-        pending_records.append(
-            (
-                key,
-                identity,
-                adapter.encode(
-                    DiscoveryBlockResult(
-                        block=evidence.block,
-                        kind="uninformative" if result is None else "discovered",
-                        result=result,
-                    )
-                ),
-            )
-        )
+        pending_records.extend(entries)
         pending_progress.append(progress)
         if return_results:
             results.append(result)
@@ -314,116 +307,64 @@ def discovery_tasks(
         if n_blocks > max(16, 4 * max(1, planned_threads))
         else 1
     )
-    if chunk_size == 1:
-        for block in blocks:
-            key = TaskKey("discovery", "block", contig, str(block.block))
-            derivation = identities[block_key(block.block)]
-            block_tasks.append(key)
-            tasks.append(
-                Task(
-                    key,
-                    execute_block,
-                    (file, derivation, block, parameters),
-                    kwargs=dict(
-                        ties=ties,
-                        diagnostics=diagnostics,
-                        outlier_rate=outlier_rate,
-                        allele_misread=allele_misread,
-                        bin_reset=float(bin_resets[block.block]),
-                        intervals=intervals[block.block],
-                        return_result=False,
-                    ),
-                    depends_on=(plan_key,),
-                    inputs=(RecordKey(contig, "evidence"), RecordKey(contig, PLAN)),
-                    outputs=(RecordKey(contig, block_key(block.block)), RecordKey(contig, diagnostic_key(block.block))),
-                    resources=ResourceRequest(
-                        1,
-                        max_cores,
-                        block_task_bytes(block, parameters, founders=estimated_founders, threads=planned_threads),
-                        cost=float(max(1, int(np.count_nonzero(block.kept)))),
-                        width=max(1, int(planned_threads)),
-                    ),
-                    affinity=None,
-                    thread_argument="threads",
-                )
+    shared_kwargs = dict(ties=ties, diagnostics=diagnostics, outlier_rate=outlier_rate, allele_misread=allele_misread)
+    block_inputs = record_keys(contig, ("evidence", PLAN))
+    for start in range(0, n_blocks, chunk_size):
+        chunk = tuple(blocks[start : start + chunk_size])
+        single = chunk_size == 1
+        unit = str(chunk[0].block) if single else f"{chunk[0].block}-{chunk[-1].block}"
+        key = TaskKey("discovery", "block", contig, unit)
+        block_tasks.append(key)
+        if single:
+            block = chunk[0]
+            fn, args = execute_block, (file, identities[block_key(block.block)], block, parameters)
+            extra = dict(bin_reset=float(bin_resets[block.block]), intervals=intervals[block.block], return_result=False)
+        else:
+            fn = execute_block_batch
+            args = (file, tuple(identities[block_key(b.block)] for b in chunk), chunk, parameters)
+            extra = dict(
+                bin_resets=tuple(float(bin_resets[b.block]) for b in chunk),
+                intervals=tuple(intervals[b.block] for b in chunk),
+                return_results=False,
             )
-    else:
-        for start in range(0, n_blocks, chunk_size):
-            chunk = tuple(blocks[start : start + chunk_size])
-            key = TaskKey("discovery", "block", contig, f"{chunk[0].block}-{chunk[-1].block}")
-            chunk_ids = tuple(identities[block_key(b.block)] for b in chunk)
-            chunk_resets = tuple(float(bin_resets[b.block]) for b in chunk)
-            chunk_intervals = tuple(intervals[b.block] for b in chunk)
-            chunk_outputs = tuple(
-                rec
-                for b in chunk
-                for rec in (RecordKey(contig, block_key(b.block)), RecordKey(contig, diagnostic_key(b.block)))
+        outputs = record_keys(contig, [name for b in chunk for name in (block_key(b.block), diagnostic_key(b.block))])
+        tasks.append(
+            Task(
+                key, fn, args, kwargs={**shared_kwargs, **extra}, depends_on=(plan_key,),
+                inputs=block_inputs, outputs=outputs,
+                resources=ResourceRequest(
+                    1, max_cores,
+                    max(block_task_bytes(b, parameters, founders=estimated_founders, threads=planned_threads) for b in chunk),
+                    cost=float(sum(max(1, int(np.count_nonzero(b.kept))) for b in chunk)),
+                    width=max(1, int(planned_threads)),
+                ),
+                affinity=None, thread_argument="threads",
             )
-            block_tasks.append(key)
-            tasks.append(
-                Task(
-                    key,
-                    execute_block_batch,
-                    (file, chunk_ids, chunk, parameters),
-                    kwargs=dict(
-                        ties=ties,
-                        diagnostics=diagnostics,
-                        outlier_rate=outlier_rate,
-                        allele_misread=allele_misread,
-                        bin_resets=chunk_resets,
-                        intervals=chunk_intervals,
-                        return_results=False,
-                    ),
-                    depends_on=(plan_key,),
-                    inputs=(RecordKey(contig, "evidence"), RecordKey(contig, PLAN)),
-                    outputs=chunk_outputs,
-                    resources=ResourceRequest(
-                        1,
-                        max_cores,
-                        max(
-                            block_task_bytes(b, parameters, founders=estimated_founders, threads=planned_threads)
-                            for b in chunk
-                        ),
-                        cost=float(sum(max(1, int(np.count_nonzero(b.kept))) for b in chunk)),
-                        width=max(1, int(planned_threads)),
-                    ),
-                    affinity=None,
-                    thread_argument="threads",
-                )
-            )
+        )
     tasks.append(
         Task(
             TaskKey("discovery", "complete", contig),
             complete_contig_receipt,
-            (file, contig, identities),
+            (file, contig, dict(identities)),
             depends_on=tuple(block_tasks) or (plan_key,),
-            inputs=tuple(RecordKey(contig, key) for key in identities),
+            inputs=record_keys(contig, tuple(identities)),
             affinity=contig,
         )
     )
     return tuple(tasks)
 
 
-from ..inputs.products import task_inputs, required_product
-from ..context import StageRun
-
-
 def run(
     root: str, contig: str, resolved: ResolvedConfiguration, maps: GeneticMapSet, ties: TieSettings, *, cores: int = 1
 ) -> Expansion:
     """Expand a contig into discovery's plan, independent block tasks and checked gather."""
-    from ...engine.graph import Expansion
     from ...science.discovery.blocks import partition_blocks
     from ...science.discovery.run import bin_reset, block_evidence
-    from ..discovery.tasks import discovery_tasks
     from ..evidence import records
     from ..relatedness.working_map import working_maps
+    from . import records as discovery_records
 
     reader, store = task_inputs(root)
-    from ..discovery import records as discovery_records
-    from ..discovery.tasks import complete_contig_receipt
-    from ..framework import RecordKey, Task, TaskKey
-
     # A contig with a checked plan and every block published under the expected identities needs only
     # its completion step. Expanding it would schedule one resume task per block, decoding stored results
     # only to return them. No completion marker substitutes for the envelope checks.
@@ -436,7 +377,7 @@ def run(
                 TaskKey("discovery", "complete", contig),
                 complete_contig_receipt,
                 (store.contig(contig), contig, identities),
-                inputs=tuple(RecordKey(contig, key) for key in identities),
+                inputs=record_keys(contig, tuple(identities)),
                 affinity=contig,
             ),
         )

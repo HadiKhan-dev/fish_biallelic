@@ -1,6 +1,6 @@
 """LS11: round winner, same-panel representative, climb stop and round backstop (docs/methods/selection.md#ls11).
 
-Spec: check the count-dependent round backstop (round_backstop_base + round_backstop_per_founder x K); rank trial
+Spec: check the count-dependent round backstop (round_backstop_base + round_backstop_per_founder x ceil(log2(max(2, K)))); rank trial
 objectives in tie classes with count, content and trial-order secondary rules; choose a stable same-panel proposal
 representative (KIND_ORDER drop, merge, add); stop unless the winner improves the incumbent by more than the decision
 tolerance.
@@ -26,7 +26,7 @@ def _case(seed, k=3, n=30, length=16, depth=4.0):
 
 def test_round_backstop_is_count_dependent_and_reported():
     config = PathSearchParameters()
-    assert [config.round_backstop(k) for k in (1, 3, 30)] == [12, 16, 70]  # documented 10 + 2K
+    assert [config.round_backstop(k) for k in (1, 3, 30)] == [10, 12, 18]  # documented 8 + 2*ceil(log2(max(2, K)))
     d, _rng = _case(0)
     zero = PathSearchParameters(round_backstop_base=0, round_backstop_per_founder=0)
     outcome = search_panel(d["founders"], d["founders"], d["prepared"], zero, reverse=False)

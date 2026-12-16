@@ -9,12 +9,17 @@ the refit budget. The same-panel kind representative is not convention-reversed.
 Whole-search reuse excludes the incumbent from its key. Packed
 memos are scientific state: fresh and restored fits can carry different posterior
 last bits, so hit order and completion precedence must be retained exactly.
-The context-coded screen is quartic when context founders scale with K; uncertified
-merge-code matching work is bounded by a constant number of cubic solves per round.
+With F = Theta(K) context founders, each round's context-coded screen stays within O(K^3 L + N L K^3)
+(dominator-based certificates O(K^3), pivot-witness start deduplication O(K^3), binary-insertion merge
+canonicalisation O(K^3 L), run-list dense content ranks O(K^2 L log K + K^2 log K), and a constant number of cubic
+exact-code solves per round). Batched-halving rounds (never splitting a tie class) paired with the O(log K)
+round backstop keep the whole search O((K^3 L + N L K^3) log K) in the worst case.
 """
 
 from __future__ import annotations
 
+import bisect
+import functools
 import hashlib
 import itertools
 import math
@@ -30,9 +35,10 @@ from ...core.errors import InvariantError
 from ...core.progress import Progress
 from ...core.ties import TieCounter, census, census_enabled, fixed_policy, improves, tie_classes
 from .diagnostics import CensusSink
-from .fit import PathFit, canonical, fit_fixed, fit_posteriors, unique_rows
+from .fit import PathFit, _batch_halve_size, canonical, fit_fixed, fit_posteriors, unique_rows
 from .objective import ContextFounders, ContextScreen, coded_regularizer, regularizer, selection_objective
 from .parameters import (
+    BATCH_START_ROUND,
     CONSENSUS_CENSUS_WINDOW,
     CONSENSUS_TIE,
     DECISION_MOTION,
@@ -65,16 +71,212 @@ def _panel_packed_key(panel: np.ndarray) -> tuple[str, tuple[int, ...], bytes]:
     return "r", panel.shape, np.ascontiguousarray(panel).tobytes()
 
 
+def _sorted_binary_row_keys(panel: np.ndarray) -> tuple[list[bytes], dict[bytes, int]] | None:
+    """Packed lexicographic row keys and index map when ``panel`` is non-empty, binary 0/1, and strictly sorted."""
+    k, length = panel.shape
+    if k == 0 or length == 0 or int(panel.min()) < 0 or int(panel.max()) > 1:
+        return None
+    keys = [row.tobytes() for row in np.packbits(panel.astype(np.uint8, copy=False), axis=1)]
+    if any(keys[r] >= keys[r + 1] for r in range(k - 1)):
+        return None
+    return keys, {key: r for r, key in enumerate(keys)}
+
+
+def _dense_ranks(keys: list) -> list[int]:
+    """Order-preserving dense integer ranks (equal keys receive the same rank, preserving reversal and tie order)."""
+    n = len(keys)
+    order = sorted(range(n), key=keys.__getitem__)
+    ranks = [0] * n
+    for pos in range(1, n):
+        cur, prev = order[pos], order[pos - 1]
+        ranks[cur] = ranks[prev] + (1 if keys[cur] != keys[prev] else 0)
+    return ranks
+
+
+def _msd_bytes_ranks(items: list[bytes]) -> list[int]:
+    """Order-preserving dense integer ranks of equal-length byte strings in O(n * width) worst-case time."""
+    n = len(items)
+    if n <= 1:
+        return [0] * n
+    width = len(items[0])
+    buckets: list[list[int]] = [[] for _ in range(256)]
+    order: list[int] = []
+    stack: list[tuple[list[int], int]] = [(list(range(n)), 0)]
+    while stack:
+        group, pos = stack.pop()
+        while pos < width and len(group) > 1:
+            first_b = items[group[0]][pos]
+            if all(items[idx][pos] == first_b for idx in group):
+                pos += 1
+            else:
+                break
+        if len(group) == 1 or pos >= width:
+            order.extend(group)
+            continue
+        for idx in group:
+            buckets[items[idx][pos]].append(idx)
+        # At most n - 1 splits scan all 256 buckets, keeping total work O(n * width).
+        for b in range(255, -1, -1):
+            if buckets[b]:
+                stack.append((buckets[b], pos + 1))
+                buckets[b] = []
+    ranks = [0] * n
+    for pos in range(1, n):
+        cur, prev = order[pos], order[pos - 1]
+        ranks[cur] = ranks[prev] + (1 if items[cur] != items[prev] else 0)
+    return ranks
+
+
+def _merge_panel_ranks(panel: np.ndarray, merges: list) -> list[int]:
+    """Exact dense lexicographic ranks of ``merges[m][0].tobytes()`` in O(M L log M + M log M) = O(K^2 L log K).
+
+    Ranks the ``<= K + M`` distinct binary rows once, then encodes each merge panel as ``<= 5`` contiguous slices of
+    the strictly sorted ``panel`` plus an optional singleton consensus row so pairwise comparison runs in O(1) time.
+    Falls back to ``_dense_ranks`` on non-binary, unsorted, empty, or non-standard panels."""
+    m_count = len(merges)
+    if m_count <= 1:
+        return [0] * m_count
+    panel = np.asarray(panel)
+    sorted_info = _sorted_binary_row_keys(panel)
+    if sorted_info is None:
+        return _dense_ranks([merges[m][0].tobytes() for m in range(m_count)])
+    k, length = panel.shape
+    s_keys, row_index = sorted_info
+    cons_arr = np.asarray([merges[m][2][2] for m in range(m_count)])
+    if cons_arr.shape != (m_count, length) or int(cons_arr.min()) < 0 or int(cons_arr.max()) > 1:
+        return _dense_ranks([merges[m][0].tobytes() for m in range(m_count)])
+    cons_keys = [row.tobytes() for row in np.packbits(cons_arr.astype(np.uint8, copy=False), axis=1)]
+    all_keys = sorted(set(s_keys).union(cons_keys))
+    key_rank = {key: r for r, key in enumerate(all_keys)}
+    s_rank = [key_rank[key] for key in s_keys]
+    runs: list[tuple[tuple[int, int], ...]] = []
+    for m in range(m_count):
+        mp = merges[m][0]
+        i, j = int(merges[m][2][0]), int(merges[m][2][1])
+        if not (0 <= i < j < k):
+            return _dense_ranks([merges[t][0].tobytes() for t in range(m_count)])
+        ckey = cons_keys[m]
+        cr = key_rank[ckey]
+        hit = row_index.get(ckey)
+        base_runs: list[tuple[int, int]] = []
+        if i > 0:
+            base_runs.append((0, i))
+        if i + 1 < j:
+            base_runs.append((i + 1, j))
+        if j + 1 < k:
+            base_runs.append((j + 1, k))
+        if hit is not None and hit != i and hit != j:
+            if len(mp) != k - 2:
+                return _dense_ranks([merges[t][0].tobytes() for t in range(m_count)])
+            runs.append(tuple(base_runs))
+        else:
+            if len(mp) != k - 1:
+                return _dense_ranks([merges[t][0].tobytes() for t in range(m_count)])
+            ins = bisect.bisect_left(s_rank, cr)
+            out_runs: list[tuple[int, int]] = []
+            inserted = False
+            for lo, hi in base_runs:
+                if not inserted and ins <= lo:
+                    out_runs.append((-1, cr))
+                    inserted = True
+                if not inserted and lo < ins < hi:
+                    out_runs.append((lo, ins))
+                    out_runs.append((-1, cr))
+                    out_runs.append((ins, hi))
+                    inserted = True
+                else:
+                    out_runs.append((lo, hi))
+            if not inserted:
+                out_runs.append((-1, cr))
+            runs.append(tuple(out_runs))
+
+    def _cmp(a: int, b: int) -> int:
+        ra, rb = runs[a], runs[b]
+        ia = ib = oa = ob = 0
+        na, nb = len(ra), len(rb)
+        while ia < na and ib < nb:
+            alo, ahi = ra[ia]
+            blo, bhi = rb[ib]
+            if alo == -1:
+                if blo == -1:
+                    if ahi != bhi:
+                        return -1 if ahi < bhi else 1
+                    ia += 1
+                    ib += 1
+                else:
+                    vb = s_rank[blo + ob]
+                    if ahi != vb:
+                        return -1 if ahi < vb else 1
+                    ia += 1
+                    ob += 1
+                    if blo + ob == bhi:
+                        ib += 1
+                        ob = 0
+            elif blo == -1:
+                va = s_rank[alo + oa]
+                if va != bhi:
+                    return -1 if va < bhi else 1
+                ib += 1
+                oa += 1
+                if alo + oa == ahi:
+                    ia += 1
+                    oa = 0
+            else:
+                ca = alo + oa
+                cb = blo + ob
+                if ca == cb:
+                    step = min(ahi - ca, bhi - cb)
+                    oa += step
+                    ob += step
+                    if alo + oa == ahi:
+                        ia += 1
+                        oa = 0
+                    if blo + ob == bhi:
+                        ib += 1
+                        ob = 0
+                else:
+                    return -1 if ca < cb else 1
+        if ia < na:
+            return 1
+        if ib < nb:
+            return -1
+        return 0
+
+    order = sorted(range(m_count), key=functools.cmp_to_key(_cmp))
+    ranks = [0] * m_count
+    for pos in range(1, m_count):
+        cur, prev = order[pos], order[pos - 1]
+        ranks[cur] = ranks[prev] + (1 if _cmp(prev, cur) != 0 else 0)
+    return ranks
+
+
+def _freq_close(
+    other: np.ndarray, opos: int, opiv: float, frequencies: np.ndarray, pivot: int, piv: float, shape: tuple[int, ...]
+) -> bool:
+    """Sound O(1) single-pivot witness rejection before the exact L_inf <= PROPOSAL_FREQUENCY_TIE check."""
+    if other.shape != shape:
+        return False
+    eps = PROPOSAL_FREQUENCY_TIE
+    if pivot >= 0 and abs(piv - float(other[pivot])) > eps:
+        return False
+    if opos >= 0 and abs(float(frequencies[opos]) - opiv) > eps:
+        return False
+    return bool(np.max(np.abs(other - frequencies)) <= eps)
+
+
 class _Starts:
     """Distinct (panel, frequencies) starts: the same panel bytes with frequencies equal up to
     PROPOSAL_FREQUENCY_TIE is one start (the first one generated is kept). Uses an exact spatial
-    grid of width 2 * PROPOSAL_FREQUENCY_TIE on the leading frequency coordinates so duplicate checks
-    stay O(1) amortized instead of O(M) per shared panel."""
+    grid of width 2 * PROPOSAL_FREQUENCY_TIE on the leading frequency coordinates plus a sound O(1)
+    single-pivot coordinate witness before the exact L_inf check, keeping worst-case proposal
+    deduplication O(K^3) even when leading coordinates collide."""
 
     _STEP = 2.0 * PROPOSAL_FREQUENCY_TIE
 
     def __init__(self):
-        self.by_panel: dict[tuple[str, tuple[int, ...], bytes], dict[tuple[int, ...], list[np.ndarray]]] = {}
+        self.by_panel: dict[
+            tuple[str, tuple[int, ...], bytes], dict[tuple[int, ...], list[tuple[np.ndarray, int, float]]]
+        ] = {}
 
     def _bucket(self, frequencies: np.ndarray) -> tuple[int, ...] | None:
         n = len(frequencies)
@@ -92,18 +294,21 @@ class _Starts:
             return None
         return (b0, math.floor(f1 / step))
 
-    def add(self, panel, frequencies) -> bool:
-        """Record a start; False when an equal one was recorded before."""
+    def add(self, panel, frequencies, pivot: int = -1) -> bool:
+        """Record a start; False when an equal one was recorded before. ``pivot`` is an optional
+        bumped-coordinate index (or -1) used as a sound O(1) witness before the exact L_inf test."""
         frequencies = np.asarray(frequencies, dtype=np.float64)
+        shape = frequencies.shape
+        piv = float(frequencies[pivot]) if pivot >= 0 else 0.0
         buckets = self.by_panel.setdefault(_panel_packed_key(panel), {})
         bucket = self._bucket(frequencies)
         if bucket is None:
             # Non-finite fallback: check every bucket for this panel.
             for group in buckets.values():
-                for other in group:
-                    if other.shape == frequencies.shape and np.max(np.abs(other - frequencies)) <= PROPOSAL_FREQUENCY_TIE:
+                for other, opos, opiv in group:
+                    if _freq_close(other, opos, opiv, frequencies, pivot, piv, shape):
                         return False
-            buckets.setdefault((-1, -1, -1), []).append(frequencies)
+            buckets.setdefault((-1, -1, -1), []).append((frequencies, pivot, piv))
             return True
         if len(bucket) == 0:
             neighbors = ((),)
@@ -127,10 +332,10 @@ class _Starts:
             group = buckets.get(nb)
             if group is None:
                 continue
-            for other in group:
-                if other.shape == frequencies.shape and np.max(np.abs(other - frequencies)) <= PROPOSAL_FREQUENCY_TIE:
+            for other, opos, opiv in group:
+                if _freq_close(other, opos, opiv, frequencies, pivot, piv, shape):
                     return False
-        buckets.setdefault(bucket, []).append(frequencies)
+        buckets.setdefault(bucket, []).append((frequencies, pivot, piv))
         return True
 
 
@@ -167,20 +372,25 @@ def proposals(
     consensus band decisions (kind "ls.consensus.band": one per merge, inside the tie when some
     site's probability lies within the band); ``census_key`` records the sites near 1/2.
     """
-    panel, f = fit.panel, fit.frequencies
+    panel = np.ascontiguousarray(fit.panel, dtype=np.int64)
+    f = np.asarray(fit.frequencies, dtype=np.float64)
     seen = _Starts()
     seen.add(panel, f)
     collect = census_key is not None and census_enabled(sink=census_sink)
     if len(panel) > 1:
         assert fit.occupancy is not None and fit.allele_probability is not None
+        sorted_info = _sorted_binary_row_keys(panel)
         for i in range(len(panel)):
-            p, q = canonical(np.delete(panel, i, axis=0), np.delete(f, i))
+            if sorted_info is not None:
+                p, q = np.delete(panel, i, axis=0), np.delete(f, i)
+                q = q / q.sum()
+            else:
+                p, q = canonical(np.delete(panel, i, axis=0), np.delete(f, i))
             if seen.add(p, q):
                 yield "drop", p, q, i
         # The consensus is only an initialisation; the same model refits it.
         for i in range(len(panel)):
             for j in range(i + 1, len(panel)):
-                p, q = np.delete(panel, j, axis=0), np.delete(f, j)
                 weight = fit.occupancy[i] + fit.occupancy[j]
                 mean = np.divide(
                     fit.occupancy[i] * fit.allele_probability[i] + fit.occupancy[j] * fit.allele_probability[j],
@@ -188,7 +398,7 @@ def proposals(
                     out=np.full(panel.shape[1], 0.5),
                     where=weight > 0,
                 )
-                p[i] = merge_consensus(panel[i], mean, panel[j], reverse=reverse)
+                consensus = merge_consensus(panel[i], mean, panel[j], reverse=reverse)
                 distance = mean - 0.5
                 if ties is not None:
                     ties.note(
@@ -202,10 +412,36 @@ def proposals(
                             (0.0, float(distance[site])),
                             sink=census_sink,
                         )
-                consensus = p[i].copy()
-                q[i] += f[j]
-                p, q = canonical(p, q)
-                if seen.add(p, q):
+                pivot = -1
+                if sorted_info is not None:
+                    row_keys, row_index = sorted_info
+                    ckey = np.packbits(consensus.astype(np.uint8, copy=False)).tobytes()
+                    hit = row_index.get(ckey)
+                    pair_mass = f[i] + f[j]
+                    if hit == i:
+                        p, q = np.delete(panel, j, axis=0), np.delete(f, j)
+                        q[i] = pair_mass
+                        pivot = i
+                    elif hit == j:
+                        p, q = np.delete(panel, i, axis=0), np.delete(f, i)
+                        q[j - 1] = pair_mass
+                        pivot = j - 1
+                    elif hit is not None:
+                        p, q = np.delete(panel, (i, j), axis=0), np.delete(f, (i, j))
+                        slot = hit - (1 if hit > i else 0) - (1 if hit > j else 0)
+                        q[slot] = pair_mass + q[slot] if i < hit else q[slot] + pair_mass
+                    else:
+                        ins = bisect.bisect_left(row_keys, ckey)
+                        pos = ins - (1 if ins > i else 0) - (1 if ins > j else 0)
+                        p = np.insert(np.delete(panel, (i, j), axis=0), pos, consensus, axis=0)
+                        q = np.insert(np.delete(f, (i, j)), pos, pair_mass)
+                    q = q / q.sum()
+                else:
+                    p, q = np.delete(panel, j, axis=0), np.delete(f, j)
+                    p[i] = consensus
+                    q[i] += f[j]
+                    p, q = canonical(p, q)
+                if seen.add(p, q, pivot):
                     yield "merge", p, q, (i, j, consensus)
     for row in bank:
         if np.any(np.all(panel == row, axis=1)):
@@ -216,7 +452,17 @@ def proposals(
 
 
 def merge_lower_bound(
-    drop_panel, drop_frequencies, drop_order, statistics, merged_panel, merged_frequencies, kept, consensus
+    drop_panel,
+    drop_frequencies,
+    drop_order,
+    statistics,
+    merged_panel,
+    merged_frequencies,
+    kept,
+    consensus,
+    *,
+    drop_row_map: dict[bytes, int] | None = None,
+    drop_row_keys: list[bytes] | None = None,
 ) -> float:
     """EM lower bound on a merge's log likelihood from one drop panel's statistics.
 
@@ -225,24 +471,49 @@ def merge_lower_bound(
     posterior, Jensen's inequality gives LL(merge) >= LL(drop) + the kept row's complete-data
     flip gains at the consensus-changed sites + sum_a counts_a log(q'_a / q''_a) (counts:
     expected initial plus redraw-destination copies). A consensus equal to another row splits
-    that row's mass proportionally to counts. O(L + K) per call.
+    that row's mass proportionally to counts. O(L log K + K) per call with precomputed sorted
+    ``drop_row_keys`` / ``drop_row_map`` (O(K L log K) standalone via ``unique_rows``).
     """
     log_likelihood_value, flip_gains, counts = statistics
     row = int(drop_order[kept])
-    rows = drop_panel.copy()
-    rows[row] = consensus
     changed = consensus != drop_panel[row]
-    unique, inverse = unique_rows(rows, return_inverse=True)
-    inverse = inverse.reshape(-1)
-    group_counts = np.bincount(inverse, weights=counts, minlength=len(unique))
-    group_sizes = np.bincount(inverse, minlength=len(unique))
+    used = counts > 0
+    if (
+        drop_row_map is not None
+        and drop_row_keys is not None
+        and len(consensus) > 0
+        and int(consensus.min()) >= 0
+        and int(consensus.max()) <= 1
+    ):
+        ckey = np.packbits(np.asarray(consensus, dtype=np.uint8)).tobytes()
+        hit = drop_row_map.get(ckey)
+        idx = np.arange(len(drop_panel), dtype=np.intp)
+        if hit is None or hit == row:
+            ins = row if hit == row else bisect.bisect_left(drop_row_keys, ckey)
+            pos = ins - (1 if ins > row else 0)
+            after = idx - (idx > row)
+            inverse = after + (after >= pos)
+            inverse[row] = pos
+            frequency = merged_frequencies[inverse]
+            frequency_term = float(np.sum(counts[used] * (np.log(frequency[used]) - np.log(drop_frequencies[used]))))
+            return log_likelihood_value + float(flip_gains[row, changed].sum()) + frequency_term
+        inverse = idx - (idx > row)
+        inverse[row] = hit - (1 if hit > row else 0)
+        n_unique = len(drop_panel) - 1
+    else:
+        rows = drop_panel.copy()
+        rows[row] = consensus
+        unique, inverse = unique_rows(rows, return_inverse=True)
+        inverse = inverse.reshape(-1)
+        n_unique = len(unique)
+    group_counts = np.bincount(inverse, weights=counts, minlength=n_unique)
+    group_sizes = np.bincount(inverse, minlength=n_unique)
     share = np.where(
         group_counts[inverse] > 0,
         counts / np.where(group_counts[inverse] > 0, group_counts[inverse], 1.0),
         1.0 / group_sizes[inverse],
     )
     frequency = merged_frequencies[inverse] * share
-    used = counts > 0
     frequency_term = float(np.sum(counts[used] * (np.log(frequency[used]) - np.log(drop_frequencies[used]))))
     return log_likelihood_value + float(flip_gains[row, changed].sum()) + frequency_term
 
@@ -252,7 +523,7 @@ def merge_bounds(panel, drops, merges, prepared, buffers=None, *, drop_scores=No
     workspace); each merge takes the larger of its two bounds. Returns (bounds, passes).
     When ``drop_scores`` dict is provided, records each evaluated drop panel's log-likelihood."""
     workspace = PathWorkspace(len(panel) - 1, prepared, buffers)
-    statistics, orders = {}, {}
+    statistics, orders, row_info = {}, {}, {}
 
     def bound(dropped, kept, merged_panel, merged_frequency, consensus):
         drop_panel, drop_frequency = drops[dropped]
@@ -266,6 +537,8 @@ def merge_bounds(panel, drops, merges, prepared, buffers=None, *, drop_scores=No
                 drop_scores[dropped] = ll
             order = unique_rows(np.delete(panel, dropped, axis=0), return_inverse=True)[1]
             orders[dropped] = np.asarray(order).reshape(-1)
+            row_info[dropped] = _sorted_binary_row_keys(drop_panel)
+        info = row_info[dropped]
         return merge_lower_bound(
             drop_panel,
             drop_frequency,
@@ -275,6 +548,8 @@ def merge_bounds(panel, drops, merges, prepared, buffers=None, *, drop_scores=No
             merged_frequency,
             kept,
             consensus,
+            drop_row_map=None if info is None else info[1],
+            drop_row_keys=None if info is None else info[0],
         )
 
     bounds = [
@@ -313,7 +588,7 @@ def _binary_hamming_distances(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def double_removal_merges(
-    panel, merges, bounds, tolerance, ties: TieCounter | None = None, *, reverse: bool
+    panel, merges, bounds, tolerance, ties: TieCounter | None = None, *, reverse: bool, panel_rank: list[int] | None = None
 ) -> set[int]:
     """Merges scored exactly besides their EM bounds: for every row k, the best-bounded merge of k with
     one of its nearest rows, and the best-bounded merge (i, j), k not in {i, j}, whose consensus is
@@ -335,14 +610,37 @@ def double_removal_merges(
     np.fill_diagonal(rows, np.iinfo(np.int64).max)
     distance = _binary_hamming_distances(consensus, panel)
 
+    merge_rank: list | None = None
+
     def representative(members):
+        nonlocal merge_rank
         members = sorted(set(members))
         if len(members) == 1:
             return members[0]
+        if merge_rank is None:
+            pr = _merge_panel_ranks(panel, merges) if panel_rank is None else panel_rank
+            groups: dict[int, list[int]] = {}
+            for m_idx, r_val in enumerate(pr):
+                groups.setdefault(r_val, []).append(m_idx)
+            if len(groups) == len(merges):
+                merge_rank = pr
+            else:
+                # Only merges sharing identical panel bytes compare frequency bytes; MSD radix keeps O(K^3) total.
+                merge_rank = [(pr[m_idx], 0) for m_idx in range(len(merges))]
+                for group in groups.values():
+                    if len(group) > 1:
+                        gbytes = [merges[m_idx][1].tobytes() for m_idx in group]
+                        sub = (
+                            _msd_bytes_ranks(gbytes)
+                            if len({len(item) for item in gbytes}) == 1
+                            else _dense_ranks(gbytes)
+                        )
+                        for m_idx, sr in zip(group, sub, strict=True):
+                            merge_rank[m_idx] = (pr[m_idx], sr)
         classes = tie_classes(
             [bounds[m] for m in members],
             tolerance,
-            content=[(merges[m][0].tobytes(), merges[m][1].tobytes()) for m in members],
+            content=[merge_rank[m] for m in members],
             descending=True,
             motion=DECISION_MOTION,
             reverse=fixed_policy("selection.search.merge_representative", tolerance, reverse=reverse).reverse,
@@ -555,8 +853,9 @@ def search_input_key(
     return json_digest(
         {
             # The allowance and convention affect the shortlist, so both belong to search identity.
-            "version": "selection-search-v3",
+            "version": "selection-search-v4",
             "merge_exact_codes_per_round": MERGE_EXACT_CODES_PER_ROUND,
+            "batch_start_round": BATCH_START_ROUND,
             "reverse": bool(reverse),
             "arrays": tuple(array_digest(value) for value in arrays),
             "context": context_digest(founders, prepared.site_frequency),
@@ -588,7 +887,9 @@ def tied_cut(classes, limit: int, cap: int) -> tuple[int, bool]:
     return take, False
 
 
-def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance, search_config, reverse, work):
+def _merge_screen(
+    fit, merges, bounds, exact, score, screen, context, tolerance, search_config, reverse, work, *, panel_rank: list[int] | None = None
+):
     """The merge entries of the ranked screen with context codes.
 
     Every merge's screened value is its likelihood bound (or exact score for the double-removal representatives)
@@ -605,12 +906,10 @@ def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance,
     stay in the ranking at their optimistic values (same tie classes, content order and whole-class cut).
 
     Cost per round, F = Theta(K) context founders and M = K(K - 1)/2 merges: certificates and lower bounds
-    O(M K F) = O(K^4) (the minimum-edge matching is repaired per merge), exact codes at most
-    MERGE_EXACT_CODES_PER_ROUND x O(K^3); merge generation (proposals) builds and canonicalises M panels, O(K^3 L),
-    and its start de-duplication compares the frequency vectors of starts sharing a panel, Theta(K^4) when endpoint
-    consensuses repeat drop row sets. So the screen stays quartic in the worst case, from at
-    least two sources.
-    A strictly cubic screen would need a cheaper certificate and a cheaper start de-duplication."""
+    O(K^2 F + K^3 + M (K + F)) = O(K^3) (dominator tree and incremental ``max_avoid`` reverse BFS), exact codes at
+    most MERGE_EXACT_CODES_PER_ROUND x O(K^3), merge generation (``proposals``) builds and canonicalises M panels by
+    one-row insertion in O(K^3 L), pivot-witness start de-duplication runs in O(K^3), and run-list dense canonical content
+    ranks are precomputed once in O(K^2 L log K) (alongside O(N L K^3) likelihood screening)."""
     limit, cap = search_config.refits_per_kind, search_config.refits_per_kind_cap
     values = [None] * len(merges)
     base = []
@@ -660,12 +959,14 @@ def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance,
     if batch or pair_drops:
         allowance = int(MERGE_EXACT_CODES_PER_ROUND)
         rank_reverse = fixed_policy("selection.search.rank", tolerance, reverse=reverse).reverse
+        pr = _merge_panel_ranks(fit.panel, merges) if panel_rank is None else panel_rank
+        content_keys = [(pr[n], n) for n in range(len(merges))]
         spent = 0
         while True:
             classes = tie_classes(
                 values,
                 tolerance,
-                content=[(merges[n][0].tobytes(), n) for n in range(len(merges))],
+                content=content_keys,
                 descending=True,
                 motion=DECISION_MOTION,
                 reverse=rank_reverse,
@@ -685,12 +986,10 @@ def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance,
                 work["merge_cap_binds"] = work.get("merge_cap_binds", 0) + 1
                 pending = sorted(
                     pending,
-                    key=lambda n: (-values[n], merges[n][0].tobytes(), n),
-                    reverse=False,
+                    key=(lambda n: (-values[n], -pr[n], -n))
+                    if rank_reverse
+                    else (lambda n: (-values[n], pr[n], n)),
                 )
-                if rank_reverse:
-                    # Reversed convention: content order reversed inside equal values.
-                    pending = sorted(pending, key=lambda n: (-values[n], _Reversed(merges[n][0].tobytes()), -n))
                 pending = pending[: max(0, allowance - spent)]
                 if pending:
                     solve_merges(pending)
@@ -705,19 +1004,128 @@ def _merge_screen(fit, merges, bounds, exact, score, screen, context, tolerance,
     return [(values[n], merges[n][0], merges[n][1]) for n in range(len(merges))]
 
 
-class _Reversed:
-    """Sort key wrapper ordering bytes descending (the reversed content convention of exact-code request order)."""
+def _disjoint_merge_candidates(entries: list[tuple[float, object]], tolerance: float) -> list[tuple[float, object]]:
+    """Select vertex-disjoint improving merges without breaking symmetry inside any single-linkage tie class.
 
-    __slots__ = ("value",)
+    Within each descending tie class (gap > ``tolerance``), merges sharing a panel row with another available
+    merge in the same class are withheld together and their rows blocked from lower classes; disjoint merges
+    in the class are kept with the class's maximum score so subsequent halving keeps the class intact.
+    """
+    ordered = sorted(entries, key=lambda item: -item[0])
+    chosen: list[tuple[float, object]] = []
+    used: set[int] = set()
+    start = 0
+    n = len(ordered)
+    while start < n:
+        end = start + 1
+        while end < n and ordered[end - 1][0] - ordered[end][0] <= tolerance:
+            end += 1
+        class_score = ordered[start][0]
+        avail = [item for item in ordered[start:end] if item[1][0] not in used and item[1][1] not in used]
+        if avail:
+            deg: dict[int, int] = {}
+            for _val, origin in avail:
+                i, j = int(origin[0]), int(origin[1])
+                deg[i] = deg.get(i, 0) + 1
+                deg[j] = deg.get(j, 0) + 1
+            for _val, origin in avail:
+                if deg[int(origin[0])] == 1 and deg[int(origin[1])] == 1:
+                    chosen.append((class_score, origin))
+            used.update(deg)
+        start = end
+    return chosen
 
-    def __init__(self, value: bytes):
-        self.value = value
 
-    def __lt__(self, other: _Reversed) -> bool:
-        return self.value > other.value
+def _apply_batch(fit: PathFit, kind: str, subset: list) -> tuple[np.ndarray, np.ndarray] | None:
+    """Apply >= 2 drop, add, or pairwise vertex-disjoint merge moves simultaneously before canonicalisation."""
+    panel, freq = fit.panel, fit.frequencies
+    k = len(panel)
+    if kind == "drop":
+        if len(subset) >= k:
+            return None
+        keep = np.ones(k, dtype=bool)
+        keep[np.asarray(subset, dtype=np.intp)] = False
+        return canonical(panel[keep], freq[keep])
+    if kind == "add":
+        total = k + len(subset)
+        batch_panel, batch_freq = canonical(
+            np.vstack((panel, np.asarray(subset, dtype=np.int64))),
+            np.concatenate((freq * (k / total), np.full(len(subset), 1.0 / total))),
+        )
+        return (batch_panel, batch_freq) if len(batch_panel) > k else None
+    drop_mask = np.zeros(k, dtype=bool)
+    new_rows = []
+    new_freqs = []
+    for i, j, consensus in subset:
+        drop_mask[int(i)] = True
+        drop_mask[int(j)] = True
+        new_rows.append(consensus)
+        new_freqs.append(float(freq[int(i)] + freq[int(j)]))
+    kept_panel = panel[~drop_mask]
+    kept_freq = freq[~drop_mask]
+    merged = np.asarray(new_rows, dtype=np.int64)
+    rows = np.vstack((kept_panel, merged)) if len(kept_panel) else merged
+    return canonical(rows, np.concatenate((kept_freq, np.asarray(new_freqs, dtype=np.float64))))
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _Reversed) and self.value == other.value
+
+def _batch_trial(
+    fit: PathFit,
+    kind: str,
+    entries: list[tuple[float, object]],
+    base_obj: float,
+    target_obj: float,
+    tolerance: float,
+    fit_panel,
+    objective,
+    seen_starts: set[tuple[bytes, bytes]],
+    start_rank: int,
+    winner_reverse: bool,
+) -> tuple[PathFit, str, int, bytes] | None:
+    """Evaluate a batched-halving sequence of whole tie classes (size >= 2) and return the best improving batch."""
+    if len(entries) < 2:
+        return None
+    ordered = (
+        _disjoint_merge_candidates(entries, tolerance)
+        if kind == "merge"
+        else sorted(entries, key=lambda item: -item[0])
+    )
+    evaluated: list[tuple[float, PathFit, int, bytes]] = []
+    step = 0
+    while len(ordered) >= 2:
+        built = _apply_batch(fit, kind, [origin for _val, origin in ordered])
+        if built is not None:
+            batch_panel, batch_freq = built
+            key = (batch_panel.tobytes(), batch_freq.tobytes())
+            if key not in seen_starts:
+                seen_starts.add(key)
+                trial = fit_panel(batch_panel, batch_freq)
+                val = objective(trial)
+                if improves(val, base_obj, tolerance):
+                    evaluated.append((val, trial, start_rank + step, key[0]))
+                    if improves(val, target_obj, tolerance):
+                        break
+        gains = np.fromiter((val for val, _origin in ordered), dtype=np.float64, count=len(ordered))
+        next_size = _batch_halve_size(gains, absolute=tolerance)
+        if next_size == 0:
+            break
+        ordered = ordered[:next_size]
+        step += 1
+    if not evaluated:
+        return None
+    if len(evaluated) == 1:
+        _val, trial, rank, pbytes = evaluated[0]
+        return trial, kind, rank, pbytes
+    classes = tie_classes(
+        [item[0] for item in evaluated],
+        tolerance,
+        secondary=[(len(item[1].panel),) for item in evaluated],
+        content=[(item[1].panel.tobytes(), item[2]) for item in evaluated],
+        descending=True,
+        motion=DECISION_MOTION,
+        reverse=winner_reverse,
+    )
+    _val, trial, rank, pbytes = evaluated[int(classes.order[0])]
+    return trial, kind, rank, pbytes
 
 
 def _selection(context):
@@ -930,10 +1338,12 @@ def search_panel(
             round_backstop = True
             break
         ranked: dict[str, list] = {}
+        origins: dict[str, list] = {}
         drops: dict = {}
         drop_items: list = []
         merges: list = []
         fit = complete(fit)
+        base_obj = objective(fit)
         # One matching pass supplies every drop/add code; merge requests share one round allowance.
         screen = ContextScreen(fit.panel, context) if context is not None and len(context) else None
         current_rows = {row.tobytes(): index for index, row in enumerate(fit.panel)}
@@ -950,12 +1360,12 @@ def search_panel(
                 ranked.setdefault(kind, [])
                 merges.append((panel, frequency, origin))
                 continue
+            added = None if kind == "drop" else next(row for row in panel if row.tobytes() not in current_rows)
             if screen is None:
                 code = coded_regularizer(panel, frequency, context, prepared.site_frequency)
             elif kind == "drop":
                 code = regularizer(panel, frequency, screen.drop(int(origin))[1])
             else:
-                added = next(row for row in panel if row.tobytes() not in current_rows)
                 code = regularizer(panel, frequency, screen.add(added)[1])
             if kind == "drop":
                 ranked.setdefault(kind, [])
@@ -964,6 +1374,7 @@ def search_panel(
             else:
                 value = score(panel, frequency) + code
                 ranked.setdefault(kind, []).append((value, panel, frequency))
+                origins.setdefault(kind, []).append(added)
         drop_scores: dict[int, float] = {}
         if merges:
             # Key merge bounds by (panel, frequencies) AND the canonical merge list so a 1-ULP
@@ -987,13 +1398,30 @@ def search_panel(
             else:
                 ll = score(panel, frequency)
             ranked["drop"].append((ll + code, panel, frequency))
+            origins.setdefault("drop", []).append(int(origin))
+        merge_panel_rank: list[int] | None = None
         if merges:
-            exact = double_removal_merges(fit.panel, merges, bounds, tolerance, ties, reverse=reverse)
+            merge_panel_rank = _merge_panel_ranks(fit.panel, merges)
+            exact = double_removal_merges(
+                fit.panel, merges, bounds, tolerance, ties, reverse=reverse, panel_rank=merge_panel_rank
+            )
             work["exact_merges"] += len(exact)
+            origins["merge"] = [origin for _panel, _frequency, origin in merges]
             if screen is not None:
                 ranked["merge"].extend(
                     _merge_screen(
-                        fit, merges, bounds, exact, score, screen, context, tolerance, search_config, reverse, work
+                        fit,
+                        merges,
+                        bounds,
+                        exact,
+                        score,
+                        screen,
+                        context,
+                        tolerance,
+                        search_config,
+                        reverse,
+                        work,
+                        panel_rank=merge_panel_rank,
                     )
                 )
             else:
@@ -1004,14 +1432,21 @@ def search_panel(
                         (bound + coded_regularizer(panel, frequency, context, prepared.site_frequency), panel, frequency)
                     )
         trials = []
+        seen_starts = {(fit.panel.tobytes(), fit.frequencies.tobytes())}
+        winner_reverse = fixed_policy("selection.search.winner", tolerance, reverse=reverse).reverse
         limit, cap = search_config.refits_per_kind, search_config.refits_per_kind_cap
         for kind, options in ranked.items():
             # Tie classes of the screened scores; whole classes are refitted until at least
             # ``limit`` (a class crossing ``cap`` is left out whole and counted as an overflow).
+            content = (
+                [(merge_panel_rank[n], n) for n in range(len(options))]
+                if kind == "merge" and merge_panel_rank is not None
+                else [(option[1].tobytes(), n) for n, option in enumerate(options)]
+            )
             classes = tie_classes(
                 [option[0] for option in options],
                 tolerance,
-                content=[(option[1].tobytes(), n) for n, option in enumerate(options)],
+                content=content,
                 descending=True,
                 motion=DECISION_MOTION,
                 reverse=fixed_policy("selection.search.rank", tolerance, reverse=reverse).reverse,
@@ -1035,9 +1470,45 @@ def search_panel(
                         [-options[int(n)][0] for n in ordered[max(0, limit - 4) : limit + 4]],
                         sink=census_sink,
                     )
+            kind_origins = origins.get(kind, [])
+            trial_improving: list[tuple[float, object]] = []
             for rank, n in enumerate(ordered[:take]):
-                _score, panel, frequency = options[int(n)]
-                trials.append((fit_panel(panel, frequency), kind, rank, panel.tobytes()))
+                idx = int(n)
+                _score, panel, frequency = options[idx]
+                pbytes = panel.tobytes()
+                seen_starts.add((pbytes, frequency.tobytes()))
+                trial_fit = fit_panel(panel, frequency)
+                trials.append((trial_fit, kind, rank, pbytes))
+                t_obj = objective(trial_fit)
+                if improves(t_obj, base_obj, tolerance):
+                    trial_improving.append((t_obj, kind_origins[idx]))
+            if round_index >= BATCH_START_ROUND:
+                batch_entries = trial_improving
+                if kind in ("drop", "add") and len(options) > take:
+                    screened_improving = [
+                        (options[n][0], kind_origins[n])
+                        for n in range(len(options))
+                        if improves(options[n][0], base_obj, tolerance)
+                    ]
+                    if len(screened_improving) > len(trial_improving):
+                        batch_entries = screened_improving
+                target_obj = max((val for val, _orig in trial_improving), default=base_obj)
+                batched = _batch_trial(
+                    fit,
+                    kind,
+                    batch_entries,
+                    base_obj,
+                    target_obj,
+                    tolerance,
+                    fit_panel,
+                    objective,
+                    seen_starts,
+                    take,
+                    winner_reverse,
+                )
+                if batched is not None:
+                    trials.append(batched)
+                    work["batch_trials"] = work.get("batch_trials", 0) + 1
         if not trials:
             break
         objectives = [objective(trial[0]) for trial in trials]

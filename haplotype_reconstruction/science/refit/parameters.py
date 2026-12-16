@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ...core.parameters import state_int as _SI
 from ...core.ties import WIDE_CLASS_QUANTA as WIDE_QUANTA
 
 # Move-gain tie quantum (nats), carrier-scaled quantum (nats per carrier) and class width (quanta).
@@ -11,9 +12,6 @@ REFIT_TIE_QUANTUM = 2.0**-16
 REFIT_TIE_QUANTUM_PER_CARRIER = 2.0**-18
 # Sites per independent parallel task; each task owns one founder-pair table.
 SITE_TILE = 1024
-# Maximum keys for stable comparison sort (keys); depth <=12 beats eight radix passes here.
-# Larger arrays use fixed-width radix sorting to keep round ordering linear in candidate count.
-STABLE_SORT_COMPARISON_LIMIT = 4096
 # 4.21 acceptance (ADVICE2 section 12): a called cell's prior error p_c is estimated per contig and per carrier class
 # (scoring carriers at the painted state); these declare the classes and the estimator's grid, not tuned values.
 CARRIER_CLASS_EDGES = (2, 3, 5, 9, 17, 33)
@@ -167,81 +165,21 @@ class RefitParameters:
     M-step of painting's tempered copying-model likelihood.
     """
 
-    coordinate_sweeps: int = field(
-        default=3,
-        metadata={
-            "provenance": (
-                "Maximum single-row and two-row coordinate sweeps per site (sweeps); ends sooner "
-                "if a sweep changes nothing."
-            ),
-            "role": "state",
-            "axes": (),
-            "units": "1",
-            "dtype": "int64",
-            "stored": True,
-        },
-    )
-    min_supporters: int = field(
-        default=2,
-        metadata={
-            "provenance": (
-                "Minimum painted carriers whose own reads favour a change (samples): a declared identification "
-                "rule (ADVICE2 12.2): with one carrier a wrong allele and a sample that does not carry the row are "
-                "the same observation."
-            ),
-            "role": "state",
-            "axes": (),
-            "units": "1",
-            "dtype": "int64",
-            "stored": True,
-        },
-    )
+    coordinate_sweeps: int = field(default=3, metadata={**_SI, "units": "1", "provenance": (
+        "Maximum single-row and two-row coordinate sweeps per site (sweeps); ends sooner if a sweep changes nothing.")})
+    min_supporters: int = field(default=2, metadata={**_SI, "units": "1", "provenance": (
+        "Minimum painted carriers whose own reads favour a change (samples): a declared identification rule (ADVICE2 "
+        "12.2): with one carrier a wrong allele and a sample that does not carry the row are the same observation.")})
 
 
 __all__ = [
-    "RefitParameters",
-    "REFIT_TIE_QUANTUM",
-    "REFIT_TIE_QUANTUM_PER_CARRIER",
-    "WIDE_QUANTA",
-    "SITE_TILE",
-    "STABLE_SORT_COMPARISON_LIMIT",
-    "CARRIER_CLASS_EDGES",
-    "MINIMUM_CLASS_CELLS",
-    "GAIN_BIN_WIDTH",
-    "GAIN_LIMIT",
-    "WEIGHT_BLOCK_BYTES",
-    "MISS_RATE_GRID",
-    "MISS_CONVERSION_GRID",
-    "MISS_MISFIT_GRID",
-    "MISS_BALANCE_GRID",
-    "MISS_ALLELE_SWEEPS",
-    "MISS_COUNT_TABLE_DEPTH",
-    "MISS_SHARE_START",
-    "MISS_SHARE_TOLERANCE",
-    "MISS_SHARE_ITERATIONS",
-    "MISS_SHARE_CHUNK",
-    "MISS_LOG_FLOOR",
-    "MISS_SITE_TILE",
-    "YIELD_WINDOWS_BP",
-    "YIELD_F_ALPHA",
-    "YIELD_LOSS_THRESHOLD",
-    "YIELD_EM_ITERS",
-    "YIELD_PRIOR_ALPHA",
-    "YIELD_RHO_FLOOR",
-    "YIELD_RHO_CEILING",
-    "YIELD_REF_QUANTILE",
-    "YIELD_MIN_EXPOSURE",
-    "YIELD_DEPTH_FLOOR",
-    "DROPOUT_RATE_GRID",
-    "DROPOUT_HOM_FACTOR",
-    "ARTEFACT_CARRIER_LLR",
-    "DROPOUT_ROW_LLR",
-    "DROPOUT_SITE_ROW_FLOOR",
-    "DROPOUT_SITE_SUM_LLR",
-    "YIELD_GAIN_F_ALPHA",
-    "COPY_GAIN_RHO_MIN",
-    "PARALOG_HOM_LLR",
-    "PARALOG_GAIN_LLR",
-    "PARALOG_GAIN_MIN_SUPPORTERS",
-    "ARTEFACT_SITE_TILE",
+    "RefitParameters", "REFIT_TIE_QUANTUM", "REFIT_TIE_QUANTUM_PER_CARRIER", "WIDE_QUANTA", "SITE_TILE",
+    "CARRIER_CLASS_EDGES", "MINIMUM_CLASS_CELLS", "GAIN_BIN_WIDTH", "GAIN_LIMIT",
+    "WEIGHT_BLOCK_BYTES", "MISS_RATE_GRID", "MISS_CONVERSION_GRID", "MISS_MISFIT_GRID", "MISS_BALANCE_GRID",
+    "MISS_ALLELE_SWEEPS", "MISS_COUNT_TABLE_DEPTH", "MISS_SHARE_START", "MISS_SHARE_TOLERANCE", "MISS_SHARE_ITERATIONS",
+    "MISS_SHARE_CHUNK", "MISS_LOG_FLOOR", "MISS_SITE_TILE", "YIELD_WINDOWS_BP", "YIELD_F_ALPHA", "YIELD_LOSS_THRESHOLD",
+    "YIELD_EM_ITERS", "YIELD_PRIOR_ALPHA", "YIELD_RHO_FLOOR", "YIELD_RHO_CEILING", "YIELD_REF_QUANTILE",
+    "YIELD_MIN_EXPOSURE", "YIELD_DEPTH_FLOOR", "DROPOUT_RATE_GRID", "DROPOUT_HOM_FACTOR", "ARTEFACT_CARRIER_LLR",
+    "DROPOUT_ROW_LLR", "DROPOUT_SITE_ROW_FLOOR", "DROPOUT_SITE_SUM_LLR", "YIELD_GAIN_F_ALPHA", "COPY_GAIN_RHO_MIN",
+    "PARALOG_HOM_LLR", "PARALOG_GAIN_LLR", "PARALOG_GAIN_MIN_SUPPORTERS", "ARTEFACT_SITE_TILE",
 ]

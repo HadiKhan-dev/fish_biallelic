@@ -44,13 +44,122 @@ from ..blocks import chunk_layout, edge_penalties, hmm_bin_layout
 from ..panel import lexicographic_row_order
 from ..parameters import FixedKModelParameters
 
-# Cache bounds by entry count (one block's search stays far below them).
+# Cache bounds by entry count and cumulative payload bytes across assignments, transitions, and fits.
 FIT_CACHE_ENTRIES = 4096
 TRANSITION_CACHE_ENTRIES = 16384
+FIXED_POINT_CACHE_ENTRIES = 4 * FIT_CACHE_ENTRIES
+WORKSPACE_CACHE_BYTES = 128 * 1024 * 1024
 # Initial pattern slots per chunk of the lazily filled tables (doubled on demand).
 _PATTERN_INITIAL_SLOTS = 32
 
 _EMPTY_TABLE = np.zeros((1, 1), dtype=np.float64)
+
+
+def _arr_bytes(obj) -> int:
+    return int(obj.nbytes) if obj is not None and hasattr(obj, "nbytes") else 0
+
+
+def _bin_rle_bytes(rle) -> int:
+    if rle is None:
+        return 0
+    return (
+        _arr_bytes(rle.bin_starts)
+        + _arr_bytes(rle.bin_stops)
+        + _arr_bytes(rle.seg_offsets)
+        + _arr_bytes(rle.seg_bstart)
+        + _arr_bytes(rle.seg_bstop)
+        + _arr_bytes(rle.seg_a)
+        + _arr_bytes(rle.seg_b)
+        + _arr_bytes(rle.seg_cat)
+        + _arr_bytes(rle.tie_offsets)
+        + _arr_bytes(rle.tie_states)
+        + _arr_bytes(rle.unknown_float)
+        + 256
+    )
+
+
+def _key_bytes(key) -> int:
+    if isinstance(key, tuple) and key and isinstance(key[-1], (bytes, bytearray)):
+        return len(key[-1]) + 64
+    return 64
+
+
+def _record_bytes(record) -> int:
+    if record is None:
+        return 0
+    total = _arr_bytes(record[0]) + _arr_bytes(record[1]) + _arr_bytes(record[2]) + 256
+    if len(record) > 4:
+        total += _arr_bytes(record[4])
+    if len(record) > 5:
+        total += _arr_bytes(record[5])
+    if len(record) > 6:
+        total += _bin_rle_bytes(record[6])
+    return total
+
+
+def _schedules_bytes(key, schedules) -> int:
+    total = _key_bytes(key) + 128
+    seen_asg: set[int] = set()
+    for item in schedules:
+        if item is None:
+            continue
+        asg, next_key = item[0], item[1]
+        total += _key_bytes(next_key) + 64
+        aid = id(asg)
+        if aid not in seen_asg:
+            seen_asg.add(aid)
+            total += _record_bytes(asg)
+    return total
+
+
+def _fit_entry_bytes(key, entry) -> int:
+    packed, rest, _ = entry
+    total = _key_bytes(key) + _key_bytes(packed) + 256
+    for idx in (0, 1, 2, 5, 6):
+        if len(rest) > idx:
+            total += _arr_bytes(rest[idx])
+    if len(rest) > 7:
+        total += _bin_rle_bytes(rest[7])
+    return total
+
+
+class _TrackedOrderedDict(OrderedDict):
+    """OrderedDict tracking cumulative estimated payload bytes (safe under direct pop/del/clear)."""
+
+    __slots__ = ("_sizes", "nbytes")
+
+    def __init__(self, *args, **kwargs):
+        self._sizes: dict = {}
+        self.nbytes: int = 0
+        super().__init__(*args, **kwargs)
+
+    def put(self, key, value, size: int) -> None:
+        old = self._sizes.get(key, 0)
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        self._sizes[key] = size
+        self.nbytes += size - old
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        self.nbytes -= self._sizes.pop(key, 0)
+
+    def pop(self, key, *args):
+        existed = key in self
+        val = super().pop(key, *args)
+        if existed:
+            self.nbytes -= self._sizes.pop(key, 0)
+        return val
+
+    def popitem(self, last: bool = True):
+        key, val = super().popitem(last=last)
+        self.nbytes -= self._sizes.pop(key, 0)
+        return key, val
+
+    def clear(self) -> None:
+        super().clear()
+        self._sizes.clear()
+        self.nbytes = 0
 
 
 def _ro_view(array: np.ndarray, dtype) -> np.ndarray:
@@ -678,10 +787,10 @@ class FixedKWorkspace:
         ):
             value.flags.writeable = False
 
-        self.fits: OrderedDict = OrderedDict()
-        self.assignments: OrderedDict = OrderedDict()
-        self.transitions: OrderedDict = OrderedDict()
-        self.fixed_point_keys: set = set()
+        self.fits: _TrackedOrderedDict = _TrackedOrderedDict()
+        self.assignments: _TrackedOrderedDict = _TrackedOrderedDict()
+        self.transitions: _TrackedOrderedDict = _TrackedOrderedDict()
+        self.fixed_point_keys: OrderedDict = OrderedDict()
         self.endpoint_family_counts: dict[str, int] = {}
         self.fit_schedule_counts = dict(
             family_starts=0,
@@ -715,6 +824,23 @@ class FixedKWorkspace:
         k, length, packed = key
         return _unpack_state(np.frombuffer(packed, dtype=np.uint8), k, length)
 
+    @property
+    def cache_bytes(self) -> int:
+        """Total estimated payload bytes across fits, assignments, and transitions LRU caches."""
+        return int(self.assignments.nbytes + self.transitions.nbytes + self.fits.nbytes)
+
+    def _evict_cache_bytes(self, primary: _TrackedOrderedDict) -> None:
+        budget = max(0, int(WORKSPACE_CACHE_BYTES))
+        while len(primary) > 1 and self.cache_bytes > budget:
+            primary.popitem(last=False)
+        for cache in (self.fits, self.transitions, self.assignments):
+            if cache is primary:
+                continue
+            while cache and self.cache_bytes > budget:
+                cache.popitem(last=False)
+        while primary and self.cache_bytes > budget:
+            primary.popitem(last=False)
+
     def cached_assignment(self, key):
         record = self.assignments.get(key)
         if record is not None:
@@ -722,10 +848,15 @@ class FixedKWorkspace:
         return record
 
     def remember_assignment(self, key, record):
-        self.assignments[key] = record
-        self.assignments.move_to_end(key)
+        size = _key_bytes(key) + _record_bytes(record)
+        budget = max(0, int(WORKSPACE_CACHE_BYTES))
+        if size > budget or TRANSITION_CACHE_ENTRIES <= 0:
+            self.assignments.pop(key, None)
+            return
+        self.assignments.put(key, record, size)
         while len(self.assignments) > TRANSITION_CACHE_ENTRIES:
             self.assignments.popitem(last=False)
+        self._evict_cache_bytes(self.assignments)
 
     def cached_transition(self, key, schedule_reverse=False):
         """One schedule's H transition; untied transitions share both slots."""
@@ -741,13 +872,20 @@ class FixedKWorkspace:
         effective_tie = bool(usage_tie and not commuting)
         transition = (assignment, next_key, int(changes), effective_tie)
         self.remember_assignment(key, assignment)
-        schedules = self.transitions.setdefault(key, [None, None])
+        existing = self.transitions.get(key)
+        schedules = [None, None] if existing is None else list(existing)
         schedules[int(bool(schedule_reverse))] = transition
         if not effective_tie or changes == 0:
             schedules[:] = (transition, transition)
-        self.transitions.move_to_end(key)
+        size = _schedules_bytes(key, schedules)
+        budget = max(0, int(WORKSPACE_CACHE_BYTES))
+        if size > budget or TRANSITION_CACHE_ENTRIES <= 0:
+            self.transitions.pop(key, None)
+            return transition
+        self.transitions.put(key, schedules, size)
         while len(self.transitions) > TRANSITION_CACHE_ENTRIES:
             self.transitions.popitem(last=False)
+        self._evict_cache_bytes(self.transitions)
         return transition
 
     @staticmethod
@@ -787,30 +925,42 @@ class FixedKWorkspace:
             return self.state_key(rows) if packed is None else packed
         return self.state_key(rows[order])
 
+    def _remember_fixed_point(self, entry: tuple) -> None:
+        self.fixed_point_keys[entry] = None
+        self.fixed_point_keys.move_to_end(entry)
+        while len(self.fixed_point_keys) > FIXED_POINT_CACHE_ENTRIES:
+            self.fixed_point_keys.popitem(last=False)
+
     def certify_fixed_point(self, haplotypes, *, schedule_reverse: bool, packed=None) -> None:
         """Record a schedule-specific fixed-point certificate for both the ordered and canonical panel keys."""
         if packed is None:
             packed = self.state_key(haplotypes)
         canon_packed = self._canonical_packed(haplotypes, packed)
         rev_flag = bool(schedule_reverse)
-        self.fixed_point_keys.add((rev_flag, packed))
-        self.fixed_point_keys.add((rev_flag, canon_packed))
+        self._remember_fixed_point((rev_flag, packed))
+        self._remember_fixed_point((rev_flag, canon_packed))
 
     def remember_fit(self, key, result, *, fixed_point, schedule_reverse=False, usage_tie=False, packed=None):
         if packed is None:
             packed = self.state_key(result[0])
-        self.fits[key] = (packed, tuple(result[1:]), bool(usage_tie))
-        self.fits.move_to_end(key)
-        while len(self.fits) > FIT_CACHE_ENTRIES:
-            self.fits.popitem(last=False)
+        entry = (packed, tuple(result[1:]), bool(usage_tie))
+        size = _fit_entry_bytes(key, entry)
+        budget = max(0, int(WORKSPACE_CACHE_BYTES))
+        if size > budget or FIT_CACHE_ENTRIES <= 0:
+            self.fits.pop(key, None)
+        else:
+            self.fits.put(key, entry, size)
+            while len(self.fits) > FIT_CACHE_ENTRIES:
+                self.fits.popitem(last=False)
+            self._evict_cache_bytes(self.fits)
         if fixed_point:
             canon_packed = self._canonical_packed(result[0], packed)
-            self.fixed_point_keys.add((bool(schedule_reverse), packed))
-            self.fixed_point_keys.add((bool(schedule_reverse), canon_packed))
+            self._remember_fixed_point((bool(schedule_reverse), packed))
+            self._remember_fixed_point((bool(schedule_reverse), canon_packed))
             transition = self.cached_transition(packed, schedule_reverse)
             if transition is not None and not transition[3]:
-                self.fixed_point_keys.add((not bool(schedule_reverse), packed))
-                self.fixed_point_keys.add((not bool(schedule_reverse), canon_packed))
+                self._remember_fixed_point((not bool(schedule_reverse), packed))
+                self._remember_fixed_point((not bool(schedule_reverse), canon_packed))
 
     @staticmethod
     def fixed_point_key(haplotypes) -> tuple:
@@ -818,11 +968,28 @@ class FixedKWorkspace:
 
     def certifies_fixed_point_key(self, key: tuple, schedule_reverse=None) -> bool:
         if schedule_reverse is not None:
-            return (bool(schedule_reverse), key) in self.fixed_point_keys
-        return (False, key) in self.fixed_point_keys and (True, key) in self.fixed_point_keys
+            entry = (bool(schedule_reverse), key)
+            if entry in self.fixed_point_keys:
+                self.fixed_point_keys.move_to_end(entry)
+                return True
+            return False
+        fwd = (False, key)
+        rev_entry = (True, key)
+        if fwd in self.fixed_point_keys and rev_entry in self.fixed_point_keys:
+            self.fixed_point_keys.move_to_end(fwd)
+            self.fixed_point_keys.move_to_end(rev_entry)
+            return True
+        return False
 
     def certifies_fixed_point(self, haplotypes, schedule_reverse=None) -> bool:
         return self.certifies_fixed_point_key(self.fixed_point_key(haplotypes), schedule_reverse)
 
 
-__all__ = ["FixedKWorkspace", "PatternTables", "search_bytes", "bin_layout", "state_switch_cost"]
+__all__ = [
+    "FixedKWorkspace",
+    "PatternTables",
+    "WORKSPACE_CACHE_BYTES",
+    "search_bytes",
+    "bin_layout",
+    "state_switch_cost",
+]

@@ -203,7 +203,7 @@ def test_budget_module_inventory_and_parameters_immutability():
     assert preprocessing.PANEL_MASS_SCALE == parameters.PANEL_MASS_SCALE
     assert second_set.SET_UNEXPLAINED_SCALE == parameters.SET_UNEXPLAINED_SCALE
     assert second_set.SET_UNEXPLAINED_WEIGHT == parameters.SET_UNEXPLAINED_WEIGHT
-    assert parameters.MODEL_SCHEMA_VERSION == 2
+    assert parameters.MODEL_SCHEMA_VERSION == 3
 
     # Dyad, complement, error-rate, kind, and observed-panel index invariants.
     dyad_cols = [
@@ -544,7 +544,7 @@ def test_panel_b003_all_missing_sample_preserves_partial_while_blocking_m0_m1(fi
     assert not np.any(allowed_m)
     sig_m = cluster.signatures(raw_m)
     z_m = cluster._describe_core(stats_m[1], sig_m, h, b)
-    assert_array_equal(z_m[:, 98], np.zeros(n0 + 1))
+    assert_array_equal(z_m[:, 91], np.zeros(n0 + 1))
     abs_m = directional._absence_core(stats_m[1], raw_m, ends, edges_m, b2, t2, er_m)
     assert_array_equal(abs_m, np.full(n0 + 1, -100.0))
 
@@ -767,8 +767,8 @@ def test_directional_b004_b078_b208_b209_symmetry_private_median_and_bounds():
 
 
 def test_cluster_signatures_het_factor_and_describe_scaling():
-    """cluster.signatures uses het factor 2.0 in m0[16]; cluster._describe_core scales z[:, 60] = h / (h + H_SCALE)."""
-    assert len(cluster.NAMES) == 98 and len(set(cluster.NAMES)) == 98
+    """cluster.signatures uses het factor 2.0 in m0[16]; cluster._describe_core scales z[:, 58] = h / (h + H_SCALE)."""
+    assert len(cluster.NAMES) == 91 and len(set(cluster.NAMES)) == 91
 
     # Exact Hardy-Weinberg equilibrium panel: m = 41 samples at every bin.
     # Sample 0 is focal het (0, 1); the other m - 1 = 40 samples are 10*(0,0), 20*(0,1), 10*(1,1).
@@ -791,17 +791,17 @@ def test_cluster_signatures_het_factor_and_describe_scaling():
     exp_hom = 40.0 * (39.0 / 80.0) ** 2
     assert_allclose(sig[1, 16], np.log(10.0 / (1.0 + exp_hom)), rtol=1e-9, atol=1e-10)
 
-    # _describe_core: z[:, 60] == h / (h + H_SCALE) across multiple h values on non-empty multi-sample panel.
+    # _describe_core: z[:, 58] == h / (h + H_SCALE) across multiple h values on non-empty multi-sample panel.
     local, raw, sizes, ends = _build_three_gen_panel(seed=505, comp_sizes=(16, 16, 16))
     _, dyad = scan.scan(local, raw, ends)[:2]
     sig_panel = cluster.signatures(raw)
     for h_val in (1, 10, 22, 100):
         z = cluster._describe_core(dyad, sig_panel, h_val, raw.shape[1])
-        assert z.shape == (len(raw), 99) and np.all(np.isfinite(z))
+        assert z.shape == (len(raw), 92) and np.all(np.isfinite(z))
         expected_h = h_val / (h_val + parameters.H_SCALE)
-        assert_allclose(z[:, 60], np.full(len(raw), expected_h), rtol=1e-9, atol=1e-10)
-        assert np.all((z[:, 60] > 0.0) & (z[:, 60] < 1.0))
-        assert np.all(z[:, 98] == 1.0)
+        assert_allclose(z[:, 58], np.full(len(raw), expected_h), rtol=1e-9, atol=1e-10)
+        assert np.all((z[:, 58] > 0.0) & (z[:, 58] < 1.0))
+        assert np.all(z[:, 91] == 1.0)
 
 
 # --------------------------------------------------------------------------- pair_scoring.spread (B-213)
@@ -1157,7 +1157,7 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
     assert s_low_reuse >= s_high_reuse and np.isfinite(s_low_reuse) and np.isfinite(s_high_reuse)
 
     pv = pair_scoring.pairview(x, pair, dyad, h, b, flat, reuse)
-    assert pv.shape == (n, len(pair_scoring.NAMES)) == (n, 39)
+    assert pv.shape == (n, len(pair_scoring.NAMES)) == (n, 37)
     assert np.all(np.isfinite(pv))
     assert_allclose(pv[c_p, 20], h / (h + parameters.H_SCALE), rtol=1e-9, atol=1e-10)
     assert 0.0 <= pv[c_p, 11] < 1.0 and 0.0 <= pv[c_p, 12] < 1.0
@@ -1173,7 +1173,7 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
     edges_empty = np.full((n, 2), -1, dtype=np.int32)
     blocked = np.zeros(n, dtype=np.bool_)
     sec_v, sec_mask = nonpair_scoring.nonpair(x, pair, dyad, h, b, flat, reuse, co, edges_empty, blocked, pe[:, 0])
-    assert sec_v.shape == (n, len(nonpair_scoring.COLUMNS)) == (n, 68)
+    assert sec_v.shape == (n, len(nonpair_scoring.COLUMNS)) == (n, 66)
     assert sec_mask.shape == (n, 2) and np.any(sec_mask[:, 0]) and np.all(np.isfinite(sec_v))
     active_zero = np.flatnonzero(sec_mask[:, 0])
     assert_allclose(sec_v[active_zero[0], 4], h / (h + parameters.H_SCALE), rtol=1e-9, atol=1e-10)
@@ -1198,20 +1198,20 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
     assert prop_scores.shape == (n, 3) and prop_edges.shape == (n, 2)
     assert prop_tr.shape == (n, 28) and prop_amb.shape == (n, 8) and prop_aux.shape == (n, 2)
     pred = nonpair_scoring.predictors(x, prop_scores, prop_tr, co, h, prop_aux)
-    assert pred.shape == (n, len(nonpair_scoring.PREDICTOR_NAMES)) == (n, 26)
+    assert pred.shape == (n, len(nonpair_scoring.PREDICTOR_NAMES)) == (n, 24)
     assert np.all(np.isfinite(pred))
-    assert_allclose(pred[:, 18], np.full(n, h / (h + parameters.H_SCALE)), rtol=1e-9, atol=1e-10)
+    assert_allclose(pred[:, 17], np.full(n, h / (h + parameters.H_SCALE)), rtol=1e-9, atol=1e-10)
 
     # Exercise nonpair_scoring.evidence & combine on a positive-support row.
     a_single = pred[0].copy()
-    a_single[1] = 0.8  # single_score > 0
-    a_single[2] = 4.0  # inherited
-    a_single[3] = 2.0  # inherited_chrom
-    a_single[6] = 3.0  # parent_only
-    a_single[7] = 3.0  # residual
-    a_single[9] = 6.0  # donor_change
-    a_single[14] = 0.9  # support
-    a_single[19] = 0.6  # panel_mass
+    a_single[0] = 0.8  # single_score > 0
+    a_single[1] = 4.0  # inherited
+    a_single[2] = 2.0  # inherited_chrom
+    a_single[5] = 3.0  # parent_only
+    a_single[6] = 3.0  # residual
+    a_single[8] = 6.0  # donor_change
+    a_single[13] = 0.9  # support
+    a_single[18] = 0.6  # panel_mass
     rep_s, log_odds_s = nonpair_scoring.evidence(a_single, h, t_base, t_nodes)
     assert np.isfinite(rep_s) and rep_s > 0.0 and np.isfinite(log_odds_s)
     comb_pos = nonpair_scoring.combine(rep_s, log_odds_s, 10, b, h, a_single)
@@ -1236,9 +1236,9 @@ def test_direct_coverage_strength_pair_secondary_propose_single_transmission_ris
         ("j_pair.npz", tuple(pair_scoring.NAMES), pv.shape[1]),
         ("h_models.npz", tuple(nonpair_scoring.COLUMNS), sec_v.shape[1]),
         ("transmit.npz", tuple(nonpair_scoring.PREDICTOR_NAMES), pred.shape[1]),
-        ("edge.npz", tuple(cluster.EDGE_NAMES), 81),
+        ("edge.npz", tuple(cluster.EDGE_NAMES), 77),
         ("directional.npz", tuple(directional.NAMES), 47),
-        ("sib.npz", tuple(cluster.NAMES), 98),
+        ("sib.npz", tuple(cluster.NAMES), 91),
     ]
     for asset_name, names_tuple, width in schema_checks:
         assert len(names_tuple) == width and len(set(names_tuple)) == width
@@ -1311,7 +1311,7 @@ def test_b213_individual_descriptors_and_postgraph_cached_spread_invalidation_pa
     w_stale, _ = graph_release._descriptors_cached(
         x, pair, dyad, h, b, flat, reuse, raw, ends, co, scores, edges_after, lp, tr_empty, has_tr, cached_stale
     )
-    assert abs(w_stale[c_target, 80] - w_ref[c_target, 80]) > 1.0
+    assert abs(w_stale[c_target, 76] - w_ref[c_target, 76]) > 1.0
 
 
 def test_b079_cycle_rejected_m1_never_resurrected_as_partial(fitted_assets):
@@ -1630,8 +1630,8 @@ def test_model_data_b081_validate_npz_accepts_v2_and_rejects_all_corruption_mode
     base_payload = _valid_v2_payload(name)
     _, expected_n, expected_names = model_data._MODEL_SCHEMAS[name]
 
-    # Wrong schema_version.
-    for bad_ver in (1, 3):
+    # Wrong schema_version (including stale v2).
+    for bad_ver in (1, 2, 4):
         bad = dict(base_payload, schema_version=np.int64(bad_ver))
         with pytest.raises(InputError, match="schema_version"):
             _write_and_validate_npz(tmp_path / f"bad_ver_{bad_ver}.npz", name, bad)

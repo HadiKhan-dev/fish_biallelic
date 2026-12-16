@@ -24,6 +24,7 @@ incomparable keys propagate. There is no fallback that changes a decision on err
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
@@ -344,40 +345,31 @@ def tie_classes(
         0.0 if motion is None else BOUNDARY_GUARD * float(motion),
         motion is not None,
     )
-    wide = spans_array > WIDE_CLASS_QUANTA * quantum
     if len(spans_array) == n:
         if secondary is not None:
             for i in range(n):
                 _exact_key(secondary[i])
-        return TieClasses(
-            order=exact_arr,
-            classes=classes,
-            spans=spans_array,
-            quantum=float(quantum),
-            wide_classes=int(np.count_nonzero(wide)),
-            boundary_gaps=tuple(boundary.tolist()),
+        order = exact_arr
+        wide_classes = 0
+    else:
+        wide = spans_array > WIDE_CLASS_QUANTA * quantum
+        wide_classes = int(np.count_nonzero(wide))
+        second = [(_exact_key(secondary[i]) if secondary is not None else ()) for i in range(n)]
+        last = (
+            [conv_key(key, reverse=reverse) for key in keys] if reverse_conventions(reverse) else keys
+        )  # the arbitrary component
+        cls_list = classes.tolist()
+        wide_list = wide.tolist()
+        order = np.asarray(
+            sorted(range(n), key=lambda i: ((c := cls_list[i]), sx[i] if wide_list[c] else 0.0, second[i], last[i])),
+            dtype=np.int64,
         )
-    second = [(_exact_key(secondary[i]) if secondary is not None else ()) for i in range(n)]
-
-    last = (
-        [conv_key(key, reverse=reverse) for key in keys] if reverse_conventions(reverse) else keys
-    )  # the arbitrary component
-    cls_list = classes.tolist()
-    wide_list = wide.tolist()
-
-    def decision_key(i):
-        c = cls_list[i]
-        if wide_list[c]:
-            return (c, sx[i], second[i], last[i])
-        return (c, 0.0, second[i], last[i])
-
-    order = np.asarray(sorted(range(n), key=decision_key), dtype=np.int64)
     return TieClasses(
         order=order,
         classes=classes,
         spans=spans_array,
         quantum=float(quantum),
-        wide_classes=int(np.count_nonzero(wide)),
+        wide_classes=wide_classes,
         boundary_gaps=tuple(boundary.tolist()),
     )
 
@@ -439,18 +431,19 @@ class TieCounter:
     """
 
     def __init__(self):
-        self._counts: dict[str, TieCount] = {}
+        self._counts: dict[str, list[int]] = {}
 
     def add_counts(self, kind: str, decisions=0, inside_tie=0, wide=0, boundary=0) -> None:
         """Add integer counts to this accumulator; int conversion errors propagate."""
-        entry = self._counts.get(kind, TieCount(kind))
-        self._counts[kind] = TieCount(
-            kind,
-            entry.decisions + int(decisions),
-            entry.inside_tie + int(inside_tie),
-            entry.wide + int(wide),
-            entry.boundary + int(boundary),
-        )
+        d, i, w, b = int(decisions), int(inside_tie), int(wide), int(boundary)
+        row = self._counts.get(kind)
+        if row is None:
+            self._counts[kind] = [d, i, w, b]
+        else:
+            row[0] += d
+            row[1] += i
+            row[2] += w
+            row[3] += b
 
     def add(self, kind: str, ties: TieClasses, *, decided_inside: bool | None = None) -> None:
         """Mutate this counter by one decision; leave ties and its arrays unchanged."""
@@ -473,15 +466,17 @@ class TieCounter:
 
     def record(self) -> TieCounts:
         """Return a frozen kind-sorted snapshot; neither counter nor earlier snapshots change."""
-        return TieCounts(tuple(self._counts[kind] for kind in sorted(self._counts)))
+        return TieCounts(tuple(TieCount(kind, *self._counts[kind]) for kind in sorted(self._counts)))
 
     def counts_state(self) -> dict[str, TieCount]:
         """A copy of the accumulated counts, in insertion order (a unit's progress snapshot, store.progress)."""
-        return dict(self._counts)
+        return {kind: TieCount(kind, *row) for kind, row in self._counts.items()}
 
     def restore_counts(self, state: dict[str, TieCount]) -> None:
         """Replace the accumulated counts by a snapshot's (counts_state)."""
-        self._counts = dict(state)
+        self._counts = {
+            kind: [entry.decisions, entry.inside_tie, entry.wide, entry.boundary] for kind, entry in state.items()
+        }
 
 
 def class_sort(
@@ -516,7 +511,7 @@ def class_sort(
     )
     if counter is not None:
         counter.add(kind or "unnamed", ties)
-    return [items[i] for i in ties.order]
+    return [items[i] for i in ties.order.tolist()]
 
 
 def class_winner(
@@ -760,6 +755,8 @@ def relevant_boundaries(
     """
     if motion_value is None or len(ties_value.classes) < 2:
         return 0
+    if cut is not None and (cut <= 0 or cut >= len(ties_value.order)):
+        return 0
     signed = (-1.0 if descending else 1.0) * np.asarray(values, dtype=np.float64)
     classes = np.asarray(ties_value.classes)
     count = int(classes.max()) + 1
@@ -769,10 +766,8 @@ def relevant_boundaries(
     np.maximum.at(high, classes, signed)
     if cut is None:
         focus_class = 0
-        targets = (0,)
+        targets: tuple[int, ...] = (0,)
     else:
-        if cut <= 0 or cut >= len(ties_value.order):
-            return 0
         focus_class = int(classes[ties_value.order[cut - 1]])
         targets = (focus_class - 1, focus_class)
     guard = BOUNDARY_GUARD * float(motion_value)
@@ -846,11 +841,11 @@ def truncate(items: list, ties_value: TieClasses, limit: int, cap: int | None = 
     """
     if limit <= 0:
         return []
-    order = [int(i) for i in ties_value.order]
+    order = ties_value.order.tolist()
     if len(order) <= limit:
         return [items[i] for i in order]
     cap = 2 * limit if cap is None else cap
-    classes = ties_value.classes
+    classes = ties_value.classes.tolist()
     cut_class = classes[order[limit - 1]]
     start = limit - 1
     while start > 0 and classes[order[start - 1]] == cut_class:
@@ -875,14 +870,19 @@ class SharedCounter(TieCounter):
 
     def __init__(self):
         super().__init__()
-        import threading
-
         self._lock = threading.Lock()
 
     def add_counts(self, kind, decisions=0, inside_tie=0, wide=0, boundary=0):
         """Mutate this counter under its lock; conversion errors propagate to the caller."""
         with self._lock:
             super().add_counts(kind, decisions, inside_tie, wide, boundary)
+
+    def merge(self, other: TieCounter) -> None:
+        """Atomically fold another counter's snapshot into this counter without holding both locks."""
+        entries = other.record().entries
+        with self._lock:
+            for entry in entries:
+                super().add_counts(entry.kind, entry.decisions, entry.inside_tie, entry.wide, entry.boundary)
 
     def record(self) -> TieCounts:
         """Return a frozen snapshot under the update lock without mutating any counts."""

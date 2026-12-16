@@ -42,8 +42,8 @@ class Profile:
             raise InputError('profile sigmas must be five finite nonnegative log-intensity standard deviations')
         if not np.isfinite(self.masked_fraction) or not 0 <= self.masked_fraction < 1:
             raise InputError('masked_fraction must be finite and in [0, 1)')
-        if not np.isfinite(self.masked_mean_bp) or self.masked_mean_bp <= 0:
-            raise InputError('masked_mean_bp must be positive and finite (bp)')
+        if not np.isfinite(self.masked_mean_bp) or self.masked_mean_bp < 1.0:
+            raise InputError('masked_mean_bp must be finite and at least 1 bp')
 
 
 @dataclass(frozen=True, eq=False)
@@ -116,6 +116,8 @@ def realise_profile(extent, profile: Profile, rng: np.random.Generator) -> Reali
             cells.append(sigma * rng.standard_normal(b - a + 1) - sigma * sigma / 2)
     starts, ends = [], []
     if profile.kind == 'cascade' and profile.masked_fraction > 0:
+        if not math.isfinite(profile.masked_mean_bp) or profile.masked_mean_bp < 1.0:
+            raise InputError('masked_mean_bp must be finite and at least 1 bp')
         hazard = -np.log1p(-profile.masked_fraction)
         rate = hazard / profile.masked_mean_bp
         # Conditional residual lifetimes of all stretches already covering the left boundary.
@@ -123,9 +125,12 @@ def realise_profile(extent, profile: Profile, rng: np.random.Generator) -> Reali
         for residual in rng.exponential(profile.masked_mean_bp, k):
             starts.append(start)
             ends.append(start + residual)
+        with np.errstate(divide='ignore', over='ignore'):
+            scale = math.inf if rate <= 0.0 else 1.0 / rate
         x = start
-        while True:
-            x += rng.exponential(1 / rate)
+        while math.isfinite(scale) and scale > 0.0:
+            nxt = x + rng.exponential(scale)
+            x = nxt if nxt > x else math.nextafter(x, math.inf)
             if x > end:
                 break
             starts.append(x)
@@ -263,9 +268,28 @@ def _wide_threshold_compressed(u_vals: np.ndarray, m_counts: np.ndarray, target:
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             return np.sum(m_ld * (-np.expm1(-c * u_ld)))
 
-    lo, hi = np.longdouble(lower), 2 * np.longdouble(lower)
-    while expected(hi) < target_ld:
-        hi *= 2
+    ld_max = np.finfo(np.longdouble).max
+    ld_half = ld_max / np.longdouble(2)
+    max_cap = np.sum(m_ld[u_ld > 0])
+    if max_cap <= target_ld:
+        return ld_max
+    lo = np.longdouble(lower)
+    if not np.isfinite(lo) or lo < 0:
+        lo = ld_max if lo > 0 else np.longdouble(0)
+    hi = lo * np.longdouble(2) if (lo > 0 and lo <= ld_half) else (ld_max if lo > 0 else np.longdouble(1))
+    while True:
+        val = expected(hi)
+        if not np.isfinite(val) or val >= target_ld:
+            break
+        if not np.isfinite(hi) or hi >= ld_half:
+            hi = ld_max
+            break
+        old_hi = hi
+        lo = hi
+        hi = hi * np.longdouble(2)
+        if not np.isfinite(hi) or hi <= old_hi:
+            hi = ld_max
+            break
     for _ in range(SITE_BISECTION_STEPS):
         mid = lo + (hi - lo) / 2
         if expected(mid) < target_ld:
@@ -586,6 +610,7 @@ def _draw_count_from_runs(
     picked: list[np.ndarray] = []
     rem_starts, rem_counts, rem_vals = r_starts, r_counts, r_vals
     need = int(count)
+    zero_streak = 0
     while need > 0:
         rem_cap = int(rem_counts.sum())
         if need >= rem_cap:
@@ -601,17 +626,35 @@ def _draw_count_from_runs(
             _, best_y = _smallest(clocks, y, need)
             picked.append(best_y)
             break
+        vmax = float(rem_vals.max())
+        if not math.isfinite(vmax) or vmax <= 0.0:
+            raise InputError("site weights must be positive and finite")
         q_target = min(rem_cap - 0.5, need + 6.0 * math.sqrt(need) + 32.0)
-        c_hi = _threshold_compressed(rem_vals, rem_counts, q_target, float(rem_vals.max()))
-        p_run = _run_hit_probs(c_hi, rem_vals)
+        work_vals = rem_vals
+        c_hi = _threshold_compressed(work_vals, rem_counts, q_target, vmax)
+        p_run = _run_hit_probs(c_hi, work_vals)
+        expected_hits = float(np.dot(rem_counts, p_run)) if np.all(np.isfinite(p_run)) else 0.0
+        if expected_hits < 1.0 and vmax != 1.0:
+            with np.errstate(over="ignore", under="ignore"):
+                scaled = rem_vals / vmax
+            if np.all(np.isfinite(scaled)):
+                work_vals = scaled
+                c_hi = _threshold_compressed(work_vals, rem_counts, q_target, float(work_vals.max()))
+                p_run = _run_hit_probs(c_hi, work_vals)
+        if not np.all(np.isfinite(p_run)) or not np.any(p_run > 0.0):
+            raise InputError("site weights underflowed sampling probability")
         k_run = rng.binomial(rem_counts, p_run)
         n_fired = int(k_run.sum())
         if n_fired == 0:
+            zero_streak += 1
+            if zero_streak >= 64:
+                raise InputError("site race made no progress: weights underflowed sampling probability")
             continue
+        zero_streak = 0
         pos_fired, ridx_fired = _sample_from_runs(rem_starts, rem_counts, k_run, rng)
         if n_fired >= need:
             u = rng.random(n_fired)
-            w_f = rem_vals[ridx_fired]
+            w_f = work_vals[ridx_fired]
             p_f = p_run[ridx_fired]
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 # Exact truncated exponential T | (T <= c_hi): inverse CDF is -log1p(-u * p) / w.

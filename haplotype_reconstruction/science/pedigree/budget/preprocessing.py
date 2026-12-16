@@ -301,14 +301,29 @@ def account_for_noise(x, scores, kind, edges, risks, budget):
     """
     n = len(x)
     denom = max(1, n - 1)
+    has_single = False
+    for i in range(n):
+        if kind[i] == KIND_SINGLE:
+            has_single = True
+            break
+    if not has_single:
+        return
+    total_support = 0.0
+    for j in range(n):
+        total_support += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
+    finite_total = math.isfinite(total_support)
     for i in range(n):
         if kind[i] != KIND_SINGLE:
             continue
-        support = 0.0
-        for j in range(n):
-            if j != i:
-                support += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
-        support /= denom
+        own = min(1.0, (scores[i, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
+        if finite_total and math.isfinite(own):
+            support = (total_support - own) / denom
+        else:
+            support = 0.0
+            for j in range(n):
+                if j != i:
+                    support += min(1.0, (scores[j, 2] / SINGLETON_SUPPORT_SCALE) ** 3)
+            support /= denom
         peer = x[i, X_PANEL_ERROR] / PEER_ERROR_SCALE
         exposure = support / PANEL_MASS_SCALE
         extra = NOISE_WEIGHT * peer**2 / (1.0 + exposure**2) + NAME_CONFLICT_WEIGHT * x[i, X_SINGLE_ERROR]

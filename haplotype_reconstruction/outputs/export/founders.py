@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import gzip
 import io
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -158,6 +159,29 @@ def founder_values(sites: SiteTable, panels, release_segments=None) -> list[tupl
     return blocks
 
 
+def _iter_boundary_covers(blocks, boundaries):
+    """Yield ``(a, b, cover)`` for each consecutive boundary pair in O(C_seg log C_seg + sum |cover| log |cover|)."""
+    starts: dict[int, list[int]] = defaultdict(list)
+    stops: dict[int, list[int]] = defaultdict(list)
+    for index, (lo, hi, _) in enumerate(blocks):
+        if lo < hi:
+            starts[lo].append(index)
+            stops[hi].append(index)
+    active: set[int] = set()
+    for a, b in zip(boundaries[:-1], boundaries[1:], strict=False):
+        if a in stops:
+            active.difference_update(stops[a])
+        if a in starts:
+            active.update(starts[a])
+        yield a, b, (sorted(active) if active else ())
+
+
+def _founder_chunk_sites(total_cols: int) -> int:
+    if total_cols <= 0:
+        return VCF_CHUNK_SITES
+    return max(1, min(VCF_CHUNK_SITES, (1 << 20) // total_cols))
+
+
 def write_founder_vcf(
     path: Path,
     sites: SiteTable,
@@ -181,20 +205,20 @@ def write_founder_vcf(
     blocks = founder_values(sites, panels, release_segments)
     columns = [vcf_column(component, row) for component, (_, calls) in enumerate(panels) for row in range(len(calls))]
     length = (int(sites.positions[-1]) if len(sites.positions) else 0) if synthetic else sites.contig_length
-    header = (
-        FILEFORMAT
-        + "##source=haplotype-reconstruction\n"
-        + f"##haplotype_reconstruction_release={writer_release()}\n"
-        + contig_line(contig, length)
-        + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Founder allele (haploid): 0 REF, 1 ALT, . unknown '
-        "(withheld, or no painted carrier observes it) or outside the column's component; no imputation\">\n"
-        + site_header_lines(sites)
-        + '##founder_columns="cC_Hk is founder row k of release segment C of this chromosome. Founder labels '
+    header_parts = [
+        FILEFORMAT,
+        "##source=haplotype-reconstruction\n",
+        f"##haplotype_reconstruction_release={writer_release()}\n",
+        contig_line(contig, length),
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Founder allele (haploid): 0 REF, 1 ALT, . unknown '
+        '(withheld, or no painted carrier observes it) or outside the column\'s component; no imputation">\n',
+        site_header_lines(sites),
+        '##founder_columns="cC_Hk is founder row k of release segment C of this chromosome. Founder labels '
         "are segment-local: columns of different segments (c0_H1, c1_H1) are not implied to be one "
         "founder. A column has calls only inside its segment's span (first to last panel position; "
-        '##component lines) and . outside it; inside the span . marks an allele the panel withholds"\n'
-        f"##founder_stage={stage}\n"
-    )
+        '##component lines) and . outside it; inside the span . marks an allele the panel withholds"\n',
+        f"##founder_stage={stage}\n",
+    ]
     for component, (positions, calls) in enumerate(panels):
         unobserved = "" if withheld is None else f",UnobservedWithheld={int(withheld[component])}"
         release_info = ""
@@ -205,7 +229,7 @@ def write_founder_vcf(
                 f"SegmentIndex={segment['segment_index']},"
                 f"AmbiguousWithheld={segment['withheld_ambiguous_alleles']}"
             )
-        header += (
+        header_parts.append(
             f"##component=<ID=c{component},Start={int(positions[0])},End={int(positions[-1])},"
             f"Founders={len(calls)},Sites={len(positions)}{unobserved}{release_info}>\n"
         )
@@ -213,7 +237,7 @@ def write_founder_vcf(
         for component, segment in enumerate(release_segments):
             for number, detail in enumerate(segment.get("count_unverified", ())):
                 first, last = detail["uncertainty_interval"]
-                header += (
+                header_parts.append(
                     f"##founder_count_verification=<ID=c{component}u{number},Status=count_unverified,"
                     f"SourceComponent={segment['source_component']},SegmentIndex={segment['segment_index']},"
                     f"Start={first},End={last},Cause={detail['cause']},"
@@ -221,7 +245,7 @@ def write_founder_vcf(
                 )
             for number, detail in enumerate(segment.get("continuation_unverified", ())):
                 first, last = detail["uncertainty_interval"]
-                header += (
+                header_parts.append(
                     f"##founder_continuation_verification=<ID=c{component}v{number},"
                     f"Status=continuation_unverified,SourceComponent={segment['source_component']},"
                     f"SegmentIndex={segment['segment_index']},Start={first},End={last},"
@@ -230,31 +254,32 @@ def write_founder_vcf(
                 )
             for number, detail in enumerate(segment.get("ambiguity", ())):
                 first, last = detail["uncertainty_interval"]
-                header += (
+                header_parts.append(
                     f"##founder_ambiguity=<ID=c{component}a{number},SourceComponent="
                     f"{segment['source_component']},SegmentIndex={segment['segment_index']},"
                     f"Start={first},End={last},Reason={detail['kind']},"
                     f"Alternatives={detail['alternative_count']}>\n"
                 )
     if withheld is not None:
-        header += (
+        header_parts.append(
             f"##unobserved_founder_alleles={int(sum(withheld))}\n"
             '##unobserved_founder_alleles_rule="a founder allele is written as . when no sample whose '
             'published painting (at the shared release posterior) names that founder at the site has read depth '
             'there (release 2.2; published calls 4.36)"\n'
         )
     if sites.full_length:
-        header += common_allele_line()
+        header_parts.append(common_allele_line())
         if release_segments is not None:
-            header += (
+            header_parts.append(
                 '##assembly_ambiguity_r5="r5 filling cannot bridge release segments or restore a row '
                 'withheld for evaluated unresolved assembly content"\n'
             )
     if synthetic:
-        header += '##synthetic_alleles="A/C encode abstract simulated 0/1; not reference-genome bases"\n'
-    header += (
+        header_parts.append('##synthetic_alleles="A/C encode abstract simulated 0/1; not reference-genome bases"\n')
+    header_parts.append(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO" + ("\tFORMAT\t" + "\t".join(columns) if columns else "") + "\n"
     )
+    header = "".join(header_parts)
     col_offsets: list[int] = []
     total_cols = 0
     for _, calls in panels:
@@ -285,12 +310,12 @@ def write_founder_vcf(
             line_ends = np.cumsum([len(line.encode()) for line in lines], dtype=np.int64)
         writer.write_chunk(np.frombuffer(raw, dtype=np.uint8), line_ends)
 
+    step = _founder_chunk_sites(total_cols)
     try:
-        for a, b in zip(boundaries[:-1], boundaries[1:], strict=False):
-            cover = [index for index, (lo, hi, _) in enumerate(blocks) if lo <= a and b <= hi]
+        for a, b, cover in _iter_boundary_covers(blocks, boundaries):
             if not total_cols or not cover:
-                for start in range(a, b, VCF_CHUNK_SITES):
-                    stop = min(b, start + VCF_CHUNK_SITES)
+                for start in range(a, b, step):
+                    stop = min(b, start + step)
                     lines = [
                         f"{contig}\t{rows[row]}\t.\t{refs[row]}\t{alts[row]}\t.\t{filters[row]}\t.{dot_tail}"
                         for row in range(start, stop)
@@ -298,8 +323,8 @@ def write_founder_vcf(
                     write_lines(lines)
                 continue
             suffix_width = 4 + 2 * total_cols
-            for start in range(a, b, VCF_CHUNK_SITES):
-                stop = min(b, start + VCF_CHUNK_SITES)
+            for start in range(a, b, step):
+                stop = min(b, start + step)
                 chunk_len = stop - start
                 # Vectorized byte formatting of "\tGT\t<c0>\t<c1>...\n" for all rows in chunk.
                 geno = np.full((chunk_len, suffix_width), 9, dtype=np.uint8)  # '\t'
@@ -346,10 +371,10 @@ def _write_founder_bcf(
         alts = sites.alt.tolist()
         bits_list = sites.removed_bits.tolist() if sites.full_length else None
 
-        for a, b in zip(boundaries[:-1], boundaries[1:], strict=False):
-            cover = [index for index, (lo, hi, _) in enumerate(blocks) if lo <= a and b <= hi]
-            for start in range(a, b, VCF_CHUNK_SITES):
-                stop = min(b, start + VCF_CHUNK_SITES)
+        step = _founder_chunk_sites(total_cols)
+        for a, b, cover in _iter_boundary_covers(blocks, boundaries):
+            for start in range(a, b, step):
+                stop = min(b, start + step)
                 chunk_len = stop - start
                 allele_pairs = []
                 for row in range(start, stop):

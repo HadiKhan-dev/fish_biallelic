@@ -87,7 +87,7 @@ def _require_int_scalar(name: str, key: str, raw: Any) -> int:
 
 
 def _validate_npz(name: str, fp: Any, *, strict_schema: bool = True) -> None:
-    """Validate structure, finiteness, tree indices, acyclicity, and (when present or strict) v2 feature schema."""
+    """Validate structure, finiteness, tree indices, acyclicity, and (when present or strict) v3 feature schema."""
     if name not in _MODEL_SCHEMAS:
         raise InputError(f"unknown fitted pedigree model asset: {name}")
     tree_key, expected_n, expected_names = _MODEL_SCHEMAS[name]

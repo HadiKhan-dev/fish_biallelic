@@ -421,6 +421,8 @@ def refit_chromosome(
             yield_excluded[np.asarray(corrected_rows, dtype=np.int64)] = True
         # A24-16: fuse contig_depth_profile + estimate_component_yields counts scan into one pass within RAM cap.
         mu, site_dp, denom, depth_cache = contig_depth_profile(counts_source, yield_excluded, return_depth=True)
+        positive_dp = site_dp[site_dp > 0]
+        med_site_dp = float(np.median(positive_dp)) if len(positive_dp) else 1.0
         err_s, het_s = read_model.error_and_heterozygote()
         inv_conc = float(read_model.heterozygote_inverse_concentration)
         yield_cohort = painting_cohort(painting, evidence.positions, evidence.loo_frequencies)
@@ -459,11 +461,16 @@ def refit_chromosome(
                 site_dp,
                 denom,
                 depth=depth_cache,
+                median_site_dp=med_site_dp,
             )
             active_cols = y_est.active_sites
             active_rho = y_est.rho_loss
             if len(active_cols) and len(skip_ev_sites):
-                keep_yield = ~np.isin(sites[active_cols], skip_ev_sites)
+                ev_act = sites[active_cols]
+                pos = np.searchsorted(skip_ev_sites, ev_act, side="left")
+                in_skip = pos < len(skip_ev_sites)
+                in_skip[in_skip] = skip_ev_sites[pos[in_skip]] == ev_act[in_skip]
+                keep_yield = ~in_skip
                 active_cols = active_cols[keep_yield]
                 active_rho = np.ascontiguousarray(active_rho[:, keep_yield], dtype=np.float64)
 
@@ -555,6 +562,7 @@ def refit_chromosome(
                 mass_second=active_masses[:, :, 2],
                 excluded_rows=corrected_rows,
                 skip_ev_sites=skip_ev_sites,
+                skip_sorted=True,
             )
             yield_moved = published != published_before
             # A24-08: cells newly filled by FR10 had cell_class == -1 from primary refit; assign their carrier class

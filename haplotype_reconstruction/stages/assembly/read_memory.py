@@ -85,26 +85,28 @@ def _read_setup_identity(evidence_identity: str, painting: PaintingParameters, m
 def _load_or_publish_read_setup(file, evidence_identity: str, painting: PaintingParameters, manifest):
     """Resume the contig's fitted library setup from its checkpoint file, or fit and publish it once."""
     from ...contracts.roles import require_schema
-    from ...store.protocol import claim, publish, resume
+    from ...store.protocol import publish, resume
+    from ..framework import claim_or_load
     from ..painting.read_state import contig_read_libraries
 
     identity = _read_setup_identity(evidence_identity, painting, manifest)
     key = _READ_SETUP_PREFIX + identity
-    saved = resume(file, key, identity)
-    if saved is not None:
+
+    def _fit():
+        return contig_read_libraries(file, evidence_identity, painting)[2]
+
+    def _load():
+        saved = resume(file, key, identity)
+        if saved is None:
+            return _fit()
         require_schema(saved.payload, _READ_SETUP_SCHEMA)
         return saved.payload["read_setup"]
-    with claim(file, key, identity, blocking=True) as needed:
-        if needed:
-            _, _, setup = contig_read_libraries(file, evidence_identity, painting)
-            publish(file, key, identity, {"schema": _READ_SETUP_SCHEMA, "read_setup": setup})
-            return setup
-    saved = resume(file, key, identity)
-    if saved is not None:
-        require_schema(saved.payload, _READ_SETUP_SCHEMA)
-        return saved.payload["read_setup"]
-    _, _, setup = contig_read_libraries(file, evidence_identity, painting)
-    return setup
+
+    return claim_or_load(
+        file, key, identity, load=_load, compute=_fit,
+        save=lambda setup: publish(file, key, identity, {"schema": _READ_SETUP_SCHEMA, "read_setup": setup}),
+        blocking=True,
+    )
 
 
 def open_builder(source: ReadMemorySource, *, evidence=None):

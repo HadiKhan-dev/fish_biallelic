@@ -24,6 +24,7 @@ import math
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.special import gammaln
 
 from ...contracts.selection import PathFit
 from ...core.kernels import kernel
@@ -247,26 +248,35 @@ class ContextFounders:
         return self.claims(panel)[1]
 
 
-@functools.cache
+@functools.lru_cache(maxsize=512)
+def _edit_codes(n: int) -> NDArray[np.float64]:
+    """edit_ball_code(n, d) for d = 0..n (a founder's distance to a row never exceeds its called sites), read-only.
+
+    Computed in O(n) via ``np.logaddexp.accumulate`` on log binomial coefficients, avoiding O(n^2) summation per call
+    and unbounded cache growth across distinct ``n``."""
+    n = int(n)
+    if n <= 0:
+        codes = np.zeros(1, dtype=np.float64)
+        codes.flags.writeable = False
+        return codes
+    j = np.arange(n + 1, dtype=np.float64)
+    log_comb = gammaln(n + 1.0) - gammaln(j + 1.0) - gammaln(n - j + 1.0)
+    full = n * math.log(2.0)
+    codes = np.minimum(np.logaddexp.accumulate(log_comb), full)
+    codes[0] = 0.0
+    codes[n] = full
+    codes.flags.writeable = False
+    return codes
+
+
 def edit_ball_code(n: int, d: int) -> float:
     """log sum_{j<=d} C(n, j) (nats): the code length of a row within Hamming distance d of a founder's n called sites.
     Increasing in d (unlike log C(n, d), which falls again beyond n/2); 0 at d = 0."""
-    if d <= 0:
+    if d <= 0 or n <= 0:
         return 0.0
     if d >= n:
         return n * math.log(2.0)  # the whole space: the exact endpoint
-    terms = [math.lgamma(n + 1) - math.lgamma(j + 1) - math.lgamma(n - j + 1) for j in range(min(d, n) + 1)]
-    top = max(terms)
-    # Never above the whole space's exact code (rounding of the sum near d = n - 1).
-    return min(top + math.log(math.fsum(math.exp(x - top) for x in terms)), n * math.log(2.0))
-
-
-@functools.cache
-def _edit_codes(n: int) -> NDArray[np.float64]:
-    """edit_ball_code(n, d) for d = 0..n (a founder's distance to a row never exceeds its called sites), read-only."""
-    codes = np.array([edit_ball_code(n, d) for d in range(n + 1)], dtype=np.float64)
-    codes.flags.writeable = False
-    return codes
+    return float(_edit_codes(int(n))[int(d)])
 
 
 def matching_costs(cost: NDArray[np.float64]) -> list[tuple[float, NDArray[np.int64]]]:
@@ -670,59 +680,138 @@ def _matching_sensitivities(cost):
     )
 
 
-@kernel(
-    overloads="b[2], i64[1]*2, i64*2, b[1], i64[1], b[1]*2, i64[1]*2",
-    cache=True,
-    nogil=True,
-)
-def _minimum_edges_saturate_buf(edges, match_row, match_f, i, j, extra, rows, covered, seen, stack, via):
-    """Buffer-reusing saturation check for ``_merge_certificates`` (zero per-merge heap allocations)."""
+@kernel(overloads="b[2], i64[1]*4, i64", cache=True, nogil=True)
+def _build_rstar_dominators(edges, match_row, match_f, f_ptr, f_rows, r_star):
+    """Exact O(K^2 F + K^3) dominator-tree and ``max_avoid`` preprocessing for one unmatched row ``r_star`` of a
+    maximum matching ``M_0`` in the directed alternating graph ``D`` on founders (``f -> f'`` when ``f`` is matched
+    to row ``r = match_f[f]`` and ``edges[r, f']``).
+
+    Returns ``(reach bool[K], lca_depth int64[K, K], max_avoid int64[K, F])``:
+    - ``reach[r]``: ``match_row[r]`` is reachable from ``N(r_star)`` in ``D``.
+    - ``lca_depth[i, j]``: depth of ``LCA(match_row[i], match_row[j])`` in the dominator tree rooted at ``r_star``
+      (0 when no founder dominates both).
+    - ``max_avoid[r, f]``: largest ``b`` in ``0..d-1`` such that ``f`` reaches ``match_row[r]`` in ``D`` avoiding
+      its ``b`` shallowest dominators (``-1`` if unreachable).
+    """
     k, f_count = edges.shape
+    reach = np.zeros(k, dtype=np.bool_)
+    in_b0 = np.zeros(f_count, dtype=np.bool_)
+    queue = np.empty(f_count, dtype=np.int64)
+    q_head = 0
+    q_tail = 0
     for f in range(f_count):
-        r = match_f[f]
-        rows[f] = r if (r >= 0 and r != i and r != j) else -1
-    for r in range(k):
-        covered[r] = r != i and r != j and match_row[r] >= 0
-    covered[k] = False
-    for start in range(k + 1):
-        if start < k and (start == i or start == j or covered[start]):
+        if edges[r_star, f] and not in_b0[f]:
+            in_b0[f] = True
+            queue[q_tail] = f
+            q_tail += 1
+    while q_head < q_tail:
+        u = queue[q_head]
+        q_head += 1
+        ru = match_f[u]
+        if ru < 0:
             continue
+        reach[ru] = True
+        for z in range(f_count):
+            if edges[ru, z] and not in_b0[z]:
+                in_b0[z] = True
+                queue[q_tail] = z
+                q_tail += 1
+
+    b_rows = np.empty(k, dtype=np.int64)
+    nb = 0
+    for r in range(k):
+        if reach[r]:
+            b_rows[nb] = r
+            nb += 1
+
+    dom = np.zeros((k, k), dtype=np.bool_)
+    dom_depth = np.zeros(k, dtype=np.int64)
+    vis = np.empty(f_count, dtype=np.bool_)
+    for idx in range(nb):
+        fv = match_row[b_rows[idx]]
+        rv = b_rows[idx]
         for f in range(f_count):
-            seen[f] = False
-        depth = 0
-        stack[0] = start
-        via[0] = 0
-        found = -1
-        while depth >= 0:
-            r = stack[depth]
-            f = via[depth]
-            advanced = False
-            while f < f_count:
-                is_edge = extra[f] if r == k else edges[r, f]
-                if is_edge and not seen[f]:
-                    seen[f] = True
-                    via[depth] = f + 1
-                    owner = rows[f]
-                    if owner < 0:
-                        found = f
+            vis[f] = False
+        q_head = 0
+        q_tail = 0
+        for f in range(f_count):
+            if f != fv and edges[r_star, f] and not vis[f]:
+                vis[f] = True
+                queue[q_tail] = f
+                q_tail += 1
+        while q_head < q_tail:
+            u = queue[q_head]
+            q_head += 1
+            ru = match_f[u]
+            if ru < 0:
+                continue
+            for z in range(f_count):
+                if z != fv and edges[ru, z] and not vis[z]:
+                    vis[z] = True
+                    queue[q_tail] = z
+                    q_tail += 1
+        for jdx in range(nb):
+            rw = b_rows[jdx]
+            if not vis[match_row[rw]]:
+                dom[rv, rw] = True
+                dom_depth[rw] += 1
+
+    lca_depth = np.zeros((k, k), dtype=np.int64)
+    for a in range(nb):
+        ri = b_rows[a]
+        lca_depth[ri, ri] = dom_depth[ri]
+        for b in range(a + 1, nb):
+            rj = b_rows[b]
+            best = 0
+            for c in range(nb):
+                rv = b_rows[c]
+                if dom[rv, ri] and dom[rv, rj] and dom_depth[rv] > best:
+                    best = dom_depth[rv]
+            lca_depth[ri, rj] = best
+            lca_depth[rj, ri] = best
+
+    max_avoid = np.full((k, f_count), -1, dtype=np.int64)
+    chain = np.empty(k, dtype=np.int64)
+    rank = np.empty(f_count, dtype=np.int64)
+    for a in range(nb):
+        ri = b_rows[a]
+        d = dom_depth[ri]
+        for c in range(nb):
+            rv = b_rows[c]
+            if dom[rv, ri]:
+                chain[dom_depth[rv] - 1] = match_row[rv]
+        for f in range(f_count):
+            rank[f] = d + 1
+        for step in range(d):
+            rank[chain[step]] = step + 1
+        # Unlock dominators deepest-first so each founder enters the reverse BFS queue at most once.
+        for b in range(d - 1, -1, -1):
+            unlock = chain[b]
+            q_head = 0
+            q_tail = 0
+            if b == d - 1:
+                can_go = True
+            else:
+                ru = match_f[unlock]
+                can_go = False
+                for z in range(f_count):
+                    if edges[ru, z] and max_avoid[ri, z] > b:
+                        can_go = True
                         break
-                    depth += 1
-                    stack[depth] = owner
-                    via[depth] = 0
-                    advanced = True
-                    break
-                f += 1
-            if found >= 0:
-                break
-            if not advanced:
-                depth -= 1
-        if found < 0:
-            return False
-        rows[found] = stack[depth]
-        for t in range(depth - 1, -1, -1):
-            rows[via[t] - 1] = stack[t]
-        covered[start] = True
-    return True
+            if can_go:
+                max_avoid[ri, unlock] = b
+                queue[0] = unlock
+                q_tail = 1
+            while q_head < q_tail:
+                u = queue[q_head]
+                q_head += 1
+                for p_idx in range(f_ptr[u], f_ptr[u + 1]):
+                    v = match_row[f_rows[p_idx]]
+                    if max_avoid[ri, v] < 0 and rank[v] > b:
+                        max_avoid[ri, v] = b
+                        queue[q_tail] = v
+                        q_tail += 1
+    return reach, lca_depth, max_avoid
 
 
 @kernel(overloads="f64[2]*2, i64[1]*3, f64[1]*2", cache=True, nogil=True)
@@ -773,8 +862,9 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
     lower bound is in the transformed units (without code_sums).
 
     Pre-sorts ``minimum`` once (O(K) linear merge per candidate instead of O(K log K)) and precomputes exact
-    O(K^2 F) alternating-path reachability from unmatched and matched founders so every ``rem_matched == k - 2``
-    merge is certified in O(F) instead of O(K F) Kuhn DFS (A20-09)."""
+    O(K^2 F) alternating-path reachability plus (when ``total_matched`` is ``k - 1`` or ``k - 2``)
+    ``_build_rstar_dominators`` (dominator tree and incremental ``max_avoid`` reverse BFS) so every merge is
+    certified in O(F), keeping total cost O(K^2 F + K^3 + M (K + F)) = O(K^3)."""
     k, f_count = edges.shape
     count = len(first)
     certified = np.zeros(count, dtype=np.bool_)
@@ -796,26 +886,27 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
             min_order[pos + 1] = min_order[pos]
             pos -= 1
         min_order[pos + 1] = key_r
-    # Preallocate Kuhn buffers once for the rare rem_matched < k - 2 fallback.
-    kuhn_rows = np.empty(f_count, dtype=np.int64)
-    kuhn_covered = np.empty(k + 1, dtype=np.bool_)
-    kuhn_seen = np.empty(f_count, dtype=np.bool_)
-    kuhn_stack = np.empty(k + 1, dtype=np.int64)
-    kuhn_via = np.empty(k + 1, dtype=np.int64)
     total_matched = 0
-    unmatched_row = -1
+    unm1 = -1
+    unm2 = -1
     for r in range(k):
         if match_row[r] >= 0:
             total_matched += 1
+        elif unm1 < 0:
+            unm1 = r
         else:
-            unmatched_row = r
+            unm2 = r
     can_ever_saturate = rows <= f_count and total_matched >= rows - 1
     # Exact alternating-path reachability in O(K^2 F):
     # reach_unm[f] = founder f can reach an unmatched founder along M_0-alternating paths.
     # reach_row[r, f] = founder f can reach match_row[r] along M_0-alternating paths.
     reach_unm = np.zeros(f_count, dtype=np.bool_)
     reach_row = np.zeros((k, f_count), dtype=np.bool_)
-    rstar_reach = np.zeros(k, dtype=np.bool_)
+    r1_reach = np.empty(0, dtype=np.bool_)
+    r2_reach = np.empty(0, dtype=np.bool_)
+    lca_depth = np.empty((0, 0), dtype=np.int64)
+    max_avoid = np.empty((0, 0), dtype=np.int64)
+    pair_sat = np.empty((0, 0), dtype=np.bool_)
     if can_ever_saturate and f_count > 0:
         # Build CSR reverse adjacency: for each founder f, matched rows r with edges[r, f].
         f_ptr = np.zeros(f_count + 1, dtype=np.int64)
@@ -870,13 +961,40 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
                         reach_row[r_t, v] = True
                         queue[q_tail] = v
                         q_tail += 1
-        if total_matched == k - 1 and unmatched_row >= 0:
+        if total_matched == k - 1 or total_matched == k - 2:
+            r1_reach, lca_depth, max_avoid = _build_rstar_dominators(
+                edges, match_row, match_f, f_ptr, f_rows, np.int64(unm1)
+            )
+        if total_matched == k - 2:
+            r2_reach = np.zeros(k, dtype=np.bool_)
             for r_t in range(k):
                 if match_row[r_t] >= 0:
                     for f in range(f_count):
-                        if edges[unmatched_row, f] and reach_row[r_t, f]:
-                            rstar_reach[r_t] = True
+                        if edges[unm2, f] and reach_row[r_t, f]:
+                            r2_reach[r_t] = True
                             break
+            pair_sat = np.zeros((k, k), dtype=np.bool_)
+            for a in range(k):
+                if a == unm1 or a == unm2:
+                    continue
+                ra = r1_reach[a]
+                for b in range(a + 1, k):
+                    if b == unm1 or b == unm2:
+                        continue
+                    rb = r1_reach[b]
+                    ok = False
+                    if ra and rb:
+                        du = lca_depth[a, b]
+                        for f in range(f_count):
+                            if edges[unm2, f] and (max_avoid[a, f] >= du or max_avoid[b, f] >= du):
+                                ok = True
+                                break
+                    elif ra:
+                        ok = r2_reach[b]
+                    elif rb:
+                        ok = r2_reach[a]
+                    pair_sat[a, b] = ok
+                    pair_sat[b, a] = ok
     for m in range(count):
         i, j = first[m], second[m]
         smallest = np.inf
@@ -929,23 +1047,43 @@ def _merge_certificates(edges, match_row, match_f, minimum, row_cost, first, sec
                     if extra[f] and (reach_unm[f] or (fi >= 0 and reach_row[i, f]) or (fj >= 0 and reach_row[j, f])):
                         is_sat = True
                         break
-            elif total_matched == k - 1 and not (rstar_reach[i] or rstar_reach[j]):
-                # Exact O(1) prune: unmatched_row cannot reach {fi, fj} (nor F_unmatched by maximality of M_0).
-                is_sat = False
+            elif total_matched == k - 1:
+                # Case 2b: unm1 not in {i, j}; disjoint paths from {unm1, extra} to F_unm U {fi, fj}.
+                ri = r1_reach[i]
+                rj = r1_reach[j]
+                if ri and rj:
+                    du = lca_depth[i, j]
+                    for f in range(f_count):
+                        if extra[f] and (reach_unm[f] or max_avoid[i, f] >= du or max_avoid[j, f] >= du):
+                            is_sat = True
+                            break
+                elif ri:
+                    for f in range(f_count):
+                        if extra[f] and (reach_unm[f] or reach_row[j, f]):
+                            is_sat = True
+                            break
+                elif rj:
+                    for f in range(f_count):
+                        if extra[f] and (reach_unm[f] or reach_row[i, f]):
+                            is_sat = True
+                            break
             else:
-                is_sat = _minimum_edges_saturate_buf(
-                    edges,
-                    match_row,
-                    match_f,
-                    i,
-                    j,
-                    extra,
-                    kuhn_rows,
-                    kuhn_covered,
-                    kuhn_seen,
-                    kuhn_stack,
-                    kuhn_via,
-                )
+                # Case 3b / 3c (total_matched == k - 2, rem_matched < k - 2): {unm1, unm2} take {fi, fj}, extra takes F_unm.
+                if i == unm1:
+                    need_unm = r2_reach[j]
+                elif j == unm1:
+                    need_unm = r2_reach[i]
+                elif i == unm2:
+                    need_unm = r1_reach[j]
+                elif j == unm2:
+                    need_unm = r1_reach[i]
+                else:
+                    need_unm = pair_sat[i, j]
+                if need_unm:
+                    for f in range(f_count):
+                        if extra[f] and reach_unm[f]:
+                            is_sat = True
+                            break
             if is_sat:
                 certified[m] = True
                 whole = best + code_sums[m]
@@ -1027,6 +1165,8 @@ class ContextScreen:
         if not hasattr(self, "_row_minimum"):
             cost = self.cost
             self._row_minimum = cost.min(axis=0) if len(cost) else np.zeros(self.rows)
+            self._sorted_min_order = np.argsort(self._row_minimum, kind="stable")
+            self._sorted_min_values = self._row_minimum[self._sorted_min_order]
             self._minimum_edges = np.ascontiguousarray((cost == self._row_minimum[None, :]).T)
             match_row = np.full(self.rows, -1, dtype=np.int64)
             match_f = np.full(len(cost), -1, dtype=np.int64)
@@ -1053,11 +1193,10 @@ class ContextScreen:
     def pair_drop_minima_lower(self, i: int, j: int) -> float:
         """A lower bound of the shortest description length (edit code plus dictionary term) of a merge whose
         consensus equals a third row (the panel loses rows i and j and gains none: K - 2 rows): any m claimed rows
-        cost at least the sum of the m smallest row minima. O(K log K)."""
-        minimum, _ = self._minimum_structure()
-        keep = np.ones(self.rows, dtype=bool)
-        keep[[i, j]] = False
-        values = np.sort(minimum[keep])
+        cost at least the sum of the m smallest row minima. O(K) from the pre-sorted row minima."""
+        self._minimum_structure()
+        order = self._sorted_min_order
+        values = self._sorted_min_values[(order != i) & (order != j)]
         rows = self.rows - 2
         top = min(len(self.context), rows)
         sums = np.concatenate([[0.0], np.cumsum(values[:top])])

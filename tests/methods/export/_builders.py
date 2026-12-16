@@ -727,7 +727,6 @@ def make_evidence_decisions(
             error_rate=0.002,
             flagged=fl,
             lrt=np.asarray([0.123, 25.678, float("nan")][:n_samples], dtype=np.float64),
-            plain_lrt=np.full(n_samples, float("nan"), dtype=np.float64),
             foreign_fraction=ff,
             foreign_share=np.asarray([0.001111, 0.123456, float("nan")][:n_samples], dtype=np.float64),
             heterozygote_fit=np.asarray([0.5012, 0.4899, float("nan")][:n_samples], dtype=np.float64),

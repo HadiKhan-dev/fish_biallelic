@@ -386,16 +386,8 @@ def _genotype_counts_into(
                             n_d += 1
                         depth_cnt[d_v] += 1
                     else:
-                        found = False
-                        for o in range(n_over):
-                            if over_d[o] == d_v:
-                                over_cnt[o] += 1
-                                found = True
-                                break
-                        if not found:
-                            over_d[n_over] = d_v
-                            over_cnt[n_over] = 1
-                            n_over += 1
+                        over_d[n_over] = d_v
+                        n_over += 1
                 if r_v >= 0 and a_v >= 0 and r_v <= gmax and a_v <= gmax:
                     if grid_cnt[r_v, a_v] == 0:
                         used_r[n_grid] = r_v
@@ -552,6 +544,25 @@ def _genotype_counts_into(
                                 wd = w
                     lam += dc * (f1 * het + f0 * w0 + f2 * wd)
                     kap += dc * d * (f0 * (w1 - w0) + f2 * (wd1 - wd))
+                if n_over > 1:
+                    over_d[:n_over].sort(kind="mergesort")
+                    u_over = 0
+                    cur_d = over_d[0]
+                    cur_c = np.int32(1)
+                    for o in range(1, n_over):
+                        if over_d[o] == cur_d:
+                            cur_c += np.int32(1)
+                        else:
+                            over_d[u_over] = cur_d
+                            over_cnt[u_over] = cur_c
+                            u_over += 1
+                            cur_d = over_d[o]
+                            cur_c = np.int32(1)
+                    over_d[u_over] = cur_d
+                    over_cnt[u_over] = cur_c
+                    n_over = u_over + 1
+                elif n_over == 1:
+                    over_cnt[0] = np.int32(1)
                 for o in range(n_over):
                     d = over_d[o]
                     dc = float(over_cnt[o])
@@ -764,13 +775,47 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
                 n=len(x),
                 width=1.0,
             )
-    counts, edges = np.histogram(x, bins=nb, range=(lo, hi))
-    centres = 0.5 * (edges[1:] + edges[:-1])
     kernel = np.ones(smooth) / smooth
-    if nb >= smooth:
-        smoothed = np.convolve(counts, kernel, mode="same")
+    if integer and nb > _WALK_MAXIMUM_BINS and (nb > (1 << 50) or smooth > 1024):
+        # Beyond float64 unit-spacing / extreme smoothing kernels, widen integer bins to stay finite in RAM.
+        width = max(width, float(np.ceil((hi - lo) / _WALK_MAXIMUM_BINS)))
+        nb = int(np.ceil((hi - lo) / width))
+        hi = lo + nb * width
+    if integer and nb > _WALK_MAXIMUM_BINS:
+        # Exact sparse histogram over occupied bins, their smoothing support (+ 1 zero neighbour for
+        # half-maximum interpolation), and both core endpoints (for _walk_beyond). Omitted bins have
+        # smoothed density 0 and therefore local posterior 1.0, leaving _bounds unchanged.
+        start = (smooth - 1) // 2
+        in_core = x[(x >= lo) & (x <= hi)]
+        idx = np.clip(np.floor((in_core - lo) / width).astype(np.int64), 0, nb - 1)
+        uniq, ucnt = np.unique(idx, return_counts=True)
+        offsets = np.arange(-start - 1, smooth - start + 1, dtype=np.int64)
+        parts = [
+            np.arange(0, min(smooth, nb), dtype=np.int64),
+            np.arange(max(0, nb - smooth), nb, dtype=np.int64),
+        ]
+        if len(uniq):
+            parts.append(np.clip((uniq[:, None] + offsets[None, :]).ravel(), 0, nb - 1))
+        keep_idx = np.unique(np.concatenate(parts))
+        counts = np.zeros(len(keep_idx), dtype=int)
+        if len(uniq):
+            counts[np.searchsorted(keep_idx, uniq)] = ucnt
+            pref = np.concatenate(([0], np.cumsum(ucnt)))
+            r_pos = np.searchsorted(uniq, keep_idx + start, side="right")
+            l_pos = np.searchsorted(uniq, keep_idx - (smooth - 1 - start), side="left")
+            smoothed = (pref[r_pos] - pref[l_pos]) / float(smooth)
+        else:
+            smoothed = np.zeros(len(keep_idx), dtype=float)
+        centres = lo + (keep_idx + 0.5) * width
+        bin_width = float(width)
     else:
-        smoothed = np.convolve(counts, kernel, mode="full")[(smooth - 1) // 2 : (smooth - 1) // 2 + nb]
+        counts, edges = np.histogram(x, bins=nb, range=(lo, hi))
+        centres = 0.5 * (edges[1:] + edges[:-1])
+        if nb >= smooth:
+            smoothed = np.convolve(counts, kernel, mode="same")
+        else:
+            smoothed = np.convolve(counts, kernel, mode="full")[(smooth - 1) // 2 : (smooth - 1) // 2 + nb]
+        bin_width = float(edges[1] - edges[0])
     p = ties.conv_argmax(smoothed, reverse=reverse)
     top = smoothed[p]
 
@@ -785,14 +830,15 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
 
     left, right = (cross(-1), cross(+1))
     f = np.sqrt(2 * np.log(2))
-    density = top / (len(x) * (edges[1] - edges[0]))
+    density = top / (len(x) * bin_width)
     sd_left, sd_right = ((centres[p] - left) / f, (right - centres[p]) / f)
+    tied_mode = bool((nb > 1) if top == 0.0 else (np.count_nonzero(smoothed == top) > 1))
     return dict(
         mode=float(centres[p]),
         sd_left=float(sd_left),
         sd_right=float(sd_right),
         peak_density=float(density),
-        tied_mode=bool(np.count_nonzero(smoothed == top) > 1),
+        tied_mode=tied_mode,
         core_weight=float(density * np.sqrt(2 * np.pi) * 0.5 * (sd_left + sd_right)),
         bins=nb,
         centres=centres,
@@ -801,7 +847,7 @@ def _peak_core(x, smooth, integer=False, *, reverse=False):
         kernel=kernel,
         values=x,
         n=len(x),
-        width=float(edges[1] - edges[0]),
+        width=bin_width,
     )
 
 

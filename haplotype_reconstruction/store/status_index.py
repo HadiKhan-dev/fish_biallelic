@@ -20,6 +20,7 @@ from .container import (
     _TRAILER_MAGIC,
     _U32,
     CheckpointFile,
+    CheckpointMismatch,
     RecordInfo,
     _index,
     _parse_file_header,
@@ -133,7 +134,7 @@ def load_index(file: CheckpointFile) -> None:
                     tail = window.read(end - trailer_size, trailer_size)
                     if tail is None or len(tail) != trailer_size:
                         return
-                    end_magic, end_seq, rec_length, _expected_crc = _TRAILER.unpack(tail[: -_U32.size])
+                    end_magic, end_seq, rec_length, _expected_crc, _record_crc = _TRAILER.unpack(tail[: -_U32.size])
                     if (
                         end_magic != _TRAILER_MAGIC
                         or end_seq != next_seq - 1
@@ -147,7 +148,7 @@ def load_index(file: CheckpointFile) -> None:
                     last_info, parsed_end = parsed
                     if parsed_end != end or records.get(last_info.key) != last_info:
                         return
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, CheckpointMismatch):
             return  # The cache is optional; the normal scanner reports container errors.
         # Validate expected container kind/name BEFORE mutating the process-global index.
         file._check_header_values(header)

@@ -167,9 +167,23 @@ class PairArray:
             s_idx = _axis_indices(samples, self.shape[0], "sample")
             c_idx = _columns(columns, self.shape[1])
             s_b, c_b = np.broadcast_arrays(s_idx, c_idx)
-            u_s, inv_s = np.unique(s_b, return_inverse=True)
-            u_c, inv_c = np.unique(c_b, return_inverse=True)
-            result = self.gather(u_s, u_c)[inv_s, inv_c]
+            tail_shape = (2,) if self.kind == "counts" else ()
+            if s_b.size == 0:
+                result = np.empty(s_b.shape + tail_shape, dtype=self.dtype)
+            else:
+                s_flat = s_b.ravel()
+                c_flat = c_b.ravel()
+                order = np.argsort(s_flat, kind="stable")
+                s_sorted = s_flat[order]
+                c_sorted = c_flat[order]
+                cuts = np.flatnonzero(s_sorted[1:] != s_sorted[:-1]) + 1
+                starts = np.r_[0, cuts]
+                stops = np.r_[cuts, len(s_sorted)]
+                out_flat = np.empty((len(s_sorted),) + tail_shape, dtype=self.dtype)
+                for a, b in zip(starts.tolist(), stops.tolist(), strict=True):
+                    sample = int(s_sorted[a])
+                    out_flat[order[a:b]] = self.gather(slice(sample, sample + 1), c_sorted[a:b])[0]
+                result = out_flat.reshape(s_b.shape + tail_shape)
         else:
             result = self.gather(samples, columns)
             if site_scalar:
@@ -252,7 +266,11 @@ def observation_counts(observed: Any, axis: int = 1, *, rows: tuple[int, int] | 
 
 def gather_observed(observed: Any, columns: Any, samples: Any = slice(None)) -> np.ndarray:
     if isinstance(observed, np.ndarray):
-        return np.ascontiguousarray(observed[samples][:, columns], dtype=np.bool_)
+        if isinstance(samples, slice) or isinstance(columns, slice):
+            return np.ascontiguousarray(observed[samples, columns], dtype=np.bool_)
+        s_idx = _axis_indices(samples, observed.shape[0], "sample")
+        c_idx = _columns(columns, observed.shape[1])
+        return np.ascontiguousarray(observed[np.ix_(s_idx, c_idx)], dtype=np.bool_)
     return observed.gather(samples, columns)
 
 

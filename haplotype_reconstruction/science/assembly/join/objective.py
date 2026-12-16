@@ -244,6 +244,47 @@ def score_samples(flat, block_start, block_haps, block_bins, rows, penalties, sa
     return result
 
 
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _paint_setup(rows, block_bins):
+    k = rows.shape[0]
+    first, second = pair_lists(np.ones(k, np.bool_))
+    pairs = len(first)
+    if pairs > 32767:
+        raise ValueError("paint backpointer table requires at most 32767 pair states (K <= 255)")
+    code = np.empty(pairs, np.int32)
+    for z in range(pairs):
+        code[z] = first[z] * k + second[z]
+    total = 0
+    for block in range(len(block_bins)):
+        total += block_bins[block]
+    return first, second, pairs, code, total, widest_block(block_bins)
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _first_in_band(current, pairs, thresh, reverse):
+    for y in range(pairs):
+        z = pairs - 1 - y if reverse else y
+        if current[z] >= thresh:
+            return z
+    return 0
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _paint_step_one(current, gathered, marker, backptrs, t, pairs, source, switch_base, stay_thresh):
+    for z in range(pairs):
+        stay = current[z]
+        backptrs[t, z] = np.int16(z if stay >= stay_thresh else source)
+        current[z] = (stay if stay > switch_base else switch_base) + gathered[marker, z]
+
+
+@kernel(overloads=(), cache=True, inline="always", nogil=True)
+def _trace_back(backptrs, code, state, total, out, position):
+    out[position, total - 1] = code[state]
+    for t in range(total - 1, 0, -1):
+        state = np.int64(backptrs[t, state])
+        out[position, t - 1] = code[state]
+
+
 @kernel(overloads=overloads_for(__name__, "paint"), cache=True, parallel=True, nogil=True)
 def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, stop, relative, reverse=False):
     """Viterbi paintings of samples start .. stop - 1: per bin the state a * K + c (a <= c) of the
@@ -256,21 +297,10 @@ def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, sto
     input perturbation reorders) are painted by the content rule (stay, then the lower pair, the panel
     being in canonical order; under the convention reversal ``reverse`` the last state in pair order
     instead of the first, "stay" being a stated prior). int32[stop - start, total bins]."""
-    k = rows.shape[0]
-    first, second = pair_lists(np.ones(k, np.bool_))
-    pairs = len(first)
-    if pairs > 32767:
-        raise ValueError("paint backpointer table requires at most 32767 pair states (K <= 255)")
-    code = np.empty(pairs, np.int32)
-    for z in range(pairs):
-        code[z] = first[z] * k + second[z]
-    total = 0
-    for block in range(len(block_bins)):
-        total += block_bins[block]
+    first, second, pairs, code, total, widest = _paint_setup(rows, block_bins)
     sample_paths = np.zeros((stop - start, total), dtype=np.int32)
     if total == 0:
         return sample_paths
-    widest = widest_block(block_bins)
     for position in prange(stop - start):
         sample = start + position
         current = np.empty(pairs, dtype=np.float64)
@@ -299,34 +329,13 @@ def paint(flat, block_start, block_haps, block_bins, rows, penalties, start, sto
                 else:
                     best = max_range(current, 0, pairs, -np.inf)
                     band = relative * max(1.0, abs(best))
-                    source = 0
-                    for y in range(pairs):
-                        z = pairs - 1 - y if reverse else y
-                        if current[z] >= best - band:
-                            source = z
-                            break
+                    source = _first_in_band(current, pairs, best - band, reverse)
                     switch_base = best - penalties[t]
-                    stay_thresh = switch_base - band
-                    for z in range(pairs):
-                        stay = current[z]
-                        if stay >= stay_thresh:
-                            backptrs[t, z] = np.int16(z)
-                        else:
-                            backptrs[t, z] = np.int16(source)
-                        current[z] = (stay if stay > switch_base else switch_base) + gathered[marker, z]
+                    _paint_step_one(current, gathered, marker, backptrs, t, pairs, source, switch_base, switch_base - band)
                 t += 1
         best = max_range(current, 0, pairs, -np.inf)
-        band = relative * max(1.0, abs(best))
-        state = 0
-        for y in range(pairs):
-            z = pairs - 1 - y if reverse else y
-            if current[z] >= best - band:
-                state = z
-                break
-        sample_paths[position, total - 1] = code[state]
-        for t in range(total - 1, 0, -1):
-            state = np.int64(backptrs[t, state])
-            sample_paths[position, t - 1] = code[state]
+        state = _first_in_band(current, pairs, best - relative * max(1.0, abs(best)), reverse)
+        _trace_back(backptrs, code, state, total, sample_paths, position)
     return sample_paths
 
 
@@ -338,24 +347,13 @@ def paint_both(flat, block_start, block_haps, block_bins, rows, penalties, start
     ``paint(..., True)`` separately. Samples without traceback ties allocate only one backpointer table
     and run only one traceback pass.
     """
-    k = rows.shape[0]
-    first, second = pair_lists(np.ones(k, np.bool_))
-    pairs = len(first)
-    if pairs > 32767:
-        raise ValueError("paint backpointer table requires at most 32767 pair states (K <= 255)")
-    code = np.empty(pairs, np.int32)
-    for z in range(pairs):
-        code[z] = first[z] * k + second[z]
-    total = 0
-    for block in range(len(block_bins)):
-        total += block_bins[block]
+    first, second, pairs, code, total, widest = _paint_setup(rows, block_bins)
     n_samples = stop - start
     paths_fwd = np.zeros((n_samples, total), dtype=np.int32)
     paths_rev = np.zeros((n_samples, total), dtype=np.int32)
     if total == 0 or n_samples == 0:
         return paths_fwd, paths_rev, False
     sample_diff = np.zeros(n_samples, dtype=np.bool_)
-    widest = widest_block(block_bins)
     for position in prange(n_samples):
         sample = start + position
         current = np.empty(pairs, dtype=np.float64)
@@ -385,16 +383,8 @@ def paint_both(flat, block_start, block_haps, block_bins, rows, penalties, start
                     best = max_range(current, 0, pairs, -np.inf)
                     band = relative * max(1.0, abs(best))
                     thresh = best - band
-                    src_f = 0
-                    for y in range(pairs):
-                        if current[y] >= thresh:
-                            src_f = y
-                            break
-                    src_r = 0
-                    for y in range(pairs - 1, -1, -1):
-                        if current[y] >= thresh:
-                            src_r = y
-                            break
+                    src_f = _first_in_band(current, pairs, thresh, False)
+                    src_r = _first_in_band(current, pairs, thresh, True)
                     switch_base = best - penalties[t]
                     stay_thresh = switch_base - band
                     if src_f != src_r and not has_rev_back:
@@ -420,32 +410,13 @@ def paint_both(flat, block_start, block_haps, block_bins, rows, penalties, start
                                 back_rev[t, z] = np.int16(src_r)
                             current[z] = (stay if stay > switch_base else switch_base) + gathered[marker, z]
                     else:
-                        for z in range(pairs):
-                            stay = current[z]
-                            if stay >= stay_thresh:
-                                back_fwd[t, z] = np.int16(z)
-                            else:
-                                back_fwd[t, z] = np.int16(src_f)
-                            current[z] = (stay if stay > switch_base else switch_base) + gathered[marker, z]
+                        _paint_step_one(current, gathered, marker, back_fwd, t, pairs, src_f, switch_base, stay_thresh)
                 t += 1
         best = max_range(current, 0, pairs, -np.inf)
-        band = relative * max(1.0, abs(best))
-        thresh = best - band
-        st_f = 0
-        for y in range(pairs):
-            if current[y] >= thresh:
-                st_f = y
-                break
-        st_r = 0
-        for y in range(pairs - 1, -1, -1):
-            if current[y] >= thresh:
-                st_r = y
-                break
-        state = st_f
-        paths_fwd[position, total - 1] = code[state]
-        for t in range(total - 1, 0, -1):
-            state = np.int64(back_fwd[t, state])
-            paths_fwd[position, t - 1] = code[state]
+        thresh = best - relative * max(1.0, abs(best))
+        st_f = _first_in_band(current, pairs, thresh, False)
+        st_r = _first_in_band(current, pairs, thresh, True)
+        _trace_back(back_fwd, code, st_f, total, paths_fwd, position)
         if not has_rev_back and st_r == st_f:
             for t in range(total):
                 paths_rev[position, t] = paths_fwd[position, t]
@@ -492,11 +463,7 @@ def panel_scores(layout, rows, penalty, samples=None) -> np.ndarray:
     return score_samples(*layout.arrays(), np.ascontiguousarray(rows, dtype=np.int64), penalties, sample_ids)
 
 
-def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> np.ndarray:
-    """The Viterbi paintings int32[S, total bins] of the panel ``rows`` at ``penalty``, in sample
-    chunks whose back pointers (int16, bins x states per sample) fit ``tensor_budget_mb``;
-    ``claim()`` re-reads the thread budget before each chunk. Traceback ties within the band of
-    :func:`paint` (tie_rules ASSEMBLY_QUANTA["paint"] relative)."""
+def _paint_chunk_plan(layout, rows, penalty, tensor_budget_mb):
     from haplotype_reconstruction.core.ties import ASSEMBLY_QUANTA
 
     relative = float(ASSEMBLY_QUANTA["paint"][1])
@@ -506,6 +473,15 @@ def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> n
     samples, bins = layout.samples, layout.total_bins
     bytes_per_sample = max(1, k * (k + 1) // 2 * bins * 2)
     chunk = max(1, min(samples, int(tensor_budget_mb * 1024**2) // bytes_per_sample))
+    return rows, penalties, relative, samples, bins, chunk
+
+
+def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> np.ndarray:
+    """The Viterbi paintings int32[S, total bins] of the panel ``rows`` at ``penalty``, in sample
+    chunks whose back pointers (int16, bins x states per sample) fit ``tensor_budget_mb``;
+    ``claim()`` re-reads the thread budget before each chunk. Traceback ties within the band of
+    :func:`paint` (tie_rules ASSEMBLY_QUANTA["paint"] relative)."""
+    rows, penalties, relative, samples, bins, chunk = _paint_chunk_plan(layout, rows, penalty, tensor_budget_mb)
     result = np.empty((samples, bins), dtype=np.int32)
     for start in range(0, samples, chunk):
         stop = min(samples, start + chunk)
@@ -516,15 +492,7 @@ def painting(layout, rows, penalty, tensor_budget_mb, claim, reverse=False) -> n
 
 def painting_both(layout, rows, penalty, tensor_budget_mb, claim) -> tuple[np.ndarray, np.ndarray, bool]:
     """Both reverse=False and reverse=True Viterbi paintings of ``rows`` in one forward pass, plus ``differs``."""
-    from haplotype_reconstruction.core.ties import ASSEMBLY_QUANTA
-
-    relative = float(ASSEMBLY_QUANTA["paint"][1])
-    rows = np.ascontiguousarray(rows, dtype=np.int64)
-    penalties = as_penalties(penalty, layout.total_bins)
-    k = rows.shape[0]
-    samples, bins = layout.samples, layout.total_bins
-    bytes_per_sample = max(1, k * (k + 1) // 2 * bins * 2)
-    chunk = max(1, min(samples, int(tensor_budget_mb * 1024**2) // bytes_per_sample))
+    rows, penalties, relative, samples, bins, chunk = _paint_chunk_plan(layout, rows, penalty, tensor_budget_mb)
     fwd = np.empty((samples, bins), dtype=np.int32)
     rev = np.empty((samples, bins), dtype=np.int32)
     differs = False

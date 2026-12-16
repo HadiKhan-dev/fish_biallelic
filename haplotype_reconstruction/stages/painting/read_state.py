@@ -15,8 +15,9 @@ from dataclasses import replace
 import numpy as np
 
 from ...contracts.evidence import EvidenceDecisions
-from ...contracts.payload import from_payload
+from ...contracts.payload import from_payload, to_payload
 from ...core.concurrency import threaded_each
+from ...core.digest import json_digest, jsonable
 from ...core.errors import InvariantError
 from ...engine.records import record_diagnostic
 from ...science.shared.read_loss import check_zero_loss
@@ -28,6 +29,9 @@ from ...store.container import CheckpointFile
 from ...store.protocol import read_items
 from ...store.store import CONTIG_DIRECTORY, RUN_FILE
 from ..evidence import records as evidence_records
+from ..record_support import DerivationCache
+
+_DETECTION_CACHE: DerivationCache[dict] = DerivationCache(require_fixed=False, maxsize=128)
 
 __all__ = ["stage_builder", "contig_read_libraries", "detection_margins", "read_state_route", "run_detection",
            "with_detection", "effective_painting", "READ_STATE_ON", "READ_STATE_ONE_CLASS"]
@@ -45,15 +49,31 @@ def run_detection(store, manifest, settings) -> dict:
     (with_detection)."""
     from ...contracts.contigs import AnalysisContigs
 
-    bins, samples = [], 0
-    for contig in AnalysisContigs.from_manifest(manifest).included:
-        ev = evidence_records.expected(store, manifest, product="evidence", contig=contig)
-        sharing = evidence_records.load_read_sharing(store.contig(contig), ev.identity)
-        bins.append(0 if sharing is None else reads.structural_bins(sharing))
-        samples = max(samples, 0 if sharing is None else int(sharing.samples))
-    tests = reads.family_tests(bins, reads.candidate_splits(samples, settings))
-    alpha = float(settings.sharing_detection_alpha)
-    return dict(alpha=alpha, tests=tests, z=reads.family_z(alpha, tests))
+    included = AnalysisContigs.from_manifest(manifest).included
+
+    def _compute() -> dict:
+        bins, samples = [], 0
+        for contig in included:
+            ev = evidence_records.expected(store, manifest, product="evidence", contig=contig)
+            sharing = evidence_records.load_read_sharing(store.contig(contig), ev.identity)
+            bins.append(0 if sharing is None else reads.structural_bins(sharing))
+            samples = max(samples, 0 if sharing is None else int(sharing.samples))
+        tests = reads.family_tests(bins, reads.candidate_splits(samples, settings))
+        alpha = float(settings.sharing_detection_alpha)
+        return dict(alpha=alpha, tests=tests, z=reads.family_z(alpha, tests))
+
+    if hasattr(store, "root") and hasattr(store, "run") and hasattr(store.run, "path"):
+        found = _DETECTION_CACHE.get_or_compute(
+            store,
+            manifest,
+            ("run_detection",),
+            _compute,
+            contigs=included,
+            extra=(json_digest(jsonable(to_payload(settings))),),
+        )
+        assert found is not None
+        return dict(found)
+    return _compute()
 
 
 def with_detection(parameters: PaintingParameters, detection) -> PaintingParameters:

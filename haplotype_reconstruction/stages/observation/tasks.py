@@ -17,16 +17,22 @@ import numpy as np
 
 from ...contracts.contigs import AnalysisContigs
 from ...contracts.likelihoods import slice_likelihoods
+from ...contracts.observations import PairArray
 from ...contracts.roles import require_schema
 from ...core.errors import InvariantError
 from ...science.discovery.blocks import partition_blocks
-from ...science.discovery.run import BlockEvidence, block_bin_reset, block_evidence, block_intervals
+from ...science.discovery.run import BlockEvidence, block_bin_reset, block_intervals
 from ...science.observation.estimate import rate_grid, refined_maximum, two_level_rate
 from ...science.observation.pilot import pilot_block_indices
 from ...science.observation.run import pilot_fit
-from ...store.protocol import claim, publish, read_items, resume
-from ..framework import Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey, discovery_block_bytes
-from ..inputs.products import required_product, task_inputs
+from ...store.protocol import publish, read_items, resume
+from ..framework import (
+    RecordKey, ResourceRequest, ResultRef, Task, TaskKey,
+    claim_and_publish, claim_or_load, discovery_block_bytes, gather_expansion, require_record,
+)
+# Retain required_product export as a monkeypatch seam for tests asserting no full ContigEvidence decode.
+from ..inputs.products import required_product as required_product
+from ..inputs.products import task_inputs
 from . import records
 
 STAGES = ("observation_counts", "observation_fits", "observation")
@@ -78,28 +84,96 @@ def _pilot_blocks_from_windows(
         lh_win = windows["likelihoods"]
         obs_win = windows["observed"]
         loo_win = windows.get("loo_frequencies")
+        chosen_list = [int(index) for index in chosen]
+        spans = [(int(block_spans[idx, 0]), int(block_spans[idx, 1])) for idx in chosen_list]
+        order = sorted(range(len(chosen_list)), key=lambda i: (spans[i][0], spans[i][1]))
+        disjoint = all(s <= e for s, e in spans) and all(
+            spans[order[k]][1] <= spans[order[k + 1]][0] for k in range(len(order) - 1)
+        )
+        if disjoint:
+            rel_ranges: list[tuple[int, int]] = [(0, 0)] * len(chosen_list)
+            parts: list[np.ndarray] = []
+            cursor = 0
+            for i in order:
+                s, e = spans[i]
+                parts.append(np.arange(s, e, dtype=np.int64))
+                rel_ranges[i] = (cursor, cursor + (e - s))
+                cursor += e - s
+            all_cols = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+            inv_ranges: list[np.ndarray] | None = None
+        else:
+            raw_parts = [np.arange(s, e, dtype=np.int64) for s, e in spans]
+            raw_cols = np.concatenate(raw_parts) if raw_parts else np.empty(0, dtype=np.int64)
+            all_cols, inverse = np.unique(raw_cols, return_inverse=True)
+            rel_ranges = []
+            inv_ranges = []
+            cursor = 0
+            for s, e in spans:
+                length = max(0, e - s)
+                inv_ranges.append(inverse[cursor : cursor + length])
+                cursor += length
+
+        coded_lh = isinstance(lh_win, evidence_records.LikelihoodWindows)
+        if coded_lh:
+            # Read the shared per-sample (pairs, values) dictionaries once across all pilot blocks (L-02 / R-09).
+            all_lh = lh_win.resident_columns(all_cols)
+        else:
+            all_lh = lh_win.gather(slice(None), all_cols)
+            all_lh.flags.writeable = False
+
+        paired_obs = isinstance(obs_win, evidence_records.PairWindows)
+        if paired_obs:
+            all_obs = obs_win.resident_columns(all_cols, all_lh)
+        else:
+            all_obs = obs_win.gather(slice(None), all_cols)
+            if has_excluded:
+                all_obs = np.array(all_obs, copy=True)
+                all_obs[founder_excluded] = False
+            all_obs.flags.writeable = False
+
+        if loo_win is not None:
+            all_cohort = loo_win.gather(slice(None), all_cols)
+            all_cohort.flags.writeable = False
+        else:
+            all_cohort = None
+
         out: list[tuple[int, BlockEvidence]] = []
-        for index in chosen:
-            idx = int(index)
-            start, stop = int(block_spans[idx, 0]), int(block_spans[idx, 1])
-            cols = np.arange(start, stop, dtype=np.int64)
-            if isinstance(lh_win, evidence_records.LikelihoodWindows):
-                block_lh = lh_win.resident_columns(cols)
+        for i, idx in enumerate(chosen_list):
+            start, stop = spans[i]
+            sel: slice | np.ndarray = slice(*rel_ranges[i]) if inv_ranges is None else inv_ranges[i]
+            if coded_lh:
+                if inv_ranges is None:
+                    block_lh = all_lh.slice_sites(rel_ranges[i][0], rel_ranges[i][1])
+                else:
+                    block_lh = replace(
+                        all_lh,
+                        sites=len(sel),
+                        codes8=np.ascontiguousarray(all_lh.codes8[:, sel]),
+                        codes16=np.ascontiguousarray(all_lh.codes16[:, sel]),
+                        codes32=np.ascontiguousarray(all_lh.codes32[:, sel]),
+                        dense=np.ascontiguousarray(all_lh.dense[:, sel]),
+                    )
             else:
-                block_lh = lh_win.gather(slice(None), cols)
+                block_lh = all_lh[:, sel]
+                if not block_lh.flags.c_contiguous:
+                    block_lh = np.ascontiguousarray(block_lh)
                 block_lh.flags.writeable = False
-            if isinstance(obs_win, evidence_records.PairWindows):
-                block_obs = obs_win.resident_columns(cols, block_lh)
-                if has_excluded:
-                    block_obs = replace(block_obs, excluded=founder_excluded)
+            if paired_obs:
+                block_obs = PairArray(
+                    block_lh,
+                    np.ascontiguousarray(all_obs.dense[:, sel]),
+                    all_obs.kind,
+                    excluded=founder_excluded if has_excluded else None,
+                )
             else:
-                block_obs = obs_win.gather(slice(None), cols)
-                if has_excluded:
-                    block_obs = np.array(block_obs, copy=True)
-                    block_obs[founder_excluded] = False
+                block_obs = all_obs[:, sel]
+                if not block_obs.flags.c_contiguous:
+                    block_obs = np.ascontiguousarray(block_obs)
                 block_obs.flags.writeable = False
-            if loo_win is not None:
-                block_cohort = loo_win.gather(slice(None), cols)
+            if all_cohort is not None:
+                block_cohort = all_cohort[:, sel]
+                if not block_cohort.flags.c_contiguous:
+                    block_cohort = np.ascontiguousarray(block_cohort)
                 block_cohort.flags.writeable = False
             else:
                 block_cohort = None
@@ -194,36 +268,33 @@ def _load_or_publish_counts(store, manifest, observation, maps, *, discovery=Non
     """Read the run's published pilot block counts (``observation/counts``), computing and publishing them once
     if absent (one selective pass across every analysed contig's configured map)."""
     request = records.expected(store, manifest, product="counts")
-    saved = resume(store.run, request.key, request.identity)
-    if saved is not None:
-        decoded = request.decode(saved.payload)
-        return {str(c): int(n) for c, n in decoded["counts"].items()}
-    with claim(store.run, request.key, request.identity, blocking=True) as needed:
-        if needed:
-            began = perf_counter()
-            use_threads = max(1, int(team))
-            if use_threads > 1:
-                from ...core.concurrency import threaded_each
-                from ...engine.cpu import thread_team
 
-                with thread_team(default=use_threads):
-                    counts = pilot_counts(
-                        store, manifest, observation, maps, discovery=discovery, map_work=threaded_each
-                    )
-            else:
-                counts = pilot_counts(store, manifest, observation, maps, discovery=discovery)
-            payload = dict(
-                schema=records.SCHEMA,
-                counts={str(c): int(n) for c, n in counts.items()},
-                seconds=perf_counter() - began,
-            )
-            publish(store.run, request.key, request.identity, payload)
-            return counts
-    saved = resume(store.run, request.key, request.identity)
-    if saved is None:
-        raise RuntimeError(f"observation prerequisite missing: {request.key}")
-    decoded = request.decode(saved.payload)
-    return {str(c): int(n) for c, n in decoded["counts"].items()}
+    def _decode() -> dict[str, int]:
+        payload = require_record(
+            store.run, request.key, request.identity, error=f"observation prerequisite missing: {request.key}"
+        )
+        return {str(c): int(n) for c, n in request.decode(payload)["counts"].items()}
+
+    def _compute() -> dict[str, int]:
+        began = perf_counter()
+        use_threads = max(1, int(team))
+        if use_threads > 1:
+            from ...core.concurrency import threaded_each
+            from ...engine.cpu import thread_team
+
+            with thread_team(default=use_threads):
+                counts = pilot_counts(store, manifest, observation, maps, discovery=discovery, map_work=threaded_each)
+        else:
+            counts = pilot_counts(store, manifest, observation, maps, discovery=discovery)
+        payload = dict(
+            schema=records.SCHEMA,
+            counts={str(c): int(n) for c, n in counts.items()},
+            seconds=perf_counter() - began,
+        )
+        publish(store.run, request.key, request.identity, payload)
+        return counts
+
+    return claim_or_load(store.run, request.key, request.identity, load=_decode, compute=_compute, blocking=True)
 
 
 def publish_counts(root, maps, *, team: int = 1):
@@ -271,32 +342,29 @@ def publish_fits(root, contig, fits):
     reader, store = task_inputs(root)
     request = records.expected(store, reader.manifest, product="fits", contig=contig)
     file = store.contig(contig)
-    with claim(file, request.key, request.identity, blocking=False) as needed:
-        if needed:
-            _, observation = records.parameters(reader.manifest)
-            grid = rate_grid(observation.grid_low, observation.grid_high, observation.grid_points)
-            done = sorted((fit for fit, _ in fits), key=lambda fit: int(fit.block))
-            total = np.zeros(len(grid))
-            for fit in done:
-                total += fit.grid
-            payload = dict(
-                schema=records.SCHEMA, contig=contig, blocks=tuple(int(fit.block) for fit in done),
-                grid_total=total, cells=int(sum(int(fit.cells) for fit in done)),
-                units=np.ascontiguousarray(np.concatenate([np.zeros((0, len(grid)))] + [fit.units for fit in done])),
-                seconds=fsum(s for _, s in fits),
-            )
-            publish(file, request.key, request.identity, payload)
-    return request.identity
+
+    def _build():
+        _, observation = records.parameters(reader.manifest)
+        grid = rate_grid(observation.grid_low, observation.grid_high, observation.grid_points)
+        done = sorted((fit for fit, _ in fits), key=lambda fit: int(fit.block))
+        total = np.zeros(len(grid))
+        for fit in done:
+            total += fit.grid
+        return dict(
+            schema=records.SCHEMA, contig=contig, blocks=tuple(int(fit.block) for fit in done),
+            grid_total=total, cells=int(sum(int(fit.cells) for fit in done)),
+            units=np.ascontiguousarray(np.concatenate([np.zeros((0, len(grid)))] + [fit.units for fit in done])),
+            seconds=fsum(s for _, s in fits),
+        )
+
+    return claim_and_publish(file, request.key, request.identity, _build)
 
 
 def _pilots(store, manifest):
     out = []
     for c in AnalysisContigs.from_manifest(manifest).included:
         q = records.expected(store, manifest, product="fits", contig=c)
-        saved = resume(store.contig(c), q.key, q.identity)
-        if saved is None:
-            raise RuntimeError(f"observation prerequisite missing: fits/{c}")
-        out.append(saved.payload)
+        out.append(require_record(store.contig(c), q.key, q.identity, error=f"observation prerequisite missing: fits/{c}"))
     return out
 
 
@@ -310,40 +378,41 @@ def publish_observation(root):
     reader, store = task_inputs(root)
     manifest = reader.manifest
     request = records.expected(store, manifest)
-    with claim(store.run, request.key, request.identity, blocking=False) as needed:
-        if needed:
-            _, observation = records.parameters(manifest)
-            grid = rate_grid(observation.grid_low, observation.grid_high, observation.grid_points)
-            strict = float(observation.strict_outlier_rate)
-            pilots = _pilots(store, manifest)
-            cells = int(sum(int(p["cells"]) for p in pilots))
-            payload = dict(
-                schema=records.SCHEMA, allele_misread=observation.allele_misread, cells=cells, grid=tuple(map(float, grid)),
-                blocks={p["contig"]: tuple(p["blocks"]) for p in pilots},
+
+    def _build():
+        _, observation = records.parameters(manifest)
+        grid = rate_grid(observation.grid_low, observation.grid_high, observation.grid_points)
+        strict = float(observation.strict_outlier_rate)
+        pilots = _pilots(store, manifest)
+        cells = int(sum(int(p["cells"]) for p in pilots))
+        payload = dict(
+            schema=records.SCHEMA, allele_misread=observation.allele_misread, cells=cells, grid=tuple(map(float, grid)),
+            blocks={p["contig"]: tuple(p["blocks"]) for p in pilots},
+        )
+        if cells == 0:
+            payload.update(outlier_rate_blocks=strict, estimated=False, raw_rate=strict, rate_at_floor=False,
+                           rate_censored=False, two_level=None)
+        else:
+            total = np.zeros(len(grid))
+            for p in pilots:
+                total += np.asarray(p["grid_total"])
+            best = int(np.argmax(total))
+            units = np.concatenate([np.asarray(p["units"]).reshape(-1, len(grid)) for p in pilots])
+            two = two_level_rate(units, cells, grid, fallback=float(grid[best]))
+            payload.update(
+                outlier_rate_blocks=max(refined_maximum(grid, total, best), min(0.5 / cells, float(grid[-1]))),
+                estimated=True,
+                raw_rate=float(grid[best]), rate_at_floor=bool(best == 0),
+                rate_censored=bool(best == len(grid) - 1),
+                two_level=dict(
+                    rate=two.outlier_rate, unexplained_rate=two.unexplained_rate,
+                    unexplained_share=two.unexplained_share, gain=two.gain, units=two.units,
+                ),
             )
-            if cells == 0:
-                payload.update(outlier_rate_blocks=strict, estimated=False, raw_rate=strict, rate_at_floor=False,
-                               rate_censored=False, two_level=None)
-            else:
-                total = np.zeros(len(grid))
-                for p in pilots:
-                    total += np.asarray(p["grid_total"])
-                best = int(np.argmax(total))
-                units = np.concatenate([np.asarray(p["units"]).reshape(-1, len(grid)) for p in pilots])
-                two = two_level_rate(units, cells, grid, fallback=float(grid[best]))
-                payload.update(
-                    outlier_rate_blocks=max(refined_maximum(grid, total, best), min(0.5 / cells, float(grid[-1]))),
-                    estimated=True,
-                    raw_rate=float(grid[best]), rate_at_floor=bool(best == 0),
-                    rate_censored=bool(best == len(grid) - 1),
-                    two_level=dict(
-                        rate=two.outlier_rate, unexplained_rate=two.unexplained_rate,
-                        unexplained_share=two.unexplained_share, gain=two.gain, units=two.units,
-                    ),
-                )
-            payload["seconds"] = perf_counter() - began
-            publish(store.run, request.key, request.identity, payload)
-    return request.identity
+        payload["seconds"] = perf_counter() - began
+        return payload
+
+    return claim_and_publish(store.run, request.key, request.identity, _build)
 
 
 def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
@@ -415,14 +484,13 @@ def run(root, product, contig, resolved, maps, ties, *, team=1, cores=1):
         )
         for index, block in pilot_blocks
     )
-    gather = Task(
+    return gather_expansion(
+        tasks,
         TaskKey("observation_fits", "gather", contig),
         publish_fits,
         (root, contig, tuple(ResultRef(task.key) for task in tasks)),
-        depends_on=tuple(task.key for task in tasks),
         resources=ResourceRequest(1, 1),
     )
-    return Expansion(tasks, gather)
 
 
 def task(key, context):

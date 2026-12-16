@@ -6,6 +6,9 @@ no files, runtime configuration, clocks or live resource admission occur here.
 
 from __future__ import annotations
 
+import threading
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -77,6 +80,51 @@ def bin_floor(level: int, prepared, config: RefinementParameters) -> int:
     return 1
 
 
+_MACRO_CONTEXT_CACHE_MAX = 8
+_MACRO_CONTEXT_CACHE_BYTES = 64 << 20
+_MACRO_CONTEXT_CACHE: OrderedDict[int, tuple[tuple[Any, ...], list[int], list[Any], int, int]] = OrderedDict()
+_MACRO_CONTEXT_USED = 0
+_MACRO_CONTEXT_LOCK = threading.Lock()
+
+
+def clear_macro_context_cache() -> None:
+    """Release all cached ``l1_context`` tuple indices and their strong references."""
+    global _MACRO_CONTEXT_USED
+    with _MACRO_CONTEXT_LOCK:
+        _MACRO_CONTEXT_CACHE.clear()
+        _MACRO_CONTEXT_USED = 0
+
+
+def _macro_context_index(l1_context: tuple[Any, ...]) -> tuple[list[int], list[Any], int]:
+    """Return cached ``(starts, items, max_back)`` for an immutable ``l1_context`` tuple (GC-reuse-safe)."""
+    global _MACRO_CONTEXT_USED
+    key = id(l1_context)
+    with _MACRO_CONTEXT_LOCK:
+        cached = _MACRO_CONTEXT_CACHE.get(key)
+        if cached is not None and cached[0] is l1_context:
+            _MACRO_CONTEXT_CACHE.move_to_end(key)
+            return cached[1], cached[2], cached[3]
+    # Stable sort preserves original l1_context order within identical (start, stop) spans.
+    items = sorted(l1_context, key=lambda ctx: (ctx.start, ctx.stop))
+    starts = [ctx.start for ctx in items]
+    max_back = max((ctx.start - ctx.stop for ctx in items if ctx.start > ctx.stop), default=0)
+    nbytes = sum(int(getattr(ctx.rows, "nbytes", 0)) for ctx in l1_context) + 16 * len(l1_context)
+    if nbytes <= _MACRO_CONTEXT_CACHE_BYTES:
+        with _MACRO_CONTEXT_LOCK:
+            prev = _MACRO_CONTEXT_CACHE.pop(key, None)
+            if prev is not None:
+                _MACRO_CONTEXT_USED -= prev[4]
+            # Holding a strong ref to the immutable tuple prevents id() recycling while cached.
+            _MACRO_CONTEXT_CACHE[key] = (l1_context, starts, items, max_back, nbytes)
+            _MACRO_CONTEXT_USED += nbytes
+            while _MACRO_CONTEXT_CACHE and (
+                len(_MACRO_CONTEXT_CACHE) > _MACRO_CONTEXT_CACHE_MAX or _MACRO_CONTEXT_USED > _MACRO_CONTEXT_CACHE_BYTES
+            ):
+                _, evicted = _MACRO_CONTEXT_CACHE.popitem(last=False)
+                _MACRO_CONTEXT_USED -= evicted[4]
+    return starts, items, max_back
+
+
 def macro_context(component, l1_context):
     """(groups, paths) of the component's L1 spans, or None: groups[u] = (first, end) component-local
     blocks of L1 span u (only fully contained spans; uncovered edges are allowed); paths[u] = the distinct L1 row
@@ -84,8 +132,17 @@ def macro_context(component, l1_context):
     span (stable order: refined L1 paths first). None at level 1 or when every span is one block."""
     if l1_context is None:
         return None
+    if isinstance(l1_context, tuple):
+        if not l1_context:
+            return None
+        starts, items, max_back = _macro_context_index(l1_context)
+        lo = bisect_left(starts, component.start)
+        hi = bisect_right(starts, component.stop if max_back == 0 else component.stop + max_back)
+        candidates = items[lo:hi]
+    else:
+        candidates = l1_context
     by_span = {}
-    for context in l1_context:
+    for context in candidates:
         if context.start < component.start or context.stop > component.stop:
             continue
         rows = by_span.setdefault((context.start - component.start, context.stop - component.start), {})

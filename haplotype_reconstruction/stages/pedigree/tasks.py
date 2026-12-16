@@ -10,11 +10,10 @@ from ...contracts.genetic_map import GeneticMapSet
 from ...core.concurrency import threaded_each
 from ...core.digest import json_digest
 from ...core.errors import InputError, SettingsError
-from ...engine.graph import Expansion, ResultRef
 from ...store.protocol import NumericalPolicy
 from ...store.store import CheckpointStore
 from ..context import StageRun
-from ..framework import RecordKey, ResourceRequest, Task, TaskKey
+from ..framework import Expansion, RecordKey, ResourceRequest, ResultRef, Task, TaskKey, gather_expansion
 from ..relatedness.working_map import map_identity, working_maps
 from . import prepare
 from .records import PRODUCT, contig_causes, published_identity, run_parameters
@@ -88,7 +87,9 @@ def decision_working_set_bytes(
     # Local/raw int16 tracks + reduced copies, O(N^2) dyad/score tables, and per-thread uint64 bitmasks in scan.
     panel_bytes = 8 * n_samples * est_bins
     dyad_bytes = 96 * n_samples * n_samples
-    scan_masks = active_threads * 3 * n_samples * ((est_bins + 63) // 64) * 8
+    # Pruned scan (N - 1 > TRIO_SCAN_CANDIDATE_CAP = 128) keeps at most 128 mask rows/thread plus shared obs_mask.
+    words = (est_bins + 63) // 64
+    scan_masks = (active_threads * 3 * min(n_samples, 128) + (n_samples if n_samples > 129 else 0)) * words * 8
     base = 128 << 20
     return base + prepared_bytes + panel_bytes + dyad_bytes + scan_masks
 
@@ -158,11 +159,11 @@ def pipeline_start(
         for c in contigs
         if not gather_only
     )
-    gather = Task(
+    return gather_expansion(
+        tasks,
         TaskKey("pedigree", "decision"),
         _after_prepared,
         args=(references or tuple(ResultRef(t.key) for t in tasks), root, manifest),
-        depends_on=tuple(t.key for t in tasks),
         resources=ResourceRequest(
             max_cores=maximum_cores,
             working_set_bytes=decision_working_set_bytes(store, manifest, contigs, maximum_cores),
@@ -170,7 +171,6 @@ def pipeline_start(
         outputs=(RecordKey("run", PRODUCT),),
         thread_argument="threads",
     )
-    return Expansion(tasks, gather)
 
 
 def task(key, context: StageRun, *, gather_only=False) -> Task:

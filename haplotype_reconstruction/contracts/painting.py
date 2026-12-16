@@ -373,7 +373,7 @@ class ComponentPainting:
                     "published painting view requires decoded paths for LOCAL_ALLELE_EQUIVALENCE tracks"
                 )
             sample, track, bin_index = np.nonzero(local)
-            states = np.asarray(self.paths, dtype=np.int64)[sample, track, bin_index]
+            states = np.asarray(self.paths)[sample, track, bin_index].astype(np.int64, copy=False)
             classes[sample, track, bin_index] = np.asarray(self.local_keys)[bin_index, states]
         labels = np.where(status == int(TrackStatus.SINGLETON_NAMED), self.labels, -1).astype(np.int32)
         return replace(

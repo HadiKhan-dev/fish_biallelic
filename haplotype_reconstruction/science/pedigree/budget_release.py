@@ -273,6 +273,32 @@ def _views(summary, claims, calls, edges, parents, bases, searched):
     )
 
 
+def _unrestricted_eligibility_summary(sample_ids: Sequence[str]) -> records.EligibilityRecord:
+    """Compute ``ParentEligibility.unrestricted(sample_ids).summary()`` without an N x N mask."""
+    samples = tuple(str(value) for value in sample_ids)
+    if len(samples) != len(set(samples)):
+        raise InputError("sample IDs must be unique")
+    n = len(samples)
+    per_target = n - 1 if n > 0 else 0
+    pairs_per_target = per_target * (per_target - 1) // 2
+    return records.EligibilityRecord(
+        policy=records.POLICY,
+        sample_count=n,
+        eligible_child_count=n,
+        candidate_parent_sample_count=n if n > 1 else 0,
+        minimum_parent_candidates_per_target=per_target,
+        maximum_parent_candidates_per_target=per_target,
+        minimum_parent_pairs_per_target=pairs_per_target,
+        maximum_parent_pairs_per_target=pairs_per_target,
+        individual_parentage_ground_truth=False,
+        sample_metadata=False,
+        parent_slot_basis=(
+            "unordered: canonical order by observed sites per contig, then sample name; "
+            "no sex is recorded or inferred"
+        ),
+    )
+
+
 def assemble(ids, summary, axis, parameters, claims, observed_counts, *, bins=None):
     """Assemble the released graph. Map length is reported, never passed to the predictor."""
     ids = tuple(ids)
@@ -310,7 +336,7 @@ def assemble(ids, summary, axis, parameters, claims, observed_counts, *, bins=No
         edges,
         calls,
         reach,
-        records.ParentEligibility.unrestricted(ids).summary(),
+        _unrestricted_eligibility_summary(ids),
         views=views,
         reports_complete=True,
         regime="budget",

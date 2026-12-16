@@ -221,15 +221,22 @@ only their own contig container; init and gather own the run container. Markers
 are written last and aid external scheduling; checked products remain the
 completion authority. A copied completed root retains all bindings.
 
-Checkpoint appends retain container format 1 and its ordered durability rule:
-the writer fsyncs payload/trailer before writing the validating header, all under
-the process append lock and cross-node file lock. The final fsync runs after
-releasing those locks. A process-local sync lock groups complete headers, using
-a prefix captured before fsync starts; every publisher, including a duplicate,
-waits for a successful sync covering its header before returning. Separate
-processes sync independently while later appends proceed. One payload fsync per
-record remains serialized. Readers still index only complete headers/trailers,
-without scanning payloads, and recovery still refuses unrecognised corruption.
+Checkpoint appends use container format 2 (`CONTAINER_VERSION = 2`, while keeping
+the `4.15` logical layout floor `core.release.CHECKPOINT_LAYOUT`) with a single-sync
+whole-record CRC32 commit rule: each record (single `HRCKREC2` or atomic multi-record
+batch `HRCKBAT2`) writes its header, payload, and 36-byte `HRCKEND2` trailer (carrying
+structural, header, and whole-record CRC32 checksums) sequentially in a single `pwritev`
+for in-memory payloads followed by one `fdatasync`, all under the process append lock
+and cross-node file lock, before updating the in-process index. Every publisher,
+including a duplicate, waits for a successful sync covering its record before returning.
+A crash mid-append leaving a missing or CRC-invalid header or trailer produces an
+unacknowledged suffix that readers ignore and the next writer truncates (with one
+warning). If both header and trailer are intact and CRC-valid while the payload or
+TOC CRC fails, readers and writers reject the file with `ValueError` rather than
+silently truncating it (lockless readers retry once after a shared `flock` handshake
+in case a concurrent multi-RPC filesystem write was observed mid-flight). Legacy
+format-1 containers are refused with `CheckpointMismatch`, and recovery still refuses
+unrecognised corruption.
 
 ## Runtime environment
 

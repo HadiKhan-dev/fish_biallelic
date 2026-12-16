@@ -1,4 +1,4 @@
-"""Exact best two donors, dyad scan, transmission dynamics, and coherent-graph pair score.
+"""Best two donors (exact for N - 1 <= TRIO_SCAN_CANDIDATE_CAP; top-M pruned above), dyad scan, transmission dynamics, and coherent-graph pair score.
 
 The decision stage uses an empirical error model for exact pairs, counts and single
 identities. Withholding is not negative evidence for parent count. The caller supplies
@@ -26,6 +26,7 @@ from .parameters import (
     FLAT_REFERENCE_SAMPLES,
     FLAT_REUSE_WEIGHT,
     REUSE_SCALE,
+    TRIO_SCAN_CANDIDATE_CAP,
     X_COPARENT_CONFLICT,
     X_COPARENT_VOTE,
     X_OPPORTUNITY,
@@ -116,30 +117,236 @@ def _set_bit_range(arr, s, e):
         arr[we] |= hi_mask
 
 
-@kernel(overloads=OVERLOADS["scan.scan"], cache=True, nogil=True, parallel=True)
-def scan(local, raw, ends):
-    n, bins, _ = local.shape
-    pair = np.full((n, 2), -1, np.int32)
-    best = np.full(n, 2.0)
-    second = np.full(n, 2.0)
-    containing = np.full((n, n), 2.0)
-    # Minimum joint residual and minimum overlap given each proposed
-    # first donor. Accumulate both while enumerating all complements.
-    residual = np.full((n, n), bins, np.int32)
-    callable_bins = np.full((n, n), bins, np.int32)
-    overlap = np.zeros(n)
-    mismatch = np.zeros(n)
-    # Counts per ordered dyad. Known, incompatible, identical, donor
-    # homozygous, one child label shared, donor changes, forced exchanges,
-    # longest incompatible tract among jointly observed bins.
-    dyad = np.zeros((n, n, 8), np.int32)
-    n_words = (bins + 63) // 64
-    # Per-sample RLE within component boundaries: adjacent bins merge iff they
-    # lie in the same component and share identical (local, raw) ordered pairs
-    # (or are both missing on either track).
-    run_off = np.zeros(n + 1, np.int32)
+_ANCHOR_TILE = 64
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def proposal_weight(pair, w, i, j):
+    return w[i] if (pair[i, 0] == j or pair[i, 1] == j) else 0.0
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _oriented_compat(d, c, j, v, b_safe):
+    """Unweighted oriented single-donor compatibility (shared by scan and observed)."""
+    use = v / b_safe
+    u = (d[j, c, D_DONOR_CHANGES] - d[c, j, D_DONOR_CHANGES]) / 2.0
+    w = d[c, j, D_FORCED_EXCHANGES] - d[j, c, D_FORCED_EXCHANGES]
+    orientation = 1.0 / (1.0 + math.exp(min(700.0, -0.5 * u - 0.5 * w)))
+    rate = (d[c, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
+    return math.exp(-32 * rate - 32 * d[c, j, D_LONGEST_TRACT] / v) * orientation * use
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _oriented_log_compat(d, c, j, v, b_safe):
+    """Overflow/underflow-safe log of ``_oriented_compat`` plus ``-log(orientation)``."""
+    u = (d[j, c, D_DONOR_CHANGES] - d[c, j, D_DONOR_CHANGES]) / 2.0
+    w = d[c, j, D_FORCED_EXCHANGES] - d[j, c, D_FORCED_EXCHANGES]
+    z = -0.5 * u - 0.5 * w
+    neg_log_orient = (z + math.log1p(math.exp(-z))) if z > 0.0 else math.log1p(math.exp(z))
+    rate = (d[c, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
+    return -32.0 * rate - 32.0 * (d[c, j, D_LONGEST_TRACT] / v) - neg_log_orient + math.log(v / b_safe), neg_log_orient
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _worse_oriented(sa, ja, sb, jb):
+    return sa < sb or (sa == sb and ja > jb)
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _worse_unoriented(ra, ta, oa, va, ja, rb, tb, ob, vb, jb):
+    if ra != rb:
+        return ra > rb
+    if ta != tb:
+        return ta > tb
+    if oa != ob:
+        return oa > ob
+    if va != vb:
+        return va < vb
+    return ja > jb
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _heapsort_i32(arr, m):
+    """In-place ascending heapsort on ``arr[:m]`` in ``O(m log m)`` time."""
+    for start in range((m >> 1) - 1, -1, -1):
+        root = start
+        val = arr[root]
+        while True:
+            child = (root << 1) + 1
+            if child >= m:
+                break
+            if child + 1 < m and arr[child] < arr[child + 1]:
+                child += 1
+            if val < arr[child]:
+                arr[root] = arr[child]
+                root = child
+            else:
+                break
+        arr[root] = val
+    for end in range(m - 1, 0, -1):
+        val = arr[end]
+        arr[end] = arr[0]
+        root = 0
+        while True:
+            child = (root << 1) + 1
+            if child >= end:
+                break
+            if child + 1 < end and arr[child] < arr[child + 1]:
+                child += 1
+            if val < arr[child]:
+                arr[root] = arr[child]
+                root = child
+            else:
+                break
+        arr[root] = val
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _select_candidates(dyad, c, n, b_safe, cap):
+    """Select up to ``cap`` observed candidate parents for ``c`` in ``O(N log cap)``, sorted ascending.
+
+    Takes the top ``cap // 2`` by oriented compatibility (protecting true parents of prolific
+    individuals from being crowded out by zero-error offspring) and fills remaining slots up to
+    ``cap`` by lowest unoriented single-parent rate (protecting unoriented/reverse-looking/low-coverage
+    parents). The result is a strict superset of ``top_{cap//2}(oriented) U top_{cap - cap//2}(rate)``.
+    """
+    if cap <= 0:
+        return np.empty(0, np.int32), 0
+    k1 = cap >> 1
+    h1_s = np.empty(k1, np.float64)
+    h1_j = np.empty(k1, np.int32)
+    sz1 = 0
+    if k1 > 0:
+        for j in range(n):
+            if j == c:
+                continue
+            v = dyad[c, j, D_KNOWN]
+            if v == 0:
+                continue
+            sc, _ = _oriented_log_compat(dyad, c, j, v, b_safe)
+            if sz1 < k1:
+                pos = sz1
+                sz1 += 1
+                while pos > 0:
+                    par = (pos - 1) >> 1
+                    if _worse_oriented(sc, j, h1_s[par], h1_j[par]):
+                        h1_s[pos] = h1_s[par]
+                        h1_j[pos] = h1_j[par]
+                        pos = par
+                    else:
+                        break
+                h1_s[pos] = sc
+                h1_j[pos] = np.int32(j)
+            elif _worse_oriented(h1_s[0], h1_j[0], sc, j):
+                pos = 0
+                while True:
+                    left = (pos << 1) + 1
+                    if left >= sz1:
+                        break
+                    right = left + 1
+                    worst = right if (right < sz1 and _worse_oriented(h1_s[right], h1_j[right], h1_s[left], h1_j[left])) else left
+                    if _worse_oriented(h1_s[worst], h1_j[worst], sc, j):
+                        h1_s[pos] = h1_s[worst]
+                        h1_j[pos] = h1_j[worst]
+                        pos = worst
+                    else:
+                        break
+                h1_s[pos] = sc
+                h1_j[pos] = np.int32(j)
+        if sz1 < k1:
+            cand = np.empty(sz1, np.int32)
+            for i in range(sz1):
+                cand[i] = h1_j[i]
+            _heapsort_i32(cand, sz1)
+            return cand, sz1
+    k2 = cap - sz1
+    h2_r = np.empty(k2, np.float64)
+    h2_t = np.empty(k2, np.float64)
+    h2_o = np.empty(k2, np.float64)
+    h2_v = np.empty(k2, np.int32)
+    h2_j = np.empty(k2, np.int32)
+    sz2 = 0
+    if k2 > 0:
+        in_cand = np.zeros(n, np.uint8)
+        for i in range(sz1):
+            in_cand[h1_j[i]] = np.uint8(1)
+        for j in range(n):
+            if j == c or in_cand[j] != 0:
+                continue
+            v = dyad[c, j, D_KNOWN]
+            if v == 0:
+                continue
+            rate = (dyad[c, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
+            tract = dyad[c, j, D_LONGEST_TRACT] / v
+            _, neg_lo = _oriented_log_compat(dyad, c, j, v, b_safe)
+            if sz2 < k2:
+                pos = sz2
+                sz2 += 1
+                while pos > 0:
+                    par = (pos - 1) >> 1
+                    if _worse_unoriented(
+                        rate, tract, neg_lo, v, j, h2_r[par], h2_t[par], h2_o[par], h2_v[par], h2_j[par]
+                    ):
+                        h2_r[pos] = h2_r[par]
+                        h2_t[pos] = h2_t[par]
+                        h2_o[pos] = h2_o[par]
+                        h2_v[pos] = h2_v[par]
+                        h2_j[pos] = h2_j[par]
+                        pos = par
+                    else:
+                        break
+                h2_r[pos] = rate
+                h2_t[pos] = tract
+                h2_o[pos] = neg_lo
+                h2_v[pos] = v
+                h2_j[pos] = np.int32(j)
+            elif _worse_unoriented(h2_r[0], h2_t[0], h2_o[0], h2_v[0], h2_j[0], rate, tract, neg_lo, v, j):
+                pos = 0
+                while True:
+                    left = (pos << 1) + 1
+                    if left >= sz2:
+                        break
+                    right = left + 1
+                    worst = left
+                    if right < sz2 and _worse_unoriented(
+                        h2_r[right], h2_t[right], h2_o[right], h2_v[right], h2_j[right],
+                        h2_r[left], h2_t[left], h2_o[left], h2_v[left], h2_j[left],
+                    ):
+                        worst = right
+                    if _worse_unoriented(
+                        h2_r[worst], h2_t[worst], h2_o[worst], h2_v[worst], h2_j[worst],
+                        rate, tract, neg_lo, v, j,
+                    ):
+                        h2_r[pos] = h2_r[worst]
+                        h2_t[pos] = h2_t[worst]
+                        h2_o[pos] = h2_o[worst]
+                        h2_v[pos] = h2_v[worst]
+                        h2_j[pos] = h2_j[worst]
+                        pos = worst
+                    else:
+                        break
+                h2_r[pos] = rate
+                h2_t[pos] = tract
+                h2_o[pos] = neg_lo
+                h2_v[pos] = v
+                h2_j[pos] = np.int32(j)
+    m_c = sz1 + sz2
+    cand = np.empty(m_c, np.int32)
+    for i in range(sz1):
+        cand[i] = h1_j[i]
+    for i in range(sz2):
+        cand[sz1 + i] = h2_j[i]
+    _heapsort_i32(cand, m_c)
+    return cand, m_c
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _build_rle(local, raw, ends):
+    """Per-sample RLE within component boundaries for ``scan``."""
+    n = local.shape[0]
+    run_off = np.zeros(n + 1, np.int64)
     for i in range(n):
-        cnt = 0
+        cnt = np.int64(0)
         lo = 0
         for hi in ends:
             if hi <= lo:
@@ -213,147 +420,310 @@ def scan(local, raw, ends):
                 r_end[pos] = k + 1
             lo = hi
         obs_cnt[i] = cnt_obs
-    for c in prange(n):
-        c_obs = obs_cnt[c]
-        c_lo = run_off[c]
-        c_hi = run_off[c + 1]
-        masks0 = np.zeros((n, n_words), np.uint64)
-        masks1 = np.zeros((n, n_words), np.uint64)
-        masks2 = np.zeros((n, n_words), np.uint64)
-        full_obs = np.zeros(n, np.bool_)
-        for p in range(n):
-            if c == p:
-                continue
-            ic = c_lo
-            ip = run_off[p]
-            p_hi = run_off[p + 1]
-            s = 0
-            cur_comp = -1
+    return run_off, r_end, r_comp, r_l0, r_l1, r_r0, r_r1, obs_cnt
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _accumulate_dyad(r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, p_lo, p_hi, dyad, c, p, m0p, m1p, m2p, write_masks):
+    """Merge-walk RLE streams of ``(c, p)``, storing ``dyad[c, p]`` and optionally filling bitmasks."""
+    ic = c_lo
+    ip = p_lo
+    s = 0
+    cur_comp = -1
+    old = -1
+    pa = -1
+    pb = -1
+    run = 0
+    d_known = 0
+    d_incomp = 0
+    d_ident = 0
+    d_homo = 0
+    d_exp = 0
+    d_dchg = 0
+    d_fex = 0
+    d_long = 0
+    while ic < c_hi and ip < p_hi:
+        ec = r_end[ic]
+        ep = r_end[ip]
+        e = ec if ec < ep else ep
+        cid = r_comp[ic]
+        if cid != cur_comp:
+            cur_comp = cid
             old = -1
             pa = -1
             pb = -1
             run = 0
-            d_known = 0
-            d_incomp = 0
-            d_ident = 0
-            d_homo = 0
-            d_exp = 0
-            d_dchg = 0
-            d_fex = 0
-            d_long = 0
-            m0p = masks0[p]
-            m1p = masks1[p]
-            m2p = masks2[p]
-            while ic < c_hi and ip < p_hi:
-                ec = r_end[ic]
-                ep = r_end[ip]
-                e = ec if ec < ep else ep
-                cid = r_comp[ic]
-                if cid != cur_comp:
-                    cur_comp = cid
-                    old = -1
-                    pa = -1
-                    pb = -1
-                    run = 0
-                x = r_l0[ic]
-                a = r_l0[ip]
-                if x >= 0 and a >= 0:
-                    y = r_l1[ic]
-                    d0 = r_l1[ip]
-                    seg_len = e - s
-                    l = x == a or x == d0
-                    r = y == a or y == d0
-                    _set_bit_range(m0p, s, e)
-                    if l:
-                        _set_bit_range(m1p, s, e)
-                    if r:
-                        _set_bit_range(m2p, s, e)
-                    d_known += seg_len
-                    if (x == a and y == d0) or (y == a and x == d0):
-                        d_ident += seg_len
-                    if a == d0:
-                        d_homo += seg_len
-                    if l != r:
-                        d_exp += seg_len
-                    if l or r:
-                        run = 0
-                    else:
-                        run += seg_len
-                        d_incomp += seg_len
-                        if run > d_long:
-                            d_long = run
-                    u = r_r0[ip]
-                    v = r_r1[ip]
-                    sa = u if u <= v else v
-                    sb = v if u <= v else u
-                    if sa != pa or sb != pb:
-                        if pa >= 0:
-                            d_dchg += 1
-                        old = -1
-                        pa = sa
-                        pb = sb
-                    if a != d0 and l != r:
-                        h0 = x if l else y
-                        hit = u if h0 == a else v
-                        if old >= 0 and hit != old:
-                            d_fex += 1
-                        old = hit
-                s = e
-                if ec == e:
-                    ic += 1
-                if ep == e:
-                    ip += 1
-            dyad[c, p, D_KNOWN] = d_known
-            dyad[c, p, D_INCOMPATIBLE] = d_incomp
-            dyad[c, p, D_IDENTICAL] = d_ident
-            dyad[c, p, D_DONOR_HOMO] = d_homo
-            dyad[c, p, D_EXPOSED] = d_exp
-            dyad[c, p, D_DONOR_CHANGES] = d_dchg
-            dyad[c, p, D_FORCED_EXCHANGES] = d_fex
-            dyad[c, p, D_LONGEST_TRACT] = d_long
-            full_obs[p] = d_known == c_obs
-        # The identity of the best two rows and the best row containing
-        # each possible donor suffice for all reverse and competitor terms.
-        # Accepted best must be unique. No donor may be its own target.
-        seen = np.zeros(n, np.bool_)
-        for p in range(n):
-            if p == c:
-                continue
-            fp = full_obs[p]
-            lp_tr = dyad[c, p, D_LONGEST_TRACT]
-            m0p = masks0[p]
-            m1p = masks1[p]
-            m2p = masks2[p]
-            for q in range(p):
-                if q == c:
+        x = r_l0[ic]
+        a = r_l0[ip]
+        if x >= 0 and a >= 0:
+            y = r_l1[ic]
+            d0 = r_l1[ip]
+            seg_len = e - s
+            l = x == a or x == d0
+            r = y == a or y == d0
+            if write_masks:
+                _set_bit_range(m0p, s, e)
+                if l:
+                    _set_bit_range(m1p, s, e)
+                if r:
+                    _set_bit_range(m2p, s, e)
+            d_known += seg_len
+            if (x == a and y == d0) or (y == a and x == d0):
+                d_ident += seg_len
+            if a == d0:
+                d_homo += seg_len
+            if l != r:
+                d_exp += seg_len
+            if l or r:
+                run = 0
+            else:
+                run += seg_len
+                d_incomp += seg_len
+                if run > d_long:
+                    d_long = run
+            u = r_r0[ip]
+            v = r_r1[ip]
+            sa = u if u <= v else v
+            sb = v if u <= v else u
+            if sa != pa or sb != pb:
+                if pa >= 0:
+                    d_dchg += 1
+                old = -1
+                pa = sa
+                pb = sb
+            if a != d0 and l != r:
+                h0 = x if l else y
+                hit = u if h0 == a else v
+                if old >= 0 and hit != old:
+                    d_fex += 1
+                old = hit
+        s = e
+        if ec == e:
+            ic += 1
+        if ep == e:
+            ip += 1
+    dyad[c, p, D_KNOWN] = d_known
+    dyad[c, p, D_INCOMPATIBLE] = d_incomp
+    dyad[c, p, D_IDENTICAL] = d_ident
+    dyad[c, p, D_DONOR_HOMO] = d_homo
+    dyad[c, p, D_EXPOSED] = d_exp
+    dyad[c, p, D_DONOR_CHANGES] = d_dchg
+    dyad[c, p, D_FORCED_EXCHANGES] = d_fex
+    dyad[c, p, D_LONGEST_TRACT] = d_long
+    return d_known
+
+
+@kernel(overloads=(), cache=True, nogil=True, inline="always")
+def _fill_pair_masks(r_end, r_l0, r_l1, c_lo, c_hi, p_lo, p_hi, m0, m1, m2):
+    """Populate pre-zeroed ``(joint_obs, left_hit, right_hit)`` bitmasks for ``(c, p)``."""
+    ic = c_lo
+    ip = p_lo
+    s = 0
+    while ic < c_hi and ip < p_hi:
+        ec = r_end[ic]
+        ep = r_end[ip]
+        e = ec if ec < ep else ep
+        x = r_l0[ic]
+        a = r_l0[ip]
+        if x >= 0 and a >= 0:
+            y = r_l1[ic]
+            d0 = r_l1[ip]
+            _set_bit_range(m0, s, e)
+            if x == a or x == d0:
+                _set_bit_range(m1, s, e)
+            if y == a or y == d0:
+                _set_bit_range(m2, s, e)
+        s = e
+        if ec == e:
+            ic += 1
+        if ep == e:
+            ip += 1
+
+
+@kernel(overloads=OVERLOADS["scan.scan"], cache=True, nogil=True, parallel=True)
+def scan(local, raw, ends, candidate_cap=TRIO_SCAN_CANDIDATE_CAP):
+    """Scan ordered dyads and best donor pairs (exact when ``N - 1 <= candidate_cap``).
+
+    When ``N - 1 > candidate_cap``, restricts phase-2 pair scoring per focal sample ``c`` to at most
+    ``M = max(0, candidate_cap)`` candidate parents selected in ``O(N log M)`` from ``dyad`` (top
+    half by oriented compatibility, remaining slots by unoriented single-parent rate), bounding time
+    to ``O(N M^2 ceil(B / 64) + N^2 (R_mean + ceil(B / 64)))`` and per-thread mask RAM to
+    ``O(M ceil(B / 64))``. A tiled ``O(N^2 (R_mean + ceil(B / 64)))`` anchor pass then fills exact
+    ``containing``, ``residual``, and ``callable_bins`` for all ``<= 2 N`` reverse-pair entries
+    ``(p, c), (q, c)`` and all ``<= N`` unique single-donor entries ``(c, donor[c])``.
+    """
+    n, bins, _ = local.shape
+    cap = candidate_cap if candidate_cap > 0 else 0
+    pair = np.full((n, 2), -1, np.int32)
+    best = np.full(n, 2.0)
+    second = np.full(n, 2.0)
+    containing = np.full((n, n), 2.0)
+    overlap = np.zeros(n)
+    mismatch = np.zeros(n)
+    # Counts per ordered dyad. Known, incompatible, identical, donor
+    # homozygous, one child label shared, donor changes, forced exchanges,
+    # longest incompatible tract among jointly observed bins.
+    dyad = np.zeros((n, n, 8), np.int32)
+    n_words = (bins + 63) // 64
+    run_off, r_end, r_comp, r_l0, r_l1, r_r0, r_r1, obs_cnt = _build_rle(local, raw, ends)
+    if n - 1 <= cap:
+        # Exact single-pass fused dyad + pair scan (bit-identical whenever N - 1 <= candidate_cap).
+        residual = np.full((n, n), bins, np.int32)
+        callable_bins = np.full((n, n), bins, np.int32)
+        for c in prange(n):
+            c_obs = obs_cnt[c]
+            c_lo = run_off[c]
+            c_hi = run_off[c + 1]
+            masks0 = np.zeros((n, n_words), np.uint64)
+            masks1 = np.zeros((n, n_words), np.uint64)
+            masks2 = np.zeros((n, n_words), np.uint64)
+            full_obs = np.zeros(n, np.bool_)
+            for p in range(n):
+                if c == p:
                     continue
-                m1q = masks1[q]
-                m2q = masks2[q]
+                dk = _accumulate_dyad(
+                    r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, run_off[p], run_off[p + 1],
+                    dyad, c, p, masks0[p], masks1[p], masks2[p], True,
+                )
+                full_obs[p] = dk == c_obs
+            # The identity of the best two rows and the best row containing
+            # each possible donor suffice for all reverse and competitor terms.
+            # Accepted best must be unique. No donor may be its own target.
+            seen = np.zeros(n, np.bool_)
+            for p in range(n):
+                if p == c:
+                    continue
+                fp = full_obs[p]
+                lp_tr = dyad[c, p, D_LONGEST_TRACT]
+                m0p = masks0[p]
+                m1p = masks1[p]
+                m2p = masks2[p]
+                for q in range(p):
+                    if q == c:
+                        continue
+                    m1q = masks1[q]
+                    m2q = masks2[q]
+                    correct = np.int64(0)
+                    if fp and full_obs[q]:
+                        known = np.int64(c_obs)
+                        for w in range(n_words):
+                            correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
+                    else:
+                        m0q = masks0[q]
+                        known = np.int64(0)
+                        for w in range(n_words):
+                            known += np.int64(popcount(m0p[w] & m0q[w]))
+                            correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
+                    if known == 0:
+                        # Skip 0-overlap comparators rather than zeroing callable_bins/residual (A26-04):
+                        # KIND_PARTIAL asserts (1, 2) parents without universal exclusion of silent samples;
+                        # zeroing here trips graph_release's CO_CALLABLE <= 0 gate and wipes out true
+                        # KIND_PARTIAL calls cohort-wide whenever any 0-bin sample sits in the VCF.
+                        # Universal-exclusion claims (KIND_ZERO, KIND_SINGLE) enforce silence separately.
+                        continue
+                    seen[p] = True
+                    seen[q] = True
+                    mis = max(0, known - correct - lp_tr - dyad[c, q, D_LONGEST_TRACT])
+                    residual[c, p] = min(residual[c, p], mis)
+                    residual[c, q] = min(residual[c, q], mis)
+                    callable_bins[c, p] = min(callable_bins[c, p], known)
+                    callable_bins[c, q] = min(callable_bins[c, q], known)
+                    rate = (known - correct + 0.5) / (known + 1.0)
+                    if rate < best[c]:
+                        second[c] = best[c]
+                        best[c] = rate
+                        overlap[c] = known / bins
+                        mismatch[c] = (known - correct) / known
+                        pair[c, 0], pair[c, 1] = p, q
+                    elif rate < second[c]:
+                        second[c] = rate
+                    containing[c, p] = min(containing[c, p], rate)
+                    containing[c, q] = min(containing[c, q], rate)
+            for p in range(n):
+                if not seen[p]:
+                    residual[c, p] = 0
+                    callable_bins[c, p] = 0
+            if second[c] >= 2 or best[c] == second[c]:
+                pair[c, 0] = pair[c, 1] = -1
+                overlap[c] = 0.0
+                mismatch[c] = 0.0
+        return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
+
+    # Phase 1: full O(N^2 R_mean) ordered dyad table so phase 2 can read oriented dyad[j, c].
+    residual = np.zeros((n, n), np.int32)
+    callable_bins = np.zeros((n, n), np.int32)
+    for c in prange(n):
+        c_lo = run_off[c]
+        c_hi = run_off[c + 1]
+        empty_m = np.empty(0, np.uint64)
+        for p in range(n):
+            if c == p:
+                continue
+            _accumulate_dyad(
+                r_end, r_comp, r_l0, r_l1, r_r0, r_r1, c_lo, c_hi, run_off[p], run_off[p + 1],
+                dyad, c, p, empty_m, empty_m, empty_m, False,
+            )
+
+    # Phase 2: per-child top-M candidate selection and O(N M^2 ceil(B / 64)) pair scoring.
+    b_safe = max(1, bins)
+    for c in prange(n):
+        c_obs = obs_cnt[c]
+        if c_obs == 0:
+            continue
+        cand, m_c = _select_candidates(dyad, c, n, b_safe, cap)
+        if m_c < 2:
+            continue
+        c_lo = run_off[c]
+        c_hi = run_off[c + 1]
+        masks0 = np.zeros((m_c, n_words), np.uint64)
+        masks1 = np.zeros((m_c, n_words), np.uint64)
+        masks2 = np.zeros((m_c, n_words), np.uint64)
+        full_i = np.zeros(m_c, np.bool_)
+        tr_i = np.empty(m_c, np.int32)
+        for ii in range(m_c):
+            p = cand[ii]
+            full_i[ii] = dyad[c, p, D_KNOWN] == c_obs
+            tr_i[ii] = dyad[c, p, D_LONGEST_TRACT]
+            _fill_pair_masks(r_end, r_l0, r_l1, c_lo, c_hi, run_off[p], run_off[p + 1], masks0[ii], masks1[ii], masks2[ii])
+        seen_i = np.zeros(m_c, np.bool_)
+        res_i = np.full(m_c, bins, np.int32)
+        cal_i = np.full(m_c, bins, np.int32)
+        con_i = np.full(m_c, 2.0, np.float64)
+        for ii in range(m_c):
+            p = cand[ii]
+            fp = full_i[ii]
+            lp_tr = tr_i[ii]
+            m0p = masks0[ii]
+            m1p = masks1[ii]
+            m2p = masks2[ii]
+            for jj in range(ii):
+                q = cand[jj]
+                m1q = masks1[jj]
+                m2q = masks2[jj]
                 correct = np.int64(0)
-                if fp and full_obs[q]:
+                if fp and full_i[jj]:
                     known = np.int64(c_obs)
                     for w in range(n_words):
                         correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
                 else:
-                    m0q = masks0[q]
+                    m0q = masks0[jj]
                     known = np.int64(0)
                     for w in range(n_words):
                         known += np.int64(popcount(m0p[w] & m0q[w]))
                         correct += np.int64(popcount((m1p[w] & m2q[w]) | (m2p[w] & m1q[w])))
                 if known == 0:
-                    # Skip 0-overlap comparators rather than zeroing callable_bins/residual (A26-04):
-                    # KIND_PARTIAL asserts (1, 2) parents without universal exclusion of silent samples;
-                    # zeroing here trips graph_release's CO_CALLABLE <= 0 gate and wipes out true
-                    # KIND_PARTIAL calls cohort-wide whenever any 0-bin sample sits in the VCF.
-                    # Universal-exclusion claims (KIND_ZERO, KIND_SINGLE) enforce silence separately.
                     continue
-                seen[p] = True
-                seen[q] = True
-                mis = max(0, known - correct - lp_tr - dyad[c, q, D_LONGEST_TRACT])
-                residual[c, p] = min(residual[c, p], mis)
-                residual[c, q] = min(residual[c, q], mis)
-                callable_bins[c, p] = min(callable_bins[c, p], known)
-                callable_bins[c, q] = min(callable_bins[c, q], known)
+                seen_i[ii] = True
+                seen_i[jj] = True
+                mis = max(0, known - correct - lp_tr - tr_i[jj])
+                if mis < res_i[ii]:
+                    res_i[ii] = mis
+                if mis < res_i[jj]:
+                    res_i[jj] = mis
+                if known < cal_i[ii]:
+                    cal_i[ii] = known
+                if known < cal_i[jj]:
+                    cal_i[jj] = known
                 rate = (known - correct + 0.5) / (known + 1.0)
                 if rate < best[c]:
                     second[c] = best[c]
@@ -363,22 +733,256 @@ def scan(local, raw, ends):
                     pair[c, 0], pair[c, 1] = p, q
                 elif rate < second[c]:
                     second[c] = rate
-                containing[c, p] = min(containing[c, p], rate)
-                containing[c, q] = min(containing[c, q], rate)
-        for p in range(n):
-            if not seen[p]:
-                residual[c, p] = 0
-                callable_bins[c, p] = 0
+                if rate < con_i[ii]:
+                    con_i[ii] = rate
+                if rate < con_i[jj]:
+                    con_i[jj] = rate
+        for ii in range(m_c):
+            if seen_i[ii]:
+                p = cand[ii]
+                containing[c, p] = con_i[ii]
+                residual[c, p] = res_i[ii]
+                callable_bins[c, p] = cal_i[ii]
         if second[c] >= 2 or best[c] == second[c]:
             pair[c, 0] = pair[c, 1] = -1
             overlap[c] = 0.0
             mismatch[c] = 0.0
+
+    # Phase 3: exact tiled O(N^2 (R_mean + ceil(B / 64))) anchor refinement for the <= 2 N reverse
+    # pairs (p, c), (q, c) and <= N unique single-donor pairs (c, donor[c]) read by observed/predict.
+    vote = np.zeros(n, np.float64)
+    for c in range(n):
+        if pair[c, 0] >= 0:
+            vote[c] = math.exp(-25 * mismatch[c]) * (-math.expm1(-40 * (second[c] - best[c])))
+    donor = np.full(n, -1, np.int32)
+    for c in prange(n):
+        best_j = -1
+        best_sg = 0.0
+        runner = 0.0
+        for j in range(n):
+            v = dyad[c, j, D_KNOWN]
+            if v == 0:
+                continue
+            sc = _oriented_compat(dyad, c, j, v, b_safe) * (1.0 - proposal_weight(pair, vote, j, c))
+            if sc <= 0.0:
+                continue
+            if best_j < 0 or sc > best_sg:
+                if best_j >= 0:
+                    runner = best_sg
+                best_j = j
+                best_sg = sc
+            elif sc > runner:
+                runner = sc
+        if best_j >= 0 and best_sg > runner:
+            donor[c] = np.int32(best_j)
+    anc_off = np.zeros(n + 1, np.int32)
+    for c in range(n):
+        p = pair[c, 0]
+        if p >= 0:
+            anc_off[p + 1] += 1
+            anc_off[pair[c, 1] + 1] += 1
+        d_c = donor[c]
+        if d_c >= 0 and pair[d_c, 0] != c and pair[d_c, 1] != c:
+            anc_off[c + 1] += 1
+    n_tiles = 0
+    for f in range(n):
+        deg = anc_off[f + 1]
+        if deg > 0:
+            n_tiles += (deg + _ANCHOR_TILE - 1) // _ANCHOR_TILE
+        anc_off[f + 1] = anc_off[f] + deg
+    if n_tiles > 0:
+        anc_idx = np.empty(anc_off[n], np.int32)
+        cursor = anc_off[:-1].copy()
+        for c in range(n):
+            p = pair[c, 0]
+            if p >= 0:
+                anc_idx[cursor[p]] = np.int32(c)
+                cursor[p] += 1
+                q = pair[c, 1]
+                anc_idx[cursor[q]] = np.int32(c)
+                cursor[q] += 1
+            d_c = donor[c]
+            if d_c >= 0 and pair[d_c, 0] != c and pair[d_c, 1] != c:
+                anc_idx[cursor[c]] = d_c
+                cursor[c] += 1
+        tile_f = np.empty(n_tiles, np.int32)
+        tile_lo = np.empty(n_tiles, np.int32)
+        tile_hi = np.empty(n_tiles, np.int32)
+        t_pos = 0
+        for f in range(n):
+            lo = anc_off[f]
+            hi = anc_off[f + 1]
+            while lo < hi:
+                nxt = lo + _ANCHOR_TILE
+                if nxt > hi:
+                    nxt = hi
+                tile_f[t_pos] = np.int32(f)
+                tile_lo[t_pos] = lo
+                tile_hi[t_pos] = nxt
+                t_pos += 1
+                lo = nxt
+        obs_mask = np.zeros((n, n_words), np.uint64)
+        for i in prange(n):
+            om = obs_mask[i]
+            s_i = 0
+            for ri in range(run_off[i], run_off[i + 1]):
+                e_i = r_end[ri]
+                if r_l0[ri] >= 0:
+                    _set_bit_range(om, s_i, e_i)
+                s_i = e_i
+        for ti in prange(n_tiles):
+            f = tile_f[ti]
+            t_lo = tile_lo[ti]
+            t_len = tile_hi[ti] - t_lo
+            f_obs = obs_cnt[f]
+            f_lo = run_off[f]
+            f_hi = run_off[f + 1]
+            am0 = np.zeros((t_len, n_words), np.uint64)
+            am1 = np.zeros((t_len, n_words), np.uint64)
+            am2 = np.zeros((t_len, n_words), np.uint64)
+            a_ids = np.empty(t_len, np.int32)
+            a_has = np.zeros(t_len, np.bool_)
+            a_full = np.zeros(t_len, np.bool_)
+            a_dk = np.zeros(t_len, np.int32)
+            a_inc = np.zeros(t_len, np.int32)
+            a_tr = np.zeros(t_len, np.int32)
+            a_seen = np.zeros(t_len, np.bool_)
+            a_rate = np.full(t_len, 2.0, np.float64)
+            a_mis = np.full(t_len, bins, np.int32)
+            a_known = np.full(t_len, bins, np.int32)
+            need_masks = np.zeros(t_len, np.bool_)
+            need_known = np.zeros(t_len, np.bool_)
+            any_has = False
+            for t in range(t_len):
+                a = anc_idx[t_lo + t]
+                a_ids[t] = a
+                dk_a = dyad[f, a, D_KNOWN]
+                if dk_a > 0:
+                    a_has[t] = True
+                    any_has = True
+                    a_dk[t] = dk_a
+                    a_inc[t] = dyad[f, a, D_INCOMPATIBLE]
+                    a_full[t] = dk_a == f_obs
+                    a_tr[t] = dyad[f, a, D_LONGEST_TRACT]
+                    # Seed with phase-2 best (exact iff containing[f, a] < 2.0 since rate < 1.0 when seen).
+                    if containing[f, a] < 2.0:
+                        a_seen[t] = True
+                        a_rate[t] = containing[f, a]
+                        a_mis[t] = residual[f, a]
+                        a_known[t] = callable_bins[f, a]
+                    _fill_pair_masks(r_end, r_l0, r_l1, f_lo, f_hi, run_off[a], run_off[a + 1], am0[t], am1[t], am2[t])
+            if any_has and f_obs > 0:
+                qm0 = np.empty(n_words, np.uint64)
+                qm1 = np.empty(n_words, np.uint64)
+                qm2 = np.empty(n_words, np.uint64)
+                for q in range(n):
+                    if q == f:
+                        continue
+                    dk_q = dyad[f, q, D_KNOWN]
+                    if dk_q == 0:
+                        continue
+                    inc_q = dyad[f, q, D_INCOMPATIBLE]
+                    lq_tr = dyad[f, q, D_LONGEST_TRACT]
+                    miss_q = f_obs - dk_q
+                    any_full = False
+                    any_kn = False
+                    for t in range(t_len):
+                        a = a_ids[t]
+                        if q == a or not a_has[t]:
+                            need_masks[t] = False
+                            need_known[t] = False
+                            continue
+                        if not a_seen[t]:
+                            need_masks[t] = True
+                            need_known[t] = True
+                            any_full = True
+                            continue
+                        dk_a = a_dk[t]
+                        ub_k = dk_a if dk_a < dk_q else dk_q
+                        lb_k = dk_a - miss_q
+                        if lb_k < 0:
+                            lb_k = 0
+                        lb_m1 = a_inc[t] - miss_q
+                        lb_m2 = inc_q - (f_obs - dk_a)
+                        lb_m = lb_m1 if lb_m1 > lb_m2 else lb_m2
+                        if lb_m < 0:
+                            lb_m = 0
+                        can_rate = (lb_m + 0.5) / (ub_k + 1.0) < a_rate[t]
+                        lb_res = lb_m - a_tr[t] - lq_tr
+                        if lb_res < 0:
+                            lb_res = 0
+                        can_mis = lb_res < a_mis[t]
+                        can_kn = a_known[t] > 1 and lb_k < a_known[t]
+                        nf = can_rate or can_mis
+                        need_masks[t] = nf
+                        need_known[t] = can_kn
+                        if nf:
+                            any_full = True
+                        elif can_kn:
+                            any_kn = True
+                    if not any_full and not any_kn:
+                        continue
+                    if not any_full:
+                        omq = obs_mask[q]
+                        for t in range(t_len):
+                            if not need_known[t]:
+                                continue
+                            m0a = am0[t]
+                            known = np.int64(0)
+                            for w in range(n_words):
+                                known += np.int64(popcount(m0a[w] & omq[w]))
+                            if known > 0 and known < a_known[t]:
+                                a_known[t] = known
+                        continue
+                    qm0.fill(np.uint64(0))
+                    qm1.fill(np.uint64(0))
+                    qm2.fill(np.uint64(0))
+                    _fill_pair_masks(r_end, r_l0, r_l1, f_lo, f_hi, run_off[q], run_off[q + 1], qm0, qm1, qm2)
+                    fq = dk_q == f_obs
+                    for t in range(t_len):
+                        if not need_masks[t]:
+                            if need_known[t]:
+                                m0a = am0[t]
+                                known = np.int64(0)
+                                for w in range(n_words):
+                                    known += np.int64(popcount(m0a[w] & qm0[w]))
+                                if known > 0 and known < a_known[t]:
+                                    a_known[t] = known
+                            continue
+                        m1a = am1[t]
+                        m2a = am2[t]
+                        correct = np.int64(0)
+                        if a_full[t] and fq:
+                            known = np.int64(f_obs)
+                            for w in range(n_words):
+                                correct += np.int64(popcount((m1a[w] & qm2[w]) | (m2a[w] & qm1[w])))
+                        else:
+                            m0a = am0[t]
+                            known = np.int64(0)
+                            for w in range(n_words):
+                                known += np.int64(popcount(m0a[w] & qm0[w]))
+                                correct += np.int64(popcount((m1a[w] & qm2[w]) | (m2a[w] & qm1[w])))
+                        if known == 0:
+                            continue
+                        a_seen[t] = True
+                        mis = max(0, known - correct - a_tr[t] - lq_tr)
+                        if mis < a_mis[t]:
+                            a_mis[t] = mis
+                        if known < a_known[t]:
+                            a_known[t] = known
+                        rate = (known - correct + 0.5) / (known + 1.0)
+                        if rate < a_rate[t]:
+                            a_rate[t] = rate
+            for t in range(t_len):
+                a = a_ids[t]
+                containing[f, a] = a_rate[t]
+                if a_seen[t]:
+                    residual[f, a] = a_mis[t]
+                    callable_bins[f, a] = a_known[t]
+                else:
+                    residual[f, a] = 0
+                    callable_bins[f, a] = 0
     return pair, dyad, best, second, containing, mismatch, overlap, residual, callable_bins
-
-
-@kernel(overloads=(), cache=True, nogil=True, inline="always")
-def proposal_weight(pair, w, i, j):
-    return w[i] if (pair[i, 0] == j or pair[i, 1] == j) else 0.0
 
 
 @kernel(overloads=OVERLOADS["scan.observed"], cache=True, nogil=True)
@@ -445,16 +1049,34 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
             sums[c, 5] += share
             sums[c, 6] += share * (1.0 - left) * (1.0 - right)
             kids[j] += proposal_weight(pair, vote, c, j)
-            u = (d[j, c, D_DONOR_CHANGES] - d[c, j, D_DONOR_CHANGES]) / 2.0
-            w = d[c, j, D_FORCED_EXCHANGES] - d[j, c, D_FORCED_EXCHANGES]
-            orientation = 1.0 / (1.0 + math.exp(min(700.0, -0.5 * u - 0.5 * w)))
-            rate = (d[c, j, D_INCOMPATIBLE] + 0.5) / (v + 1.0)
-            sg[c, j] = (
-                math.exp(-32 * rate - 32 * d[c, j, D_LONGEST_TRACT] / v)
-                * orientation
-                * use
-                * (1.0 - proposal_weight(pair, vote, j, c))
-            )
+            sg[c, j] = _oriented_compat(d, c, j, v, b_safe) * (1.0 - proposal_weight(pair, vote, j, c))
+    pair_key = np.empty(n, np.int64)
+    pair_idx = np.empty(n, np.int64)
+    n_valid_pairs = 0
+    for i in range(n):
+        pi = pair[i, 0]
+        if pi >= 0:
+            pair_key[n_valid_pairs] = (np.int64(pi) << np.int64(32)) | (np.int64(pair[i, 1]) & np.int64(0xFFFFFFFF))
+            pair_idx[n_valid_pairs] = i
+            n_valid_pairs += 1
+    if n_valid_pairs > 1:
+        order = np.argsort(pair_key[:n_valid_pairs], kind="mergesort")
+        s_idx = 0
+        while s_idx < n_valid_pairs:
+            k_cur = pair_key[order[s_idx]]
+            e_idx = s_idx + 1
+            while e_idx < n_valid_pairs and pair_key[order[e_idx]] == k_cur:
+                e_idx += 1
+            if e_idx - s_idx > 1:
+                total_m2 = 0.0
+                for t_idx in range(s_idx, e_idx):
+                    mi = mass[pair_idx[order[t_idx]]]
+                    total_m2 += mi * mi
+                for t_idx in range(s_idx, e_idx):
+                    ci = pair_idx[order[t_idx]]
+                    mi = mass[ci]
+                    x[ci, X_PAIR_REPEAT] = total_m2 - mi * mi
+            s_idx = e_idx
     totals = sums.sum(axis=0)
     nov_mean = np.mean(nov) if n > 0 else 0.0
     denom_n = max(1, n - 1)
@@ -479,9 +1101,6 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
         x[c, X_COPARENT_VOTE] = max(proposal_weight(pair, vote, p, q), proposal_weight(pair, vote, q, p))
         x[c, X_PAIR_FAMILY_VOTES] = min(kids[p], kids[q]) - vote[c]
         x[c, X_PAIR_MIN_NOVELTY] = min(nov[p], nov[q])
-        for i in range(n):
-            if i != c and pair[i, 0] == p and pair[i, 1] == q:
-                x[c, X_PAIR_REPEAT] += mass[i] * mass[i]
     for c in range(n):
         j = -1
         runner = 0.0
@@ -497,7 +1116,7 @@ def observed(pair, d, best, second, containing, err, coverage, b, h, own_coverag
         if j < 0 or sg[c, j] <= runner:
             continue
         x[c, X_SINGLE_DONOR] = j
-        x[c, X_SINGLE_IN_BEST_PAIR] = 1.0 if (best[c] < 2.0 and containing[c, j] == best[c]) else 0.0
+        x[c, X_SINGLE_IN_BEST_PAIR] = 1.0 if (best[c] < 2.0 and containing[c, j] <= best[c]) else 0.0
         v = d[c, j, D_KNOWN]
         x[c, X_SINGLE_ERROR] = d[c, j, D_INCOMPATIBLE] / v
         x[c, X_SINGLE_TRACT] = d[c, j, D_LONGEST_TRACT] / v

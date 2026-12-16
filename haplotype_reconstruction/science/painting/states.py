@@ -242,122 +242,249 @@ def _symmetric_coalesce_spans(
             return False, math.inf, 0, 0
         return True, dm, cnt, bp
 
-    current = list(spans)
-    while len(current) > 1:
-        m_win = len(current)
-        under_sites = [(e - s) < min_sites for s, e in current]
-        under_bp = [min_bp > 0 and int(positions[e - 1] - positions[s]) < min_bp for s, e in current]
-        if not (any(under_sites) or any(under_bp)):
-            break
+    n_init = len(spans)
+    w_start = [s for s, _ in spans]
+    w_end = [e for _, e in spans]
+    under_sites = [(e - s) < min_sites for s, e in spans]
+    under_bp = [min_bp > 0 and int(positions[e - 1] - positions[s]) < min_bp for s, e in spans]
+    if not (any(under_sites) or any(under_bp)):
+        return list(spans)
 
-        n_edges = m_win - 1
-        eligible = [False] * n_edges
-        edge_dm = [0.0] * n_edges
-        edge_cnt = [0] * n_edges
-        edge_bp = [0] * n_edges
-        any_eligible = False
-        for i in range(n_edges):
-            ns = under_sites[i] or under_sites[i + 1]
-            nb = under_bp[i] or under_bp[i + 1]
-            if not (ns or nb):
-                continue
-            ok, dm, cnt, bp = can_merge_span(current[i][0], current[i + 1][1], needs_sites=ns, needs_bp=nb)
-            if ok:
-                eligible[i] = True
-                edge_dm[i] = dm
-                edge_cnt[i] = cnt
-                edge_bp[i] = bp
-                any_eligible = True
-        if not any_eligible:
-            break
+    prev_w = [i - 1 for i in range(n_init)]
+    next_w = [i + 1 if i + 1 < n_init else -1 for i in range(n_init)]
+    alive = [True] * n_init
 
-        def edge_less(a: int, b: int) -> bool:
-            if edge_dm[a] < edge_dm[b] - dm_tol:
-                return True
-            if abs(edge_dm[a] - edge_dm[b]) <= dm_tol:
-                return (edge_cnt[a], edge_bp[a]) < (edge_cnt[b], edge_bp[b])
+    # Each living edge is keyed by its left window node u (when next_w[u] != -1).
+    eligible = [False] * n_init
+    edge_dm = [0.0] * n_init
+    edge_cnt = [0] * n_init
+    edge_bp = [0] * n_init
+    any_eligible = False
+
+    def refresh_edge(u: int) -> None:
+        v = next_w[u]
+        if v == -1:
+            eligible[u] = False
+            return
+        ns = under_sites[u] or under_sites[v]
+        nb = under_bp[u] or under_bp[v]
+        if not (ns or nb):
+            eligible[u] = False
+            return
+        ok, dm, cnt, bp = can_merge_span(w_start[u], w_end[v], needs_sites=ns, needs_bp=nb)
+        if ok:
+            eligible[u] = True
+            edge_dm[u] = dm
+            edge_cnt[u] = cnt
+            edge_bp[u] = bp
+        else:
+            eligible[u] = False
+
+    for i in range(n_init - 1):
+        refresh_edge(i)
+        if eligible[i]:
+            any_eligible = True
+    if not any_eligible:
+        return list(spans)
+
+    def edge_less(a: int, b: int) -> bool:
+        if edge_dm[a] < edge_dm[b] - dm_tol:
+            return True
+        if abs(edge_dm[a] - edge_dm[b]) <= dm_tol:
+            return (edge_cnt[a], edge_bp[a]) < (edge_cnt[b], edge_bp[b])
+        return False
+
+    # Maintain the 3 exact blocking layers of an outer round incrementally:
+    # layer 0 has blocked = empty; layer k+1 adds all unmergeable length-3 local-best runs of layer k.
+    # By strict asymmetry of edge_less, whenever layers 0 and 1 have no mergeable run, layer 2 has no
+    # unmergeable length-3 run, so 3 layers suffice exactly without scanning unchanged windows each round.
+    blocked = [[False] * n_init, [False] * n_init, [False] * n_init]
+    active = [[False] * n_init, [False] * n_init, [False] * n_init]
+    lb = [[False] * n_init, [False] * n_init, [False] * n_init]
+    is_bad = [[False] * n_init, [False] * n_init]
+    good_starts: list[set[int]] = [set(), set(), set()]
+
+    def triad_blocked(u: int, lb_k: list[bool]) -> bool:
+        if not lb_k[u]:
             return False
+        pu = prev_w[u]
+        if pu != -1 and lb_k[pu]:
+            return False
+        v = next_w[u]
+        if v == -1 or not lb_k[v]:
+            return False
+        w = next_w[v]  # v is eligible, so w != -1
+        if lb_k[w]:
+            return False
+        ns3 = under_sites[u] or under_sites[v] or under_sites[w]
+        nb3 = under_bp[u] or under_bp[v] or under_bp[w]
+        return not can_merge_span(w_start[u], w_end[w], needs_sites=ns3, needs_bp=nb3)[0]
 
-        # Recompute local-best runs; if an isolated 3-window symmetric tie cannot merge all 3,
-        # block both of its tied edges together so remaining symmetric edges can still contract.
-        blocked = [False] * n_edges
-        merged_round = False
-        while True:
-            active = [eligible[i] and not blocked[i] for i in range(n_edges)]
-            if not any(active):
-                break
-            local_best = [False] * n_edges
-            for i in range(n_edges):
-                if not active[i]:
+    def propagate(seed: set[int], triad_seeds: set[int]) -> None:
+        cur_seed = seed
+        for layer in (0, 1, 2):
+            blk_k = blocked[layer]
+            act_k = active[layer]
+            lb_k = lb[layer]
+            gs_k = good_starts[layer]
+            for u in cur_seed:
+                act_k[u] = eligible[u] and not blk_k[u]
+            lb_cand = set(cur_seed)
+            for u in cur_seed:
+                pu = prev_w[u]
+                if pu != -1:
+                    lb_cand.add(pu)
+                nu = next_w[u]
+                if nu != -1:
+                    lb_cand.add(nu)
+            for u in lb_cand:
+                if not act_k[u]:
+                    lb_k[u] = False
                     continue
-                if i > 0 and active[i - 1] and edge_less(i - 1, i):
+                pu = prev_w[u]
+                if pu != -1 and act_k[pu] and edge_less(pu, u):
+                    lb_k[u] = False
                     continue
-                if i + 1 < n_edges and active[i + 1] and edge_less(i + 1, i):
+                nu = next_w[u]
+                if nu != -1 and act_k[nu] and edge_less(nu, u):
+                    lb_k[u] = False
                     continue
-                local_best[i] = True
-
-            # Collect maximal contiguous runs of local-best edges (guaranteed window-disjoint).
-            runs: list[tuple[int, int]] = []
-            idx = 0
-            while idx < n_edges:
-                if local_best[idx]:
-                    lo = idx
-                    while idx + 1 < n_edges and local_best[idx + 1]:
-                        idx += 1
-                    runs.append((lo, idx))
-                idx += 1
-
-            merges: dict[int, int] = {}  # first_win -> last_win (inclusive)
-            newly_blocked = False
-            for lo, hi in runs:
-                length = hi - lo + 2  # number of windows lo .. hi + 1
-                if length % 2 == 0:
-                    for w in range(lo, hi + 1, 2):
-                        merges[w] = w + 1
-                elif length % 4 == 3:
-                    center = lo + length // 2
-                    for w in range(lo, center - 1, 2):
-                        merges[w] = w + 1
-                    ns3 = under_sites[center - 1] or under_sites[center] or under_sites[center + 1]
-                    nb3 = under_bp[center - 1] or under_bp[center] or under_bp[center + 1]
-                    ok3 = can_merge_span(
-                        current[center - 1][0], current[center + 1][1], needs_sites=ns3, needs_bp=nb3
-                    )[0]
-                    if ok3:
-                        merges[center - 1] = center + 1
-                    elif length == 3:
-                        blocked[lo] = True
-                        blocked[hi] = True
-                        newly_blocked = True
-                    for w in range(center + 2, hi + 1, 2):
-                        merges[w] = w + 1
-                else:  # length % 4 == 1 (length >= 5)
-                    center = lo + length // 2
-                    for w in range(lo, center, 2):
-                        merges[w] = w + 1
-                    for w in range(center + 1, hi + 1, 2):
-                        merges[w] = w + 1
-
-            if merges:
-                nxt: list[tuple[int, int]] = []
-                w = 0
-                while w < m_win:
-                    if w in merges:
-                        end_w = merges[w]
-                        nxt.append((current[w][0], current[end_w][1]))
-                        w = end_w + 1
+                lb_k[u] = True
+            run_cand = set(lb_cand)
+            run_cand.update(triad_seeds)
+            for u in lb_cand:
+                pu = prev_w[u]
+                if pu != -1:
+                    run_cand.add(pu)
+                    ppu = prev_w[pu]
+                    if ppu != -1:
+                        run_cand.add(ppu)
+                nu = next_w[u]
+                if nu != -1:
+                    run_cand.add(nu)
+            if layer < 2:
+                bad_k = is_bad[layer]
+                for u in run_cand:
+                    bad = triad_blocked(u, lb_k)
+                    bad_k[u] = bad
+                    pu = prev_w[u]
+                    if lb_k[u] and (pu == -1 or not lb_k[pu]) and not bad:
+                        gs_k.add(u)
                     else:
-                        nxt.append(current[w])
-                        w += 1
-                current = nxt
-                merged_round = True
-                break
-            if not newly_blocked:
-                break
+                        gs_k.discard(u)
+                blk_next = blocked[layer + 1]
+                next_seed = set(cur_seed)
+                for u in run_cand:
+                    next_seed.add(u)
+                    nu = next_w[u]
+                    if nu != -1:
+                        next_seed.add(nu)
+                for u in next_seed:
+                    pu = prev_w[u]
+                    blk_next[u] = blk_k[u] or bad_k[u] or (pu != -1 and bad_k[pu])
+                cur_seed = next_seed
+            else:
+                for u in run_cand:
+                    pu = prev_w[u]
+                    if lb_k[u] and (pu == -1 or not lb_k[pu]) and not triad_blocked(u, lb_k):
+                        gs_k.add(u)
+                    else:
+                        gs_k.discard(u)
 
-        if not merged_round:
+    all_nodes = set(range(n_init))
+    propagate(all_nodes, all_nodes)
+
+    while True:
+        if good_starts[0]:
+            layer = 0
+        elif good_starts[1]:
+            layer = 1
+        elif good_starts[2]:
+            layer = 2
+        else:
             break
-    return current
+        lb_k = lb[layer]
+        round_merges: list[tuple[int, int]] = []
+        for lo in list(good_starts[layer]):
+            # Collect maximal contiguous run of local-best edges and its windows (length = edges + 1).
+            nodes = [lo]
+            cur = lo
+            while cur != -1 and lb_k[cur]:
+                cur = next_w[cur]
+                nodes.append(cur)
+            length = len(nodes)
+            hi = length - 2  # last edge index in nodes
+            if length % 2 == 0:
+                for idx in range(0, hi + 1, 2):
+                    round_merges.append((nodes[idx], nodes[idx + 1]))
+            elif length % 4 == 3:
+                center = length // 2
+                for idx in range(0, center - 1, 2):
+                    round_merges.append((nodes[idx], nodes[idx + 1]))
+                c_l, c_m, c_r = nodes[center - 1], nodes[center], nodes[center + 1]
+                ns3 = under_sites[c_l] or under_sites[c_m] or under_sites[c_r]
+                nb3 = under_bp[c_l] or under_bp[c_m] or under_bp[c_r]
+                if can_merge_span(w_start[c_l], w_end[c_r], needs_sites=ns3, needs_bp=nb3)[0]:
+                    round_merges.append((c_l, c_r))
+                for idx in range(center + 2, hi + 1, 2):
+                    round_merges.append((nodes[idx], nodes[idx + 1]))
+            else:  # length % 4 == 1 (length >= 5)
+                center = length // 2
+                for idx in range(0, center, 2):
+                    round_merges.append((nodes[idx], nodes[idx + 1]))
+                for idx in range(center + 1, hi + 1, 2):
+                    round_merges.append((nodes[idx], nodes[idx + 1]))
+        if not round_merges:
+            break
+
+        # Runs are strictly window-disjoint, so merges apply without conflict.
+        merged_heads: list[int] = []
+        for a, b in round_merges:
+            w_end[a] = w_end[b]
+            under_sites[a] = (w_end[a] - w_start[a]) < min_sites
+            under_bp[a] = min_bp > 0 and int(positions[w_end[a] - 1] - positions[w_start[a]]) < min_bp
+            after = next_w[b]
+            x = next_w[a]
+            while x != after:
+                nxt_x = next_w[x]
+                alive[x] = False
+                eligible[x] = False
+                good_starts[0].discard(x)
+                good_starts[1].discard(x)
+                good_starts[2].discard(x)
+                x = nxt_x
+            next_w[a] = after
+            if after != -1:
+                prev_w[after] = a
+            merged_heads.append(a)
+        dirty_edges: set[int] = set()
+        seed: set[int] = set()
+        triad_seeds: set[int] = set()
+        for a in merged_heads:
+            pa = prev_w[a]
+            after = next_w[a]
+            dirty_edges.add(a)
+            seed.add(a)
+            triad_seeds.add(a)
+            if pa != -1:
+                dirty_edges.add(pa)
+                seed.add(pa)
+                triad_seeds.add(pa)
+                ppa = prev_w[pa]
+                if ppa != -1:
+                    triad_seeds.add(ppa)
+            if after != -1:
+                seed.add(after)
+        for u in dirty_edges:
+            refresh_edge(u)
+        propagate(seed, triad_seeds)
+
+    out: list[tuple[int, int]] = []
+    u = 0
+    while u != -1:
+        out.append((w_start[u], w_end[u]))
+        u = next_w[u]
+    return out
 
 
 def _build_reference_windows_from_morgans(

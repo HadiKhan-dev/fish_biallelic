@@ -214,6 +214,110 @@ def _pair(a, b, s):
     return a * s - a * (a - 1) // 2 + (b - a)
 
 
+# Shared O(S^2) diploid independent-redraw transition primitives for T = (1 - r) I + r 1 pi^T.
+# Used by the 64-lane SIMD kernels (_forward_block, _backward_block), the single-sample packed
+# upper-triangle kernels (_predict_sym_into, _backward_sym_into), and the dense 2D cavity HMM
+# (science.assembly.alleles.cavity). Marked inline="always" so LLVM emits identical vectorized loops.
+@kernel(overloads="f64", cache=True, inline="always", nogil=True)
+def redraw_coefficients(rate):
+    """(stay^2, stay * rate, rate^2) weights for one diploid independent-redraw step."""
+    stay = 1.0 - rate
+    return stay * stay, stay * rate, rate * rate
+
+
+@kernel(overloads="f64*8", cache=True, inline="always", nogil=True)
+def redraw_forward_cell(x_ab, row_a, col_b, pi_a, pi_b, ss, sr, rr_pi_ab):
+    """One cell (a, b) of T^T X T with hoisted rr_pi_ab = r^2 * total * pi_a * pi_b."""
+    return ss * x_ab + sr * (row_a * pi_b + pi_a * col_b) + rr_pi_ab
+
+
+@kernel(overloads="f64*6", cache=True, inline="always", nogil=True)
+def redraw_backward_cell(x_ab, row_a, col_b, ss, sr, rr_total):
+    """One cell (a, b) of T X T^T with rr_total = r^2 * (pi^T X pi)."""
+    return ss * x_ab + sr * (row_a + col_b) + rr_total
+
+
+@kernel(overloads="f64[2], f64[1], f64, f64[1], f64[1], b, f64[2]", cache=True, inline="always", nogil=True)
+def redraw_forward_2d_inplace(x, pi, rate, row, col, sym, out):
+    """Zero-allocation dense (S, S) forward redraw T^T X T (upper-triangle fast path when ``sym`` is True)."""
+    s = len(pi)
+    ss, sr, rr = redraw_coefficients(rate)
+    total = 0.0
+    if sym:
+        for i in range(s):
+            acc = 0.0
+            for j in range(s):
+                acc += x[i, j]
+            row[i] = acc
+            total += acc
+        rr_tot = rr * total
+        for i in range(s):
+            ri = row[i]
+            pii = pi[i]
+            for j in range(i, s):
+                pij = pi[j]
+                val = redraw_forward_cell(x[i, j], ri, row[j], pii, pij, ss, sr, rr_tot * (pii * pij))
+                out[i, j] = val
+                out[j, i] = val
+        return
+    for j in range(s):
+        col[j] = 0.0
+    for i in range(s):
+        acc = 0.0
+        for j in range(s):
+            val = x[i, j]
+            acc += val
+            col[j] += val
+        row[i] = acc
+        total += acc
+    rr_tot = rr * total
+    for i in range(s):
+        ri = row[i]
+        pii = pi[i]
+        for j in range(s):
+            pij = pi[j]
+            out[i, j] = redraw_forward_cell(x[i, j], ri, col[j], pii, pij, ss, sr, rr_tot * (pii * pij))
+
+
+@kernel(overloads="f64[2], f64[1], f64, f64[1], f64[1], b, f64[2]", cache=True, inline="always", nogil=True)
+def redraw_backward_2d_inplace(x, pi, rate, row, col, sym, out):
+    """Zero-allocation dense (S, S) backward redraw T X T^T (upper-triangle fast path when ``sym`` is True)."""
+    s = len(pi)
+    ss, sr, rr = redraw_coefficients(rate)
+    total = 0.0
+    if sym:
+        for i in range(s):
+            acc = 0.0
+            for j in range(s):
+                acc += x[i, j] * pi[j]
+            row[i] = acc
+            total += pi[i] * acc
+        rr_tot = rr * total
+        for i in range(s):
+            ri = row[i]
+            for j in range(i, s):
+                val = redraw_backward_cell(x[i, j], ri, row[j], ss, sr, rr_tot)
+                out[i, j] = val
+                out[j, i] = val
+        return
+    for j in range(s):
+        col[j] = 0.0
+    for i in range(s):
+        pii = pi[i]
+        acc = 0.0
+        for j in range(s):
+            val = x[i, j]
+            acc += val * pi[j]
+            col[j] += pii * val
+        row[i] = acc
+        total += pii * acc
+    rr_tot = rr * total
+    for i in range(s):
+        ri = row[i]
+        for j in range(s):
+            out[i, j] = redraw_backward_cell(x[i, j], ri, col[j], ss, sr, rr_tot)
+
+
 @kernel(overloads="f64[1], f64[1], i64", cache=True, inline="always", error_model="numpy", nogil=True)
 def _reciprocals(denominator, inverse, lanes):
     """One inverse per lane; subnormal divisors retain direct division.
@@ -322,10 +426,9 @@ def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, s
     for site in range(length):
         ps, ws, wp = site % prior_period, site % row_period, (site - 1) % row_period
         rate = rates[site - 1] if site else 0.0
-        stay = 1.0 - rate
         # Hoisted products keep their operands and order: stay*stay*x is
         # (stay*stay)*x and rate*rate*pi[a]*pi[b] is ((rate*rate)*pi[a])*pi[b].
-        ss, sr, rr = stay * stay, stay * rate, rate * rate
+        ss, sr, rr = redraw_coefficients(rate)
         for j in range(lanes):
             scale[j] = 0.0
         index = 0
@@ -338,8 +441,8 @@ def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, s
                     c3 = rr * pa * pb
                     if a == b:
                         for j in range(lanes):
-                            predicted = (
-                                ss * filtered[index, j] + sr * (wt[slot, wp, a, j] * pb + pa * wt[slot, wp, b, j]) + c3
+                            predicted = redraw_forward_cell(
+                                filtered[index, j], wt[slot, wp, a, j], wt[slot, wp, b, j], pa, pb, ss, sr, c3
                             )
                             pt[slot, ps, index, j] = predicted
                             value = predicted * et[block, site, ha, hb, j]
@@ -347,8 +450,8 @@ def _forward_block(block, lanes, panel, et, pi, rates, pt, wt, slot, filtered, s
                             scale[j] += value
                     else:
                         for j in range(lanes):
-                            predicted = (
-                                ss * filtered[index, j] + sr * (wt[slot, wp, a, j] * pb + pa * wt[slot, wp, b, j]) + c3
+                            predicted = redraw_forward_cell(
+                                filtered[index, j], wt[slot, wp, a, j], wt[slot, wp, b, j], pa, pb, ss, sr, c3
                             )
                             pt[slot, ps, index, j] = predicted
                             value = predicted * et[block, site, ha, hb, j]
@@ -717,14 +820,14 @@ def _backward_block(
                             else c * redraw[a, j] / vec[0, j]
                         )
                         vec[1, j] += pa * row[a, j]
-            ss, sr, rr = stay * stay, stay * rate, rate * rate
+            ss, sr, rr = redraw_coefficients(rate)
             for j in range(lanes):
                 vec[2, j] = 0.0
             index = 0
             for a in range(s):
                 for b in range(a, s):
                     for j in range(lanes):
-                        value = ss * future[index, j] + sr * (row[a, j] + row[b, j]) + rr * vec[1, j]
+                        value = redraw_backward_cell(future[index, j], row[a, j], row[b, j], ss, sr, rr * vec[1, j])
                         backward[index, j] = value
                         # numba's max(largest, value), a select.
                         largest = vec[2, j]
@@ -943,19 +1046,14 @@ def _predict_sym_into(filtered, pi, rate, row, out):
             row[a] += v
             row[b] += v
             p += 1
-    stay = 1.0 - rate
-    ss = stay * stay
-    sr = stay * rate
-    rr = rate * rate
+    ss, sr, rr = redraw_coefficients(rate)
     p = 0
     for a in range(s):
         pa = pi[a]
         ra = row[a]
-        out[p] = ss * filtered[p] + 2.0 * sr * ra * pa + rr * pa * pa
-        p += 1
-        for b in range(a + 1, s):
+        for b in range(a, s):
             pb = pi[b]
-            out[p] = ss * filtered[p] + sr * (ra * pb + pa * row[b]) + rr * pa * pb
+            out[p] = redraw_forward_cell(filtered[p], ra, row[b], pa, pb, ss, sr, rr * pa * pb)
             p += 1
 
 
@@ -979,16 +1077,14 @@ def _backward_sym_into(weighted_future, pi, rate, row, out):
             row[b] += v * pa
             total += 2.0 * pa * v * pb
             p += 1
-    stay = 1.0 - rate
-    ss = stay * stay
-    sr = stay * rate
-    rr_total = rate * rate * total
+    ss, sr, rr = redraw_coefficients(rate)
+    rr_total = rr * total
     maximum = 0.0
     p = 0
     for a in range(s):
         ra = row[a]
         for b in range(a, s):
-            val = ss * weighted_future[p] + sr * (ra + row[b]) + rr_total
+            val = redraw_backward_cell(weighted_future[p], ra, row[b], ss, sr, rr_total)
             out[p] = val
             if val > maximum:
                 maximum = val

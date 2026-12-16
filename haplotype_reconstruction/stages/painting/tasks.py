@@ -23,9 +23,9 @@ from ...science.painting.diagnostics import ModelTrajectory, PaintingDiagnostics
 from ...science.painting.fidelity import ChainModel
 from ...science.painting.parameters import EMISSION_CACHE_MAX_BYTES, PaintingParameters
 from ...store.container import CheckpointFile
-from ...store.protocol import claim, mark_complete, publish
+from ...store.protocol import mark_complete, publish
 from ..context import StageRun
-from ..framework import RecordKey, ResourceRequest, Task, has_matching_record
+from ..framework import RecordKey, ResourceRequest, Task, claim_or_load, contig_cores, record_keys
 from ..inputs.products import required_product, task_inputs
 from . import records
 from .compute import paint_chromosome
@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from ..configure import ResolvedConfiguration
 
 _DEFAULT_TIES = TieSettings()
+_OUTPUTS = (records.PAINTING, records.SUMMARY, records.IDENTITY)
 
 __all__ = [
     "WindowEvidence",
@@ -119,80 +120,72 @@ def run_contig(
     evidence law to the redraw law the painting's emissions read. ``copy_mass``: the contig's estimate of the
     unexplained copy's mass (stages.discovery.records.copy_mass)."""
     del max_threads
-    complete = {records.PAINTING: expected, records.SUMMARY: expected, records.IDENTITY: expected}
+    complete = {name: expected for name in _OUTPUTS}
     progress = _Progress(file, expected, tag="painting")
 
     def emission_builder(source: ContigEvidence | WindowEvidence, batch: int) -> Callable[..., Any]:
         cohort = source.loo_frequencies if reference_law is None else reference_law(source.loo_frequencies)
         return build_emission_builder(
-            file,
-            evidence_identity,
-            cohort,
-            confidence_correlation,
-            parameters,
-            batch=batch,
-            allele_misread=allele_misread,
-            read_setup=read_setup,
-            fixed_error=fixed_error,
+            file, evidence_identity, cohort, confidence_correlation, parameters,
+            batch=batch, allele_misread=allele_misread, read_setup=read_setup, fixed_error=fixed_error,
         )
 
-    with claim(file, records.PAINTING, expected, blocking=False) as needed:
-        if not needed:
-            result = records.load(file, expected, assembly=assembly)
-            if result is None:
-                raise InvariantError("painting claim completed without product")
-        else:
-            trajectories: list[ModelTrajectory] = []
-            events: list[TieCensus] = []
-
-            def census_sink(event: TieCensus) -> None:
-                if census:
-                    events.append(event)
-                if ties.census is not None:
-                    ties.census(event)
-
-            def model_sink(component: int, model: ChainModel | None) -> None:
-                trajectories.append(ModelTrajectory(component, () if model is None else model.trajectory))
-
-            def compute(source: ContigEvidence | WindowEvidence) -> Painting:
-                if source.payload_identity != payload_identity:
-                    raise InvariantError("painting evidence payload binding differs")
-                # A36-10: size batches to the granted thread team (not max_threads/cores) so 2+ concurrent
-                # contig lanes do not double per-contig batch RAM (+6-17 GiB/contig) for zero speedup.
-                batch = max(1, threads if batch_samples is None else batch_samples)
-                return paint_chromosome(
-                    materialise_released(assembly[1], assembly[0]),
-                    source,
-                    parameters,
-                    genetic_map,
-                    batch_samples=batch,
-                    reverse=ties.reverse,
-                    emission_cache_bytes=emission_cache_bytes,
-                    model_sink=model_sink,
-                    census_sink=census_sink if census or ties.census is not None else None,
-                    emission_builder=emission_builder(source, batch),
-                    progress=progress,
-                    robustness_epsilon=robustness_epsilon,
-                    allele_misread=allele_misread,
-                    site_correlation=site_correlation,
-                    confidence_correlation=confidence_correlation,
-                    copy_mass=copy_mass,
-                )
-
-            wall, cpu = time.perf_counter(), time.process_time()
-            if evidence is None:
-                with read_evidence(file, evidence_identity) as source:
-                    result = compute(source)
-            else:
-                result = compute(evidence)
-            diagnostics = to_payload(PaintingDiagnostics(trajectories=tuple(trajectories), census=tuple(events)))
-            diagnostics.update(wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu)
-            publish(file, records.DIAGNOSTICS, expected, diagnostics)
-            records.write(file, expected, result, summarise(result), evidence_identity=evidence_identity)
+    def _finish() -> None:
         mark_complete(file, "painting", complete)
         # A35-09: remove the ephemeral sibling .partial progress container once final publication succeeds.
         progress.remove()
+
+    def _load() -> Painting:
+        result = records.load(file, expected, assembly=assembly)
+        if result is None:
+            raise InvariantError("painting claim completed without product")
+        _finish()
         return result
+
+    def _compute() -> Painting:
+        trajectories: list[ModelTrajectory] = []
+        events: list[TieCensus] = []
+
+        def census_sink(event: TieCensus) -> None:
+            if census:
+                events.append(event)
+            if ties.census is not None:
+                ties.census(event)
+
+        def model_sink(component: int, model: ChainModel | None) -> None:
+            trajectories.append(ModelTrajectory(component, () if model is None else model.trajectory))
+
+        def compute(source: ContigEvidence | WindowEvidence) -> Painting:
+            if source.payload_identity != payload_identity:
+                raise InvariantError("painting evidence payload binding differs")
+            # A36-10: size batches to the granted thread team (not max_threads/cores) so 2+ concurrent
+            # contig lanes do not double per-contig batch RAM (+6-17 GiB/contig) for zero speedup.
+            batch = max(1, threads if batch_samples is None else batch_samples)
+            return paint_chromosome(
+                materialise_released(assembly[1], assembly[0]),
+                source, parameters, genetic_map,
+                batch_samples=batch, reverse=ties.reverse, emission_cache_bytes=emission_cache_bytes,
+                model_sink=model_sink, census_sink=census_sink if census or ties.census is not None else None,
+                emission_builder=emission_builder(source, batch), progress=progress,
+                robustness_epsilon=robustness_epsilon, allele_misread=allele_misread,
+                site_correlation=site_correlation, confidence_correlation=confidence_correlation,
+                copy_mass=copy_mass,
+            )
+
+        wall, cpu = time.perf_counter(), time.process_time()
+        if evidence is None:
+            with read_evidence(file, evidence_identity) as source:
+                result = compute(source)
+        else:
+            result = compute(evidence)
+        diagnostics = to_payload(PaintingDiagnostics(trajectories=tuple(trajectories), census=tuple(events)))
+        diagnostics.update(wall_seconds=time.perf_counter() - wall, cpu_seconds=time.process_time() - cpu)
+        publish(file, records.DIAGNOSTICS, expected, diagnostics)
+        records.write(file, expected, result, summarise(result), evidence_identity=evidence_identity)
+        _finish()
+        return result
+
+    return claim_or_load(file, records.PAINTING, expected, load=_load, compute=_compute)
 
 
 def run(
@@ -245,29 +238,17 @@ def run(
         copy_mass=discovery_records.copy_mass(store, reader.manifest, contig).mass,
         fixed_error=resolved.parameters.evidence.read_model.fixed_error,
     )
-    return {
-        RecordKey(contig, key): expected
-        for key in (records.PAINTING, records.SUMMARY, records.IDENTITY)
-    }
+    return {RecordKey(contig, key): expected for key in _OUTPUTS}
 
 
 def task(key: Any, context: StageRun) -> Task:
     """Declare painting's production window-capable contig action."""
-    outputs = (records.PAINTING, records.SUMMARY, records.IDENTITY)
-    existing = has_matching_record(
-        context,
-        key.scope,
-        records.PAINTING,
-        outputs,
+    max_cores = contig_cores(
+        context, key.scope, records.PAINTING, _OUTPUTS,
         lambda store, manifest: records.expected(store, manifest, product="painting", contig=key.scope),
     )
-    max_cores = 1 if existing else context.cores
     return Task(
-        key,
-        run,
-        (context.root, key.scope, context.resolved, context.maps, context.ties),
-        kwargs={"cores": max_cores},
-        outputs=tuple(RecordKey(key.scope, name) for name in outputs),
-        resources=ResourceRequest(1, max_cores),
-        thread_argument="team",
+        key, run, (context.root, key.scope, context.resolved, context.maps, context.ties),
+        kwargs={"cores": max_cores}, outputs=record_keys(key.scope, _OUTPUTS),
+        resources=ResourceRequest(1, max_cores), thread_argument="team",
     )

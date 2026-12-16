@@ -1,7 +1,7 @@
 """The coarse-move guard ("shared junction"): switch events of sample paths and shared savings.
 
 Owns local tracebacks and the shared-switch charge; never decides a count.
-The event scan remains quadratic within a transition group; no unreviewed shortcut changes sharing.
+Overlap marking uses a two-pass linear sweep-line per sorted transition group, preserving exact sharing.
 Method: docs/methods/founder_refinement.md#shared-switch-guard (RC08).
 
 A long founder edit (a coarse move copying an L1 span) can raise F by letting several samples drop
@@ -112,6 +112,8 @@ def _trace_one_sample(
     counts,
     events,
     event_costs,
+    mat_block,
+    suf_perm,
 ):
     """Forward lexicographic Viterbi and traceback for one sample ``s`` into ``events[i, :cap]``."""
     route = np.zeros((width, states), np.int8)
@@ -142,6 +144,7 @@ def _trace_one_sample(
                 nxt += 1
     for b in range(a, c):
         override = focal >= 0 and p1 <= b < p2
+        use_perm = b >= mat_block
         r = rows[b - p1] if override else 0
         leaf = leaves[b]
         base = offsets[b]
@@ -211,7 +214,15 @@ def _trace_one_sample(
             for q in range(states):
                 x = first[q]
                 y = second[q]
-                if override:
+                if use_perm:
+                    if override:
+                        d = pair_code7(
+                            leaf[r, j - base] if x == focal else haps[suf_perm[x], j],
+                            leaf[r, j - base] if y == focal else haps[suf_perm[y], j],
+                        )
+                    else:
+                        d = pair_code7(haps[suf_perm[x], j], haps[suf_perm[y], j])
+                elif override:
                     d = pair_code7(
                         leaf[r, j - base] if x == focal else haps[x, j],
                         leaf[r, j - base] if y == focal else haps[y, j],
@@ -264,23 +275,28 @@ def _trace_one_sample(
     total[i] = fcnt_start[i, q] + spent + gcnt_end[i, end]
 
 
-@kernel(overloads=overloads_for(__name__, "path_switch_events"), cache=True, parallel=True, nogil=True)
-def path_switch_events(
-    haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end, a, c, samples, focal, p1, p2, rows, reverse
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _path_switch_events_impl(
+    haps,
+    leaves,
+    win,
+    offsets,
+    f_start,
+    fcnt_start,
+    g_end,
+    gcnt_end,
+    a,
+    c,
+    samples,
+    focal,
+    p1,
+    p2,
+    rows,
+    reverse,
+    mat_block,
+    suf_perm,
 ):
-    """Switch events of each listed sample's lexicographic maximum path on blocks [a, c).
-
-    The path is the traceback of the accumulators of messages_lex (maximum score, then the lowest
-    switch cost among exact maxima) started from the current messages f_start / fcnt_start at
-    boundary a and closed by g_end / gcnt_end at boundary c (one row per listed sample). With
-    focal >= 0 founder focal's rows are replaced on blocks [p1, p2) by `rows`. Per site and state
-    the traceback keeps the route taken (stay; one homologue from the founder maximum R[x] of the
-    state's first or second founder, whose partner is recorded; both from the overall maximum),
-    first state among exact ties (last under the convention reversal). Returns the path's state at
-    boundaries a and c, its whole switch cost (prefix and suffix costs from the messages), its
-    number of events inside [a, c), the events (site, state before, state after) and their costs
-    (c at the site per changed homologue). The window covers [a, c) first (a longer stretch is read
-    beyond its capacity through the exact fallback)."""
+    """Internal path_switch_events reading logical row ``suf_perm[x]`` for blocks ``>= mat_block``."""
     founders = len(haps)
     first, second = unordered_pairs(founders)
     states = len(first)
@@ -376,6 +392,8 @@ def path_switch_events(
             counts,
             events,
             event_costs,
+            mat_block,
+            suf_perm,
         )
     max_ev = 0
     for i in range(n):
@@ -439,9 +457,50 @@ def path_switch_events(
                 counts,
                 big_events,
                 big_costs,
+                mat_block,
+                suf_perm,
             )
         return start_state, end_state, total, counts, big_events, big_costs
     return start_state, end_state, total, counts, events, event_costs
+
+
+@kernel(overloads=overloads_for(__name__, "path_switch_events"), cache=True, nogil=True)
+def path_switch_events(
+    haps, leaves, win, offsets, f_start, fcnt_start, g_end, gcnt_end, a, c, samples, focal, p1, p2, rows, reverse
+):
+    """Switch events of each listed sample's lexicographic maximum path on blocks [a, c).
+
+    The path is the traceback of the accumulators of messages_lex (maximum score, then the lowest
+    switch cost among exact maxima) started from the current messages f_start / fcnt_start at
+    boundary a and closed by g_end / gcnt_end at boundary c (one row per listed sample). With
+    focal >= 0 founder focal's rows are replaced on blocks [p1, p2) by `rows`. Per site and state
+    the traceback keeps the route taken (stay; one homologue from the founder maximum R[x] of the
+    state's first or second founder, whose partner is recorded; both from the overall maximum),
+    first state among exact ties (last under the convention reversal). Returns the path's state at
+    boundaries a and c, its whole switch cost (prefix and suffix costs from the messages), its
+    number of events inside [a, c), the events (site, state before, state after) and their costs
+    (c at the site per changed homologue). The window covers [a, c) first (a longer stretch is read
+    beyond its capacity through the exact fallback)."""
+    return _path_switch_events_impl(
+        haps,
+        leaves,
+        win,
+        offsets,
+        f_start,
+        fcnt_start,
+        g_end,
+        gcnt_end,
+        a,
+        c,
+        samples,
+        focal,
+        p1,
+        p2,
+        rows,
+        reverse,
+        np.int64(len(offsets)),
+        np.arange(len(haps), dtype=np.int64),
+    )
 
 
 @kernel(overloads=overloads_for(__name__, "transition_intervals"), cache=True, nogil=True)
@@ -527,17 +586,110 @@ def transition_list(first, second, before, after, out):
 def event_order(events, count):
     """Indices of a path's first `count` switch events (site, before, after) in lexicographic
     order."""
-    order = np.arange(count)
-    for i in range(1, count):
-        j = i
-        while j > 0:
-            a, b = order[j - 1], order[j]
-            if (events[a, 0], events[a, 1], events[a, 2]) > (events[b, 0], events[b, 1], events[b, 2]):
-                order[j - 1], order[j] = b, a
-                j -= 1
-            else:
-                break
+    if count <= 1:
+        return np.arange(count, dtype=np.int64)
+    tmp = np.empty(count, np.int64)
+    for i in range(count):
+        tmp[i] = events[i, 2]
+    order = np.argsort(tmp, kind="mergesort")
+    order2 = np.empty(count, np.int64)
+    for i in range(count):
+        tmp[i] = events[order[i], 1]
+    p1 = np.argsort(tmp, kind="mergesort")
+    for i in range(count):
+        order2[i] = order[p1[i]]
+    for i in range(count):
+        tmp[i] = events[order2[i], 0]
+    p0 = np.argsort(tmp, kind="mergesort")
+    for i in range(count):
+        order[i] = order2[p0[i]]
     return order
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _canonical_sites_impl(
+    events, count, s, haps, leaves, win, offsets, first, second, focal, p1, p2, rows, lo_site, mat_site, suf_perm
+):
+    """Internal canonical_sites reading logical row ``suf_perm[x]`` for sites ``>= mat_site``."""
+    out = events[:count].copy()
+    if count <= 0:
+        return out
+    use_ov = focal >= 0 and p2 > p1
+    lo_override = offsets[p1] if use_ov else np.int64(0)
+    hi_override = offsets[p2] if use_ov else np.int64(0)
+    if count == 1:
+        order = np.arange(1, dtype=np.int64)
+    else:
+        tmp = np.empty(count, np.int64)
+        for i in range(count):
+            tmp[i] = events[i, 0]
+        order = np.argsort(tmp, kind="mergesort")
+        order2 = np.empty(count, np.int64)
+        for i in range(count):
+            tmp[i] = events[order[i], 2]
+        pk2 = np.argsort(tmp, kind="mergesort")
+        for i in range(count):
+            order2[i] = order[pk2[i]]
+        for i in range(count):
+            tmp[i] = events[order2[i], 1]
+        pk1 = np.argsort(tmp, kind="mergesort")
+        for i in range(count):
+            order[i] = order2[pk1[i]]
+    prev_s1 = np.int64(-1)
+    prev_s2 = np.int64(-1)
+    scan_j = lo_site
+    prev_lo = lo_site - 1
+    for idx in range(count):
+        e = order[idx]
+        s1 = events[e, 1]
+        s2 = events[e, 2]
+        if idx == 0 or s1 != prev_s1 or s2 != prev_s2:
+            prev_s1 = s1
+            prev_s2 = s2
+            scan_j = lo_site
+            prev_lo = lo_site - 1
+        j = events[e, 0]
+        if j <= scan_j:
+            out[e, 0] = prev_lo + 1
+            continue
+        x1, y1 = first[s1], second[s1]
+        x2, y2 = first[s2], second[s2]
+        px1, py1 = suf_perm[x1], suf_perm[y1]
+        px2, py2 = suf_perm[x2], suf_perm[y2]
+        lo = prev_lo
+        b = np.int64(p1)
+        if use_ov and j - 1 >= lo_override and scan_j < hi_override:
+            top_i = j - 1 if j - 1 < hi_override else hi_override - 1
+            b = np.searchsorted(offsets, top_i, side="right") - 1
+            if b >= p2:
+                b = p2 - 1
+            elif b < p1:
+                b = p1
+        for i in range(j - 1, scan_j - 1, -1):
+            use_p = i >= mat_site
+            if use_ov and lo_override <= i < hi_override:
+                while b > p1 and offsets[b] > i:
+                    b -= 1
+                own = leaves[b][rows[b - p1], i - offsets[b]]
+                if use_p:
+                    d1 = pair_code7(own if x1 == focal else haps[px1, i], own if y1 == focal else haps[py1, i])
+                    d2 = pair_code7(own if x2 == focal else haps[px2, i], own if y2 == focal else haps[py2, i])
+                else:
+                    d1 = pair_code7(own if x1 == focal else haps[x1, i], own if y1 == focal else haps[y1, i])
+                    d2 = pair_code7(own if x2 == focal else haps[x2, i], own if y2 == focal else haps[y2, i])
+            elif use_p:
+                d1 = pair_code7(haps[px1, i], haps[py1, i])
+                d2 = pair_code7(haps[px2, i], haps[py2, i])
+            else:
+                d1 = pair_code7(haps[x1, i], haps[y1, i])
+                d2 = pair_code7(haps[x2, i], haps[y2, i])
+            if d1 != d2 and not skipped(win, s, i):
+                lo = i
+                break
+        prev_lo = lo
+        scan_j = j
+        out[e, 0] = lo + 1
+    return out
 
 
 @kernel(overloads=overloads_for(__name__, "canonical_sites"), cache=True, nogil=True)
@@ -547,35 +699,24 @@ def canonical_sites(events, count, s, haps, leaves, win, offsets, first, second,
     none at or after lo_site) where sample s has evidence and the two states' genotypes differ. With focal >= 0
     founder focal's rows are replaced on blocks [p1, p2) by `rows` (the panel with the move). Inside the interval the
     two states have equal emissions, so the event is the same switch wherever the traceback placed it there."""
-    out = events[:count].copy()
-    lo_override = offsets[p1] if focal >= 0 else 0
-    hi_override = offsets[p2] if focal >= 0 else 0
-    for e in range(count):
-        j = events[e, 0]
-        x1, y1 = first[events[e, 1]], second[events[e, 1]]
-        x2, y2 = first[events[e, 2]], second[events[e, 2]]
-        lo = lo_site - 1
-        b = len(offsets) - 2
-        while b > 0 and offsets[b] > j - 1:
-            b -= 1
-        for i in range(j - 1, lo_site - 1, -1):
-            while b > 0 and offsets[b] > i:
-                b -= 1
-            if skipped(win, s, i):
-                continue
-            if focal >= 0 and lo_override <= i < hi_override:
-                r = rows[b - p1]
-                own = leaves[b][r, i - offsets[b]]
-                d1 = pair_code7(own if x1 == focal else haps[x1, i], own if y1 == focal else haps[y1, i])
-                d2 = pair_code7(own if x2 == focal else haps[x2, i], own if y2 == focal else haps[y2, i])
-            else:
-                d1 = pair_code7(haps[x1, i], haps[y1, i])
-                d2 = pair_code7(haps[x2, i], haps[y2, i])
-            if d1 != d2:
-                lo = i
-                break
-        out[e, 0] = lo + 1
-    return out
+    return _canonical_sites_impl(
+        events,
+        count,
+        s,
+        haps,
+        leaves,
+        win,
+        offsets,
+        first,
+        second,
+        focal,
+        p1,
+        p2,
+        rows,
+        lo_site,
+        np.int64(haps.shape[1]),
+        np.arange(haps.shape[0], dtype=np.int64),
+    )
 
 
 @kernel(overloads="i64[2], i64[2], i64, i64[2], i64, f64[1]", cache=True, nogil=True)
@@ -625,56 +766,317 @@ def removed_events_raw(old_canonical, old_raw, old_count, new_canonical, new_cou
     return out, out_costs
 
 
-@kernel(overloads=overloads_for(__name__, "shared_savings"), cache=True, nogil=True)
-def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal, first, second, haps, win, total_sites):
-    """Uncredited saved switch cost of the guard on flattened removed events: sample rem_sample[i]
-    has the sorted events rem_events[rem_offsets[i]:rem_offsets[i + 1]] with costs rem_costs;
-    saved[s] = net switch cost sample s saves. Returns the sum over samples of min(saved, the cost
-    of its removed homologue transitions at shared one-way junctions).
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _compute_shared_intervals(
+    n_entries, ent_sample, ent_u, ent_v, ent_partner, ent_site, haps, win, total_sites, mat_site, suf_perm
+):
+    """Exact evidence intervals ``(lo, hi]`` for all one-way transition entries.
 
-    A removed event that changes one homologue is one transition
-    (cost c); one that changes both is two transitions of cost c each under one of its two
-    consistent pairings (x1 -> x2, y1 -> y2) or (x1 -> y2, y1 -> x2). Every transition is tested for
-    sharing separately, and a double change is charged c per shared transition of its better
-    pairing (at most 2c), never its whole 2c for one shared homologue.
+    Groups entries by ``(sample, min(u, v), max(u, v))`` sorted by site ascending (``O(M log M)``)
+    and sweeps each group with monotonic left/right cursors in parallel across samples, so each
+    site is visited at most once per ``(sample, unordered pair)`` in each direction (eliminating
+    the ``O(N_aff E_max L K)`` serial interval scan while preserving exact partner and uncalled
+    allele semantics). Logical founder ``x`` maps to physical row ``suf_perm[x]`` for sites
+    ``>= mat_site``.
+    """
+    founders_n = haps.shape[0]
+    intervals = np.empty((n_entries, 2), np.int64)
+    if n_entries == 0:
+        return intervals
+    pair_key = np.empty(n_entries, np.int64)
+    for e in range(n_entries):
+        u = ent_u[e]
+        v = ent_v[e]
+        if u > v:
+            u, v = v, u
+        pair_key[e] = u * founders_n + v
+    order = np.argsort(ent_site, kind="mergesort")
+    tmp = np.empty(n_entries, np.int64)
+    order2 = np.empty(n_entries, np.int64)
+    for i in range(n_entries):
+        tmp[i] = pair_key[order[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order2[i] = order[p[i]]
+    for i in range(n_entries):
+        tmp[i] = ent_sample[order2[i]]
+    p = np.argsort(tmp, kind="mergesort")
+    for i in range(n_entries):
+        order[i] = order2[p[i]]
+    s_bounds = np.empty(n_entries + 1, np.int64)
+    n_sg = 0
+    s_bounds[0] = 0
+    for i in range(1, n_entries):
+        if ent_sample[order[i]] != ent_sample[order[i - 1]]:
+            n_sg += 1
+            s_bounds[n_sg] = i
+    n_sg += 1
+    s_bounds[n_sg] = n_entries
+    for sg in prange(n_sg):
+        g0 = s_bounds[sg]
+        g1 = s_bounds[sg + 1]
+        s = ent_sample[order[g0]]
+        last_p = np.empty(founders_n + 1, np.int64)
+        first_p = np.empty(founders_n + 1, np.int64)
+        pg0 = g0
+        while pg0 < g1:
+            pk = pair_key[order[pg0]]
+            pg1 = pg0 + 1
+            while pg1 < g1 and pair_key[order[pg1]] == pk:
+                pg1 += 1
+            u = pk // founders_n
+            v = pk % founders_n
+            if u == v:
+                for t in range(pg0, pg1):
+                    et = order[t]
+                    intervals[et, 0] = -1
+                    intervals[et, 1] = total_sites
+                pg0 = pg1
+                continue
+            pu = suf_perm[u]
+            pv = suf_perm[v]
+            p0 = ent_partner[order[pg0]]
+            same_p = True
+            for t in range(pg0 + 1, pg1):
+                if ent_partner[order[t]] != p0:
+                    same_p = False
+                    break
+            if same_p:
+                pp0 = suf_perm[p0] if p0 >= 0 else np.int64(-1)
+                scan_j = np.int64(0)
+                prev_lo = np.int64(-1)
+                for t in range(pg0, pg1):
+                    et = order[t]
+                    j = ent_site[et]
+                    if j > total_sites:
+                        j = total_sites
+                    if j <= scan_j:
+                        intervals[et, 0] = prev_lo
+                        continue
+                    lo = prev_lo
+                    for i in range(j - 1, scan_j - 1, -1):
+                        use_p = i >= mat_site
+                        hu = haps[pu if use_p else u, i]
+                        hv = haps[pv if use_p else v, i]
+                        if hu != hv and not skipped(win, s, i):
+                            if hu >= 0 or hv >= 0:
+                                lo = i
+                                break
+                            if p0 >= 0:
+                                hw = haps[pp0 if use_p else p0, i]
+                                if hw == hu or hw == hv:
+                                    lo = i
+                                    break
+                            else:
+                                matched = False
+                                for w in range(founders_n):
+                                    if w != u and w != v:
+                                        hw = haps[suf_perm[w] if use_p else w, i]
+                                        if hw == hu or hw == hv:
+                                            matched = True
+                                            break
+                                if matched:
+                                    lo = i
+                                    break
+                    prev_lo = lo
+                    scan_j = j
+                    intervals[et, 0] = lo
+                scan_j = total_sites
+                prev_hi = total_sites
+                for t in range(pg1 - 1, pg0 - 1, -1):
+                    et = order[t]
+                    j = ent_site[et]
+                    if j < 0:
+                        j = np.int64(0)
+                    if j >= scan_j:
+                        intervals[et, 1] = prev_hi
+                        continue
+                    hi = prev_hi
+                    for i in range(j, scan_j):
+                        use_p = i >= mat_site
+                        hu = haps[pu if use_p else u, i]
+                        hv = haps[pv if use_p else v, i]
+                        if hu != hv and not skipped(win, s, i):
+                            if hu >= 0 or hv >= 0:
+                                hi = i
+                                break
+                            if p0 >= 0:
+                                hw = haps[pp0 if use_p else p0, i]
+                                if hw == hu or hw == hv:
+                                    hi = i
+                                    break
+                            else:
+                                matched = False
+                                for w in range(founders_n):
+                                    if w != u and w != v:
+                                        hw = haps[suf_perm[w] if use_p else w, i]
+                                        if hw == hu or hw == hv:
+                                            matched = True
+                                            break
+                                if matched:
+                                    hi = i
+                                    break
+                    prev_hi = hi
+                    scan_j = j
+                    intervals[et, 1] = hi
+            else:
+                scan_j = np.int64(0)
+                last_uncond = np.int64(-1)
+                for q in range(founders_n + 1):
+                    last_p[q] = -1
+                for t in range(pg0, pg1):
+                    et = order[t]
+                    j = ent_site[et]
+                    if j > total_sites:
+                        j = total_sites
+                    pt = ent_partner[et]
+                    if j > scan_j:
+                        is_last = t == pg1 - 1
+                        for i in range(j - 1, scan_j - 1, -1):
+                            use_p = i >= mat_site
+                            hu = haps[pu if use_p else u, i]
+                            hv = haps[pv if use_p else v, i]
+                            if hu == hv or skipped(win, s, i):
+                                continue
+                            if hu >= 0 or hv >= 0:
+                                last_uncond = i
+                                break
+                            cnt_u = 0
+                            cnt_v = 0
+                            for w in range(founders_n):
+                                hw = haps[suf_perm[w] if use_p else w, i]
+                                if hw == hu:
+                                    cnt_u += 1
+                                    if last_p[w + 1] < i:
+                                        last_p[w + 1] = i
+                                elif hw == hv:
+                                    cnt_v += 1
+                                    if last_p[w + 1] < i:
+                                        last_p[w + 1] = i
+                            if (cnt_u >= 2 or cnt_v >= 2) and last_p[0] < i:
+                                last_p[0] = i
+                            if is_last and last_p[pt + 1] >= scan_j:
+                                break
+                        scan_j = j
+                    lp = last_p[pt + 1]
+                    intervals[et, 0] = last_uncond if last_uncond > lp else lp
+                scan_j = total_sites
+                first_uncond = total_sites
+                for q in range(founders_n + 1):
+                    first_p[q] = total_sites
+                for t in range(pg1 - 1, pg0 - 1, -1):
+                    et = order[t]
+                    j = ent_site[et]
+                    if j < 0:
+                        j = np.int64(0)
+                    pt = ent_partner[et]
+                    if j < scan_j:
+                        is_first = t == pg0
+                        for i in range(j, scan_j):
+                            use_p = i >= mat_site
+                            hu = haps[pu if use_p else u, i]
+                            hv = haps[pv if use_p else v, i]
+                            if hu == hv or skipped(win, s, i):
+                                continue
+                            if hu >= 0 or hv >= 0:
+                                first_uncond = i
+                                break
+                            cnt_u = 0
+                            cnt_v = 0
+                            for w in range(founders_n):
+                                hw = haps[suf_perm[w] if use_p else w, i]
+                                if hw == hu:
+                                    cnt_u += 1
+                                    if first_p[w + 1] > i:
+                                        first_p[w + 1] = i
+                                elif hw == hv:
+                                    cnt_v += 1
+                                    if first_p[w + 1] > i:
+                                        first_p[w + 1] = i
+                            if (cnt_u >= 2 or cnt_v >= 2) and first_p[0] > i:
+                                first_p[0] = i
+                            if is_first and first_p[pt + 1] < scan_j:
+                                break
+                        scan_j = j
+                    fp = first_p[pt + 1]
+                    intervals[et, 1] = first_uncond if first_uncond < fp else fp
+            pg0 = pg1
+    return intervals
 
-    Declared approximation: this is a CONSERVATIVE UPPER BOUND on the shared cost,
-    not an identified attribution. Each ambiguous double change picks its own best pairing and
-    other samples may match its other alternative (so the total can exceed every globally
-    consistent pairing), and events are compared as whole diplotype events (removed_events), so a
-    homologue transition that persists while the other homologue changes counts as removed. Both
-    errors only uncredit more, so the guard can reject more coarse moves than an exact attribution
-    would, never fewer; the rejections are counted (guard_rejected). Unordered tracebacks do not
-    identify homologue pairings, and resolving the pairings jointly would be a combinatorial search."""
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _shared_savings_impl(
+    rem_sample,
+    rem_offsets,
+    rem_events,
+    rem_costs,
+    saved,
+    focal,
+    first,
+    second,
+    haps,
+    win,
+    total_sites,
+    mat_site,
+    suf_perm,
+):
+    """Internal shared_savings returning ``(total, span_lo, span_hi)`` with lazy suffix ``suf_perm``."""
+    founders_n = haps.shape[0]
     trans = np.empty((4, 2), np.int64)
-    # one-way events (FIFO pairing of the focal founder's excursions per sample)
+    # one-way events (O(1) FIFO pairing via 2K intrusive queues per sample)
     n_events = len(rem_events)
     one_way = np.ones(n_events, np.bool_)
+    n_queues = 2 * founders_n
+    q_head = np.full(n_queues, -1, np.int64)
+    q_tail = np.full(n_queues, -1, np.int64)
+    q_next = np.full(n_events, -1, np.int64)
+    touched = np.empty(n_queues, np.int64)
+    in_touched = np.zeros(n_queues, np.bool_)
     for i in range(len(rem_sample)):
         lo, hi = rem_offsets[i], rem_offsets[i + 1]
-        open_flag = np.zeros(hi - lo, np.bool_)
-        key_u = np.full(hi - lo, -1, np.int64)
-        key_v = np.full(hi - lo, -1, np.int64)
+        n_touched = 0
         for e in range(hi - lo):
-            ev = rem_events[lo + e]
-            n = transition_list(first, second, ev[1], ev[2], trans)
+            idx = lo + e
+            n = transition_list(first, second, rem_events[idx, 1], rem_events[idx, 2], trans)
             if n != 1:
                 continue
             u, v = trans[0, 0], trans[0, 1]
             if focal != u and focal != v:
                 continue
-            key_u[e], key_v[e] = u, v
-            partner = -1
-            for w in range(e):
-                if open_flag[w] and key_u[w] == v and key_v[w] == u:
-                    partner = w
-                    break
-            if partner >= 0:
-                open_flag[partner] = False
-                one_way[lo + partner] = False
-                one_way[lo + e] = False
+            if u == v:
+                q_self = u
+                q_opp = u
+            elif u == focal:
+                q_self = v
+                q_opp = founders_n + v
             else:
-                open_flag[e] = True
+                q_self = founders_n + u
+                q_opp = u
+            partner = q_head[q_opp]
+            if partner >= 0:
+                nxt = q_next[partner]
+                q_head[q_opp] = nxt
+                if nxt < 0:
+                    q_tail[q_opp] = -1
+                one_way[partner] = False
+                one_way[idx] = False
+            else:
+                q_next[idx] = -1
+                tl = q_tail[q_self]
+                if tl >= 0:
+                    q_next[tl] = idx
+                else:
+                    q_head[q_self] = idx
+                    if not in_touched[q_self]:
+                        in_touched[q_self] = True
+                        touched[n_touched] = q_self
+                        n_touched += 1
+                q_tail[q_self] = idx
+        for t in range(n_touched):
+            qi = touched[t]
+            q_head[qi] = -1
+            q_tail[qi] = -1
+            in_touched[qi] = False
     # entries: every transition of every one-way event
     n_entries = 0
     for i in range(len(rem_sample)):
@@ -682,7 +1084,7 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
             if one_way[e]:
                 n_entries += transition_list(first, second, rem_events[e, 1], rem_events[e, 2], trans)
     if n_entries == 0:
-        return 0.0
+        return 0.0, total_sites, np.int64(0)
     ent_sample = np.empty(n_entries, np.int64)
     ent_event = np.empty(n_entries, np.int64)
     ent_u = np.empty(n_entries, np.int64)
@@ -714,60 +1116,22 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
                 ent_partner[m] = partner
                 ent_site[m] = rem_events[e, 0]
                 m += 1
-    intervals = np.empty((n_entries, 2), np.int64)
-    founders_n = haps.shape[0]
+    intervals = _compute_shared_intervals(
+        n_entries, ent_sample, ent_u, ent_v, ent_partner, ent_site, haps, win, total_sites, mat_site, suf_perm
+    )
+    span_lo = total_sites
+    span_hi = np.int64(0)
     for e in range(n_entries):
-        s = ent_sample[e]
-        u = ent_u[e]
-        v = ent_v[e]
-        partner = ent_partner[e]
-        j = ent_site[e]
-        lo = -1
-        for i in range(j - 1, -1, -1):
-            hu = haps[u, i]
-            hv = haps[v, i]
-            if hu != hv and not skipped(win, s, i):
-                if partner >= 0:
-                    hw = haps[partner, i]
-                    if pair_code7(hu, hw) != pair_code7(hv, hw):
-                        lo = i
-                        break
-                elif hu >= 0 or hv >= 0:
-                    lo = i
-                    break
-                else:
-                    matched = False
-                    for w in range(founders_n):
-                        if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
-                            matched = True
-                            break
-                    if matched:
-                        lo = i
-                        break
-        hi = total_sites
-        for i in range(j, total_sites):
-            hu = haps[u, i]
-            hv = haps[v, i]
-            if hu != hv and not skipped(win, s, i):
-                if partner >= 0:
-                    hw = haps[partner, i]
-                    if pair_code7(hu, hw) != pair_code7(hv, hw):
-                        hi = i
-                        break
-                elif hu >= 0 or hv >= 0:
-                    hi = i
-                    break
-                else:
-                    matched = False
-                    for w in range(founders_n):
-                        if w != u and w != v and (haps[w, i] == hu or haps[w, i] == hv):
-                            matched = True
-                            break
-                    if matched:
-                        hi = i
-                        break
-        intervals[e, 0] = lo
-        intervals[e, 1] = hi
+        lv = intervals[e, 0]
+        hv = intervals[e, 1]
+        if lv < span_lo:
+            span_lo = lv
+        if hv + 1 > span_hi:
+            span_hi = hv + 1
+    if span_lo < 0:
+        span_lo = np.int64(0)
+    if span_hi > total_sites:
+        span_hi = total_sites
     # group by (u, v), sort by (lo, hi, sample, event), mark overlapping pairs of samples
     # Stable O(n log n) multi-key radix mergesort preserving exact lexicographic tie order.
     order = np.argsort(ent_event, kind="mergesort")
@@ -803,20 +1167,72 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
     for i in range(n_entries):
         order2[i] = order[p[i]]
     order = order2
+    # Exact 2-pass linear sweep-line per (u, v) group (order is non-decreasing in lo):
+    # forward pass tracks top-2 distinct-sample hi; backward pass tracks bottom-2 distinct-sample lo.
     shared = np.zeros(n_entries, np.bool_)
-    for x in range(n_entries):
-        a = order[x]
-        for y in range(x + 1, n_entries):
-            b = order[y]
-            if ent_u[b] != ent_u[a] or ent_v[b] != ent_v[a]:
-                break
-            if intervals[b, 0] >= intervals[a, 1]:
-                break
-            if ent_sample[a] != ent_sample[b] and max(intervals[a, 0], intervals[b, 0]) < min(
-                intervals[a, 1], intervals[b, 1]
-            ):
+    g0 = 0
+    while g0 < n_entries:
+        a0 = order[g0]
+        gu = ent_u[a0]
+        gv = ent_v[a0]
+        g1 = g0 + 1
+        while g1 < n_entries and ent_u[order[g1]] == gu and ent_v[order[g1]] == gv:
+            g1 += 1
+        best_hi1 = np.int64(0)
+        best_s1 = np.int64(-1)
+        best_hi2 = np.int64(0)
+        best_s2 = np.int64(-1)
+        for x in range(g0, g1):
+            a = order[x]
+            la = intervals[a, 0]
+            ha = intervals[a, 1]
+            if la >= ha:
+                continue
+            sa = ent_sample[a]
+            if best_s1 >= 0 and best_s1 != sa:
+                if la < best_hi1:
+                    shared[a] = True
+            elif best_s2 >= 0 and la < best_hi2:
                 shared[a] = True
-                shared[b] = True
+            if best_s1 == sa:
+                if ha > best_hi1:
+                    best_hi1 = ha
+            elif best_s1 < 0 or ha > best_hi1:
+                best_hi2, best_s2 = best_hi1, best_s1
+                best_hi1, best_s1 = ha, sa
+            elif best_s2 == sa:
+                if ha > best_hi2:
+                    best_hi2 = ha
+            elif best_s2 < 0 or ha > best_hi2:
+                best_hi2, best_s2 = ha, sa
+        min_lo1 = np.int64(0)
+        min_s1 = np.int64(-1)
+        min_lo2 = np.int64(0)
+        min_s2 = np.int64(-1)
+        for x in range(g1 - 1, g0 - 1, -1):
+            a = order[x]
+            la = intervals[a, 0]
+            ha = intervals[a, 1]
+            if la >= ha:
+                continue
+            sa = ent_sample[a]
+            if min_s1 >= 0 and min_s1 != sa:
+                if min_lo1 < ha:
+                    shared[a] = True
+            elif min_s2 >= 0 and min_lo2 < ha:
+                shared[a] = True
+            if min_s1 == sa:
+                if la < min_lo1:
+                    min_lo1 = la
+            elif min_s1 < 0 or la < min_lo1:
+                min_lo2, min_s2 = min_lo1, min_s1
+                min_lo1, min_s1 = la, sa
+            elif min_s2 == sa:
+                if la < min_lo2:
+                    min_lo2 = la
+            elif min_s2 < 0 or la < min_lo2:
+                min_lo2, min_s2 = la, sa
+        g0 = g1
     total = 0.0
     for i in range(len(rem_sample)):
         cost = 0.0
@@ -834,6 +1250,45 @@ def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal,
                 cost += 0.5 * rem_costs[e] * max(pairing_a, pairing_b)
         if cost > 0.0:
             total += min(saved[rem_sample[i]], cost)
+    return total, span_lo, span_hi
+
+
+@kernel(overloads=overloads_for(__name__, "shared_savings"), cache=True, nogil=True)
+def shared_savings(rem_sample, rem_offsets, rem_events, rem_costs, saved, focal, first, second, haps, win, total_sites):
+    """Uncredited saved switch cost of the guard on flattened removed events: sample rem_sample[i]
+    has the sorted events rem_events[rem_offsets[i]:rem_offsets[i + 1]] with costs rem_costs;
+    saved[s] = net switch cost sample s saves. Returns the sum over samples of min(saved, the cost
+    of its removed homologue transitions at shared one-way junctions).
+
+    A removed event that changes one homologue is one transition
+    (cost c); one that changes both is two transitions of cost c each under one of its two
+    consistent pairings (x1 -> x2, y1 -> y2) or (x1 -> y2, y1 -> x2). Every transition is tested for
+    sharing separately, and a double change is charged c per shared transition of its better
+    pairing (at most 2c), never its whole 2c for one shared homologue.
+
+    Declared approximation: this is a CONSERVATIVE UPPER BOUND on the shared cost,
+    not an identified attribution. Each ambiguous double change picks its own best pairing and
+    other samples may match its other alternative (so the total can exceed every globally
+    consistent pairing), and events are compared as whole diplotype events (removed_events), so a
+    homologue transition that persists while the other homologue changes counts as removed. Both
+    errors only uncredit more, so the guard can reject more coarse moves than an exact attribution
+    would, never fewer; the rejections are counted (guard_rejected). Unordered tracebacks do not
+    identify homologue pairings, and resolving the pairings jointly would be a combinatorial search."""
+    total, _, _ = _shared_savings_impl(
+        rem_sample,
+        rem_offsets,
+        rem_events,
+        rem_costs,
+        saved,
+        focal,
+        first,
+        second,
+        haps,
+        win,
+        total_sites,
+        np.int64(haps.shape[1]),
+        np.arange(haps.shape[0], dtype=np.int64),
+    )
     return total
 
 

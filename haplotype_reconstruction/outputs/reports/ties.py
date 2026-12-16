@@ -76,7 +76,7 @@ class _Ambiguity:
         self.blocks = self.ambiguous_blocks = self.tied_alternatives = 0
         self.margins: list[float] = []
         self.search_incomplete_blocks = self.unresolved_blocks = 0
-        self.search_omissions: list[tuple] = []
+        self.search_omissions: Counter[tuple[str, str, str, str]] = Counter()
         self.backstops = Counter()
         self.count_calls = self.ambiguous_calls = 0
         self.tied_refits = self.disagreeing_refits = 0
@@ -90,10 +90,10 @@ class _Ambiguity:
             self.backstops.update(_backstops(search))
             self.search_incomplete_blocks += int(bool(search.search_incomplete))
             self.unresolved_blocks += int(bool(search.unresolved))
-            self.search_omissions.extend(
-                (str(item.cause), str(item.scope), str(item.count_kind), str(item.kind), int(item.count))
-                for item in search.omissions
-            )
+            for item in search.omissions:
+                self.search_omissions[(str(item.cause), str(item.scope), str(item.count_kind), str(item.kind))] += int(
+                    item.count
+                )
             self.ambiguous_blocks += int(bool(search.ambiguous))
             self.tied_alternatives += int(search.tied_alternatives)
             margin = float(search.score_margin)
@@ -115,13 +115,17 @@ class _Ambiguity:
 
     def merge(self, other: _Ambiguity) -> None:
         for name, value in vars(other).items():
-            setattr(self, name, getattr(self, name) + value)
+            current = getattr(self, name)
+            if isinstance(current, list):
+                current.extend(value)
+            elif isinstance(current, Counter):
+                current.update(value)
+            else:
+                setattr(self, name, current + value)
 
     def record(self) -> dict:
         margins = sorted(self.margins)
-        omissions: Counter[tuple[str, str, str, str]] = Counter()
-        for cause, scope, count_kind, kind, count in self.search_omissions:
-            omissions[cause, scope, count_kind, kind] += count
+        omissions = self.search_omissions
         return dict(
             discovery=dict(
                 blocks=self.blocks,
@@ -192,7 +196,7 @@ def collect(results, contigs: Sequence[str], pedigree_events: TieCounts | None =
     if len(collected) != len(contigs):
         raise ValueError("ties: one collected result per contig is required")
     for contig_rows, contig_ambiguity in collected:
-        rows += contig_rows
+        rows.extend(contig_rows)
         ambiguity.merge(contig_ambiguity)
     if pedigree_events is None:
         pedigree_events = results.pedigree_ties()

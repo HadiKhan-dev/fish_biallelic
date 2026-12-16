@@ -102,16 +102,16 @@ def test_b047_truncate_tier1_prevents_class0_explosion_and_preserves_winners():
     assert len(r_wbt_fwd) == 5
     assert {e[1] for e in r_wbt_fwd} == {e[1] for e in r_wbt_rev}
 
-    # 3. Strictly positive flat-top class 0 (2,000 identical +10.0 scores): kept WHOLE (matching
-    #    ties.truncate) so reverse=False and reverse=True return the EXACT SAME candidate set.
+    # 3. Strictly positive flat-top class 0 (2,000 identical +10.0 scores): dropped whole (J-NEW-7)
+    #    so Tier 1 never returns > 2 * quota candidates; Tier 2 certifies if Tier 1 stalls, and
+    #    reverse=False / reverse=True both return the exact same empty set.
     scores_pos = np.full(2000, 10.0, dtype=np.float64)
     edits_pos = np.column_stack([np.zeros(2000, dtype=np.int64), np.arange(2000, dtype=np.int64)])
     se_pos = proposals.ScoredEdits(scores_pos, edits_pos, "replace")
     ranked_pos_fwd = se_pos.ranked(quota, reverse=False)
     ranked_pos_rev = se_pos.ranked(quota, reverse=True)
-    assert len(ranked_pos_fwd) == 2000
-    assert len(ranked_pos_rev) == 2000
-    assert {e[1] for e in ranked_pos_fwd} == {e[1] for e in ranked_pos_rev}
+    assert ranked_pos_fwd == []
+    assert ranked_pos_rev == []
 
     # 4. Small class 0 (<= 2 * quota) or strictly positive lead before overflowing zeros:
     #    identical to ties.truncate (preserves whole small cut class and strictly better classes).

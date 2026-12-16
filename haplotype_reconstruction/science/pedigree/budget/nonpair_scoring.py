@@ -63,14 +63,13 @@ COLUMNS: tuple[str, ...] = tuple(
         "flat_source panel_reuse direct_G "
         "d1_error d1_spread d1_longest d1_coverage d1_same d1_donor_change d1_orientation d1_forcing d1_homo "
         "d2_error d2_spread d2_longest d2_coverage d2_same d2_donor_change d2_orientation d2_forcing d2_homo "
-        "d3_error d3_spread d3_longest d3_coverage d3_same d3_donor_change d3_orientation d3_forcing d3_homo "
+        "d3_error d3_spread d3_longest d3_same d3_donor_change d3_orientation d3_homo "
         "noise breadth opposite other_count change_origin"
     ).split()
 )
-assert len(COLUMNS) == 68 and len(set(COLUMNS)) == 68
+assert len(COLUMNS) == 66 and len(set(COLUMNS)) == 66
 
 PREDICTOR_NAMES: tuple[str, ...] = (
-    "zero_score",
     "single_score",
     "inherited",
     "inherited_chrom",
@@ -93,11 +92,10 @@ PREDICTOR_NAMES: tuple[str, ...] = (
     "panel_unexplained",
     "panel_error",
     "complement_residual",
-    "single_aux_odds",
     "single_exchanges",
     "opportunity",
 )
-assert len(PREDICTOR_NAMES) == 26 and len(set(PREDICTOR_NAMES)) == 26
+assert len(PREDICTOR_NAMES) == 24 and len(set(PREDICTOR_NAMES)) == 24
 
 
 @kernel(overloads=OVERLOADS["nonpair_scoring.evidence0"], cache=True, nogil=True)
@@ -141,7 +139,7 @@ def rank0(v):
 @kernel(overloads=OVERLOADS["nonpair_scoring._nonpair_core"], cache=True, nogil=True)
 def _nonpair_core(x, p, d, h, b, flat, reuse, co, e, block, s, z):
     n = len(p)
-    v = np.zeros((n, 68))
+    v = np.zeros((n, 66))
     allowed = np.zeros((n, 2), np.bool_)
     near = np.empty(4)
     index = np.empty(4, np.int32)
@@ -242,24 +240,36 @@ def _nonpair_core(x, p, d, h, b, flat, reuse, co, e, block, s, z):
             j = index[k]
             q = d[c, j]
             g = d[j, c]
-            r = 36 + 9 * k
-            y[r] = q[D_INCOMPATIBLE] / q[D_KNOWN]
-            y[r + 1] = (q[D_INCOMPATIBLE] - q[D_LONGEST_TRACT]) / denom_b
-            y[r + 2] = q[D_LONGEST_TRACT] / q[D_KNOWN]
-            y[r + 3] = q[D_KNOWN] / denom_b
-            y[r + 4] = q[D_IDENTICAL] / q[D_KNOWN]
-            y[r + 5] = q[D_DONOR_CHANGES] / denom_h
-            y[r + 6] = (q[D_FORCED_EXCHANGES] - g[D_FORCED_EXCHANGES]) / denom_h
-            y[r + 7] = q[D_FORCED_EXCHANGES] / denom_h
-            y[r + 8] = q[D_DONOR_HOMO] / q[D_KNOWN]
-            # Avoid row-order information if the comparator has tied rivals.
-            if (k > 0 and near[k] == near[k - 1]) or (k < 3 and near[k] == near[k + 1]):
-                y[r + 1 : r + 9] = 0.0
-        y[63] = median_noise / checked
-        y[64] = overlap
-        y[65] = mean_error / checked
-        y[66] = close / checked
-        y[67] = z[c, 3] / denom_h
+            tied = (k > 0 and near[k] == near[k - 1]) or (k < 3 and near[k] == near[k + 1])
+            if k < 2:
+                r = 36 + 9 * k
+                y[r] = q[D_INCOMPATIBLE] / q[D_KNOWN]
+                y[r + 1] = (q[D_INCOMPATIBLE] - q[D_LONGEST_TRACT]) / denom_b
+                y[r + 2] = q[D_LONGEST_TRACT] / q[D_KNOWN]
+                y[r + 3] = q[D_KNOWN] / denom_b
+                y[r + 4] = q[D_IDENTICAL] / q[D_KNOWN]
+                y[r + 5] = q[D_DONOR_CHANGES] / denom_h
+                y[r + 6] = (q[D_FORCED_EXCHANGES] - g[D_FORCED_EXCHANGES]) / denom_h
+                y[r + 7] = q[D_FORCED_EXCHANGES] / denom_h
+                y[r + 8] = q[D_DONOR_HOMO] / q[D_KNOWN]
+                if tied:
+                    y[r + 1 : r + 9] = 0.0
+            else:
+                # d3_coverage and d3_forcing are zero-split across both h_models heads (A26-13).
+                y[54] = q[D_INCOMPATIBLE] / q[D_KNOWN]
+                y[55] = (q[D_INCOMPATIBLE] - q[D_LONGEST_TRACT]) / denom_b
+                y[56] = q[D_LONGEST_TRACT] / q[D_KNOWN]
+                y[57] = q[D_IDENTICAL] / q[D_KNOWN]
+                y[58] = q[D_DONOR_CHANGES] / denom_h
+                y[59] = (q[D_FORCED_EXCHANGES] - g[D_FORCED_EXCHANGES]) / denom_h
+                y[60] = q[D_DONOR_HOMO] / q[D_KNOWN]
+                if tied:
+                    y[55:61] = 0.0
+        y[61] = median_noise / checked
+        y[62] = overlap
+        y[63] = mean_error / checked
+        y[64] = close / checked
+        y[65] = z[c, 3] / denom_h
     return v, allowed
 
 
@@ -284,14 +294,14 @@ def odds(x, active, base, trees):
 @kernel(overloads=OVERLOADS["nonpair_scoring.evidence"], cache=True, nogil=True)
 def evidence(a, h, base, trees):
     """Estimate support for exactly one sampled parent with evidence against every other candidate."""
-    if a[1] <= 0:
+    if a[0] <= 0:
         return 0.0, 0.0
-    shared, chrom, lost, handoff, c, r, overlap, par = a[2:10]
+    shared, chrom, lost, handoff, c, r, overlap, par = a[1:9]
     local = math.exp(-3.0 * (lost + handoff) / (1.0 + c + r)) / (1.0 + OVERLAP_WEIGHT * overlap)
     inh = -math.expm1(-(0.25 + math.sqrt(shared * chrom)) / 3.0)
     indep = math.sqrt(math.expm1(-c / 4.0) * math.expm1(-r / 4.0))
     richness = math.sqrt(-math.expm1(-((par / (2.0 + 2.0 * max(1, h))) ** 2)))
-    repeat = math.sqrt(a[1]) * local * inh * indep * richness
+    repeat = math.sqrt(a[0]) * local * inh * indep * richness
     if repeat <= 0:
         return 0.0, 0.0
     return repeat, _gbdt_eval(a, base, trees) - math.log(1000.0)
@@ -304,28 +314,27 @@ def combine(repeat, log_odds, remaining, bins, h, a):
     replicated = -math.expm1(-remaining / (1.0 + 0.005 * bins))
     # Saturating evidence from donor changes per contig, shared observation
     # count, and mean peer support. All three are ranking features only.
-    change = -math.expm1(-((a[9] / (2.0 * max(1, h))) ** 2))
-    coverage = -math.expm1(-(((a[14] * bins) / 200.0) ** 2))
-    support = -math.expm1(-((a[19] / 0.2) ** 2))
-    return math.sqrt(repeat * replicated * change * coverage * support) * math.exp(0.1 * log_odds - 25.0 * a[21])
+    change = -math.expm1(-((a[8] / (2.0 * max(1, h))) ** 2))
+    coverage = -math.expm1(-(((a[13] * bins) / 200.0) ** 2))
+    support = -math.expm1(-((a[18] / 0.2) ** 2))
+    return math.sqrt(repeat * replicated * change * coverage * support) * math.exp(0.1 * log_odds - 25.0 * a[20])
 
 
 @kernel(overloads=OVERLOADS["nonpair_scoring.predictors"], cache=True, nogil=True)
 def predictors(x, s, tr, co, h, aux):
-    out = np.zeros((len(x), 26))
+    # zero_score and single_aux_odds are zero-split in transmit.npz (A26-13); aux kept for signature stability.
+    out = np.zeros((len(x), 24))
     for i in range(len(x)):
         t = tr[i]
-        out[i, 0] = s[i, 1]
-        out[i, 1] = s[i, 2]
+        out[i, 0] = s[i, 2]
         for j, k in enumerate((6, 19, 13, 16, 14, 15, 23, 10, 11, 17, 21, 1, 0, 7, 8)):
-            out[i, 2 + j] = t[k]
-        out[i, 17] = x[i, X_SINGLE_CHANGE_RATIO]
-        out[i, 18] = h / (h + H_SCALE)
-        out[i, 19] = x[i, X_PANEL_MASS]
-        out[i, 20] = x[i, X_PANEL_UNEXPLAINED]
-        out[i, 21] = x[i, X_PANEL_ERROR]
-        out[i, 22] = co[i, CO_RESIDUAL]
-        out[i, 23] = aux[i, 1]
-        out[i, 24] = x[i, X_SINGLE_EXCHANGES]
-        out[i, 25] = x[i, X_OPPORTUNITY]
+            out[i, 1 + j] = t[k]
+        out[i, 16] = x[i, X_SINGLE_CHANGE_RATIO]
+        out[i, 17] = h / (h + H_SCALE)
+        out[i, 18] = x[i, X_PANEL_MASS]
+        out[i, 19] = x[i, X_PANEL_UNEXPLAINED]
+        out[i, 20] = x[i, X_PANEL_ERROR]
+        out[i, 21] = co[i, CO_RESIDUAL]
+        out[i, 22] = x[i, X_SINGLE_EXCHANGES]
+        out[i, 23] = x[i, X_OPPORTUNITY]
     return out

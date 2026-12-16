@@ -96,13 +96,57 @@ def plan_level(
     )
     tasks = {}
     retained = list(inherited)
+    consumable_by_comp: dict[int, list[tuple[int, ReleaseFamily]]] = {}
+    consumable_extra: list[tuple[int, int, int, ReleaseFamily]] = []
+    ordered_comps = False
+    extra_cursor = 0
+    if consumable:
+        ordered_comps = all(
+            components[i].start < components[i].stop
+            and (i + 1 == len(components) or components[i].stop <= components[i + 1].start)
+            for i in range(len(components))
+        )
+        span_to_comp = {(int(c.start), int(c.stop)): i for i, c in enumerate(components)} if ordered_comps else {}
+        for pos, family in enumerate(consumable):
+            c_idx = span_to_comp.get((int(family["start"]), int(family["stop"])))
+            if c_idx is not None:
+                consumable_by_comp.setdefault(c_idx, []).append((pos, family))
+            else:
+                consumable_extra.append((int(family["start"]), int(family["stop"]), pos, family))
+        if ordered_comps and consumable_extra:
+            consumable_extra.sort(key=lambda item: (item[0], item[1], item[2]))
     for index, (first, end) in enumerate(split.ranges):
         samples = split.batch_samples[index]
-        source = [
-            family
-            for family in consumable
-            if components[first].start <= family["start"] and family["stop"] <= components[end - 1].stop
-        ]
+        if consumable:
+            hits: list[tuple[int, ReleaseFamily]] = []
+            parts = 0
+            if consumable_by_comp:
+                for c_idx in range(first, end):
+                    bucket = consumable_by_comp.get(c_idx)
+                    if bucket:
+                        hits.extend(bucket)
+                        parts += 1
+            if consumable_extra:
+                lo_b, hi_b = components[first].start, components[end - 1].stop
+                if ordered_comps:
+                    n_extra = len(consumable_extra)
+                    while extra_cursor < n_extra and consumable_extra[extra_cursor][0] < lo_b:
+                        extra_cursor += 1
+                    j = extra_cursor
+                    while j < n_extra and consumable_extra[j][0] <= hi_b:
+                        if consumable_extra[j][1] <= hi_b:
+                            hits.append((consumable_extra[j][2], consumable_extra[j][3]))
+                        j += 1
+                else:
+                    for f_start, f_stop, pos, family in consumable_extra:
+                        if lo_b <= f_start and f_stop <= hi_b:
+                            hits.append((pos, family))
+                parts += 1
+            if len(hits) > 1 and (parts > 1 or (ordered_comps and consumable_extra)):
+                hits.sort(key=lambda item: item[0])
+            source = [family for _, family in hits]
+        else:
+            source = []
         branches, combinations = joint_choices(choices[first:end])
         if end - first >= 2 and len(samples) >= max(1, int(min_informative)):
             task = _task(index, split.components[first:end], prepared, samples, settings)

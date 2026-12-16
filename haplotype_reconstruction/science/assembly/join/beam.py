@@ -133,7 +133,12 @@ def _ordered_archive(archive, blocks, *, tie_settings: ties.TieSettings = DEFAUL
 
 
 def _constant_family(
-    transitions: Transitions, gap_limit: int, *, tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS
+    transitions: Transitions,
+    gap_limit: int,
+    *,
+    lookup=None,
+    weights=None,
+    tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
 ) -> CartesianBeamFamily | None:
     """Recognize the complete family when every active transition matrix is constant.
 
@@ -143,8 +148,10 @@ def _constant_family(
     scores, so neither endpoint cuts nor backward refinement can remove any member.
     """
     founders = tuple(int(count) for count in transitions.founders)
-    lookup = _lookup(transitions)
-    weights = _edge_weights(lookup, gap_limit)
+    if lookup is None:
+        lookup = _lookup(transitions)
+    if weights is None:
+        weights = _edge_weights(lookup, gap_limit)
     steps = np.zeros(len(founders), dtype=np.float64)
     for current in range(1, len(founders)):
         total = 0.0
@@ -168,12 +175,16 @@ def _constant_family_cuts(
     counter,
     key,
     *,
+    lookup=None,
+    weights=None,
     tie_settings: ties.TieSettings = DEFAULT_TIE_SETTINGS,
 ):
     """Record the same endpoint-cut diagnostics without enumerating constant-score members."""
     sizes = family.founders
-    lookup = _lookup(transitions)
-    weights = _edge_weights(lookup, gap_limit)
+    if lookup is None:
+        lookup = _lookup(transitions)
+    if weights is None:
+        weights = _edge_weights(lookup, gap_limit)
     steps = _step_scores(np.zeros(len(sizes), dtype=np.int64), lookup, gap_limit, weights=weights)
     prefix = 1
     forward_score = 0.0
@@ -581,9 +592,20 @@ def endpoint_beam(
         signature = ",".join(f"{b}:{f}={v}" for (b, f), v in sorted((overrides or {}).items()))
         key = f"{label}/q{quota}/{signature}"
 
-    family = _constant_family(transitions, gap_limit, tie_settings=tie_settings)
+    family = _constant_family(transitions, gap_limit, lookup=lookup, weights=weights, tie_settings=tie_settings)
     if family is not None:
-        _constant_family_cuts(family, transitions, gap_limit, quota, overrides, counter, key, tie_settings=tie_settings)
+        _constant_family_cuts(
+            family,
+            transitions,
+            gap_limit,
+            quota,
+            overrides,
+            counter,
+            key,
+            lookup=lookup,
+            weights=weights,
+            tie_settings=tie_settings,
+        )
         return family
 
     archive_fwd = _single_direction_beam(

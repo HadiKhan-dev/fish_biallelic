@@ -51,7 +51,6 @@ from .parameters import (
     X_PANEL_UNEXPLAINED,
     X_SINGLE_CHANGE_DIFF,
     X_SINGLE_CHANGE_RATIO,
-    X_SINGLE_CHANGES,
     X_SINGLE_COVERAGE,
     X_SINGLE_DONOR,
     X_SINGLE_ERROR,
@@ -111,28 +110,75 @@ def estimate(scores, knots):
 def loops(edges):
     """Simultaneous directed-cycle exclusion. In a pass no row depends on traversal order."""
     n = len(edges)
-    todo = np.empty(n, np.int32)
-    seen = np.zeros(n, np.int32)
     blocked = np.zeros(n, np.bool_)
-    for r in range(n):
-        if edges[r, 0] < 0 and edges[r, 1] < 0:
+    if n == 0:
+        return blocked
+    # Iterative Tarjan SCC in O(N) (out-degree <= 2): a vertex lies on a directed cycle
+    # iff it belongs to an SCC of size >= 2 or carries a self-loop.
+    index = np.full(n, -1, np.int32)
+    low = np.empty(n, np.int32)
+    on_stack = np.zeros(n, np.bool_)
+    tarjan = np.empty(n, np.int32)
+    call_v = np.empty(n, np.int32)
+    call_k = np.empty(n, np.int8)
+    t_top = 0
+    next_idx = 0
+    for start in range(n):
+        if index[start] >= 0:
             continue
-        todo[0] = r
-        seen[r] = r + 1
-        h = 1
-        while h and not blocked[r]:
-            h -= 1
-            c = todo[h]
-            for k in range(2):
-                p = edges[c, k]
-                if p < 0:
+        if edges[start, 0] < 0 and edges[start, 1] < 0:
+            index[start] = next_idx
+            next_idx += 1
+            continue
+        index[start] = next_idx
+        low[start] = next_idx
+        next_idx += 1
+        tarjan[t_top] = start
+        t_top += 1
+        on_stack[start] = True
+        call_v[0] = start
+        call_k[0] = 0
+        sp = 1
+        while sp > 0:
+            v = call_v[sp - 1]
+            k = call_k[sp - 1]
+            if k < 2:
+                call_k[sp - 1] = k + 1
+                w = edges[v, k]
+                if w < 0:
                     continue
-                if p == r:
-                    blocked[r] = True
-                if seen[p] != r + 1:
-                    seen[p] = r + 1
-                    todo[h] = p
-                    h += 1
+                if w == v:
+                    blocked[v] = True
+                if index[w] < 0:
+                    index[w] = next_idx
+                    low[w] = next_idx
+                    next_idx += 1
+                    tarjan[t_top] = w
+                    t_top += 1
+                    on_stack[w] = True
+                    call_v[sp] = w
+                    call_k[sp] = 0
+                    sp += 1
+                elif on_stack[w] and index[w] < low[v]:
+                    low[v] = index[w]
+            else:
+                sp -= 1
+                if sp > 0:
+                    parent = call_v[sp - 1]
+                    if low[v] < low[parent]:
+                        low[parent] = low[v]
+                if low[v] == index[v]:
+                    size = 0
+                    while True:
+                        t_top -= 1
+                        u = tarjan[t_top]
+                        on_stack[u] = False
+                        size += 1
+                        if u == v:
+                            break
+                    if size > 1:
+                        for pos in range(t_top, t_top + size):
+                            blocked[tarjan[pos]] = True
     return blocked
 
 
@@ -491,7 +537,7 @@ def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, 
     """Parallel partial-link feature builder reusing precomputed paths, metrics and spread."""
     n = len(p)
     pair, single, depth, off, solo = path_stats
-    w = np.zeros((n, 81))
+    w = np.zeros((n, 77))
     avail = np.zeros(n, np.bool_)
     avg = np.mean((1.0 - pair) * single) if n > 0 else 0.0
     maxf = np.max(f) if len(f) > 0 else 0.0
@@ -511,71 +557,73 @@ def _descriptors_cached(x, p, d, h, b, f, R, r, ends, co, s, e, path_stats, tr, 
             continue
         avail[ci] = True
         v = w[ci]
+        # free_reverse (tr[9]), pair_coverage, single_coverage, single_changes are zero-split in edge.npz (A26-13).
         if has_tr[ci]:
-            for k in range(28):
+            for k in range(9):
                 v[k] = tr[ci, k]
+            for k in range(10, 28):
+                v[k - 1] = tr[ci, k]
         else:
             m = metrics(x, d, r, ends, ci, a)
-            for k in range(28):
+            for k in range(9):
                 v[k] = m[k]
-        v[28] = x[ci, X_PAIR_ERROR]
-        v[29] = x[ci, X_PAIR_GAP]
-        v[30] = x[ci, X_PAIR_REVERSE]
-        v[31] = x[ci, X_PAIR_LONGEST_TRACT]
-        v[32] = x[ci, X_PAIR_COVERAGE]
-        v[33] = x[ci, X_PANEL_MASS]
-        v[34] = x[ci, X_PANEL_HET]
-        v[35] = x[ci, X_PANEL_UNEXPLAINED]
-        v[36] = x[ci, X_PANEL_ERROR]
-        v[37] = x[ci, X_PAIR_NOVELTY]
-        v[38] = x[ci, X_PAIR_EXCHANGE_DIFF]
-        v[39] = x[ci, X_OPPORTUNITY]
-        v[40] = x[ci, X_COPARENT_CONFLICT]
-        v[41] = x[ci, X_COPARENT_VOTE]
-        c42 = max(0.0, x[ci, X_PAIR_FAMILY_VOTES])
-        v[42] = c42 / (c42 + CORROB_SCALE)
-        v[43] = x[ci, X_PAIR_MIN_NOVELTY]
-        v[44] = x[ci, X_PANEL_MEAN_NOVELTY]
-        v[45] = x[ci, X_SINGLE_ERROR]
-        v[46] = x[ci, X_SINGLE_TRACT]
-        v[47] = x[ci, X_SINGLE_COVERAGE]
-        v[48] = x[ci, X_SINGLE_IDENTICAL]
-        v[49] = x[ci, X_SINGLE_EXPOSED]
-        v[50] = x[ci, X_SINGLE_EXCHANGES]
-        v[51] = x[ci, X_SINGLE_REV_EXCHANGES]
-        v[52] = x[ci, X_SINGLE_CHANGE_DIFF]
-        v[53] = x[ci, X_SINGLE_CHANGES]
-        v[54] = x[ci, X_SINGLE_CHANGE_RATIO]
-        c55 = max(0.0, x[ci, X_SINGLE_FAMILY_VOTES])
-        v[55] = c55 / (c55 + CORROB_SCALE)
-        v[56] = x[ci, X_SINGLE_SCORE]
-        v[57] = x[ci, X_SINGLE_RUNNER]
-        v[58] = x[ci, X_SINGLE_REVERSE_SCORE]
-        v[59] = x[ci, X_SINGLE_EXCHANGE_DIFF]
-        v[60] = h / (h + H_SCALE)
-        v[61] = f[ci]
-        v[62] = f[a]
-        v[63] = R[a]
-        v[64] = maxf
-        v[65] = pair[a]
-        v[66] = single[a]
-        v[67] = pair[ci]
-        v[68] = single[ci]
-        v[69] = depth[a]
-        v[70] = depth[ci]
-        c71 = max(0.0, off[a])
-        v[71] = c71 / (c71 + CORROB_SCALE)
-        c72 = max(0.0, solo[a])
-        v[72] = c72 / (c72 + CORROB_SCALE)
-        v[73] = avg
-        v[74] = co[ci, CO_RESIDUAL]
-        v[75] = co[ci, CO_CALLABLE]
-        v[76] = s[ci, 0]
-        v[77] = s[ci, 1]
-        v[78] = s[ci, 2]
-        v[79] = 1.0 if (a == p[ci, 0] or a == p[ci, 1] or x[ci, X_SINGLE_IN_BEST_PAIR] > 0.0) else 0.0
+            for k in range(10, 28):
+                v[k - 1] = m[k]
+        v[27] = x[ci, X_PAIR_ERROR]
+        v[28] = x[ci, X_PAIR_GAP]
+        v[29] = x[ci, X_PAIR_REVERSE]
+        v[30] = x[ci, X_PAIR_LONGEST_TRACT]
+        v[31] = x[ci, X_PANEL_MASS]
+        v[32] = x[ci, X_PANEL_HET]
+        v[33] = x[ci, X_PANEL_UNEXPLAINED]
+        v[34] = x[ci, X_PANEL_ERROR]
+        v[35] = x[ci, X_PAIR_NOVELTY]
+        v[36] = x[ci, X_PAIR_EXCHANGE_DIFF]
+        v[37] = x[ci, X_OPPORTUNITY]
+        v[38] = x[ci, X_COPARENT_CONFLICT]
+        v[39] = x[ci, X_COPARENT_VOTE]
+        c40 = max(0.0, x[ci, X_PAIR_FAMILY_VOTES])
+        v[40] = c40 / (c40 + CORROB_SCALE)
+        v[41] = x[ci, X_PAIR_MIN_NOVELTY]
+        v[42] = x[ci, X_PANEL_MEAN_NOVELTY]
+        v[43] = x[ci, X_SINGLE_ERROR]
+        v[44] = x[ci, X_SINGLE_TRACT]
+        v[45] = x[ci, X_SINGLE_IDENTICAL]
+        v[46] = x[ci, X_SINGLE_EXPOSED]
+        v[47] = x[ci, X_SINGLE_EXCHANGES]
+        v[48] = x[ci, X_SINGLE_REV_EXCHANGES]
+        v[49] = x[ci, X_SINGLE_CHANGE_DIFF]
+        v[50] = x[ci, X_SINGLE_CHANGE_RATIO]
+        c51 = max(0.0, x[ci, X_SINGLE_FAMILY_VOTES])
+        v[51] = c51 / (c51 + CORROB_SCALE)
+        v[52] = x[ci, X_SINGLE_SCORE]
+        v[53] = x[ci, X_SINGLE_RUNNER]
+        v[54] = x[ci, X_SINGLE_REVERSE_SCORE]
+        v[55] = x[ci, X_SINGLE_EXCHANGE_DIFF]
+        v[56] = h / (h + H_SCALE)
+        v[57] = f[ci]
+        v[58] = f[a]
+        v[59] = R[a]
+        v[60] = maxf
+        v[61] = pair[a]
+        v[62] = single[a]
+        v[63] = pair[ci]
+        v[64] = single[ci]
+        v[65] = depth[a]
+        v[66] = depth[ci]
+        c67 = max(0.0, off[a])
+        v[67] = c67 / (c67 + CORROB_SCALE)
+        c68 = max(0.0, solo[a])
+        v[68] = c68 / (c68 + CORROB_SCALE)
+        v[69] = avg
+        v[70] = co[ci, CO_RESIDUAL]
+        v[71] = co[ci, CO_CALLABLE]
+        v[72] = s[ci, 0]
+        v[73] = s[ci, 1]
+        v[74] = s[ci, 2]
+        v[75] = 1.0 if (a == p[ci, 0] or a == p[ci, 1] or x[ci, X_SINGLE_IN_BEST_PAIR] > 0.0) else 0.0
         sp = cached_spread[ci] if cached_spread[ci] >= 0 else spread(r, ends, ci, a, e)
-        v[80] = sp / denom_b
+        v[76] = sp / denom_b
     return w, avail
 
 
@@ -608,18 +656,18 @@ def _linkscore_core(
         # flat donor candidates and incompatible observations.
         val = predict_one(q, base, trees)
         obs = 2.0 * math.log(0.02 - math.expm1(-(q[0] * b) / 230.0))
-        opp = 2.0 * math.log(0.02 - math.expm1(-q[39] / 4.0))
+        opp = 2.0 * math.log(0.02 - math.expm1(-q[37] / 4.0))
         # A plausible exact singleton helps orient the dyad even
         # when exclusion of the second donor is still uncertain.
-        direction = -2.0 * math.expm1(-q[78] / 0.05)
+        direction = -2.0 * math.expm1(-q[74] / 0.05)
         # A compatible second candidate can be the real parent of a
         # child whose apparent donor is a more distant ancestor.
-        rival = math.exp(-3.0 * q[69] - q[74] / 0.025)
+        rival = math.exp(-3.0 * q[65] - q[70] / 0.025)
         recurrence = -math.expm1(-(((children[a] + solo[a]) / 2.0) ** 2))
-        mixed = -math.expm1(-((q[73] / 0.17) ** 2))
-        usable = math.exp(-60.0 * q[45]) / (1.0 + (q[64] / 0.08) ** 2)
+        mixed = -math.expm1(-((q[69] / 0.17) ** 2))
+        usable = math.exp(-60.0 * q[43]) / (1.0 + (q[60] / 0.08) ** 2)
         evidence_v = visibility * (3.0 + 2.0 * recurrence * usable * diffuse * mixed)
-        out[c] = np.exp2(val + obs + opp - 3.0 * q[64] - 120.0 * q[45] + direction - rival + evidence_v - 5.0)
+        out[c] = np.exp2(val + obs + opp - 3.0 * q[60] - 120.0 * q[43] + direction - rival + evidence_v - 5.0)
     return out
 
 
@@ -683,9 +731,9 @@ def _assemble_core(
             continue
         if rank0_dir[c] > -100.0:
             direct[c] = np.exp2(rank0_dir[c] - 3.0)
-        if v[c, 98] > 0 and v[c, 70] > 0:
-            strength = predict_one(v[c, :98], b3, t3)
-            evidence_v = -math.expm1(-v[c, 70] / 0.008)
+        if v[c, 91] > 0 and v[c, 67] > 0:
+            strength = predict_one(v[c, :91], b3, t3)
+            evidence_v = -math.expm1(-v[c, 67] / 0.008)
             sib[c] = np.exp2(strength - 5.0) * evidence_v
     qd = estimate(direct, curves[4])
     qs = estimate(sib, curves[5])
@@ -817,10 +865,19 @@ def _assessment_core(x, p, d, h, b, f, r, co, raw, ends, curves, model, lp, er, 
                 edges_for_ls[ci, 1] = -1
         scores_for_ls = scores.copy()
         scores_for_ls[:, KIND_ZERO] = original
-        cs_none = np.full(n, -1, np.int64)
+        # Only affected KIND_PARTIAL parents are read from new_link below; leave unaffected
+        # entries at 0 (and mark has_tr_ls True) so _descriptors_cached skips spread() and
+        # metrics() for them instead of recomputing all N samples.
+        cs_none = np.zeros(n, np.int64)
+        has_tr_ls = has_tr.copy()
+        for ci in range(n):
+            if affected[ci]:
+                cs_none[ci] = -1
+            else:
+                has_tr_ls[ci] = True
         b1, t1, _b2, _t2, _b3, _t3 = extras
         new_link = _linkscore_core(
-            x, p, d, h, b, f, r, raw, ends, co, scores_for_ls, edges_for_ls, b1, t1, lp, er, tr, has_tr, cs_none
+            x, p, d, h, b, f, r, raw, ends, co, scores_for_ls, edges_for_ls, b1, t1, lp, er, tr, has_tr_ls, cs_none
         )
         new_r_part = estimate(new_link, curves[3])
         private, unexplained, sharing, _depth = exp

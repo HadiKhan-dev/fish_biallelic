@@ -26,6 +26,7 @@ the ascent (keep-current, a stated prior: termination "tied_flips" / "tied_exact
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable
 from typing import cast
 
@@ -36,7 +37,15 @@ from scipy.special import expit
 from ...contracts.selection import PathFit
 from ...core.ties import TieCensus, census, fixed_policy
 from .objective import ContextFounders, edit_ball_code, regularizer
-from .parameters import EXACT_FIRST_UPDATE_MAX_K, FLIP_TIE, FREQ_TAIL_COUNTS_GAIN, PathSearchParameters
+from .parameters import (
+    EXACT_FIRST_UPDATE_MAX_K,
+    FLIP_TIE,
+    FREQ_TAIL_COUNTS_GAIN,
+    SNAP_MAX_ITERATIONS,
+    TIED_MOVE_MAX_CANDIDATES,
+    TRAJECTORY_SELECTION_CAP,
+    PathSearchParameters,
+)
 from ..shared.copying_model import COUNTS, EXACT, FLIPS, PathState, PathWorkspace, PreparedBlock, WorkspaceBuffers
 
 __all__ = [
@@ -71,7 +80,11 @@ def _tied_move(panel, frequencies, moves, workspace, objective, tolerance=1e-6):
     independent or unobserved prior flips across founders with f != 0.5), test flipping the entire
     tie class simultaneously (row-permutation invariant) and accept if it avoids row collisions and
     improves strictly over every single tied move; otherwise return None (mutually-exclusive tie:
-    keep-current)."""
+    keep-current). When ``len(moves) > min(len(panel), TIED_MOVE_MAX_CANDIDATES)`` (a massive simultaneous
+    tie across founders or exact-escape cells), return None immediately to keep-current symmetrically in O(1)
+    instead of running O(K) or O(K L) HMM evaluations."""
+    if len(moves) > min(len(panel), TIED_MOVE_MAX_CANDIDATES):
+        return None
     candidates = []
     for founder, changed in moves:
         trial = panel.copy()
@@ -360,6 +373,61 @@ def _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace
     return None
 
 
+def _best_snap_move(panel: NDArray[np.int64], tied_mask: NDArray[np.bool_], *, reverse: bool) -> tuple[int, int]:
+    """Exact (row, site) in ``tied_mask`` whose single-bit flip yields the lexicographically smallest (largest under
+    ``reverse=True``) canonically sorted panel.
+
+    For any fixed row ``k`` with distinct binary rows ``S``, if ``X < Y`` then inserting ``X`` into ``S \\ {S[k]}``
+    gives a strictly smaller sorted panel than inserting ``Y``. Every ``1 -> 0`` flip strictly decreases the sorted
+    panel and every ``0 -> 1`` flip strictly increases it, so at most one candidate per row can win (smallest tied
+    site in the preferred flip direction if any exists, else largest tied site in the opposite direction). Reduces
+    comparison from ``O(K^2 L^2 log K)`` to ``O(K^2 L)`` with identical output."""
+    rows, length = panel.shape
+    if int(panel.min()) < 0 or int(panel.max()) > 1:
+        best_key: bytes | None = None
+        best_move: tuple[int, int] = (0, 0)
+        for k, site in zip(*np.nonzero(tied_mask), strict=True):
+            ki, si = int(k), int(site)
+            panel[ki, si] = 1 - panel[ki, si]
+            key = panel[canonical_order(panel)].tobytes()
+            panel[ki, si] = 1 - panel[ki, si]
+            if best_key is None or (key > best_key if reverse else key < best_key):
+                best_key, best_move = key, (ki, si)
+        return best_move
+    prefer_val = 0 if reverse else 1
+    pref = tied_mask & (panel == prefer_val)
+    cands: list[tuple[int, int]] = []
+    if pref.any():
+        for k in np.flatnonzero(pref.any(axis=1)):
+            ki = int(k)
+            cands.append((ki, int(np.argmax(pref[ki]))))
+    else:
+        for k in np.flatnonzero(tied_mask.any(axis=1)):
+            ki = int(k)
+            cands.append((ki, length - 1 - int(np.argmax(tied_mask[ki, ::-1]))))
+    if len(cands) == 1:
+        return cands[0]
+    row_keys = [row.tobytes() for row in np.packbits(panel == 1, axis=1)]
+    order = sorted(range(rows), key=row_keys.__getitem__)
+    sorted_keys = [row_keys[r] for r in order]
+    pos_of = [0] * rows
+    for pos, r in enumerate(order):
+        pos_of[r] = pos
+    best_packed: bytes | None = None
+    best_pair = cands[0]
+    for ki, si in cands:
+        buf = bytearray(row_keys[ki])
+        buf[si >> 3] ^= 1 << (7 - (si & 7))
+        fkey = bytes(buf)
+        pk = pos_of[ki]
+        rem = sorted_keys[:pk] + sorted_keys[pk + 1 :]
+        ins = bisect.bisect_left(rem, fkey)
+        cand_key = b"".join((*rem[:ins], fkey, *rem[ins:]))
+        if best_packed is None or (cand_key > best_packed if reverse else cand_key < best_packed):
+            best_packed, best_pair = cand_key, (ki, si)
+    return best_pair
+
+
 def _context_snaps(
     panel, frequencies, score, workspace, context, selection, search_config, *, reverse: bool = False
 ):
@@ -394,43 +462,78 @@ def _context_snaps(
     snaps = tied_steps = 0
     rows, length = panel.shape
     backstop = search_config.update_backstop(rows, length)
+    snap_limit = min(backstop, SNAP_MAX_ITERATIONS)
+    refit_remaining = backstop
     refitted = True  # the incoming frequencies are the fit's own
 
     def refit(panel, frequencies, score):
-        return refit_frequencies(
+        nonlocal refit_remaining
+        if refit_remaining <= 0:
+            return frequencies, score, selection(panel, frequencies, score), 0
+        frequencies, score, new_value, accepted = refit_frequencies(
             panel,
             frequencies,
             score,
             lambda f, s, panel=panel: selection(panel, f, s),
             workspace,
             search_config.tolerance,
-            backstop,
+            refit_remaining,
         )
+        refit_remaining -= accepted
+        return frequencies, score, new_value, accepted
 
-    for _ in range(backstop):
+    pair_dist: np.ndarray | None = None
+    pair_xor: np.ndarray | None = None
+    is_binary = rows == 0 or length == 0 or (int(panel.min()) >= 0 and int(panel.max()) <= 1)
+    for _ in range(snap_limit):
         # A snap edits a row that a context founder claims: in the matching that bounds its gain the row stays
         # claimed, so its own (free-row) code is not part of the description and the founder prior's change
         # cancels. The bound is the exact data gain plus the edit-code saving (acceptance is by the exact objective).
         exact = workspace.state(panel, frequencies, EXACT)["data_conditional_flip_gains"]
         distance = context._columns(panel)
         # Flips making two rows equal: row pairs at Hamming distance one, at their differing site.
-        collide = set()
-        for a in range(rows):
-            for b in range(a + 1, rows):
-                differ = np.flatnonzero(panel[a] != panel[b])
-                if len(differ) == 1:
-                    collide.add((a, int(differ[0])))
-                    collide.add((b, int(differ[0])))
-        proposals = []
+        best_saving = np.full((rows, length), -np.inf, dtype=np.float64)
         for f, k in context.matched(panel):
             n, d = int(context.n_called[f]), int(distance[f, k])
             if d <= 0:
                 continue
             saving = edit_ball_code(n, d) - edit_ball_code(n, d - 1)
-            for site in np.flatnonzero(context.called[f] & (context.founders[f] != panel[k])):
-                if (k, int(site)) not in collide:
-                    proposals.append((float(exact[k, site]) + saving, k, int(site)))
-        top = max((bound for bound, _, _ in proposals), default=-np.inf)
+            diff = context.called[f] & (context.founders[f] != panel[k])
+            if diff.any():
+                row_sav = best_saving[k]
+                row_sav[diff & (saving > row_sav)] = saving
+        if rows > 1 and length > 0 and np.any(best_saving > -np.inf):
+            if is_binary:
+                if pair_dist is None or pair_xor is None:
+                    pair_dist = np.zeros((rows, rows), dtype=np.int64)
+                    pair_xor = np.zeros((rows, rows), dtype=np.int64)
+                    for a in range(rows - 1):
+                        for b in range(a + 1, rows):
+                            diff_sites = np.flatnonzero(panel[a] != panel[b])
+                            d_ab = len(diff_sites)
+                            pair_dist[a, b] = pair_dist[b, a] = d_ab
+                            if d_ab:
+                                xv = int(np.bitwise_xor.reduce(diff_sites))
+                                pair_xor[a, b] = pair_xor[b, a] = xv
+                ha, hb = np.nonzero(pair_dist == 1)
+                if len(ha):
+                    best_saving[ha, pair_xor[ha, hb]] = -np.inf
+            else:
+                for a in range(rows):
+                    for b in range(a + 1, rows):
+                        differ = np.flatnonzero(panel[a] != panel[b])
+                        if len(differ) == 1:
+                            site_c = int(differ[0])
+                            best_saving[a, site_c] = -np.inf
+                            best_saving[b, site_c] = -np.inf
+        valid = best_saving > -np.inf
+        if valid.any():
+            bounds = np.full((rows, length), -np.inf, dtype=np.float64)
+            bounds[valid] = exact[valid] + best_saving[valid]
+            top = float(bounds.max())
+        else:
+            bounds = best_saving
+            top = -np.inf
         if not top > tolerance:
             if refitted:
                 break
@@ -439,22 +542,19 @@ def _context_snaps(
             if not accepted:
                 break  # the same frequencies: the same proposals
             continue
+        vk, vs = np.nonzero(valid)
+        proposals = [(float(bounds[int(ki), int(si)]), int(ki), int(si)) for ki, si in zip(vk, vs, strict=True)]
         batch = _batch_snaps(panel, frequencies, proposals, top, value, tolerance, workspace, selection)
         if batch is not None:
             panel, score, value, flipped = batch
             snaps += flipped
             refitted = False
+            pair_dist = pair_xor = None
             continue
-        # Stream the tie class: keep only its canonically smallest trial panel (one candidate panel in memory).
-        members, best_key, best_move = 0, None, None
-        for bound, k, site in proposals:
-            if bound >= top - tolerance:
-                panel[k, site] = 1 - panel[k, site]
-                key = panel[canonical_order(panel)].tobytes()
-                panel[k, site] = 1 - panel[k, site]
-                members += 1
-                if best_key is None or (key > best_key if snap_reverse else key < best_key):
-                    best_key, best_move = key, (k, site)
+        # Select the exact tie-class winner in O(K^2 L) without calling canonical_order per proposal.
+        tied_mask = valid & (bounds >= top - tolerance)
+        members = int(np.count_nonzero(tied_mask))
+        best_move = _best_snap_move(panel, tied_mask, reverse=snap_reverse)
         tied_steps += int(members > 1)
         trial = panel.copy()
         trial[best_move] = 1 - trial[best_move]
@@ -462,6 +562,15 @@ def _context_snaps(
         trial_value = selection(trial, frequencies, trial_score)
         if not trial_value > value:
             break  # the bound guarantees a rise; stop at numerical noise
+        if pair_dist is not None and pair_xor is not None:
+            bk, bs = best_move
+            delta = np.where(panel[:, bs] == panel[bk, bs], 1, -1)
+            pair_dist[bk, :] += delta
+            pair_dist[:, bk] += delta
+            pair_dist[bk, bk] = 0
+            pair_xor[bk, :] ^= bs
+            pair_xor[:, bk] ^= bs
+            pair_xor[bk, bk] = 0
         panel, score, value = trial, trial_score, trial_value
         snaps += 1
         refitted = False
@@ -505,6 +614,7 @@ def fit_fixed(
     score = workspace.state(panel, frequencies, COUNTS)["log_likelihood"]
     objective = score + regularizer(panel, frequencies, site_frequency=prepared.site_frequency)
     best = None
+    panel_changes = 0
     if selection is not None:
         best = (selection(panel, frequencies, score), panel.copy(), frequencies.copy(), score, -1)
     converged = False
@@ -549,7 +659,8 @@ def fit_fixed(
                                 trial_objective,
                             )
                             gem = True
-                            if best is not None:
+                            panel_changes += 1
+                            if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
                                 assert selection is not None  # The best record exists only with this objective.
                                 value = selection(panel, frequencies, score)
                                 if value > best[0]:
@@ -597,7 +708,8 @@ def fit_fixed(
                 assert trial_score is not None  # Each accepted/tied trial carries its COUNTS score.
                 panel, score = trial, trial_score
                 objective = trial_score + regularizer(trial, frequencies, site_frequency=prepared.site_frequency)
-                if best is not None:
+                panel_changes += 1
+                if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
                     assert selection is not None  # The best record exists only with this objective.
                     value = selection(panel, frequencies, score)
                     if value > best[0]:
@@ -616,7 +728,7 @@ def fit_fixed(
         if trial_objective >= objective - tolerance:
             frequency_gain = trial_objective - objective
             frequencies, score, objective = trial_frequencies, trial_score, trial_objective
-            if best is not None:
+            if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
                 assert selection is not None  # The best record exists only with this objective.
                 value = selection(panel, frequencies, score)
                 if value > best[0]:
@@ -655,6 +767,10 @@ def fit_fixed(
             founder, site = np.unravel_index(int(cells[0]), exact.shape)
             changed = np.zeros(panel.shape[1], dtype=bool)
             changed[site] = True
+        elif len(cells) > min(len(panel), TIED_MOVE_MAX_CANDIDATES):
+            converged = True
+            termination = "tied_exact_flips"
+            break
         else:
             moves = []
             for cell in cells:
@@ -681,7 +797,8 @@ def fit_fixed(
         assert trial_score is not None  # Each accepted/tied trial carries its COUNTS score.
         panel, score = trial, trial_score
         objective = trial_score + regularizer(trial, frequencies, site_frequency=prepared.site_frequency)
-        if best is not None:
+        panel_changes += 1
+        if best is not None and panel_changes <= TRAJECTORY_SELECTION_CAP:
             assert selection is not None  # The best record exists only with this objective.
             value = selection(panel, frequencies, score)
             if value > best[0]:

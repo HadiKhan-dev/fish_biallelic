@@ -5,6 +5,8 @@ Method: docs/methods/relatedness.md.
 
 from __future__ import annotations
 
+import heapq
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -119,42 +121,240 @@ def _agglomeration_entries(part: _Partition, first, second, gain, screen):
     gain.put(first, second, entry)
 
 
+class _BandNode:
+    """AVL node keyed by ``(gain, f, g, vf, vg)`` caching the subtree's best canonical ``(pair_key, -f, -g)``."""
+
+    __slots__ = ("v", "f", "g", "vf", "vg", "key", "rank", "best", "left", "right", "height")
+
+    def __init__(self, v: float, f: int, g: int, vf: int, vg: int, rank):
+        self.v = v
+        self.f = f
+        self.g = g
+        self.vf = vf
+        self.vg = vg
+        self.key = (v, f, g, vf, vg)
+        self.rank = rank
+        self.best: _BandNode = self
+        self.left: _BandNode | None = None
+        self.right: _BandNode | None = None
+        self.height = 1
+
+
+def _band_pull(node: _BandNode) -> None:
+    left = node.left
+    right = node.right
+    lh = left.height if left is not None else 0
+    rh = right.height if right is not None else 0
+    node.height = (lh if lh >= rh else rh) + 1
+    best = node
+    if left is not None and left.best.rank > best.rank:
+        best = left.best
+    if right is not None and right.best.rank > best.rank:
+        best = right.best
+    node.best = best
+
+
+def _band_rot_left(a: _BandNode) -> _BandNode:
+    b = a.right
+    assert b is not None
+    a.right = b.left
+    b.left = a
+    _band_pull(a)
+    _band_pull(b)
+    return b
+
+
+def _band_rot_right(a: _BandNode) -> _BandNode:
+    b = a.left
+    assert b is not None
+    a.left = b.right
+    b.right = a
+    _band_pull(a)
+    _band_pull(b)
+    return b
+
+
+def _band_rebalance(node: _BandNode) -> _BandNode:
+    _band_pull(node)
+    left = node.left
+    right = node.right
+    lh = left.height if left is not None else 0
+    rh = right.height if right is not None else 0
+    if left is not None and lh - rh > 1:
+        llh = left.left.height if left.left is not None else 0
+        lrh = left.right.height if left.right is not None else 0
+        if lrh > llh:
+            node.left = _band_rot_left(left)
+        return _band_rot_right(node)
+    if right is not None and rh - lh > 1:
+        rlh = right.left.height if right.left is not None else 0
+        rrh = right.right.height if right.right is not None else 0
+        if rlh > rrh:
+            node.right = _band_rot_right(right)
+        return _band_rot_left(node)
+    return node
+
+
+def _band_insert(root: _BandNode | None, node: _BandNode) -> _BandNode:
+    if root is None:
+        return node
+    path: list[tuple[_BandNode, bool]] = []
+    cur: _BandNode | None = root
+    nk = node.key
+    while cur is not None:
+        go_left = nk < cur.key
+        path.append((cur, go_left))
+        cur = cur.left if go_left else cur.right
+    repl: _BandNode = node
+    while path:
+        parent, went_left = path.pop()
+        if went_left:
+            parent.left = repl
+        else:
+            parent.right = repl
+        repl = _band_rebalance(parent)
+    return repl
+
+
+def _band_delete(root: _BandNode | None, key) -> _BandNode | None:
+    path: list[tuple[_BandNode, bool]] = []
+    cur = root
+    while cur is not None and cur.key != key:
+        go_left = key < cur.key
+        path.append((cur, go_left))
+        cur = cur.left if go_left else cur.right
+    if cur is None:
+        return root
+    if cur.left is None or cur.right is None:
+        repl: _BandNode | None = cur.left if cur.left is not None else cur.right
+    else:
+        succ_path: list[_BandNode] = []
+        succ = cur.right
+        while succ.left is not None:
+            succ_path.append(succ)
+            succ = succ.left
+        if succ_path:
+            succ_path[-1].left = succ.right
+            for i in range(len(succ_path) - 1, 0, -1):
+                succ_path[i - 1].left = _band_rebalance(succ_path[i])
+            succ.right = _band_rebalance(succ_path[0])
+        succ.left = cur.left
+        repl = _band_rebalance(succ)
+    while path:
+        parent, went_left = path.pop()
+        if went_left:
+            parent.left = repl
+        else:
+            parent.right = repl
+        repl = _band_rebalance(parent)
+    return repl
+
+
+def _band_max(root: _BandNode) -> _BandNode:
+    cur = root
+    while cur.right is not None:
+        cur = cur.right
+    return cur
+
+
+def _band_suffix_best(root: _BandNode | None, bound: float) -> _BandNode | None:
+    best: _BandNode | None = None
+    cur = root
+    while cur is not None:
+        if cur.v >= bound:
+            if best is None or cur.rank > best.rank:
+                best = cur
+            right = cur.right
+            if right is not None and right.best.rank > best.rank:
+                best = right.best
+            cur = cur.left
+        else:
+            cur = cur.right
+    return best
+
+
 def _agglomerate_loop(part: _Partition, gain: _PairGains, update_merged) -> None:
-    """Shared greedy merge loop over packed upper-triangle ``gain`` with incremental ``rowmax`` maintenance."""
+    """Shared greedy merge loop over packed upper-triangle ``gain`` using a lazy max-heap plus an AVL suffix tree
+    over pulled pairs (each active pair is moved from ``rest_heap`` into the tree at most once; exact, O(N^2 log N)
+    time and O(N^2) RAM even when merge gains oscillate)."""
     N = part.N
     tol = part.parameters.gain_tolerance
-    rowmax = np.asarray([gain.maximum(f) for f in range(N)], dtype=np.float64)
+    pos = np.flatnonzero(gain.values > tol)
+    if not len(pos):
+        return
+    alive = [False] * N
+    for fi in part.live():
+        alive[int(fi)] = True
+    ver = [0] * N
+    f_arr = np.searchsorted(gain.offset[1:], pos, side="right")
+    g_arr = f_arr + 1 + pos - gain.offset[f_arr]
+    rest_heap: list[tuple[float, int, int, int, int]] = [
+        (-v, fi, 0, gi, 0)
+        for v, fi, gi in zip(gain.values[pos].tolist(), f_arr.tolist(), g_arr.tolist(), strict=True)
+        if alive[fi] and alive[gi]
+    ]
+    heapq.heapify(rest_heap)
+    band_root: _BandNode | None = None
     while True:
-        maximum = float(rowmax.max(initial=-np.inf))
+        while band_root is not None:
+            hi_node = _band_max(band_root)
+            if alive[hi_node.f] and alive[hi_node.g] and hi_node.vf == ver[hi_node.f] and hi_node.vg == ver[hi_node.g]:
+                break
+            band_root = _band_delete(band_root, hi_node.key)
+        while rest_heap:
+            _, rf, rvf, rg, rvg = rest_heap[0]
+            if alive[rf] and alive[rg] and rvf == ver[rf] and rvg == ver[rg]:
+                break
+            heapq.heappop(rest_heap)
+        if band_root is None and not rest_heap:
+            break
+        top_band = _band_max(band_root).v if band_root is not None else -np.inf
+        top_rest = -rest_heap[0][0] if rest_heap else -np.inf
+        maximum = top_band if top_band >= top_rest else top_rest
         if maximum <= tol:
             break
         bound = maximum - tol
-        tied: list[tuple[int, int]] = []
-        for r in np.flatnonzero(rowmax >= bound):
-            row = gain.row(r)
-            tied.extend((int(r), int(r + 1 + c)) for c in np.flatnonzero((row > tol) & (row >= bound)))
-        f, g = tied[0] if len(tied) == 1 else max(tied, key=lambda pair: part.pair_key(*pair))
+        pulled: list[tuple[float, int, int, int, int]] = []
+        while rest_heap and -rest_heap[0][0] >= bound:
+            item = heapq.heappop(rest_heap)
+            _, rf, rvf, rg, rvg = item
+            if alive[rf] and alive[rg] and rvf == ver[rf] and rvg == ver[rg]:
+                pulled.append(item)
+        if band_root is None and len(pulled) == 1:
+            _, f, _, g, _ = pulled[0]
+        else:
+            for nv, rf, rvf, rg, rvg in pulled:
+                band_root = _band_insert(band_root, _BandNode(-nv, rf, rg, rvf, rvg, (part.pair_key(rf, rg), -rf, -rg)))
+            f = g = -1
+            while band_root is not None:
+                win = _band_suffix_best(band_root, bound)
+                if win is None:
+                    break
+                band_root = _band_delete(band_root, win.key)
+                if alive[win.f] and alive[win.g] and win.vf == ver[win.f] and win.vg == ver[win.g]:
+                    f, g = win.f, win.g
+                    break
+            if f < 0:
+                break
         thread_count(part.threads)
         part.merge(f, g, np.array([-1, -1]))
-        # family g is gone: rows whose maximum was in column g are scanned again
-        previous = np.arange(g, dtype=np.int64)
-        column = gain.get(previous, g)
+        alive[g] = False
+        ver[f] += 1
+        ver[g] += 1
         gain.row(g)[:] = -np.inf
-        gain.put(previous, g, -np.inf)
-        recount = set(previous[(column == rowmax[:g]) & (column > -np.inf)].tolist()) | {f, g}
+        if g > 0:
+            gain.put(np.arange(g, dtype=np.int64), g, -np.inf)
         others = np.asarray([h for h in part.live() if h != f], dtype=np.int64)
         if not len(others):
             break
-        below = others[others < f]  # their entries (h, f) lie in column f
-        before = gain.get(below, f)
         low, high = np.minimum(others, f), np.maximum(others, f)
         update_merged(f, others, low, high)
-        after = gain.get(below, f)
-        rise = after > rowmax[below]
-        rowmax[below[rise]] = after[rise]
-        recount |= set(below[(before == rowmax[below]) & (after < before) & (before > -np.inf)].tolist())
-        for row_index in recount:
-            rowmax[row_index] = gain.maximum(row_index)
+        updated = gain.get(low, high)
+        good = np.flatnonzero(updated > tol)
+        if len(good):
+            vf_cur = ver[f]
+            for li, hi_i, v in zip(low[good].tolist(), high[good].tolist(), updated[good].tolist(), strict=True):
+                heapq.heappush(rest_heap, (-v, li, vf_cur if li == f else ver[li], hi_i, vf_cur if hi_i == f else ver[hi_i]))
 
 
 def _agglomerate(part: _Partition):
@@ -223,7 +423,7 @@ def _agglomerate_classes(part: _Partition):
     _agglomerate_loop(part, gain, _update_classed)
 
 
-def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool):
+def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool, *, excluded: set[int] | None = None):
     """(gain, target) of filling family f's free slot k with sample p on the current partition: for a member, p
     first moves to its best other placement (target; -1 a new family). None when the offer no longer applies."""
     other = int(part.slots[f][1 - k])
@@ -231,12 +431,15 @@ def _offer_gain(part: _Partition, f: int, k: int, p: int, member: bool):
         if part.of[p] != f or len(part.members[f]) < 2:
             return None
         rest = part.member_parent(f)[p]
-        # Exclude families descending from the remaining members of f so placing p as parent of f stays acyclic (A10-B07).
-        exclude = {int(f)}
-        for m in part.members[f]:
-            if m != p:
-                exclude.update(part.blocked_for(int(m)))
-        out_gain, target = part.best_placement(p, exclude=tuple(sorted(exclude)))
+        # Exclude families descending from members[f] \ {p} so placing p as parent of f stays acyclic (A10-B07).
+        # targets(p, exclude) also removes blocked_for(p), so unioning blocked_for over all members[f] (a single
+        # O(N) traversal independent of p) yields the exact same candidate set.
+        if excluded is None:
+            exclude = part.blocked_for_any(part.members[f])
+            exclude.add(int(f))
+        else:
+            exclude = excluded
+        out_gain, target = part.best_placement(p, exclude=exclude)
         return (rest - part.ll[f]) + (out_gain - part.leave_gain(p)), target
     if part.of[p] == f:
         return None
@@ -284,8 +487,10 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
             p = _top(gains, part.evidence_rank, part.parameters.gain_tolerance)
             offers.append((float(gains[p]), int(f), k, p, False))
         if len(part.members[f]) >= 2:
+            excluded = part.blocked_for_any(part.members[f])
+            excluded.add(int(f))
             for p in part.members[f]:
-                gain, _ = _offer_gain(part, int(f), k, p, True)
+                gain, _ = _offer_gain(part, int(f), k, p, True, excluded=excluded)
                 offers.append((float(gain), int(f), k, p, True))
     family_key = {int(f): part.key(f) for f in part.live()}
     offers = _ranked(
@@ -294,12 +499,24 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
         key=lambda offer: (part.evidence_rank[offer[3]], family_key[offer[1]]),
     )
     changed, used_f, used_p = 0, set(), set()
+    excl_clock = -1
+    excl_cache: dict[int, set[int]] = {}
     for ranked, f, k, p, member in offers:
         if ranked <= penalty or f in used_f or p in used_p or not part.members[f]:
             continue
         if part.slots[f][k] != -1 or p in part.slots[f]:
             continue
-        current = _offer_gain(part, f, k, p, member)
+        excluded = None
+        if member:
+            if excl_clock != part.clock:
+                excl_cache.clear()
+                excl_clock = part.clock
+            excluded = excl_cache.get(f)
+            if excluded is None:
+                excluded = part.blocked_for_any(part.members[f])
+                excluded.add(int(f))
+                excl_cache[f] = excluded
+        current = _offer_gain(part, f, k, p, member, excluded=excluded)
         if current is None or not current[0] > penalty:
             continue
         undo = None
@@ -320,6 +537,52 @@ def _assign_parents(part: _Partition, penalty: float, keep_versions=()) -> int:
     return changed
 
 
+_EMPTY_SET: frozenset[int] = frozenset()
+
+
+def _pick_sparse_move(part: _Partition, candidates: np.ndarray, cand_fams: list[list[int]], leave: np.ndarray, tol: float):
+    """Select the winning ``(sample, target)`` among screened ``candidates`` and their near-best family lists."""
+    pair_fams: list[int] = []
+    pair_samples: list[int] = []
+    cand_list = candidates.tolist()
+    for c, fams in zip(cand_list, cand_fams, strict=True):
+        if fams:
+            pair_fams.extend(fams)
+            pair_samples.extend([c] * len(fams))
+    if pair_fams:
+        part.sync_pairs(pair_fams, pair_samples)
+    n_cand = len(cand_list)
+    eligible = np.full(n_cand, -np.inf, dtype=np.float64)
+    targets = np.full(n_cand, -1, dtype=np.int64)
+    solo = part.solo
+    join = part.join
+    for ci, (c, fams) in enumerate(zip(cand_list, cand_fams, strict=True)):
+        sc = float(solo[c])
+        if not fams:
+            tgt, best_join = -1, sc
+        else:
+            vals = [float(join[g, c]) for g in fams]
+            mx = max(vals)
+            best = sc if sc >= mx else mx
+            if sc >= best - tol:
+                tgt, best_join = -1, sc
+            else:
+                cut = best - tol
+                tied_idx = [m for m, v in enumerate(vals) if v >= cut]
+                m = tied_idx[0] if len(tied_idx) == 1 else max(
+                    tied_idx, key=lambda idx: (part.key(fams[idx]), -fams[idx])
+                )
+                tgt, best_join = fams[m], vals[m]
+        val = float(leave[c]) + best_join
+        if val > tol:
+            eligible[ci] = val
+            targets[ci] = tgt
+    if not np.isfinite(eligible).any():
+        return None
+    j = _top(eligible, part.evidence_rank[candidates], tol)
+    return int(cand_list[j]), int(targets[j])
+
+
 def _moves(part: _Partition) -> int:
     """Best-improvement single-sample moves: repeatedly the one move with the largest gain over all
     samples, each sample to its best valid placement (another family, or a new one-member family), at most N moves per
@@ -328,65 +591,145 @@ def _moves(part: _Partition) -> int:
 
     Every sample's leave gain is kept exactly, and its join gains as the screen's estimates (_Partition.estimate,
     within their error bound of the exact gains): a move changes only its two families, so only their rows are
-    estimated again. The estimates bound each sample's best gain; the samples that may hold the largest gain (or tie
-    with it), and their placements that may be their best (or tie with it), are evaluated exactly, and the move is
-    chosen among them by the rule above, as from the exact gains of every sample and placement. The selected move is
-    scored again on the current partition before it is applied, so each applied move raises the objective by more
-    than the tolerance."""
+    estimated again. After the first move, per-sample lazy max-heaps avoid scanning the full (N, F) estimate matrix
+    on every move, preserving exact candidate selection in O(N^2 log F) instead of O(N^2 F)."""
     N = part.N
-    everyone = part.everyone
+    if N <= 0:
+        return 0
+    tol = part.parameters.gain_tolerance
+    solo = part.solo
+    of = part.of
+    max_abs_solo = float(np.abs(solo).max())
+    thread_count(part.threads)
+    live = part.live()
+    part.sync_estimates(live)
+    part.sync_leave(part.everyone)
+    leave = part.leave
+
+    heaps: list[list[tuple[float, int, int]]] | None = None
+    is_live = np.zeros(N, dtype=np.bool_)
+    fam_ver = np.zeros(N, dtype=np.int64)
+    fam_max_abs = np.zeros(N, dtype=np.float64)
+    blocked_set: list[set[int] | frozenset[int]] = [_EMPTY_SET for _ in range(N)]
+    blocked_valid = np.zeros(N, dtype=np.bool_)
+    deferred_blocked: list[list[int]] = [[] for _ in range(N)]
+    top_est = np.empty(N, dtype=np.float64)
+
+    def get_blocked(g: int) -> set[int] | frozenset[int]:
+        if blocked_valid[g]:
+            return blocked_set[g]
+        blocked_valid[g] = True
+        if part.slots[g, 0] < 0 and part.slots[g, 1] < 0:
+            blocked_set[g] = _EMPTY_SET
+        else:
+            blocked_set[g] = part.blocked(g)
+        return blocked_set[g]
+
+    def update_fam_max(g: int) -> None:
+        row = part.estimate[g]
+        fin = np.isfinite(row)
+        if part.members[g]:
+            fin[part.members[g]] = False
+        fam_max_abs[g] = float(np.abs(row[fin]).max()) if fin.any() else 0.0
+
+    def push_family(g: int) -> None:
+        assert heaps is not None
+        vg = int(fam_ver[g])
+        row = part.estimate[g]
+        fin = np.isfinite(row)
+        if part.members[g]:
+            fin[part.members[g]] = False
+        s_idx = np.flatnonzero(fin)
+        if len(s_idx):
+            for s, v in zip(s_idx.tolist(), row[s_idx].tolist(), strict=True):
+                heapq.heappush(heaps[s], (-v, g, vg))
+
     changed = 0
     for _ in range(N):
         thread_count(part.threads)
         live = part.live()
-        part.sync_estimates(live)
-        part.sync_leave(everyone)
-        leave = part.leave
-        estimate = part.estimate[live].T.copy()
-        excluded = part.of[:, None] == live[None, :]
-        for j, g in enumerate(live):
-            if (part.slots[g] >= 0).any():
-                excluded[list(part.blocked(g)), j] = True
-        estimate[excluded] = -np.inf
-        finite = estimate[np.isfinite(estimate)]
-        # one bound for every entry: join_error at the largest magnitudes of this partition
-        error = part.screen_error(
-            2 * np.abs(part.ll[live]).max() + np.abs(part.solo).max() + (np.abs(finite).max() if len(finite) else 0.0)
-        )
-        low = np.maximum(part.solo, (estimate - error).max(axis=1))  # each sample's best placement is at least this,
-        upper = leave + np.maximum(part.solo, (estimate + error).max(axis=1))  # its move gain at most this,
-        lower = leave + low - part.parameters.gain_tolerance  # and at least this
-        candidates = np.flatnonzero(
-            (upper >= lower.max() - part.parameters.gain_tolerance) & (upper > part.parameters.gain_tolerance)
-        )
+        if heaps is None:
+            estimate = part.estimate[live].T.copy()
+            excluded = of[:, None] == live[None, :]
+            for j, g in enumerate(live.tolist()):
+                blk = get_blocked(g)
+                if blk:
+                    excluded[list(blk), j] = True
+            estimate[excluded] = -np.inf
+            finite = estimate[np.isfinite(estimate)]
+            error = part.screen_error(
+                2 * float(np.abs(part.ll[live]).max()) + max_abs_solo + (float(np.abs(finite).max()) if len(finite) else 0.0)
+            )
+            top_est[:] = estimate.max(axis=1)
+        else:
+            max_est = float(fam_max_abs[live].max()) if len(live) else 0.0
+            error = part.screen_error(2 * float(np.abs(part.ll[live]).max()) + max_abs_solo + max_est)
+            for s in range(N):
+                h = heaps[s]
+                own_s = int(of[s])
+                top_v = -np.inf
+                while h:
+                    nv, gf, vg = h[0]
+                    if not is_live[gf] or vg != fam_ver[gf] or gf == own_s:
+                        heapq.heappop(h)
+                        continue
+                    if s in get_blocked(gf):
+                        heapq.heappop(h)
+                        deferred_blocked[gf].append(s)
+                        continue
+                    top_v = -nv
+                    break
+                top_est[s] = top_v
+
+        low = np.maximum(solo, top_est - error)
+        upper = leave + np.maximum(solo, top_est + error)
+        lower = leave + low - tol
+        candidates = np.flatnonzero((upper >= float(lower.max()) - tol) & (upper > tol))
         if not len(candidates):
             break
-        rows, cols = np.nonzero(
-            estimate[candidates] + error >= (low[candidates] - part.parameters.gain_tolerance)[:, None]
-        )
-        part.sync_pairs(live[cols], candidates[rows])
-        gains = np.full((len(candidates), len(live)), -np.inf)
-        gains[rows, cols] = part.join[live[cols], candidates[rows]]
-        # Rank complete target keys once, retaining vectorised selection. Prefer forming a new singleton (-1)
-        # whenever solo is tied with the best placement within the tolerance (zero positive evidence to join).
-        family_keys = [part.key(g) for g in live]
-        key_rank = {key: i for i, key in enumerate(sorted(set(family_keys)))}
-        keys = np.asarray([key_rank[key] for key in family_keys], dtype=np.int64)
-        solo = part.solo[candidates]
-        best = np.maximum(gains.max(axis=1, initial=-np.inf), solo)
-        prefer_alone = solo >= best - part.parameters.gain_tolerance
-        tied = gains >= (best - part.parameters.gain_tolerance)[:, None]
-        pick = np.where(tied, keys[None, :], -1).argmax(axis=1)
-        target = np.where(prefer_alone, -1, live[pick])
-        gain = leave[candidates] + np.where(target >= 0, gains[np.arange(len(candidates)), pick], solo)
-        eligible = np.where(gain > part.parameters.gain_tolerance, gain, -np.inf)
-        if not np.isfinite(eligible).any():
+
+        cand_fams: list[list[int]] = [[] for _ in range(len(candidates))]
+        if heaps is None:
+            rows, cols = np.nonzero(estimate[candidates] + error >= (low[candidates] - tol)[:, None])
+            live_list = live.tolist()
+            for r_i, c_i in zip(rows.tolist(), cols.tolist(), strict=True):
+                cand_fams[r_i].append(live_list[c_i])
+        else:
+            for ci, c_i in enumerate(candidates.tolist()):
+                low_c = float(low[c_i])
+                slack = 4.0 * float(np.spacing(max(abs(low_c), abs(float(error)), 1.0)))
+                cutoff = low_c - tol - error - slack
+                h = heaps[c_i]
+                own_c = int(of[c_i])
+                kept: list[tuple[float, int, int]] = []
+                fams_c = cand_fams[ci]
+                seen_g: set[int] = set()
+                while h and -h[0][0] >= cutoff:
+                    item = heapq.heappop(h)
+                    nv, gf, vg = item
+                    if not is_live[gf] or vg != fam_ver[gf] or gf == own_c or gf in seen_g:
+                        continue
+                    if c_i in get_blocked(gf):
+                        deferred_blocked[gf].append(c_i)
+                        continue
+                    seen_g.add(gf)
+                    kept.append(item)
+                    if -nv + error >= low_c - tol:
+                        fams_c.append(gf)
+                if len(kept) > len(h):
+                    h.extend(kept)
+                    heapq.heapify(h)
+                else:
+                    for item in kept:
+                        heapq.heappush(h, item)
+
+        picked = _pick_sparse_move(part, candidates, cand_fams, leave, tol)
+        if picked is None:
             break
-        j = _top(eligible, part.evidence_rank[candidates], part.parameters.gain_tolerance)
-        c, g = int(candidates[j]), int(target[j])
+        c, g = picked
         # scored again on the current partition before it is applied
         if g < 0:
-            fresh = part.leave_gain(c) + part.solo[c]
+            fresh = part.leave_gain(c) + solo[c]
         else:
             u, v = part.slots[g]
             fresh = (
@@ -397,10 +740,62 @@ def _moves(part: _Partition) -> int:
                 )
                 - part.ll[g]
             )
-        if not fresh > part.parameters.gain_tolerance or (g >= 0 and c in part.blocked(g)):
+        if not fresh > tol or (g >= 0 and c in part.blocked(g)):
             continue  # a stale score (not expected): every kept gain is current already
-        part.move(c, g)
+        src = int(of[c])
+        src_parents = frozenset(int(p) for p in part.slots[src] if p >= 0)
+        dst = int(part.move(c, g))
+        dst_parents = frozenset(int(p) for p in part.slots[dst] if p >= 0)
         changed += 1
+        dirty = [dst] if dst == src else ([src, dst] if part.members[src] else [dst])
+        part.sync_estimates(dirty)
+        part.sync_leave([m for r in dirty for m in part.members[r]])
+        if heaps is None:
+            if changed < N:
+                cur_live = part.live()
+                is_live[cur_live] = True
+                heaps = [[] for _ in range(N)]
+                for gf in cur_live.tolist():
+                    update_fam_max(gf)
+                    row = part.estimate[gf]
+                    fin = np.isfinite(row)
+                    if part.members[gf]:
+                        fin[part.members[gf]] = False
+                    s_idx = np.flatnonzero(fin)
+                    if len(s_idx):
+                        for s, v in zip(s_idx.tolist(), row[s_idx].tolist(), strict=True):
+                            heaps[s].append((-v, gf, 0))
+                for s in range(N):
+                    heapq.heapify(heaps[s])
+                blocked_valid[:] = False
+        else:
+            if dst != src and not part.members[src]:
+                is_live[src] = False
+                fam_ver[src] += 1
+                fam_max_abs[src] = 0.0
+                blocked_set[src] = _EMPTY_SET
+                blocked_valid[src] = False
+                deferred_blocked[src].clear()
+            for gf in dirty:
+                is_live[gf] = True
+                fam_ver[gf] += 1
+                blocked_valid[gf] = False
+                deferred_blocked[gf].clear()
+                update_fam_max(gf)
+                push_family(gf)
+            if src_parents != dst_parents and c in part._children_map():
+                for desc_g in part.blocked_for(c):
+                    blocked_valid[desc_g] = False
+                    if deferred_blocked[desc_g]:
+                        if is_live[desc_g]:
+                            row_d = part.estimate[desc_g]
+                            vd = int(fam_ver[desc_g])
+                            for s in deferred_blocked[desc_g]:
+                                if int(of[s]) != desc_g:
+                                    ev = float(row_d[s])
+                                    if math.isfinite(ev):
+                                        heapq.heappush(heaps[s], (-ev, desc_g, vd))
+                        deferred_blocked[desc_g].clear()
     return changed
 
 

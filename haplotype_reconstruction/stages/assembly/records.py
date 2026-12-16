@@ -176,7 +176,13 @@ def operation_derivation(
 
 
 def component_derivation(
-    parent: str, component: FounderComponent, *, level: int, context: Any, parameters: Any
+    parent: str,
+    component: FounderComponent,
+    *,
+    level: int,
+    context: Any,
+    parameters: Any,
+    parameters_identity: Any = None,
 ) -> str:
     """final refinement component identity includes its ordered coarse alphabet."""
     return json_digest(
@@ -185,7 +191,7 @@ def component_derivation(
             level=level,
             component=identity_value(component),
             context=identity_value(context),
-            parameters=identity_value(parameters),
+            parameters=identity_value(parameters) if parameters_identity is None else parameters_identity,
         )
     )
 

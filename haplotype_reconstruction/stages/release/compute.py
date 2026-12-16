@@ -18,7 +18,8 @@ from haplotype_reconstruction.contracts.payload import from_payload, to_payload
 from haplotype_reconstruction.core.errors import InvariantError
 from haplotype_reconstruction.engine.cpu import thread_team
 from haplotype_reconstruction.science.assembly.release import budget_overflow, release_founders, withhold_unobserved
-from haplotype_reconstruction.store.protocol import claim, publish, resume
+from haplotype_reconstruction.store.protocol import publish
+from ..framework import claim_or_load, require_record
 
 if TYPE_CHECKING:
     from haplotype_reconstruction.contracts.assembly import AssemblyProduct
@@ -138,11 +139,10 @@ def compute_release(inputs: ReleaseInputs, *, cores: int = 1) -> FounderRelease:
 
 def execute_release(inputs: ReleaseInputs, file: CheckpointFile, identity: str, *, cores: int = 1) -> FounderRelease:
     """Publish release once, checking its derivation before every resumed read."""
-    with claim(file, RELEASE, identity) as needed:
-        if not needed:
-            stored = resume(file, RELEASE, identity)
-            assert stored is not None  # claim() yields False only once the record is complete
-            return from_payload(FounderRelease, stored.payload)
-        result = compute_release(inputs, cores=cores)
-        publish(file, RELEASE, identity, to_payload(result))
-        return result
+    return claim_or_load(
+        file, RELEASE, identity,
+        load=lambda: from_payload(FounderRelease, require_record(file, RELEASE, identity)),
+        compute=lambda: compute_release(inputs, cores=cores),
+        save=lambda result: publish(file, RELEASE, identity, to_payload(result)),
+        blocking=True,
+    )

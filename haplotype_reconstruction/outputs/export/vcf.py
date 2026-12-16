@@ -235,11 +235,12 @@ class BCFWriter:
     def _ensure_kstring(self, size: int) -> None:
         need = size + 1
         if self._ks.m < need:
-            ptr = self._libc.realloc(self._ks.s, need)
+            alloc = max(need, self._ks.m * 2, 256)
+            ptr = self._libc.realloc(self._ks.s, alloc)
             if not ptr:
-                raise MemoryError(f"could not allocate {need} bytes for BCF text parsing")
+                raise MemoryError(f"could not allocate {alloc} bytes for BCF text parsing")
             self._ks.s = ptr
-            self._ks.m = need
+            self._ks.m = alloc
 
     def write_line(self, line: str | bytes) -> None:
         raw = (line.encode() if isinstance(line, str) else line).rstrip(b"\r\n")
@@ -442,7 +443,13 @@ def bcf_filter_table(writer: BCFWriter, sites: SiteTable):
     rule_ids = {rule: writer.filter_id(rule) for rule in RULE_DESCRIPTIONS}
     arrays = [pass_arr]
     table: dict[int, tuple[int | None, int]] = {0: (int(pass_arr.ctypes.data), 1)}
-    for bits in np.unique(sites.removed_bits).tolist():
+    raw_bits = sites.removed_bits
+    distinct_bits = (
+        np.flatnonzero(np.bincount(raw_bits, minlength=256)).tolist()
+        if raw_bits.dtype == np.uint8
+        else np.unique(raw_bits).tolist()
+    )
+    for bits in distinct_bits:
         if bits == 0:
             continue
         if bits & ~known_mask:

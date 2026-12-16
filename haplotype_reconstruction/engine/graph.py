@@ -235,6 +235,8 @@ def cyclic_keys(depends: Mapping[TaskKey, Sequence[TaskKey]]) -> list[TaskKey]:
 
 
 _FIELD_NAMES: dict[type, tuple[str, ...] | None] = {}
+_INIT_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+_RESOLVE_ATOMIC = (str, bytes, int, float, complex, bool, type(None))
 
 
 def _field_names(item) -> tuple[str, ...] | None:
@@ -243,7 +245,12 @@ def _field_names(item) -> tuple[str, ...] | None:
     try:
         return _FIELD_NAMES[kind]
     except KeyError:
-        names = tuple(f.name for f in fields(item)) if is_dataclass(item) and not isinstance(item, type) else None
+        if is_dataclass(item) and not isinstance(item, type):
+            all_fields = fields(item)
+            names = tuple(f.name for f in all_fields)
+            _INIT_FIELD_NAMES[kind] = tuple(f.name for f in all_fields if f.init)
+        else:
+            names = None
         _FIELD_NAMES[kind] = names
         return names
 
@@ -304,24 +311,79 @@ RELEASED_RESULT = object()
 
 
 def resolve_results(value: Any, results: Mapping[TaskKey, Any]) -> Any:
-    if isinstance(value, ResultRef):
-        result = results[value.task]
-        if result is RELEASED_RESULT:
-            raise SettingsError(f"{value.task}: expansion-local result already consumed; use retain_intermediates=True")
-        return result
-    if isinstance(value, tuple):
-        resolved = tuple(resolve_results(item, results) for item in value)
-        if hasattr(type(value), "_fields") and hasattr(type(value), "_make"):
-            return type(value)._make(resolved)
-        return resolved
-    if isinstance(value, list):
-        return [resolve_results(item, results) for item in value]
-    if is_dataclass(value) and (not isinstance(value, type)):
-        if not any(_references(value)):
-            return value
-        return replace(
-            value, **{f.name: resolve_results(getattr(value, f.name), results) for f in fields(value) if f.init}
-        )
-    if isinstance(value, Mapping):
-        return {key: resolve_results(item, results) for key, item in value.items()}
-    return value
+    memo: dict[int, tuple[Any, bool, Any]] = {}
+
+    def walk(item: Any) -> tuple[bool, Any]:
+        kind = type(item)
+        if kind in _RESOLVE_ATOMIC or kind is PackedCall:
+            return False, item
+        if kind is ResultRef or isinstance(item, ResultRef):
+            result = results[item.task]
+            if result is RELEASED_RESULT:
+                raise SettingsError(f"{item.task}: expansion-local result already consumed; use retain_intermediates=True")
+            return True, result
+        item_id = id(item)
+        cached = memo.get(item_id)
+        if cached is not None and cached[0] is item:
+            c_changed, c_resolved = cached[1], cached[2]
+            if isinstance(c_resolved, (list, dict)):
+                return c_changed, c_resolved.copy()
+            return c_changed, c_resolved
+        if isinstance(item, tuple):
+            changed = False
+            same_objs = True
+            parts = []
+            for element in item:
+                el_changed, el_resolved = walk(element)
+                if el_changed:
+                    changed = True
+                if el_resolved is not element:
+                    same_objs = False
+                parts.append(el_resolved)
+            is_named = hasattr(kind, "_fields") and hasattr(kind, "_make")
+            if not changed and same_objs and (kind is tuple or is_named):
+                out = (False, item)
+            else:
+                resolved = tuple(parts)
+                if is_named:
+                    resolved = kind._make(resolved)
+                out = (changed, resolved)
+            memo[item_id] = (item, out[0], out[1])
+            return out
+        if isinstance(item, list):
+            changed = False
+            parts = []
+            for element in item:
+                el_changed, el_resolved = walk(element)
+                if el_changed:
+                    changed = True
+                parts.append(el_resolved)
+            out = (changed, parts)
+            memo[item_id] = (item, out[0], out[1])
+            return out
+        if _field_names(item) is not None:
+            changed = False
+            updates: dict[str, Any] = {}
+            for name in _INIT_FIELD_NAMES[kind]:
+                field_val = getattr(item, name)
+                f_changed, f_resolved = walk(field_val)
+                if f_changed:
+                    changed = True
+                    updates[name] = f_resolved
+            out = (True, replace(item, **updates)) if changed else (False, item)
+            memo[item_id] = (item, out[0], out[1])
+            return out
+        if isinstance(item, Mapping):
+            changed = False
+            rebuilt: dict[Any, Any] = {}
+            for key, element in item.items():
+                el_changed, el_resolved = walk(element)
+                if el_changed:
+                    changed = True
+                rebuilt[key] = el_resolved
+            out = (changed, rebuilt)
+            memo[item_id] = (item, out[0], out[1])
+            return out
+        return False, item
+
+    return walk(value)[1]

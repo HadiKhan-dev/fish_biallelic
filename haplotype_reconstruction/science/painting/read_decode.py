@@ -4,8 +4,7 @@ A batch's emissions with the read state carried (ReadEmissions): the tempered la
 read state plus, per sample, unordered label pair and bin, the read matrix of tempered per-configuration ratios and
 its log scale (painting.read_operator), and the class law at the component's first selected site. Each wrapper mirrors
 fidelity's (chain_statistics, label_paths, decode_candidates, release_posteriors) through painting.read_chain's
-kernels; a batch of bypassed samples (one class) returns fidelity's results. painting.fidelity and painting.run
-dispatch a batch here
+kernels and shares fidelity's candidate/posterior finalisers; painting.fidelity and painting.run dispatch a batch here
 when it carries the read state (``hasattr(raw, "path_only")``)."""
 
 from __future__ import annotations
@@ -17,19 +16,18 @@ import numpy as np
 from numba import prange
 
 from ...core.kernels import bounded_team, kernel
-from . import hmm
 from .fidelity import (
     VITERBI_TIE,
     ChainModel,
+    _finish_decode_candidates,
+    _posteriors_from_masses,
     _track_labels,
     initial_log,
-    label_errors,
-    masses_from_pairs,
-    top_pair_masses,
     track_states,
 )
+from .hmm_core import slice_chain_outputs
 from .read_chain import read_chain_kernel, read_viterbi_kernel, track_pair_maps
-from .read_factor import swap_classes
+from .read_factor import full_swap_classes
 
 __all__ = ["ReadEmissions", "chain_statistics", "label_paths", "decode_candidates", "release_posteriors"]
 
@@ -56,6 +54,19 @@ def _copy_into(target: np.ndarray, source: np.ndarray) -> None:
     else:
         target[...] = source
 
+
+def _copy_optional_slice(buf: np.ndarray | None, src: np.ndarray | None, rows: slice, *, dtype, default=None):
+    """Copy an optional per-sample array slice into ``buf[rows]`` (or return a standalone copy when ``buf`` is None)."""
+    if buf is not None:
+        view = buf[rows]
+        if src is None:
+            view[:] = default
+        else:
+            _copy_into(view, src)
+        return view
+    return None if src is None else np.array(src, dtype=dtype, copy=True)
+
+
 @dataclass(frozen=True)
 class ReadEmissions:
     """One sample batch's emissions with the read state (an in-memory batch, never stored)."""
@@ -65,11 +76,7 @@ class ReadEmissions:
     read_log: np.ndarray     # float64[N, U, B] their log scales
     initial: np.ndarray      # float64[N, C] class law at the component's first selected site
     minor: int               # split-class parameter (C = 2 minor + 3 own classes, and the foreign class when carried)
-    # When the confidence strength differs from the path's, release decoding can ask this callback for
-    # (read, read_log). Copying-model fits and label continuity use the path strength.
     confidence: Callable[[], tuple] | None = None
-    # when the label-error strength (parameters.LABEL_ERROR_CORRELATION) differs from both run strengths: a callable
-    # returning its (read, read_log), built only when an opt-in diagnostic decode asks (at_label)
     label: Callable[[], tuple] | None = None
     bypass: np.ndarray | None = None  # bool[N], rows supported on class zero alone by design
     # Exact scalar rescaling ratios D_eff(path) / D_eff(target) float64[N, B] for at_confidence / at_label (M-B17).
@@ -80,31 +87,22 @@ class ReadEmissions:
         """Replace only the scalar label emissions."""
         return replace(self, raw=scaled_raw)
 
-    def _at_strength(self, scaled_raw, build):
+    def _at_strength(self, scaled_raw, ratio, build):
+        exact_raw = self.raw * ratio[:, None, :] if (ratio is not None and self.raw.size) else scaled_raw
         if build is None:
-            return replace(self.path_only(), raw=scaled_raw, confidence_ratio=None, label_ratio=None)
+            return replace(self.path_only(), raw=exact_raw, confidence_ratio=None, label_ratio=None)
         read, read_log = build()
         # A36-01: immediately release deferred site_tape & intermediates (8.6-11.7 GiB/contig) after materialising.
         for attr in ("tape", "initial", "weight", "shared", "matrices", "scales"):
             if hasattr(build, attr):
                 setattr(build, attr, None)
-        return ReadEmissions(scaled_raw, read, read_log, self.initial, self.minor, bypass=self.bypass)
+        return ReadEmissions(exact_raw, read, read_log, self.initial, self.minor, bypass=self.bypass)
 
     def at_confidence(self, scaled_raw):
-        exact_raw = (
-            self.raw * self.confidence_ratio[:, None, :]
-            if (self.confidence_ratio is not None and self.raw.size)
-            else scaled_raw
-        )
-        return self._at_strength(exact_raw, self.confidence)
+        return self._at_strength(scaled_raw, self.confidence_ratio, self.confidence)
 
     def at_label(self, scaled_raw):
-        exact_raw = (
-            self.raw * self.label_ratio[:, None, :]
-            if (self.label_ratio is not None and self.raw.size)
-            else scaled_raw
-        )
-        return self._at_strength(exact_raw, self.label)
+        return self._at_strength(scaled_raw, self.label_ratio, self.label)
 
     def path_only(self):
         """Drop deferred strengths when holding the batch for repeated copying fits."""
@@ -114,6 +112,10 @@ class ReadEmissions:
     def matrix_width(self):
         return self.read.shape[-1]
 
+    @property
+    def shape(self):
+        return self.raw.shape
+
     def fit_buffer(self, samples):
         """Allocate one contiguous fit input; builder batches will fill its sample slices."""
         raw, read, read_log, initial = (
@@ -122,15 +124,9 @@ class ReadEmissions:
         )
         # A22-B6: always allocate bypass buffer so mixed None / non-None batches never drop or corrupt bypass flags.
         bypass = np.zeros(samples, dtype=np.bool_)
-        conf_ratio = (
-            None
-            if self.confidence_ratio is None
-            else np.empty((samples, *self.confidence_ratio.shape[1:]), dtype=np.float64)
-        )
-        label_ratio = (
-            None
-            if self.label_ratio is None
-            else np.empty((samples, *self.label_ratio.shape[1:]), dtype=np.float64)
+        conf_ratio, label_ratio = (
+            None if arr is None else np.empty((samples, *arr.shape[1:]), dtype=np.float64)
+            for arr in (self.confidence_ratio, self.label_ratio)
         )
         return ReadEmissions(
             raw, read, read_log, initial, self.minor, bypass=bypass,
@@ -143,27 +139,15 @@ class ReadEmissions:
         raw, read, log, initial = self.raw[rows], self.read[rows], self.read_log[rows], self.initial[rows]
         for target, source in ((raw, batch.raw), (read, batch.read), (log, batch.read_log), (initial, batch.initial)):
             _copy_into(target, source)
-        if self.bypass is not None:
-            bypass = self.bypass[rows]
-            bypass[:] = False if batch.bypass is None else batch.bypass
-        elif batch.bypass is not None:
-            bypass = np.array(batch.bypass, dtype=np.bool_, copy=True)
-        else:
-            bypass = None
-        if self.confidence_ratio is not None and batch.confidence_ratio is not None:
-            conf_ratio = self.confidence_ratio[rows]
-            _copy_into(conf_ratio, batch.confidence_ratio)
-        elif batch.confidence_ratio is not None:
-            conf_ratio = np.array(batch.confidence_ratio, dtype=np.float64, copy=True)
-        else:
-            conf_ratio = None
-        if self.label_ratio is not None and batch.label_ratio is not None:
-            label_ratio = self.label_ratio[rows]
-            _copy_into(label_ratio, batch.label_ratio)
-        elif batch.label_ratio is not None:
-            label_ratio = np.array(batch.label_ratio, dtype=np.float64, copy=True)
-        else:
-            label_ratio = None
+        bypass = _copy_optional_slice(self.bypass, batch.bypass, rows, dtype=np.bool_, default=False)
+        conf_ratio = _copy_optional_slice(
+            self.confidence_ratio if batch.confidence_ratio is not None else None,
+            batch.confidence_ratio, rows, dtype=np.float64,
+        )
+        label_ratio = _copy_optional_slice(
+            self.label_ratio if batch.label_ratio is not None else None,
+            batch.label_ratio, rows, dtype=np.float64,
+        )
         return ReadEmissions(
             raw, read, log, initial, self.minor, bypass=bypass,
             confidence_ratio=conf_ratio, label_ratio=label_ratio,
@@ -172,29 +156,21 @@ class ReadEmissions:
     def chain_inputs(self):
         """(read matrices, log scales, entry class law, the class permutation exchanging the homologues): the foreign
         class, when carried, is the last class and is its own image."""
-        own = swap_classes(self.minor)
-        perm = np.concatenate((own, np.arange(len(own), self.initial.shape[1])))
-        return self.read, self.read_log, np.ascontiguousarray(self.initial), perm
-
-    @property
-    def shape(self):
-        return self.raw.shape
+        return self.read, self.read_log, np.ascontiguousarray(self.initial), full_swap_classes(
+            self.minor, self.initial.shape[1],
+        )
 
 
 def _maps(tracks, n_labels):
-    emission_label = np.where(tracks.fidelity == 1, n_labels - 1, tracks.labels).astype(np.int64)
-    unordered, swap = track_pair_maps(tracks.labels, emission_label, n_labels)
-    return unordered, swap
+    return track_pair_maps(tracks.labels, tracks.emission, n_labels)
 
 
-def chain_statistics(emissions: ReadEmissions, tracks, capable, transition, fidelity_edges, share, eligible, destination, *,
-                     want_masses=False,
-                     emission_masses=False, label_masses=False, bin_likelihood=False, need_stats=True, stays=False,
-                     slice_major=False):
+def chain_statistics(emissions: ReadEmissions, tracks, capable, transition, fidelity_edges, share, eligible,
+                     destination, *, want_masses=False, emission_masses=False, label_masses=False,
+                     bin_likelihood=False, need_stats=True, stays=False, slice_major=False):
     """fidelity.chain_statistics with the read classes carried (same outputs); ``transition`` float64[B - 1, 2, S]."""
     capable = np.ascontiguousarray(capable, dtype=np.int64)
-    n_labels = len(capable)
-    unordered, swap = _maps(tracks, n_labels)
+    unordered, swap = _maps(tracks, len(capable))
     read, logs, entry, perm = emissions.chain_inputs()
     result = read_chain_kernel(
         np.ascontiguousarray(emissions.raw, dtype=np.float64),
@@ -205,8 +181,7 @@ def chain_statistics(emissions: ReadEmissions, tracks, capable, transition, fide
         np.ascontiguousarray(eligible, dtype=np.bool_), bool(want_masses), bool(emission_masses), bool(label_masses),
         bool(bin_likelihood), need_stats=bool(need_stats), slice_major=bool(slice_major),
     )
-    out = result[:12] if bin_likelihood else result[:11]
-    return out + (result[12], result[13]) if stays else out
+    return slice_chain_outputs(result, result[10], bin_likelihood=bool(bin_likelihood), stays=bool(stays))
 
 
 def label_paths(emissions: ReadEmissions, model: ChainModel, capable, *, reverse: bool, tie: float = VITERBI_TIE):
@@ -218,7 +193,7 @@ def _label_paths(emissions, model, capable, reverse, tie, *, both):
     tracks = track_states(capable)
     capable = np.ascontiguousarray(capable, dtype=np.int64)
     unordered, swap = _maps(tracks, len(capable))
-    # the read matrices and raw emissions in their own bin order in both conventions (the kernel reads the mirrored bin)
+    # The read matrices and raw emissions stay in their own bin order (the kernel reads the mirrored bin).
     read, logs, entry, perm = emissions.chain_inputs()
     states = read_viterbi_kernel(
         np.ascontiguousarray(emissions.raw, dtype=np.float64), np.ascontiguousarray(read), np.ascontiguousarray(logs),
@@ -237,17 +212,11 @@ def _label_paths(emissions, model, capable, reverse, tie, *, both):
 def decode_candidates(emissions: ReadEmissions, model, capable, local_keys, named_alleles, observed, bin_starts,
                       bin_stops, n_classes, *, reverse: bool, tie: float = VITERBI_TIE):
     """fidelity.decode_candidates through the read-state Viterbi of both conventions."""
-    decoded = []
     paths_by_direction = _label_paths(emissions, model, capable, reverse, tie, both=True)
-    for convention in (bool(reverse), not bool(reverse)):
-        paths = hmm.parsimonious_track_order(paths_by_direction[convention], local_keys, n_classes)
-        masks = hmm.switch_interval_masks(paths, named_alleles, observed, bin_starts, bin_stops, n_classes)
-        decoded.append((paths, masks))
-    (paths, primary), (other_paths, secondary) = decoded
-    counts = np.minimum(hmm.minimum_switch_counts(paths), hmm.minimum_switch_counts(other_paths))
-    masks = hmm.combine_candidate_masks(primary, secondary)
-    hmm.apply_track_order(hmm.canonical_track_order(masks, local_keys, n_classes), paths, masks)
-    return paths, masks, counts, other_paths
+    return _finish_decode_candidates(
+        paths_by_direction[bool(reverse)], paths_by_direction[not bool(reverse)],
+        local_keys, named_alleles, observed, bin_starts, bin_stops, n_classes,
+    )
 
 
 def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_paths, public_ids, local_keys, *,
@@ -259,26 +228,7 @@ def release_posteriors(emissions: ReadEmissions, model, capable, paths, other_pa
         np.ones(emissions.raw.shape[0], dtype=np.bool_), model.destination, want_masses=True,
         label_masses=bool(errors), emission_masses=genotypes is not None, need_stats=False, slice_major=True,
     )
-    faithful = masses[0]
-    qf, qaf = masses_from_pairs(
-        faithful,
-        np.left_shift(np.int64(1), paths.astype(np.int64)),
-        np.left_shift(np.int64(1), other_paths.astype(np.int64)),
-        np.ascontiguousarray(public_ids), np.ascontiguousarray(local_keys),
+    return _posteriors_from_masses(
+        masses, len(capable), paths, other_paths, public_ids, local_keys,
+        errors=bool(errors), genotypes=genotypes, pairs=int(pairs),
     )
-    out = (qf, qaf)
-    if errors:
-        u, v = label_errors(
-            masses[1], np.ascontiguousarray(paths, dtype=np.int32),
-            np.ascontiguousarray(local_keys, dtype=np.int32),
-        )
-        out += (u, v)
-    if pairs:
-        out += top_pair_masses(faithful, len(capable), int(pairs))
-    if genotypes is not None:
-        from .genotype_laws import dosage_laws
-
-        # The redraw law's dosages from the emission-label pair masses.
-        emitted = masses[1 + int(errors)]
-        out += (dosage_laws(emitted, *genotypes),)
-    return out

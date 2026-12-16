@@ -700,7 +700,10 @@ def _validate_simulation(config: Settings, *, check_files: bool = True) -> None:
             "profile sigmas must be five finite nonnegative log-intensity standard deviations",
         )
         require(_finite(sites.masked_fraction) and 0 <= sites.masked_fraction < 1, "masked_fraction must be in [0, 1)")
-        require(_finite(sites.masked_mean_bp) and sites.masked_mean_bp > 0, "masked_mean_bp must be finite and positive")
+        require(
+            _finite(sites.masked_mean_bp) and sites.masked_mean_bp >= 1.0,
+            "masked_mean_bp must be finite and at least 1 bp",
+        )
         if sites.positions is not None:
             require(sites.profile == "none", "positions requires profile = none")
             if check_files:

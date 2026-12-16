@@ -24,9 +24,24 @@ Invariant: evaluated completeness is distinct from fitting the enumeration budge
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 
 import numpy as np
+
+# Per-RowGeometry LRU caps so arbitrary cover subsets never retain O(B R_b 2^{R_b}) memory.
+_NEAREST_CACHE_ENTRIES = 4096
+_DISTANCE_CACHE_SLOTS = 1_048_576
+_MAX_DISTANCE_ROWS = 512
+_MAX_DISTANCE_CELLS = 16 << 20
+
+
+def _hamming_distances(target: np.ndarray, candidates: np.ndarray, no_overlap: int) -> np.ndarray:
+    both = (target >= 0)[None, :] & (candidates >= 0)
+    distance = ((candidates != target[None, :]) & both).sum(axis=1, dtype=np.int64)
+    distance[both.sum(axis=1, dtype=np.int64) == 0] = no_overlap
+    return distance
 
 
 class RowGeometry:
@@ -40,7 +55,10 @@ class RowGeometry:
     def __init__(self, calls: Sequence[np.ndarray], *, reverse: bool = False):
         self.reverse = reverse
         self.calls = [np.asarray(value, dtype=np.int8) for value in calls]
-        self._nearest_options: dict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = {}
+        self._lock = threading.Lock()
+        self._nearest_options: OrderedDict[tuple[int, int, tuple[int, ...]], tuple[int, ...]] = OrderedDict()
+        self._row_distances: OrderedDict[tuple[int, int], tuple[int, ...]] = OrderedDict()
+        self._distance_slots = 0
 
     @classmethod
     def from_panels(cls, panels, *, reverse: bool = False) -> RowGeometry:
@@ -53,22 +71,67 @@ class RowGeometry:
         return options[-1] if self.reverse else options[0]
 
     def nearest_options(self, block, row, covered):
-        """All equally nearest rows, cached independently of the traversal convention."""
-        key = (block, row, covered)
-        found = self._nearest_options.get(key)
-        if found is None:
-            target = self.calls[block][row]
-            candidates = self.calls[block][list(covered)]
-            both = (target >= 0)[None, :] & (candidates >= 0)
-            overlap = both.sum(axis=1)
-            distance = ((candidates != target[None, :]) & both).sum(axis=1).astype(np.float64)
-            distance[overlap == 0] = np.inf
-            best = distance.min()
-            if np.isinf(best):
+        """All equally nearest rows, cached in a bounded thread-safe LRU independently of convention."""
+        if not covered:
+            return ()
+        block_i, row_i = int(block), int(row)
+        key = (block_i, row_i, covered)
+        rkey = (block_i, row_i)
+        with self._lock:
+            found = self._nearest_options.get(key)
+            if found is not None:
+                self._nearest_options.move_to_end(key)
+                return found
+            dist_row = self._row_distances.get(rkey)
+            if dist_row is not None:
+                self._row_distances.move_to_end(rkey)
+
+        block_calls = self.calls[block_i]
+        n_rows, n_sites = block_calls.shape
+        no_overlap = n_sites + 1
+        if dist_row is None and n_rows <= _MAX_DISTANCE_ROWS and block_calls.size <= _MAX_DISTANCE_CELLS:
+            computed = tuple(_hamming_distances(block_calls[row_i], block_calls, no_overlap).tolist())
+            with self._lock:
+                existing = self._row_distances.get(rkey)
+                if existing is not None:
+                    self._row_distances.move_to_end(rkey)
+                    dist_row = existing
+                else:
+                    self._row_distances[rkey] = computed
+                    self._distance_slots += len(computed)
+                    while self._distance_slots > _DISTANCE_CACHE_SLOTS and len(self._row_distances) > 1:
+                        _, evicted = self._row_distances.popitem(last=False)
+                        self._distance_slots -= len(evicted)
+                    dist_row = computed
+
+        if dist_row is not None:
+            best = no_overlap
+            winners: list[int] = []
+            for candidate in covered:
+                c_int = int(candidate)
+                d = dist_row[c_int]
+                if d < best:
+                    best = d
+                    winners = [c_int]
+                elif d == best:
+                    winners.append(c_int)
+            found = tuple(winners)
+        else:
+            distance = _hamming_distances(block_calls[row_i], block_calls[list(covered)], no_overlap)
+            best = int(distance.min())
+            if best == no_overlap:
                 found = tuple(int(c) for c in covered)
             else:
                 found = tuple(int(covered[i]) for i in np.flatnonzero(distance == best))
-            self._nearest_options[key] = found
+
+        if len(covered) <= _MAX_DISTANCE_ROWS:
+            with self._lock:
+                if key in self._nearest_options:
+                    self._nearest_options.move_to_end(key)
+                else:
+                    self._nearest_options[key] = found
+                    if len(self._nearest_options) > _NEAREST_CACHE_ENTRIES:
+                        self._nearest_options.popitem(last=False)
         return found
 
 

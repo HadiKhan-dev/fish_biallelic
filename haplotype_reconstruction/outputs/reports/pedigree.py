@@ -7,6 +7,7 @@ Method: docs/methods/pedigree.md.
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -17,7 +18,8 @@ import numpy as np
 import pandas as pd
 
 from ...contracts import pedigree as records
-from .tables import record_mapping, write_frame, write_json, write_rows
+from ...core.files import atomic_path
+from .tables import record_mapping, write_frame, write_json
 
 __all__ = ["render", "write_pedigree", "COLUMNS"]
 
@@ -153,6 +155,7 @@ def render(
     *,
     painted_junctions_per_morgan: np.ndarray | None = None,
     contamination: Mapping[str, str] | None = None,
+    skip_collections: bool = False,
 ) -> dict[str, pd.DataFrame | None]:
     """Render numeric rows and text only; never choose or recompute a scientific value."""
     del painted_junctions_per_morgan
@@ -181,8 +184,11 @@ def render(
         )
         if oriented and values and values[0].parent_slot_basis is not None:
             columns.insert(columns.index("Parent2") + 1, "ParentSlotBasis")
+        skipped = frozenset(COLLECTION_COLUMNS.get(table, ())) if skip_collections else frozenset()
+        col_specs = [(c, snake(c), c in skipped) for c in columns]
         result[table] = pd.DataFrame(
-            [{c: _value(c, getattr(v, snake(c)), names, table) for c in columns} for v in values],
+            [{c: (0 if is_skip else _value(c, getattr(v, attr), names, table)) for c, attr, is_skip in col_specs}
+             for v in values],
             columns=columns,
         )
         if oriented and "ParentSlotBasis" in columns:
@@ -229,16 +235,21 @@ def write_pedigree(
     the sample and its called parents (4.22 QC A)."""
     from .tables import frame_in_input_order
 
-    frames = render(product.views, product.sample_ids, contamination=contamination)
+    frames = render(product.views, product.sample_ids, contamination=contamination, skip_collections=True)
     directory = Path(output) / "pedigree"
-    items = separate_collections(frames, product.views, product.sample_ids, input_ids)
+    items_path = directory / "cell_items.csv"
+    items_path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_path(items_path) as temporary, temporary.open("w", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(CELL_ITEM_COLUMNS)
+        writer.writerows(_iter_collection_items(frames, product.views, product.sample_ids, input_ids))
 
     def write_table(name):
         return write_frame(directory / f"{name}.csv", frame_in_input_order(frames[name], input_ids))
 
     names = [field.name for field in fields(product.views) if field.name in frames and frames[field.name] is not None]
     written = list(map(write_table, names)) if map_work is None else map_work(write_table, names)
-    written.append(write_rows(directory / "cell_items.csv", items, columns=CELL_ITEM_COLUMNS))
+    written.append(items_path)
     written.append(
         write_json(
             directory / "summary.json",
@@ -521,41 +532,38 @@ CELL_ITEM_COLUMNS = ("source_table", "sample", "parent", "child", "column", "ite
 """
 
 
-def separate_collections(frames, views, names, input_ids=None):
-    """Replace cohort-sized cells by counts and return their ordered lossless items.
-
-    Tuple cells use one JSON value per tuple element. Empty collections have count zero and no child rows.
-    """
+def _iter_collection_items(frames, views, names, input_ids=None):
+    """Replace cohort-sized cells by counts in place and yield ordered CSV rows without materializing dicts (N-03)."""
     from ...core.columns import column_name
 
-    items = []
     for table, columns in COLLECTION_COLUMNS.items():
         frame = frames.get(table)
         if frame is None or frame.empty:
             continue
         rows = getattr(views, table)
+        samples = frame["Sample"].tolist()
         order = list(range(len(rows)))
         if input_ids is not None:
             position = {name: index for index, name in enumerate(input_ids)}
-            order.sort(key=lambda i: position.get(frame.iloc[i]["Sample"], len(position)))
+            default_pos = len(position)
+            order.sort(key=lambda i: position.get(samples[i], default_pos))
         for column in columns:
+            attr = snake(column)
+            col_out = column_name(column)
             counts = [0] * len(rows)
             for index in order:
                 row = rows[index]
-                values = _value(column, getattr(row, snake(column)), names, table)
+                values = _value(column, getattr(row, attr), names, table)
                 counts[index] = len(values)
-                sample = frame.iloc[index]["Sample"]
+                sample = samples[index]
                 for ordinal, item in enumerate(values):
-                    items.append(
-                        dict(
-                            source_table=table,
-                            sample=sample,
-                            parent=None,
-                            child=None,
-                            column=column_name(column),
-                            item=ordinal,
-                            value=json.dumps(item, sort_keys=True),
-                        )
-                    )
+                    yield (table, sample, None, None, col_out, ordinal, json.dumps(item, sort_keys=True))
             frame[column] = counts
-    return items
+
+
+def separate_collections(frames, views, names, input_ids=None):
+    """Replace cohort-sized cells by counts and return their ordered lossless items.
+
+    Tuple cells use one JSON value per tuple element. Empty collections have count zero and no child rows.
+    """
+    return [dict(zip(CELL_ITEM_COLUMNS, row, strict=True)) for row in _iter_collection_items(frames, views, names, input_ids)]

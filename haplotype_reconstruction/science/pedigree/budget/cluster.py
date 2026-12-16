@@ -10,7 +10,6 @@ from ..kernels.budget import OVERLOADS
 from .parameters import (
     D_DONOR_CHANGES,
     D_DONOR_HOMO,
-    D_EXPOSED,
     D_FORCED_EXCHANGES,
     D_IDENTICAL,
     D_INCOMPATIBLE,
@@ -54,51 +53,65 @@ _PEER_NAMES: tuple[str, ...] = (
     "peer_exchanges_mean",
     "max_reverse_changes_per_contig",
 )
-# Authoritative feature names for columns 0..97 of `_describe_core` entering `sib.npz` (col 98 is gate only).
-NAMES: tuple[str, ...] = (
-    _SIGNATURE_NAMES
-    + _PEER_NAMES
-    + tuple(f"panel_mean_{name}" for name in _SIGNATURE_NAMES)
-    + tuple(f"panel_max_{name}" for name in _PEER_NAMES)
-    + (
-        "scaled_contigs",
-        "panel_mean_max_reverse_changes",
-        "panel_mean_peer_conflict",
-        "panel_mean_peer_identical",
-        "panel_mean_peer_close",
-        "best_peer_rate",
-        "second_peer_rate",
-        "max_peer_close_support",
+# Authoritative feature names for columns 0..90 of `_describe_core` entering `sib.npz` (col 91 is gate only).
+# 7 zero-split features pruned in schema v3 (A26-13): obs_fraction, peer_coverage_mean, eligible_peer_close_mean,
+# top_coverage, top_exposed, top_peer_coverage_mean, top_peer_exchanges_mean.
+_SIB_PRUNED = frozenset(
+    {
+        "obs_fraction",
+        "peer_coverage_mean",
         "eligible_peer_close_mean",
-        "weighted_peer_close_support",
-        "min_peer_dispersed_conflict",
-        "panel_isolation_mean",
-        "top_conflict",
-        "top_dispersed_conflict",
-        "top_longest_tract",
         "top_coverage",
-        "top_identical",
-        "top_donor_homo",
         "top_exposed",
-        "top_donor_changes",
-        "top_change_diff",
-        "top_exchanges",
-        "top_reverse_exchanges",
-        "top_exchange_diff",
-        "top_close",
-    )
-    + tuple(f"top_{name}" for name in _PEER_NAMES)
-    + ("panel_max_low_freq_genotype_weight",)
+        "top_peer_coverage_mean",
+        "top_peer_exchanges_mean",
+    }
 )
-assert len(NAMES) == 98 and len(set(NAMES)) == 98
+NAMES: tuple[str, ...] = tuple(
+    name
+    for name in (
+        _SIGNATURE_NAMES
+        + _PEER_NAMES
+        + tuple(f"panel_mean_{name}" for name in _SIGNATURE_NAMES)
+        + tuple(f"panel_max_{name}" for name in _PEER_NAMES)
+        + (
+            "scaled_contigs",
+            "panel_mean_max_reverse_changes",
+            "panel_mean_peer_conflict",
+            "panel_mean_peer_identical",
+            "panel_mean_peer_close",
+            "best_peer_rate",
+            "second_peer_rate",
+            "max_peer_close_support",
+            "weighted_peer_close_support",
+            "min_peer_dispersed_conflict",
+            "panel_isolation_mean",
+            "top_conflict",
+            "top_dispersed_conflict",
+            "top_longest_tract",
+            "top_identical",
+            "top_donor_homo",
+            "top_donor_changes",
+            "top_change_diff",
+            "top_exchanges",
+            "top_reverse_exchanges",
+            "top_exchange_diff",
+            "top_close",
+        )
+        + tuple(f"top_{name}" for name in _PEER_NAMES)
+        + ("panel_max_low_freq_genotype_weight",)
+    )
+    if name not in _SIB_PRUNED
+)
+assert len(NAMES) == 91 and len(set(NAMES)) == 91
 
-# Authoritative feature names for the 81-column partial-link descriptor entering `edge.npz`.
-EDGE_NAMES: tuple[str, ...] = tuple(EXTRA) + (
+# Authoritative feature names for the 77-column partial-link descriptor entering `edge.npz`.
+# 4 zero-split features pruned in schema v3 (A26-13): free_reverse, pair_coverage, single_coverage, single_changes.
+EDGE_NAMES: tuple[str, ...] = tuple(name for name in EXTRA if name != "free_reverse") + (
     "pair_error",
     "pair_gap",
     "pair_reverse",
     "pair_longest_tract",
-    "pair_coverage",
     "panel_mass",
     "panel_het",
     "panel_unexplained",
@@ -113,13 +126,11 @@ EDGE_NAMES: tuple[str, ...] = tuple(EXTRA) + (
     "panel_mean_novelty",
     "single_error",
     "single_tract",
-    "single_coverage",
     "single_identical",
     "single_exposed",
     "single_exchanges",
     "single_rev_exchanges",
     "single_change_diff",
-    "single_changes",
     "single_change_ratio",
     "single_family_votes",
     "single_score",
@@ -148,7 +159,7 @@ EDGE_NAMES: tuple[str, ...] = tuple(EXTRA) + (
     "donor_in_best_pair",
     "complement_spread",
 )
-assert len(EDGE_NAMES) == 81 and len(set(EDGE_NAMES)) == 81
+assert len(EDGE_NAMES) == 77 and len(set(EDGE_NAMES)) == 77
 
 
 _DENSE_SIGNATURE_LIMIT = 256
@@ -315,7 +326,7 @@ def signatures(r):
 @kernel(overloads=OVERLOADS["cluster._describe_core"], cache=True, nogil=True, parallel=True)
 def _describe_core(d, m, h, b):
     n = len(m)
-    z = np.zeros((n, 99))
+    z = np.zeros((n, 92))
     if b == 0 or n == 0 or h <= 0:
         return z
     x = np.zeros((n, 12))
@@ -373,17 +384,21 @@ def _describe_core(d, m, h, b):
     xmean11 = np.mean(x[:, 11])
     max_m2 = np.max(m[:, 2])
     for i in prange(n):
+        for k in range(1, 18):
+            z[i, k - 1] = m[i, k]
+        for k in range(6):
+            z[i, 17 + k] = x[i, k]
+        for k in range(7, 12):
+            z[i, 16 + k] = x[i, k]
         for k in range(18):
-            z[i, k] = m[i, k]
-            z[i, 30 + k] = allmean[k]
+            z[i, 28 + k] = allmean[k]
         for k in range(12):
-            z[i, 18 + k] = x[i, k]
-            z[i, 48 + k] = xmax[k]
-        z[i, 60] = h / (h + H_SCALE)
-        z[i, 61] = xmean11
-        z[i, 62] = xmean0
-        z[i, 63] = xmean1
-        z[i, 64] = xmean2
+            z[i, 46 + k] = xmax[k]
+        z[i, 58] = h / (h + H_SCALE)
+        z[i, 59] = xmean11
+        z[i, 60] = xmean0
+        z[i, 61] = xmean1
+        z[i, 62] = xmean2
         best = 2.0
         second = 2.0
         top = -1
@@ -416,13 +431,12 @@ def _describe_core(d, m, h, b):
             weak = max(weak, q12 * xj2)
             near += q12
             support += q12 * xj2
-        z[i, 65] = best
-        z[i, 66] = second
-        z[i, 67] = weak
-        z[i, 68] = near / denom_n
-        z[i, 69] = support / max(0.01, near)
-        z[i, 70] = least
-        z[i, 71] = xmean9_clamped
+        z[i, 63] = best
+        z[i, 64] = second
+        z[i, 65] = weak
+        z[i, 66] = support / max(0.01, near)
+        z[i, 67] = least
+        z[i, 68] = xmean9_clamped
         if top >= 0 and best < second:
             v = d[i, top, D_KNOWN]
             mv = max(1, v)
@@ -430,21 +444,22 @@ def _describe_core(d, m, h, b):
             conflict = d[i, top, D_INCOMPATIBLE] / mv
             q9 = d[i, top, D_FORCED_EXCHANGES] / h
             q10 = d[top, i, D_FORCED_EXCHANGES] / h
-            z[i, 72] = conflict
-            z[i, 73] = (d[i, top, D_INCOMPATIBLE] - d[i, top, D_LONGEST_TRACT]) / b
-            z[i, 74] = d[i, top, D_LONGEST_TRACT] / mv
-            z[i, 75] = coverage
-            z[i, 76] = d[i, top, D_IDENTICAL] / mv
-            z[i, 77] = d[i, top, D_DONOR_HOMO] / mv
-            z[i, 78] = d[i, top, D_EXPOSED] / mv
-            z[i, 79] = d[i, top, D_DONOR_CHANGES] / h
-            z[i, 80] = (d[top, i, D_DONOR_CHANGES] - d[i, top, D_DONOR_CHANGES]) / h
-            z[i, 81] = q9
-            z[i, 82] = q10
-            z[i, 83] = q9 - q10
-            z[i, 84] = math.exp(-40.0 * conflict) * coverage
-            for k in range(12):
-                z[i, 85 + k] = x[top, k]
-        z[i, 97] = max_m2
-        z[i, 98] = int(top >= 0 and gate > 0)
+            z[i, 69] = conflict
+            z[i, 70] = (d[i, top, D_INCOMPATIBLE] - d[i, top, D_LONGEST_TRACT]) / b
+            z[i, 71] = d[i, top, D_LONGEST_TRACT] / mv
+            z[i, 72] = d[i, top, D_IDENTICAL] / mv
+            z[i, 73] = d[i, top, D_DONOR_HOMO] / mv
+            z[i, 74] = d[i, top, D_DONOR_CHANGES] / h
+            z[i, 75] = (d[top, i, D_DONOR_CHANGES] - d[i, top, D_DONOR_CHANGES]) / h
+            z[i, 76] = q9
+            z[i, 77] = q10
+            z[i, 78] = q9 - q10
+            z[i, 79] = math.exp(-40.0 * conflict) * coverage
+            for k in range(6):
+                z[i, 80 + k] = x[top, k]
+            for k in range(7, 10):
+                z[i, 79 + k] = x[top, k]
+            z[i, 89] = x[top, 11]
+        z[i, 90] = max_m2
+        z[i, 91] = int(top >= 0 and gate > 0)
     return z

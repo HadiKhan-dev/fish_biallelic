@@ -39,13 +39,23 @@ def groups_from_read_setup(
     labels = np.asarray(read_setup["library"], dtype=np.int64)
     if labels.ndim != 1:
         raise ValueError("read_setup['library'] must be 1-D")
-    if len(labels) == 0:
+    n = len(labels)
+    if n == 0:
         groups: list[tuple[int, ...]] = []
     else:
         max_label = int(labels.max())
-        groups = [tuple(map(int, np.flatnonzero(labels == k))) for k in range(max_label + 1)]
-        if any(len(g) == 0 for g in groups):
+        if max_label >= n:
             raise ValueError("read_setup['library'] contains an empty library label")
+        if max_label < 0:
+            groups = []
+        else:
+            buckets: list[list[int]] = [[] for _ in range(max_label + 1)]
+            for sample_idx, label in enumerate(labels.tolist()):
+                if label >= 0:
+                    buckets[label].append(sample_idx)
+            if any(not bucket for bucket in buckets):
+                raise ValueError("read_setup['library'] contains an empty library label")
+            groups = [tuple(bucket) for bucket in buckets]
     if leaf_sizes is not None and [len(g) for g in groups] != list(map(int, leaf_sizes)):
         raise ValueError("published read-library sizes disagree with read_setup['library']")
     return groups

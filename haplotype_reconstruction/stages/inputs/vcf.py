@@ -232,10 +232,11 @@ def _read(
         raise InputError(f"{path}: FORMAT/AD allele depths are required (GT- or PL-only input is not supported)")
     sample_ids = header.sample_ids
     if samples is not None:
-        unknown = sorted(set(samples) - set(sample_ids))
+        requested = set(samples)
+        unknown = sorted(requested - set(sample_ids))
         if unknown:
             raise InputError(f"{path}: samples not in the header: {unknown}")
-        sample_ids = tuple(name for name in sample_ids if name in set(samples))
+        sample_ids = tuple(name for name in sample_ids if name in requested)
     tasks = [
         (str(path), contig, start, stop, None if samples is None else sample_ids, with_payload)
         for start, stop in _windows(header.lengths.get(contig), workers)
@@ -336,7 +337,8 @@ class VcfSource:
             )
         if len(header.sample_ids) < 3 or len(set(header.sample_ids)) != len(header.sample_ids):
             raise InputError(f"{self.path}: at least three uniquely named samples are required")
-        missing = [contig for contig in self._contigs if contig not in header.contigs]
+        header_contigs = set(header.contigs)
+        missing = [contig for contig in self._contigs if contig not in header_contigs]
         if missing:
             raise InputError(f"{self.path}: contigs not in the header: {', '.join(missing)}")
         reader = VCF(str(self.path))

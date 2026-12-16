@@ -114,7 +114,7 @@ def test_update_backstop_is_reported():
     assert fit.termination == "update_backstop" and fit.update_backstop
     assert not fit.converged
     np.testing.assert_array_equal(fit.panel, canonical(start)[0])  # one update: the frequency step only
-    assert CONFIG.update_backstop(3, 20) == 20 + 4 * 3 + 2 * 20  # documented backstop 20 + 4K + 2L
+    assert CONFIG.update_backstop(3, 20) == 20 + 4 * 2 + 2 * 5  # documented backstop 20 + 4*ceil(log2(max(2, K))) + 2*ceil(log2(max(2, L)))
 
 
 def test_sample_order_and_allele_coding_do_not_change_the_endpoint():

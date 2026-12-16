@@ -410,7 +410,8 @@ def test_b144_replacement_limit_binned_graph_normalization_and_usage_buckets():
     assert sp.replacement_children_limit(1) == 48
     assert sp.replacement_children_limit(11) == 48
     assert sp.replacement_children_limit(12) == 52
-    assert sp.replacement_children_limit(30) == 124
+    assert sp.replacement_children_limit(15) == 64
+    assert sp.replacement_children_limit(30) == 64
 
     # _assignment_graph_binned: bounded W <= 64 * N, gcd-normalized, mirror & sample-order invariant.
     k, n, length = 4, 10, 800

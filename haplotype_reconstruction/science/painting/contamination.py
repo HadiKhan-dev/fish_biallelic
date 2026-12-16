@@ -700,6 +700,42 @@ def donor_cell_rows(alt, depth, laws, lo: int, hi: int) -> tuple[np.ndarray, np.
     return alt_cells, ref_cells
 
 
+def law_component_sums(laws) -> np.ndarray:
+    """float64 [L, 3] column sums of law_components across all samples (for O(N L) pooled donor cells)."""
+    return np.ascontiguousarray(np.stack([c.sum(axis=0, dtype=np.float64) for c in laws], axis=1))
+
+
+def pooled_donor_cell_rows(alt, depth, laws, law_sums: np.ndarray, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+    """Donor sufficient statistics of libraries lo..hi-1 summed over every donor D: [hi - lo, 3, 3] exact match to
+    ``donor_cell_rows(...).sum(axis=1)`` in O((hi - lo) L) using linearity against precomputed ``law_sums`` [L, 3]."""
+    rows_alt = np.asarray(alt[lo:hi], dtype=np.float64)
+    rows_ref = np.asarray(depth[lo:hi], dtype=np.float64) - rows_alt
+    pooled_alt = np.empty((hi - lo, 3, 3), dtype=np.float64)
+    pooled_ref = np.empty_like(pooled_alt)
+    for g in range(3):
+        mask = laws[g][lo:hi]
+        pooled_alt[:, g, :] = (rows_alt * mask) @ law_sums
+        pooled_ref[:, g, :] = (rows_ref * mask) @ law_sums
+    return pooled_alt, pooled_ref
+
+
+def donor_cell_rows_for(alt_rows, depth_rows, laws, rows) -> tuple[np.ndarray, np.ndarray]:
+    """Donor sufficient statistics [len(rows), N, 3, 3] for selected library indices ``rows`` whose ALT and depth
+    counts are supplied in ``alt_rows`` and ``depth_rows`` [len(rows), L]: O(len(rows) N L) (exact)."""
+    idx = np.asarray(rows, dtype=np.int64)
+    r_alt = np.asarray(alt_rows, dtype=np.float64)
+    r_ref = np.asarray(depth_rows, dtype=np.float64) - r_alt
+    alt_cells = np.empty((len(idx), laws[0].shape[0], 3, 3), dtype=np.float64)
+    ref_cells = np.empty_like(alt_cells)
+    for g in range(3):
+        mask = laws[g][idx]
+        weighted_alt, weighted_ref = r_alt * mask, r_ref * mask
+        for h in range(3):
+            alt_cells[:, :, g, h] = weighted_alt @ laws[h].T
+            ref_cells[:, :, g, h] = weighted_ref @ laws[h].T
+    return alt_cells, ref_cells
+
+
 def law_components(laws) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """float64 [N, L] law component g = 0, 1, 2 of painted_genotype_laws (built once per contig for every block)."""
     laws = np.asarray(laws)
@@ -775,15 +811,18 @@ __all__ = [
     "corrected_likelihoods",
     "decide",
     "donor_cell_rows",
+    "donor_cell_rows_for",
     "donor_frequency",
     "donor_probabilities",
     "donor_statistics",
     "fit_donor",
     "fit_population",
+    "law_component_sums",
     "law_components",
     "leave_one_out_frequency",
     "own_probabilities",
     "painted_genotype_laws",
+    "pooled_donor_cell_rows",
     "population_cells",
     "population_flags",
     "q_bin",

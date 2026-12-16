@@ -177,6 +177,7 @@ class RefinementTeam:
         pending = list(enumerate(functions))
         pending.reverse()
         futures: dict[int, Future[Any]] = {}
+        active: set[Future[Any]] = set()
 
         def admit() -> None:
             with shares.lock:
@@ -187,11 +188,13 @@ class RefinementTeam:
             for pos, (index, fn) in enumerate(starting):
                 fut: Future[Any] = Future()
                 futures[index] = fut
+                active.add(fut)
                 try:
                     threading.Thread(target=run, args=(index, fn, fut), daemon=True).start()
                 except BaseException:
                     shares.finish(index)
                     futures.pop(index, None)
+                    active.discard(fut)
                     for idx_rest, _ in starting[pos + 1 :]:
                         shares.finish(idx_rest)
                     pending.clear()
@@ -202,11 +205,14 @@ class RefinementTeam:
                 for index in range(len(functions)):
                     admit()
                     while not (index in futures and futures[index].done()):
-                        active = [f for f in futures.values() if not f.done()]
                         if active:
-                            wait(active, timeout=SHARE_POLL_SECONDS, return_when=FIRST_COMPLETED)
+                            done_now, _ = wait(active, timeout=SHARE_POLL_SECONDS, return_when=FIRST_COMPLETED)
+                            if done_now:
+                                active.difference_update(done_now)
                         admit()
-                    yield futures.pop(index).result()
+                    finished = futures.pop(index)
+                    active.discard(finished)
+                    yield finished.result()
             finally:
                 pending.clear()
                 with shares.lock:

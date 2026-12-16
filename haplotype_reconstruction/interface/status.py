@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_left
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -52,15 +54,20 @@ def _records(directory: Path) -> list[dict[str, Any]]:
                 updated_utc=data.get("updated_utc"),
                 active_stages=data.get("active_stages", []),
                 error=data.get("error"),
-                exclusive_stage_seconds={
-                    name: sum(row.get("exclusive_seconds", 0) for row in stages if row.get("stage") == name)
-                    for name in sorted({row["stage"] for row in stages if "stage" in row})
-                },
+                exclusive_stage_seconds=_exclusive_stage_seconds(stages),
             )
         )
     return rows
 
 
+
+
+def _exclusive_stage_seconds(stages: Sequence[dict[str, Any]]) -> dict[str, float]:
+    totals: dict[str, float] = defaultdict(int)
+    for row in stages:
+        if "stage" in row:
+            totals[row["stage"]] += row.get("exclusive_seconds", 0)
+    return {name: totals[name] for name in sorted(totals)}
 
 
 def _progress(stage: str, file: Any) -> Any:
@@ -154,10 +161,13 @@ def run_status(
         if not directory.is_dir() or not root.is_dir():
             raise OSError(f"{directory}: no initialized run directory")
         store = CheckpointStore(root)
-        store.check_layout()
         from ..store.status_index import load_index
 
-        load_index(store.run)
+        try:
+            load_index(store.run)
+        except ValueError:
+            pass  # Let check_layout() report a mismatched container header as unsupported_release.
+        store.check_layout()
         for name in store.contig_names():
             load_index(store.contig(name))
         manifest = store.manifest("run")
@@ -185,8 +195,9 @@ def run_status(
         # the explicit record-reuse override: which stages' records are accepted under remembered sources, and when
         report["records_reused"] = dict(stages=ledger["reused"], uses=len(ledger["history"]), last=ledger["history"][-1:])
         known = list(dict.fromkeys([*manifest.get("contigs", ()), *sorted(store.contig_names(), key=_natural_key)]))
+        known_set = frozenset(known)
         if contigs is not None:
-            unknown = [name for name in contigs if name not in known]
+            unknown = [name for name in contigs if name not in known_set]
             if unknown:
                 raise SettingsError(
                     f"unknown contigs: {', '.join(unknown)}; available contigs: {', '.join(known)}"
@@ -194,16 +205,21 @@ def run_status(
             names = list(dict.fromkeys(contigs))
         else:
             names = known
+        excluded_set = frozenset(selection.excluded)
         for name in names:
             file = store.contig(name)
             row: dict[str, Any] = dict(size_bytes=file.size(), stages={}, complete=[])
-            if name in selection.excluded:
+            if name in excluded_set:
                 row["excluded_from_analysis"] = True
             try:
                 row["complete"] = completed_stages(file)
+                all_keys = file.keys()
+                key_set = frozenset(all_keys)
                 for stage in _CONTIG_STAGES:
                     prefix = STAGES[stage].prefix
-                    if file.keys(prefix + "/") or file.has(prefix):
+                    slash = prefix + "/"
+                    pos = bisect_left(all_keys, slash)
+                    if (pos < len(all_keys) and all_keys[pos].startswith(slash)) or prefix in key_set:
                         row["stages"][stage] = _progress(stage, file)
             except (OSError, ValueError, RuntimeError, ImportError, AttributeError) as error:
                 report["errors"].append(f"{name}: {error}")

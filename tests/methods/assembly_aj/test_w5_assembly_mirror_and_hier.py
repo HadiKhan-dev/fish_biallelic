@@ -1088,17 +1088,24 @@ def test_5r4_sf3_and_nit2_founder_gate_leaves_validation_working_bytes_and_reado
     states = k * (k + 1) // 2
     chk_step = max(fg_mod.CHECKPOINT_STEP, math.isqrt(n_sites))
     n_chk = max(1, (n_sites + chk_step - 1) // chk_step)
-    per_worker = 8 * n_chk * states + 4 * n_chk + (chk_step + 1) * (states + k + 6)
+    # ADV_ASM_JOIN #5: account for int16 seg_back, 14*L site_viterbi scratch, adj_step_cost (8*L),
+    # int64 site_lat_start (+4*L -> 30 + 2k), and retained/in-flight RLE budget (2 * _PI_RLE_BUDGET_BYTES).
+    per_worker = 8 * n_chk * states + 4 * n_chk + (chk_step + 1) * (2 * states + k + 6) + 14 * n_sites
     row_bytes_max = max(1, n_sites * (36 + 8 * k))
     accum_ub = min(k * row_bytes_max, max(row_bytes_max, fg_mod._ACCUM_BUDGET_BYTES))
     strip_ub = max(1, min(k, fg_mod._ACCUM_BUDGET_BYTES // max(1, n_sites * 28)))
-    # v4.45.0 A14-B11: checkpointed 1-D mosaic DP (21 * n_sites + checkpoint scratch per worker) and the
-    # int32 site-lattice span buffer ((26 + 2k) * n_sites) replace the pre-4.45 (13 + k) and (24 + 2k) terms.
     z_chk = (16 * n_chk + 2 * (chk_step + 1)) * k
     z_dp = min(w, strip_ub) * (21 * n_sites + z_chk)
-    other = max(min(w, batch_cap) * per_worker, z_dp) + accum_ub + 4 * k * n_sites + (26 + 2 * k) * n_sites
+    other = (
+        max(min(w, batch_cap) * per_worker + 8 * n_sites, z_dp)
+        + accum_ub
+        + 4 * k * n_sites
+        + (30 + 2 * k) * n_sites
+        + 2 * fg_mod._PI_RLE_BUDGET_BYTES
+    )
     assert wb_small - other == dual_batch_buf
-    assert fg_mod.working_bytes(1_000_000, 31, 76) < (1 << 30)
+    # ADV_ASM_JOIN #5: ~1.60 GiB at L=1M, K=31, w=76 (preserves batch_cap=41 parallelism).
+    assert fg_mod.working_bytes(1_000_000, 31, 76) < (2 << 30)
 
     # Readonly metadata arrays passed directly to mosaic_evidence_components match writable and compile no undeclared overload.
     length = 8

@@ -51,10 +51,15 @@ Window tuple (the Numba argument of every kernel):
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
 import math
+import os
+import threading
+import weakref
 
 import numpy as np
-from numba import prange
+from numba import objmode, prange
 
 from haplotype_reconstruction.core.kernels import kernel
 
@@ -89,6 +94,54 @@ COST_ARRAYS = 6
 # ~30,000 over 10-15M informative sample-sites), and a repeated triple's seven values are copied instead of
 # recomputed. The memo holds values of the same arithmetic for the same input, so it changes time only.
 MEMO_SLOTS = 2048
+# Lazy chunked informative-site index used by `_fill_costs` when a boundary probe crosses `_LOCAL_PROBE`
+# uninformative sites: `prev_inf`/`next_inf` store exact nearest-informative indices per `_COST_INDEX_CHUNK`
+# sites (matching `WINDOW_MIN_SITES`), and a bottom-up segment tree of `_HAZ_LEAF`-site hazard sums computes
+# arbitrary gap masses without subtraction (immune to cancellation and `+inf - +inf`).
+_LOCAL_PROBE = 256
+_COST_INDEX_CHUNK = 4096
+_HAZ_LEAF = 64
+_COST_INDEX_MAX_ENTRIES = 8
+_COST_INDEX_MAX_BYTES = 128 << 20
+
+
+@dataclass
+class _CostIndexEntry:
+    token: int
+    meta_sig: tuple
+    ev_ref: weakref.ref
+    kept_ref: weakref.ref
+    haz_ref: weakref.ref
+    prev_inf: np.ndarray
+    next_inf: np.ndarray
+    indexed: np.ndarray
+    haz_tree: np.ndarray | None
+    nbytes: int
+    lock: threading.Lock
+
+
+_COST_INDEX_LOCK = threading.RLock()
+_COST_INDEX_CACHE: OrderedDict[tuple[int, int, int], _CostIndexEntry] = OrderedDict()
+_COST_INDEX_SEQ = 0
+
+
+def _clear_cost_index_cache() -> None:
+    """Drop all cached `_fill_costs` chunk indices (also used after fork or in-place test edits)."""
+    with _COST_INDEX_LOCK:
+        dropped = list(_COST_INDEX_CACHE.values())
+        _COST_INDEX_CACHE.clear()
+    dropped.clear()
+
+
+def _reset_cost_index_after_fork() -> None:
+    global _COST_INDEX_LOCK, _COST_INDEX_CACHE, _COST_INDEX_SEQ
+    _COST_INDEX_LOCK = threading.RLock()
+    _COST_INDEX_CACHE = OrderedDict()
+    _COST_INDEX_SEQ = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_cost_index_after_fork)
 
 
 # ------------------------------------------------------------------ one sample-site from the evidence
@@ -146,8 +199,9 @@ def gap_cost(mass, founders):
 def cost_value(ev, kept, hazards, s, f, founders, reverse):
     """The switch cost of sample s at forward site f, computed alone: forward orientation, the cost entering f
     from the sample's previous informative site; reversed orientation, the cost entering its next informative
-    site after f. +inf at a skipped site and without such a site. The hazards are summed from the earlier site
-    onwards, using the same summation order as the window fill."""
+    site after f. +inf at a skipped site and without such a site. The hazards are summed with the same
+    canonical rule as `_fill_costs` (left-to-right for gaps `<= _LOCAL_PROBE`, canonical dyadic `_HAZ_LEAF`
+    tree reduction via `_hazard_sum_direct` for longer gaps)."""
     sites = len(kept)
     if not informative_at(ev, kept, s, f):
         return np.float32(np.inf)
@@ -155,8 +209,11 @@ def cost_value(ev, kept, hazards, s, f, founders, reverse):
     if reverse:
         mass = 0.0
         for t in range(f + 1, sites):
-            mass += hazards[t]
+            if t - f <= _LOCAL_PROBE:
+                mass += hazards[t]
             if informative_at(ev, kept, s, t):
+                if t - f > _LOCAL_PROBE:
+                    mass = _hazard_sum_direct(hazards, f + 1, t + 1)
                 return gap_cost(mass, K)
         return np.float32(np.inf)
     i = f - 1
@@ -164,10 +221,7 @@ def cost_value(ev, kept, hazards, s, f, founders, reverse):
         i -= 1
     if i < 0:
         return np.float32(np.inf)
-    mass = 0.0
-    for t in range(i + 1, f + 1):
-        mass += hazards[t]
-    return gap_cost(mass, K)
+    return gap_cost(_hazard_sum_direct(hazards, i + 1, f + 1), K)
 
 
 # ------------------------------------------------------------------ kernel accessors
@@ -351,19 +405,331 @@ def _fill_logs(ev, kept, partial, logs, plogs, pmap, base, s0, s1, c0, c1):
 
 @kernel(overloads=overloads_for(__name__, "_fill_partial"), cache=True, parallel=True, nogil=True)
 def _fill_partial(ev, kept, partial, plogs, pmap, base, s0, s1, c0, c1):
-    """Codes 3-6 of the partial sites among columns [c0, c1) for samples [s0, s1)."""
+    """Codes 3-6 of the partial sites among columns [c0, c1) for samples [s0, s1). Uses a call-local
+    per-sample hash memo (MEMO_SLOTS) keyed on exact likelihood triples when at least 256 partial columns
+    are present, matching `_fill_logs` with zero cross-call mutable state."""
+    if c1 <= c0 or s1 <= s0:
+        return
+    n_partial = 0
+    for k in range(c0, c1):
+        if pmap[k] >= 0:
+            n_partial += 1
+    if n_partial == 0:
+        return
+    pcols = np.empty(n_partial, np.int64)
+    pos = 0
+    for k in range(c0, c1):
+        if pmap[k] >= 0:
+            pcols[pos] = k
+            pos += 1
+    if n_partial < 256:
+        for s in prange(s0, s1):
+            r = s - s0
+            v = np.empty(7)
+            for idx in range(n_partial):
+                k = pcols[idx]
+                f = base + k
+                if not partial[f]:
+                    continue
+                if site_values(ev, kept, partial, s, f, v):
+                    slot = pmap[k]
+                    plogs[r, slot, 0] = v[3]
+                    plogs[r, slot, 1] = v[4]
+                    plogs[r, slot, 2] = v[5]
+                    plogs[r, slot, 3] = v[6]
+        return
     for s in prange(s0, s1):
         r = s - s0
+        keys = np.empty((MEMO_SLOTS, 3), np.float32)
+        used = np.zeros(MEMO_SLOTS, np.bool_)
+        found = np.zeros(MEMO_SLOTS, np.bool_)
+        values = np.empty((MEMO_SLOTS, 4))
         v = np.empty(7)
-        for k in range(c0, c1):
-            slot = pmap[k]
-            if slot < 0:
+        for idx in range(n_partial):
+            k = pcols[idx]
+            f = base + k
+            if not kept[f] or not partial[f]:
                 continue
-            if site_values(ev, kept, partial, s, base + k, v):
-                plogs[r, slot, 0] = v[3]
-                plogs[r, slot, 1] = v[4]
-                plogs[r, slot, 2] = v[5]
-                plogs[r, slot, 3] = v[6]
+            slot = pmap[k]
+            x0, x1, x2 = ev[s, f, 0], ev[s, f, 1], ev[s, f, 2]
+            if not (0.0 <= x0 < 1.0e6 and 0.0 <= x1 < 1.0e6 and 0.0 <= x2 < 1.0e6):
+                if site_values(ev, kept, partial, s, f, v):
+                    plogs[r, slot, 0] = v[3]
+                    plogs[r, slot, 1] = v[4]
+                    plogs[r, slot, 2] = v[5]
+                    plogs[r, slot, 3] = v[6]
+                continue
+            h = _memo_slot(x0, x1, x2)
+            if not (used[h] and keys[h, 0] == x0 and keys[h, 1] == x1 and keys[h, 2] == x2):
+                informative, p0, p1, p2 = centred_likelihoods(x0, x1, x2)
+                if informative:
+                    q0 = np.float64(p0)
+                    q1 = np.float64(p1)
+                    q2 = np.float64(p2)
+                    values[h, 0] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 3))
+                    values[h, 1] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 4))
+                    values[h, 2] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 5))
+                    values[h, 3] = robust_log_likelihood(predictive_likelihood(q0, q1, q2, 6))
+                keys[h, 0] = x0
+                keys[h, 1] = x1
+                keys[h, 2] = x2
+                used[h] = True
+                found[h] = informative
+            if found[h]:
+                plogs[r, slot, 0] = values[h, 0]
+                plogs[r, slot, 1] = values[h, 1]
+                plogs[r, slot, 2] = values[h, 2]
+                plogs[r, slot, 3] = values[h, 3]
+
+
+@kernel(overloads=overloads_for(__name__, "_build_hazard_tree"), cache=True, nogil=True)
+def _build_hazard_tree(hazards):
+    """Iterative power-of-two bottom-up segment tree of `_HAZ_LEAF`-site hazard sums (length `2 * cap`)."""
+    sites = len(hazards)
+    leaves = (sites + _HAZ_LEAF - 1) // _HAZ_LEAF
+    if leaves == 0:
+        return np.zeros(0, np.float64)
+    cap = 1
+    while cap < leaves:
+        cap <<= 1
+    tree = np.zeros(2 * cap, np.float64)
+    for m in range(leaves):
+        lo = m * _HAZ_LEAF
+        hi = min(sites, lo + _HAZ_LEAF)
+        total = 0.0
+        for t in range(lo, hi):
+            total += hazards[t]
+        tree[cap + m] = total
+    for i in range(cap - 1, 0, -1):
+        tree[i] = tree[2 * i] + tree[2 * i + 1]
+    return tree
+
+
+@kernel(overloads=(), inline="always", nogil=True)
+def _hazard_sum(hazards, tree, leaves, a, b):
+    """Canonical sum of `hazards[a:b]` without subtraction in `O(log((b - a) / _HAZ_LEAF))`.
+
+    Uses left-to-right addition for `b - a <= _LOCAL_PROBE`, and otherwise sums the partial leading
+    leaf, aligned power-of-two dyadic interior `_HAZ_LEAF`-site blocks from left to right (`leaves`
+    being the power-of-two capacity from `_build_hazard_tree`), and the partial trailing leaf.
+    Matches `_hazard_sum_direct` bitwise across all window placements (including `inf` and `NaN`).
+    """
+    mass = 0.0
+    if b - a <= _LOCAL_PROBE:
+        for t in range(a, b):
+            mass += hazards[t]
+        return mass
+    la = a // _HAZ_LEAF
+    lb = (b - 1) // _HAZ_LEAF
+    for t in range(a, (la + 1) * _HAZ_LEAF):
+        mass += hazards[t]
+    m = la + 1
+    while m < lb:
+        node = leaves + m
+        step = 1
+        while (node & 1) == 0 and m + (step << 1) <= lb:
+            node >>= 1
+            step <<= 1
+        mass += tree[node]
+        m += step
+    for t in range(lb * _HAZ_LEAF, b):
+        mass += hazards[t]
+    return mass
+
+
+@kernel(overloads=(), inline="always", nogil=True)
+def _hazard_sum_direct(hazards, a, b):
+    """Stateless canonical sum of `hazards[a:b]` in `O(b - a)` matching `_hazard_sum` bitwise."""
+    mass = 0.0
+    if b - a <= _LOCAL_PROBE:
+        for t in range(a, b):
+            mass += hazards[t]
+        return mass
+    la = a // _HAZ_LEAF
+    lb = (b - 1) // _HAZ_LEAF
+    for t in range(a, (la + 1) * _HAZ_LEAF):
+        mass += hazards[t]
+    stack = np.empty(64, np.float64)
+    m = la + 1
+    while m < lb:
+        step = 1
+        depth = 0
+        while (m & step) == 0 and m + (step << 1) <= lb:
+            step <<= 1
+            depth += 1
+        for j in range(step):
+            s = 0.0
+            lo = (m + j) * _HAZ_LEAF
+            for t in range(lo, lo + _HAZ_LEAF):
+                s += hazards[t]
+            d = 0
+            jj = j
+            while jj & 1:
+                s = stack[d] + s
+                d += 1
+                jj >>= 1
+            stack[d] = s
+        mass += stack[depth]
+        m += step
+    for t in range(lb * _HAZ_LEAF, b):
+        mass += hazards[t]
+    return mass
+
+
+@kernel(overloads=(), inline="always", nogil=True)
+def _index_one_sample(ev, kept, s, sites, chunks, prev_inf, next_inf):
+    last = -1
+    for m in range(chunks):
+        c0 = m * _COST_INDEX_CHUNK
+        c1 = min(sites, c0 + _COST_INDEX_CHUNK)
+        first = sites
+        for t in range(c0, c1):
+            if informative_at(ev, kept, s, t):
+                if first == sites:
+                    first = t
+                last = t
+        prev_inf[s, m] = last
+        next_inf[s, m] = first
+    nxt = sites
+    for m in range(chunks - 1, -1, -1):
+        if next_inf[s, m] < nxt:
+            nxt = next_inf[s, m]
+        else:
+            next_inf[s, m] = nxt
+
+
+@kernel(overloads=overloads_for(__name__, "_index_cost_samples"), cache=True, parallel=True, nogil=True)
+def _index_cost_samples(ev, kept, todo, prev_inf, next_inf):
+    """Populate `prev_inf[s, m]` (max informative site in `[0, (m + 1) * C)`, or `-1`) and `next_inf[s, m]`
+    (min informative site in `[m * C, sites)`, or `sites`) for each sample `s` in `todo` in one pass."""
+    sites = len(kept)
+    chunks = prev_inf.shape[1]
+    n_todo = len(todo)
+    if n_todo < 4:
+        for idx in range(n_todo):
+            _index_one_sample(ev, kept, todo[idx], sites, chunks, prev_inf, next_inf)
+        return
+    for idx in prange(n_todo):
+        _index_one_sample(ev, kept, todo[idx], sites, chunks, prev_inf, next_inf)
+
+
+def _get_cost_index(
+    ev: np.ndarray, kept: np.ndarray, hazards: np.ndarray, missed: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(prev_inf, next_inf, haz_tree)` for `(ev, kept, hazards)`, lazily indexing `missed` samples.
+
+    Keyed by array identity with weakref eviction on GC and bounded LRU size; treats `(ev, kept, hazards)` as
+    immutable component evidence matching the `Windows` contract.
+    """
+    global _COST_INDEX_SEQ
+    samples, sites = int(ev.shape[0]), int(ev.shape[1])
+    chunks = (sites + _COST_INDEX_CHUNK - 1) // _COST_INDEX_CHUNK
+    leaves = (sites + _HAZ_LEAF - 1) // _HAZ_LEAF
+    haz_cap = 1 << (leaves - 1).bit_length() if leaves > 0 else 0
+    nbytes = 2 * samples * chunks * 8 + samples + 2 * haz_cap * 8
+    if nbytes > _COST_INDEX_MAX_BYTES:
+        # Never pin a single entry exceeding the cache byte cap.
+        prev_inf = np.empty((samples, chunks), np.int64)
+        next_inf = np.empty((samples, chunks), np.int64)
+        haz_tree = _build_hazard_tree(hazards)
+        todo = np.ascontiguousarray(np.unique(missed), np.int64)
+        if todo.size:
+            _index_cost_samples(ev, kept, todo, prev_inf, next_inf)
+        return prev_inf, next_inf, haz_tree
+    key = (id(ev), id(kept), id(hazards))
+    meta_sig = (
+        int(ev.ctypes.data),
+        int(kept.ctypes.data),
+        int(hazards.ctypes.data),
+        ev.shape,
+        ev.strides,
+        ev.dtype,
+        kept.shape,
+        kept.strides,
+        kept.dtype,
+        hazards.shape,
+        hazards.strides,
+        hazards.dtype,
+    )
+    lock = _COST_INDEX_LOCK
+    dropped: list[_CostIndexEntry] = []
+    with lock:
+        cache = _COST_INDEX_CACHE
+        entry = cache.get(key)
+        if entry is not None:
+            if (
+                entry.ev_ref() is ev
+                and entry.kept_ref() is kept
+                and entry.haz_ref() is hazards
+                and entry.meta_sig == meta_sig
+            ):
+                cache.move_to_end(key)
+            else:
+                removed = cache.pop(key, None)
+                if removed is not None:
+                    dropped.append(removed)
+                entry = None
+        if entry is None:
+            _COST_INDEX_SEQ += 1
+            token = _COST_INDEX_SEQ
+
+            def _evict(
+                _ref: weakref.ref,
+                k: tuple[int, int, int] = key,
+                t: int = token,
+                c: OrderedDict = cache,
+                lk: threading.RLock = lock,
+            ) -> None:
+                if c is not _COST_INDEX_CACHE:
+                    return
+                with lk:
+                    cur = c.get(k)
+                    if cur is not None and cur.token == t:
+                        c.pop(k, None)
+
+            entry = _CostIndexEntry(
+                token=token,
+                meta_sig=meta_sig,
+                ev_ref=weakref.ref(ev, _evict),
+                kept_ref=weakref.ref(kept, _evict),
+                haz_ref=weakref.ref(hazards, _evict),
+                prev_inf=np.empty((samples, chunks), np.int64),
+                next_inf=np.empty((samples, chunks), np.int64),
+                indexed=np.zeros(samples, np.bool_),
+                haz_tree=None,
+                nbytes=nbytes,
+                lock=threading.Lock(),
+            )
+            cache[key] = entry
+            while len(cache) > 1:
+                total_bytes = sum(item.nbytes for item in tuple(cache.values()))
+                if len(cache) <= _COST_INDEX_MAX_ENTRIES and total_bytes <= _COST_INDEX_MAX_BYTES:
+                    break
+                oldest_key = next(iter(cache))
+                if oldest_key == key:
+                    break
+                removed = cache.pop(oldest_key, None)
+                if removed is not None:
+                    dropped.append(removed)
+    dropped.clear()
+    with entry.lock:
+        haz_tree = entry.haz_tree
+        if haz_tree is None:
+            haz_tree = _build_hazard_tree(hazards)
+            entry.haz_tree = haz_tree
+        todo = missed[~entry.indexed[missed]]
+        if todo.size:
+            todo = np.ascontiguousarray(todo, np.int64)
+            _index_cost_samples(ev, kept, todo, entry.prev_inf, entry.next_inf)
+            entry.indexed[todo] = True
+    return entry.prev_inf, entry.next_inf, haz_tree
+
+
+@kernel(overloads=(), cache=True, nogil=True)
+def _lookup_cost_index(ev, kept, hazards, missed):
+    with objmode(prev_inf="int64[:, ::1]", next_inf="int64[:, ::1]", haz_tree="float64[::1]"):
+        prev_inf, next_inf, haz_tree = _get_cost_index(ev, kept, hazards, missed)
+    return prev_inf, next_inf, haz_tree
 
 
 @kernel(overloads=overloads_for(__name__, "_fill_costs"), cache=True, parallel=True, nogil=True)
@@ -371,9 +737,15 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
     """Switch costs of columns [c0, c1) (forward sites base + c) for samples [s0, s1) in either orientation,
     forward, the cost entering each informative site from the sample's previous
     informative site (the hazards summed onwards from it); reversed, the forward cost of its next informative
-    site. A gap of one edge, the common case, reads the per-site cost table."""
+    site. A gap of one edge, the common case, reads the per-site cost table. Boundary gaps exceeding
+    `_LOCAL_PROBE` resolve via the lazy chunked `prev_inf`/`next_inf` index and zero-subtraction canonical
+    dyadic hazard tree in `O(1)` chunk lookup + `O(log L)` hazard sum (matching `cost_value`, resident
+    fills, and `boundary_costs` bitwise via `_hazard_sum_direct`)."""
     sites = len(kept)
     f0, f1 = base + c0, base + c1
+    rows = s1 - s0
+    if f1 <= f0 or rows <= 0 or sites == 0:
+        return
     K = float(founders)
     # The cost of a one-edge gap into site t (mass = 0.0 + hazards[t], bitwise hazards[t]).
     lo = f0 if not reverse else f0 + 1
@@ -381,21 +753,88 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
     unit = np.empty(max(0, hi - lo), np.float32)
     for t in range(lo, hi):
         unit[t - lo] = gap_cost(0.0 + hazards[t], K)
-    for s in prange(s0, s1):
-        r = s - s0
-        if not reverse:
-            # the sample's state entering f0: its previous informative site i (if any) and the hazards since
+    if not reverse:
+        if f0 == 0:
+            for s in prange(s0, s1):
+                r = s - s0
+                seen = False
+                mass = 0.0
+                last = -1
+                for f in range(f0, f1):
+                    if seen and f - last <= _LOCAL_PROBE:
+                        mass += hazards[f]
+                    if not informative_at(ev, kept, s, f):
+                        costs[r, f - base] = np.inf
+                        continue
+                    if not seen:
+                        costs[r, f - base] = np.inf
+                    elif last == f - 1:
+                        costs[r, f - base] = unit[f - lo]
+                    else:
+                        if f - last > _LOCAL_PROBE:
+                            mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+                        costs[r, f - base] = gap_cost(mass, K)
+                    seen = True
+                    mass = 0.0
+                    last = f
+            return
+        stop = max(0, f0 - _LOCAL_PROBE)
+        bound = np.empty(rows, np.int64)
+        for s in prange(s0, s1):
             i = f0 - 1
-            while i >= 0 and not informative_at(ev, kept, s, i):
+            while i >= stop and not informative_at(ev, kept, s, i):
                 i -= 1
-            seen = i >= 0
-            mass = 0.0
-            if seen:
-                for t in range(i + 1, f0):
-                    mass += hazards[t]
+            if i < stop and stop > 0:
+                bound[s - s0] = -2
+            else:
+                bound[s - s0] = i
+        n_miss = 0
+        for r in range(rows):
+            if bound[r] == -2:
+                n_miss += 1
+        if n_miss > 0:
+            missed = np.empty(n_miss, np.int64)
+            pos = 0
+            for r in range(rows):
+                if bound[r] == -2:
+                    missed[pos] = s0 + r
+                    pos += 1
+            prev_inf, next_inf, haz_tree = _lookup_cost_index(ev, kept, hazards, missed)
+        else:
+            prev_inf = np.empty((0, 0), np.int64)
+            next_inf = np.empty((0, 0), np.int64)
+            haz_tree = np.empty(0, np.float64)
+        haz_leaves = haz_tree.shape[0] >> 1
+        m0 = (stop - 1) // _COST_INDEX_CHUNK if stop > 0 else 0
+        for s in prange(s0, s1):
+            r = s - s0
+            b = bound[r]
+            if b == -2:
+                p = prev_inf[s, m0]
+                if p < stop:
+                    i = p
+                else:
+                    n = next_inf[s, m0]
+                    if n >= stop:
+                        i = prev_inf[s, m0 - 1] if m0 > 0 else -1
+                    else:
+                        i = stop - 1
+                        while i > n and not informative_at(ev, kept, s, i):
+                            i -= 1
+                seen = i >= 0
+                mass = 0.0
+                need_pre_mass = seen
+            else:
+                i = b
+                seen = i >= 0
+                mass = 0.0
+                if seen:
+                    for t in range(i + 1, f0):
+                        mass += hazards[t]
+                need_pre_mass = False
             last = i
             for f in range(f0, f1):
-                if seen:
+                if seen and not need_pre_mass and f - last <= _LOCAL_PROBE:
                     mass += hazards[f]
                 if not informative_at(ev, kept, s, f):
                     costs[r, f - base] = np.inf
@@ -405,15 +844,20 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
                 elif last == f - 1:
                     costs[r, f - base] = unit[f - lo]
                 else:
+                    if need_pre_mass:
+                        mass = _hazard_sum(hazards, haz_tree, haz_leaves, i + 1, f + 1)
+                        need_pre_mass = False
+                    elif f - last > _LOCAL_PROBE:
+                        mass = _hazard_sum_direct(hazards, last + 1, f + 1)
                     costs[r, f - base] = gap_cost(mass, K)
                 seen = True
                 mass = 0.0
                 last = f
-        else:
-            # the sample's next informative site at or after f1
-            nxt = f1
-            while nxt < sites and not informative_at(ev, kept, s, nxt):
-                nxt += 1
+        return
+    if f1 >= sites:
+        for s in prange(s0, s1):
+            r = s - s0
+            nxt = sites
             for f in range(f1 - 1, f0 - 1, -1):
                 if not informative_at(ev, kept, s, f):
                     costs[r, f - base] = np.inf
@@ -422,12 +866,81 @@ def _fill_costs(ev, kept, hazards, costs, base, s0, s1, c0, c1, founders, revers
                     costs[r, f - base] = np.inf
                 elif nxt == f + 1:
                     costs[r, f - base] = unit[nxt - lo]
+                elif nxt - f > _LOCAL_PROBE:
+                    costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
                 else:
                     mass = 0.0
                     for t in range(f + 1, nxt + 1):
                         mass += hazards[t]
                     costs[r, f - base] = gap_cost(mass, K)
                 nxt = f
+        return
+    stop = min(sites, f1 + _LOCAL_PROBE)
+    bound = np.empty(rows, np.int64)
+    for s in prange(s0, s1):
+        nxt = f1
+        while nxt < stop and not informative_at(ev, kept, s, nxt):
+            nxt += 1
+        if nxt >= stop and stop < sites:
+            bound[s - s0] = -2
+        else:
+            bound[s - s0] = nxt
+    n_miss = 0
+    for r in range(rows):
+        if bound[r] == -2:
+            n_miss += 1
+    if n_miss > 0:
+        missed = np.empty(n_miss, np.int64)
+        pos = 0
+        for r in range(rows):
+            if bound[r] == -2:
+                missed[pos] = s0 + r
+                pos += 1
+        prev_inf, next_inf, haz_tree = _lookup_cost_index(ev, kept, hazards, missed)
+    else:
+        prev_inf = np.empty((0, 0), np.int64)
+        next_inf = np.empty((0, 0), np.int64)
+        haz_tree = np.empty(0, np.float64)
+    haz_leaves = haz_tree.shape[0] >> 1
+    chunks = next_inf.shape[1]
+    m1 = stop // _COST_INDEX_CHUNK if stop < sites else 0
+    for s in prange(s0, s1):
+        r = s - s0
+        b = bound[r]
+        if b == -2:
+            n = next_inf[s, m1]
+            if n >= stop:
+                nxt = n
+            else:
+                p = prev_inf[s, m1]
+                if p < stop:
+                    nxt = next_inf[s, m1 + 1] if m1 + 1 < chunks else sites
+                else:
+                    nxt = stop
+                    while nxt < p and not informative_at(ev, kept, s, nxt):
+                        nxt += 1
+            from_idx = True
+        else:
+            nxt = b
+            from_idx = False
+        for f in range(f1 - 1, f0 - 1, -1):
+            if not informative_at(ev, kept, s, f):
+                costs[r, f - base] = np.inf
+                continue
+            if nxt >= sites:
+                costs[r, f - base] = np.inf
+            elif nxt == f + 1:
+                costs[r, f - base] = unit[nxt - lo]
+            elif from_idx and nxt >= f1:
+                costs[r, f - base] = gap_cost(_hazard_sum(hazards, haz_tree, haz_leaves, f + 1, nxt + 1), K)
+            elif nxt - f > _LOCAL_PROBE:
+                costs[r, f - base] = gap_cost(_hazard_sum_direct(hazards, f + 1, nxt + 1), K)
+            else:
+                mass = 0.0
+                for t in range(f + 1, nxt + 1):
+                    mass += hazards[t]
+                costs[r, f - base] = gap_cost(mass, K)
+            nxt = f
 
 
 @kernel(overloads=overloads_for(__name__, "_shift"), cache=True, parallel=True, nogil=True)
@@ -451,39 +964,91 @@ def _shift(logs, costs, rows, shift, c0, c1, move_costs):
                     costs[r, k - shift] = costs[r, k]
 
 
+@kernel(overloads=(), cache=True, parallel=True, nogil=True)
+def _shift_plogs(plogs, rows, shift, p0, p1):
+    """Move partial slots [p0, p1) of the first `rows` rows to p - shift (shift > 0: towards slot 0)."""
+    for r in prange(rows):
+        if shift > 0:
+            for p in range(p0, p1):
+                plogs[r, p - shift, 0] = plogs[r, p, 0]
+                plogs[r, p - shift, 1] = plogs[r, p, 1]
+                plogs[r, p - shift, 2] = plogs[r, p, 2]
+                plogs[r, p - shift, 3] = plogs[r, p, 3]
+        else:
+            for p in range(p1 - 1, p0 - 1, -1):
+                plogs[r, p - shift, 0] = plogs[r, p, 0]
+                plogs[r, p - shift, 1] = plogs[r, p, 1]
+                plogs[r, p - shift, 2] = plogs[r, p, 2]
+                plogs[r, p - shift, 3] = plogs[r, p, 3]
+
+
 @kernel(overloads=overloads_for(__name__, "refill"), cache=True, nogil=True)
 def refill(win, f0, f1, s0, s1):
     """Make the window hold forward sites [f0, f1) (f1 - f0 <= capacity) of samples [s0, s1) with the switch
-    costs of its orientation. What it already holds for the same samples is moved, not recomputed (the log
-    evidence is the same in both orientations; the costs only when they are of this orientation)."""
+    costs of its orientation. What it already holds for the same samples (including partial-site codes 3-6
+    whenever `pmap` still matches `partial`) is shifted in place, not recomputed (the log evidence is the same
+    in both orientations; the costs only when they are of this orientation)."""
     ev, kept, partial, hazards, logs, plogs, pmap, costs, meta, reverse = win
     orient = 1 if reverse else 0
     founders = meta[FOUNDERS]
+    rows = s1 - s0
     old0, old1 = meta[BASE], meta[BASE] + meta[LENGTH]
     keep0, keep1 = max(f0, old0), min(f1, old1)
-    reuse = meta[LENGTH] > 0 and meta[FIRST] == s0 and meta[LAST] == s1 and keep0 < keep1
+    reuse = meta[LENGTH] > 0 and meta[FIRST] == s0 and meta[LAST] == s1 and keep0 < keep1 and f1 > f0
     reuse_costs = reuse and meta[COST_ORIENT] == orient
-    if reuse and f0 != old0:
-        _shift(logs, costs, s1 - s0, f0 - old0, keep0 - old0, keep1 - old0, reuse_costs)
-    # partial slots of the window's columns (codes 3-6 are refilled for every partial site of the window: rare)
+    reuse_plogs = False
+    old_p0 = -1
+    keep_p = 0
+    new_p0 = 0
+    if reuse:
+        reuse_plogs = meta[LENGTH] <= len(pmap)
+        p_cap = plogs.shape[1]
+        if reuse_plogs:
+            for f in range(keep0, keep1):
+                old_slot = pmap[f - old0]
+                if partial[f]:
+                    if old_p0 < 0:
+                        old_p0 = old_slot
+                    if old_slot != old_p0 + keep_p or old_slot < 0 or old_slot >= p_cap:
+                        reuse_plogs = False
+                        break
+                    keep_p += 1
+                elif old_slot >= 0:
+                    reuse_plogs = False
+                    break
+        if reuse_plogs and keep_p > 0:
+            for f in range(f0, keep0):
+                if partial[f]:
+                    new_p0 += 1
+            if new_p0 + keep_p > p_cap:
+                reuse_plogs = False
+        if rows > 0:
+            if f0 != old0:
+                _shift(logs, costs, rows, f0 - old0, keep0 - old0, keep1 - old0, reuse_costs)
+            if reuse_plogs and keep_p > 0 and new_p0 != old_p0:
+                _shift_plogs(plogs, rows, old_p0 - new_p0, old_p0, old_p0 + keep_p)
+    # partial slots of the window's columns (contiguous in site order)
+    length = max(0, f1 - f0)
     slot = 0
-    for k in range(f1 - f0):
+    for k in range(length):
         if partial[f0 + k]:
             pmap[k] = slot
             slot += 1
         else:
             pmap[k] = -1
     meta[BASE] = f0
-    meta[LENGTH] = f1 - f0
+    meta[LENGTH] = length
     meta[FIRST] = s0
     meta[LAST] = s1
     meta[COST_ORIENT] = orient
+    if length == 0:
+        return
     if reuse:
         if keep0 > f0:
             _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, 0, keep0 - f0)
         if f1 > keep1:
             _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, keep1 - f0, f1 - f0)
-        if slot:
+        if slot and not reuse_plogs:
             _fill_partial(ev, kept, partial, plogs, pmap, f0, s0, s1, keep0 - f0, keep1 - f0)
     else:
         _fill_logs(ev, kept, partial, logs, plogs, pmap, f0, s0, s1, 0, f1 - f0)
@@ -500,32 +1065,47 @@ def refill(win, f0, f1, s0, s1):
 def cover(win, lo, hi, s0, s1, backward):
     """Before reading sites [lo, hi) (window orientation) of samples [s0, s1): refill the window unless it holds
     them with its orientation's costs. A stretch longer than the window is covered from its start (backward:
-    from its end); the rest is read through the exact fallback. backward: the reads proceed towards lower
-    sites (the window is placed to end at hi). A resident window is never refilled."""
+    from its end); to amortize sliding refills when a requested stretch exceeds the window's capacity,
+    a full window is kept while it still covers at least half a window from the reading end, with remaining
+    sites read through the exact fallback. backward: the reads proceed
+    towards lower sites (the window is placed to end at hi). A resident window is never refilled."""
     meta = win[8]
     if meta[RESIDENT] or hi <= lo:
         return
     sites = meta[SITES]
     reverse = win[9]
     f_lo, f_hi = (sites - hi, sites - lo) if reverse else (lo, hi)
+    req_lo = max(0, f_lo)
+    req_hi = min(sites, f_hi)
+    if req_hi <= req_lo:
+        return
+    size = min(win[4].shape[1], sites)
+    toward_low = backward != reverse
     if (
         meta[LENGTH] > 0
-        and f_lo >= meta[BASE]
-        and f_hi <= meta[BASE] + meta[LENGTH]
         and s0 >= meta[FIRST]
         and s1 <= meta[LAST]
         and meta[COST_ORIENT] == (1 if reverse else 0)
     ):
-        return
-    size = min(win[4].shape[1], sites)
+        held_lo = meta[BASE]
+        held_hi = held_lo + meta[LENGTH]
+        if req_lo >= held_lo and req_hi <= held_hi:
+            return
+        half = (size + 1) // 2
+        if meta[LENGTH] >= size and req_hi - req_lo > size:
+            if toward_low:
+                if req_hi <= held_hi and held_lo <= max(0, req_hi - half):
+                    return
+            else:
+                if req_lo >= held_lo and held_hi >= min(sites, req_lo + half):
+                    return
     # placement in the window's orientation, then in forward sites
-    toward_low = backward != reverse
     if toward_low:
-        f1 = min(sites, f_hi)
+        f1 = min(sites, req_hi)
         f0 = max(0, f1 - size)
         f1 = min(sites, f0 + size)
     else:
-        f0 = max(0, f_lo)
+        f0 = max(0, req_lo)
         f1 = min(sites, f0 + size)
         f0 = max(0, f1 - size)
     refill(win, f0, f1, s0, s1)
@@ -566,19 +1146,26 @@ def boundary_costs(ev, kept, hazards, offsets, founders):
     for s in prange(samples):
         seen = False
         mass = 0.0
+        last = -1
         c = 0
         for f in range(offsets[blocks]):
-            if seen:
+            if seen and f - last <= _LOCAL_PROBE:
                 mass += hazards[f]
             if not informative_at(ev, kept, s, f):
                 continue
             if c < blocks + 1 and offsets[c] <= f:
-                value = np.float32(gap_cost(mass, K)) if seen else np.float32(np.inf)
+                if seen:
+                    if f - last > _LOCAL_PROBE:
+                        mass = _hazard_sum_direct(hazards, last + 1, f + 1)
+                    value = np.float32(gap_cost(mass, K))
+                else:
+                    value = np.float32(np.inf)
                 while c < blocks + 1 and offsets[c] <= f:
                     out[c, s] = value
                     c += 1
             seen = True
             mass = 0.0
+            last = f
         while c < blocks + 1:
             out[c, s] = np.inf
             c += 1

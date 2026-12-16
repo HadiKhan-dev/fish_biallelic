@@ -675,7 +675,7 @@ def test_a27_03_derived_cache_respects_editable_sources_and_contig_inode_replace
             reverse=False,
             numerical_policy=policy,
         )
-        publish(cfile, "evidence", ev_id, {"schema": 4})
+        publish(cfile, "evidence", ev_id, {"schema": 5})
         publish(cfile, "painting/refit_reference", p_id, {"schema": 6})
         publish(
             cfile,
@@ -1107,3 +1107,64 @@ def test_adv3_03_pedigree_derived_cache_keys_causes_location_and_inplace_writes(
         assert ra is not None and rb is not None and ra.identity != rb.identity
     finally:
         records._DERIVED.clear()
+
+
+def test_a26_13_packaged_gbdt_zero_unused_features_and_v445_bit_identity():
+    """A26-13: all 6 packaged schema-v3 GBDT `.npz` models have 0 globally zero-split features (across both heads
+    for `h_models.npz`) and produce exact bit-identical predictions to the unpruned v4.45.0 schema-v2 models."""
+    import hashlib
+
+    assert MODEL_SCHEMA_VERSION == 3
+    # Expected (n_features, sha256 of little-endian float64 outputs on 256 deterministic stress rows) from v4.45.0.
+    # Exact by construction: pruning zero-split columns leaves every split threshold and sequential leaf sum unchanged.
+    expected = {
+        "directional.npz": (47, "5320d92cd59ce23f7ea95fa080a7051222b51280053f7bd9e822e22e193c3ae7"),
+        "edge.npz": (77, "2df0728808f31eaee323f5c66f3f8ae59234f240e327e8b8d08e89c9bed4c78c"),
+        "h_models.npz": (66, "327921e4e84d1d1a316252a214600f5ee769e72cdf8906310c37f568f199bb43"),
+        "j_pair.npz": (37, "bb6ea10df661fd553e4ff45b891a3022eacd468ffed15dfaaa32d0f621d71bf8"),
+        "sib.npz": (91, "632cf3ff7edf2afdbb51de0bd2df82b00ccca069dd342834ed6cfa5682f6cd65"),
+        "transmit.npz": (24, "4a8317b81024c39b6b53d636f8c0d08fd6fb671a1bb696c1cfd2740aa7b84da5"),
+    }
+    assert set(expected) == set(model_data._MODEL_SCHEMAS)
+
+    def _eval(x: np.ndarray, base: float, trees: np.ndarray) -> np.ndarray:
+        out = np.full(x.shape[0], np.float64(base), dtype=np.float64)
+        xf = x.astype(np.float32)
+        rows = np.arange(x.shape[0])
+        for j in range(trees.shape[0]):
+            nodes = trees[j]
+            t = np.zeros(x.shape[0], dtype=np.int64)
+            while True:
+                feat = nodes[t, 0]
+                act = feat >= 0.0
+                if not np.any(act):
+                    break
+                ar, at = rows[act], t[act]
+                fi = feat[act].astype(np.int64)
+                t[act] = np.where(xf[ar, fi] <= nodes[at, 1], nodes[at, 2].astype(np.int64), nodes[at, 3].astype(np.int64))
+            out += nodes[t, 1]
+        return out
+
+    for name, (exp_n, exp_sha) in expected.items():
+        with np.load(model_data.DIRECTORY / name, allow_pickle=False) as fp:
+            model_data._validate_npz(name, fp, strict_schema=True)
+            assert int(fp["schema_version"]) == 3
+            assert int(fp["n_features"]) == exp_n
+            tree_key, schema_n, _ = model_data._MODEL_SCHEMAS[name]
+            assert schema_n == exp_n
+            base_key = "intercept" if name in ("h_models.npz", "transmit.npz") else "base"
+            trees = np.asarray(fp[tree_key], dtype=np.float64)
+            base = np.asarray(fp[base_key], dtype=np.float64)
+        used = {int(v) for v in trees[..., 0][trees[..., 0] >= 0.0]}
+        assert used == set(range(exp_n)), f"{name}: unused features {sorted(set(range(exp_n)) - used)}"
+
+        x = np.random.Generator(np.random.PCG64(44601)).normal(0.5, 1.5, size=(256, exp_n))
+        x[:64] = np.random.Generator(np.random.PCG64(44602)).random((64, exp_n))
+        x[-16:, 0] = np.nan
+        y = (
+            np.stack([_eval(x, float(base[h]), trees[h]) for h in range(2)])
+            if trees.ndim == 4
+            else _eval(x, float(base.item()), trees)
+        )
+        assert hashlib.sha256(np.ascontiguousarray(y, dtype="<f8").tobytes()).hexdigest() == exp_sha
+

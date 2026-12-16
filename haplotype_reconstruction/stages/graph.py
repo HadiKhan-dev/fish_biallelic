@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -62,14 +63,18 @@ class RunGraph:
     def edges(self) -> tuple[tuple[TaskKey, TaskKey], ...]:
         return tuple((parent, node.key) for node in self.nodes for parent in node.dependencies)
 
+    @cached_property
+    def _by_key(self) -> dict[TaskKey, Node]:
+        return {node.key: node for node in self.nodes}
+
     def node(self, key: TaskKey) -> Node:
-        for node in self.nodes:
-            if node.key == key:
-                return node
-        raise SettingsError(f"unknown model node: {key}")
+        found = self._by_key.get(key)
+        if found is None:
+            raise SettingsError(f"unknown model node: {key}")
+        return found
 
     def closure(self, targets: Sequence[TaskKey]) -> tuple[TaskKey, ...]:
-        indexed = {node.key: node for node in self.nodes}
+        indexed = self._by_key
         seen: set[TaskKey] = set()
         todo = list(targets)
         while todo:
@@ -131,7 +136,8 @@ def build_graph(
     # The run's observation pilot (the outlier rate) is pooled over the analysed contigs, like the painting
     # calibration; relatedness and every discovery read its product. Every contig's strict fits bind every analysed
     # contig's evidence (the pilot's block counts are shared out over the run's blocks).
-    piloted = tuple(c for c in order if c in analysis.included)
+    included_set = frozenset(analysis.included)
+    piloted = tuple(c for c in order if c in included_set)
     evidence_keys = tuple(_key("evidence", e) for e in piloted)
     counts = _key("observation_counts")
     nodes.append(Node(counts, evidence_keys, ("maps",)))
@@ -174,7 +180,7 @@ def build_graph(
         )
     # The run-level painting calibration is pooled over the analysed contigs (the reconstruction axis), like the
     # pedigree: an excluded contig contributes evidence to relatedness only.
-    calibrated = tuple(c for c in order if c in analysis.included)
+    calibrated = piloted
     assemblies = tuple(_key("assembly", c) for c in calibrated)
     setups = tuple(_key("calibration_read_setup", c) for c in calibrated)
     divisors = tuple(_key("calibration_divisor", c) for c in calibrated)
@@ -220,16 +226,27 @@ def build_graph(
     if len(indexed) != len(nodes):
         raise SettingsError("duplicate graph node")
     for node in nodes:
-        if set(node.dependencies) - indexed.keys():
-            raise SettingsError(f"{node.key}: undeclared graph dependency")
+        for dep in node.dependencies:
+            if dep not in indexed:
+                raise SettingsError(f"{node.key}: undeclared graph dependency")
     graph = RunGraph(order, tuple(nodes), analysis)
-    # Detect cycles even in user-supplied output nodes.
-    done: set[TaskKey] = set()
-    while len(done) < len(nodes):
-        ready = {n.key for n in nodes if n.key not in done and set(n.dependencies) <= done}
-        if not ready:
-            raise SettingsError("model graph contains a cycle")
-        done.update(ready)
+    # Detect cycles even in user-supplied output nodes (Kahn's algorithm, O(T + E)).
+    indegree = {n.key: len(n.dependencies) for n in nodes}
+    dependents: dict[TaskKey, list[TaskKey]] = {n.key: [] for n in nodes}
+    for n in nodes:
+        for dep in n.dependencies:
+            dependents[dep].append(n.key)
+    ready = [key for key, deg in indegree.items() if deg == 0]
+    visited = 0
+    while ready:
+        cur = ready.pop()
+        visited += 1
+        for nxt in dependents[cur]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                ready.append(nxt)
+    if visited != len(nodes):
+        raise SettingsError("model graph contains a cycle")
     return graph
 
 
@@ -257,14 +274,18 @@ def workflow_cut(
     wanted = set(graph.contigs if contigs is None else contigs)
     if contig is not None:
         wanted = {contig}
-    if wanted - set(graph.contigs):
-        raise SettingsError(f"unknown contigs: {sorted(wanted - set(graph.contigs))}")
+    graph_contigs_set = frozenset(graph.contigs)
+    if wanted - graph_contigs_set:
+        raise SettingsError(f"unknown contigs: {sorted(wanted - graph_contigs_set)}")
     requested = tuple(c for c in graph.contigs if c in wanted)
+    requested_set = frozenset(requested)
+    included_set = frozenset(graph.analysis.included) if graph.analysis is not None else frozenset()
+    excluded_set = frozenset(graph.analysis.excluded) if graph.analysis is not None else frozenset()
     scatter = requested
     if step in {"run", "pedigree"} and graph.analysis is not None:
         # Run and pedigree cuts reconstruct only the included axis. Relatedness
         # still consumes evidence from every configured contig.
-        scatter = tuple(c for c in requested if c in graph.analysis.included)
+        scatter = tuple(c for c in requested if c in included_set)
     if stop_after is not None and (step != "run" or stop_after not in {"relatedness", "discovery", "painting"}):
         raise SettingsError(f"unsupported stop point: {stop_after}")
     if max_contigs is not None:
@@ -274,11 +295,13 @@ def workflow_cut(
             raise SettingsError(
                 f"max_contigs stops after painting; it cannot be combined with stop_after = {stop_after!r}"
             )
-        pending = [c for c in scatter if c not in set(painted)]
+        painted_set = frozenset(painted)
+        pending = [c for c in scatter if c not in painted_set]
         scatter = tuple(pending[:max_contigs])
         serial = True
         stop_after = "painting"
-    keys = {n.key for n in graph.nodes}
+    scatter_set = frozenset(scatter)
+    keys = graph._by_key.keys()
     calibration_round = step == "calibrate" and (calibration_stage is not None or contig is not None)
     if step == "run":
         if stop_after == "relatedness":
@@ -286,9 +309,9 @@ def workflow_cut(
         elif stop_after:
             targets = [_key(stop_after, c) for c in scatter]
         else:
-            targets = [n.key for n in graph.nodes if n.key.scope == "run" or n.key.scope in scatter]
+            targets = [n.key for n in graph.nodes if n.key.scope == "run" or n.key.scope in scatter_set]
         if graph.analysis is not None and not (max_contigs is not None and not scatter):
-            targets.extend(_key("evidence", c) for c in requested if c in graph.analysis.excluded)
+            targets.extend(_key("evidence", c) for c in requested if c in excluded_set)
         selected = set(graph.closure(targets))
         # A restricted run never schedules scattered work outside its selection;
         # global gathers retain these as identity-checked prerequisites.
@@ -300,21 +323,23 @@ def workflow_cut(
             barrier |= set(graph.closure([_key("observation")]))
         selected = {
             k for k in selected
-            if k.scope == "run" or k.scope in scatter or (k.stage == "evidence" and k.scope in requested) or k in barrier
+            if k.scope == "run" or k.scope in scatter_set or (k.stage == "evidence" and k.scope in requested_set) or k in barrier
         }
         # early relatedness and refits whose inputs are in the cut, to a fixed point: a contig's refit needs the run's
         # priors, which need every analysed contig's histogram (4.21 A7)
         early = {"relatedness", "refit", "refit_histogram", "refit_priors", "contamination_cells", "contamination",
                  "repaint", "miss_profile", "miss_fit"}
-        while True:
-            added = {
-                node.key for node in graph.nodes
-                if node.key.stage in early and node.key not in selected and set(node.dependencies) <= selected
-                and (node.key.scope == "run" or node.key.scope in scatter)
-            }
+        early_nodes = [
+            node for node in graph.nodes
+            if node.key.stage in early and node.key not in selected
+            and (node.key.scope == "run" or node.key.scope in scatter_set)
+        ]
+        while early_nodes:
+            added = {node.key for node in early_nodes if all(dep in selected for dep in node.dependencies)}
             if not added:
                 break
             selected |= added
+            early_nodes = [node for node in early_nodes if node.key not in added]
     elif calibration_round:
         stage = "calibration_" + (calibration_stage or "reference")
         if stage not in STAGES or step not in STAGES[stage].steps:
@@ -338,13 +363,14 @@ def workflow_cut(
             raise SettingsError(f"{step} requires one contig")
         if step in {"phase", "recombination"} and graph.analysis is not None:
             if contig is not None or contigs is not None:
-                excluded_requested = [c for c in requested if c in graph.analysis.excluded]
+                excluded_requested = [c for c in requested if c in excluded_set]
                 if excluded_requested:
                     raise SettingsError(f"{', '.join(excluded_requested)}: excluded from the final analysis")
             else:
-                scatter = tuple(c for c in requested if c in graph.analysis.included)
-        selected = {k for k in keys if k.stage in stages and (k.scope == "run" or k.scope in scatter)}
-    excluded = graph.analysis is not None and contig in graph.analysis.excluded
+                scatter = tuple(c for c in requested if c in included_set)
+                scatter_set = frozenset(scatter)
+        selected = {k for k in keys if k.stage in stages and (k.scope == "run" or k.scope in scatter_set)}
+    excluded = graph.analysis is not None and contig in excluded_set
     if step == "reconstruct" and (not calibrated or excluded):
         selected = {k for k in selected
                     if k.stage not in {"painting", "refit", "refit_histogram", "contamination_cells", "repaint",
@@ -449,16 +475,21 @@ def execution_options(
     chain_stages = {name for name, stage in STAGES.items() if "reconstruct" in stage.steps} - {
         "painting", "contamination_cells", "miss_profile"
     }
+    by_scope: dict[str, list[TaskKey]] = {}
+    for key in cut.nodes:
+        if key.stage in chain_stages:
+            by_scope.setdefault(key.scope, []).append(key)
     chains = tuple(
-        ChainPlan(c, costs[c], tuple(key for key in cut.nodes if key.scope == c and key.stage in chain_stages))
+        ChainPlan(c, costs[c], tuple(by_scope[c]))
         for c in graph.contigs
-        if any(key.scope == c and key.stage in chain_stages for key in cut.nodes)
+        if c in by_scope
     )
     serial_order = cut.serial_order
     if serial_order:
         # Include barrier-pulled chain contigs after the selected serial contigs so they do not tie and interleave.
+        serial_set = frozenset(serial_order)
         serial_order = serial_order + tuple(
-            chain.affinity for chain in chains if chain.affinity not in serial_order
+            chain.affinity for chain in chains if chain.affinity not in serial_set
         )
     return dict(priorities=priorities, chains=chains, serial_order=serial_order)
 
@@ -735,8 +766,9 @@ def pedigree_scatter_cut(graph, step, contig):
         selected = (refit, repaint, prepared)
     elif step == "refit-priors":
         # 4.34: the run's site allele-loss fit, then every analysed contig's gain histogram under it, then the priors
+        included_set = frozenset(graph.analysis.included)
         histograms = tuple(TaskKey("refit_histogram", "contig", c) for c in graph.contigs
-                           if c in graph.analysis.included)
+                           if c in included_set)
         selected = (TaskKey("miss_fit", "run"), *histograms, TaskKey("refit_priors", "run"))
     else:
         stage = "pedigree" if step == "gather" else step.replace("-", "_")

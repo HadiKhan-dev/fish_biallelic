@@ -79,10 +79,11 @@ def read_truth_axes(path: Path) -> tuple[tuple[str, ...], np.ndarray]:
 def observation_binding(reads: ContigReads, length_bp: int) -> dict[str, str]:
     """Consumed-payload identities for both supported canonical sample orders."""
     names = tuple(reads.sample_ids)
+    name_index = {name: i for i, name in enumerate(names)}
     result = {}
     for reverse in (False, True):
         ordered = tuple(sorted(names, reverse=reverse))
-        order = np.asarray([names.index(name) for name in ordered], np.int64)
+        order = np.asarray([name_index[name] for name in ordered], np.int64)
         sites = len(reads.positions)
         payload = ContigPayload(
             reads.contig,
@@ -101,24 +102,51 @@ def observation_binding(reads: ContigReads, length_bp: int) -> dict[str, str]:
 
 
 def _project_intervals(record, rows, columns, *, paired):
-    """Compress selected labels back to shared marker-index interval records."""
+    """Compress selected labels back to shared marker-index interval records in O(sum I_i log L) (L-33)."""
     offsets, starts, ends, first_labels, second_labels = [0], [], [], [], []
+    n_cols = len(columns)
     for row in rows:
         first, stop = record.offsets[row : row + 2]
-        if len(columns):
-            segment = np.searchsorted(record.start[first:stop], columns, side="right") - 1 + first
-            if paired:
-                first_values, second_values = record.hap1[segment], record.hap2[segment]
-                changes = (first_values[1:] != first_values[:-1]) | (second_values[1:] != second_values[:-1])
+        if n_cols:
+            rec_starts = record.start[first:stop]
+            pos = np.searchsorted(columns, rec_starts, side="left")
+            if len(pos) and int(pos[0]) == 0:
+                seg_ends = np.empty_like(pos)
+                seg_ends[:-1] = pos[1:]
+                seg_ends[-1] = n_cols
+                idx = np.flatnonzero(seg_ends > pos)
+                if len(idx):
+                    p_starts = pos[idx]
+                    p_ends = seg_ends[idx]
+                    if paired:
+                        v1 = record.hap1[first + idx]
+                        v2 = record.hap2[first + idx]
+                        changes = (v1[1:] != v1[:-1]) | (v2[1:] != v2[:-1]) if len(idx) > 1 else np.empty(0, dtype=bool)
+                    else:
+                        v1 = record.source[first + idx]
+                        changes = (v1[1:] != v1[:-1]) if len(idx) > 1 else np.empty(0, dtype=bool)
+                    splits = np.flatnonzero(changes)
+                    b_start = np.r_[0, splits + 1]
+                    b_end = np.r_[splits, len(idx) - 1]
+                    starts.extend(p_starts[b_start].tolist())
+                    ends.extend(p_ends[b_end].tolist())
+                    first_labels.extend(v1[b_start].tolist())
+                    if paired:
+                        second_labels.extend(v2[b_start].tolist())
             else:
-                first_values = record.source[segment]
-                changes = first_values[1:] != first_values[:-1]
-            boundaries = np.r_[0, np.flatnonzero(changes) + 1]
-            starts.extend(boundaries.tolist())
-            ends.extend(np.r_[boundaries[1:], len(columns)].tolist())
-            first_labels.extend(first_values[boundaries].tolist())
-            if paired:
-                second_labels.extend(second_values[boundaries].tolist())
+                segment = np.searchsorted(rec_starts, columns, side="right") - 1 + first
+                if paired:
+                    first_values, second_values = record.hap1[segment], record.hap2[segment]
+                    changes = (first_values[1:] != first_values[:-1]) | (second_values[1:] != second_values[:-1])
+                else:
+                    first_values = record.source[segment]
+                    changes = first_values[1:] != first_values[:-1]
+                boundaries = np.r_[0, np.flatnonzero(changes) + 1]
+                starts.extend(boundaries.tolist())
+                ends.extend(np.r_[boundaries[1:], n_cols].tolist())
+                first_labels.extend(first_values[boundaries].tolist())
+                if paired:
+                    second_labels.extend(second_values[boundaries].tolist())
         offsets.append(len(starts))
     result = dict(offsets=np.asarray(offsets, np.int64), start=np.asarray(starts, np.int64))
     if paired:
@@ -188,14 +216,15 @@ def project_truth(truth: ContigTruth, positions, sample_ids) -> ContigTruth:
             offsets.append(len(markers))
     payload["flips"] = dict(offsets=np.asarray(offsets, np.int64), markers=np.asarray(markers, np.int64))
     crossovers = truth.crossovers
-    chosen = np.asarray([i for i, child in enumerate(crossovers.child) if child in names], np.int64)
+    name_index = {name: i for i, name in enumerate(names)}
+    chosen = np.asarray([i for i, child in enumerate(crossovers.child) if child in name_index], np.int64)
     offsets, events = [0], []
     for i in chosen:
         first, stop = crossovers.offsets[i : i + 2]
         events.extend(crossovers.positions[first:stop].tolist())
         offsets.append(len(events))
     payload["crossovers"] = dict(
-        child_index=np.asarray([names.index(crossovers.child[i]) for i in chosen], np.int64),
+        child_index=np.asarray([name_index[crossovers.child[i]] for i in chosen], np.int64),
         child=tuple(crossovers.child[i] for i in chosen),
         parent=tuple(crossovers.parent[i] for i in chosen),
         parent_slot=crossovers.parent_slot[chosen],
@@ -325,7 +354,8 @@ class TruthSidecar:
             requested = tuple(contigs)
             if len(set(requested)) != len(requested) or set(requested) - set(selected):
                 raise InputError("evaluation contigs must be unique names in this simulation")
-            selected = tuple(c for c in selected if c in requested)
+            requested_set = frozenset(requested)
+            selected = tuple(c for c in selected if c in requested_set)
         for contig in selected:
             axes = reader.observation_axes(contig)
             entry = self._entries[contig]

@@ -43,6 +43,47 @@ def test_compiled_class_laws_follow_the_reference_with_zero_shallow_and_deep_cou
     assert np.all((0.0 <= lik) & (lik <= 1.0 + 1e-10))
 
 
+def _depth_table_ref(survival: float, arrivals: float, nmax: int) -> np.ndarray:
+    """Reference P(N' | N) [nmax + 1, nmax + 1]: Bin(N, survival) survivors + Poisson(2 * arrivals)."""
+    from scipy.stats import poisson
+
+    rows = [law[: k + 1] for k, law in enumerate(reads.survivor_laws(survival, nmax))]
+    new = poisson.pmf(np.arange(nmax + 1), 2.0 * arrivals)
+    table = np.empty((len(rows), len(new)))
+    for k, law in enumerate(rows):
+        table[k] = np.convolve(law, new)[: len(new)]
+    return table
+
+
+def _class_table_ref(survival: float, arrivals: float, nmax: int, minor: int) -> np.ndarray:
+    """Reference [N, N', C, C] depth-conditioned class transition table."""
+    from scipy.stats import poisson
+
+    rows = [law[: k + 1] for k, law in enumerate(reads.survivor_laws(survival, nmax))]
+    new = poisson.pmf(np.arange(nmax + 1), arrivals)
+    one = np.empty((len(rows), len(new)))
+    for k, law in enumerate(rows):
+        one[k] = np.convolve(law, new)[: len(new)]
+    cls, n_classes = reads.split_class_map(nmax, minor)
+    within, law = reads.split_weights(nmax, cls, n_classes)
+    next_total, next_first = np.nonzero(np.tril(np.ones((nmax + 1, nmax + 1), dtype=bool)))
+    target = next_total * n_classes + cls[next_total, next_first]
+    table = np.zeros((nmax + 1, nmax + 1, n_classes, n_classes))
+    for total in range(nmax + 1):
+        first = np.arange(total + 1)
+        joint = one[first][:, next_first] * one[total - first][:, next_total - next_first]
+        lump = np.zeros((n_classes, total + 1))
+        lump[cls[total, first], first] = within[total, first]
+        from_class = lump @ joint
+        for c in range(n_classes):
+            row = np.bincount(target, weights=from_class[c], minlength=(nmax + 1) * n_classes).reshape(
+                nmax + 1, n_classes
+            )
+            mass = row.sum(axis=1, keepdims=True)
+            table[total, :, c, :] = np.where(mass > 0, row / np.where(mass > 0, mass, 1.0), law)
+    return table
+
+
 def test_shared_table_build_reuses_the_same_homologue_laws_as_the_reference():
     params = ReadStateParameters(offsets=2)
     law = reads.ReadSurvival(np.array([100.0]), np.array([0.01]), 0.05, "fitted")
@@ -55,8 +96,8 @@ def test_shared_table_build_reuses_the_same_homologue_laws_as_the_reference():
         mu = np.maximum(np.rint(covering / params.depth_step) * params.depth_step, params.minimum_arrival_depth)
         for i, mean in enumerate(mu):
             incoming = mean * (1 - survival)
-            assert_allclose(tables.depth[bin_index][i], reads.depth_table(survival, incoming, 6), atol=1e-10)
-            assert_allclose(values[i], reads.class_table(survival, incoming, 6, 1), atol=1e-10)
+            assert_allclose(tables.depth[bin_index][i], _depth_table_ref(survival, incoming, 6), atol=1e-10)
+            assert_allclose(values[i], _class_table_ref(survival, incoming, 6, 1), atol=1e-10)
     shallower = reads.build_tables(np.array([0, 12, 17]), law, covering, 4, 1, params, cache=cache,
                                   cache_bytes=2**20)
     for b, table in shallower.classes.items():
@@ -108,31 +149,37 @@ def test_class_batched_contractions_equal_the_per_class_stages():
     assert_array_equal(untouched, np.full(4 + n * classes, -999.0))
     assert_allclose(stats_nw, stats_w, rtol=1e-9, atol=1e-10)
 
-    exp_stats = np.zeros(8)  # ... and the expected tracks staying on BACKGROUND (the reset rate's M-step)
+    # Dense reference one-track transition matrix T[y, z] and its event masks.
+    trans = np.zeros((n, n), dtype=np.float64)
+    for y in range(n):
+        ly, fy = int(labels[y]), int(fids[y])
+        for z in range(n):
+            lz, fz = int(labels[z]), int(fids[z])
+            if ly == lz:
+                trans[y, z] = stay[lz] * efid[fy, fz] if capable[lz] else (stay[lz] if fy == fz == 0 else 0.0)
+            else:
+                trans[y, z] = move[lz] * estat[fz] if capable[lz] else (move[lz] if fz == 0 else 0.0)
+    moved_mask = labels[:, None] != labels[None, :]
+    cap_z = (capable[labels] == 1)[None, :]
+    cap_y = (capable[labels] == 1)[:, None]
+    exp_stats = np.zeros(8)
     background = lab - 1
     for c in range(classes):
         col = columns[c]
-        expected = np.empty(n)
-        fidelity._sum_stage_probabilities(
-            col, labels, fids, error_of, capable, stay, move, efid, estat, np.empty(lab), expected
-        )
-        assert_allclose(out[2:].reshape(n, classes)[:, c], expected, rtol=1e-9, atol=1e-10)
-        want = [np.empty(n) for _ in range(7)]  # total, moved, started, ended, kept, moved_error, moved_faithful
-        fidelity._transposed_parts_probabilities(
-            col, labels, fids, error_of, capable, stay, move, efid, estat, np.empty((3, lab)), *want
-        )
-        assert_allclose(out2[2:].reshape(n, classes)[:, c], want[0], rtol=1e-9, atol=1e-10)
-        assert_allclose(new_bwd[4:].reshape(n, classes)[:, c], want[0], rtol=1e-9, atol=1e-10)
-        a = fwd_cols[c]
-        exp_stats[0] += float(a @ want[1])                                # changes (moved)
-        exp_stats[1] += float(a @ want[5])                                # enter_error
-        exp_stats[2] += float(a @ want[6])                                # enter_faithful
-        exp_stats[3] += float(a @ want[2])                                # run_starts
-        exp_stats[4] += float(a @ want[3])                                # run_ends
-        exp_stats[5] += float(a[fids == 0] @ want[4][fids == 0])          # keep_faithful
-        exp_stats[6] += float(a[fids == 1] @ want[4][fids == 1])          # keep_error
-        on_background = (labels == background) & (fids == 0)
-        exp_stats[7] += float(a[on_background] @ (stay[background] * col[on_background]))  # stays_background
+        assert_allclose(out[2:].reshape(n, classes)[:, c], col @ trans, rtol=1e-9, atol=1e-10)
+        bwd_ref = trans @ col
+        assert_allclose(out2[2:].reshape(n, classes)[:, c], bwd_ref, rtol=1e-9, atol=1e-10)
+        assert_allclose(new_bwd[4:].reshape(n, classes)[:, c], bwd_ref, rtol=1e-9, atol=1e-10)
+        a_col = fwd_cols[c]
+        exp_stats[0] += float(a_col @ ((trans * moved_mask) @ col))
+        exp_stats[1] += float(a_col @ ((trans * moved_mask * cap_z * (fids[None, :] == 1)) @ col))
+        exp_stats[2] += float(a_col @ ((trans * moved_mask * cap_z * (fids[None, :] == 0)) @ col))
+        exp_stats[3] += float(a_col @ ((trans * (~moved_mask) * cap_y * (fids[:, None] == 0) * (fids[None, :] == 1)) @ col))
+        exp_stats[4] += float(a_col @ ((trans * (~moved_mask) * cap_y * (fids[:, None] == 1) * (fids[None, :] == 0)) @ col))
+        exp_stats[5] += float(a_col @ ((trans * (~moved_mask) * cap_y * (fids[:, None] == 0) * (fids[None, :] == 0)) @ col))
+        exp_stats[6] += float(a_col @ ((trans * (~moved_mask) * cap_y * (fids[:, None] == 1) * (fids[None, :] == 1)) @ col))
+        bg_stay = (~moved_mask) * (labels[:, None] == background) * (fids[:, None] == 0) * (fids[None, :] == 0)
+        exp_stats[7] += float(a_col @ ((trans * bg_stay) @ col))
     assert_allclose(stats_w, exp_stats, rtol=1e-9, atol=1e-10)
 
 

@@ -8,7 +8,6 @@ derivation while designated output snapshots may be superseded; atomic publicati
 completion.
 """
 
-import os
 import warnings
 
 import numpy as np
@@ -71,9 +70,14 @@ def test_torn_tail_is_ignored_by_readers_and_truncated_by_the_next_writer(tmp_pa
     file = _file(tmp_path)
     file.put("a", {"x": rng.normal(size=8)})
     end = file.size()
-    # An interrupted append leaves a zero header followed by payload bytes that were never validated.
+    # An interrupted Format-2 append leaves a truncated record prefix at EOF.
+    src = _file(tmp_path, "c1_src")
+    src.put("a", {"x": rng.normal(size=8)})
+    src_end = src.size()
+    src.put("partial", {"x": rng.normal(size=16)})
+    partial_rec = open(src.path, "rb").read()[src_end:]
     with open(file.path, "ab") as handle:
-        handle.write(bytes(80) + os.urandom(200))
+        handle.write(partial_rec[: len(partial_rec) // 2])
     assert result_of(fresh_python(_fresh(file.path), tmp_path, file.path)) == ["a"]
     with pytest.warns(RuntimeWarning, match="discarded an incomplete record"):
         file.put("b", 2)
